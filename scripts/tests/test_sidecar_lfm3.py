@@ -867,7 +867,7 @@ def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_witho
         {"asr_sizing": {"pool_tokens": 8_192, "native_ledger_bytes": 2_604_170_240}},
         8_192,
     )
-    tts_bytes = sum(cg.TTS_OWNER_BYTES.values())
+    tts_bytes = 2_845_968_640
     # With prefix_floor=0.25, need slab_aligned_kv where (kv - ceil(kv * 0.25)) >= lfm3_slot.
     min_kv_needed = lfm3_slot
     while True:

@@ -21,6 +21,10 @@ REQUIRED = {
         'cuteafd_qwen3_asr_audio_required',
         'cuteafd_qwen3_asr_decoder_required',
     )),
+    'qwen3-tts': ('Qwen3-TTS native runtime', 'QWEN3_TTS', 'SIDECAR_TTS', (
+        'cuteafd_tts_required',
+        'cuteafd_tts_synthesize_grouped',
+    )),
 }
 
 

@@ -403,6 +403,9 @@ pub(crate) struct PlanArgs {
     /// Include native Qwen3-ASR memory sizing for this KV capacity in the deployment.
     #[arg(long, requires = "deployment")]
     pub(crate) sidecar_asr_pool_tokens: Option<u32>,
+    /// Include native Qwen3-TTS memory sizing (RTX + SM121 Spark) in the deployment.
+    #[arg(long, requires = "deployment", default_value_t = false)]
+    pub(crate) sidecar_tts: bool,
     /// Ordered endpoint inventory; selected ranks take its prefix.
     #[arg(long = "deployment-peers", requires = "deployment", value_delimiter = ',')]
     pub(crate) deployment_peers: Vec<String>,

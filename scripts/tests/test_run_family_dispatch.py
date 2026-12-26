@@ -2022,6 +2022,38 @@ if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
 if value("--sidecar-asr-pool-tokens"):
     pool = int(value("--sidecar-asr-pool-tokens"))
     deployment["asr_sizing"] = dict(pool_tokens=pool, native_ledger_bytes={8192: 2_604_170_240, 8256: 2_611_510_528}[pool])
+if "--sidecar-tts" in args:
+    tts_native = 2_845_968_640
+    tts_pt = ((tts_native + 4095) // 4096) * 48
+    tts_bt = 67_508_224
+    tts_bi = 158_674_944
+    tts_blt = 201_461_760
+    tts_host = 203_751_424
+    tts_rpc = 8_454_144
+    tts_proc = 1_596_606_464
+    def _tts_price(existing_worker, has_blas):
+        bi = 0 if has_blas else tts_bi
+        ro = (0 if has_blas else tts_blt) + tts_host
+        pr = 0 if existing_worker else tts_proc
+        return dict(
+            native_ledger_bytes=tts_native,
+            page_table_bytes=tts_pt,
+            blas_thread_bytes=tts_bt,
+            blas_init_bytes=bi,
+            runtime_overhead_bytes=ro,
+            rpc_buffer_bytes=tts_rpc,
+            process_resident_bytes=pr,
+            total_bytes=tts_native + tts_pt + tts_bt + bi + ro + tts_rpc + pr,
+        )
+    deployment["tts_sizing"] = dict(
+        native_ledger_bytes=tts_native,
+        owner_bytes=dict(weights=2_268_872_960, kv=474_284_032, workspace=102_811_648, graphs=0),
+        spark=dict(
+            solo_existing_worker=_tts_price(True, False),
+            shared_blas_existing_worker=_tts_price(True, True),
+            sidecar_only_new_worker=_tts_price(False, False),
+        ),
+    )
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
 if os.environ.get("STUB_PLAN_EXL3_DECODE"):
     # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.

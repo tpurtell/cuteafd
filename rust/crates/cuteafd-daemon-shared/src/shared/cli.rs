@@ -320,6 +320,7 @@ pub struct DoctorArgs {
 
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("spark_sidecar_snapshot").multiple(true)))]
 pub struct NativeExpertDaemonArgs {
     #[command(flatten)]
     pub attention: CoreViewArgs,
@@ -357,19 +358,19 @@ pub struct NativeExpertDaemonArgs {
     pub snapshot: Option<PathBuf>,
     /// Serve only Spark-hosted sidecars (and optional media encoders) without expert
     /// bootstrap or `WorkerSelection` (`experts == false && engram == false`).
-    #[arg(long, requires = "sidecar_asr_snapshot")]
+    #[arg(long, requires = "spark_sidecar_snapshot")]
     pub sidecar_only: bool,
     /// Dedicated `<SPARK_r_LANE_A>:<sidecar_port>` bind address for `CAFDSC03` sidecar RPC.
-    #[arg(long, requires = "sidecar_asr_snapshot")]
+    #[arg(long, requires = "spark_sidecar_snapshot")]
     pub sidecar_listen: Option<String>,
     /// Path to `0600` 32-byte HMAC secret file shared between coordinator and Spark worker.
-    #[arg(long, requires = "sidecar_asr_snapshot")]
+    #[arg(long, requires = "spark_sidecar_snapshot")]
     pub sidecar_auth_file: Option<PathBuf>,
     /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash.
-    #[arg(long, requires = "sidecar_asr_snapshot")]
+    #[arg(long, requires = "spark_sidecar_snapshot")]
     pub sidecar_plan_hash: Option<String>,
     /// Local snapshot directory for Spark-hosted `Qwen/Qwen3-ASR-0.6B` sidecar.
-    #[arg(long)]
+    #[arg(long, group = "spark_sidecar_snapshot")]
     pub sidecar_asr_snapshot: Option<PathBuf>,
     /// Public model ID advertised for Spark-hosted Qwen3-ASR (defaults to `Qwen/Qwen3-ASR-0.6B`).
     #[arg(long, requires = "sidecar_asr_snapshot")]
@@ -380,6 +381,15 @@ pub struct NativeExpertDaemonArgs {
     /// Default output token cap per transcription request on Spark-hosted Qwen3-ASR (default 4096 when ASR enabled).
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_asr_max_new_tokens: Option<usize>,
+    /// Local snapshot directory for Spark-hosted `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` sidecar.
+    #[arg(long, group = "spark_sidecar_snapshot")]
+    pub sidecar_tts_snapshot: Option<PathBuf>,
+    /// Public model ID advertised for Spark-hosted Qwen3-TTS (defaults to `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`).
+    #[arg(long, requires = "sidecar_tts_snapshot")]
+    pub sidecar_tts_model_id: Option<String>,
+    /// Default speaker or OpenAI voice alias for Spark-hosted Qwen3-TTS (default `vivian`).
+    #[arg(long, requires = "sidecar_tts_snapshot")]
+    pub sidecar_tts_default_voice: Option<String>,
     /// Published native EXLR8 manifest; binds the worker bootstrap identity.
     #[arg(long, env = "EXLR8_MANIFEST")]
     pub exlr8_manifest: Option<String>,

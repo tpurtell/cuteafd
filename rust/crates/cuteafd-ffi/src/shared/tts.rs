@@ -18,6 +18,9 @@ pub const TTS_SAMPLE_RATE: u32 = 24_000;
 pub const DEFAULT_MAX_TALKER_POSITIONS: u32 = 4096;
 pub const DEFAULT_MAX_PREFILL_TOKENS: u32 = 512;
 pub const DEFAULT_MAX_DECODE_FRAMES: u32 = 512;
+/// Exact 256 B-aligned static weight arena bytes for official
+/// `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` (673 BF16/F32 tensors; unused speech encoder omitted).
+pub const QWEN3_TTS_WEIGHT_BYTES: u64 = 2_268_872_960;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,6 +294,26 @@ pub enum TtsError {
     Failure(anyhow::Error),
     InvalidInput(&'static str),
     Library(libloading::Error),
+}
+
+impl TtsError {
+    /// Extract the underlying native CUDA/runtime status code if present.
+    pub fn native_status_code(&self) -> Option<i32> {
+        match self {
+            Self::Native(code) => Some(*code),
+            Self::Failure(error) => error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<Self>().and_then(Self::native_status_code)),
+            Self::InvalidInput(_) | Self::Library(_) => None,
+        }
+    }
+
+    /// True if this error carries a sticky CUDA context fault (`700, 709, 710, 714-719`)
+    /// that poisons the owning CUDA context (requiring worker exit on Spark or quarantine on RTX).
+    pub fn is_sticky_cuda_fault(&self) -> bool {
+        self.native_status_code()
+            .is_some_and(crate::memory_ledger::fault::is_sticky_cuda_code)
+    }
 }
 
 impl fmt::Display for TtsError {

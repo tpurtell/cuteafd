@@ -1635,11 +1635,8 @@ release_validate_sidecar_tts_values() {
   [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
     release_die "SIDECAR_TTS_REVISION must be empty or a 40..64 lowercase hex revision"
   if [[ -n "$gpu_sel" ]]; then
-    if [[ "$gpu_sel" == spark* ]]; then
-      release_die "SIDECAR_TTS_GPU=$gpu_sel is unsupported: Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
-    fi
-    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
-      release_die "SIDECAR_TTS_GPU must be auto, rtx, rtx:0 or rtx:1"
+    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?|spark(:[0-7])?)$ ]] ||
+      release_die "SIDECAR_TTS_GPU must be auto, rtx, rtx:0, rtx:1, spark, or spark:0..7"
   fi
   if [[ -n "$default_voice" ]]; then
     local lower_voice="${default_voice,,}"

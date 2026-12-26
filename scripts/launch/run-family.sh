@@ -732,10 +732,14 @@ spark_profile_wrapper_args=(${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]+"${RELEASE_
 shared_deployment_args() {
   readiness_args=(--require-ready)
   [[ -z "$wip_slot" ]] || readiness_args=()
-  local asr_spec
+  local asr_spec tts_spec
   asr_spec="$(get SIDECAR_ASR "")"
   if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
     readiness_args+=(--sidecar-asr-pool-tokens "$(get SIDECAR_ASR_POOL_TOKENS 8192)")
+  fi
+  tts_spec="$(get SIDECAR_TTS "")"
+  if [[ -n "$tts_spec" && "$tts_spec" != off ]]; then
+    readiness_args+=(--sidecar-tts)
   fi
 }
 
@@ -871,13 +875,14 @@ fi
 
 # Opt-in sidecars (`SIDECAR_LFM3`, `SIDECAR_ASR`, and/or `SIDECAR_TTS`; default off -> zero args, zero overhead).
 # Resolves snapshots, `SIDECAR_DEVICE` (`auto|rtx|spark|spark-idle`), and aliases, refuses
-# unsupported Spark placement (LFM3 Phase A -> PR 2c, TTS RTX-only) or self-sidecar on lfm3,
+# unsupported Spark placement (LFM3 Phase A -> PR 2c) or self-sidecar on lfm3,
 # and verifies Spark/RTX physical headroom alongside the primary deployment plan before any container starts.
 sidecar_api_args=()
 sidecar_mount_args=()
 sidecar_auth_mount_args=()
 sidecar_summary=""
 sidecar_tts_summary=""
+sidecar_spark_plan_hash=""
 sidecar_spark_asr_rank=""
 sidecar_spark_asr_port=""
 sidecar_spark_asr_lane=""
@@ -890,38 +895,64 @@ sidecar_spark_asr_pool=""
 sidecar_spark_asr_max_new=""
 sidecar_spark_asr_sidecar_only=0
 sidecar_spark_asr_dedicated=0
-sidecar_spark_asr_auth_file=""
-sidecar_spark_asr_auth_dir=""
-sidecar_spark_asr_remote_auth_dir=""
-sidecar_spark_asr_remote_auth_file=""
-sidecar_spark_asr_remote_auth_token=""
+sidecar_spark_tts_rank=""
+sidecar_spark_tts_port=""
+sidecar_spark_tts_lane=""
+sidecar_spark_tts_host=""
+sidecar_spark_tts_plan_hash=""
+sidecar_spark_tts_snapshot=""
+sidecar_spark_tts_snapshot_rel=""
+sidecar_spark_tts_model_id=""
+sidecar_spark_tts_rev=""
+sidecar_spark_tts_default_voice=""
+sidecar_spark_tts_sidecar_only=0
+sidecar_spark_tts_dedicated=0
+sidecar_spark_auth_file=""
+sidecar_spark_auth_dir=""
+sidecar_spark_remote_auth_dir=""
+sidecar_spark_remote_auth_file=""
+sidecar_spark_remote_auth_token=""
+sidecar_spark_auth_hosts=()
 
 shared_sidecar_cleanup_auth_files() {
-  local local_dir="${sidecar_spark_asr_auth_dir:-}"
-  local remote_dir="${sidecar_spark_asr_remote_auth_dir:-}"
-  local remote_token="${sidecar_spark_asr_remote_auth_token:-}"
-  local host="${sidecar_spark_asr_host:-}"
-  sidecar_spark_asr_auth_dir=""
-  sidecar_spark_asr_auth_file=""
-  sidecar_spark_asr_remote_auth_dir=""
-  sidecar_spark_asr_remote_auth_file=""
-  sidecar_spark_asr_remote_auth_token=""
+  local local_dir="${sidecar_spark_auth_dir:-}"
+  local remote_dir="${sidecar_spark_remote_auth_dir:-}"
+  local remote_token="${sidecar_spark_remote_auth_token:-}"
+  local -a hosts=("${sidecar_spark_auth_hosts[@]+"${sidecar_spark_auth_hosts[@]}"}")
+  sidecar_spark_auth_dir=""
+  sidecar_spark_auth_file=""
+  sidecar_spark_remote_auth_dir=""
+  sidecar_spark_remote_auth_file=""
+  sidecar_spark_remote_auth_token=""
+  sidecar_spark_auth_hosts=()
   if [[ -n "$local_dir" && "$local_dir" =~ /cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
     rm -rf -- "$local_dir" 2>/dev/null || true
   fi
-  if [[ -n "$remote_dir" && -n "$host" && "$remote_dir" =~ ^/tmp/cuteafd-sidecar-auth-[0-9a-f]{32}$ && "$remote_token" =~ ^[0-9a-f]{32}$ ]]; then
-    local rm_cmd="if [ -f '$remote_dir/owner.token' ] && [ \"\$(cat '$remote_dir/owner.token' 2>/dev/null)\" = '$remote_token' ]; then rm -rf -- '$remote_dir'; fi"
-    if declare -F release_ssh >/dev/null 2>&1; then
-      release_ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
-    else
-      ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
-    fi
+  if [[ -n "$remote_dir" && "$remote_dir" =~ ^/tmp/cuteafd-sidecar-auth-[0-9a-f]{32}$ && "$remote_token" =~ ^[0-9a-f]{32}$ ]]; then
+    local host rm_cmd
+    rm_cmd="if [ -f '$remote_dir/owner.token' ] && [ \"\$(cat '$remote_dir/owner.token' 2>/dev/null)\" = '$remote_token' ]; then rm -rf -- '$remote_dir'; fi"
+    for host in "${hosts[@]+"${hosts[@]}"}"; do
+      [[ -n "$host" ]] || continue
+      if declare -F release_ssh >/dev/null 2>&1; then
+        release_ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
+      else
+        ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
+      fi
+    done
   fi
 }
 
 shared_sidecar_prepare_auth_file() {
-  [[ -n "$sidecar_spark_asr_rank" ]] || return 0
-  local host="$sidecar_spark_asr_host"
+  [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]] || return 0
+  local -a unique_hosts=()
+  local h
+  for h in "$sidecar_spark_asr_host" "$sidecar_spark_tts_host"; do
+    [[ -n "$h" ]] || continue
+    if [[ " ${unique_hosts[*]-} " != *" $h "* ]]; then
+      unique_hosts+=("$h")
+    fi
+  done
+  ((${#unique_hosts[@]} > 0)) || return 0
   local auth_root="${TMPDIR:-/tmp}"
   auth_root="${auth_root%/}"
   [[ -n "$auth_root" ]] || auth_root="/tmp"
@@ -934,33 +965,37 @@ shared_sidecar_prepare_auth_file() {
   (umask 077 && mkdir -m 0700 "$candidate_local_dir") ||
     release_die "failed creating private sidecar auth directory $candidate_local_dir"
   # Record local auth dir only AFTER `mkdir` succeeds so traps never remove pre-existing paths.
-  sidecar_spark_asr_auth_dir="$candidate_local_dir"
-  sidecar_spark_asr_auth_file="$sidecar_spark_asr_auth_dir/auth.key"
+  sidecar_spark_auth_dir="$candidate_local_dir"
+  sidecar_spark_auth_file="$sidecar_spark_auth_dir/auth.key"
   (
     umask 077
-    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$sidecar_spark_asr_auth_file"
-    chmod 0600 "$sidecar_spark_asr_auth_file"
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$sidecar_spark_auth_file"
+    chmod 0600 "$sidecar_spark_auth_file"
   )
-  sidecar_auth_mount_args=(-v "$sidecar_spark_asr_auth_file:/run/cuteafd/sidecar/auth.key:ro")
+  sidecar_auth_mount_args=(-v "$sidecar_spark_auth_file:/run/cuteafd/sidecar/auth.key:ro")
   local remote_dir="/tmp/cuteafd-sidecar-auth-${launch_id}"
   local remote_file="$remote_dir/auth.key"
   # Record remote_dir + per-launch owner_token BEFORE SSH staging so ambiguous SSH failures
   # still trigger ownership-verified rollback (deleting ONLY if `owner.token` matches this launch,
   # never touching any pre-existing directory where `mkdir` failed).
-  sidecar_spark_asr_remote_auth_dir="$remote_dir"
-  sidecar_spark_asr_remote_auth_file="$remote_file"
-  sidecar_spark_asr_remote_auth_token="$owner_token"
+  sidecar_spark_remote_auth_dir="$remote_dir"
+  sidecar_spark_remote_auth_file="$remote_file"
+  sidecar_spark_remote_auth_token="$owner_token"
+  sidecar_spark_auth_hosts=()
   # Stage the 32-byte secret into a private per-launch 0700 directory over SSH stdin
   # (never in remote argv or logs, atomic `mkdir` refuses pre-existing paths/symlinks,
   # and `owner.token` binds ownership strictly to this launch).
   local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && { printf '%s\n' '$owner_token' > '$remote_dir/owner.token' && chmod 0600 '$remote_dir/owner.token' && install -m 0600 /dev/stdin '$remote_file' || { rm -rf -- '$remote_dir'; exit 1; }; }"
-  if declare -F release_ssh >/dev/null 2>&1; then
-    release_ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
-      release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
-  else
-    ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
-      release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
-  fi
+  for h in "${unique_hosts[@]}"; do
+    sidecar_spark_auth_hosts+=("$h")
+    if declare -F release_ssh >/dev/null 2>&1; then
+      release_ssh "$h" "$stage_cmd" <"$sidecar_spark_auth_file" ||
+        release_die "$h: failed staging 0600 CAFDSC03 sidecar auth secret"
+    else
+      ssh "$h" "$stage_cmd" <"$sidecar_spark_auth_file" ||
+        release_die "$h: failed staging 0600 CAFDSC03 sidecar auth secret"
+    fi
+  done
 }
 
 shared_sidecar_args() {
@@ -972,6 +1007,7 @@ shared_sidecar_args() {
   sidecar_auth_mount_args=()
   sidecar_summary=""
   sidecar_tts_summary=""
+  sidecar_spark_plan_hash=""
   sidecar_spark_asr_rank=""
   sidecar_spark_asr_port=""
   sidecar_spark_asr_lane=""
@@ -984,11 +1020,24 @@ shared_sidecar_args() {
   sidecar_spark_asr_max_new=""
   sidecar_spark_asr_sidecar_only=0
   sidecar_spark_asr_dedicated=0
-  sidecar_spark_asr_auth_file=""
-  sidecar_spark_asr_auth_dir=""
-  sidecar_spark_asr_remote_auth_dir=""
-  sidecar_spark_asr_remote_auth_file=""
-  sidecar_spark_asr_remote_auth_token=""
+  sidecar_spark_tts_rank=""
+  sidecar_spark_tts_port=""
+  sidecar_spark_tts_lane=""
+  sidecar_spark_tts_host=""
+  sidecar_spark_tts_plan_hash=""
+  sidecar_spark_tts_snapshot=""
+  sidecar_spark_tts_snapshot_rel=""
+  sidecar_spark_tts_model_id=""
+  sidecar_spark_tts_rev=""
+  sidecar_spark_tts_default_voice=""
+  sidecar_spark_tts_sidecar_only=0
+  sidecar_spark_tts_dedicated=0
+  sidecar_spark_auth_file=""
+  sidecar_spark_auth_dir=""
+  sidecar_spark_remote_auth_dir=""
+  sidecar_spark_remote_auth_file=""
+  sidecar_spark_remote_auth_token=""
+  sidecar_spark_auth_hosts=()
 
   local sidecar_device
   sidecar_device="$(get SIDECAR_DEVICE auto)"
@@ -1140,7 +1189,7 @@ shared_sidecar_args() {
 
   local tts_enabled=0 tts_pinned=0
   local tts_gpu_sel="" tts_rev="" tts_default_voice="" tts_aliases=""
-  local tts_model_id="" tts_snapshot=""
+  local tts_model_id="" tts_snapshot="" tts_snapshot_rel="" tts_is_local_path=0
   local tts_spec
   tts_spec="$(get SIDECAR_TTS "")"
   if [[ -n "$tts_spec" && "$tts_spec" != off ]]; then
@@ -1162,7 +1211,7 @@ shared_sidecar_args() {
       tts_snapshot="$(release_resolve_bounded "$tts_spec")" || exit 2
       [[ -d "$tts_snapshot" ]] || release_die "SIDECAR_TTS local snapshot directory not found: $tts_spec"
       tts_model_id="$default_tts_id"
-      sidecar_mount_args+=(-v "$tts_snapshot:$tts_snapshot:ro")
+      tts_is_local_path=1
     elif [[ "$tts_spec" == */* && "$tts_spec" != *[[:space:]]* ]]; then
       tts_model_id="$tts_spec"
       if [[ -z "$tts_rev" && "$tts_model_id" == "$default_tts_id" ]]; then
@@ -1179,10 +1228,10 @@ shared_sidecar_args() {
       fi
       [[ "$tts_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
         release_die "resolved SIDECAR_TTS_REVISION is not 40..64 lowercase hex: $tts_rev"
-      local tts_rel="hub/models--${tts_model_id//\//--}/snapshots/$tts_rev"
-      tts_snapshot="$(release_resolve_bounded "$hf_home/$tts_rel")" || exit 2
+      tts_snapshot_rel="hub/models--${tts_model_id//\//--}/snapshots/$tts_rev"
+      tts_snapshot="$(release_resolve_bounded "$hf_home/$tts_snapshot_rel")" || exit 2
       [[ -d "$tts_snapshot" ]] ||
-        release_die "SIDECAR_TTS snapshot is missing: $tts_model_id@$tts_rev ($hf_home/$tts_rel)"
+        release_die "SIDECAR_TTS snapshot is missing: $tts_model_id@$tts_rev ($hf_home/$tts_snapshot_rel)"
     fi
     [[ "$tts_gpu_sel" == rtx:* ]] && tts_pinned=1
   fi
@@ -1203,24 +1252,26 @@ shared_sidecar_args() {
   fi
 
   # --- Phase 2: Admit explicitly pinned (`spark*` / `rtx:<idx>`) sidecars BEFORE `auto`/`rtx` ---
-  # Ensures e.g. SIDECAR_LFM3_GPU=auto + SIDECAR_ASR_GPU=rtx:0 on a 2-GPU host
-  # places ASR on rank 0 first and lets LFM3 auto-select rank 1 cleanly, and lets
-  # Spark-placed ASR take 0 B RTX VRAM before LFM3/TTS compute coordinator headroom.
+  # Follows `plan/sidecar.rs` RFC §3.2 order: explicit Spark pins (largest first: TTS -> ASR),
+  # explicit RTX pins (LFM3 -> TTS -> ASR), then unpinned (TTS -> LFM3 -> ASR) so Spark-hosted
+  # sidecars claim idle/shared Sparks with 0 B RTX delta and spread cleanly before co-hosting.
   local -a admit_order=()
+  if ((tts_enabled)) && [[ "$tts_gpu_sel" == spark* ]]; then admit_order+=(tts); fi
   if ((asr_enabled)) && [[ "$asr_gpu" == spark* ]]; then admit_order+=(asr); fi
   ((lfm3_enabled && lfm3_pinned)) && admit_order+=(lfm3)
-  ((asr_enabled && asr_pinned)) && admit_order+=(asr)
   ((tts_enabled && tts_pinned)) && admit_order+=(tts)
+  ((asr_enabled && asr_pinned)) && admit_order+=(asr)
+  if ((tts_enabled)) && [[ "$tts_gpu_sel" != spark* && "$tts_gpu_sel" != rtx:* ]]; then admit_order+=(tts); fi
   ((lfm3_enabled && !lfm3_pinned)) && admit_order+=(lfm3)
   if ((asr_enabled)) && [[ "$asr_gpu" != spark* && "$asr_gpu" != rtx:* ]]; then admit_order+=(asr); fi
-  ((tts_enabled && !tts_pinned)) && admit_order+=(tts)
 
   local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib="" lfm3_slot_mib="" lfm3_lend_mib=""
   local asr_placement="" asr_device="" asr_est_mib="" asr_rem_mib=""
   local asr_admit_json=""
-  local tts_device="" tts_est_mib="" tts_rem_mib=""
+  local tts_placement="" tts_device="" tts_est_mib="" tts_rem_mib=""
+  local tts_admit_json="" tts_owner_bytes=""
   local -A rem_mib_by_device=()
-  local -a non_lfm3_reserved_args=()
+  local -a non_lfm3_reserved_args=() reserved_spark_args=()
   local kind
   for kind in "${admit_order[@]}"; do
     if [[ "$kind" == lfm3 ]]; then
@@ -1268,10 +1319,16 @@ shared_sidecar_args() {
         --configured-sparks "$configured_sparks" \
         --pool-tokens "$asr_pool" \
         ${spark_sample_args[@]+"${spark_sample_args[@]}"} \
+        ${reserved_spark_args[@]+"${reserved_spark_args[@]}"} \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       asr_placement="$(jq -er '.placement // "rtx"' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
-      if [[ "$asr_placement" != spark ]]; then
+      if [[ "$asr_placement" == spark ]]; then
+        local _asr_sr _asr_sb
+        _asr_sr="$(jq -er '.spark_rank' <<<"$asr_admit_json")"
+        _asr_sb="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
+        reserved_spark_args+=(--reserved-spark-rank "${_asr_sr}:${_asr_sb}:1")
+      else
         local asr_est_bytes
         asr_device="$(jq -er '.logical_device' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
         asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
@@ -1282,21 +1339,46 @@ shared_sidecar_args() {
         rem_mib_by_device["$asr_device"]="$asr_rem_mib"
       fi
     else
-      local tts_admit_json tts_est_bytes tts_owner_bytes
+      local -a tts_spark_sample_args=()
+      if ((${dry_run_total_capacity:-0} == 0 && configured_sparks > 0)) && [[ "$tts_gpu_sel" != rtx* && "$sidecar_device" != rtx ]]; then
+        if [[ -z "$spark_samples" && "${dry_run:-0}" == 0 ]]; then
+          local -a _tts_sample_hosts=()
+          local _tsr _tsh
+          for ((_tsr = 0; _tsr < configured_sparks; _tsr++)); do
+            _tsh="$(get "SPARK_${_tsr}_HOST" "")"
+            [[ -n "$_tsh" ]] || release_die "missing SPARK_${_tsr}_HOST for configured Spark rank ${_tsr} (configured_sparks=${configured_sparks}); cannot probe live Spark headroom for SIDECAR_TTS"
+            _tts_sample_hosts+=("$_tsh")
+          done
+          spark_samples="$(release_spark_memory_samples "${_tts_sample_hosts[@]}")" || exit 1
+        fi
+        [[ -z "$spark_samples" ]] || tts_spark_sample_args=(--spark-memory-samples "$spark_samples")
+      fi
       tts_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
         --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
         --sidecar-device "$sidecar_device" --gpu "$tts_gpu_sel" \
+        --configured-sparks "$configured_sparks" \
+        ${tts_spark_sample_args[@]+"${tts_spark_sample_args[@]}"} \
+        ${reserved_spark_args[@]+"${reserved_spark_args[@]}"} \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
-      tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
-      tts_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
-      tts_owner_bytes="$(jq -ce '.owner_bytes | select((add) == $total)' --argjson total "$tts_est_bytes" <<<"$tts_admit_json")" ||
-        release_die "TTS owner charges do not match admission"
-      tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
-      tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
-      reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
-      non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
-      rem_mib_by_device["$tts_device"]="$tts_rem_mib"
+      tts_placement="$(jq -er '.placement // "rtx"' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
+      if [[ "$tts_placement" == spark ]]; then
+        local _tts_sr _tts_sb
+        _tts_sr="$(jq -er '.spark_rank' <<<"$tts_admit_json")"
+        _tts_sb="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
+        reserved_spark_args+=(--reserved-spark-rank "${_tts_sr}:${_tts_sb}:1")
+      else
+        local tts_est_bytes
+        tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
+        tts_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
+        tts_owner_bytes="$(jq -ce '.owner_bytes | select((add) == $total)' --argjson total "$tts_est_bytes" <<<"$tts_admit_json")" ||
+          release_die "TTS owner charges do not match admission"
+        tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
+        tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
+        reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
+        non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
+        rem_mib_by_device["$tts_device"]="$tts_rem_mib"
+      fi
     fi
   done
 
@@ -1323,7 +1405,7 @@ shared_sidecar_args() {
   # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
   # In-process coordinator RTX Qwen3-ASR supports single-GPU (1xRTX) and 2-card TP2 (2xRTX)
   # primary launches via shared GpuTurn fairness (>2 coordinator RTX GPUs fail closed);
-  # Spark-hosted remote ASR runs over TCP CAFDSC03 without touching coordinator RTX contexts.
+  # Spark-hosted remote ASR/TTS run over TCP CAFDSC03 without touching coordinator RTX contexts.
   local -a primary_gpu_uuids=()
   if [[ -n "$gpu_uuids_csv" ]]; then
     IFS=',' read -r -a primary_gpu_uuids <<<"$gpu_uuids_csv"
@@ -1343,41 +1425,74 @@ shared_sidecar_args() {
     [[ -z "$lfm3_aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$lfm3_aliases")
   fi
 
+  # Resolve Spark sidecar endpoints and compute one canonical `sidecar_spark_plan_hash`
+  # matching `plan/sidecar.rs::compute_sidecar_plan_hash` across all Spark-hosted sidecars.
+  local sidecar_port_offset=3
+  [[ "$primary_family" != deepseek_v41 ]] || sidecar_port_offset=103
+  local spark_sidecar_port=$((expert_port_base + sidecar_port_offset))
+
+  local asr_rank="" asr_est_bytes="" asr_deduction_bytes="" asr_native_bytes="" asr_blas_bytes="" asr_reason=""
+  local asr_sidecar_only_flag=0 asr_dedicated_flag=0 asr_lane="" asr_host="" asr_port=""
+  if ((asr_enabled)) && [[ "$asr_placement" == spark ]]; then
+    asr_rank="$(jq -er '.spark_rank' <<<"$asr_admit_json")"
+    asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
+    asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
+    asr_deduction_bytes="$(jq -er '.deduction_bytes' <<<"$asr_admit_json")"
+    asr_native_bytes="$(jq -er '.native_ledger_bytes' <<<"$asr_admit_json")"
+    asr_blas_bytes="$(jq -er '.blas_bytes' <<<"$asr_admit_json")"
+    asr_reason="$(jq -er '.reason' <<<"$asr_admit_json")"
+    asr_sidecar_only_flag="$(jq -r 'if .sidecar_only then 1 else 0 end' <<<"$asr_admit_json")"
+    asr_dedicated_flag="$(jq -r 'if .truly_dedicated then 1 else 0 end' <<<"$asr_admit_json")"
+    asr_host="$(get "SPARK_${asr_rank}_HOST" "")"
+    asr_lane="$(get "SPARK_${asr_rank}_LANE_A" "")"
+    [[ -n "$asr_host" && -n "$asr_lane" ]] ||
+      release_die "Spark ASR rank $asr_rank has no configured SPARK_${asr_rank}_HOST / SPARK_${asr_rank}_LANE_A"
+    asr_port="$spark_sidecar_port"
+  fi
+
+  local tts_rank="" tts_spark_est_bytes="" tts_deduction_bytes="" tts_native_bytes="" tts_blas_bytes="" tts_reason=""
+  local tts_sidecar_only_flag=0 tts_dedicated_flag=0 tts_lane="" tts_host="" tts_port=""
+  if ((tts_enabled)) && [[ "$tts_placement" == spark ]]; then
+    tts_rank="$(jq -er '.spark_rank' <<<"$tts_admit_json")"
+    tts_spark_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
+    tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
+    tts_deduction_bytes="$(jq -er '.deduction_bytes' <<<"$tts_admit_json")"
+    tts_native_bytes="$(jq -er '.native_ledger_bytes' <<<"$tts_admit_json")"
+    tts_blas_bytes="$(jq -er '.blas_bytes' <<<"$tts_admit_json")"
+    tts_reason="$(jq -er '.reason' <<<"$tts_admit_json")"
+    tts_sidecar_only_flag="$(jq -r 'if .sidecar_only then 1 else 0 end' <<<"$tts_admit_json")"
+    tts_dedicated_flag="$(jq -r 'if .truly_dedicated then 1 else 0 end' <<<"$tts_admit_json")"
+    tts_host="$(get "SPARK_${tts_rank}_HOST" "")"
+    tts_lane="$(get "SPARK_${tts_rank}_LANE_A" "")"
+    [[ -n "$tts_host" && -n "$tts_lane" ]] ||
+      release_die "Spark TTS rank $tts_rank has no configured SPARK_${tts_rank}_HOST / SPARK_${tts_rank}_LANE_A"
+    tts_port="$spark_sidecar_port"
+  fi
+
+  if [[ -n "$asr_rank" || -n "$tts_rank" ]]; then
+    local -a plan_hash_rows=()
+    if [[ -n "$tts_rank" ]]; then
+      plan_hash_rows+=("$(printf '%04d 0 %06d qwen3-tts|%s|rank=%s|port=%s|pool=0|max_new=0|native=%s|total=%s' \
+        "$tts_rank" "$tts_port" "$tts_model_id" "$tts_rank" "$tts_port" "$tts_native_bytes" "$tts_spark_est_bytes")")
+    fi
+    if [[ -n "$asr_rank" ]]; then
+      plan_hash_rows+=("$(printf '%04d 2 %06d qwen3-asr|%s|rank=%s|port=%s|pool=%s|max_new=%s|native=%s|total=%s' \
+        "$asr_rank" "$asr_port" "$asr_model_id" "$asr_rank" "$asr_port" "$asr_pool" "$asr_max_new" "$asr_native_bytes" "$asr_est_bytes")")
+    fi
+    sidecar_spark_plan_hash="$({
+      printf 'cuteafd-sidecar-plan-v1\n'
+      printf '%s\n' "${plan_hash_rows[@]}" | LC_ALL=C sort | sed 's/^[^ ]* [^ ]* [^ ]* //'
+    } | sha256sum | awk '{print $1}')"
+  fi
+
   local asr_spark_summary=""
   if ((asr_enabled)); then
     if [[ "$asr_placement" == spark ]]; then
-      local asr_rank asr_est_bytes asr_deduction_bytes asr_native_bytes asr_blas_bytes asr_reason
-      local asr_sidecar_only_flag asr_dedicated_flag
-      asr_rank="$(jq -er '.spark_rank' <<<"$asr_admit_json")"
-      asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
-      asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
-      asr_deduction_bytes="$(jq -er '.deduction_bytes' <<<"$asr_admit_json")"
-      asr_native_bytes="$(jq -er '.native_ledger_bytes' <<<"$asr_admit_json")"
-      asr_blas_bytes="$(jq -er '.blas_bytes' <<<"$asr_admit_json")"
-      asr_reason="$(jq -er '.reason' <<<"$asr_admit_json")"
-      asr_sidecar_only_flag="$(jq -r 'if .sidecar_only then 1 else 0 end' <<<"$asr_admit_json")"
-      asr_dedicated_flag="$(jq -r 'if .truly_dedicated then 1 else 0 end' <<<"$asr_admit_json")"
-
-      local asr_lane asr_host asr_port
-      asr_host="$(get "SPARK_${asr_rank}_HOST" "")"
-      asr_lane="$(get "SPARK_${asr_rank}_LANE_A" "")"
-      [[ -n "$asr_host" && -n "$asr_lane" ]] ||
-        release_die "Spark ASR rank $asr_rank has no configured SPARK_${asr_rank}_HOST / SPARK_${asr_rank}_LANE_A"
-      if [[ "$primary_family" == deepseek_v41 ]]; then
-        asr_port=$((expert_port_base + 103))
-      else
-        asr_port=$((expert_port_base + 3))
-      fi
-      local asr_plan_hash
-      asr_plan_hash="$(printf 'cuteafd-sidecar-plan-v1\nqwen3-asr|%s|rank=%s|port=%s|pool=%s|max_new=%s|native=%s|total=%s\n' \
-        "$asr_model_id" "$asr_rank" "$asr_port" "$asr_pool" "$asr_max_new" "$asr_native_bytes" "$asr_est_bytes" \
-        | sha256sum | awk '{print $1}')"
-
       sidecar_spark_asr_rank="$asr_rank"
       sidecar_spark_asr_port="$asr_port"
       sidecar_spark_asr_lane="$asr_lane"
       sidecar_spark_asr_host="$asr_host"
-      sidecar_spark_asr_plan_hash="$asr_plan_hash"
+      sidecar_spark_asr_plan_hash="$sidecar_spark_plan_hash"
       sidecar_spark_asr_snapshot="$asr_snapshot"
       sidecar_spark_asr_snapshot_rel="$asr_snapshot_rel"
       sidecar_spark_asr_model_id="$asr_model_id"
@@ -1389,7 +1504,7 @@ shared_sidecar_args() {
       sidecar_api_args+=(
         --sidecar-asr-peer "${asr_lane}:${asr_port}"
         --sidecar-asr-auth-file /run/cuteafd/sidecar/auth.key
-        --sidecar-asr-plan-hash "$asr_plan_hash"
+        --sidecar-asr-plan-hash "$sidecar_spark_plan_hash"
         --sidecar-asr-spark-rank "$asr_rank"
         --sidecar-asr-model-id "$asr_model_id"
         --sidecar-asr-pool-tokens "$asr_pool"
@@ -1416,15 +1531,48 @@ shared_sidecar_args() {
   fi
 
   if ((tts_enabled)); then
-    sidecar_api_args+=(
-      --sidecar-tts-snapshot "$tts_snapshot"
-      --sidecar-tts-model-id "$tts_model_id"
-      --sidecar-tts-device "$tts_device"
-      --sidecar-tts-owner-bytes "$tts_owner_bytes"
-      --sidecar-tts-default-voice "$tts_default_voice"
-    )
-    [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
-    sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
+    if [[ "$tts_placement" == spark ]]; then
+      sidecar_spark_tts_rank="$tts_rank"
+      sidecar_spark_tts_port="$tts_port"
+      sidecar_spark_tts_lane="$tts_lane"
+      sidecar_spark_tts_host="$tts_host"
+      sidecar_spark_tts_plan_hash="$sidecar_spark_plan_hash"
+      sidecar_spark_tts_snapshot="$tts_snapshot"
+      sidecar_spark_tts_snapshot_rel="$tts_snapshot_rel"
+      sidecar_spark_tts_model_id="$tts_model_id"
+      sidecar_spark_tts_rev="$tts_rev"
+      sidecar_spark_tts_default_voice="$tts_default_voice"
+      sidecar_spark_tts_sidecar_only="$tts_sidecar_only_flag"
+      sidecar_spark_tts_dedicated="$tts_dedicated_flag"
+
+      sidecar_api_args+=(
+        --sidecar-tts-peer "${tts_lane}:${tts_port}"
+        --sidecar-tts-auth-file /run/cuteafd/sidecar/auth.key
+        --sidecar-tts-plan-hash "$sidecar_spark_plan_hash"
+        --sidecar-tts-spark-rank "$tts_rank"
+        --sidecar-tts-model-id "$tts_model_id"
+        --sidecar-tts-default-voice "$tts_default_voice"
+        --sidecar-tts-deduction-bytes "$tts_deduction_bytes"
+        --sidecar-tts-native-ledger-bytes "$tts_native_bytes"
+        --sidecar-tts-blas-bytes "$tts_blas_bytes"
+        --sidecar-tts-placement-reason "$tts_reason"
+      )
+      [[ -z "$tts_rev" ]] || sidecar_api_args+=(--sidecar-tts-revision "$tts_rev")
+      ((tts_dedicated_flag == 0)) || sidecar_api_args+=(--sidecar-tts-dedicated)
+      [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
+      sidecar_tts_summary="$tts_model_id on Spark rank $tts_rank ($tts_host, ${tts_lane}:${tts_port}, default_voice=$tts_default_voice, ~${tts_est_mib} MiB SM121, 0 B RTX KV delta)"
+    else
+      ((tts_is_local_path == 0)) || sidecar_mount_args+=(-v "$tts_snapshot:$tts_snapshot:ro")
+      sidecar_api_args+=(
+        --sidecar-tts-snapshot "$tts_snapshot"
+        --sidecar-tts-model-id "$tts_model_id"
+        --sidecar-tts-device "$tts_device"
+        --sidecar-tts-owner-bytes "$tts_owner_bytes"
+        --sidecar-tts-default-voice "$tts_default_voice"
+      )
+      [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
+      sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
+    fi
   fi
 
   if [[ "$elastic_vmm" == on ]]; then
@@ -1509,7 +1657,21 @@ shared_module_loading_args() {
       fi
     fi
   fi
-  [[ -n "$tts_spec" && "$tts_spec" != off ]] && sidecar_active=1
+  if [[ -n "$tts_spec" && "$tts_spec" != off ]]; then
+    if [[ "$phase" == resolved ]]; then
+      [[ -n "$sidecar_spark_tts_rank" ]] || sidecar_active=1
+    else
+      local tts_gpu_hint sidecar_dev_hint_tts
+      tts_gpu_hint="$(get SIDECAR_TTS_GPU auto)"
+      sidecar_dev_hint_tts="$(get SIDECAR_DEVICE auto)"
+      # Only treat TTS as unambiguously in-process RTX during the early phase;
+      # defer ambiguous `auto` placement until `resolved` so idle Spark placement
+      # can still run with explicit `CUDA_MODULE_LOADING=LAZY` on the coordinator.
+      if [[ "$tts_gpu_hint" == rtx* ]] || [[ "$tts_gpu_hint" == auto && "$sidecar_dev_hint_tts" == rtx ]]; then
+        sidecar_active=1
+      fi
+    fi
+  fi
   [[ "$elastic_vmm" == on ]] && sidecar_active=1
   coordinator_module_loading_args=()
   case "$mode" in
@@ -2138,24 +2300,37 @@ shared_graph_census_args
 shared_thermal_args
 shared_sidecar_args deepseek_v41 "$count_plan" "$gpu_uuid_csv" "$SPARK_COUNT" "$EXPERT_PORT" "${spark_memory_samples:-}"
 v41_module_loading_args=(${coordinator_module_loading_args[@]+"${coordinator_module_loading_args[@]}"})
-if [[ -n "$sidecar_spark_asr_rank" ]]; then
-  if [[ " ${spark_worker_ranks[*]} " != *" $sidecar_spark_asr_rank "* ]]; then
-    spark_worker_ranks+=("$sidecar_spark_asr_rank")
-  fi
-  # Verify Qwen3-ASR native symbols on the assigned Spark before stopping any service (RFC §1).
-  v41_asr_check="$repo_root/scripts/launch/preflight-native-media.py"
-  v41_asr_host="${hosts[$sidecar_spark_asr_rank]}"
-  if [[ -n "$wip_slot" ]]; then
-    v41_asr_slot_path="slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"
-    printf -v v41_asr_cmd 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - "${root:-%s}/%s" WIP qwen3-asr' \
-      '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' \
-      "$wip_spark_container" "$(release_remote_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}" "$v41_asr_slot_path"
-  else
-    printf -v v41_asr_cmd '%q ' docker run --rm --network none -i --entrypoint python3 "$SPARK_EXPERT_DOCKER_INFERENCE" \
-      - /opt/cuteafd/lib/libcuteafd_native.so RELEASE qwen3-asr
-  fi
-  release_ssh -T -o ConnectTimeout=10 "$v41_asr_host" "$v41_asr_cmd" <"$v41_asr_check" ||
-    release_die "$v41_asr_host lacks Qwen3-ASR native runtime symbols (before startup)"
+if [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]]; then
+  v41_sc_check="$repo_root/scripts/launch/preflight-native-media.py"
+  v41_sc_ranks=()
+  for v41_sc_r in "$sidecar_spark_asr_rank" "$sidecar_spark_tts_rank"; do
+    [[ -n "$v41_sc_r" ]] || continue
+    if [[ " ${spark_worker_ranks[*]} " != *" $v41_sc_r "* ]]; then
+      spark_worker_ranks+=("$v41_sc_r")
+    fi
+    if [[ " ${v41_sc_ranks[*]-} " != *" $v41_sc_r "* ]]; then
+      v41_sc_ranks+=("$v41_sc_r")
+    fi
+  done
+  # Verify Spark sidecar native symbols on every assigned Spark before stopping any service (RFC §1).
+  for v41_sc_r in "${v41_sc_ranks[@]}"; do
+    v41_sc_caps=()
+    [[ "$v41_sc_r" != "$sidecar_spark_asr_rank" ]] || v41_sc_caps+=(qwen3-asr)
+    [[ "$v41_sc_r" != "$sidecar_spark_tts_rank" ]] || v41_sc_caps+=(qwen3-tts)
+    v41_sc_host="${hosts[$v41_sc_r]}"
+    if [[ -n "$wip_slot" ]]; then
+      v41_sc_slot_path="slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"
+      printf -v v41_sc_cap_args '%q ' WIP "${v41_sc_caps[@]}"
+      printf -v v41_sc_cmd 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - "${root:-%s}/%s" %s' \
+        '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' \
+        "$wip_spark_container" "$(release_remote_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}" "$v41_sc_slot_path" "$v41_sc_cap_args"
+    else
+      printf -v v41_sc_cmd '%q ' docker run --rm --network none -i --entrypoint python3 "$SPARK_EXPERT_DOCKER_INFERENCE" \
+        - /opt/cuteafd/lib/libcuteafd_native.so RELEASE "${v41_sc_caps[@]}"
+    fi
+    release_ssh -T -o ConnectTimeout=10 "$v41_sc_host" "$v41_sc_cmd" <"$v41_sc_check" ||
+      release_die "$v41_sc_host lacks Spark sidecar native runtime symbols (${v41_sc_caps[*]}) before startup"
+  done
 fi
 fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
@@ -2224,6 +2399,8 @@ for i in "${spark_worker_ranks[@]}"; do
   fi
   if [[ "$i" == "$sidecar_spark_asr_rank" ]]; then
     worker_ports+=("$sidecar_spark_asr_port")
+  elif [[ "$i" == "$sidecar_spark_tts_rank" ]]; then
+    worker_ports+=("$sidecar_spark_tts_port")
   fi
   for worker_port in ${worker_ports[@]+"${worker_ports[@]}"}; do
     release_ssh "${hosts[$i]}" \
@@ -2447,18 +2624,36 @@ for i in "${spark_worker_ranks[@]}"; do
   done
   remote_args+=("$worker_encoder_rank" "$encoder_port" "$encoder_hash" "$RELEASE_MODEL_REVISION")
   if release_spark_role_has_transport_worker "$count_plan" "$i"; then remote_args+=(1); else remote_args+=(0); fi
-  # Optional Spark-hosted Qwen3-ASR sidecar args (`--sidecar-args ...`)
-  if [[ "$i" == "$sidecar_spark_asr_rank" ]]; then
+  # Optional Spark-hosted Qwen3-ASR and/or Qwen3-TTS sidecar args (`--sidecar-args ...`)
+  if [[ "$i" == "$sidecar_spark_asr_rank" || "$i" == "$sidecar_spark_tts_rank" ]]; then
+    v41_sc_lane="${sidecar_spark_asr_lane:-$sidecar_spark_tts_lane}"
+    v41_sc_port="${sidecar_spark_asr_port:-$sidecar_spark_tts_port}"
+    if [[ "$i" == "$sidecar_spark_tts_rank" ]]; then
+      v41_sc_lane="$sidecar_spark_tts_lane"
+      v41_sc_port="$sidecar_spark_tts_port"
+    fi
+    v41_sc_only=1
+    ! release_spark_role_has_transport_worker "$count_plan" "$i" || v41_sc_only=0
     remote_args+=(--sidecar-args
-      "${sidecar_spark_asr_lane}:${sidecar_spark_asr_port}"
-      "$sidecar_spark_asr_remote_auth_file"
-      "$sidecar_spark_asr_plan_hash"
-      "$sidecar_spark_asr_snapshot"
-      "${sidecar_spark_asr_snapshot_rel:-__local__}"
-      "$sidecar_spark_asr_model_id"
-      "$sidecar_spark_asr_pool"
-      "$sidecar_spark_asr_max_new"
-      "$sidecar_spark_asr_sidecar_only")
+      "${v41_sc_lane}:${v41_sc_port}"
+      "$sidecar_spark_remote_auth_file"
+      "$sidecar_spark_plan_hash"
+      "$v41_sc_only")
+    if [[ "$i" == "$sidecar_spark_asr_rank" ]]; then
+      remote_args+=(--asr
+        "$sidecar_spark_asr_snapshot"
+        "${sidecar_spark_asr_snapshot_rel:-__local__}"
+        "$sidecar_spark_asr_model_id"
+        "$sidecar_spark_asr_pool"
+        "$sidecar_spark_asr_max_new")
+    fi
+    if [[ "$i" == "$sidecar_spark_tts_rank" ]]; then
+      remote_args+=(--tts
+        "$sidecar_spark_tts_snapshot"
+        "${sidecar_spark_tts_snapshot_rel:-__local__}"
+        "$sidecar_spark_tts_model_id"
+        "$sidecar_spark_tts_default_voice")
+    fi
   fi
   # Docker options for this worker follow a sentinel, after every positional argument:
   # PROFILE switches (absent unless set), the shared worker environment and a
@@ -2533,30 +2728,63 @@ sidecar_worker_args=() sidecar_worker_mounts=()
 for ((sc_at = 1; sc_at <= $#; sc_at++)); do
   if [[ "${!sc_at}" == --sidecar-args ]]; then
     sc_vals=("${@:sc_at+1}")
-    sc_listen="${sc_vals[0]}" sc_auth="${sc_vals[1]}" sc_hash="${sc_vals[2]}"
-    sc_snap="${sc_vals[3]}" sc_snap_rel="${sc_vals[4]}" sc_model="${sc_vals[5]}"
-    sc_pool="${sc_vals[6]}" sc_max_new="${sc_vals[7]}" sc_only="${sc_vals[8]}"
+    sc_listen="${sc_vals[0]}" sc_auth="${sc_vals[1]}" sc_hash="${sc_vals[2]}" sc_only="${sc_vals[3]}"
     append_unique_mount "$sc_auth:/run/cuteafd/sidecar/auth.key:ro"
-    if [[ "$sc_snap_rel" != __local__ ]]; then
-      release_hub_mounts "$namespace_root" "$CUTEAFD_SITE_HUB" "$hf_home" "$sc_snap_rel"
-      sc_worker_snap="$RELEASE_HUB_SNAPSHOT"
-      for ((m_idx = 0; m_idx + 1 < ${#RELEASE_HUB_MOUNTS[@]}; m_idx += 2)); do
-        append_unique_mount "${RELEASE_HUB_MOUNTS[m_idx+1]}"
-      done
-    else
-      sc_worker_snap="$sc_snap"
-      append_unique_mount "$sc_snap:$sc_snap:ro"
-    fi
     [[ "$sc_only" != 1 ]] || sidecar_worker_args+=(--sidecar-only)
     sidecar_worker_args+=(
       --sidecar-listen "$sc_listen"
       --sidecar-auth-file /run/cuteafd/sidecar/auth.key
       --sidecar-plan-hash "$sc_hash"
-      --sidecar-asr-snapshot "$sc_worker_snap"
-      --sidecar-asr-model-id "$sc_model"
-      --sidecar-asr-pool-tokens "$sc_pool"
-      --sidecar-asr-max-new-tokens "$sc_max_new"
     )
+    sc_idx=4
+    while ((sc_idx < ${#sc_vals[@]})); do
+      case "${sc_vals[sc_idx]}" in
+        --asr)
+          sc_snap="${sc_vals[sc_idx+1]}" sc_snap_rel="${sc_vals[sc_idx+2]}"
+          sc_model="${sc_vals[sc_idx+3]}" sc_pool="${sc_vals[sc_idx+4]}" sc_max_new="${sc_vals[sc_idx+5]}"
+          if [[ "$sc_snap_rel" != __local__ ]]; then
+            release_hub_mounts "$namespace_root" "$CUTEAFD_SITE_HUB" "$hf_home" "$sc_snap_rel"
+            sc_worker_snap="$RELEASE_HUB_SNAPSHOT"
+            for ((m_idx = 0; m_idx + 1 < ${#RELEASE_HUB_MOUNTS[@]}; m_idx += 2)); do
+              append_unique_mount "${RELEASE_HUB_MOUNTS[m_idx+1]}"
+            done
+          else
+            sc_worker_snap="$sc_snap"
+            append_unique_mount "$sc_snap:$sc_snap:ro"
+          fi
+          sidecar_worker_args+=(
+            --sidecar-asr-snapshot "$sc_worker_snap"
+            --sidecar-asr-model-id "$sc_model"
+            --sidecar-asr-pool-tokens "$sc_pool"
+            --sidecar-asr-max-new-tokens "$sc_max_new"
+          )
+          sc_idx=$((sc_idx + 6))
+          ;;
+        --tts)
+          sc_tts_snap="${sc_vals[sc_idx+1]}" sc_tts_rel="${sc_vals[sc_idx+2]}"
+          sc_tts_model="${sc_vals[sc_idx+3]}" sc_tts_voice="${sc_vals[sc_idx+4]}"
+          if [[ "$sc_tts_rel" != __local__ ]]; then
+            release_hub_mounts "$namespace_root" "$CUTEAFD_SITE_HUB" "$hf_home" "$sc_tts_rel"
+            sc_tts_worker_snap="$RELEASE_HUB_SNAPSHOT"
+            for ((m_idx = 0; m_idx + 1 < ${#RELEASE_HUB_MOUNTS[@]}; m_idx += 2)); do
+              append_unique_mount "${RELEASE_HUB_MOUNTS[m_idx+1]}"
+            done
+          else
+            sc_tts_worker_snap="$sc_tts_snap"
+            append_unique_mount "$sc_tts_snap:$sc_tts_snap:ro"
+          fi
+          sidecar_worker_args+=(
+            --sidecar-tts-snapshot "$sc_tts_worker_snap"
+            --sidecar-tts-model-id "$sc_tts_model"
+            --sidecar-tts-default-voice "$sc_tts_voice"
+          )
+          sc_idx=$((sc_idx + 5))
+          ;;
+        *)
+          release_die "unexpected token in --sidecar-args: ${sc_vals[sc_idx]}"
+          ;;
+      esac
+    done
     break
   fi
 done
@@ -2614,7 +2842,7 @@ release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index
 
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
-  if [[ "$i" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$count_plan" "$i"; then
+  if [[ "$i" == "$sidecar_spark_asr_rank" || "$i" == "$sidecar_spark_tts_rank" ]] && ! release_spark_role_has_transport_worker "$count_plan" "$i"; then
     ready_marker='sidecar-only worker ready'
   else
     ready_marker="$(release_spark_role_ready_marker "$count_plan" "$i")"
@@ -4969,6 +5197,9 @@ audio_encoder_hash=""
   if [[ -n "$sidecar_spark_asr_rank" ]] && [[ " ${spark_worker_ranks[*]} " != *" $sidecar_spark_asr_rank "* ]]; then
     spark_worker_ranks+=("$sidecar_spark_asr_rank")
   fi
+  if [[ -n "$sidecar_spark_tts_rank" ]] && [[ " ${spark_worker_ranks[*]} " != *" $sidecar_spark_tts_rank "* ]]; then
+    spark_worker_ranks+=("$sidecar_spark_tts_rank")
+  fi
   if ((spark_engram_world > 0)) && ! family_supports_engram_peers "$family"; then
     release_die "deployment plan requested Spark Remote Engram roles for $family, but its serve CLI does not accept --engram-peers in this build"
   fi
@@ -5278,6 +5509,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   media_capabilities "$([[ " ${encoder_ranks[*]} " == *" $rank "* ]] && echo true || echo false)" \
     "$([[ " ${audio_encoder_ranks[*]} " == *" $rank "* ]] && echo true || echo false)"
   [[ "$rank" != "$sidecar_spark_asr_rank" ]] || media_caps+=(qwen3-asr)
+  [[ "$rank" != "$sidecar_spark_tts_rank" ]] || media_caps+=(qwen3-tts)
   ((${#media_caps[@]})) || continue
   host="$(get "SPARK_${rank}_HOST")"
   if [[ -n "$wip_slot" ]]; then
@@ -5537,6 +5769,8 @@ if command -v ss >/dev/null 2>&1; then
     fi
     if [[ "$rank" == "$sidecar_spark_asr_rank" ]]; then
       worker_ports+=("$sidecar_spark_asr_port")
+    elif [[ "$rank" == "$sidecar_spark_tts_rank" ]]; then
+      worker_ports+=("$sidecar_spark_tts_port")
     fi
     for worker_port in ${worker_ports[@]+"${worker_ports[@]}"}; do
       ssh "$host" "! ss -ltn 'sport = :$worker_port' 2>/dev/null | tail -n +2 | grep -q ." ||
@@ -5606,16 +5840,34 @@ for rank in "${spark_worker_ranks[@]}"; do
       encoder_args+=" $audio_encoder_flag --audio-encoder-listen 0.0.0.0:$audio_encoder_port --audio-encoder-plan-hash $audio_encoder_hash --audio-encoder-revision $revision"
     fi
   done
-  if [[ "$rank" == "$sidecar_spark_asr_rank" ]]; then
+  if [[ "$rank" == "$sidecar_spark_asr_rank" || "$rank" == "$sidecar_spark_tts_rank" ]]; then
     local_sc_only=""
     release_spark_role_has_transport_worker "$deployment_json" "$rank" || local_sc_only="--sidecar-only"
-    sidecar_worker_prep="_append_unique_mount $(printf '%q' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro"); "
-    if [[ -n "$sidecar_spark_asr_snapshot_rel" ]]; then
-      sidecar_worker_prep+="release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$sidecar_spark_asr_snapshot_rel"); SIDECAR_ASR_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; for ((_mi=0; _mi+1<\${#RELEASE_HUB_MOUNTS[@]}; _mi+=2)); do _append_unique_mount \"\${RELEASE_HUB_MOUNTS[_mi+1]}\"; done; "
-      sidecar_worker_args="$local_sc_only --sidecar-listen ${sidecar_spark_asr_lane}:${sidecar_spark_asr_port} --sidecar-auth-file /run/cuteafd/sidecar/auth.key --sidecar-plan-hash $sidecar_spark_asr_plan_hash --sidecar-asr-snapshot \"\$SIDECAR_ASR_SNAP\" --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
-    else
-      sidecar_worker_prep+="_append_unique_mount $(printf '%q' "$sidecar_spark_asr_snapshot:$sidecar_spark_asr_snapshot:ro"); "
-      sidecar_worker_args="$local_sc_only --sidecar-listen ${sidecar_spark_asr_lane}:${sidecar_spark_asr_port} --sidecar-auth-file /run/cuteafd/sidecar/auth.key --sidecar-plan-hash $sidecar_spark_asr_plan_hash --sidecar-asr-snapshot $(printf '%q' "$sidecar_spark_asr_snapshot") --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
+    gen_sc_lane="$sidecar_spark_asr_lane"
+    gen_sc_port="$sidecar_spark_asr_port"
+    if [[ "$rank" == "$sidecar_spark_tts_rank" ]]; then
+      gen_sc_lane="$sidecar_spark_tts_lane"
+      gen_sc_port="$sidecar_spark_tts_port"
+    fi
+    sidecar_worker_prep="_append_unique_mount $(printf '%q' "$sidecar_spark_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro"); "
+    sidecar_worker_args="$local_sc_only --sidecar-listen ${gen_sc_lane}:${gen_sc_port} --sidecar-auth-file /run/cuteafd/sidecar/auth.key --sidecar-plan-hash $sidecar_spark_plan_hash"
+    if [[ "$rank" == "$sidecar_spark_asr_rank" ]]; then
+      if [[ -n "$sidecar_spark_asr_snapshot_rel" ]]; then
+        sidecar_worker_prep+="release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$sidecar_spark_asr_snapshot_rel"); SIDECAR_ASR_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; for ((_mi=0; _mi+1<\${#RELEASE_HUB_MOUNTS[@]}; _mi+=2)); do _append_unique_mount \"\${RELEASE_HUB_MOUNTS[_mi+1]}\"; done; "
+        sidecar_worker_args+=" --sidecar-asr-snapshot \"\$SIDECAR_ASR_SNAP\" --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
+      else
+        sidecar_worker_prep+="_append_unique_mount $(printf '%q' "$sidecar_spark_asr_snapshot:$sidecar_spark_asr_snapshot:ro"); "
+        sidecar_worker_args+=" --sidecar-asr-snapshot $(printf '%q' "$sidecar_spark_asr_snapshot") --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
+      fi
+    fi
+    if [[ "$rank" == "$sidecar_spark_tts_rank" ]]; then
+      if [[ -n "$sidecar_spark_tts_snapshot_rel" ]]; then
+        sidecar_worker_prep+="release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$sidecar_spark_tts_snapshot_rel"); SIDECAR_TTS_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; for ((_mi=0; _mi+1<\${#RELEASE_HUB_MOUNTS[@]}; _mi+=2)); do _append_unique_mount \"\${RELEASE_HUB_MOUNTS[_mi+1]}\"; done; "
+        sidecar_worker_args+=" --sidecar-tts-snapshot \"\$SIDECAR_TTS_SNAP\" --sidecar-tts-model-id $(printf '%q' "$sidecar_spark_tts_model_id") --sidecar-tts-default-voice $(printf '%q' "$sidecar_spark_tts_default_voice")"
+      else
+        sidecar_worker_prep+="_append_unique_mount $(printf '%q' "$sidecar_spark_tts_snapshot:$sidecar_spark_tts_snapshot:ro"); "
+        sidecar_worker_args+=" --sidecar-tts-snapshot $(printf '%q' "$sidecar_spark_tts_snapshot") --sidecar-tts-model-id $(printf '%q' "$sidecar_spark_tts_model_id") --sidecar-tts-default-voice $(printf '%q' "$sidecar_spark_tts_default_voice")"
+      fi
     fi
   fi
   release_profile_docker_args "$(get PROFILE)" "$(get PROFILE_DIR)" "$host" "$(get PROFILE_SPARK)"
@@ -5657,7 +5909,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"
   # A placement worker bootstraps after media admission and waits for the
   # coordinator solve before expert weights load.
-  if [[ "$rank" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
+  if [[ "$rank" == "$sidecar_spark_asr_rank" || "$rank" == "$sidecar_spark_tts_rank" ]] && ! release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
     ready_marker='sidecar-only worker ready'
   else
     ready_marker="$(release_spark_role_ready_marker "$deployment_json" "$rank")"

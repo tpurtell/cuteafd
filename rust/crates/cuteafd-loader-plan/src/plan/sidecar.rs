@@ -26,6 +26,9 @@ use cuteafd_ffi::qwen3_asr::{
     build_audio_spec, build_decoder_spec, expected_audio_ledger, expected_decoder_ledger,
     QWEN3_ASR_MAX_SAMPLES,
 };
+use cuteafd_ffi::tts::{
+    required_cpu as required_tts_cpu, TtsLedger, TtsSpec, QWEN3_TTS_WEIGHT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -70,14 +73,22 @@ pub const TTS_RPC_BUFFER_BYTES: u64 = 16 * 4_096 + 8_388_608;
 /// `64 * 64 KiB` queued prompts + `4 MiB` token stream staging = `8,388,608 B` (`8.00 MiB`).
 pub const LFM3_RPC_BUFFER_BYTES: u64 = 64 * 65_536 + 4_194_304;
 
+/// Measured GB10 SM121 Qwen3-TTS host/driver runtime residency loaded during Interval 1
+/// (151k-vocab Qwen2 BPE tokenizer + CUDA `/dev/zero` Shmem + kernel `SUnreclaim` slab;
+/// verified on live `cassowary` GB10 SM121 `--sidecar-only` `#36911`: observed Interval-1
+/// UMA drop `3,507,339,264 B` vs `3,519,170,352 B` planned post-context / `3,510,716,208 B`
+/// pre-RPC (`-3.22 MiB` residual, `other_bytes == 0`)).
+pub const TTS_SPARK_RUNTIME_HOST_BYTES: u64 = 203_751_424;
+
 /// Exact 256 B-aligned cuFFT workspace floor for offline Qwen3-ASR ledger sizing.
 /// Measured `cufftEstimateMany` -> `align256(0.max(256)) == 256 B` identically on both
 /// SM120 RTX (`asr1292-p2-r2-live-tp2`, `asr1292-p2-r3-live-glmf`) and SM121 GB10
 /// (`kakapo` `#36601`, `emu` `#36753`), yielding exact `2,604,170,240 B` at `pool_tokens=8192`.
 pub const ASR_OFFLINE_FFT_WORKSPACE_BYTES: u64 = 256;
 
-/// Exact measured native CUDA ledger for `Qwen3-TTS-12Hz-0.6B-CustomVoice` (PR 1 eager, `2.651 GiB`).
-pub const TTS_NATIVE_LEDGER_BYTES: u64 = 2_846_490_624;
+/// Exact measured native CUDA ledger for `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` (PR 1 eager,
+/// `2,268,872,960` weights + `474,284,032` KV + `102,811,648` workspace incl. 4 MiB cuBLAS = `2,845,968,640 B`).
+pub const TTS_NATIVE_LEDGER_BYTES: u64 = 2_845_968_640;
 
 /// Exact measured native CUDA ledger for `LFM3-1.7B-NVFP4` (`131K` FP8 KV, `2.792 GiB`).
 pub const LFM3_NATIVE_LEDGER_BYTES: u64 = 2_997_886_976;
@@ -268,6 +279,23 @@ pub fn qwen3_asr_native_ledger_bytes(pool_tokens: u32) -> Result<u64> {
         .context("Qwen3-ASR native ledger byte overflow")
 }
 
+/// Exact native CUDA ledger for `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` derived directly
+/// from `cuteafd_ffi::tts::required_cpu` (single Rust source of truth for RTX and Spark).
+pub fn qwen3_tts_native_ledger() -> Result<TtsLedger> {
+    let spec = TtsSpec {
+        weight_bytes: QWEN3_TTS_WEIGHT_BYTES,
+        ..TtsSpec::default()
+    };
+    required_tts_cpu(&spec).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Exact native CUDA ledger total bytes for `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`.
+pub fn qwen3_tts_native_ledger_bytes() -> Result<u64> {
+    qwen3_tts_native_ledger()?
+        .total_bytes()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// Exact SM121 physical memory breakdown for placing one sidecar on a Spark rank (RFC §2.2).
 /// Every byte belongs to a named, measured owner; zero arbitrary safety margins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,7 +352,15 @@ pub fn price_spark_sidecar(
         SidecarKind::Asr => SM121_CUBLASLT_INIT_BYTES
             .saturating_add(SM121_CUFFT_INIT_BYTES)
             .saturating_add(ASR_SPARK_RUNTIME_HOST_BYTES),
-        SidecarKind::Tts | SidecarKind::Lfm3 => 0,
+        SidecarKind::Tts => {
+            let blas_lt = if rank_has_blas {
+                0
+            } else {
+                SM121_CUBLASLT_INIT_BYTES
+            };
+            blas_lt.saturating_add(TTS_SPARK_RUNTIME_HOST_BYTES)
+        }
+        SidecarKind::Lfm3 => 0,
     };
     let rpc_buffer_bytes = kind.rpc_buffer_bytes();
     let process_resident_bytes = if rank_has_existing_worker {
@@ -1227,9 +1263,36 @@ mod tests {
         );
         assert_eq!(sidecar_only.post_context_bytes(), solo_existing.total_bytes);
 
+        let tts_ledger = qwen3_tts_native_ledger()?;
+        assert_eq!(tts_ledger.weights_bytes, 2_268_872_960);
+        assert_eq!(tts_ledger.kv_bytes, 474_284_032);
+        assert_eq!(tts_ledger.workspace_bytes, 102_811_648);
+        assert_eq!(tts_ledger.graphs_bytes, 0);
+        assert_eq!(tts_ledger.other_bytes, 0);
+        assert_eq!(qwen3_tts_native_ledger_bytes()?, TTS_NATIVE_LEDGER_BYTES);
+        assert_eq!(TTS_NATIVE_LEDGER_BYTES, 2_845_968_640);
+
         let tts_solo = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, false)?;
         assert_eq!(tts_solo.rpc_buffer_bytes, 8_454_144);
         assert_eq!(tts_solo.blas_init_bytes, SM121_CUBLAS_INIT_BYTES);
+        assert_eq!(
+            tts_solo.runtime_overhead_bytes,
+            SM121_CUBLASLT_INIT_BYTES + TTS_SPARK_RUNTIME_HOST_BYTES
+        );
+        let tts_shared = price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, true, true)?;
+        assert_eq!(tts_shared.blas_init_bytes, 0);
+        assert_eq!(tts_shared.runtime_overhead_bytes, TTS_SPARK_RUNTIME_HOST_BYTES);
+        assert_eq!(
+            tts_solo.total_bytes - tts_shared.total_bytes,
+            SM121_CUBLAS_INIT_BYTES + SM121_CUBLASLT_INIT_BYTES
+        );
+        let tts_sidecar_only =
+            price_spark_sidecar(SidecarKind::Tts, TTS_NATIVE_LEDGER_BYTES, false, false)?;
+        assert_eq!(
+            tts_sidecar_only.process_resident_bytes,
+            SPARK_WORKER_PROCESS_RESIDENT_BYTES
+        );
+        assert_eq!(tts_sidecar_only.post_context_bytes(), tts_solo.total_bytes);
 
         let lfm3_price = price_spark_sidecar(SidecarKind::Lfm3, LFM3_NATIVE_LEDGER_BYTES, true, false)?;
         assert_eq!(lfm3_price.blas_thread_bytes, 0);
