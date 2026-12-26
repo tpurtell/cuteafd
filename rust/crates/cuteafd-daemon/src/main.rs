@@ -2856,17 +2856,6 @@ async fn occupied_serve_address_precedes_model_setup() -> Result<()> {
 }
 
 async fn run(parsed: ParsedStartup) -> Result<()> {
-    // After generic family resolution, before sidecars, device setup or Spark push.
-    // Clap supplies the default too, whether the family parses String or SocketAddr.
-    let listener = if command_api_args(&parsed.command).is_some() {
-        let address = parsed.matches.subcommand()
-            .and_then(|(_, args)| args.get_raw("listen")?.next()?.to_str())
-            .context("missing serve listen address")?;
-        Some(shared::api::LoadingListener::bind(address).await?)
-    } else {
-        None
-    };
-    let loading = || listener.context("serve command missing its bound listener");
     let ParsedStartup {
         mut command,
         matches,
@@ -3005,6 +2994,18 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     shared::memory_report::register_inputs(&matches, &policy, weight_budget_gib);
     // A serve command's resolved options, for the server's benchmark reports.
     commands::bench::capture(&matches, memory, graph_floor.as_deref())?;
+    // After generic family resolution and synchronous CLI validation, before monitors,
+    // sidecars, device setup or Spark push. Clap supplies the default too, whether the
+    // family parses String or SocketAddr.
+    let listener = if command_api_args(&command).is_some() {
+        let address = matches.subcommand()
+            .and_then(|(_, args)| args.get_raw("listen")?.next()?.to_str())
+            .context("missing serve listen address")?;
+        Some(shared::api::LoadingListener::bind(address).await?)
+    } else {
+        None
+    };
+    let loading = || listener.context("serve command missing its bound listener");
     // Memory ledger reports for the long-running roles (device use by category).
     match &command {
         Commands::Expertd(_) => {

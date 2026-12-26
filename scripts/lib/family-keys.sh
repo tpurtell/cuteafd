@@ -605,7 +605,7 @@ DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepse
 # Wired families under qualification (lfm3, hy4_flash #648, inkling2_mini
 # #650: slower at C1, ling3 #506): `on` captures bucketed
 # decode graphs, auto and off keep the fixed/exact ladder outside a measured profile.
-DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(lfm3 hy4_flash inkling2_mini ling3 ling33)
+DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(lfm3 hy4_flash inkling2_mini ling3)
 family_supports_decode_graph_buckets() {
   local family
   for family in "${DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES[@]}"; do

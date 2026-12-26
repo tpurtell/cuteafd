@@ -361,6 +361,7 @@ artifact_dir=/out
 COORDINATOR_DOCKER_DEV=fixture-dev:tag
 bf16_families=
 audio_aot=ON
+coordinator_experts=
 source "{LIB_SH}"
 {budget_block}
 coordinator_export_status=0
@@ -417,6 +418,7 @@ artifact_dir=/out
 COORDINATOR_DOCKER_DEV=fixture-dev:tag
 bf16_families=
 audio_aot=ON
+coordinator_experts=
 coordinator_export_status=0
 {docker_block}
 """
