@@ -1,10 +1,10 @@
 //! Where the first user message starts in what the checkpoints' own chat templates render from
 //! real API requests (#1298). Needs the tokenizers and templates only, no weights.
-use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER, LING_USER};
+use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER, KIMI_USER, LING_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, ling3, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, kimi, ling3, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -42,6 +42,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let hy4: Load = |path| Ok(ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(path)?)));
     let qwen: Load = |path| Ok(ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(path)?)));
     let glm: Load = |path| Ok(ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(path)?)));
+    let kimi: Load = |path| Ok(ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
         ("tencent--Hy4-flash", HY4_USER, hy4),
@@ -53,6 +54,8 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("zai-org--GLM-5.3", GLM_USER, glm),
         ("XiaomiMiMo--MiMo-V2.6-Flash-MOPD", CHATML_USER, qwen),
         ("XiaomiMiMo--MiMo-V2.6-Pro-MOPD", CHATML_USER, qwen),
+        ("moonshotai--Kimi-K3", KIMI_USER, kimi),
+        ("moonshotai--Kimi-K3.1-Pro", KIMI_USER, kimi),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
