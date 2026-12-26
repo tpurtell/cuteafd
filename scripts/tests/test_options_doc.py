@@ -40,6 +40,7 @@ FAMILIES = {
     "Ergo": "ergo",
     "LFM3": "lfm3",
     "Ling": "ling3",
+    "Ling-3.3": "ling33",
 }
 COLUMNS = list(FAMILIES)
 
@@ -236,7 +237,7 @@ def test_tp2_dflash_default_table_matches_supported_families():
 
 def test_graph_reserve_keys_are_separate_and_bounded_cache_families_only():
     # Families on the bounded graph cache (#1627) take the reserve keys.
-    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash", "ergo", "lfm3", "ling3"}
+    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash", "ergo", "lfm3", "ling3", "ling33"}
     for family in FAMILIES.values():
         keys = family_keys(family)
         assert "GRAPH_RESERVE" not in keys
@@ -613,7 +614,7 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     qualified_families = launcher_list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES")
     wired_families = launcher_list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")
     assert qualified_families and wired_families and not set(qualified_families) & set(wired_families)
-    known = set(FAMILIES.values()) | {"qwen4_moe", "muse_glimmer", "ling33"}
+    known = set(FAMILIES.values()) | {"qwen4_moe", "muse_glimmer"}
     assert set(qualified_families) | set(wired_families) <= known
     unqualified_families = sorted(known - set(qualified_families) - set(wired_families))
     assert unqualified_families
