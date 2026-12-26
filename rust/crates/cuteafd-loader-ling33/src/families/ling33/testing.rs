@@ -1583,6 +1583,39 @@ mod tests {
         )
         .is_err());
         std::fs::write(&clamp_m1, original).unwrap();
+
+        // Unclamped programs may leave their activation out, but not give one that is no name.
+        let plain_m1 = programs_path
+            .parent()
+            .unwrap()
+            .join("exl3")
+            .join(routed::package_name(ActivationClass::Unclamped, catalog.routed_programs(&view).unwrap()))
+            .join("rtx-tp1/m1-a8-decode/v41_exl3.json");
+        let original = std::fs::read(&plain_m1).unwrap();
+        let open = || {
+            RoutedBank::open(
+                &view,
+                &catalog,
+                &RoutedRequest {
+                    programs: &programs_path,
+                    cards: 1,
+                    sparks: 2,
+                    rows: 4096,
+                    decode_rows: 64,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::INT8,
+                },
+            )
+        };
+        for wrong in [Value::Null, json!(1), json!({"name": "silu"})] {
+            let mut bad: Value = serde_json::from_slice(&original).unwrap();
+            bad["activation"] = wrong.clone();
+            std::fs::write(&plain_m1, serde_json::to_vec(&bad).unwrap()).unwrap();
+            let error = format!("{:#}", open().err().expect("an activation that is no name"));
+            assert!(error.contains(&format!("activation {wrong} differs")), "{error}");
+        }
+        std::fs::write(&plain_m1, original).unwrap();
+        open().unwrap();
     }
 
     #[test]

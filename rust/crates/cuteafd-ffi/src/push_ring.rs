@@ -22,10 +22,6 @@ pub struct RegisteredRing<'a> {
     registered: bool,
 }
 impl<'a> RegisteredRing<'a> {
-    /// `tag` names what the pushed bytes are staged for (`Staging`, owner such
-    /// as `experts/spark-push-ring`); the registered mapping is recorded under
-    /// it as host-registered memory and retired after a successful unregister.
-    #[track_caller]
     /// What [`Self::new`] registers.
     pub fn registered_bytes(slots: usize, slot_bytes: usize) -> Result<usize> {
         ensure!(
@@ -38,6 +34,10 @@ impl<'a> RegisteredRing<'a> {
         slots.checked_mul(slot_bytes).context("push ring size overflow")
     }
 
+    /// `tag` names what the pushed bytes are staged for (`Staging`, owner such
+    /// as `experts/spark-push-ring`); the registered mapping is recorded under
+    /// it as host-registered memory and retired after a successful unregister.
+    #[track_caller]
     pub fn new(library: &'a NativeLibrary, slots: usize, slot_bytes: usize,
         tag: crate::memory_ledger::Tag) -> Result<Self> {
         let bytes = Self::registered_bytes(slots, slot_bytes)?;

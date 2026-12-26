@@ -215,15 +215,18 @@ impl Report {
     /// launch does not run.
     pub fn verdict(&self) -> Result<()> {
         let (failed, command) = (self.failed(), self.command);
-        ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.checks.len(), failed.join("; "));
+        ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.ran(), failed.join("; "));
         println!("{}", self.summary());
         Ok(())
     }
 
+    /// How many checks ran: not those that wait or that this launch skips.
+    fn ran(&self) -> usize { self.checks.iter().filter(|check| check.waits_for.is_none() && !check.skipped).count() }
+
     fn summary(&self) -> String {
         let waiting = self.checks.iter().filter(|check| check.waits_for.is_some()).count();
         let skipped = self.checks.iter().filter(|check| check.skipped).count();
-        let mut line = format!("{} PASS: {} checks", self.command, self.checks.len() - waiting - skipped);
+        let mut line = format!("{} PASS: {} checks", self.command, self.ran());
         if waiting > 0 { line += &format!("; {waiting} not run, waiting for their tickets"); }
         if skipped > 0 { line += &format!("; {skipped} not run in this launch"); }
         line

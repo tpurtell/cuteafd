@@ -5,7 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_placement::placement::planner::{self, Allocation, CoordinatorDevices, Device, Domain, Lifetime, Location, Phase, Receipt, ResolvedPlan};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// One allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl Names {
         let family = self.id;
         let mut inventory = Inventory::new(CoordinatorDevices::new(devices)?, "experts", Lifetime::RESIDENT, Category::Workspace, "experts");
         list(&mut inventory)?;
-        let (mut out, mut scratch, mut seen) = (Vec::new(), BTreeMap::new(), BTreeSet::new());
+        let (mut out, mut scratch, mut seen) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
         for Receipt { allocation, address } in inventory.receipts {
             if allocation.view.is_some() || allocation.location == Location::HOST { continue; }
             let id = &allocation.id;
@@ -75,15 +75,23 @@ impl Names {
             // The names below are made from the card, so a wrong one has to be found here.
             let rank = id.split_once(".rank.").and_then(|(_, rest)| rest.split('.').next()).with_context(|| format!("{id} names no GPU"))?;
             ensure!(rank == gpu.to_string(), "{id} is on GPU {gpu}");
-            if !seen.insert((gpu, address)) { continue; }
-            out.push(owner(match id.split_once(".peer.") {
-                Some((_, name)) => format!("{family}.routes.{gpu}.{name}.{layers}"),
-                None if id.ends_with(".output") => format!("{family}.experts.{gpu}.output.{layers}"),
-                None => {
-                    *scratch.entry(gpu).or_insert(0) += allocation.bytes;
-                    continue;
-                }
-            }));
+            // None for scratch, of which the plan has the sum.
+            let name = match id.split_once(".peer.") {
+                Some((_, name)) => Some(format!("{family}.routes.{gpu}.{name}.{layers}")),
+                None if id.ends_with(".output") => Some(format!("{family}.experts.{gpu}.output.{layers}")),
+                None => None,
+            };
+            // Another package's receipt for the same buffer has to have its size and its use.
+            if let Some((first, bytes, used_as)) = seen.get(&(gpu, address)) {
+                ensure!((*bytes, used_as) == (allocation.bytes, &name),
+                    "{first} ({bytes} bytes) and {id} ({} bytes) are one buffer on GPU {gpu}, with another size or use", allocation.bytes);
+                continue;
+            }
+            seen.insert((gpu, address), (id.clone(), allocation.bytes, name.clone()));
+            match name {
+                Some(name) => out.push(owner(name)),
+                None => *scratch.entry(gpu).or_insert(0) += allocation.bytes,
+            }
         }
         out.extend(scratch.into_iter().map(|(gpu, bytes)| Owner { id: format!("{family}.experts.{gpu}.scratch.{layers}"), card: Some(devices[gpu]), address: SCATTERED, bytes }));
         Ok(out)
@@ -161,6 +169,18 @@ mod tests {
         let found = owners.iter().map(|owner| (owner.id.as_str(), owner.card, owner.bytes)).collect::<Vec<_>>();
         assert_eq!(found, [("test.experts.0.output.3", Some(7), 512), ("test.experts.0.scratch.3", Some(7), 640 + 48 + 64)]);
         Ok(())
+    }
+
+    /// One address with two sizes or two uses is no shared buffer: counting it once would hide what the plan lacks.
+    #[test]
+    fn a_shared_buffer_has_one_size_and_one_use() {
+        for (second, bytes) in [("clamp10.rank.0.output", 256), ("clamp10.rank.0.storage.0", 512), ("clamp10.rank.0.peer.ids", 512)] {
+            let error = NAMES.experts(&[7], 3, |inventory| {
+                on_card(inventory, "plain.rank.0.output", 0x4000, 512)?;
+                on_card(inventory, second, 0x4000, bytes)
+            }).unwrap_err().to_string();
+            assert!(error.contains("plain.rank.0.output (512 bytes)") && error.contains(&format!("{second} ({bytes} bytes)")), "{error}");
+        }
     }
 
     #[test]

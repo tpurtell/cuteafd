@@ -426,6 +426,8 @@ fn a_run_writes_its_report_and_names_what_failed() -> Result<()> {
     let mut report = Report::new("test");
     report.push("first", true, vec!["row 3 differs".into()]);
     report.push("reported", false, vec!["last bits".into()]);
+    report.waiting("later", 1);
+    report.skipped("another tier", "no memory");
     report.outputs.insert("prefill: logits".into(), "00".into());
     let stopped = args.finish(&report, Err(anyhow::anyhow!("the engine stopped"))).unwrap_err();
     assert_eq!(stopped.to_string(), "the engine stopped");

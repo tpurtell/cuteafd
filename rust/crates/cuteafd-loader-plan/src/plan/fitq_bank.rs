@@ -292,10 +292,10 @@ impl RoutedLayout {
             cuteafd_core::FfnActivation::Relu2 => "relu2",
             cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
         };
-        if let Some(activation) = manifest.get("activation").and_then(Value::as_str) {
+        if let Some(activation) = manifest.get("activation") {
             ensure!(
                 activation == expected_activation,
-                "{}: activation {:?} differs from {:?} of {}",
+                "{}: activation {} differs from {:?} of {}",
                 path.display(),
                 activation,
                 expected_activation,

@@ -2,6 +2,7 @@
 //! replay rows and the index pages from the numbers here; a program built for other ones is refused by name.
 use crate::programs::ProgramSpec;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::MlaKvLayout;
 use serde_json::{json, Value};
 
 /// One sequence's open block in one MLA layer: a count, the phases of its first token and up to 3 raw keys with gates.
@@ -76,12 +77,20 @@ pub fn check(kind: Kind, spec: &ProgramSpec) -> Result<()> {
     for (key, expected) in expected(kind).as_object().expect("an object") {
         ensure!(same(&geometry[key], expected), "{}: {key} is {}, and Ling-3.3-flash needs {expected}", spec.name, geometry[key]);
     }
-    ensure!(kind != Kind::Attention || zeroes_masked_values(geometry), "{} multiplies masked FP8 values", spec.name);
+    ensure!(kind != Kind::Attention || zeroes_masked_values(geometry), "{} multiplies masked FP8 values, or its KV records are unknown ({})",
+        spec.name, geometry["kv_cache_tag"]);
     Ok(())
 }
 
-/// Integer records always carry a masked value as zero. Over FP8 records it is a switch of the export.
-fn zeroes_masked_values(geometry: &Value) -> bool { geometry["kv_cache_tag"] != "fp8" || geometry["zero_masked_v"] == true }
+/// Integer records always carry a masked value as zero. Over FP8 records it is a switch of the export. A program that does
+/// not say which records it reads passes for neither.
+fn zeroes_masked_values(geometry: &Value) -> bool {
+    match geometry["kv_cache_tag"].as_str().and_then(|tag| super::ling3::kv_mode_from_tag(tag).ok()) {
+        Some(MlaKvLayout::Fp8) => geometry["zero_masked_v"] == true,
+        Some(_) => true,
+        None => false,
+    }
+}
 
 /// A number of `spec`'s geometry.
 pub fn number(spec: &ProgramSpec, key: &str) -> Result<usize> {
@@ -126,6 +135,9 @@ mod tests {
         attention("fp8", true).unwrap();
         attention("i8", false).unwrap();
         assert!(attention("fp8", false).unwrap_err().to_string().contains("masked FP8 values"));
+        assert!(attention("fp9", true).unwrap_err().to_string().contains("records are unknown (\"fp9\")"));
+        let untagged = json!({"family": "ling33", "topk": 2112, "mla_softmax_scale": "qk_head_dim", "zero_masked_v": true});
+        assert!(check(Kind::Attention, &spec(untagged)).unwrap_err().to_string().contains("records are unknown (null)"));
     }
 
     #[test]
