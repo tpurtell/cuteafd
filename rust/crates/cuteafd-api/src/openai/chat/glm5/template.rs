@@ -33,7 +33,7 @@ impl ChatTemplate {
         env.set_unknown_method_callback(|state, value, method, args| {
             // Ling-3.3 matches parallel responses by ID. pycompat implements
             // list.count but lacks the corresponding one-argument list.index.
-            if method == "index" && value.kind() == minijinja::ValueKind::Seq {
+            if method == "index" && value.kind() == minijinja::value::ValueKind::Seq {
                 let (needle,): (&Value,) = minijinja::value::from_args(args)?;
                 return value.try_iter()?.position(|item| &item == needle)
                     .map(Value::from)
