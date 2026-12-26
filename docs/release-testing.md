@@ -22,8 +22,11 @@ Record the build and exported model set on speed cards and in kernel duels.
 Run published release cards on the release image. For dense FITQ INT8 decode,
 [the exporter](../python/tools/aot/export_b12x_dense_trellis_k6_aot.py)
 (`add_fitq_a8_decode`) shares an input step by input width and codebook.
-Only the widest output sharing that step gets the arrival counters needed
-for SparkInfer’s cross-CTA shared-memory route.
+For each input step, the exporter takes the first group in
+`A8_DECODE_COUNTER_ORDER` with a matching matrix. The widest output in
+that group sets the counter width. Only matrices of that width can use
+SparkInfer’s cross-CTA shared-memory route. Adding a later group leaves
+earlier groups’ routes unchanged.
 
 On GLM-5.3 Flash TP2, the 8192 → 4096 sparse attention output projection
 gets counters in a Flash-only build. In the release set, NemoChonk Flash’s
@@ -41,6 +44,24 @@ median paired input + GEMM time difference on one rank (20 pairs) by 11
 sparse layers. The ranks run concurrently. Even if the full K6 savings
 carry through, a 3% reduction requires a release step of at most 0.113 ms
 at C1 or 1.218 ms at C16. End-to-end step times were not measured here.
+
+GLM-5.4 belongs to a later group. Its TP2 attention output projection
+(8192 → 6144) gets counters in a GLM-5.4-only build. In the release set,
+the earlier group retains the 5632-wide counters. The same RTX test
+gave bit-identical F32 outputs for both routes at each width and row count.
+
+| Estimated time saved per step by the GLM-5.4-only route | C1 | C16 |
+|---|---:|---:|
+| K6 | +726.09 µs | +873.49 µs |
+| K8 | −435.78 µs | −412.15 µs |
+
+With speculation off, each rank runs this projection 106 times per step
+(78 layers plus 28 repeated passes). Multiplying the median paired savings
+by 106 gives the estimates above. Even with full overlap between ranks
+and all savings exposed, a 3% K6 reduction requires a release step of at
+most 24.20 ms at C1 or 29.12 ms at C16. K8 was slower on the model-only
+route. Check the release build at the same concurrency before drawing
+conclusions about end-to-end speed.
 
 ## Retired 5090 cards
 
