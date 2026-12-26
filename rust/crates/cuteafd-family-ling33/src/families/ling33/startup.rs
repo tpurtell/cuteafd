@@ -405,6 +405,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
 mod tests;
 
 #[cfg(test)]
+#[path = "startup/memory_tests.rs"]
+mod memory_tests;
+
+#[cfg(test)]
 #[path = "startup/sparks_tests.rs"]
 mod sparks_tests;
 
