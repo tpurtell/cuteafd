@@ -119,6 +119,8 @@ live_row_families="${CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,glm54,m
 live_row_families="${live_row_families//,/;}"
 lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
 case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
+ling33_aot="${CUTEAFD_WIP_LING33_AOT:-OFF}"
+case "$ling33_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING33_AOT must be ON or OFF" >&2; exit 2 ;; esac
 ling3_aot="${CUTEAFD_WIP_LING3_AOT:-OFF}"
 case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING3_AOT must be ON or OFF, got: $ling3_aot" >&2; exit 2 ;; esac
 ling3_spark_worlds="${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}"
@@ -304,7 +306,7 @@ wip_native_key() {
   local context_split_effective=OFF mimo_geoms="" glmf_wide="" max_ctx="" live_rows_effective=""
   if [[ "$role" == coordinator ]]; then
     for family_var in \
-      DSV4 ERNIE55F GLM GLM54 GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING3 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
+      DSV4 ERNIE55F GLM GLM54 GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING3 LING33 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
       local var_name="CUTEAFD_WIP_${family_var}_AOT"
       [[ "${!var_name:-OFF}" != ON ]] || active_families+=("$family_var")
     done
@@ -330,6 +332,7 @@ wip_native_key() {
             dsv4) [[ "${CUTEAFD_WIP_DSV4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             glm) [[ "${CUTEAFD_WIP_GLM_AOT:-OFF}" == ON || "$exlr8_aot" == ON ]] && active_ns=1 ;;
             glm54) [[ "${CUTEAFD_WIP_GLM54_AOT:-OFF}" == ON ]] && active_ns=1 ;;
+            ling33) [[ "${CUTEAFD_WIP_LING33_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             glmf) [[ "${CUTEAFD_WIP_GLMF_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             mimo) [[ "${CUTEAFD_WIP_MIMO_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             qwen4) [[ "${CUTEAFD_WIP_QWEN4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
@@ -498,6 +501,7 @@ cmake \
   -DCUTEAFD_ENABLE_DSV4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_DSV4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_GLM_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM54_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_GLM54_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_LING33_AOT="$( [[ "$role" == coordinator ]] && echo "$ling33_aot" || echo OFF)" \
   -DCUTEAFD_CONTEXT_SPLIT_AOT="$( [[ "$role" == coordinator && ( "${CUTEAFD_WIP_GLM_AOT:-OFF}" == ON || "${CUTEAFD_WIP_GLM54_AOT:-OFF}" == ON || "${CUTEAFD_WIP_GLMF_AOT:-OFF}" == ON || "${CUTEAFD_WIP_DSV4_AOT:-OFF}" == ON || "${CUTEAFD_WIP_ML4_AOT:-OFF}" == ON ) ]] && echo "${CUTEAFD_WIP_CONTEXT_SPLIT_AOT:-ON}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MIMO_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MIMO_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_MIMO_GEOMETRIES="$(g="${CUTEAFD_WIP_MIMO_GEOMETRIES:-mimo}"; echo "${g//,/;}")" \
@@ -709,7 +713,7 @@ fi
 # optional package flags use that same codec table.
 if ((${native_hit:-0})); then
   :
-elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_GLM54_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF};${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF};$ling3_aot" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
+elif [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_GLM54_AOT:-OFF};${CUTEAFD_WIP_LING33_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF};${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF};$ling3_aot" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
     || ( "$role" == expert && ( -n "${expert_families:-}${bf16_families:-}" || "${exl3_aot:-OFF}" == ON || "${v41_nvfp4_aot:-OFF}" == ON || "${v41_expert_aot:-OFF}" == ON ) ) ]]; then
   install -m 0644 "$build_dir/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else

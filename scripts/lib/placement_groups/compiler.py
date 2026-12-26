@@ -103,6 +103,9 @@ def _generic_dependencies(request):
     if owner == "exlr8_dense":
         yield "b12x.gemm.native_tile_linear"
         yield "b12x.gemm.dense_mxfp8"
+    if owner == "ling33":
+        yield "b12x.integration.cuteafd.ling33_csa"
+        yield "b12x.integration.cuteafd.ling33_dspark"
     if owner == "ling3":
         yield "b12x.integration.cuteafd.ling3_kda"
         yield "b12x.integration.cuteafd.ling3_mla"
