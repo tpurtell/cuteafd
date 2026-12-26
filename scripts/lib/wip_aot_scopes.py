@@ -626,9 +626,9 @@ _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
-# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
+# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes and both activations of Ling-3.3 have the same).
 _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
-                          'hy4_flash': 'hy4f'}
+                          'hy4_flash': 'hy4f', 'ling33': 'ling33_unclamped'}
 # The families whose loader binds slot packages only, also for one or two codes.
 _FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash', 'ling33'})
 # Full FITQ 2.0 dense core packed code ladder (fq2..fq6; plain8 has kind='plain8').
@@ -1087,12 +1087,7 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
             raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
         # Class H also serves fq5, at 16 bits and via class X INT8 decode on X-capable families.
         fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-        slot_classes = (
-            registry.FITQ_SLOT_CLASSES
-            if family == 'ling33'
-            else registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family))
-        )
-        menu = next((menu for name, menu in slot_classes.items()
+        menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
                      if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
         if menu is None:
             raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
