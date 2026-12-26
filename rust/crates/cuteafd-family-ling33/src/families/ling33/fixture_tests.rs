@@ -695,6 +695,46 @@ fn units_are_bound_and_rows_past_them_are_refused() -> Result<()> {
     })
 }
 
+/// The quality bench scores a text in decode steps and in prefill calls, on one GPU and on two: every scored row arrives once
+/// and in order, and the rows run in the programs of the pass that is scored, after a prompt in units of the usual size.
+#[test]
+fn a_text_is_scored_in_decode_steps_and_in_prefill_calls() -> Result<()> {
+    use crate::shared::probe;
+    use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+    use scheduler::Backend as _;
+    let decode = Route::decode(DECODE)?;
+    let paths = [("prefill", Route::Prefill, [64, 35]), ("decode", decode, [64, 35])];
+    for (gpus, (path, scored_in, calls)) in [1, 2].into_iter().flat_map(|gpus| paths.map(|path| (gpus, path))) {
+        on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, |mut rig| {
+            let (from, text) = (300, text(400));
+            let mut request = rig.request(0, text.len())?;
+            rig.record()?;
+            let (backend, pool, width) = (&rig.backend, &rig.pages, rig.backend.geometry().prefill_rows);
+            assert!(backend.streamed_prefill_scoring());
+            let probe = Some(Probe::new(ProbeSpec { score_from: Some(from), score_path: Some(path.into()), ..ProbeSpec::default() }));
+            let scored = probe::score(rig.library, &probe, &text, from, width, backend.scoring_verify_capacity(), None, true, false, &mut request,
+                |request, tokens, rows, position| backend.prefill_scoring(request, tokens, rows, position, &probe, pool),
+                |request, tokens| backend.score_device(&mut [(request, tokens)], pool)?.context("no logits"))?;
+            let positions = probe.as_ref().context("a probe")?.record().rows.iter().map(|row| row.position).collect::<Vec<_>>();
+            assert_eq!((scored, request.len, positions), (100, 399, (from..400).collect()), "{path} on {gpus} GPUs");
+
+            // The first KDA layer of the lead: a prompt of 300 rows, of which only the last has logits, and then the scored rows.
+            let launched = rig.all_launched()?;
+            let kda = |route| name(rig.cfg(), Kernel::Kda, route, rank(gpus, 0));
+            let state = rig.address(1, Buf::KdaState(0))?;
+            let ran = launched.iter().filter(|launch| launch.gpu == 0 && launch.pointers.contains(&state))
+                .filter_map(|launch| [Route::Prefill, decode].into_iter().find(|&route| launch.name == kda(route)).map(|route| (kda(route), launch.scalars[0])))
+                .collect::<Vec<_>>();
+            let bucket = |rows: usize| if path == "decode" { rig.backend.engine.bucket(rows) } else { rows };
+            let wanted = [(Route::Prefill, 256), (Route::Prefill, 44)].into_iter().chain(calls.map(|rows| (scored_in, bucket(rows))))
+                .map(|(route, rows)| (kda(route), rows as u64)).collect::<Vec<_>>();
+            assert_eq!(ran, wanted, "{path} on {gpus} GPUs");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// The backend opens the cache over the engine's units, and what the cache has on the cards is among its owners from then on.
 #[test]
 fn the_backend_opens_the_cache_and_owns_its_marks() -> Result<()> {

@@ -14,6 +14,7 @@ use crate::shared::{
     prefill_pipeline::{FfnRoute, Unit},
     prefix::{HostCopyEngine, PrefixArgs},
     memory_report::ready,
+    probe::{ProbeRef, ScoreLogits, ScoringRows},
     qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
     spark_waves,
     token_io::{DeviceLogits, TokenSelector},
@@ -468,6 +469,15 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         if tokens.is_empty() { return Ok(None); }
         self.prefill(&mut [(placement, tokens)], logit_rows, Vec::new(), pool)?;
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
+    }
+    fn streamed_prefill_scoring(&self) -> bool { true }
+    fn prefill_scoring(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, position: usize, probe: &ProbeRef,
+        pool: &RefPagePool) -> Result<Option<ScoreLogits>> {
+        if logit_rows <= 1 { return Ok(self.prefill_device(placement, tokens, logit_rows, pool)?.map(ScoreLogits::Device)); }
+        let from = tokens.len().checked_sub(logit_rows).context("more scored rows than tokens")?;
+        self.prefill_device(placement, &tokens[..from], 0, pool)?;
+        self.prefill_scored(placement, &tokens[from..], pool, |first, logits| ScoringRows { consumer: probe, position }.record(self.library(), first, &logits))?;
+        Ok(Some(ScoreLogits::Recorded))
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
     fn packed_limits(&self) -> Option<Limits> {
