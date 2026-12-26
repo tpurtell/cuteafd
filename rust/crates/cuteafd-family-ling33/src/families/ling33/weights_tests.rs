@@ -1,0 +1,471 @@
+use super::*;
+use crate::families::ling33::weights_push::{adopt, Group};
+use crate::shared::{
+    experts::rtx::push::tests::check_fitq2_alone,
+    fitq2_staging::HostArenaSink,
+    memory::{push_fitq2::{check_landing, RoutedPush, RtxSet}, push_fitq2_dense::check_group_landing, TEST_ARENA},
+};
+use cuteafd_loader_io::formats::{
+    fitq2::fixture::{int8row_record, linear_record, patterned_bytes, signs_record, write_package, PartSpec},
+};
+use cuteafd_loader_ling33::families::ling33::{catalog::CORE_WIDTHS, testing::official_config, Ling33Attention};
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
+    RoutedLayerStaging};
+use rustix::fs::{setxattr, XattrFlags};
+use serde_json::{json, Value};
+use Ling33Attention::{Kda, SparseMla};
+
+/// The codes of the experts of the two packages (RFC 2.3).
+pub(crate) const BPW4: &[&str] = &["fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5"];
+pub(crate) const BPW2: &[&str] = &["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3"];
+
+/// Small matrices with the real names and block sizes. Layer 0 is dense, 2 and 3 have the sparse MLA.
+fn config() -> Ling33Config {
+    let official = Ling33Config::from_hf(&official_config()).unwrap();
+    Ling33Config { hidden: 512, vocab: 256, layers: 4, attention: vec![Kda, Kda, SparseMla, SparseMla], first_dense: 1,
+        dense_intermediate: 512, experts: 16, moe_intermediate: 512, shared_intermediate: 512, heads: 4, q_lora_rank: 256,
+        routed_limits: vec![0.0; 4], shared_limits: vec![0.0; 4], ..official }
+}
+
+type Item = (String, i64, (Value, Vec<PartSpec>));
+
+pub(crate) struct Package {
+    _dir: tempfile::TempDir,
+    pub cfg: Ling33Config,
+    pub view: CheckpointView,
+    pub expected: BTreeMap<String, Vec<usize>>,
+}
+
+/// `exact` keeps a matrix in BF16, as FITQ may.
+pub(crate) fn package(codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
+    let cfg = config();
+    let mut records: Vec<Item> = Vec::new();
+    let mut seed = 1;
+    let plain = |seed: u32, dtype: &'static str, shape: &[usize]| {
+        let bytes = shape.iter().product::<usize>() * if dtype == "F32" { 4 } else { 2 };
+        (json!({"kind":"exact","dtype":dtype,"role":"tensor","shape":shape}),
+            vec![PartSpec("data", dtype, shape.to_vec(), patterned_bytes(seed.into(), dtype, bytes))])
+    };
+    let mut put = |name: String, layer: i64, record: Option<(&str, [usize; 2], [usize; 2], &str)>, dtype: &'static str, shape: &[usize]| {
+        seed += 2;
+        let record = match record {
+            Some((code, shape, rotations, signs)) if !exact(&name) => linear_record(code, shape, rotations, signs, seed),
+            _ => plain(seed, dtype, shape),
+        };
+        records.push((name, layer, record));
+    };
+    let (hidden, wide) = (cfg.hidden, cfg.kda_width());
+    let core = ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+    let mut next = 0;
+    let mut code = || { next += 1; core[next % core.len()] };
+    for layer in 0..cfg.layers {
+        let l = layer as i64;
+        let at = |name: &str| format!("model.layers.{layer}.{name}");
+        let signs = |of: &str| format!("L{layer}.in.{of}");
+        for norm in ["input_layernorm", "post_attention_layernorm"] { put(at(&format!("{norm}.weight")), l, None, "BF16", &[hidden]); }
+        if cfg.attention[layer] == Kda {
+            for name in ["q_proj", "k_proj", "v_proj"] {
+                put(at(&format!("attention.{name}.weight")), l, Some((code(), [wide, hidden], [128; 2], &signs("attn"))), "BF16", &[wide, hidden]);
+            }
+            put(at("attention.o_proj.weight"), l, Some((code(), [hidden, wide], [128; 2], &signs("o"))), "BF16", &[hidden, wide]);
+            for name in ["f_proj", "g_proj"] { put(at(&format!("attention.{name}.weight")), l, None, "BF16", &[wide, hidden]); }
+            put(at("attention.b_proj.weight"), l, None, "BF16", &[cfg.heads, hidden]);
+            for name in ["q", "k", "v"] { put(at(&format!("attention.{name}_conv1d.weight")), l, None, "BF16", &[wide, 1, 4]); }
+            put(at("attention.A_log"), l, None, "F32", &[cfg.heads]);
+            put(at("attention.dt_bias"), l, None, "F32", &[wide]);
+            put(at("attention.o_norm.weight"), l, None, "BF16", &[cfg.kda_head_dim]);
+        } else {
+            let (q, kv, query) = (cfg.q_lora_rank, cfg.kv_lora_rank, cfg.heads * (cfg.qk_nope_dim + cfg.qk_rope_dim));
+            put(at("attention.q_a_proj.weight"), l, Some(("plain8", [q, hidden], [128; 2], &signs("attn"))), "BF16", &[q, hidden]);
+            let latent = kv + cfg.qk_rope_dim;
+            put(at("attention.kv_a_proj_with_mqa.weight"), l, Some(("plain8", [latent, hidden], [128, 64], &signs("attn"))), "BF16", &[latent, hidden]);
+            put(at("attention.q_b_proj.weight"), l, Some((code(), [query, q], [128; 2], &signs("q_b"))), "BF16", &[query, q]);
+            put(at("attention.dense.weight"), l, Some((code(), [hidden, wide], [128; 2], &signs("o"))), "BF16", &[hidden, wide]);
+            put(at("attention.g_proj.weight"), l, None, "BF16", &[cfg.heads, hidden]);
+            put(at("attention.q_a_layernorm.weight"), l, None, "BF16", &[q]);
+            put(at("attention.kv_a_layernorm.weight"), l, None, "BF16", &[kv]);
+            put(at("attention.w_kc"), l, None, "BF16", &[cfg.heads, cfg.qk_nope_dim, kv]);
+            put(at("attention.w_vc"), l, None, "BF16", &[cfg.heads, kv, cfg.v_head_dim]);
+            for (name, shape) in [("wq_b.weight", vec![cfg.index_heads * cfg.index_head_dim, q]), ("wk.weight", vec![cfg.index_head_dim, hidden]),
+                ("wk_gate.weight", vec![cfg.index_head_dim, hidden]), ("wk_gate_ape", vec![cfg.index_ratio, cfg.index_head_dim]),
+                ("weights_proj.weight", vec![cfg.index_heads, hidden]), ("k_norm.weight", vec![cfg.index_head_dim]), ("k_norm.bias", vec![cfg.index_head_dim])] {
+                put(at(&format!("attention.indexer.{name}")), l, None, "BF16", &shape);
+            }
+        }
+        let (mlp, inter) = if cfg.is_moe(layer) { ("mlp.shared_experts", cfg.shared_intermediate) } else { ("mlp", cfg.dense_intermediate) };
+        for name in ["gate_proj", "up_proj"] {
+            put(at(&format!("{mlp}.{name}.weight")), l, Some((code(), [inter, hidden], [128; 2], &signs("mlp"))), "BF16", &[inter, hidden]);
+        }
+        put(at(&format!("{mlp}.down_proj.weight")), l, Some((code(), [hidden, inter], [128; 2], &signs("down"))), "BF16", &[hidden, inter]);
+        if cfg.is_moe(layer) {
+            put(at("mlp.gate.weight"), l, None, "BF16", &[cfg.experts, hidden]);
+            put(at("mlp.gate.expert_bias"), l, None, "F32", &[cfg.experts]);
+            for expert in 0..cfg.experts {
+                // A layer holds at most four codes; the three layers together hold all of them.
+                let code = codes[(expert % 4 + 4 * layer) % codes.len()];
+                let inter = cfg.moe_intermediate;
+                for name in ["gate_proj", "up_proj"] {
+                    put(at(&format!("mlp.experts.{expert}.{name}.weight")), l, Some((code, [inter, hidden], [128; 2], &signs("experts"))), "BF16", &[]);
+                }
+                put(at(&format!("mlp.experts.{expert}.down_proj.weight")), l, Some((code, [hidden, inter], [128; 2], &signs(&format!("e{expert}")))), "BF16", &[]);
+            }
+        }
+    }
+    put("model.norm.weight".into(), -1, None, "BF16", &[hidden]);
+    put(HEAD.into(), -1, Some(("plain8", [cfg.vocab, hidden], [128, 1], "HEAD.in")), "BF16", &[cfg.vocab, hidden]);
+    if exact(EMBEDDING) { put(EMBEDDING.into(), -1, None, "BF16", &[cfg.vocab, hidden]); }
+    // The signs the matrices ask for.
+    let mut inputs = BTreeMap::new();
+    for (_, layer, (record, _)) in &records {
+        if let Some(name) = record["sign_in"].as_str() { inputs.insert(name.to_owned(), (*layer, record["shape"][1].as_u64().unwrap() as usize)); }
+    }
+    records.extend(inputs.into_iter().enumerate().map(|(n, (name, (layer, width)))| (name, layer, signs_record(width, 128, 9000 + n as u32))));
+    if !exact(EMBEDDING) {
+        let scales = (0..cfg.vocab as u16).map(|row| 0x2c00 + row * 4).collect::<Vec<_>>();
+        records.push((EMBEDDING.into(), -1, int8row_record([cfg.vocab, hidden], &scales, patterned_bytes(77, "U8", cfg.vocab * hidden))));
+    }
+    let expected = records.iter().map(|(name, _, (record, _))| (name.clone(), serde_json::from_value(record["shape"].clone()).unwrap())).collect();
+    let mut json = official_config();
+    json["text_config"]["num_hidden_layers"] = cfg.layers.into();
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), json, records, |root| root["meta"]["names"]["embedding"] = EMBEDDING.into());
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    Package { _dir: dir, cfg, view, expected }
+}
+
+impl Package {
+    /// As SparkNest shows a snapshot that it can push.
+    pub(crate) fn mark(&self) {
+        setxattr(self.view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty()).unwrap();
+        setxattr(self.view.snapshot().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty()).unwrap();
+    }
+
+    /// The experts of MoE layers `layers` on one card (`sparks == 0`) or one Spark.
+    pub(crate) fn experts(&self, layers: &[usize], rank: usize, [ep, tp]: [usize; 2], spark: bool) -> Vec<RoutedLayerStaging> {
+        layers.iter().map(|layer| plan_routed_layer_staging_abi(&self.view, &format!("model.layers.{layer}.mlp"), tp, rank % tp, ep, rank / tp,
+            spark, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots).unwrap()).collect()
+    }
+}
+
+/// `DenseCore::resolve` for the small package, which `Catalog` refuses: KDA by heads over both cards, the sparse MLA whole on
+/// one after the other.
+pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<DenseProjectionStaging>, gpu: usize, gpus: usize }
+
+impl Planned {
+    pub(crate) fn card<'p>(&'p self, package: &'p Package) -> Card<'p> {
+        Card { cfg: &package.cfg, view: &package.view, arena: &self.arena, staging: &self.staging,
+            gpu: self.gpu, gpus: self.gpus }
+    }
+}
+
+pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned {
+    let cfg = &package.cfg;
+    let sparse = cfg.layers_with(SparseMla);
+    let owns = |name: &str| match name.strip_prefix("model.layers.").and_then(|rest| rest.split_once('.')) {
+        Some((layer, rest)) if rest.starts_with("attention.") =>
+            sparse.iter().position(|l| l.to_string() == layer).is_none_or(|n| n % gpus == gpu),
+        Some(_) => true,
+        None => gpu == 0,
+    };
+    let staging = plan_dense_staging(&package.view, &package.expected, CORE_WIDTHS, gpu, gpus, |stem| Card::split(gpus, stem)).unwrap().into_iter()
+        .filter(|matrix| owns(&matrix.stem)).collect::<Vec<_>>();
+    let mut regions = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect::<Vec<_>>();
+    regions.push((INV_FREQ.into(), cfg.qk_rope_dim / 2 * 4));
+    for (name, record) in &manifest(&package.view).unwrap().records {
+        if !owns(name) || name.contains(".experts.") || record.kind == Kind::Signs || matches!(record.kind, Kind::Linear { .. }) { continue; }
+        if decoded(record) { regions.push((name.clone(), 2 * record.shape.iter().product::<usize>())); continue; }
+        let bytes = record.parts["data"].byte_length as usize;
+        let (stem, last) = name.trim_end_matches(".weight").rsplit_once('.').unwrap_or(("", name));
+        let kda = |last: &str| matches!(last, "f_proj" | "b_proj" | "A_log" | "dt_bias" | "q_proj" | "k_proj" | "v_proj" | "o_proj")
+            || last == "g_proj" && !sparse.iter().any(|l| stem == format!("model.layers.{l}.attention"));
+        let part = if kda(last) || stem.ends_with("mlp") && last != "gate" && last != "expert_bias" || stem.ends_with("shared_experts") { gpus } else { 1 };
+        match last {
+            "q_conv1d" => regions.push((format!("{stem}.conv_w"), 3 * 2 * bytes / gpus)),
+            "wk" => regions.push((format!("{stem}.w_ikw"), bytes + bytes + bytes * cfg.index_heads / cfg.index_head_dim)),
+            "w_kc" | "w_vc" => regions.push((format!("{name}_t"), bytes)),
+            "k_conv1d" | "v_conv1d" | "wk_gate" | "weights_proj" => {}
+            _ => regions.push((name.clone(), bytes / part)),
+        }
+    }
+    Planned { arena: WeightArenaLayout::new(format!("ling33/dense/{gpu}"), regions).unwrap(), staging, gpu, gpus }
+}
+
+fn mounted(card: &Card) -> Result<HostArenaSink> {
+    let mut sink = HostArenaSink::new(card.arena.clone());
+    stage(card, mount_host_bytes(card)?, &mut sink)?;
+    sink.verify_complete()?;
+    Ok(sink)
+}
+
+/// The stored bytes of a tensor, read past the loader.
+fn raw(package: &Package, name: &str) -> Vec<u8> {
+    let part = &manifest(&package.view).unwrap().records[name].parts["data"];
+    let mut out = vec![0; part.byte_length as usize];
+    let file = std::fs::File::open(package.view.snapshot().join("model.safetensors")).unwrap();
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut out, part.byte_offset).unwrap();
+    out
+}
+
+#[test]
+fn the_mount_fills_every_region_with_its_tensors() {
+    let package = package(BPW4, |_| false);
+    let cfg = &package.cfg;
+    for gpus in [1, 2] {
+        for gpu in 0..gpus {
+            let planned = plan(&package, gpu, gpus);
+            let sink = mounted(&planned.card(&package)).unwrap();
+            let read = |name: &str| sink.view_bytes(name).unwrap().to_vec();
+            let share = |bytes: &[u8]| { let part = bytes.len() / gpus; bytes[gpu * part..(gpu + 1) * part].to_vec() };
+            for layer in [0, 1] {
+                let at = |name: &str| format!("model.layers.{layer}.attention.{name}");
+                for name in ["f_proj.weight", "g_proj.weight", "b_proj.weight", "A_log", "dt_bias"] {
+                    assert_eq!(read(&at(name)), share(&raw(&package, &at(name))), "{name}");
+                }
+                assert_eq!(read(&at("o_norm.weight")), raw(&package, &at("o_norm.weight")));
+                let conv = ["q", "k", "v"].iter().flat_map(|which| share(&raw(&package, &at(&format!("{which}_conv1d.weight")))))
+                    .collect::<Vec<_>>().chunks(2).flat_map(|v| [0, 0, v[0], v[1]]).collect::<Vec<_>>();
+                assert_eq!(read(&at("conv_w")), conv);
+            }
+            for (n, layer) in [2, 3].into_iter().enumerate() {
+                let at = |name: &str| format!("model.layers.{layer}.attention.{name}");
+                if n % gpus != gpu { assert!(planned.arena.view(&at("w_kc_t")).is_none()); continue; }
+                assert_eq!(read(&at("indexer.w_ikw")), ["wk", "weights_proj", "wk_gate"].iter()
+                    .flat_map(|name| raw(&package, &at(&format!("indexer.{name}.weight")))).collect::<Vec<_>>());
+                for (name, [rows, columns]) in [("w_kc", [cfg.qk_nope_dim, cfg.kv_lora_rank]), ("w_vc", [cfg.kv_lora_rank, cfg.v_head_dim])] {
+                    let (stored, found) = (raw(&package, &at(name)), read(&at(&format!("{name}_t"))));
+                    for head in 0..cfg.heads { for row in 0..rows { for column in 0..columns {
+                        let (from, to) = (((head * rows + row) * columns + column) * 2, ((head * columns + column) * rows + row) * 2);
+                        assert_eq!(stored[from..from + 2], found[to..to + 2], "{name} {head} {row} {column}");
+                    } } }
+                }
+                let kv = at("kv_a_proj_with_mqa.weight");
+                let rows = Bf16Rows::open(package.view.snapshot(), manifest(&package.view).unwrap(), &kv).unwrap();
+                let mut decoded = vec![0; rows.shape()[0] * cfg.hidden * 2];
+                rows.read_into(0..rows.shape()[0], &mut decoded).unwrap();
+                assert_eq!(read(&kv), decoded);
+            }
+        }
+    }
+}
+
+/// Every weight the launches name is on the card that needs it.
+#[test]
+fn the_launch_list_finds_every_weight() {
+    let package = package(BPW4, |_| false);
+    let cfg = &package.cfg;
+    let (whole, first) = (plan(&package, 0, 1), plan(&package, 0, 2));
+    let mut read = BTreeSet::from([EMBEDDING.to_owned()]);
+    let mut add = |name: String| {
+        for planned in [&whole, &first] {
+            let stem = name.trim_end_matches(".weight");
+            let encoded = planned.staging.iter().any(|matrix| matrix.stem == stem);
+            assert!(encoded || planned.arena.view(&name).is_some() || name.starts_with("model.layers.3.attention"), "no {name}");
+        }
+        match whole.staging.iter().find(|matrix| matrix.stem == name.trim_end_matches(".weight")) {
+            Some(matrix) => read.extend(matrix.arena_regions().into_iter().map(|(name, _)| name)),
+            None => { read.insert(name); }
+        }
+    };
+    for weight in [Weight::FinalNorm, Weight::InvFreq] { add(region(cfg, weight)); }
+    add(HEAD.into());
+    for layer in 0..cfg.layers {
+        add(region(cfg, Weight::InputNorm(layer)));
+        add(region(cfg, Weight::PostNorm(layer)));
+        if cfg.is_moe(layer) { add(region(cfg, Weight::Router(layer))); add(region(cfg, Weight::RouterBias(layer))); }
+        let (weights, matrices) = match cfg.attention[layer] {
+            Kda => (vec![Weight::ConvW(layer), Weight::ALog(layer), Weight::DtBias(layer), Weight::ONorm(layer)],
+                vec![Matrix::Q, Matrix::K, Matrix::V, Matrix::Decay, Matrix::OutGate, Matrix::Beta]),
+            SparseMla => (vec![Weight::QNorm(layer), Weight::KvNorm(layer), Weight::KeyUp(layer), Weight::ValueUp(layer), Weight::IndexQ(layer),
+                Weight::IndexKw(layer), Weight::IndexNorm(layer), Weight::IndexNormBias(layer), Weight::IndexApe(layer)],
+                vec![Matrix::QA, Matrix::KvA, Matrix::QB, Matrix::HeadGate]),
+        };
+        weights.into_iter().for_each(|weight| add(region(cfg, weight)));
+        matrices.into_iter().chain([Matrix::O, Matrix::Gate, Matrix::Up, Matrix::Down]).for_each(|which| add(matrix(cfg, layer, which)));
+    }
+    assert_eq!(read, whole.arena.views().keys().cloned().collect(), "a region that no launch reads");
+}
+
+#[test]
+fn matrices_kept_in_16_bits_load_as_stored() {
+    let kept = |name: &str| [EMBEDDING, HEAD].contains(&name) || name.ends_with("kv_a_proj_with_mqa.weight") || name.ends_with("q_proj.weight")
+        || name.ends_with("attention.dense.weight");
+    let package = package(BPW4, kept);
+    for gpus in [1, 2] {
+        let planned = plan(&package, 0, gpus);
+        let sink = mounted(&planned.card(&package)).unwrap();
+        for name in [EMBEDDING, HEAD, "model.layers.2.attention.kv_a_proj_with_mqa.weight", "model.layers.2.attention.dense.weight"] {
+            assert_eq!(sink.view_bytes(name).unwrap(), raw(&package, name), "{name}");
+        }
+        let q = "model.layers.0.attention.q_proj.weight";
+        assert_eq!(sink.view_bytes(q).unwrap(), &raw(&package, q)[..package.cfg.kda_width() * package.cfg.hidden * 2 / gpus]);
+    }
+}
+
+#[test]
+fn a_16_bit_matrix_is_not_split_by_its_inputs() {
+    let package = self::package(BPW4, |name| name.ends_with("0.attention.o_proj.weight"));
+    mounted(&plan(&package, 0, 1).card(&package)).unwrap();
+    let error = fills(&plan(&package, 1, 2).card(&package)).unwrap_err().to_string();
+    assert!(error.contains("model.layers.0.attention.o_proj.weight: only an encoded matrix can be split by its inputs"), "{error}");
+}
+
+#[test]
+fn a_mounted_load_needs_all_of_its_host_memory() {
+    let package = package(BPW2, |_| false);
+    for (gpu, gpus) in [(0, 1), (0, 2), (1, 2)] {
+        let planned = plan(&package, gpu, gpus);
+        let card = planned.card(&package);
+        let needed = mount_host_bytes(&card).unwrap();
+        let fills = fills(&card).unwrap();
+        let rows = fills.iter().filter(|(_, fill)| **fill == Fill::Rows)
+            .map(|(name, _)| { let r = &manifest(card.view).unwrap().records[name]; Bf16Rows::host_bytes(&r.kind, [r.shape[0], r.shape[1]]).unwrap() as u64 }).max().unwrap();
+        // What the ring reports while it runs, and the buffer for the converted tensors beside it.
+        let mut sink = HostArenaSink::new(card.arena.clone());
+        let scratch = scratch_bytes(&fills) as u64;
+        let mut ring = Fitq2Stager::new(card.view.snapshot());
+        let exact = ring.exact_tensors(&stored(&fills), &mut Regions::new(&fills, &mut sink)).unwrap().peak_transient_bytes as u64 + scratch;
+        let dense = ring.dense_projections(card.staging, &mut sink).unwrap().peak_transient_bytes as u64;
+        assert!(scratch > 0 && exact.max(dense).max(rows) <= needed, "{exact} {dense} {rows} {needed}");
+        let error = stage(&card, needed - 1, &mut HostArenaSink::new(card.arena.clone())).unwrap_err().to_string();
+        assert!(error.contains(&format!("takes {needed} bytes of host memory, {} are admitted", needed - 1)), "{error}");
+    }
+}
+
+/// Bit for bit what `_compute_bailing_default_rope_parameters` of the official checkpoint gives in PyTorch 2.12 on the CPU.
+#[test]
+fn the_frequencies_are_the_official_ones() {
+    let official: [u32; 32] = [0x3f800000, 0x3f17628e, 0x3eb30ad2, 0x3e53c09f, 0x3dfa7046, 0x3d9418a3, 0x3d2f2717, 0x3ccf26f9, 0x3c74ff79,
+        0x3c10e102, 0x3bab58fd, 0x3b4aa6e9, 0x3aefacf0, 0x3a8dbb46, 0x3a27a00d, 0x39c63fe0, 0x396a77ff, 0x390aa70b, 0x38a3fbd1, 0x3841f152,
+        0x37e56002, 0x3787a3ef, 0x37206bd4, 0x36bdbab9, 0x3660645b, 0x3604b194, 0x359cefa8, 0x35399b8e, 0x34db846a, 0x3481cf9d, 0x341986dd, 0x33b5934f];
+    let found = inv_freq(&config()).chunks(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
+    assert_eq!(found, official);
+}
+
+/// The names of the launch list lead to the bytes of the arena, whichever way they came.
+fn check_bound(card: &Card, weights: &Weights, library: &cuteafd_ffi::NativeLibrary) -> Result<()> {
+    let oracle = mounted(card)?;
+    let check = |buffer: Buffer, name: &str| -> Result<()> {
+        let mut data = vec![0; buffer.bytes];
+        library.copy_d2h_quiescent(&mut data, buffer)?;
+        ensure!(data == oracle.view_bytes(name)?, "{name} is bound to other bytes");
+        Ok(())
+    };
+    check(weights.weight(Weight::InvFreq)?, INV_FREQ)?;
+    check(weights.weight(Weight::ConvW(1))?, "model.layers.1.attention.conv_w")?;
+    let kv = matrix(card.cfg, 2 + card.gpu, Matrix::KvA);
+    let Loaded::Bf16(buffer) = weights.matrix(2 + card.gpu, Matrix::KvA)? else { bail!("kv_a is still encoded") };
+    check(buffer, &kv)?;
+    let Loaded::Encoded(q) = weights.matrix(0, Matrix::Q)? else { bail!("q_proj has no encoded form") };
+    check(q.payload.buffer, "model.layers.0.attention.q_proj.trellis")?;
+    ensure!(weights.embedding().is_ok() == (card.gpu == 0) && weights.head().is_ok() == (card.gpu == 0), "head or embedding on the wrong card");
+    ensure!(weights.encoded().count() == card.staging.len(), "encoded matrices");
+    ensure!(weights.backing()?.buffer.bytes >= card.arena.bytes(), "backing");
+    Ok(())
+}
+
+#[test]
+fn mounted_weights_are_bound_by_the_names_of_the_launches() -> Result<()> {
+    let package = package(BPW4, |_| false);
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    for gpus in [1, 2] {
+        for gpu in 0..gpus {
+            fixture.configure_memory(&library, gpu as i32, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let planned = plan(&package, gpu, gpus);
+            let card = planned.card(&package);
+            let device = Device { library: &library, id: gpu as i32 };
+            let arena = DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA)?;
+            check_bound(&card, &Weights::load(device, &card, &arena, mount_host_bytes(&card)?)?, &library)?;
+        }
+    }
+    Ok(())
+}
+
+/// Two or four Sparks: the group of the cards, with a layer of experts on each.
+fn check_group<const N: usize>(package: &Package) -> Result<()> {
+    let planned: [Planned; N] = std::array::from_fn(|gpu| plan(package, gpu, N));
+    let group = Group::new(std::array::from_fn(|gpu| planned[gpu].card(package)), package.expected.clone());
+    let budgets = group.demand()?.map(|demand| demand.staging.bytes().unwrap());
+    let experts: [RoutedLayerStaging; N] = std::array::from_fn(|gpu| package.experts(&[N], gpu, [1, N], false).remove(0));
+    let land = |budgets| {
+        let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| group.selection(view, rank, staging);
+        check_group_landing(&package.view, group.layouts(), group.contract(&selection), budgets, &experts, |rank| mounted(&group.cards[rank]))
+    };
+    land(budgets)?;
+    for rank in 0..N {
+        let mut short = budgets;
+        short[rank] -= 1;
+        let error = land(short).unwrap_err();
+        ensure!(format!("{error:#}").contains("host admission exceeded"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pushed_cards_match_mounted_ones() -> Result<()> {
+    for codes in [BPW4, BPW2] {
+        let package = package(codes, |_| false);
+        package.mark();
+        check_group::<1>(&package)?;
+        check_group::<2>(&package)?;
+    }
+    // With matrices that FITQ kept in 16 bits.
+    let package = package(BPW4, |name| name == EMBEDDING || name.ends_with("kv_a_proj_with_mqa.weight") || name.ends_with("gate_proj.weight") && !name.contains(".experts."));
+    package.mark();
+    check_group::<1>(&package)?;
+    check_group::<2>(&package)
+}
+
+/// All experts on two cards, through the group that has no Sparks.
+#[test]
+fn pushed_cards_without_sparks_match_mounted_ones() -> Result<()> {
+    for codes in [BPW2, BPW4] {
+        let package = package(codes, |_| false);
+        package.mark();
+        let planned = [0, 1].map(|gpu| plan(&package, gpu, 2));
+        let group = Group::new([0, 1].map(|gpu| planned[gpu].card(&package)), package.expected.clone());
+        let budgets = group.demand()?.map(|demand| demand.staging.bytes().unwrap());
+        let experts = [0, 1].map(|gpu| package.experts(&[1, 2, 3], gpu, [1, 2], false));
+        let set = |layers: &Vec<RoutedLayerStaging>, short: usize| {
+            let refs = layers.iter().collect::<Vec<_>>();
+            let push = RoutedPush::new(&refs, 0)?;
+            RtxSet::new(package.view.snapshot(), layers.clone().into(), push.device_bytes(), push.tail_bytes(), push.pinned_bytes() - short)
+        };
+        assert!(set(&experts[0], 1).is_err());
+        let sets = vec![[set(&experts[0], 0)?, set(&experts[1], 0)?]];
+        let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| group.selection(view, rank, staging);
+        let mut bound = 0;
+        check_fitq2_alone(&package.view, group.layouts(), group.contract(&selection), budgets, sets, &experts,
+            |rank| mounted(&group.cards[rank]), |rank, arena| {
+                bound += 1;
+                check_bound(&group.cards[rank], &adopt(&group.cards[rank], arena)?, arena.allocation().device.library)
+            })?;
+        assert_eq!(bound, 2);
+    }
+    Ok(())
+}
+
+/// Every rank of two Sparks (EP1 x TP2) and four (EP2 x TP2).
+#[test]
+fn pushed_sparks_match_mounted_ones() -> Result<()> {
+    for codes in [BPW4, BPW2] {
+        let package = package(codes, |_| false);
+        package.mark();
+        for sparks in [2, 4] {
+            let mut seen = 0;
+            for rank in 0..sparks {
+                let layers = package.experts(&[1, 2, 3], rank, [sparks / 2, 2], true);
+                assert!(layers.iter().all(|layer| layer.spark && layer.world == 2 && layer.rank == rank % 2));
+                seen += layers[0].experts;
+                check_landing(package.view.snapshot(), &layers).with_context(|| format!("Spark {rank} of {sparks}"))?;
+            }
+            assert_eq!(seen, 2 * package.cfg.experts);
+            let found = package.experts(&[1, 2, 3], 0, [1, 2], true).iter().flat_map(|layer| layer.projections.iter().map(|p| p.marker))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(found.len(), codes.len(), "every code of the package");
+        }
+    }
+    Ok(())
+}
