@@ -4,6 +4,7 @@ use super::{
     GLM54_MAX_IMAGE_TOKENS, ImageGrid, Resample, Result, RgbImage, glm_canvas, glm_resize, invalid,
 };
 
+pub const MAX_SAMPLES: usize = 2048;
 const FACTOR: u32 = 28;
 const MIN_AREA: u64 = 16 * 28 * 28;
 
@@ -26,7 +27,7 @@ impl Clip {
             return Err(invalid("invalid GLM video metadata"));
         }
         let duration = frames as f64 / fps;
-        let count = ((duration * 2.) as usize).min(2048);
+        let count = ((duration * 2.) as usize).min(MAX_SAMPLES);
         if count == 0 || !duration.is_finite() || !fps.recip().is_finite() {
             return Err(invalid("GLM video has no usable half-second samples"));
         }
