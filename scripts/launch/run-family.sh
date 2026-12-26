@@ -4181,8 +4181,9 @@ fi
 [[ "$family" != glm54 ]] || family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
 prefix_points="$(family_prefix_points "$family")"
 if [[ -n "$prefix_points" ]]; then
+  [[ "$prefix_points" != auto ]] || prefix_points="" # the server's own default
   prefix_points="$(get PREFIX_POINT_BOUNDARIES "$prefix_points")"
-  [[ "$prefix_points" == auto ]] || family_args+=(--prefix-point-boundaries "$prefix_points")
+  [[ -z "$prefix_points" ]] || family_args+=(--prefix-point-boundaries "$prefix_points")
 fi
 if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
   release_kv_cache dense_gqa_kv GQA_KV_CACHE

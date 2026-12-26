@@ -570,7 +570,7 @@ EOF
 }
 # PREFIX_POINT_BOUNDARIES when it is unset, for the families that accept it.
 #   N: a snapshot in front of each of the last N messages, plus the one in front of the first user message
-#   auto: only the one in front of the first user message (the server's own default)
+#   auto: only the one in front of the first user message; these servers do that by themselves
 #   0: neither; for families where that snapshot has not run on hardware yet
 family_prefix_points() {
   case "$1" in

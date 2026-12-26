@@ -944,7 +944,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
     let mut nextn = args.nextn.map(|(bytes, _)|
         super::fitq2::mtp::qualification::Serving::bind(engine, args, bytes)).transpose()?;
     let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS,
-        Some(crate::shared::prefix::GLM_USER))?;
+        Some(crate::shared::prefix::GLM_USER), true)?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos.clone());

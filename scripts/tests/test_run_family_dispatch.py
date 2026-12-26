@@ -4845,6 +4845,19 @@ def test_hy4_flash_can_turn_the_shared_start_snapshot_off(tmp_path: Path) -> Non
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
 
 
+def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() -> None:
+    """#1389: a server started without the launcher must not turn it on for a family that has not run it on hardware."""
+    import re
+
+    on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
+          if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
+    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "mimo_v2"}
+    points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
+                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
+    # Dense Qwen asks for one more point, which includes this one.
+    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "1"]
+
+
 # None is the server's own default, which takes the snapshot in front of the first user message.
 @pytest.mark.parametrize("config, keys, default", [
     pytest.param(GLMF_FITQ_CONFIG, EXL3_PREFILL_KEYS, None, id="glm5_flash"),
@@ -4854,9 +4867,9 @@ def test_hy4_flash_can_turn_the_shared_start_snapshot_off(tmp_path: Path) -> Non
                  None, id="glm5"),
 ])
 def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict, keys: str, default: str | None) -> None:
-    """#1304, #1389: `0` turns it off, `auto` leaves it to the server, unset is the family's default."""
+    """#1304, #1389: `0` turns it off, `auto` on, unset is the family's default."""
     for name, key, passed in (("unset", "", default), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0"),
-                              ("on", "PREFIX_POINT_BOUNDARIES=auto\n", None)):
+                              ("on", "PREFIX_POINT_BOUNDARIES=auto\n", "auto")):
         result = _family_launch_result(tmp_path / name, config, "test/shared-start", keys + key)
         assert result.returncode == 0, result.stderr
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
@@ -4901,7 +4914,7 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
-    for name, key, passed in (("unset", "", "0"), ("on", "PREFIX_POINT_BOUNDARIES=auto\n", None)):
+    for name, key, passed in (("unset", "", "0"), ("on", "PREFIX_POINT_BOUNDARIES=auto\n", "auto")):
         result = launch(tmp_path / name, key)
         assert result.returncode == 0, result.stderr
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed

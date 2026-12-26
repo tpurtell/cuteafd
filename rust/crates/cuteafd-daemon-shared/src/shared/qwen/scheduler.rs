@@ -116,9 +116,11 @@ pub trait Backend<'a> {
     fn max_verify_rows_per_sequence(&self) -> Option<usize> { None }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
     /// How the chat template opens a user message: its control token and the role's name.
-    /// Naming it keeps a snapshot of everything before the first one (tools and system prompt)
-    /// for other conversations. `None`: not checked for this family, nothing changes.
+    /// Naming it lets `--prefix-point-boundaries` keep a snapshot of everything before the first one
+    /// (tools and system prompt) for other conversations. `None`: not checked for this family.
     fn user_header(&self) -> Option<(&str, &str)> { None }
+    /// Whether that snapshot is on without the option. Off until it has run on the family's hardware.
+    fn shared_start_by_default(&self) -> bool { false }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
     /// Observe the scheduler's sole selector before readiness. Families whose
@@ -1850,7 +1852,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
             }
         }
-        let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header())?;
+        let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header(),
+            engine.shared_start_by_default())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
@@ -1938,7 +1941,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         let prompt = ready.job();
                         if cache.enabled() && !prefills.is_empty() && !ready.cold()
                             && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
-                            if let Some(point) = prefix.shared_start(&prompt.tokens, starts.user()) {
+                            if let Some(point) = prefix.shared_start(&prompt.tokens, &starts) {
                                 // The media waiter's earlier peek can be stale after queueing.
                                 cache.tick();
                                 let resume = peek_prompt(engine, cache, neural, prompt);

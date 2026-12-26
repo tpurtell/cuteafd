@@ -327,6 +327,8 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         Some(crate::shared::prefix::HY4_USER)
     }
 
+    fn shared_start_by_default(&self) -> bool { true }
+
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary {
         self.library
     }
