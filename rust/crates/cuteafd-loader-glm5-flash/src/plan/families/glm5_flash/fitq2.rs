@@ -28,7 +28,7 @@ pub fn local_serving_warning(
     manifest: &Manifest,
     decode_rows: u32,
     prefill: Request,
-    decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+    decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
 ) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
     cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "fitq2_serving",
@@ -1683,6 +1683,40 @@ mod tests {
             assert!(!report.executable() && !report.wip_launchable());
             assert!(!report.native_serving_admitted && report.unqualified_work_warnings.is_empty());
             assert_eq!(report.fitq2.unwrap().routed_abi, abi);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_public_layout_rejects_incompatible_launches() -> Result<()> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, layout::LayoutOptions, spec::DraftOwnership};
+        let dir = tempfile::tempdir()?;
+        generate_with_geometry(dir.path(), 512, 8192)?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let target = LayoutOptions {
+            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+            head_split: true, glmf_drafter_disabled: true, decode_graphs: true,
+            ..Default::default()
+        };
+        let plan = |layout, placement| input.plan(&PlanOptions {
+            placement, layout: Some(layout), draft_ownership: Some(DraftOwnership::None), ..Default::default()
+        });
+        for layout in [
+            LayoutOptions { glmf_drafter_disabled: false, ..target.clone() },
+            LayoutOptions { host_embedding: true, ..target.clone() },
+            LayoutOptions { decode_graphs: false, ..target.clone() },
+            LayoutOptions { glmf_drafter_disabled: false, tp2_dflash: true, ..target.clone() },
+        ] {
+            let report = plan(layout, ExpertPlacement::Local)?;
+            assert!(!report.executable() && !report.wip_launchable());
+            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires local TP2")),
+                "{:?}", report.hints);
+            assert!(report.unqualified_work_warnings.is_empty());
+        }
+        let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, ..target.clone() };
+        for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
+            assert!(!report.executable() && !report.wip_launchable());
+            assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
         }
         Ok(())
     }

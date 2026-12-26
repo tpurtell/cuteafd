@@ -1794,6 +1794,34 @@ mod prefill_plan_tests {
     }
 
     #[test]
+    fn fitq2_warning_matches_plan_after_launch_resolves_auto() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
+            generate_dense_checkpoint, local_serving_warning, set_activation_block,
+        };
+        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_decode, fitq_prefill};
+        let dir = tempfile::tempdir()?;
+        generate_dense_checkpoint(dir.path())?;
+        let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
+            "--native-lib", "/native", "--split-device", "1", "--local-experts",
+            "--decode-rows", "64", "--exl3-prefill", "auto", "--exl3-decode", "auto"])?.engine;
+        for (block, prefill) in [(128.into(), fitq_prefill::Request::Auto),
+            (64.into(), fitq_prefill::Request::Exact), (serde_json::Value::Null, fitq_prefill::Request::Exact)] {
+            set_activation_block(dir.path(), Some(block))?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let manifest = view.fitq2().unwrap();
+            let planned = local_serving_warning(manifest, 64, prefill, fitq_decode::Decode::EXACT);
+            assert!(planned.format().starts_with("[UNQUALIFIED_WORK] area=fitq2_serving family=glm5_flash "));
+            assert_eq!(planned.cell, format!("2xRTX+0xSpark/weights={}/rows=64/prefill={prefill}/decode=exact",
+                manifest.weights_sha256));
+            for decode in [fitq_decode::Request::AUTO, fitq_decode::Request::EXACT] {
+                args.fitq_decode = decode;
+                assert_eq!(super::serve::fitq2_serving_warning(&args, manifest)?, planned);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq2_public_startup_requires_a_local_tp2_target() -> Result<()> {
         let dir = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint(dir.path())?;
@@ -1809,6 +1837,12 @@ mod prefill_plan_tests {
         args.draft = Some(dir.path().to_owned());
         assert!(refusal(&args).contains("TP2 target"));
         args.draft = None;
+        assert!(refusal(&EngineArgs { tp2_dflash: true, ..args.clone() }).contains("full local TP2 target"));
+        assert!(refusal(&EngineArgs { skip_experts: true, ..args.clone() }).contains("TP2 target"));
+        assert!(refusal(&EngineArgs { decode_graphs: false, ..args.clone() }).contains("decode graphs"));
+        let mut host = args.clone();
+        host.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Host;
+        assert!(refusal(&host).contains("GPU embedding"));
         args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(128);
         for block in [64.into(), serde_json::Value::Null] {
             cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block(dir.path(), Some(block))?;
@@ -2969,6 +3003,8 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
+        ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
+            "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
         use crate::shared::experts::rtx::push::PushPolicy;
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,

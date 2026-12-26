@@ -3164,6 +3164,21 @@ def _deployment_plans(result: subprocess.CompletedProcess[str]) -> list[list[str
             if " plan " in line and "--deployment" in line and line.startswith("docker ")]
 
 
+@pytest.mark.parametrize("embedding", [None, "gpu", "host"])
+def test_glmf_plan_and_server_get_the_same_embedding_placement(tmp_path, embedding):
+    keys = "RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+    if embedding:
+        keys += f"EMBEDDING={embedding}\n"
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", keys)
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-glmf" in line)
+    for argv in [*plans, shlex.split(serve)]:
+        assert argv.count("--embedding-placement") == 1, argv
+        assert argv[argv.index("--embedding-placement") + 1] == (embedding or "gpu")
+
+
 @pytest.mark.parametrize("value", [None, "auto", "int8", "exact", "core:int8,rtx:exact"])
 def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, value):
     # The plan prices and refuses what the engine will run, so it gets the same value (#898). The coordinator's

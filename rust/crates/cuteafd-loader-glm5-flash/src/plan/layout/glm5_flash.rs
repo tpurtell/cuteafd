@@ -600,7 +600,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
                 report.native_serving_admitted = true;
-                let warning = fitq2::local_serving_warning(manifest, options.decode_rows, options.fitq_prefill, options.fitq_decode);
+                let warning = fitq2::local_serving_warning(
+                    manifest, options.decode_rows, options.fitq_prefill, options.fitq_decode.opt_in(),
+                );
                 notes.push(warning.format());
                 report.unqualified_work_warnings.push(warning);
             }

@@ -275,6 +275,16 @@ pub(super) fn open_serving(args: &super::EngineArgs, remote_vision: bool) -> Res
     super::open_selected(args, local_target)
 }
 
+pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, manifest: &cuteafd_loader_io::formats::fitq2::Manifest)
+    -> Result<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    // The engine normalizes a private copy. Use the same activation contract for this launch's identity.
+    let mut resolved = args.clone();
+    super::fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
+    Ok(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
+        manifest, resolved.resolved_decode_rows().try_into()?, resolved.fitq_prefill, resolved.fitq_decode.opt_in(),
+    ))
+}
+
 fn nextn_enabled(fitq_target: bool) -> bool {
     cfg!(feature = "dev-glmf-fitq2") && fitq_target
 }
@@ -397,9 +407,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
         let spark = matches!(engine.experts(), Some(super::engine::Experts::Spark { .. }));
         if let Some(manifest) = opened.view.fitq2().filter(|_| !spark && args.nextn.is_none()) {
-            cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
-                manifest, args.resolved_decode_rows().try_into()?, args.fitq_prefill, args.fitq_decode,
-            ).emit();
+            fitq2_serving_warning(&args, manifest)?.emit();
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,

@@ -4912,6 +4912,7 @@ audio_encoder_hash=""
   fi
   # Rust resolves recurrent storage and prefix defaults from the same concurrency.
   if [[ "$family" == glm5_flash ]]; then
+    plan_draft_args+=(--embedding-placement "$embedding")
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     # The plan resolves VISION=auto as serve-glmf would serve it: with the template source serving
