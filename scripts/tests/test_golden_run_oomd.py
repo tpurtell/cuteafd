@@ -133,10 +133,13 @@ def _run_arm_fixture(tmp_path, monkeypatch, *, proc_rc, journal_stdout=None, jou
         cmd += ["fake"]
         return cmd, {}
 
-    def _fake_query(since_epoch, until_epoch, *, container_id=None, **_kw):
+    def _fake_query(since_epoch, until_epoch, *, container_id=None, container_ids=None, worker_container_ids=None, **_kw):
         if not journal_ok:
             return None
-        return gr.partition_oomd_kill_lines(journal_stdout or "", container_id=container_id)
+        return gr.partition_oomd_kill_lines(
+            journal_stdout or "", container_id=container_id, container_ids=container_ids,
+            worker_container_ids=worker_container_ids,
+        )
 
     monkeypatch.setattr(gr, "docker_command", _fake_docker_cmd)
     monkeypatch.setattr(gr, "PowerSampler", _FakeSampler)
@@ -323,6 +326,177 @@ def test_remote_oomd_probe_script_executes_cleanly_in_python(tmp_path):
     assert data["container_id"] == OUR_CID
     assert not cid_file.exists()
     assert isinstance(data["journal_ok"], bool)
+
+    res_empty = subprocess.run(
+        ["python3", "-c", gr.REMOTE_OOMD_PROBE, "", "1000", "1010"],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    data_empty = json.loads(res_empty.stdout.strip())
+    assert data_empty["container_id"] is None
+    assert isinstance(data_empty["journal_ok"], bool)
+
+
+def test_run_arm_attributes_local_and_remote_worker_oomd_kills_and_ignores_unrelated(tmp_path, monkeypatch):
+    local_worker_cid = "1111111111111111111111111111111111111111111111111111111111111111"
+    remote_worker_cid = "2222222222222222222222222222222222222222222222222222222222222222"
+    local_worker_kill = (
+        f"2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: "
+        f"Killed /cuteafd.slice/cuteafd-containers.slice/docker-{local_worker_cid}.scope due to memory pressure"
+    )
+    remote_worker_kill = (
+        f"2026-12-27T06:51:19+08:00 ostrich systemd-oomd[900]: "
+        f"Killed /system.slice/docker-{remote_worker_cid}.scope due to memory pressure"
+    )
+    remote_unrelated_kill = (
+        f"2026-12-27T06:51:18+08:00 ostrich systemd-oomd[900]: "
+        f"Killed /system.slice/docker-{OTHER_CID}.scope due to memory pressure"
+    )
+
+    def _run_with_workers(subdir, hosts, start_cids, *, local_journal="", remote_journals=None,
+                          proc_rc=1, worker_start_fail=False):
+        root = tmp_path / subdir / "golden"
+        root.mkdir(parents=True)
+        spark_rec = {
+            h: dict(
+                root="/spark/slot", image="spark:img", image_id="sha256:" + "f" * 64,
+                seal_sha256="b" * 64, artifacts={}, variants={}, packages={},
+                snapshot="/snap", hub="/hub", serving_args=[], spark_policy=[],
+            )
+            for h in hosts
+        }
+        slot = dict(
+            instance="inst", slot="slot", root=str(tmp_path), image="dev:img", image_id="sha256:" + "a" * 64,
+            image_record={"tags": []}, seal_sha256="b" * 64, artifact_manifest_sha256="c" * 64,
+            source_commit="d" * 40, source_dirty=False, sparks=spark_rec,
+        )
+        state = dict(
+            task="t1434w", family="ling33", root=str(root), gpus=[0], locks=["sparks", "gpu0"],
+            snapshot="/snap", snapshot_container="/snap", hub="/hub", timeout=30,
+            golden=["ling33-golden", "--peers", "{peers}"], extra_mounts=[], mode="golden",
+            native_test=None, native_test_sha256=None, fixtures=None, fixtures_writable=False,
+            sparks=dict(
+                hosts=hosts, peers_csv="10.0.0.1:19451", port=19451, layers=[0],
+                config={}, memory="32g", ready_timeout=10, poll_s=0.01, env={}, args=[],
+            ),
+            rdma=True, serving_args=[], slots={"A": slot},
+        )
+        arms = {"A": {"instance": "inst", "slot": "slot", "env": {}, "args": []}}
+
+        class _FakeSampler:
+            def __init__(self, *_a, **_kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def summary(self): return {}
+
+        class _FakeProc:
+            pid = 999997
+
+            def __init__(self, cmd, stdout):
+                self._polled = None
+                if "--cidfile" in cmd:
+                    Path(cmd[cmd.index("--cidfile") + 1]).write_text(OUR_CID + "\n")
+                stdout.write("coordinator starting...\n")
+                stdout.flush()
+
+            def wait(self, timeout=None):
+                self._polled = proc_rc
+                return proc_rc
+
+            def poll(self):
+                return self._polled
+
+        def _fake_docker_cmd(st, name, arm, sl, out_dir, golden, packages=None, *, cidfile=None):
+            cmd = ["docker", "run", "--rm"]
+            if cidfile:
+                cmd += ["--cidfile", str(cidfile)]
+            cmd += ["fake"]
+            return cmd, {}
+
+        def _fake_ssh(host, command, timeout=120, check=True):
+            if "journalctl" in command:
+                if remote_journals is not None and host in remote_journals and remote_journals[host] is None:
+                    return subprocess.CompletedProcess(args=["ssh"], returncode=255, stdout="", stderr="ssh failed")
+                out = (remote_journals or {}).get(host, "")
+                payload = json.dumps({"container_id": None, "journal_ok": True, "stdout": out})
+                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=payload + "\n", stderr="")
+            if "docker run -d" in command:
+                return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=start_cids[host] + "\n", stderr="")
+            return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(gr.spark_plan, "options", lambda *_a, **_kw: {})
+        monkeypatch.setattr(gr.spark_plan, "policy_args", lambda *_a, **_kw: [])
+        monkeypatch.setattr(gr.spark_plan, "rank_limits", lambda _r, hs, *_a: (None, [1 << 30 for _ in hs]))
+        monkeypatch.setattr(gr, "spark_package_files", lambda *_a, **_kw: (tmp_path, {}))
+        monkeypatch.setattr(gr, "worker_command", lambda _st, _arm, _rank, _rec: ["docker", "run", "-d", "worker"])
+        monkeypatch.setattr(gr, "worker_state", lambda _h, _n: "exited" if worker_start_fail else "ready")
+        monkeypatch.setattr(gr, "stop_workers", lambda *_a, **_kw: [])
+        monkeypatch.setattr(gr, "docker_command", _fake_docker_cmd)
+        monkeypatch.setattr(gr, "PowerSampler", _FakeSampler)
+        monkeypatch.setattr(gr, "governor_summary", lambda: None)
+        monkeypatch.setattr(gr, "remove_container", lambda _name: None)
+        monkeypatch.setattr(gr, "ssh", _fake_ssh)
+        monkeypatch.setattr(gr.os, "killpg", lambda _pid, _sig: None)
+        monkeypatch.setattr(gr.subprocess, "Popen", lambda cmd, stdout, **_kw: _FakeProc(cmd, stdout))
+        monkeypatch.setattr(
+            gr, "query_oomd_kills",
+            lambda _s, _u, *, container_id=None, container_ids=None, worker_container_ids=None, **_kw:
+                gr.partition_oomd_kill_lines(
+                    local_journal, container_id=container_id, container_ids=container_ids,
+                    worker_container_ids=worker_container_ids,
+                ),
+        )
+        rec = gr.run_arm(state, "A", 1, arms)
+        summary = gr.write_summary(state, [rec], [])
+        return rec, root / "A" / "r1", summary
+
+    # 1. Local worker container killed by systemd-oomd while coordinator fails with exit 1.
+    rec_local, run_local, sum_local = _run_with_workers(
+        "local-worker", ["localhost"], {"localhost": local_worker_cid},
+        local_journal="\n".join([OTHER_KILL_LINE, local_worker_kill]), proc_rc=1,
+    )
+    assert rec_local["exit"] == 1
+    assert rec_local["worker_cids"] == {"localhost": [local_worker_cid]}
+    assert rec_local["oomd_kills"] == [local_worker_kill]
+    assert "expert worker killed by systemd-oomd" in rec_local["problem"]
+    assert local_worker_kill in (run_local / "log").read_text()
+    assert OTHER_KILL_LINE not in (run_local / "log").read_text()
+    assert local_worker_kill in sum_local
+
+    # 2. Remote Spark worker killed on ostrich during start_workers readiness (coordinator never launched!).
+    rec_remote, run_remote, sum_remote = _run_with_workers(
+        "remote-worker", ["ostrich"], {"ostrich": remote_worker_cid},
+        remote_journals={"ostrich": "\n".join([remote_unrelated_kill, remote_worker_kill])},
+        worker_start_fail=True,
+    )
+    assert rec_remote["exit"] == 1
+    assert rec_remote["worker_cids"] == {"ostrich": [remote_worker_cid]}
+    assert rec_remote["oomd_kills"] == [remote_worker_kill]
+    assert "expert worker killed by systemd-oomd" in rec_remote["problem"]
+    assert remote_worker_kill in (run_remote / "log").read_text()
+    assert remote_unrelated_kill not in (run_remote / "log").read_text()
+    assert remote_worker_kill in sum_remote
+
+    # 3. Unrelated container kill on ostrich MUST NOT be attributed to this arm!
+    rec_unrel, run_unrel, _ = _run_with_workers(
+        "remote-unrelated", ["ostrich"], {"ostrich": remote_worker_cid},
+        remote_journals={"ostrich": remote_unrelated_kill}, proc_rc=1,
+    )
+    assert rec_unrel["exit"] == 1
+    assert rec_unrel["problem"] is None
+    assert "oomd_kills" not in rec_unrel
+    assert "systemd-oomd" not in (run_unrel / "log").read_text()
+
+    # 4. Unreachable remote worker host on exit 137 marks oomd_check='partial' and notes it honestly.
+    rec_partial, run_partial, _ = _run_with_workers(
+        "remote-partial", ["ostrich"], {"ostrich": remote_worker_cid},
+        remote_journals={"ostrich": None}, proc_rc=137,
+    )
+    assert rec_partial["exit"] == 137
+    assert rec_partial["oomd_check"] == "partial"
+    assert "oomd_kills" not in rec_partial
+    partial_log = (run_partial / "log").read_text()
+    assert "no matching systemd-oomd entry for this container" in partial_log
+    assert "could not be checked on worker host(s): ostrich" in partial_log
 
 
 @pytest.mark.parametrize("arm_rc,expected_rc", [(137, 137), (1, 1), (0, 0)])
