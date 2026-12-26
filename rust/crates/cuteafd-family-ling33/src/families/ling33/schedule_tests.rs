@@ -179,7 +179,7 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
     let at_backend = leaving.clone();
     let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
-    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks }, watched, |rig: Rig<'_, Watched>| {
+    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[] }, watched, |rig: Rig<'_, Watched>| {
         let rig = rig.with_host(host).with_selector()?;
         let (backend, sizes) = (&rig.backend, rig.backend.sizes());
         let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);

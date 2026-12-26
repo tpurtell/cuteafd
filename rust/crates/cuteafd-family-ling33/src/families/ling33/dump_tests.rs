@@ -51,7 +51,7 @@ impl Taps for Painted<'_> {
 }
 
 fn with_gpus(gpus: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS }, run)
+    on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, run)
 }
 
 fn read(path: &Path) -> Result<(Value, Vec<u8>)> {

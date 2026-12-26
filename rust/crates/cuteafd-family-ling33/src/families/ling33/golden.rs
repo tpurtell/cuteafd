@@ -16,7 +16,6 @@ use super::{
     layers::Buf,
     options::EngineArgs,
     pools::{self, UNIT_ROWS},
-    prefill::MIN_ROWS,
     prefix::{Keep, Kept},
     scheduler::{Backend, DraftState, Placement, Sizes, TextOnly},
     startup::with_runtime,
@@ -24,7 +23,6 @@ use super::{
 use crate::shared::{
     golden_identity::{hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
         Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
-    prefill_pipeline::prefill_units,
     prefix::{view, HostCopyEngine, PrefixArgs},
     qwen::scheduler::{Backend as _, PrefillSeq, Verified},
     token_io::DeviceLogits,
@@ -161,14 +159,6 @@ fn packed_rows(unit: usize) -> Result<usize> {
     Ok(rows)
 }
 
-/// The longest call of whole pages that runs as one unit, with nothing else in flight, in a launch of `waves` units.
-fn alone_rows(unit: usize, waves: usize) -> Result<usize> {
-    for rows in (PAGE_ROWS..=unit).rev().step_by(PAGE_ROWS) {
-        if prefill_units(rows, unit, waves, MIN_ROWS)?.len() == 1 { return Ok(rows); }
-    }
-    bail!("no call of whole pages is a single unit of {unit} rows")
-}
-
 /// Stands where a drafter would, so that a step's rows may be rejected. It reads nothing.
 struct NoDrafter;
 
@@ -188,8 +178,6 @@ struct Mounted<'r, 'a> {
     cache: Option<(Cache<'a>, Kept<'a>)>,
     /// Where a restored request has to come from.
     tier: Tier,
-    /// Rows of a prefill call that is one unit.
-    alone: usize,
 }
 
 fn rows_of(backend: &Served<'_>, logits: DeviceLogits) -> Result<Rows> {
@@ -198,8 +186,8 @@ fn rows_of(backend: &Served<'_>, logits: DeviceLogits) -> Result<Rows> {
 
 impl<'r, 'a> Mounted<'r, 'a> {
     /// With the cache that the launch serves.
-    fn new(backend: &'r Served<'a>, prefix: &PrefixArgs, alone: usize) -> Result<Self> {
-        let mut mounted = Self { backend, prefix: prefix.clone(), cache: None, tier: Tier::Device, alone };
+    fn new(backend: &'r Served<'a>, prefix: &PrefixArgs) -> Result<Self> {
+        let mut mounted = Self { backend, prefix: prefix.clone(), cache: None, tier: Tier::Device };
         mounted.mount(if backend.sizes().host_bytes > 0 { Tier::Host } else { Tier::Device })?;
         Ok(mounted)
     }
@@ -255,13 +243,16 @@ impl Runner for Mounted<'_, '_> {
     }
 
     /// The last rows are calls of their own in every run, so that equal prompts end in equal units. The rows before them
-    /// run as the scheduler runs them, or with one unit in flight in calls that are no longer than one unit.
+    /// run as the scheduler runs them, or one unit after the other.
     fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
         let (backend, limits) = (self.backend, self.backend.sizes().prefill);
         ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
         let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED.max(rows)));
-        let call = if waves == 1 { self.alone } else { limits.rows * limits.waves };
-        for tokens in before.chunks(call) { backend.prefill_device(s, tokens, 0, self.pool()?)?; }
+        if waves == 1 {
+            backend.prefill_alone(s, before, self.pool()?)?;
+        } else {
+            for tokens in before.chunks(limits.rows * limits.waves) { backend.prefill_device(s, tokens, 0, self.pool()?)?; }
+        }
         let mut out = Rows::new();
         backend.prefill_scored(s, scored, self.pool()?, |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
         ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
@@ -353,8 +344,7 @@ impl Proposer for Mounted<'_, '_> {
 /// Runs the cases on a launch that is ready. `runs[0]` is the long prompt.
 pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
     let sizes = backend.sizes();
-    let alone = alone_rows(sizes.prefill.rows, sizes.prefill.waves)?;
-    let mut mounted = Mounted::new(backend, args, alone)?;
+    let mut mounted = Mounted::new(backend, args)?;
     // First, while nothing has run in the last slot.
     reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
     for cases in runs { shapes(&mut mounted, cases, report)?; }
@@ -501,20 +491,14 @@ mod tests {
         }
     }
 
-    /// The packed prompts fit one unit, and the reference prefill runs calls that are one unit each.
+    /// The packed prompts fit one unit.
     #[test]
-    fn the_packs_and_the_single_units_fit_the_launch() -> Result<()> {
+    fn the_packs_fit_the_launch() -> Result<()> {
         for (unit, rows) in [(2752, 300), (1152, 300), (256, 89)] {
             assert_eq!(packed_rows(unit)?, rows);
             assert!((0..BATCH).map(|n| rows - 17 * n).sum::<usize>() <= unit);
         }
         assert!(packed_rows(64).is_err());
-        for (unit, waves) in [(2752, 3), (2752, 1), (256, 2), (1024, 4)] {
-            let alone = alone_rows(unit, waves)?;
-            assert!(alone % PAGE_ROWS == 0 && alone <= unit && prefill_units(alone, unit, waves, MIN_ROWS)?.len() == 1, "{unit} x {waves}: {alone}");
-            assert!(alone == unit || prefill_units(alone + PAGE_ROWS, unit, waves, MIN_ROWS)?.len() > 1, "{unit} x {waves}: {alone} is not the longest");
-        }
-        assert_eq!(alone_rows(2752, 1)?, 2752);
         Ok(())
     }
 
@@ -680,7 +664,7 @@ mod tests {
     #[test]
     fn a_launch_that_keeps_no_snapshots_runs_every_other_case() -> Result<()> {
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: 0 }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: 0, sparks: &[] }, |rig| {
                 let sizes = rig.backend.sizes();
                 assert_eq!((sizes.marks, sizes.host_bytes), (0, 0));
                 let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
@@ -708,10 +692,10 @@ mod tests {
     #[test]
     fn requests_go_on_from_snapshots_on_the_cards_and_in_main_memory() -> Result<()> {
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, |rig| {
                 let rig = rig.with_host(HOST);
                 let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
-                let mut mounted = Mounted::new(&rig.backend, &args, UNIT_ROWS)?;
+                let mut mounted = Mounted::new(&rig.backend, &args)?;
                 fill_as_computed(&rig)?;
                 let (mut report, (fixture, library)) = (Report::new("ling33-golden"), rig.fixture());
                 for at in RESUME_AT {
@@ -751,7 +735,7 @@ mod tests {
     fn restores_that_a_launch_does_not_run_are_named_with_the_reason() -> Result<()> {
         on_fixture(2, |rig| {
             let skipped = |args: PrefixArgs, tokens: usize| -> Result<(Vec<(String, String)>, usize)> {
-                let (mut mounted, mut report) = (Mounted::new(&rig.backend, &args, UNIT_ROWS)?, Report::new("ling33-golden"));
+                let (mut mounted, mut report) = (Mounted::new(&rig.backend, &args)?, Report::new("ling33-golden"));
                 restored(&mut mounted, &long(&rig, tokens), &RESUME_AT, &mut report)?;
                 assert!(report.failed().is_empty(), "{:?}", report.failed());
                 let run = report.checks.iter().filter(|check| !check.skipped).count();
@@ -781,7 +765,7 @@ mod tests {
         on_fixture(1, |rig| {
             let rig = rig.with_host(HOST);
             let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
-            let mut mounted = Mounted::new(&rig.backend, &args, UNIT_ROWS)?;
+            let mut mounted = Mounted::new(&rig.backend, &args)?;
             let tokens = &prompts(400)[0];
             for (kept_on, asked) in [(Tier::Device, Tier::Host), (Tier::Device, Tier::Device), (Tier::Host, Tier::Host)] {
                 mounted.retain_on(kept_on)?;

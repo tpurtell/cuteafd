@@ -286,6 +286,18 @@ impl<'a, M, X> Backend<'a, M, X> {
 
     /// Prefills one sequence, or several in one unit, and advances them.
     fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
+        self.prefill_within(&self.sizes.prefill, sequences, logit_rows, taps, pool)
+    }
+
+    /// Prefills a sequence with one unit after the other, whatever the launch has in flight: the run that a self-test
+    /// compares the units in flight with.
+    pub fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
+        if tokens.is_empty() { return Ok(()); }
+        self.prefill_within(&prefill::Limits { waves: 1, ..self.sizes.prefill }, &mut [(placement, tokens)], 0, Vec::new(), pool)
+    }
+
+    fn prefill_within(&self, limits: &prefill::Limits, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>,
+        pool: &RefPagePool) -> Result<()> {
         let table = self.table.borrow();
         for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool, &table)?; }
         let positions = sequences.iter().map(|(placement, tokens)| placement.positions(placement.len, tokens.len())).collect::<Result<Vec<_>>>()?;
@@ -300,8 +312,7 @@ impl<'a, M, X> Backend<'a, M, X> {
             let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Span { slot: placement.slot,
                 units: &placement.pages, start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
             for pair in host.pairs() { pair.start_checks(false)?; }
-            prefill::run(&mut Units { engine: &self.engine, host, table: &table, rows: &rows }, &self.engine.list, &spans, &self.sizes.prefill,
-                logit_rows)?;
+            prefill::run(&mut Units { engine: &self.engine, host, table: &table, rows: &rows }, &self.engine.list, &spans, limits, logit_rows)?;
             host.pairs().try_for_each(|pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }

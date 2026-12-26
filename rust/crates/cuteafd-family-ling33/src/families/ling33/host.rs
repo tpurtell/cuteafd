@@ -50,8 +50,43 @@ pub struct Job {
     /// The requests a packed unit's rows belong to.
     pub origins: Option<Arc<ReplyOrigins>>,
     /// The expert call the Sparks work on.
-    pub sent: Option<WaveTicket>,
+    pub sent: Option<Sent>,
 }
+
+/// A call on its way to the Sparks and back.
+pub enum Sent {
+    Wave(WaveTicket),
+    /// To [`Recorded`], with its rows.
+    #[cfg(test)]
+    Noted(usize),
+}
+
+impl Sent {
+    fn rows(&self) -> usize {
+        match self {
+            Self::Wave(ticket) => ticket.rows(),
+            #[cfg(test)]
+            Self::Noted(rows) => *rows,
+        }
+    }
+}
+
+/// One side of a call to Sparks that are not there: the engine on the CPU fixture has no link.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exchange {
+    /// The reply, not the request.
+    pub landed: bool,
+    pub layer: usize,
+    pub rows: usize,
+    pub decode: bool,
+    /// The rows of several requests in one unit.
+    pub packed: bool,
+}
+
+/// Stands in for the link: it sends and computes nothing, and keeps what the host asked of it.
+#[cfg(test)]
+pub type Recorded = Rc<std::cell::RefCell<Vec<Exchange>>>;
 
 impl Job {
     fn phase(&self) -> UsagePhase { if self.decode { UsagePhase::Decode } else { UsagePhase::Prefill } }
@@ -91,6 +126,8 @@ pub struct Host<'a> {
     /// Counts by layer which experts the rows are routed to, wherever those are.
     pub usage: Option<ExpertUsage<'a>>,
     requests: u64,
+    #[cfg(test)]
+    pub(super) recorded: Option<Recorded>,
 }
 
 impl<'a> Host<'a> {
@@ -119,7 +156,7 @@ impl<'a> Host<'a> {
             }
         };
         let head = Self::head(programs, engine, card, logit_rows)?;
-        Ok(Self { experts: cards, onboard, spark, head, taps: None, usage: None, requests: 0 })
+        Ok(Self { experts: cards, onboard, spark, head, taps: None, usage: None, requests: 0, #[cfg(test)] recorded: None })
     }
 
     fn head(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Option<(CoreHead<'a>, usize)>> {
@@ -131,11 +168,13 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// Every layer's experts on the GPUs, none of which computes anything. `card` is the plan of the first GPU.
+    /// The experts of the layers `on_sparks` with Sparks that are not there, every other layer's on the GPUs; none of them
+    /// computes anything. `card` is the plan of the first GPU.
     #[cfg(test)]
-    pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Self> {
-        let onboard = engine.list.layers.iter().filter(|layer| layer.routed).map(|layer| layer.layer).collect();
-        Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0 })
+    pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, on_sparks: &[usize]) -> Result<Self> {
+        let onboard = engine.list.layers.iter().filter(|layer| layer.routed && !on_sparks.contains(&layer.layer)).map(|layer| layer.layer).collect();
+        Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0,
+            recorded: (!on_sparks.is_empty()).then(Recorded::default) })
     }
 
     /// Everything allocated for the LM head and the counters of the routes. The experts on the cards report through
@@ -260,20 +299,26 @@ impl StepHost for Call<'_, '_> {
         let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         self.host.requests += 1;
         let (id, rows, layer) = (self.host.requests, call.rows, call.layer);
+        #[cfg(test)]
+        if let Some(recorded) = &self.host.recorded {
+            recorded.borrow_mut().push(Exchange { landed: false, layer, rows, decode: job.decode, packed: job.origins.is_some() });
+            job.sent = Some(Sent::Noted(rows));
+            return Ok(());
+        }
         let combined = job.origins.as_ref().map_or_else(|| single_reply_eligible(rows, kind), |origins| origins.combined_reply_eligible());
         let origins = job.origins.clone();
         let waves = self.host.spark.as_mut().context("Ling-3.3 has no Sparks")?.exchange()?;
         let layout = RouteStaging::new(rows, cfg.topk, cfg.hidden + cfg.hidden / 32)?;
         // SAFETY: the three buffers hold this call's rows in stream order, and are copied before later work on the
         // stream writes them again.
-        job.sent = Some(unsafe {
+        job.sent = Some(Sent::Wave(unsafe {
             waves.send(rows, waves.compact_payload(rows), layout, [call.route_ids, call.route_weights, call.input], stream, combined,
                 Box::new(move |routes, wire| {
                     let mut request = request(&cfg, id, layer, rows, kind, routes, wire)?;
                     if let Some(origins) = origins { origins.apply(&mut request)?; }
                     Ok(request)
                 }))?
-        });
+        }));
         Ok(())
     }
 
@@ -308,8 +353,17 @@ impl StepHost for Call<'_, '_> {
             // SAFETY: two buffers of this GPU with `rows` rows, ordered on its stream.
             return unsafe { copy_device_ordered(self.engine.gpus[call.gpu].stream.device.library, call.out, call.shared, rows * hidden * 2, stream) };
         }
-        let ticket = self.job.sent.take().context("no Ling-3.3 experts were sent")?;
-        ensure!(ticket.rows() == rows, "experts of {} rows land in a step of {rows}", ticket.rows());
+        let sent = self.job.sent.take().context("no Ling-3.3 experts were sent")?;
+        ensure!(sent.rows() == rows, "experts of {} rows land in a step of {rows}", sent.rows());
+        let ticket = match sent {
+            Sent::Wave(ticket) => ticket,
+            #[cfg(test)]
+            Sent::Noted(_) => {
+                let recorded = self.host.recorded.as_ref().context("a noted call without its record")?;
+                recorded.borrow_mut().push(Exchange { landed: true, layer: call.layer, rows, decode: self.job.decode, packed: self.job.origins.is_some() });
+                return Ok(());
+            }
+        };
         let slot = ticket.slot();
         let waves = self.host.spark.as_mut().context("Ling-3.3 has no Sparks")?.exchange()?;
         waves.land(ticket, stream)?;

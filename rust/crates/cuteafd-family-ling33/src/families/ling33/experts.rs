@@ -136,7 +136,7 @@ pub fn routes(cfg: &Ling33Config, cards: &[usize]) -> Vec<FfnRoute> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 mod plan_dev_tests;
 #[cfg(test)]

@@ -1062,26 +1062,43 @@ tokens, and video is refused.
 
 ### Ling-3.3-flash Serving
 
-Ling-3.3-flash (`ling33`, planned) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, or `./run.sh --wip SLOT` with
-`SPECULATOR=off` and `DECODE_GRAPHS=off`, on 1 or 2 RTX PRO 6000. It has not run on hardware yet. The server takes these settings
-and refuses the others by name:
+Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
+alone or with 1, 2 or 4 Sparks. It is planned and has not run on hardware yet. It serves text, without a drafter. With
+`./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
+for decode graphs, which the server refuses until it has them.
 
-| Setting | Default | Accepted |
+| Option | Default | Accepted |
 | --- | --- | --- |
-| `SPARK_COUNT` | set by the layout | 0, with `RTX_EXPERT_LAYERS=all`; the plan also places experts on 1, 2 or 4 Sparks, which the server does not start yet |
-| `ATTENTION_PLACEMENT` | `auto`: whole layers on one RTX, `layers` on two | `layers` on two RTX |
-| `EXL3_PREFILL` | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
-| `EXL3_DECODE` | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
-| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` |
-| `--kda-state` (`serve-ling33` and `ling33-golden` only) | `f32` | `f32`, `bf16`: half the memory for the recurrent states |
-| `DECODE_ROWS` | 64 | up to 128, and at most 6 for each request that decodes at once |
-| `DECODE_GRAPHS` | `on` in the launcher | `off`; there are no decode graphs yet |
-| `SPECULATOR` | `auto`: dSpark in the launcher | `off`; the server has no drafter yet |
-| `VISION` | `auto`: text only for now | `auto`, `off` |
-| `EMBEDDING` | `gpu` | `gpu` |
-| `PREFIX_PARTIAL` | `off` | `off`: a request goes on only where a snapshot was taken |
+| `--peers HOST:PORT,...` | none | 1, 2 or 4 Sparks, which hold the expert layers the cards have no room for; other counts are refused |
+| `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto`: as many as fit, from layer 4 upwards | `auto`, a number, `all`; with `all` the Sparks are not started |
+| `--split-device` | one RTX | the second RTX |
+| `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
+| `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
+| `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
+| `--mla-kv-cache` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` are refused |
+| `--kda-state` | `f32` | `f32`, `bf16` |
+| `--max-sequences` | 16 | see [Concurrency and serving](#concurrency-and-serving) |
+| `--decode-rows` | `auto` | see [Concurrency and serving](#concurrency-and-serving) |
+| `--prefill-waves` | set by the plan | 1 to 4 |
+| `--decode-graphs` | `false` | `false` |
+| `--expert-usage` | `true` | `true`, `false` |
+| `--embedding-placement` | `gpu` | `gpu` |
+| `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
+| `--draft` | none | refused: no drafter is built in |
+| `--vision` | `auto` | `auto`, `off`; both serve text only, and requests with images are refused |
+| `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 
-The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
+The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
+packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.
+With 4 Sparks each holds half of the experts and half of each of them (EP2xTP2), with 2 half of each expert, with 1 all.
+
+The weights are read from the mounted snapshot. A snapshot that lies in SparkNest is pushed to the cards and the Sparks
+instead; a push that cannot run is refused and is not replaced by the mount. The Sparks load while the cards load. A
+Spark that cannot be reached or reports another build ends the start before anything is served.
+
+`cuteafd ling33-golden` takes the engine options of `serve-ling33`, mounts the same launch and compares it with itself:
+one request and several at once, prefill units in flight and one after the other, packed prompts, decode steps of 1, 8
+and `DECODE_ROWS` rows, proposed rows and reused slots. `--report` and `--baseline` compare a pushed launch with a mounted one.
 
 ### ERNIE 5.5 Flash
 

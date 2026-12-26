@@ -19,17 +19,18 @@ use crate::shared::{
     memory::{budget, device::Device},
     memory_report,
     peer_split::probed_device,
-    placement::{load_while_admitting, spark_rings},
+    placement::load_while_admitting,
     prefix::{budget::HostBudget, PrefixArgs},
     qwen::{scheduler::Prompt, Encoder},
     selection_dump,
     spark_intake::SparkLink,
+    spark_start,
     vision::glm54::Glm54Images,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
-use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}, SparkEndpoint, SparkIngress};
+use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}};
 use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, NativeLibrary};
 use cuteafd_loader_glm54::{families::glm54::{
@@ -42,10 +43,7 @@ use cuteafd_loader_placement::{
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
     serving_capacity::{prefill_waves::PrefillPlan, spark_memory},
 };
-use cuteafd_transport::{
-    expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
-    worker_selection::ModelAdmission, ExpertV2Dtype, SparkSessionShape, TcpTransportConfig,
-};
+use cuteafd_transport::worker_selection::ModelAdmission;
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// What the plan needs to know of the machine, measured before the first weight.
@@ -196,9 +194,7 @@ impl Planned {
     /// What the coordinator asks of every Spark.
     fn spark_model(&self) -> Result<ModelAdmission> {
         let shape = &self.launch.shape;
-        ModelAdmission::for_clients(routed::GEOMETRY, SparkEndpoint { ring_depth: None, capacity: shape.most_rows().try_into()?, ingress: SparkIngress::Fp8K32,
-            partial_reply_bytes: None }, spark_rings(TcpTransportConfig::default().max_frame_bytes)?, 1,
-            routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves)?)
+        spark_start::model(routed::GEOMETRY, shape.most_rows(), routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves)?)
     }
 
     fn budgets(&self, kind: &str, count: usize) -> Result<Vec<usize>> { budget::available(&self.admitted.solved, kind, count) }
@@ -207,12 +203,7 @@ impl Planned {
     fn link<'a>(&self, args: &EngineArgs, library: &'a Arc<NativeLibrary>, device: Device<'a>) -> Result<SparkLink<'a>> {
         let cfg = &self.launch.catalog.cfg;
         let link = self.inputs.links.first().context("the plan has no link to the Sparks")?.clone();
-        let mut link = device.run(|| SparkLink::prepared(library, SparkWorld::canonical(args.peers.len())?, &args.peers, TcpTransportConfig::default(), link))?;
-        link.enable_terminal_ownership(library.clone())?;
-        let mut session = SparkSessionShape::new(self.launch.shape.most_rows().try_into()?, cfg.hidden.try_into()?, cfg.topk.try_into()?, ExpertV2Dtype::Fp8E4m3Ue8m0K32)?;
-        session.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-        device.run(|| link.bootstrap(&session))?;
-        Ok(link)
+        spark_start::link(library, device, &args.peers, link, self.launch.shape.most_rows(), cfg.hidden, cfg.topk)
     }
 }
 
