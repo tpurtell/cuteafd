@@ -1616,6 +1616,17 @@ def config_family(values):
 
 
 def config_scopes(values):
+    # Private prepublication slot. Derive the slot class from the encoder width map.
+    if values.get("FAMILY") == "ling33" and os.getenv("LING33_FIRST_WIDTHS"):
+        import _fitq_aot as slots
+        groups = json.loads(Path(os.environ["LING33_FIRST_WIDTHS"]).read_text())["groups"]
+        markers = {_FITQ2_ROUTED_MARKERS[code] for name, code in groups.items() if ".mlp.experts." in name}
+        assert markers and not int(values.get("SPARK_COUNT", 0))
+        menu = next(m for m in slots.FITQ_SLOT_CLASSES.values() if markers <= set(m))
+        return "ling33", dict(CUTEAFD_WIP_LING33_AOT="ON", CUTEAFD_WIP_EXPERT_FAMILIES="",
+            CUTEAFD_WIP_SPARK_TP_ROLES="", CUTEAFD_WIP_GENERIC_SPARK_COUNTS="",
+            CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=";".join(
+                f"{g}:exl3-k{slots.FITQ_SLOT_TAGS[menu]}-fitq" for g in slots.LING33_EXPERTS))
     family = config_family(values)
     resolved = dict(values)
     # Auto exports both coordinator shapes without probing a GPU. Explicit 1/2

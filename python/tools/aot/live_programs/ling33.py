@@ -5,6 +5,40 @@ from __future__ import annotations
 from live_programs import LiveExportContext
 
 
+# Private TP1/TP2 FP8 first start, both seal-required decode capacities.
+FIRST_START = {
+    "ling332_kda_commit_c_m128",
+    "ling332_kda_commit_c_m64",
+    "ling332_kda_core_m128_live",
+    "ling332_kda_core_m4096",
+    "ling332_kda_core_m64_live",
+    "ling33_add_rmsnorm_h4096",
+    "ling33_add_rmsnorm_h4096_live",
+    "ling33_index_expand",
+    "ling33_index_expand_live",
+    "ling33_index_producer_c_m128_live",
+    "ling33_index_producer_c_m4096",
+    "ling33_index_producer_c_m64_live",
+    "ling33_index_topk_decode_m128_live",
+    "ling33_index_topk_decode_m64_live",
+    "ling33_index_topk_prefill_m4096",
+    "ling33_kda_commit_c_m128",
+    "ling33_kda_commit_c_m64",
+    "ling33_kda_core_m128_live",
+    "ling33_kda_core_m4096",
+    "ling33_kda_core_m64_live",
+    "ling33_mla_gate_uv_bf16_h64_decode_live",
+    "ling33_mla_gate_uv_bf16_h64_prefill",
+    "ling33_mla_q_absorb_bf16_h64_decode_live",
+    "ling33_mla_q_absorb_bf16_h64_prefill",
+    "ling33_mla_rank_norm_pack_fp8",
+    "ling33_mla_rank_norm_pack_fp8_live",
+    "ling33_sparse_mla_decode_h64_fp8_m128_live",
+    "ling33_sparse_mla_decode_h64_fp8_m64_live",
+    "ling33_sparse_mla_prefill_h64_fp8_m4096",
+}
+
+
 def programs(*, live: bool, prefill_rows: int = 4096):
     """KDA splits on TP2. MLA stays whole, so its 64-head programs are shared.
 
@@ -20,7 +54,7 @@ def programs(*, live: bool, prefill_rows: int = 4096):
     draft = ling33_dspark_program_inventory(prefill_rows=prefill_rows)
     for inventory, prefix in ((target, "ling33_"), (split, "ling332_"), (draft, "ling33_dspark_")):
         for name, (rows, compile_program) in inventory.items():
-            if name.endswith("_live") != live:
+            if name not in FIRST_START or name.endswith("_live") != live:
                 continue
             if inventory is split and name in target:
                 continue
