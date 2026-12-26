@@ -400,8 +400,11 @@ mod tests {
     }
 
     fn parse_serve(snapshot: &Path, extra: &[&str]) -> ServeArgs {
+        let manifest = snapshot.join("no-PROGRAMS.json");
         let mut argv = vec![
             "serve-nemochonk",
+            "--manifest",
+            manifest.to_str().unwrap(),
             "--snapshot",
             snapshot.to_str().unwrap(),
             "--native-lib",
@@ -531,7 +534,7 @@ mod tests {
         //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 with or without Sparks and with `DECODE_ROWS=128`,
         //      and refuse slot MTP.
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            add_synthetic_nemochonk_fitq2_a8_decode_exports,
+            add_synthetic_nemochonk_fitq2_a8_decode_exports, augment_dense_a8,
             write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
         };
         let bank = tempfile::tempdir().unwrap();
@@ -546,6 +549,11 @@ mod tests {
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
         add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &flash_cfg, &catalog, &[1], true);
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:exact,rtx:int8");
+        let complete = auto.manifest.with_file_name("complete.json");
+        std::fs::copy(&auto.manifest, &complete).unwrap();
+        auto.manifest = complete;
+        augment_dense_a8(&auto.manifest, &flash_cfg, &[1]);
+        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "int8");
         auto.engine.fitq_decode = "exact".parse().unwrap();
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
 
@@ -600,6 +608,20 @@ mod tests {
             cuteafd_loader_nemochonk::FAMILIES,
         )
         .unwrap();
+        let slot_bank = tempfile::tempdir().unwrap();
+        let slot_catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
+            &slot_mtp_cfg, &slot_mtp_view, 1,
+        ).unwrap();
+        let path = write_synthetic_nemochonk_fitq2_program_bank(slot_bank.path(), &slot_mtp_cfg,
+            &slot_catalog, &Fitq2BankFixtureOpts { rtx_worlds: vec![1], include_mtp: true, ..Default::default() });
+        augment_dense_a8(&path, &slot_mtp_cfg, &[1]);
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(slot_bank.path(), &slot_mtp_cfg, &slot_catalog, &[1], true);
+        for (extra, expected) in [(&[][..], "core:int8,rtx:exact"), (&["--mtp", "0"][..], "int8")] {
+            let mut args = parse_serve(slot_mtp_dir.path(), extra);
+            args.manifest = path.clone();
+            let (resolved, _) = checked(&args, &slot_mtp_input, &slot_mtp_cfg).unwrap();
+            assert_eq!(resolved.fitq_decode.to_string(), expected);
+        }
         for mode in ["rtx:int8", "int8"] {
             let slot_mtp_err = checked(
                 &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", mode]),

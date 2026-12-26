@@ -6890,6 +6890,26 @@ def test_exact_routed_launch_rejects_before_deployment(tmp_path, launch, name, s
     assert "--deployment" not in result.stderr
 
 
+@pytest.mark.parametrize("planned,reason", [
+    ("int8", ""),
+    ("core:int8,rtx:exact", "the active MTP drafter uses a slot package"),
+])
+def test_nemochonk_auto_decode_dispatch(tmp_path, planned, reason):
+    cfg = _nemochonk_config(with_mtp=True)
+    cfg["quantization_config"] = {"quant_method": "fitq"}
+    why = f"auto: 16 bits for the experts, because {reason}" if reason else "auto: int8, which this launch can run"
+    result = _family_launch_result(
+        tmp_path, cfg, "test/nemochonk", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n",
+        physical_gpus=(0,), root_launcher=True, extra_env={"STUB_PLAN_EXL3_DECODE": f"{planned}|{why}"},
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-nemochonk --snapshot" in line).replace("\\", "")
+    assert f"CUTEAFD_EXL3_DECODE={planned}" in serve, serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY=" in serve) == bool(reason), serve
+    if reason:
+        assert f"CUTEAFD_EXL3_DECODE_WHY={reason}" in serve, serve
+
+
 @pytest.mark.parametrize("rtx_layers,waves,decode", [
     ("auto", "3", None),
     ("auto", "3", "int8"),

@@ -1990,7 +1990,7 @@ independent of `EXL3_PREFILL` and takes the same form:
 
 | Value | What runs |
 | --- | --- |
-| `auto` (default) | GLM-5.4 uses INT8 for the dense core and the experts and has no fallback: a build that lacks any required program is refused, even if it has none of them. The joined programs of `gate_proj` and `up_proj` are required too. Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0, NemoChonk and Hy4-flash use INT8 for the dense core. Hy4-flash experts and paired NemoChonk experts use it too on RTX and Sparks where the launch supports it. For the INT8 paths of these other families, a build with none of the required programs runs at 16 bits and logs the reason. If only some programs are present, startup fails and names the missing ones. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash charges INT8 scratch without a memory fallback. Other families use 16 bits. |
+| `auto` (default) | GLM-5.4 uses INT8 for the dense core and the experts and has no fallback: a build that lacks any required program is refused, even if it has none of them. The joined programs of `gate_proj` and `up_proj` are required too. Qwen4 MoE uses INT8 for the dense core and routed experts when the launch supports it and the scratch fits. Muse-Glimmer FITQ 2.0, NemoChonk and Hy4-flash use INT8 for the dense core. Hy4-flash experts and paired NemoChonk experts use it too on RTX and Sparks where the launch supports it. For the INT8 paths of these other families, a build with none of the required programs runs at 16 bits and logs the reason. If only some programs are present, startup fails and names the missing ones. Required programs include Qwen4 stacks and active expert capacities, and Muse-Glimmer `*_a8_decode_live` twins when bucketed graphs are active. Hy4-flash and NemoChonk charge INT8 scratch without a memory fallback. Other families use 16 bits. |
 | `int8` | INT8 in the dense core (and in the routed experts on MoE models), or the launch is refused. It never falls back to 16 bits. |
 | `exact` | 16 bits. The launch is the same with or without INT8 decode programs in the package. GLM-5.4 refuses it, because its experts run in INT8 only; `core:exact,rtx:int8` decodes its dense core in 16 bits. |
 
@@ -2030,7 +2030,7 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
       Sparks, `DECODE_ROWS` up to 128, no `fq5`/`fq5p5` tiers (trunk and paired native FITQ 2.0 MTP; both trunk and active
       MTP drafter must use paired packages). Regular SM120 coordinator builds export these paired routed INT8 decode
       programs by default (`nemochonk_nano` and `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`). SM121 builds export the paired and slot programs by default. Spark workers need 128-wide
-      activation blocks and BF16 outputs. A slot package for the trunk or active MTP drafter keeps all experts at
+      activation blocks and BF16 outputs. Spark INT8 awaits end-to-end qualification. A slot package for the trunk or active MTP drafter keeps all experts at
       16 bits under `auto`. Requesting routed INT8 explicitly on a slot package fails startup.
     - **Both (`EXL3_DECODE=int8`):** runs stacked dense-core INT8 + paired routed INT8 under all routed INT8
       preconditions (paired trunk + active MTP, `DECODE_ROWS` up to 128, no `fq5`/`fq5p5` tiers).
