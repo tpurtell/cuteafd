@@ -158,6 +158,10 @@ fn every_buffer_of_the_list_has_a_name_or_an_owner() {
             }
         }
         for buf in buffers {
+            if let Some(third) = crate::families::ling33::memory::kda_input(buf) {
+                assert!(third < 3 && field(buf).is_none() && row_bytes(&cfg, buf, gpus).is_some());
+                continue;
+            }
             let owned = matches!(buf, Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_) | Buf::KdaConv(_)
                 | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_));
             assert_eq!(field(buf).is_none(), owned, "{buf:?}");

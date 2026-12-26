@@ -39,7 +39,7 @@ pub fn row_bytes(cfg: &Ling33Config, buf: Buf, gpus: usize) -> Option<usize> {
     })
 }
 
-/// The plan's name of a row plane or table, as the step arenas list it.
+/// The plan's name of a row plane or table, as the step arenas of `cuteafd-loader-ling33` list it.
 pub fn field(buf: Buf) -> Option<&'static str> {
     Some(match buf {
         Buf::Positions3d => "positions_3d",
@@ -58,17 +58,14 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::RouteIds => "route_ids",
         Buf::RouteWeights => "route_weights",
         Buf::Wire => "wire",
-        Buf::KdaQ => "kda_q",
-        Buf::KdaK => "kda_k",
-        Buf::KdaV => "kda_v",
-        Buf::KdaDecay => "kda_decay",
-        Buf::KdaGate => "kda_gate",
-        Buf::KdaBeta => "kda_beta",
+        Buf::KdaDecay => "decay",
+        Buf::KdaGate => "gate",
+        Buf::KdaBeta => "beta",
         Buf::KdaOut => "kda_out",
         Buf::QA => "q_a",
         Buf::KvA => "kv_a",
-        Buf::QueryResidual => "query_residual",
-        Buf::QueryRaw => "query_raw",
+        Buf::QueryResidual => "q_resid",
+        Buf::QueryRaw => "q_raw",
         Buf::Query => "query",
         Buf::IndexFp8 => "index_fp8",
         Buf::IndexWeights => "index_weights",
@@ -76,14 +73,23 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::Indices => "indices",
         Buf::Lengths => "lengths",
         Buf::Attention => "attention",
-        Buf::GateLogits => "gate_logits",
+        Buf::GateLogits => "g_logits",
         Buf::Values => "values",
-        Buf::Gate => "gate",
-        Buf::Up => "up",
+        Buf::Gate => "ffn_gate",
+        Buf::Up => "ffn_up",
         Buf::Activated => "activated",
         Buf::RouterLogits => "router_logits",
         Buf::Half => "half",
-        Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_) | Buf::KdaConv(_) | Buf::KdaReplay(_)
-            | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_) => return None,
+        Buf::KdaQ | Buf::KdaK | Buf::KdaV | Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
+            | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
+            | Buf::Weight(_) => return None,
     })
+}
+
+/// The three planes in front of a KDA layer's convolutions lie one behind the other in the plan's `kda_qkv`, each for all rows.
+pub const KDA_INPUTS: &str = "kda_qkv";
+
+/// Which third of [`KDA_INPUTS`] `buf` is.
+pub fn kda_input(buf: Buf) -> Option<usize> {
+    match buf { Buf::KdaQ => Some(0), Buf::KdaK => Some(1), Buf::KdaV => Some(2), _ => None }
 }
