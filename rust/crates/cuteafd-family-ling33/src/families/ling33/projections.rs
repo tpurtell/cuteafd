@@ -128,18 +128,6 @@ impl<'a> Projections<'a> {
             .map(|(id, owner)| Owner::device(id, owner.raw_buffer())).collect()
     }
 
-    /// Fills what the launches keep between their steps. Nothing of it outlives a matrix but the address of the rotated rows,
-    /// which is written once, when the scratch is made.
-    #[cfg(test)]
-    pub(super) fn poison(&self, device: Device<'_>, value: u8) -> Result<()> {
-        let scratch = self.scratch.iter().flat_map(|scratch| &scratch.buffers).filter(|(name, _)| **name != "table").map(|(_, buffer)| *buffer);
-        scratch.chain(self.joined.iter().map(|owner| owner.buffer)).try_for_each(|buffer| super::engine::poison(device, buffer, value))
-    }
-
-    /// The named parts of the scratch.
-    #[cfg(test)]
-    pub(super) fn scratch_parts(&self) -> BTreeMap<&'static str, Buffer> { self.scratch.iter().flat_map(|scratch| scratch.buffers.clone()).collect() }
-
     /// Products of the same input with several matrices of `layer`, all of `shape`: in one launch if the build has one for
     /// decode.
     ///

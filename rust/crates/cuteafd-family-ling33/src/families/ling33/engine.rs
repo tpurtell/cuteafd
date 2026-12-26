@@ -653,16 +653,6 @@ fn bytes<T: Copy>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
-/// Nothing may be queued that uses `buffer`.
-#[cfg(test)]
-pub(super) fn poison(device: Device<'_>, buffer: Buffer, value: u8) -> Result<()> {
-    let part = vec![value; buffer.bytes.min(16 << 20)];
-    device.run(|| (0..buffer.bytes).step_by(part.len()).try_for_each(|at| {
-        let bytes = part.len().min(buffer.bytes - at);
-        device.library.copy_h2d(view(buffer, at, bytes)?, &part[..bytes])
-    }))
-}
-
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
