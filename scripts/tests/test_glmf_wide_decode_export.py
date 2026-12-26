@@ -1914,7 +1914,9 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
         # ling3 (#506) exports its twins only when a build names the namespace.
         ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default, "OFF", None),
         ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default + ";ling3", "OFF", "ling3"),
-        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", default, "OFF", None),
+        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", default, "OFF", "ling33"),
+        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "none", "OFF", "ling33"),
+        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "all", "OFF", "all"),
         ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "ling3,ling33", "OFF", "ling33"),
         ("set(CUTEAFD_ENABLE_LING3_AOT ON)", "ling3,ling33", "OFF", "ling3"),
         ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", default, "OFF", "ernie55f"),
@@ -1961,6 +1963,10 @@ include("{module}")
         assert result.returncode == 0, (idx, result.stdout, result.stderr)
         stamp = (build / "dsv4_programs.stamp").read_text().strip()
         argv = stamp.split("|", 1)[1].split(";")
+        if "CUTEAFD_ENABLE_LING33_AOT" in enables:
+            assert argv[argv.index("--dense-trellis-families") + 1] == "ling33"
+            assert argv[argv.index("--fitq-a8-decode-families") + 1] == "ling33"
+            assert "dense_trellis_k6" in argv[argv.index("--geometry") + 1].split(",")
         assert "--glmf-live-rows" not in argv
         if expected is None:
             assert "--live-rows" not in argv, (idx, argv)

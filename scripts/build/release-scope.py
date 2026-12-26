@@ -912,7 +912,7 @@ def check_ling_bank_symbols(root, kit, role):
 
 # Release family -> its name in the dense exporter.
 FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf', 'nemochonk': 'nemochonk',
-                                  'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54'}
+                                  'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54', 'ling33': 'ling33'}
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
 # Their INT8 decode takes fq5 and fq5p5 (slot class X), which the paired programs do not. glm has no class X.
@@ -958,7 +958,7 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
 
 
 # Its decode graphs run only live twins of the dense INT8 decode programs; the engine refuses a build without one.
-FITQ_DENSE_A8_DECODE_LIVE_ONLY = ('glm54',)
+FITQ_DENSE_A8_DECODE_LIVE_ONLY = ('glm54', 'ling33')
 
 
 def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
