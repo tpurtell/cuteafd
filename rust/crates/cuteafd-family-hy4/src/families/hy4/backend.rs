@@ -305,6 +305,10 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         &["<｜hy_start:opensource｜>"]
     }
 
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::HY4_USER)
+    }
+
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary {
         self.library
     }
