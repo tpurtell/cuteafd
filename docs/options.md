@@ -2348,7 +2348,8 @@ on a buffered request. Each nonempty inference chunk produces one cue with
 times rounded to milliseconds. A clip up to 300 s produces at most one cue.
 Times span the original 16 kHz chunk including silence, excluding model padding.
 These boundaries give no word, phoneme or speech onset alignment. Blank cues
-are skipped, line breaks become spaces and markup characters are escaped.
+are skipped and line breaks become spaces. SRT preserves literal `&`, `<` and
+`>` characters. WebVTT escapes them as character references.
 
 For exact chunk boundaries in seconds, send `timestamp_granularities[]=segment`
 (or `timestamp_granularities=segment`) with `response_format=verbose_json`.

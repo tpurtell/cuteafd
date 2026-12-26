@@ -833,7 +833,7 @@ fn subtitles(segments: &[TranscriptionSegment], vtt: bool) -> Response {
     let mut body = prefix.to_owned();
     let mut index = 0;
     for segment in segments {
-        // Keep model text from opening new cues or injecting subtitle markup.
+        // Keep model text from opening new cues in either format.
         let text = segment.text.replace(['\r', '\n', '\0'], " ");
         let text = text.trim();
         if text.is_empty() {
@@ -843,8 +843,14 @@ fn subtitles(segments: &[TranscriptionSegment], vtt: bool) -> Response {
             index += 1;
             body.push_str(&format!("{index}\n"));
         }
-        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        body.push_str(&format!("{} --> {}\n{text}\n\n", timestamp(segment.start), timestamp(segment.end)));
+        body.push_str(&format!("{} --> {}\n", timestamp(segment.start), timestamp(segment.end)));
+        if vtt {
+            body.push_str(&text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        } else {
+            // SRT readers need not decode HTML entities.
+            body.push_str(text);
+        }
+        body.push_str("\n\n");
     }
     ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }

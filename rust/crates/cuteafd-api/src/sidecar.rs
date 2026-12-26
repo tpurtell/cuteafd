@@ -3068,9 +3068,9 @@ mod tests {
         asr_truncate.store(true, Ordering::SeqCst);
         for (format, mime, expected) in [
             ("srt", "application/x-subrip; charset=utf-8",
-             "1\n00:00:00,000 --> 00:00:01,500\ntranscribed:English:&lt;x&gt;&amp;  --&gt;\n\n"),
+             "1\n00:00:00,000 --> 00:00:01,500\ntranscribed:English:R&D a < b  -->\n\n"),
             ("vtt", "text/vtt; charset=utf-8",
-             "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\ntranscribed:English:&lt;x&gt;&amp;  --&gt;\n\n"),
+             "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\ntranscribed:English:R&amp;D a &lt; b  --&gt;\n\n"),
         ] {
             for stream in [true, false] {
                 let response = app.clone().oneshot(post_multipart(
@@ -3080,7 +3080,7 @@ mod tests {
                         ("model", None, None, b"qwen3-asr"),
                         ("file", Some("clip.wav"), Some("audio/wav"), wav),
                         ("response_format", None, None, format.as_bytes()),
-                        ("prompt", None, None, b"<x>&\n\n-->"),
+                        ("prompt", None, None, b"R&D a < b\n\n-->"),
                         ("stream", None, None, if stream { b"true" } else { b"false" }),
                     ],
                 )).await.unwrap();
