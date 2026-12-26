@@ -4141,7 +4141,7 @@ fi
 # Coordinator decode/verify graphs: one typed engine flag, default on. The plan
 # below admits the same setting.
 decode_graphs_default=on
-[[ "$family" != glm54 ]] || decode_graphs_default=off # Until a run with real weights has shown the gain.
+[[ "$family" != glm54 && "$family" != ling33 ]] || decode_graphs_default=off # Until a run with real weights has shown the gain.
 if [[ "$family" == ernie55_flash ]]; then
   if [[ ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$ranks" != 2 ) ||
         ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && ( "$ranks" != 0 || ( "$speculator" == dspark && "$tp2_dflash" != on ) ) ) ]]; then
@@ -4152,12 +4152,21 @@ decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
 if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
   release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
 fi
+# Ling-3.3's server settles auto itself: on, as every KV format it takes has programs for row buckets.
+decode_graphs_flag=""
+if [[ "$family" == ling33 && "$decode_graphs" == auto ]]; then
+  decode_graphs_flag=auto
+  decode_graphs=on
+fi
 case "$decode_graphs" in
   on|off) ;;
   *) release_die "DECODE_GRAPHS must be on or off" ;;
 esac
 case $family in
-  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk)
+  ling33)
+    if [[ -n "$decode_graphs_flag" ]]; then family_args+=(--decode-graphs "$decode_graphs_flag")
+    elif [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
+  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|nemochonk)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"

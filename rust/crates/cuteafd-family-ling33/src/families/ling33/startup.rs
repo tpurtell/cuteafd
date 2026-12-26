@@ -191,7 +191,7 @@ impl Planned {
     }
 
     /// The loaded launch, ready for its first step. `experts`: by card what is on it, `link`: to the Sparks with the rest.
-    fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, engine: Engine<'a>,
+    fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, mut engine: Engine<'a>,
         experts: Vec<Option<Exl3Tp2<'a>>>, link: Option<SparkLink<'a>>, still: Option<super::media::StillProcessor>) -> Result<Backend<'a, RequestProcessor, Keep>> {
         let (sizes, cfg) = (self.sizes()?, &self.launch.catalog.cfg);
         let mut host = Host::new(programs, &engine, &self.launch.dense.cards[0], sizes.prefill.logit_rows, experts, link)?;
@@ -199,6 +199,7 @@ impl Planned {
         host.usage = self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry,
             &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
         memory_report::release_load_staging(library)?;
+        if args.decode_graphs { engine.record_graphs(&self.inputs.graph_reserve, &host.onboard)?; }
         let table = engine.index_table()?;
         let media = RequestProcessor { still, vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
         let memory = Memory { plan: self.admitted.solved.clone(), devices: args.devices() };
@@ -264,7 +265,7 @@ impl Planned {
 /// Runs a first step, after which everything a step allocates is there, and compares what the launch holds with its plan:
 /// nothing missing, nothing more, every size as planned. `held` layers have their experts on the cards.
 pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>, held: usize) -> Result<()> {
-    backend.first_step().context("Ling-3.3's first step")?;
+    backend.engine().at_start(|| backend.first_step()).context("Ling-3.3's first step")?;
     let memory = backend.memory();
     let experts = owners::experts(&memory.devices, held, |inventory| backend.host().card_receipts(inventory))?;
     owners::check([backend.owners()?, experts].concat(), Vec::new(), &memory.plan, &memory.devices)
