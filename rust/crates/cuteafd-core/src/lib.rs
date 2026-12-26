@@ -30,6 +30,7 @@ pub use router::{
 };
 pub mod coordinator_programs;
 pub mod expert_geometry;
+pub mod expert_packages;
 pub mod expert_usage;
 pub mod spark_executions;
 pub mod i6_row;
@@ -41,6 +42,7 @@ pub mod spark_reply;
 pub use spark_reply::SparkReplyFormat;
 pub use spark_executions::{covering_export, DecodeExecution, ExecutionAdmissionError, ExecutionOwner,
     OwnerBytes, OwnerExtent, PrefillExecution, SparkExecutions, MAX_BUFFERED_PREFILL_UNITS, MAX_SPARK_DECODE_LANES};
+pub use expert_packages::{ExpertPackage, ExpertPackageError};
 pub use expert_geometry::{ergo_expert_input, ergo_spark_exl3_mode, expert_geometry, selected_expert_geometry, set_ergo_expert_input, ErgoExpertInput, requested_ergo_spark_exl3_mode, resolve_ergo_spark_exl3_mode, set_ergo_spark_exl3_mode, set_expert_geometry, spark_worker_intake_row_bytes, ErgoSparkExl3Mode, ErgoSparkExl3ModeError, ExpertActivation, ExpertGeometry, Exl3RowPolicy, Mxfp4SparkPackage, EXL3_CAPACITIES,
     NATIVE_EXPERT_HIDDEN_SIZES,
     ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample, SparkEndpoint, SparkIngress, SparkRings, SparkRuntimeInventory, SparkSlice, RoutedSparkSlice,
