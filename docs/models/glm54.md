@@ -2,15 +2,22 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-26: both packages run with real weights.** The 3-bit package ran on one RTX PRO 6000 and two Sparks, the
-4-bit one on one RTX PRO 6000 and four Sparks, both with text and images. Neither has run on two RTX cards yet.
-In a quick check against the reference (3,745 generated tokens, INT8 in prefill and decode), the full quality test is
-still to come:
+**Status, 2026-12-27: both packages run with real weights**, with text and images, on one RTX PRO 6000 (3 bits with two
+Sparks, 4 bits with four) and on two with four Sparks. The quality test passed on one card and hasn't run on two. On two
+cards the 4-bit package gave no answer to one of nine image requests; the cause is open (#1421).
 
-| Package | KL | Same top token |
-| --- | --- | --- |
-| Experts at 3 bits | 0.026 | 96.1% |
-| Experts at 4 bits | 0.016 | 96.6% |
+**Quality** against the BF16 reference, generated tokens only, default settings (FP8 KV, INT8 in prefill and decode).
+The limits, at least 93% and a KL of at most 0.06 (3 bits) or 0.05 (4 bits), were set before the runs:
+
+| Package and layout | Phase | Generated tokens | Same top token | KL | |
+| --- | --- | --- | --- | --- | --- |
+| 3 bits, 1 RTX + 2 Sparks | decode | 12,169 in 31 texts | 95.1% | 0.031 | passed |
+| 3 bits, 1 RTX + 2 Sparks | prefill | 10,287 in 30 texts | 94.5% | 0.036 | passed |
+| 4 bits, 1 RTX + 4 Sparks | decode | 12,169 in 31 texts | 96.2% | 0.019 | passed |
+| 4 bits, 1 RTX + 4 Sparks | prefill | 10,287 in 30 texts | 96.0% | 0.021 | passed |
+
+An earlier quick check over 3,745 generated tokens gave 96.1% and 0.026 with 3 bits, 96.6% and 0.016 with 4 bits. It
+covers fewer texts, so its numbers don't compare with these.
 
 The engine has also been compared with the reference on one RTX PRO 6000 with a small model of random weights.
 [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
@@ -31,15 +38,17 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
 
 Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
 The push path needs one or two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
-if the group cannot form or commit, without retrying through the mount. Measured on 1 RTX, from one NVMe host:
+if the group cannot form or commit, without retrying through the mount. Measured from one NVMe host:
 
-| Package | Way | Ready after | Experts per Spark |
+| Package and layout | Way | Ready after | Experts per Spark |
 | --- | --- | --- | --- |
-| 3 bits, 2 Sparks | push | 115 to 135 s | 120.9 GB in 61 to 85 s |
-| 3 bits, 2 Sparks | mount | 131 s | 120.9 GB in 78 and 84 s |
-| 4 bits, 4 Sparks | push | 198 and 213 s; 317 s while builds overloaded the NVMe host | 91.9 GB in 137 s (the start of 213 s) |
+| 3 bits, 1 RTX + 2 Sparks | push | 115 to 135 s | 120.9 GB in 61 to 85 s |
+| 3 bits, 1 RTX + 2 Sparks | mount | 131 s | 120.9 GB in 78 and 84 s |
+| 4 bits, 1 RTX + 4 Sparks | push | 198 to 231 s; 317 s while builds overloaded the NVMe host | 91.9 GB in 137 s (the start of 213 s) |
+| 3 bits, 2 RTX + 4 Sparks | push | 174 s | 55.4 GB |
+| 4 bits, 2 RTX + 4 Sparks | push | 193 s | 78.4 GB |
 
-Loading the real packages onto two RTX cards has not been measured.
+Loading onto two RTX cards through the mount has not been measured.
 
 ## Layouts
 
@@ -52,6 +61,7 @@ Loading the real packages onto two RTX cards has not been measured.
 | 1 RTX + 2 Sparks | 4 bits | refused: each Spark lacks memory | |
 | 1 RTX + 4 Sparks | 3 or 4 bits | 1,418,176 | 0 |
 | 2 RTX + 2 Sparks | 4 bits | 823,680 | 25 |
+| 2 RTX + 4 Sparks | 3 bits | 2,128,128 | 15 |
 | 2 RTX + 4 Sparks | 4 bits | 2,153,472 | 11 |
 
 - 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
@@ -66,23 +76,27 @@ Loading the real packages onto two RTX cards has not been measured.
 
 ## Speed
 
-Measured on 2026-12-26, once per layout, with a **build of GLM-5.4 alone**; a build with other models can differ
+Measured on 2026-12-26 and 27, once per layout, with a **build of GLM-5.4 alone**; a build with other models can differ
 ([why](#precision)). Default settings (FP8 KV, INT8, drafter and images on):
 
-| | 3 bits, 1 RTX + 2 Sparks | 3 bits, 1 RTX + 4 Sparks | 4 bits, 1 RTX + 4 Sparks |
-| --- | --- | --- | --- |
-| One request: code | 28.5 tok/s | 48.6 tok/s | 42.1 tok/s |
-| One request: prose | 25.5 tok/s | 34.3 tok/s | 32.0 tok/s |
-| One request: JSON | 42.0 tok/s | 64.4 tok/s | 53.3 tok/s |
-| 4 / 8 / 16 requests together | 43.4 / 61.7 / 80.5 tok/s | 73.6 / 96.3 / 123.2 tok/s | 54.8 / 75.7 / 97.0 tok/s |
-| Prefill of 8K tokens | 1,948 tok/s | 2,405 tok/s | 2,159 tok/s |
-| Time of a decode step, one request | 34.3 ms + 14.0 ms per row | 33.9 ms + 8.0 ms per row | 30.4 ms + 11.5 ms per row |
+| | 3 bits, 1 RTX + 2 Sparks | 3 bits, 1 RTX + 4 Sparks | 4 bits, 1 RTX + 4 Sparks | 3 bits, 2 RTX + 4 Sparks | 4 bits, 2 RTX + 4 Sparks |
+| --- | --- | --- | --- | --- | --- |
+| One request: code | 28.5 tok/s | 48.6 tok/s | 42.1 tok/s | 60.6 tok/s | 50.5 tok/s |
+| One request: prose | 25.5 tok/s | 34.3 tok/s | 32.0 tok/s | 36.2 tok/s | 30.5 tok/s |
+| One request: JSON | 42.0 tok/s | 64.4 tok/s | 53.3 tok/s | 71.4 tok/s | 55.2 tok/s |
+| 4 / 8 / 16 requests together | 43.4 / 61.7 / 80.5 tok/s | 73.6 / 96.3 / 123.2 tok/s | 54.8 / 75.7 / 97.0 tok/s | 77.4 / 102.8 / 128.3 tok/s | 60.6 / 77.4 / 95.4 tok/s |
+| Prefill of 8K tokens | 1,948 tok/s | 2,405 tok/s | 2,159 tok/s | 2,662 tok/s | 2,681 tok/s |
+| Time of a decode step, one request | 34.3 ms + 14.0 ms per row | 33.9 ms + 8.0 ms per row | 30.4 ms + 11.5 ms per row | 30.5 ms + 7.3 ms per row | 34.9 ms + 10.3 ms per row |
 
 - To compare layouts, take the step times. The answers differ a little between layouts, and with them how many drafted
   tokens are accepted, which changes tok/s.
-- The rows of a step are one plus the drafted tokens. The step times are fitted over 46, 9 and 9 requests.
+- The rows of a step are one plus the drafted tokens. The step times are fitted over 46, 9, 9, 3 and
+  3 requests, so the last two are rougher.
 - The card's power limit was 425 to 535 W in the first column and 425 W in the others, except for the later prefill runs
-  in the second, where it rose to 600 W; the first of them ran at 425 W and reached 2,395 tok/s.
+  in the second, where it rose to 600 W; the first of them ran at 425 W and reached 2,395 tok/s. On two cards the limit
+  of each was between 350 and 490 W.
+- A second run of the third column on 2026-12-27, at 425 to 600 W, gave the same decode speeds within 2% and 2,427 tok/s
+  of prefill.
 
 ## Start it
 
@@ -148,7 +162,18 @@ is refused.
   window of the second pass from there, also if all its pages are still on the card.
 - With one card, four Sparks, 4 bits and images, the coordinator needs this much host memory by its plan, beside the 8 GiB
   that stay free: 13.6 GiB in a container of 40 GiB, where `auto` is 10 GiB and holds three conversations of 50,000
-  tokens; 36.8 GiB with `HOST_CACHE_BYTES=32GiB`, which fits a container of 64 GiB. No server has started with 64 yet.
+  tokens; 36.8 GiB with `HOST_CACHE_BYTES=32GiB`, which fits a container of 64 GiB. The 3-bit package has run on 1 RTX + 2
+  Sparks in a container of 64 GiB, with `auto`, which is 16 GiB there. No server has started with `32GiB` yet.
+
+**Tested on 2026-12-26** with the 3-bit package on 1 RTX + 2 Sparks, `PREFIX_POINT_BOUNDARIES=2` and
+`scripts/qualify/qualify-prefix-cache.py`: four conversations of three turns (4,262 to 4,693 prompt tokens), then 60
+requests at random, 36 of them cancelled. No problem: the same prompt again came whole from the cache with the same answer,
+every next turn reused the prompt before it, and nothing leaked. All 60 cache hits since the server's start came from the host cache.
+
+Compared with a server without a cache, all 12 turns and all 9 random requests that were compared gave another text. The
+first turns were the same request on both servers; the later ones carry the differing answers along. The tool only
+reports this. The cause is not known yet (#1416), and which of the two texts is better was not measured.
+Not run with this tool: the 4-bit package, two RTX cards, and other KV formats than FP8.
 
 ## Drafter
 
@@ -183,8 +208,15 @@ against all of them, the end of the 128-row window, and a request against its co
 and from the host. Beside the logits it compares the records and index keys of the first pass and the window of the
 second. It needs no reference; how good the answers are is the fidelity bench's question.
 
-A prompt that is cut into other prefill units can differ in the last bits, because INT8 prefill rounds differently in
-units of another size. The check reports that and doesn't fail.
+**A prompt that is cut into other prefill units gives other logits**, and by more than the last bits. With the 3-bit package
+on 1 RTX + 2 Sparks (2026-12-26) all 36 checks that decide passed. A prompt of 8,296 tokens prefilled in two calls instead
+of one differed in all 40 rows that were compared, the last ones: by up to 0.80 in a logit when cut at row 4,096, and by up to
+0.98 when cut at row 4,127. A prompt of 96 tokens cut at row 31 gave the same bits. The check reports such cuts and doesn't fail
+on them. The cause is not known yet (#1416).
+
+**With the prefix cache on, an answer can differ from the one without it**, also the first answer to a new prompt;
+[its test](#kv-and-prefix-cache) shows how often. The cache cuts prompts, too: where it takes a snapshot,
+and where a stored conversation ends. Whether the cuts explain the different answers is part of #1416.
 
 ## Which tokens the index selects
 
@@ -292,7 +324,7 @@ weights. One card with `fp8` and `i4m` and two cards with `fp8` are tested on th
 
 ## What has run on hardware
 
-As of 2026-12-26:
+As of 2026-12-27:
 
 | Part | Card tests |
 | --- | --- |
@@ -308,7 +340,9 @@ As of 2026-12-26:
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with known tokens (weights in three layers), prompts past 2,048 tokens | selects the reference's tokens up to rounding, in both passes, in prefill and decode and from the prefix cache ([numbers](#which-tokens-the-index-selects)) |
-| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; two questions about an image; [speed](#speed) with a build of GLM-5.4 alone |
+| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; `glm54-golden`, 36 of 36 checks that decide ([its cuts](#check-of-a-launch) are only reported); the [full quality test](#glm-54) in prefill and decode; the [prefix cache](#kv-and-prefix-cache); nine of nine image requests with the tower on the card, among them a picture across the end of a prefill unit (row 2,752), two pictures with a second question from the cache, another picture under the same text (nothing reused), one of 8,000 tokens, and a video refused by name; the card at 94.54 of 94.55 GiB planned, at least 434 MiB free; [speed](#speed) with a build of GLM-5.4 alone |
 | The server on one RTX PRO 6000 and four Sparks, 3-bit package with the real weights | by push; only its [speed](#speed) was measured, with a build of GLM-5.4 alone |
-| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; with images off six of six answers right and the quick quality check; with images on its [speed](#speed) with a build of GLM-5.4 alone, a prompt of 7,017 tokens with a second question from the prefix cache, and two questions about an image, all four right |
-| The server on two RTX PRO 6000 with the real weights | not yet. The plan charges 12 MiB per card for what the driver takes while loading; with real weights that is measured on one card only (10 to 12 MiB) |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; the same output with and without the drafter in 10 of 10 cases; the [full quality test](#glm-54) in prefill and decode; the card at 94.48 of 94.56 GiB planned, at least 505 MiB free; with images off six of six answers right; with images on its [speed](#speed) with a build of GLM-5.4 alone, a prompt of 7,017 tokens with a second question from the prefix cache, and two questions about an image, all four right |
+| The server on two RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push, vision tower on a Spark; answers: 5 of 6 passed the check (the sixth, a function, runs correctly, but the check counted its draft in the thinking as repetition); a prompt of 7,017 tokens with a second question from the prefix cache and two questions about an image, all four right; 8 of 9 image requests, one without an answer after 6,000 tokens, cause open (#1421); [speed](#speed); the cards at 94.81 of 94.87 and 94.06 of 94.13 GiB planned, at least 169 MiB free. Not run: the quality test, `glm54-golden`, the drafter against none, `qualify-prefix-cache.py` |
+| The server on two RTX PRO 6000 and four Sparks, 3-bit package with the real weights | the same with the same results, without the nine image requests; the cards at 94.80 of 94.87 and 94.06 of 94.13 GiB planned, at least 173 MiB free |
+| What the driver takes on a card while loading, real weights | the plan charges 12 MiB per card; measured 8 to 12 MiB on one card, 12 MiB on each of two with 3 bits, and **16 MiB on each of two with 4 bits**, so 4 MiB more than charged |
