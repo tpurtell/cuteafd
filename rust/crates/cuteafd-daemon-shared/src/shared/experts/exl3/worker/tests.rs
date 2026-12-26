@@ -1629,7 +1629,8 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
     assert_eq!(shared["buffers"], banks[2]["buffers"]);
     // The arena counts once at the widest width; every bank keeps its zeroed counters and LUT.
     let plan = |banks: &[serde_json::Value]| -> Result<usize> {
-        Exl3Workspace::plan_banks(&[Exl3Worker::bank_workspace(banks)?], banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)
+        Exl3Worker::bank_workspace(banks)?;
+        Exl3Workspace::plan_banks(banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)
     };
     let (arena, private) = (655360 + 640 * 384 * 4, 776 + 1024);
     assert_eq!(plan(&banks)?, arena + 4 * private);
@@ -1639,9 +1640,9 @@ fn ling_class_banks_share_one_workspace_at_their_widest_buffers() -> Result<()> 
         program["buffers"]["output"]["bytes"] = (2752 * 4096 * 2).into();
         program
     }).collect::<Vec<_>>();
-    let shared = [shared, Exl3Worker::bank_workspace(&wide)?];
+    Exl3Worker::bank_workspace(&wide)?;
     let programs = [&banks[..], &wide[..]].concat();
-    assert_eq!(Exl3Workspace::plan_banks(&shared, &programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
+    assert_eq!(Exl3Workspace::plan_banks(&programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
         2752 * 4096 * 2 + 640 * 384 * 4 + 8 * private);
     let reversed: Vec<_> = banks.iter().rev().cloned().collect();
     assert_eq!(plan(&reversed)?, plan(&banks)?);
@@ -1724,8 +1725,8 @@ fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
                 Exl3Execution::validate_planned_residency(&dir, &layout, key.class().expert_geometry())?;
                 manifests.push(serde_json::from_slice(&std::fs::read(dir.join("v41_exl3.json"))?)?);
             }
-            let bytes = Exl3Workspace::plan_banks(&[Exl3Worker::bank_workspace(&manifests)?], &manifests,
-                Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+            Exl3Worker::bank_workspace(&manifests)?;
+            let bytes = Exl3Workspace::plan_banks(&manifests, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
             let charged = workspace::spark_k4_workspace(banks, &executions)?;
             assert_eq!(charged.device_bytes, 2 * (bytes as u64 + 80 * (4096 * 2 + 8 * 8)));
             assert_eq!(charged.pinned_bytes, 4 * 64 * 8 * 8);
@@ -1743,7 +1744,6 @@ fn ling_tp4_prefill_and_decode_manifest_owners_match() -> Result<()> {
     use cuteafd_loader_ling3::families::ling3::{routed::{LingRoutedFormat, LingRoutedRole}, workspace};
     let root = std::env::var("CUTEAFD_LING3_TP4_MANIFESTS")?;
     let banks = ling_banks::tests::all_layers(LingRoutedRole::Spark, LingRoutedFormat::Exl3K45Mul1, 4);
-    let mut shared = Vec::new();
     let mut programs = Vec::new();
     let mut total = 0;
     for rows in [80, 2752] {
@@ -1757,8 +1757,8 @@ fn ling_tp4_prefill_and_decode_manifest_owners_match() -> Result<()> {
             assert_eq!(ling_banks::exl3_bank_key(&meta, 4, rows)?, key);
             programs.push(meta);
         }
-        shared.push(Exl3Worker::bank_workspace(&programs[start..])?);
-        let scratch = Exl3Workspace::plan_banks(&shared, &programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+        Exl3Worker::bank_workspace(&programs[start..])?;
+        let scratch = Exl3Workspace::plan_banks(&programs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
         let device = scratch + rows * (4096 * 2 + 8 * 8);
         assert_eq!(device, if rows == 80 { 19_611_956 } else { 307_060_788 });
         total += device as u64;

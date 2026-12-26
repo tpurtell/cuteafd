@@ -52,7 +52,7 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
         check.verify_mount(rank, bank.rows, PROGRAMS, &ids)?;
         let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
         let shard = if bank.cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
-        let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, &check.package, shard, plans, check.workspace,
+        let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, &check.packages[0].package, shard, plans, check.workspace,
             check.required_budget_bytes)?;
         Ok(Some(weights.execution()?))
     }).collect()

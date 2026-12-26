@@ -151,8 +151,9 @@ pub fn wanted(cfg: &Ling33Config, bufs: &BTreeSet<Buf>, gpus: usize, gpu: usize,
         if (arena == Arena::Step) != (space == Space::Step) { continue; }
         add(name, match buf {
             Buf::PageTable => tables * widest.0 * 4,
-            // A sequence without a complete block still has a column.
-            Buf::PoolTable => tables * widest.1.max(1) * 4,
+            // An index page for every four record pages, as the plan counts them: a column more than the complete blocks
+            // need when the context ends inside a page, and one for a sequence without a complete block.
+            Buf::PoolTable => tables * widest.0.div_ceil(4) * 4,
             _ => rows * row_bytes(cfg, buf, gpus).with_context(|| format!("{buf:?} has no rows"))?,
         })?;
     }
