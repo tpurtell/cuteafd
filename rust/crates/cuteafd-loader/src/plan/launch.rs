@@ -10,6 +10,7 @@ use serde_json::Value;
 use cuteafd_loader_glm5::families::glm5::GlmDsaConfig;
 use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig;
 use cuteafd_loader_mimo_v2::families::mimo_v2::MimoV2Config;
+use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel, LING33_DRAFTER};
 use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
 
 pub use cuteafd_loader_plan::plan::spec::LaunchDescription;
@@ -119,7 +120,10 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             let cfg = cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
             ("ernie55_flash", cfg.first_dense, Some(cfg.layers - 1))
         }
-        // Ling: dense prefix (layers 0-3), then routed layers 4..=71; the NextN layer stays off the Sparks.
+        "bailing_moe_v3_vl" if ling_model(config) == Some(LingModel::Drafter33) => bail!(LING33_DRAFTER),
+        "bailing_moe_v3_vl" if ling_model(config) == Some(LingModel::Flash33) =>
+            return cuteafd_loader_plan::plan::Family::launch_description(&cuteafd_loader_ling33::plan::LING33, config),
+        // Ling-3.2-flash: dense prefix (layers 0-3), then routed layers 4..=71; the NextN layer stays off the Sparks.
         "bailing_moe_v3_vl" => {
             let cfg = cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(config)?;
             ("ling3", cfg.first_dense, Some(cfg.layers - 1))

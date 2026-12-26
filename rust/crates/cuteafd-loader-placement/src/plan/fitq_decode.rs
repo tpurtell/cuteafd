@@ -96,13 +96,13 @@ impl Request {
             );
             return Ok(());
         }
-        if matches!(family, "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54") && codebook == Some(Exl3Codebook::FitqF32) {
+        if matches!(family, "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash and glm54 (core and/or routed), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54 and ling33 (core and/or routed), \
              not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -582,13 +582,13 @@ mod tests {
     fn int8_is_refused_wherever_it_has_no_programs() {
         use Exl3Codebook::{FitqF32, Mcg, Mul1};
         let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
-        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "glm54", "nemochonk", "hy4_flash", "deepseek_v41"] {
+        for family in ["qwen4_moe", "muse_glimmer", "glm5_flash", "glm54", "ling33", "nemochonk", "hy4_flash", "deepseek_v41"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::AUTO, EXACT] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
                     if codebook == Some(FitqF32)
-                        && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54")
+                        && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33")
                             || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
                     {
                         asked.unwrap();

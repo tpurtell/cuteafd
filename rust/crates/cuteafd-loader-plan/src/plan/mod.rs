@@ -1840,7 +1840,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             cache_options.mla_kv = layout.mla_kv;
         }
     }
-    if family.id() == "ling3" {
+    if cuteafd_loader_placement::plan::checkpoint::header_policy::is_ling_family(family.id()) {
         // Match placement's MLA pages, KDA state slots and verify replay width.
         cache_options.decode_rows = u64::from(report.decode_rows);
         if let Some(layout) = &options.layout {

@@ -497,6 +497,12 @@ impl ExpertGeometry {
     /// intermediate 7168, ungated MXFP4 W4A8 `clamped_relu2` (`limit = 16.0`).
     pub const NEMOCHONK_FLASH: Self = Self { hidden: 1536, experts: 512, topk: 10, intermediate: 7168, layers: 92, activation: ExpertActivation::ClampedRelu2 };
 
+    /// Ling-3.3-flash (`bailing_moe_v3_vl` with a sparse index): routed layers 4..64, sigmoid top-8 of 512, unclamped.
+    /// Like Ling-3.2-flash it has two activations in one checkpoint, so neither is in [`Self::FAMILIES`].
+    pub const LING33_UNCLAMPED: Self = Self { hidden: 4096, experts: 512, topk: 8, intermediate: 1280, layers: 72, activation: ExpertActivation::SiluFp32Once };
+    /// Ling-3.3-flash's routed layers 64..72: clamped at 10 after the SiLU.
+    pub const LING33_CLAMP10: Self = Self { activation: ExpertActivation::SiluPostClamp10, ..Self::LING33_UNCLAMPED };
+
     /// Ling-3.2-flash routed geometry for one decode activation class:
     /// `once0-v1` (FP32-once SiLU, layers before 64) or `post10-v1` (post-SiLU
     /// FP32 clamp 10). Ling has two classes in one checkpoint, so it is never
@@ -1460,6 +1466,7 @@ mod tests {
         assert_eq!(post.activation(), FfnActivation::SiluPostClampFp32Product { limit: 10.0 });
         assert_eq!(post.swiglu_limit(), Some(10.0));
         assert!(!once.same_shape(&post));
+        assert_eq!([once, post], [ExpertGeometry::LING33_UNCLAMPED, ExpertGeometry::LING33_CLAMP10]);
         for bad in ["", "once0", "post10", "silu_bf16_product", "post7-v1", "ONCE0-V1"] {
             assert!(ExpertGeometry::ling3(bad).is_err(), "{bad}");
         }

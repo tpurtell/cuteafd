@@ -16,6 +16,7 @@ pub enum HeaderFamily {
     Glm5,
     Glm5Flash,
     Glm54,
+    Ling33,
     Qwen4Moe,
     Step5,
     Kimi,
@@ -88,6 +89,41 @@ fn model_type(config: &Value) -> Option<&str> {
     config.get("model_type").and_then(Value::as_str)
 }
 
+/// The checkpoints that share the `model_type` `bailing_moe_v3_vl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LingModel {
+    /// Ling-3.2-flash.
+    Flash32,
+    /// Ling-3.3-flash.
+    Flash33,
+    /// Ling-3.3-flash-dspark, the drafter of Ling-3.3-flash.
+    Drafter33,
+}
+
+/// Why the drafter is refused wherever a model to serve is expected.
+pub const LING33_DRAFTER: &str = "this is Ling-3.3-flash-dspark, the drafter of Ling-3.3-flash and not a model to serve; \
+    serve inclusionAI/Ling-3.3-flash";
+
+/// Which Ling checkpoint this is, `None` for any other model. Every place that tells them apart asks here, and
+/// `family_of` in `scripts/lib/checkpoint-family.py` is the same rule. The drafter comes first: it also carries the
+/// whole `text_config` of Ling-3.3-flash.
+pub fn ling_model(config: &Value) -> Option<LingModel> {
+    if model_type(config) != Some("bailing_moe_v3_vl") {
+        return None;
+    }
+    if config.get("dspark_config").is_some_and(|drafter| !drafter.is_null()) {
+        return Some(LingModel::Drafter33);
+    }
+    let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
+    let sparse = text.get("index_compress_ratio").and_then(Value::as_f64).is_some_and(|ratio| ratio > 1.0);
+    Some(if sparse { LingModel::Flash33 } else { LingModel::Flash32 })
+}
+
+/// Whether `family` is one of the two Ling models to serve, which share their routed layers and KDA state.
+pub fn is_ling_family(family: &str) -> bool {
+    matches!(family, "ling3" | "ling33")
+}
+
 pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
     if has_arch(config, "GlmMoeDsaForCausalLM") {
         return Some(HeaderFamily::Glm5);
@@ -97,6 +133,9 @@ pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
     }
     if model_type(config) == Some("glm_loop") {
         return Some(HeaderFamily::Glm54);
+    }
+    if ling_model(config) == Some(LingModel::Flash33) {
+        return Some(HeaderFamily::Ling33);
     }
     if has_arch(config, "Qwen4MoeForConditionalGeneration") {
         return Some(HeaderFamily::Qwen4Moe);
@@ -339,7 +378,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || model_type(config) == Some("hy_v4_flash")
         || has_arch(config, "HYV4VLForConditionalGeneration")
         || model_type(config) == Some("hy_v4_vl")
-        || model_type(config) == Some("bailing_moe_v3_vl")
+        || matches!(ling_model(config), Some(LingModel::Flash32 | LingModel::Flash33))
     {
         return Some(&["lm_head"]);
     }
@@ -462,8 +501,12 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     if model_type(config) == Some("ernie5_5_moe") || has_arch(config, "Ernie5_5_MoeForCausalLM") {
         return Some("ernie55_flash");
     }
-    if model_type(config) == Some("bailing_moe_v3_vl") {
-        return Some("ling3");
+    if let Some(ling) = ling_model(config) {
+        return Some(match ling {
+            LingModel::Flash32 => "ling3",
+            LingModel::Flash33 => "ling33",
+            LingModel::Drafter33 => "dspark",
+        });
     }
     if is_nemochonk_config(config) {
         return Some("nemochonk");
@@ -486,12 +529,12 @@ pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<
     let family = detect_family_id(&checkpoint.config);
     let text = checkpoint.config.get("text_config").filter(|v| v.is_object()).unwrap_or(&checkpoint.config);
     match family {
-        Some("ling3") => {
-            let layers = text["num_hidden_layers"].as_u64().context("Ling-3.2-flash lacks num_hidden_layers")? as usize;
+        Some(ling) if is_ling_family(ling) => {
+            let layers = text["num_hidden_layers"].as_u64().context("Ling lacks num_hidden_layers")? as usize;
             let first_dense = text.get("first_k_dense_replace").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let routed = text["expert_swiglu_limit_list"].as_array().context("Ling-3.2-flash lacks expert_swiglu_limit_list")?;
-            let shared = text["share_expert_swiglu_limit_list"].as_array().context("Ling-3.2-flash lacks share_expert_swiglu_limit_list")?;
-            ensure!(routed.len() == layers && shared.len() == layers, "Ling-3.2-flash swiglu_limit_list length mismatch");
+            let routed = text["expert_swiglu_limit_list"].as_array().context("Ling lacks expert_swiglu_limit_list")?;
+            let shared = text["share_expert_swiglu_limit_list"].as_array().context("Ling lacks share_expert_swiglu_limit_list")?;
+            ensure!(routed.len() == layers && shared.len() == layers, "Ling swiglu_limit_list length mismatch");
             let mtp = checkpoint.contains_tensor(&format!("model.layers.{layers}.eh_proj.weight"));
             let mut out = Vec::with_capacity(layers + usize::from(mtp));
             for layer in 0..layers + usize::from(mtp) {
@@ -549,12 +592,12 @@ pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<
     }
 }
 
-/// Minimal Ling-3.2-flash routed geometry metadata derived purely from `config.json`,
+/// Minimal routed geometry metadata of either Ling model derived purely from `config.json`,
 /// matching `Ling3Config::routed_meta()` without depending on Layer-2 `cuteafd-loader-ling3`.
-pub fn ling3_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_options::LingRoutedMeta>> {
+pub fn ling_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_options::LingRoutedMeta>> {
     use anyhow::{ensure, Context};
     use cuteafd_core::FfnActivation;
-    if detect_family_id(config) != Some("ling3") {
+    if !detect_family_id(config).is_some_and(is_ling_family) {
         return Ok(None);
     }
     let text = config.get("text_config").filter(|v| v.is_object()).unwrap_or(config);
@@ -562,7 +605,7 @@ pub fn ling3_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_
         text.get(name)
             .and_then(Value::as_u64)
             .map(|n| n as usize)
-            .with_context(|| format!("Ling-3.2-flash lacks {name}"))
+            .with_context(|| format!("Ling lacks {name}"))
     };
     let layers = field("num_hidden_layers")?;
     let first_dense = text.get("first_k_dense_replace").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -572,8 +615,8 @@ pub fn ling3_routed_meta(config: &Value) -> anyhow::Result<Option<crate::family_
     let topk = field("num_experts_per_tok")?;
     let routed = text["expert_swiglu_limit_list"]
         .as_array()
-        .context("Ling-3.2-flash lacks expert_swiglu_limit_list")?;
-    ensure!(routed.len() == layers, "Ling-3.2-flash expert_swiglu_limit_list length mismatch");
+        .context("Ling lacks expert_swiglu_limit_list")?;
+    ensure!(routed.len() == layers, "Ling expert_swiglu_limit_list length mismatch");
     let layer_activations = (0..layers)
         .map(|layer| {
             if layer < first_dense {
@@ -626,7 +669,7 @@ pub fn fitq2_forms(config: &Value) -> Forms {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
         }
         Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
-        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
+        Some(HeaderFamily::Glm5Flash | HeaderFamily::Ling33) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
         _ => Forms::default(),
     }
 }

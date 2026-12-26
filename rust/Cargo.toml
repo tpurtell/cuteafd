@@ -20,6 +20,7 @@ members = [
   "crates/cuteafd-family-kimi-k3",
   "crates/cuteafd-family-lfm3",
   "crates/cuteafd-family-ling3",
+  "crates/cuteafd-family-ling33",
   "crates/cuteafd-family-mimo-v2",
   "crates/cuteafd-family-minimax-m3",
   "crates/cuteafd-family-muse-glimmer",
@@ -50,6 +51,7 @@ members = [
   "crates/cuteafd-loader-muse-spark",
   "crates/cuteafd-loader-qwen3-5",
   "crates/cuteafd-loader-ling3",
+  "crates/cuteafd-loader-ling33",
   "crates/cuteafd-loader-lfm3",
   "crates/cuteafd-loader-nemochonk",
   "crates/cuteafd-loader",
@@ -161,6 +163,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-ling3]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-ling33]
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-lfm3]

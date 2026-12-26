@@ -789,6 +789,7 @@ dependencies = [
  "cuteafd-family-kimi-k3",
  "cuteafd-family-lfm3",
  "cuteafd-family-ling3",
+ "cuteafd-family-ling33",
  "cuteafd-family-mimo-v2",
  "cuteafd-family-minimax-m3",
  "cuteafd-family-muse-glimmer",
@@ -1354,6 +1355,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuteafd-family-ling33"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "cuteafd-api",
+ "cuteafd-bench",
+ "cuteafd-core",
+ "cuteafd-daemon-shared",
+ "cuteafd-engine",
+ "cuteafd-ffi",
+ "cuteafd-hostcache",
+ "cuteafd-loader-io",
+ "cuteafd-loader-ling33",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "cuteafd-transport",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cuteafd-family-mimo-v2"
 version = "0.1.0"
 dependencies = [
@@ -1706,6 +1734,7 @@ dependencies = [
  "cuteafd-loader-kimi-k3",
  "cuteafd-loader-lfm3",
  "cuteafd-loader-ling3",
+ "cuteafd-loader-ling33",
  "cuteafd-loader-mimo-v2",
  "cuteafd-loader-minimax-m3",
  "cuteafd-loader-muse-glimmer",
@@ -1962,6 +1991,22 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-ling33"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-ling3",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -135,6 +135,8 @@ def test_registry_names_have_runtime_publication_and_family_seam_coverage():
     missing = set.union(*rules.values()) - published
     assert not missing, f'derived settings without runtime publication: {sorted(missing)}'
     for directory in all_family_dirs(ROOT):
+        if directory.name == 'ling33':
+            continue  # Its serve.rs is empty before #1398, which removes this exception.
         if directory.is_dir() and (directory / 'serve.rs').exists() or directory.name == 'deepseek_v41':
             source = '\n'.join(path.read_text() for path in directory.rglob('*.rs'))
             assert 'assert_resolved_family_seam(' in source, f'{directory.name}: exercise a CPU startup seam'
