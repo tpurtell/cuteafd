@@ -1,7 +1,7 @@
 //! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
 //! behind is more than its units: recurrent states, convolution tails and open blocks. Until a snapshot holds all of them
 //! (#1399) none is taken, and every request is computed in full.
-use super::{engine::Engine, owners::Owner, pools::{IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
+use super::{engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
     memory::{device::{Allocation, Stream}, Tag},
     prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader},
@@ -9,9 +9,9 @@ use crate::shared::{
 use anyhow::{ensure, Result};
 use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
-use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_ffi::{ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_PAGE_BYTES, INDEX_SCALE_BYTES}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_ling33::families::ling33::cache::StateLayout;
+use cuteafd_loader_ling33::families::ling33::cache::{StateLayout, PAGE_ROWS};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 const NO_SNAPSHOTS: &str = "Ling-3.3-flash keeps no prefix snapshots yet (#1399)";
@@ -24,8 +24,10 @@ pub fn resolve(args: &PrefixArgs) -> Result<PrefixArgs> {
     Ok(PrefixArgs { prefix_cache_entries: 0, ..args.clone() })
 }
 
-/// One GPU's part of every mark, and the states of the sequences that a mark is a copy of.
+/// One GPU's part of every unit and of every mark, and the states of the sequences that a mark is a copy of.
 struct Card<'a> {
+    /// Records and index keys of this GPU's MLA layers.
+    cache: Cache<'a>,
     /// The planner's: where a mark lies in the arena, and its parts in the mark.
     layout: StateLayout,
     /// Recurrent states, convolution tails and open blocks of all slots.
@@ -52,38 +54,68 @@ impl Card<'_> {
         let blocks = (0..layout.mla_layers).map(|local| pair(layout.mark_csa_tail(mark, local), tails, layout.tail(local, slot)));
         states.chain(convs).chain(blocks).collect()
     }
+
+    /// What unit `unit` holds of its first `rows` rows, in every MLA layer of this GPU: their records, and the keys and
+    /// the scales of their complete blocks. An open block is in the mark. Pieces that touch are one.
+    fn unit(&self, unit: u32, rows: usize) -> Result<Vec<Buffer>> {
+        let layout = &self.cache.layout;
+        let unit = unit as usize;
+        ensure!(unit < layout.history_pages / UNIT_PAGES && rows <= UNIT_ROWS, "Ling-3.3 has no unit {unit} of {rows} rows on GPU {}", layout.gpu);
+        let (record, blocks) = (layout.page_bytes / PAGE_ROWS, pools::blocks(rows));
+        let mut pieces: Vec<Buffer> = Vec::new();
+        for bank in 0..layout.banks {
+            let page = layout.index_bank(bank).start + unit * layout.index_page_bytes;
+            for piece in [view(self.cache.records(), layout.bank(bank).start + unit * UNIT_PAGES * layout.page_bytes, rows * record)?,
+                view(self.cache.keys(), page, blocks * INDEX_KEY_BYTES)?,
+                view(self.cache.keys(), page + INDEX_PAGE_BLOCKS * INDEX_KEY_BYTES, blocks * INDEX_SCALE_BYTES)?] {
+                match pieces.last_mut() {
+                    Some(last) if last.ptr.wrapping_byte_add(last.bytes) == piece.ptr => last.bytes += piece.bytes,
+                    _ if piece.bytes > 0 => pieces.push(piece),
+                    _ => {}
+                }
+            }
+        }
+        Ok(pieces)
+    }
 }
 
-/// The marks of the prefix cache: what a sequence goes on from besides its units. Every GPU keeps its own part, the
-/// recurrent states and convolution tails of its heads and the open blocks of its MLA layers, and copies it on a stream of
-/// its own.
-pub struct Marks<'a> {
+/// What the prefix cache keeps on the cards. A unit is the records and index keys of 256 tokens in every MLA layer, on the
+/// GPU that has the layer. A mark is what a sequence goes on from besides its units: every GPU keeps the recurrent states
+/// and convolution tails of its heads and the open blocks of its MLA layers. Each GPU copies its own on a stream of its
+/// own; neither reads the other's.
+pub struct Cards<'a> {
     /// First, because its end waits for the copies, which use what the cards hold.
     copies: PrefixCopies<'a>,
     cards: Vec<Card<'a>>,
 }
 
-impl<'a> Marks<'a> {
+impl<'a> Cards<'a> {
     /// An arena of `marks` marks on every GPU of `engine`, whose states the plan has laid out for as many.
     pub fn new(engine: &Engine<'a>, marks: usize) -> Result<Self> {
         ensure!(marks > 0, "Ling-3.3's prefix cache needs marks on the cards");
         let cards = engine.gpus.iter().map(|gpu| {
             let layout = gpu.states.layout.clone();
             ensure!(layout.marks == marks, "Ling-3.3's states are planned for {} prefix marks on GPU {}, not {marks}", layout.marks, layout.gpu);
-            ensure!(layout.bms_open_mark_bytes()? == 0, "Ling-3.3's prefix marks hold no rows of an open BMS page yet");
+            let cache = gpu.cache.clone();
+            // A page of records one behind the other, and the index page of the programs.
+            ensure!(layout.bms_open_mark_bytes()? == 0 && !cache.layout.kv_cache.is_bms() && cache.layout.index_page_bytes == INDEX_PAGE_BYTES,
+                "Ling-3.3's prefix cache copies no BMS pages yet, and index pages of {INDEX_PAGE_BYTES} bytes");
             let arena = Allocation::new(gpu.stream.device, layout.marks_bytes()?, Tag::prefix("ling33/marks"))?;
-            Ok(Card { layout, live: gpu.states.saved(), arena: Rc::new(arena), _stream: gpu.stream.clone() })
+            Ok(Card { cache, layout, live: gpu.states.saved(), arena: Rc::new(arena), _stream: gpu.stream.clone() })
         }).collect::<Result<Vec<_>>>()?;
         let readers = engine.gpus.iter().map(|gpu| vec![Reader { device: gpu.stream.device.id, stream: gpu.stream.raw }]).collect();
         Ok(Self { copies: PrefixCopies::new(engine.lead().stream.device.library, readers)?, cards })
     }
 
-    pub fn slots(&self) -> usize { self.cards[0].layout.marks }
+    pub fn marks(&self) -> usize { self.cards[0].layout.marks }
 
     /// Bytes of one mark on all GPUs.
-    pub fn bytes(&self) -> Result<usize> { self.cards.iter().map(|card| card.layout.mark_bytes()).sum() }
+    pub fn mark_bytes(&self) -> Result<usize> { self.cards.iter().map(|card| card.layout.mark_bytes()).sum() }
 
-    /// The arenas under the plan's names.
+    /// Bytes of one unit on all GPUs.
+    pub fn unit_bytes(&self) -> Result<usize> { self.cards.iter().map(|card| card.cache.layout.unit_bytes()).sum() }
+
+    /// The arenas of the marks under the plan's names. The units are the engine's.
     pub fn owners(&self) -> Vec<Owner> {
         self.cards.iter().map(|card| Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.raw_buffer())).collect()
     }
@@ -103,11 +135,28 @@ impl<'a> Marks<'a> {
         unsafe { self.copies.copy_d2d(&copies) }
     }
 
+    /// The first rows of a unit go into another one, which nobody reads yet.
+    pub fn copy_unit(&self, copy: TailCopy) -> Result<()> {
+        ensure!(copy.from != copy.to && copy.owner.is_none(), "Ling-3.3 copies rows between two units that every GPU has its part of");
+        let mut copies = Vec::new();
+        for (gpu, card) in self.cards.iter().enumerate() {
+            copies.extend(card.unit(copy.to, copy.rows)?.into_iter().zip(card.unit(copy.from, copy.rows)?).map(|(to, from)| (gpu, to, from)));
+        }
+        // SAFETY: views of the caches that `cards` holds until `copies` has ended; two units never overlap.
+        unsafe { self.copies.copy_d2d(&copies) }
+    }
+
+    /// What the host copy of a unit is made of: for every GPU and each of its MLA layers the four record pages, then the
+    /// index page.
+    pub fn unit_segments(&self, unit: u32) -> Result<Vec<DeviceRange>> {
+        Ok(self.cards.iter().map(|card| card.unit(unit, UNIT_ROWS)).collect::<Result<Vec<_>>>()?.into_iter().flatten().map(range).collect())
+    }
+
     /// Waits for the copies queued so far.
     pub fn drain(&self) -> Result<()> { self.copies.drain() }
 
     /// What the host copy of `mark` is made of: one piece a GPU.
-    pub fn segments(&self, mark: MarkSlot) -> Result<Vec<DeviceRange>> {
+    pub fn mark_segments(&self, mark: MarkSlot) -> Result<Vec<DeviceRange>> {
         self.cards.iter().map(|card| {
             ensure!((mark.0 as usize) < card.layout.marks, "Ling-3.3 has no prefix mark {}", mark.0);
             let place = card.layout.mark(mark.0 as usize);
