@@ -157,6 +157,10 @@ pub fn set_preparation_policy(max_image_tokens: Option<usize>, fetch: ImageUrlFe
         .set((max_image_tokens, fetch))
         .map_err(|_| anyhow::anyhow!("media preparation policy already installed"))
 }
+#[derive(Debug, thiserror::Error)]
+#[error("video RGB host budget exceeded")]
+pub(super) struct VideoRgbBusy;
+
 // Track the exact allocations cloned into EncodeJob. Weak entries retain
 // storage until the next admission, when they are cleared before charging.
 #[derive(Debug, Default)]
@@ -165,7 +169,7 @@ impl VideoRgb {
     fn retain_pair(&mut self, pixels: Vec<u8>, budget: usize) -> Result<Arc<[u8]>> {
         self.0.retain(|(weak, _)| weak.strong_count() > 0);
         let used = self.0.iter().map(|(_, n)| n).sum::<usize>();
-        ensure!(pixels.len() <= budget.saturating_sub(used), "video RGB host budget exceeded");
+        ensure!(pixels.len() <= budget.saturating_sub(used), VideoRgbBusy);
         let rgb: Arc<[u8]> = pixels.into();
         self.0.push((Arc::downgrade(&rgb), rgb.len()));
         Ok(rgb)
@@ -178,7 +182,10 @@ fn video_rgb_tracks_shared_jobs_and_releases_cancelled_pairs() {
     let job = ledger.retain_pair((0..12).collect(), 18).unwrap();
     let copy = job.clone();
     drop(job);
-    assert!(ledger.retain_pair((0..12).collect(), 18).is_err());
+    let busy = ledger.retain_pair((0..12).collect(), 18).unwrap_err();
+    let response = super::Rejection::visual_media(busy).into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
     drop(copy);
     assert!(ledger.retain_pair((0..12).collect(), 18).is_ok());
 }

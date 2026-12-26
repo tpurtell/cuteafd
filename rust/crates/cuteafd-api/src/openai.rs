@@ -1093,6 +1093,9 @@ impl Rejection {
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
     fn visual_media(error: anyhow::Error) -> Self {
+        if error.is::<media::VideoRgbBusy>() {
+            return Self::unavailable(error).retry();
+        }
         match error.downcast_ref::<media::video::DecoderUnavailable>() {
             Some(reason) => Self::unavailable(reason),
             None => Self::bad(error),
