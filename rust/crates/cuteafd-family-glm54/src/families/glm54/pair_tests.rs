@@ -366,7 +366,8 @@ impl Runner for Units<'_> {
     type Frame = (usize, [Rc<Uploads>; 2]);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
     fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<Self::Frame> {
-        let gathered = Gathered::new(&self.layout, window, spans, STAGING)?;
+        let windows = 2 * window.geometry().pool_pages(spans.len(), 128);
+        let gathered = Gathered::new(&self.layout, window, spans, STAGING..STAGING + windows)?;
         let uploads = Rc::new(Uploads { tables: gathered.tables.clone(), gathered: Some(gathered), tokens: self.tokens[unit.rows.clone()].to_vec(), sparks: self.sparks });
         Ok((unit.index, [uploads.clone(), uploads]))
     }

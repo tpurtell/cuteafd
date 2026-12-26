@@ -263,7 +263,8 @@ impl Gathered {
     /// Each owner gathers complete prefix pages in one launch. The second cycle extends
     /// that same list with the pages touched by this unit. Page tables translate each
     /// member's logical positions into the resulting interleaved staging slots.
-    pub fn new(layout: &Layout, window: &WindowPool, spans: &[Span<'_>], staging_pages: usize) -> Result<Self> {
+    pub fn new(layout: &Layout, window: &WindowPool, spans: &[Span<'_>], window_staging: Range<usize>) -> Result<Self> {
+        let staging_pages = window_staging.start;
         let geometry = window.geometry();
         ensure!(geometry.ranks == 2 && !spans.is_empty(), "GLM-5.4 needs two GPUs and a nonempty gather");
         let mut before = [0; 2];
@@ -331,6 +332,7 @@ impl Gathered {
                     next_window[owner] - 1
                 };
                 let place = out.window_place(owner) + 2 * index;
+                ensure!(window_staging.contains(&place), "GLM-5.4 window page {place} outside staging {window_staging:?}");
                 out.tables.window_table[table.offset + page.logical % columns] = i32::try_from(place)?;
                 if start % PAGE_ROWS > 0 && page.logical == start / PAGE_ROWS {
                     let part = |from, to| Store { from, to, first: 0, rows: start % PAGE_ROWS };

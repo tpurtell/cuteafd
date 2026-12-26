@@ -423,7 +423,14 @@ impl<'a> Engine<'a> {
             return self.begin(Frame { wave, route, tables: vec![StepTables::prefill(&self.layout, window, spans)?], gathered: None, seals });
         }
         let half = self.lead().half.as_ref().context("the staging buffer")?;
-        let unit = Gathered::new(&self.layout, window, spans, half.staging_pages)?;
+        // Both cards use the same page indices. Bound them by the actual KV views, excluding arena padding.
+        let mut end = usize::MAX;
+        for gpu in &self.gpus {
+            let peer = gpu.half()?;
+            ensure!(peer.staging_pages == half.staging_pages, "GLM-5.4 staging history lengths disagree");
+            end = end.min(named(&peer.staging, "kv")?.bytes / gpu.cache.layout.page_bytes);
+        }
+        let unit = Gathered::new(&self.layout, window, spans, half.staging_pages..end)?;
         let mut counts = [[0; 4]; 2];
         for (gpu, counts) in self.gpus.iter().zip(&mut counts) { *counts = gpu.upload_gathered(slot, &unit)?; }
         self.begin(Frame { wave, route, tables: vec![unit.tables.clone(); 2], gathered: Some((unit, counts)), seals: None })
@@ -977,7 +984,8 @@ mod tests {
                 pool.reserve(0, start, rows).unwrap();
                 let pages = (0..128).collect::<Vec<_>>();
                 let rope = Default::default();
-                let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }], pair.staging_pages).unwrap();
+                let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }],
+                    pair.staging_pages..pair.staging.view("kv").unwrap().bytes() / cache.page_bytes).unwrap();
                 for gpu in 0..2 {
                     assert!(unit.history[gpu].len() * 4 <= bytes("gather") / 2 && unit.window[gpu].len() * 4 <= bytes("gather_windows.1") / 2);
                     let (table, counts) = unit.store_table(gpu, &cache, bytes("commit.1") / 96).unwrap();
@@ -1014,7 +1022,8 @@ mod tests {
                     for at in (0..start).step_by(256) { pool.reserve(0, at, 256.min(start - at)).unwrap(); }
                     pool.reserve(0, start, rows).unwrap();
                     let (pages, rope) = ((0..64).collect::<Vec<_>>(), Default::default());
-                    let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }], 64).unwrap();
+                    let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }],
+                        64..64 + 2 * cache.window_pages).unwrap();
                     for owner in 0..2 {
                         let (table, counts) = unit.store_table(owner, &cache, 4).unwrap();
                         let stored = |planes: &[usize]| planes.iter().flat_map(|plane| (0..counts[*plane]).map(|n| {
