@@ -1514,6 +1514,7 @@ shared_sidecar_args() {
         --sidecar-asr-blas-bytes "$asr_blas_bytes"
         --sidecar-asr-placement-reason "$asr_reason"
       )
+      ((asr_sidecar_only_flag == 0)) || sidecar_api_args+=(--sidecar-asr-sidecar-only)
       ((asr_dedicated_flag == 0)) || sidecar_api_args+=(--sidecar-asr-dedicated)
       [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
       asr_spark_summary="$asr_model_id on Spark rank $asr_rank ($asr_host, ${asr_lane}:${asr_port}, pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB SM121, 0 B RTX KV delta)"
@@ -1558,6 +1559,7 @@ shared_sidecar_args() {
         --sidecar-tts-placement-reason "$tts_reason"
       )
       [[ -z "$tts_rev" ]] || sidecar_api_args+=(--sidecar-tts-revision "$tts_rev")
+      ((tts_sidecar_only_flag == 0)) || sidecar_api_args+=(--sidecar-tts-sidecar-only)
       ((tts_dedicated_flag == 0)) || sidecar_api_args+=(--sidecar-tts-dedicated)
       [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
       sidecar_tts_summary="$tts_model_id on Spark rank $tts_rank ($tts_host, ${tts_lane}:${tts_port}, default_voice=$tts_default_voice, ~${tts_est_mib} MiB SM121, 0 B RTX KV delta)"

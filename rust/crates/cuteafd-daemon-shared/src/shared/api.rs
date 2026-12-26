@@ -122,6 +122,10 @@ pub struct SidecarArgs {
     /// Exact SM121 cuBLAS allowance bytes for `SidecarPreweightOwner` on `asr_spark_rank`.
     #[arg(long = "sidecar-asr-blas-bytes")]
     pub asr_blas_bytes: Option<u64>,
+    /// True when the Spark worker runs in `--sidecar-only` worker mode (no primary
+    /// experts or engram on this rank; includes encoder/drafter-only + sidecar ranks).
+    #[arg(long = "sidecar-asr-sidecar-only", default_value_t = false)]
+    pub asr_sidecar_only: bool,
     /// True only when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
     /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` restart recovery.
     #[arg(long = "sidecar-asr-dedicated", default_value_t = false)]
@@ -150,6 +154,10 @@ pub struct SidecarArgs {
     /// Exact SM121 cuBLAS allowance bytes for `SidecarPreweightOwner` on `tts_spark_rank`.
     #[arg(long = "sidecar-tts-blas-bytes")]
     pub tts_blas_bytes: Option<u64>,
+    /// True when the Spark TTS worker runs in `--sidecar-only` worker mode (no primary
+    /// experts or engram on this rank; includes encoder/drafter-only + sidecar ranks).
+    #[arg(long = "sidecar-tts-sidecar-only", default_value_t = false)]
+    pub tts_sidecar_only: bool,
     /// True only when the Spark TTS rank is truly dedicated (`experts=0, engram=0, encoder=0,
     /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` restart recovery.
     #[arg(long = "sidecar-tts-dedicated", default_value_t = false)]
@@ -214,6 +222,7 @@ impl Default for SidecarArgs {
             asr_deduction_bytes: None,
             asr_native_ledger_bytes: None,
             asr_blas_bytes: None,
+            asr_sidecar_only: false,
             asr_dedicated: false,
             asr_placement_reason: None,
             tts_peer: None,
@@ -223,6 +232,7 @@ impl Default for SidecarArgs {
             tts_deduction_bytes: None,
             tts_native_ledger_bytes: None,
             tts_blas_bytes: None,
+            tts_sidecar_only: false,
             tts_dedicated: false,
             tts_placement_reason: None,
             tts_revision: None,
@@ -464,12 +474,14 @@ impl SidecarArgs {
                     && self.asr_deduction_bytes.is_none()
                     && self.asr_native_ledger_bytes.is_none()
                     && self.asr_blas_bytes.is_none()
+                    && !self.asr_sidecar_only
                     && !self.asr_dedicated
                     && self.asr_placement_reason.is_none(),
                 "remote Spark ASR options (--sidecar-asr-auth-file, --sidecar-asr-plan-hash, \
                  --sidecar-asr-spark-rank, --sidecar-asr-deduction-bytes, \
                  --sidecar-asr-native-ledger-bytes, --sidecar-asr-blas-bytes, \
-                 --sidecar-asr-dedicated, --sidecar-asr-placement-reason) require --sidecar-asr-peer"
+                 --sidecar-asr-sidecar-only, --sidecar-asr-dedicated, \
+                 --sidecar-asr-placement-reason) require --sidecar-asr-peer"
             );
         }
 
@@ -552,14 +564,15 @@ impl SidecarArgs {
                     && self.tts_deduction_bytes.is_none()
                     && self.tts_native_ledger_bytes.is_none()
                     && self.tts_blas_bytes.is_none()
+                    && !self.tts_sidecar_only
                     && !self.tts_dedicated
                     && self.tts_placement_reason.is_none()
                     && self.tts_revision.is_none(),
                 "remote Spark TTS options (--sidecar-tts-auth-file, --sidecar-tts-plan-hash, \
                  --sidecar-tts-spark-rank, --sidecar-tts-deduction-bytes, \
                  --sidecar-tts-native-ledger-bytes, --sidecar-tts-blas-bytes, \
-                 --sidecar-tts-dedicated, --sidecar-tts-placement-reason, \
-                 --sidecar-tts-revision) require --sidecar-tts-peer"
+                 --sidecar-tts-sidecar-only, --sidecar-tts-dedicated, \
+                 --sidecar-tts-placement-reason, --sidecar-tts-revision) require --sidecar-tts-peer"
             );
         }
 
@@ -1825,6 +1838,10 @@ mod tests {
                 ..Default::default()
             },
             SidecarArgs {
+                asr_sidecar_only: true,
+                ..Default::default()
+            },
+            SidecarArgs {
                 asr_dedicated: true,
                 ..Default::default()
             },
@@ -1844,6 +1861,37 @@ mod tests {
                 .expect_err("expected missing --sidecar-asr-peer failure")
                 .to_string();
             assert!(err.contains("require --sidecar-asr-peer"), "unexpected error: {err}");
+        }
+
+        // Symmetrically, remote-only TTS options without `--sidecar-tts-peer` MUST fail closed.
+        let remote_only_tts_cases: Vec<SidecarArgs> = vec![
+            SidecarArgs {
+                tts_auth_file: Some(PathBuf::from("/run/cuteafd/sidecar/auth.key")),
+                ..Default::default()
+            },
+            SidecarArgs {
+                tts_plan_hash: Some("b".repeat(64)),
+                ..Default::default()
+            },
+            SidecarArgs {
+                tts_spark_rank: Some(1),
+                ..Default::default()
+            },
+            SidecarArgs {
+                tts_sidecar_only: true,
+                ..Default::default()
+            },
+            SidecarArgs {
+                tts_dedicated: true,
+                ..Default::default()
+            },
+        ];
+        for case in remote_only_tts_cases {
+            let err = case
+                .validate_cpu(false)
+                .expect_err("expected missing --sidecar-tts-peer failure")
+                .to_string();
+            assert!(err.contains("require --sidecar-tts-peer"), "unexpected error: {err}");
         }
     }
 

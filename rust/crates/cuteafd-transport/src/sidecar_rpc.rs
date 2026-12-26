@@ -45,6 +45,10 @@ pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Ensures stalled peers release byte & slot permits promptly instead of exhausting capacity.
 pub const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default server write timeout per response/chunk frame so a stalled reader cannot pin
+/// execution permits indefinitely.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum canonical 300 s `16 kHz mono f32le` clip payload in bytes (`4,800,000 * 4 B`).
 pub const ASR_MAX_PCM_BYTES: usize = 300 * 16_000 * 4; // 19,200,000 B exact
 
@@ -60,8 +64,12 @@ pub const ASR_BYTE_SEMAPHORE_CAP: usize = 3 * ASR_MAX_PCM_BYTES;
 /// Exact concurrent ASR request cap (`1` active + `2` queued).
 pub const ASR_MAX_INFLIGHT_REQUESTS: usize = 3;
 
-/// Maximum JSON request payload size for `OP_TTS_SYNTH_REQ` (16 KiB).
-pub const TTS_MAX_REQUEST_BYTES: usize = 16 * 1024;
+/// Maximum JSON request payload size for `OP_TTS_SYNTH_REQ` (32 KiB).
+/// Worst-case valid 4,096-character text (`TTS_MAX_INPUT_CHARS`) expands to at most
+/// `4,096 * 6 = 24,576 B` under JSON `\uXXXX` escaping (or `16,384 B` for 4-byte UTF-8),
+/// leaving >8 KiB for request metadata fields while still strictly enforcing the
+/// 4,096-character text limit in `validate_tts_request`.
+pub const TTS_MAX_REQUEST_BYTES: usize = 32 * 1024;
 
 /// Maximum JSON payload size for `OP_TTS_CANCEL` (1 KiB).
 pub const TTS_MAX_CANCEL_BYTES: usize = 1024;
@@ -793,6 +801,7 @@ pub struct SidecarRpcServerConfig {
     pub plan_hash: [u8; 32],
     pub auth_timeout: Duration,
     pub upload_timeout: Duration,
+    pub write_timeout: Duration,
     pub asr_byte_cap: usize,
     pub asr_max_inflight: usize,
     pub tts_max_inflight: usize,
@@ -809,6 +818,7 @@ impl SidecarRpcServerConfig {
             plan_hash,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             upload_timeout: DEFAULT_UPLOAD_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
             asr_max_inflight: ASR_MAX_INFLIGHT_REQUESTS,
             tts_max_inflight: TTS_MAX_INFLIGHT_REQUESTS,
@@ -828,6 +838,7 @@ struct ServerShared<H: SidecarRpcHandler> {
     plan_hash: [u8; 32],
     auth_timeout: Duration,
     upload_timeout: Duration,
+    write_timeout: Duration,
     allow_fault_injection: bool,
     asr_sem: Arc<AsrByteSemaphore>,
     /// Single active GPU execution permit (`1` active; up to `2` waiting inside `asr_sem`).
@@ -879,6 +890,7 @@ impl SidecarRpcServer {
             plan_hash: config.plan_hash,
             auth_timeout: config.auth_timeout,
             upload_timeout: config.upload_timeout,
+            write_timeout: config.write_timeout,
             allow_fault_injection: config.allow_fault_injection,
             asr_sem: Arc::clone(&asr_sem),
             asr_exec_gate: Arc::new(Semaphore::new(1)),
@@ -1007,6 +1019,129 @@ async fn write_response_frame(
         writer.write_all(payload).await?;
     }
     writer.flush().await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteAbort {
+    /// Cancellation fired before any byte of this frame was written to the socket;
+    /// stream framing remains 100% intact so a clean `STATUS_CANCELLED` can still follow.
+    CancelledClean,
+    /// Cancellation, timeout, or I/O error fired mid-frame (or after socket write timeout);
+    /// caller MUST shut down the write half immediately so partial framing cannot corrupt.
+    Poisoned,
+}
+
+async fn write_response_frame_bounded(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    payload: &[u8],
+    write_timeout: Duration,
+    cancelled: &AtomicBool,
+    cancel_notify: &Notify,
+) -> std::result::Result<(), WriteAbort> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(WriteAbort::CancelledClean);
+    }
+    let mut frame = Vec::with_capacity(RESPONSE_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&status.to_le_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+
+    let deadline = tokio::time::Instant::now() + write_timeout;
+    let mut written = 0usize;
+    while written < frame.len() {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancelled.load(Ordering::Acquire) {
+            return Err(if written == 0 {
+                WriteAbort::CancelledClean
+            } else {
+                WriteAbort::Poisoned
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {
+                return Err(if written == 0 {
+                    WriteAbort::CancelledClean
+                } else {
+                    WriteAbort::Poisoned
+                });
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(WriteAbort::Poisoned);
+            }
+            res = writer.write(&frame[written..]) => {
+                match res {
+                    Ok(0) | Err(_) => return Err(WriteAbort::Poisoned),
+                    Ok(n) => written += n,
+                }
+            }
+        }
+    }
+    let notified = cancel_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tokio::select! {
+        biased;
+        res = writer.flush() => res.map_err(|_| WriteAbort::Poisoned),
+        _ = &mut notified => Err(WriteAbort::Poisoned),
+        _ = tokio::time::sleep_until(deadline) => Err(WriteAbort::Poisoned),
+    }
+}
+
+async fn write_response_frame_timeout(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    payload: &[u8],
+    write_timeout: Duration,
+) -> bool {
+    tokio::time::timeout(write_timeout, write_response_frame(writer, status, payload))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some()
+}
+
+async fn write_error_frame_with_param_timeout(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    code: &str,
+    param: Option<String>,
+    message: impl Into<String>,
+    retry_after_secs: Option<u64>,
+    write_timeout: Duration,
+) {
+    let body = SidecarRpcErrorBody {
+        code: code.to_owned(),
+        message: message.into(),
+        param,
+        retry_after_secs,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&body) {
+        let _ = write_response_frame_timeout(writer, status, &bytes, write_timeout).await;
+    }
+}
+
+async fn write_error_frame_timeout(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    code: &str,
+    message: impl Into<String>,
+    retry_after_secs: Option<u64>,
+    write_timeout: Duration,
+) {
+    write_error_frame_with_param_timeout(
+        writer,
+        status,
+        code,
+        None,
+        message,
+        retry_after_secs,
+        write_timeout,
+    )
+    .await;
 }
 
 async fn write_error_frame_with_param(
@@ -1941,7 +2076,12 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
     };
 
     // Wait for single active Spark GPU TTS execution slot, aborting immediately on cancel.
+    // Pre-register and enable `notified` BEFORE reading `cancelled` so a concurrent
+    // `notify_waiters()` cannot be lost between the flag check and entering `select!`.
     let exec_permit = loop {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if cancelled.load(Ordering::Acquire) {
             let detected = cancel_detected_at
                 .lock()
@@ -1958,20 +2098,20 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
                 t.abort();
             }
             let _ = watcher_stop_tx.send(());
-            write_error_frame(
+            write_error_frame_timeout(
                 writer,
                 STATUS_CANCELLED,
                 "cancelled",
                 "TTS request cancelled while queued",
                 None,
+                shared.write_timeout,
             )
             .await;
             return;
         }
-        let notified = cancel_notify.notified();
         tokio::select! {
             biased;
-            _ = notified => continue,
+            _ = &mut notified => continue,
             permit = shared.tts_exec_gate.acquire() => {
                 match permit {
                     Ok(p) => break p,
@@ -1980,12 +2120,13 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
                             t.abort();
                         }
                         let _ = watcher_stop_tx.send(());
-                        write_error_frame(
+                        write_error_frame_timeout(
                             writer,
                             STATUS_RECOVERABLE_ERROR,
                             "server_closing",
                             "Spark TTS server is shutting down",
                             Some(1),
+                            shared.write_timeout,
                         )
                         .await;
                         return;
@@ -2012,12 +2153,13 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
             t.abort();
         }
         let _ = watcher_stop_tx.send(());
-        write_error_frame(
+        write_error_frame_timeout(
             writer,
             STATUS_CANCELLED,
             "cancelled",
             "TTS request cancelled while queued",
             None,
+            shared.write_timeout,
         )
         .await;
         return;
@@ -2052,11 +2194,37 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
     });
 
     // Stream incremental `STATUS_TTS_CHUNK` frames as soon as each frame group is decoded.
+    // Track forwarding completeness explicitly:
+    // - `interrupted_forwarding`: any cancel/deadline/write-abort stopped forwarding before
+    //   all produced chunks were written (MUST NOT send `STATUS_TTS_DONE` claiming full counts!).
+    // - `connection_poisoned`: a socket write was aborted/timed-out/errored mid-frame; close
+    //   the write half immediately so framing cannot corrupt and write no further frames.
     let mut first_chunk_ms: Option<f64> = None;
-    let mut write_failed = false;
-    while let Some(chunk) = chunk_rx.recv().await {
+    let mut connection_poisoned = false;
+    let mut interrupted_forwarding = false;
+    loop {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if cancelled.load(Ordering::Acquire) {
-            // Stop forwarding chunks and drop `chunk_rx` so the blocking worker aborts promptly.
+            interrupted_forwarding = true;
+            drop(chunk_rx);
+            break;
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            _ = &mut notified => {
+                interrupted_forwarding = true;
+                drop(chunk_rx);
+                break;
+            }
+            item = chunk_rx.recv() => item,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            interrupted_forwarding = true;
             drop(chunk_rx);
             break;
         }
@@ -2065,26 +2233,69 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
         }
         match encode_tts_chunk_payload(&chunk) {
             Ok(wire_payload) => {
-                if write_response_frame(writer, STATUS_TTS_CHUNK, &wire_payload)
-                    .await
-                    .is_err()
+                match write_response_frame_bounded(
+                    writer,
+                    STATUS_TTS_CHUNK,
+                    &wire_payload,
+                    shared.write_timeout,
+                    &cancelled,
+                    &cancel_notify,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(WriteAbort::CancelledClean) => {
+                        {
+                            let now = Instant::now();
+                            let mut guard =
+                                cancel_detected_at.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(now);
+                            }
+                        }
+                        cancelled.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        interrupted_forwarding = true;
+                        drop(chunk_rx);
+                        break;
+                    }
+                    Err(WriteAbort::Poisoned) => {
+                        {
+                            let now = Instant::now();
+                            let mut guard =
+                                cancel_detected_at.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(now);
+                            }
+                        }
+                        cancelled.store(true, Ordering::Release);
+                        cancel_notify.notify_waiters();
+                        // Abort/close partially written stream immediately so the peer cannot
+                        // see corrupted frame boundaries and the sole permit drains promptly.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            writer.shutdown(),
+                        )
+                        .await;
+                        connection_poisoned = true;
+                        interrupted_forwarding = true;
+                        drop(chunk_rx);
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed encoding STATUS_TTS_CHUNK payload");
                 {
                     let now = Instant::now();
                     let mut guard = cancel_detected_at.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.is_none() {
                         *guard = Some(now);
                     }
-                    drop(guard);
-                    cancelled.store(true, Ordering::Release);
-                    cancel_notify.notify_waiters();
-                    write_failed = true;
-                    drop(chunk_rx);
-                    break;
                 }
-            }
-            Err(err) => {
-                tracing::error!(%err, "failed encoding STATUS_TTS_CHUNK payload");
                 cancelled.store(true, Ordering::Release);
+                cancel_notify.notify_waiters();
+                interrupted_forwarding = true;
                 drop(chunk_rx);
                 break;
             }
@@ -2103,26 +2314,58 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
 
     match compute_res {
         Ok(Ok(mut done)) => {
-            if !write_failed {
+            if interrupted_forwarding || cancelled.load(Ordering::Acquire) {
+                let detected = cancel_detected_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or(compute_done_at);
+                let wire_us = detected
+                    .saturating_duration_since(request_enqueued_at)
+                    .as_micros() as u64;
+                let drain_us = compute_done_at
+                    .saturating_duration_since(detected)
+                    .as_micros() as u64;
+                shared
+                    .tts_cancel_metrics
+                    .record(TtsCancelPhase::MidPiece, wire_us, drain_us);
+                if !connection_poisoned {
+                    write_error_frame_timeout(
+                        writer,
+                        STATUS_CANCELLED,
+                        "cancelled",
+                        "TTS request cancelled while forwarding buffered audio",
+                        None,
+                        shared.write_timeout.min(Duration::from_secs(2)),
+                    )
+                    .await;
+                }
+            } else if !connection_poisoned {
                 done.queue_wait_ms = queue_wait_ms;
                 if let Some(fc) = first_chunk_ms {
                     done.first_chunk_ms = fc;
                 }
                 done.synth_ms = synth_started.elapsed().as_secs_f64() * 1000.0;
                 if let Ok(bytes) = serde_json::to_vec(&done) {
-                    let _ = write_response_frame(writer, STATUS_TTS_DONE, &bytes).await;
+                    let _ = write_response_frame_timeout(
+                        writer,
+                        STATUS_TTS_DONE,
+                        &bytes,
+                        shared.write_timeout,
+                    )
+                    .await;
                 }
             }
         }
         Ok(Err(SidecarTtsExecutionError::BadRequest { param, message })) => {
-            if !write_failed {
-                write_error_frame_with_param(
+            if !connection_poisoned {
+                write_error_frame_with_param_timeout(
                     writer,
                     STATUS_BAD_REQUEST,
                     "invalid_request",
                     param,
                     message,
                     None,
+                    shared.write_timeout,
                 )
                 .await;
             }
@@ -2141,50 +2384,54 @@ async fn handle_tts_synth_request<H: SidecarRpcHandler>(
             shared
                 .tts_cancel_metrics
                 .record(phase, wire_us, drain_us);
-            if !write_failed {
-                write_error_frame(
+            if !connection_poisoned {
+                write_error_frame_timeout(
                     writer,
                     STATUS_CANCELLED,
                     "cancelled",
                     format!("TTS request cancelled at phase {phase:?}"),
                     None,
+                    shared.write_timeout,
                 )
                 .await;
             }
         }
         Ok(Err(SidecarTtsExecutionError::Recoverable(msg))) => {
-            if !write_failed {
-                write_error_frame(
+            if !connection_poisoned {
+                write_error_frame_timeout(
                     writer,
                     STATUS_RECOVERABLE_ERROR,
                     "sidecar_recoverable_error",
                     msg,
                     Some(1),
+                    shared.write_timeout,
                 )
                 .await;
             }
         }
         Ok(Err(SidecarTtsExecutionError::FatalCuda { code, message })) => {
             shared.handler.on_fatal_cuda(code, &message);
-            if !write_failed {
-                write_error_frame(
+            if !connection_poisoned {
+                write_error_frame_timeout(
                     writer,
                     STATUS_FATAL_CUDA,
                     "fatal_cuda_fault",
                     format!("fatal sticky CUDA fault (code {code}): {message}"),
                     None,
+                    shared.write_timeout,
                 )
                 .await;
             }
         }
         Err(join_err) => {
-            if !write_failed {
-                write_error_frame(
+            if !connection_poisoned {
+                write_error_frame_timeout(
                     writer,
                     STATUS_RECOVERABLE_ERROR,
                     "worker_panic",
                     format!("TTS task panicked (isolated): {join_err}"),
                     Some(1),
+                    shared.write_timeout,
                 )
                 .await;
             }
@@ -4248,18 +4495,13 @@ mod tests {
             release.store(true, Ordering::Release);
 
             // Drain any already-written chunks until STATUS_CANCELLED arrives!
-            let mut got_cancelled = false;
             loop {
                 match stream.next_event(Some(Duration::from_secs(5))).await {
                     Ok(Some(SidecarTtsStreamEvent::Chunk(_))) => continue,
-                    Err(SidecarRpcClientError::Cancelled) => {
-                        got_cancelled = true;
-                        break;
-                    }
+                    Err(SidecarRpcClientError::Cancelled) => break,
                     other => panic!("{phase_name}: expected Cancelled, got {other:?}"),
                 }
             }
-            assert!(got_cancelled, "{phase_name}");
             let metrics = server.tts_cancel_metrics().snapshot();
             match expected_phase {
                 TtsCancelPhase::PreSynthesize => assert_eq!(metrics.pre_synthesize, 1),
@@ -4324,6 +4566,437 @@ mod tests {
             assert!(matches!(e_fatal, SidecarRpcClientError::FatalCuda(_)), "{e_fatal:?}");
             assert_eq!(fatal_slot.lock().unwrap().as_ref().map(|(c, _)| *c), Some(700));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tts_cancel_after_producer_success_never_emits_done_for_discarded_buffered_chunks() -> Result<()> {
+        // Review #4869 Blocker #1: producer emits chunks and returns Ok(done) into the bounded
+        // channel, then deadline/cancel fires BEFORE all buffered chunks finish forwarding.
+        // Server must NEVER emit STATUS_TTS_DONE claiming full counts; it must report cancel!
+        struct FastProducerHandler {
+            plan_hex: String,
+            producer_finished: Arc<Notify>,
+        }
+        impl SidecarRpcHandler for FastProducerHandler {
+            fn probe(&self) -> Result<SidecarProbeResponse> {
+                Ok(TtsMockHandler::basic(&self.plan_hex).probe()?)
+            }
+            fn health(&self) -> SidecarHealthResponse {
+                TtsMockHandler::basic(&self.plan_hex).health()
+            }
+            fn synthesize_tts(
+                &self,
+                req: SidecarTtsRequest,
+                _cancelled: Arc<AtomicBool>,
+                emit: &mut dyn FnMut(SidecarTtsStreamChunk) -> bool,
+            ) -> std::result::Result<SidecarTtsDoneResponse, SidecarTtsExecutionError> {
+                // Emit 6 large (2 MiB) chunks quickly so they queue inside channel / TCP send buf,
+                // then immediately return Ok(done) BEFORE the client has drained them!
+                let pcm = vec![123i16; 1_048_576]; // 2 MiB each
+                for idx in 0..6u32 {
+                    if !emit(SidecarTtsStreamChunk {
+                        meta: SidecarTtsChunkMeta {
+                            sample_rate: TTS_PCM_SAMPLE_RATE,
+                            codec_frames: 100,
+                            text_tokens: if idx == 5 { 10 } else { 0 },
+                            hit_max_frames: false,
+                            piece_index: 0,
+                            chunk_index: idx,
+                        },
+                        pcm_i16: pcm.clone(),
+                    }) {
+                        break;
+                    }
+                }
+                self.producer_finished.notify_waiters();
+                Ok(SidecarTtsDoneResponse {
+                    request_id: req.request_id,
+                    sample_rate: TTS_PCM_SAMPLE_RATE,
+                    total_frames: 600,
+                    total_samples: 6 * 1_048_576,
+                    text_tokens: 10,
+                    pieces: 1,
+                    hit_max_frames: false,
+                    speaker: "vivian".into(),
+                    language: "english".into(),
+                    queue_wait_ms: 0.0,
+                    first_chunk_ms: 0.0,
+                    synth_ms: 0.0,
+                })
+            }
+            fn on_fatal_cuda(&self, _code: i32, _message: &str) {}
+        }
+
+        let secret = SidecarAuthSecret::from_bytes([0x61; 32]);
+        let plan_hash = [0x62; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let producer_finished = Arc::new(Notify::new());
+        let mut cfg = SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash);
+        cfg.write_timeout = Duration::from_millis(500);
+        let server = SidecarRpcServer::start(
+            cfg,
+            Arc::new(FastProducerHandler {
+                plan_hex: plan_hex.clone(),
+                producer_finished: Arc::clone(&producer_finished),
+            }),
+        )?;
+        let client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+
+        let req = SidecarTtsRequest {
+            request_id: "buf-cancel-1".into(),
+            text: "Buffered chunks cancelled after producer finish.".into(),
+            voice: Some("vivian".into()),
+            language: Some("english".into()),
+            instructions: None,
+            stream: true,
+            max_piece_chars: None,
+            utterance_seed: 1,
+            piece_index_offset: 0,
+            deadline_ms: 80, // fires while client pauses before draining chunks
+            count_utterance: true,
+            inject_prelaunch_alloc_failure: false,
+        };
+        let mut stream = client.start_tts_stream(&req).await?;
+        // Wait past the 80 ms deadline without reading chunks so cancel fires while chunks are buffered.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        let mut saw_done = false;
+        let mut chunks_seen = 0usize;
+        let mut saw_abort_or_cancel = false;
+        loop {
+            match stream.next_event(Some(Duration::from_secs(3))).await {
+                Ok(Some(SidecarTtsStreamEvent::Chunk(_))) => chunks_seen += 1,
+                Ok(Some(SidecarTtsStreamEvent::Done(_))) => {
+                    saw_done = true;
+                    break;
+                }
+                Ok(None) => {
+                    saw_abort_or_cancel = true;
+                    break;
+                }
+                Err(SidecarRpcClientError::Cancelled) | Err(SidecarRpcClientError::Transport(_)) => {
+                    saw_abort_or_cancel = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected event after buffered cancel: {other:?}"),
+            }
+        }
+        assert!(
+            !saw_done,
+            "server must NEVER emit STATUS_TTS_DONE after cancel discarded buffered chunks (chunks_seen={chunks_seen})"
+        );
+        assert!(saw_abort_or_cancel);
+        assert!(server.tts_cancel_metrics().snapshot().mid_piece >= 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tts_stalled_reader_releases_sole_permit_on_cancel_or_write_timeout() -> Result<()> {
+        // Review #4869 Blocker #2: a client that never reads large PCM chunks fills OS TCP
+        // send buffers. Bounded cancel/timeout writes MUST abort the stalled socket, drain
+        // compute, release `tts_exec_gate`, and let the very next healthy request succeed!
+        struct BulkPcmHandler {
+            plan_hex: String,
+        }
+        impl SidecarRpcHandler for BulkPcmHandler {
+            fn probe(&self) -> Result<SidecarProbeResponse> {
+                Ok(TtsMockHandler::basic(&self.plan_hex).probe()?)
+            }
+            fn health(&self) -> SidecarHealthResponse {
+                TtsMockHandler::basic(&self.plan_hex).health()
+            }
+            fn synthesize_tts(
+                &self,
+                req: SidecarTtsRequest,
+                cancelled: Arc<AtomicBool>,
+                emit: &mut dyn FnMut(SidecarTtsStreamChunk) -> bool,
+            ) -> std::result::Result<SidecarTtsDoneResponse, SidecarTtsExecutionError> {
+                let count = if req.request_id.starts_with("stalled") { 64 } else { 1 };
+                let pcm = if req.request_id.starts_with("stalled") {
+                    vec![7i16; 1_048_576] // 2 MiB per chunk -> 128 MiB total saturates loopback sndbuf
+                } else {
+                    vec![7i16; 1_920]
+                };
+                for idx in 0..count {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(SidecarTtsExecutionError::Cancelled(TtsCancelPhase::MidPiece));
+                    }
+                    if !emit(SidecarTtsStreamChunk {
+                        meta: SidecarTtsChunkMeta {
+                            sample_rate: TTS_PCM_SAMPLE_RATE,
+                            codec_frames: 1,
+                            text_tokens: if idx + 1 == count { 3 } else { 0 },
+                            hit_max_frames: false,
+                            piece_index: 0,
+                            chunk_index: idx as u32,
+                        },
+                        pcm_i16: pcm.clone(),
+                    }) {
+                        return Err(SidecarTtsExecutionError::Cancelled(TtsCancelPhase::MidPiece));
+                    }
+                }
+                Ok(SidecarTtsDoneResponse {
+                    request_id: req.request_id,
+                    sample_rate: TTS_PCM_SAMPLE_RATE,
+                    total_frames: count as u64,
+                    total_samples: (count * pcm.len()) as u64,
+                    text_tokens: 3,
+                    pieces: 1,
+                    hit_max_frames: false,
+                    speaker: "vivian".into(),
+                    language: "english".into(),
+                    queue_wait_ms: 0.0,
+                    first_chunk_ms: 0.0,
+                    synth_ms: 0.0,
+                })
+            }
+            fn on_fatal_cuda(&self, _code: i32, _message: &str) {}
+        }
+
+        let secret = SidecarAuthSecret::from_bytes([0x63; 32]);
+        let plan_hash = [0x64; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let mut cfg = SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash);
+        cfg.write_timeout = Duration::from_millis(150);
+        let server = SidecarRpcServer::start(
+            cfg,
+            Arc::new(BulkPcmHandler { plan_hex }),
+        )?;
+        let client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+
+        // Case A: Stalled reader + explicit OP_TTS_CANCEL releases permit without waiting for write_timeout.
+        let stalled_cancel_stream = client
+            .start_tts_stream(&SidecarTtsRequest {
+                request_id: "stalled-cancel".into(),
+                text: "Stalled reader cancel.".into(),
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: None,
+                utterance_seed: 1,
+                piece_index_offset: 0,
+                deadline_ms: 0,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            })
+            .await?;
+        // Never read from `stalled_cancel_stream`; give server a moment to hit socket backpressure.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = client.cancel_tts("stalled-cancel").await?;
+
+        // Next healthy request MUST acquire the sole permit and finish promptly even while
+        // `stalled_cancel_stream` stays alive in this scope!
+        let mut healthy1 = client
+            .start_tts_stream(&SidecarTtsRequest {
+                request_id: "healthy-after-cancel".into(),
+                text: "Healthy.".into(),
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: None,
+                utterance_seed: 2,
+                piece_index_offset: 0,
+                deadline_ms: 0,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            })
+            .await?;
+        let mut got_done1 = false;
+        while let Some(ev) = healthy1.next_event(Some(Duration::from_secs(3))).await? {
+            if matches!(ev, SidecarTtsStreamEvent::Done(_)) {
+                got_done1 = true;
+            }
+        }
+        assert!(got_done1);
+        drop(stalled_cancel_stream);
+
+        // Case B: Stalled reader with NO explicit cancel hits `write_timeout` (150 ms) and still
+        // releases the sole permit so the next healthy request succeeds cleanly!
+        let stalled_timeout_stream = client
+            .start_tts_stream(&SidecarTtsRequest {
+                request_id: "stalled-timeout".into(),
+                text: "Stalled reader timeout.".into(),
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: None,
+                utterance_seed: 3,
+                piece_index_offset: 0,
+                deadline_ms: 0,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            })
+            .await?;
+        let mut healthy2 = client
+            .start_tts_stream(&SidecarTtsRequest {
+                request_id: "healthy-after-timeout".into(),
+                text: "Healthy 2.".into(),
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: None,
+                utterance_seed: 4,
+                piece_index_offset: 0,
+                deadline_ms: 0,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            })
+            .await?;
+        let mut got_done2 = false;
+        while let Some(ev) = healthy2.next_event(Some(Duration::from_secs(3))).await? {
+            if matches!(ev, SidecarTtsStreamEvent::Done(_)) {
+                got_done2 = true;
+            }
+        }
+        assert!(got_done2);
+        drop(stalled_timeout_stream);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tts_request_cap_accepts_4096_4byte_utf8_and_json_escaped_chars_and_rejects_4097() -> Result<()> {
+        // Review #4869 Important #5: valid 4,096-char UTF-8 (4 B/char = 16,384 B) AND worst-case
+        // JSON-escaped 4,096-char text (quotes/control chars up to 24,576 B) + full metadata MUST
+        // fit within `TTS_MAX_REQUEST_BYTES` (32 KiB), while 4,097 chars STILL fails with 400!
+        let secret = SidecarAuthSecret::from_bytes([0x65; 32]);
+        let plan_hash = [0x66; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(TtsMockHandler::basic(&plan_hex)),
+        )?;
+        let client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+
+        for (label, text) in [
+            ("4096-4byte-utf8", "😀".repeat(TTS_MAX_INPUT_CHARS)),
+            ("4096-json-quotes", "\"".repeat(TTS_MAX_INPUT_CHARS)),
+            ("4096-json-control-u0001", "\u{0001}".repeat(TTS_MAX_INPUT_CHARS - 1) + "a"),
+        ] {
+            assert_eq!(text.chars().count(), TTS_MAX_INPUT_CHARS, "{label}");
+            let req = SidecarTtsRequest {
+                request_id: format!("boundary-{label}-{}", "x".repeat(48)),
+                text,
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: Some(256),
+                utterance_seed: 99,
+                piece_index_offset: 7,
+                deadline_ms: 60_000,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            };
+            let wire_len = serde_json::to_vec(&req)?.len();
+            assert!(
+                wire_len > 16 * 1024 || label == "4096-json-quotes",
+                "{label} wire_len={wire_len}"
+            );
+            assert!(wire_len <= TTS_MAX_REQUEST_BYTES, "{label} wire_len={wire_len}");
+            let mut stream = client.start_tts_stream(&req).await?;
+            let mut saw_done = false;
+            while let Some(ev) = stream.next_event(Some(Duration::from_secs(5))).await? {
+                if matches!(ev, SidecarTtsStreamEvent::Done(_)) {
+                    saw_done = true;
+                }
+            }
+            assert!(saw_done, "{label} must complete cleanly");
+        }
+
+        // 4,097 characters MUST still be rejected with BadRequestParam(param="input")!
+        let over_req = SidecarTtsRequest {
+            request_id: "boundary-4097".into(),
+            text: "a".repeat(TTS_MAX_INPUT_CHARS + 1),
+            voice: Some("vivian".into()),
+            language: Some("english".into()),
+            instructions: None,
+            stream: true,
+            max_piece_chars: None,
+            utterance_seed: 1,
+            piece_index_offset: 0,
+            deadline_ms: 0,
+            count_utterance: true,
+            inject_prelaunch_alloc_failure: false,
+        };
+        let err = client.start_tts_stream(&over_req).await.err().unwrap();
+        assert!(
+            matches!(err, SidecarRpcClientError::BadRequestParam { param: Some(ref p), .. } if p == "input"),
+            "expected BadRequestParam(input) for 4097 chars, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tts_queued_cancel_with_enabled_notify_never_loses_wakeup() -> Result<()> {
+        // Review #4869 Important #4: hammer rapid queued-cancel cycles while holder holds the
+        // sole permit so pre-registered `enable()` before flag check never loses a wakeup!
+        let secret = SidecarAuthSecret::from_bytes([0x67; 32]);
+        let plan_hash = [0x68; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let holder_entered = Arc::new(Notify::new());
+        let holder_release = Arc::new(AtomicBool::new(false));
+        let mut h = TtsMockHandler::basic(&plan_hex);
+        h.pre_synth_entered = Some(Arc::clone(&holder_entered));
+        h.pre_synth_release = Some(Arc::clone(&holder_release));
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(h),
+        )?;
+        let client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+
+        let mut holder = client
+            .start_tts_stream(&SidecarTtsRequest {
+                request_id: "q-holder".into(),
+                text: "Hold sole permit.".into(),
+                voice: Some("vivian".into()),
+                language: Some("english".into()),
+                instructions: None,
+                stream: true,
+                max_piece_chars: None,
+                utterance_seed: 1,
+                piece_index_offset: 0,
+                deadline_ms: 0,
+                count_utterance: true,
+                inject_prelaunch_alloc_failure: false,
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), holder_entered.notified()).await?;
+
+        for iter in 0..10u32 {
+            let rid = format!("q-rapid-{iter}");
+            let mut queued = client
+                .start_tts_stream(&SidecarTtsRequest {
+                    request_id: rid.clone(),
+                    text: "Queued.".into(),
+                    voice: Some("vivian".into()),
+                    language: Some("english".into()),
+                    instructions: None,
+                    stream: true,
+                    max_piece_chars: None,
+                    utterance_seed: iter as u64,
+                    piece_index_offset: 0,
+                    deadline_ms: 0,
+                    count_utterance: true,
+                    inject_prelaunch_alloc_failure: false,
+                })
+                .await?;
+            // Cancel immediately after ADMITTED (racing right against exec_permit loop entry!)
+            let ack = client.cancel_tts(&rid).await?;
+            assert!(ack.found, "iter {iter} must be registered");
+            let ev = queued.next_event(Some(Duration::from_secs(2))).await;
+            assert!(
+                matches!(ev, Err(SidecarRpcClientError::Cancelled)),
+                "iter {iter} expected Cancelled without lost wakeup, got {ev:?}"
+            );
+        }
+        assert_eq!(server.tts_cancel_metrics().snapshot().queued, 10);
+        holder_release.store(true, Ordering::Release);
+        while let Some(_) = holder.next_event(Some(Duration::from_secs(5))).await? {}
         Ok(())
     }
 }

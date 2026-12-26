@@ -266,11 +266,10 @@ impl Qwen3TtsTokenizer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_helpers {
     use super::*;
-    use crate::config::DEFAULT_TTS_VOICE;
 
-    fn write_synthetic_qwen2_bpe_snapshot(dir: &Path) {
+    pub(crate) fn write_synthetic_qwen2_bpe_snapshot(dir: &Path) {
         // Minimal byte-level BPE with ASCII bytes + "assistant", "Hello", "world", and Qwen3-TTS special tokens.
         let mut vocab = serde_json::Map::new();
         // GPT-2 byte alphabet for printable ASCII + newline (\n -> Ċ at 198)
@@ -331,6 +330,13 @@ mod tests {
         });
         std::fs::write(dir.join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::write_synthetic_qwen2_bpe_snapshot;
+    use super::*;
+    use crate::config::DEFAULT_TTS_VOICE;
 
     #[test]
     fn loads_vocab_merges_and_builds_exact_non_streaming_prompt_layout() {
