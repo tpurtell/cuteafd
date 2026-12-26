@@ -407,6 +407,7 @@ pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
 pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
 /// Without the closing quote, so that a message with a name attribute matches as well.
 pub const KIMI_USER: (&str, &str) = ("<|open|>", "message role=\"user");
+pub const MUSE_USER: (&str, &str) = ("<|start|>", "user");
 pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
 /// Token ids that open a message of `role`: the chat template's `control` token and the role's
