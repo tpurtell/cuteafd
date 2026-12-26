@@ -433,6 +433,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             decode_rows: self.shape.decode_rows }
     }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::LING_USER) }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
@@ -1391,6 +1392,7 @@ mod tests {
             assert_eq!((g.family, g.vocab_size, g.decode_rows, g.slots, g.prefill_rows, g.max_context),
                 ("ling3", adapter.cfg.vocab, 64, 16, 3072, 1 << 18));
             assert_eq!(adapter.message_starts(), ["<role>"]);
+            assert_eq!(adapter.user_header(), Some(("<role>", "HUMAN</role>")));
             assert!(adapter.packed_limits().is_none(), "packed prefill stays refused");
             let mut draft = LingDraft::default();
             adapter.prefill_draft(&Placement::default(), 0, &[], Some(4), &mut draft)?;
