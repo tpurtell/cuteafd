@@ -807,10 +807,7 @@ impl SparkAdmission {
         let active: Vec<&ExpertPackage> = if layers.is_empty() {
             entries.iter().collect()
         } else {
-            entries
-                .iter()
-                .filter(|entry| layers.iter().any(|l| entry.layers.contains(l)))
-                .collect()
+            ExpertPackage::held(entries, layers).into_iter().map(|(entry, _)| entry).collect()
         };
         ensure!(!active.is_empty(), "FITQ 2.0 Spark rank {rank} has no active expert packages");
         let lead = active[0].geometry;

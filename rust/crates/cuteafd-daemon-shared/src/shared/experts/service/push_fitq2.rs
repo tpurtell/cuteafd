@@ -170,7 +170,7 @@ pub(super) fn load<'d>(
         .collect::<Vec<_>>();
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
-        let workspace = backend::fitq2_workspace(source, config, &prepared)?;
+        let workspace = backend::fitq2_workspace(config, &prepared)?;
         let delivery = plan(
             config,
             source,

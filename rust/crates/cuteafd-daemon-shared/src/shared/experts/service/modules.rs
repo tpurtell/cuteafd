@@ -294,10 +294,8 @@ impl<'a> WarmModules<'a> {
         ExpertPackage::check_cover(&packages, &selected_layers)?;
         let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
         let tile_order = source.validate_packages_and_tile_order(config, &packages, &selected_layers)?;
-        let active: Vec<&ExpertPackage> = packages
-            .iter()
-            .filter(|entry| selected_layers.iter().any(|l| entry.layers.contains(l)))
-            .collect();
+        let active: Vec<&ExpertPackage> =
+            ExpertPackage::held(&packages, &selected_layers).into_iter().map(|(entry, _)| entry).collect();
         for entry in &active {
             Exl3Worker::validate_exports(&entry.package, config.capacity, config.rank, exports)?;
         }
@@ -635,7 +633,7 @@ mod tests {
              instead of rebuilding it"
         );
         assert!(
-            !load_fitq2_body.contains("validate_package_and_tile_order("),
+            !load_fitq2_body.contains("validate_packages_and_tile_order("),
             "backend::load_fitq2 must reuse the validated package from WarmModules::load_fitq2"
         );
         let local = include_str!("local.rs");
