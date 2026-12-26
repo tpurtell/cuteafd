@@ -25,7 +25,9 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
 
 Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
 The push path needs one or two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
-if the group cannot form or commit, without retrying through the mount. Live push remains unverified.
+if the group cannot form or commit, without retrying through the mount. Measured with the 3-bit package on 1 RTX and
+2 Sparks: three starts were ready after 115 to 135 s, and each Spark had its 120.9 GB after 61 to 85 s. Push to two
+RTX cards or four Sparks has not been measured.
 
 ## Layouts
 
