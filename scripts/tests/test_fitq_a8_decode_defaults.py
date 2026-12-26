@@ -393,9 +393,9 @@ def test_ling33_tp_and_whole_mla_dense_ladder(monkeypatch):
         head = projections.pop((4096, 157184, 1))
         assert head["output_program"].endswith("_f32") and "a8_decode_program" not in head
         assert all("a8_decode_program" in row for row in projections.values())
-        assert {(4096, 4096, 1), (4096, 4096, 2), (1536, 12288, 1), (4096, 1536, 1)} <= projections.keys()
+        assert {(4096, 8192, 1), (4096, 4096, 1), (4096, 4096, 2), (1536, 12288, 1), (4096, 1536, 1)} <= projections.keys()
         assert {tuple(stack["output_widths"]) for stack in header["a8_decode_stacks"] if stack["codebook"] == code} == {
-            (8192,) * 3, (4096,) * 3, (10240,) * 2, (5120,) * 2, (1280,) * 2, (640,) * 2}
+            (10240,) * 2, (5120,) * 2, (1280,) * 2, (640,) * 2}
     assert all(params["max_rows"] == 64 for _, _, op, params, _ in work if "a8_decode" in op)
     names = {suffix for _, suffix, *_ in work}
     assert len(names) == len(work)
@@ -416,7 +416,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
     assert needs == dense.fitq_a8_decode_needs(), "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 12)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 8)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()

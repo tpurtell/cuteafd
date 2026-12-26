@@ -591,7 +591,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_q4k6",), 8: ("fitq_plain8",)}
 # Families whose every shape has them; Hy4-flash names its own (HY4F_FITQ_STEMS).
-FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer")
+FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer", "ling33")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
@@ -1178,8 +1178,7 @@ A8_DECODE_STACKS = {
         ("shared_gate_up_stack_tp2", 3072, (768, 768), False),
     ),
     "ling33": (
-        ("kda_qkv_stack", 4096, (8192,) * 3, True),
-        ("kda_qkv_stack_tp2", 4096, (4096,) * 3, True),
+        # The native stack ABI takes two or four matrices. KDA runs Q, K and V individually.
         ("dense_gate_up_stack", 4096, (10240,) * 2, True),
         ("dense_gate_up_stack_tp2", 4096, (5120,) * 2, True),
         ("shared_gate_up_stack", 4096, (1280,) * 2, False),
