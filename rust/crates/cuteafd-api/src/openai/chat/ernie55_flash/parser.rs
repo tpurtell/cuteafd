@@ -8,7 +8,9 @@
 //! value when that is not a string; candidates are filtered by the property's
 //! schema, at most 256 combinations remain, and exactly one combination must
 //! satisfy the tool's whole parameter schema. No match and ambiguity are
-//! rejected, strict or not. Schemas use the decoder's dialect: the declared
+//! rejected, strict or not, except where the official parser gives up on a
+//! declared parameter: there the JSON value counts if the encoder writes it
+//! like this, else the text. Schemas use the decoder's dialect: the declared
 //! `$schema`, else Draft 2020-12, with `format` an annotation. Parity holds
 //! for local `#/$defs/...` and `#/definitions/...` references only: a tool
 //! whose parameters use any other `$ref`, `$id` or anchor scoping, nested
@@ -34,7 +36,7 @@ use deepseek_recipe_core::tools::ToolDefinition;
 use serde_json::Value;
 
 use super::{CALL, CALL_END, END, INVOKE_END, MASK, PARAMETER_END, START, THINK, THINK_END};
-use crate::openai::chat::glm5::{GlmStop, TextParser};
+use crate::openai::chat::glm5::{template::python_json_sorted, GlmStop, TextParser};
 use crate::openai::chat::stream_args::{held_prefix, name_is_readable, ArgStream};
 
 const MARKERS: [&str; 7] = [THINK_END, THINK, END, MASK, START, CALL, CALL_END];
@@ -157,20 +159,30 @@ impl Schema {
         Ok(Self { root: compile(root, dialect).map_err(invalid)?, properties })
     }
 
-    /// The decoder's `_resolve_arguments` in schema mode.
+    /// The decoder's `_resolve_arguments` in schema mode, first with one
+    /// reading of each declared parameter.
     fn resolve(&self, raw: &[(String, String)]) -> Result<serde_json::Map<String, Value>, &'static str> {
         let candidates: Vec<Vec<Value>> = raw.iter().map(|(key, value)| {
             let mut values = vec![Value::String(value.clone())];
             // String parameters are emitted raw; only non-string JSON is a
             // second interpretation. NaN and Infinity are not JSON here either.
+            // It comes first if the encoder writes it that way.
             if let Ok(parsed) = serde_json::from_str::<Value>(value) {
-                if !parsed.is_string() { values.push(parsed); }
+                let first = python_json_sorted(&parsed) == *value;
+                if !parsed.is_string() { values.insert(usize::from(!first), parsed); }
             }
             if let Some((_, property)) = self.properties.iter().find(|(name, _)| name == key) {
                 values.retain(|value| property.is_valid(value));
             }
             values
         }).collect();
+        let declared = |key: &String| self.properties.iter().any(|(name, _)| name == key);
+        let first = raw.iter().zip(&candidates).map(|((key, _), values)|
+            if declared(key) { values.iter().take(1).cloned().collect() } else { values.clone() }).collect();
+        self.combine(raw, first).or_else(|_| self.combine(raw, candidates))
+    }
+
+    fn combine(&self, raw: &[(String, String)], candidates: Vec<Vec<Value>>) -> Result<serde_json::Map<String, Value>, &'static str> {
         let possibilities = candidates.iter().try_fold(1usize, |total, values| total.checked_mul(values.len()));
         if possibilities.is_none_or(|total| total > 256) { return Err("too many unresolved argument types"); }
         let mut valid = None;

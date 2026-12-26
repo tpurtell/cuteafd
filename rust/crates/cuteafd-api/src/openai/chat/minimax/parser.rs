@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use super::{CALL_CLOSE, CALL_OPEN, NAMESPACE, STOP_MARKERS, THINK_CLOSE, THINK_OPEN};
 use crate::openai::chat::glm5::{parser::GlmStop, TextParser};
 use crate::openai::chat::stream_args::held_prefix;
+use crate::openai::schemas::{mixed_value, Declared};
 
 #[derive(Debug, Clone, Default)]
 pub struct MiniMaxParserOptions {
@@ -245,22 +246,6 @@ fn object(nodes: Vec<Node<'_>>, schema: &Value, root: &Value, depth: usize) -> R
     Ok(Value::Object(result))
 }
 
-/// Whether an XML scalar may stay a string under `schema` (strings win scalar unions).
-pub(crate) fn accepts_string(schema: &Value, root: &Value, depth: usize) -> bool {
-    if depth > 64 { return true; }
-    let schema = resolve(schema, root, 0);
-    let direct = match &schema["type"] {
-        Value::String(kind) => kind == "string",
-        Value::Array(types) => types.iter().any(|kind| kind == "string"),
-        _ => !["anyOf", "oneOf", "allOf", "enum", "const"].iter().any(|key| schema.get(*key).is_some()),
-    };
-    direct || ["anyOf", "oneOf"].iter().filter_map(|key| schema[*key].as_array())
-        .flatten().any(|branch| accepts_string(branch, root, depth + 1))
-        || schema["allOf"].as_array().is_some_and(|branches| branches.iter().all(|branch| accepts_string(branch, root, depth + 1)))
-        || schema["enum"].as_array().is_some_and(|values| values.iter().any(Value::is_string))
-        || schema["const"].is_string()
-}
-
 fn value(node: Node<'_>, schema: &Value, root: &Value, depth: usize) -> Result<Value, &'static str> {
     if depth > 64 { return Err("argument nesting exceeds 64"); }
     let schema = resolve(schema, root, 0);
@@ -285,9 +270,13 @@ fn value(node: Node<'_>, schema: &Value, root: &Value, depth: usize) -> Result<V
         if node.children.is_empty() && !node.raw.is_empty() { return Err("object must contain elements"); }
         return object(node.children, schema, root, depth + 1);
     }
-    // XML carries no scalar type: preserve strings unless the declared schema
-    // excludes them. Never turn a numeric-looking string into a number.
-    if accepts_string(schema, root, 0) { return Ok(Value::String(node.raw.to_owned())); }
+    // XML carries no scalar type: the declared schema decides. Lists and objects are elements.
+    match Declared::of(schema, root) {
+        Declared::Text | Declared::Untyped => return Ok(node.raw.into()),
+        Declared::Mixed(schema, root) => return Ok(Some(mixed_value(node.raw, schema, root, false))
+            .filter(|value| !value.is_array() && !value.is_object()).unwrap_or_else(|| node.raw.into())),
+        Declared::Json => {}
+    }
     let parsed: Value = serde_json::from_str(node.raw).map_err(|_| "invalid typed XML scalar")?;
     if parsed.is_array() || parsed.is_object() { return Err("structured arguments require XML elements"); }
     Ok(parsed)

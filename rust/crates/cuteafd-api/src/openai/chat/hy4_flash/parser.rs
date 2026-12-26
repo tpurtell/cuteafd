@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::openai::chat::glm5::{parser::GlmStop, TextParser};
 use crate::openai::chat::stream_args::{held_prefix, json_string_contents, name_is_readable, ArgStream};
+use crate::openai::schemas::{mixed_value, Declared};
 
 use super::{
     ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN, HY_END, HY_MIDDLE, HY_START,
@@ -142,31 +143,16 @@ impl Hy4OutputParser {
         self.options.tools.is_some()
     }
 
-    fn arg_is_string(&self, tool_name: &str, key: &str) -> bool {
-        let Some(tools) = &self.options.tools else {
-            return true;
-        };
-        let Some(tool) = tools.iter().find(|t| t.name == tool_name) else {
-            return true;
-        };
-        let prop = &tool.parameters["properties"][key];
-        match prop.get("type") {
-            Some(Value::String(t)) => t == "string",
-            _ => false,
-        }
-    }
-
     fn format_arg_value(&self, tool_name: &str, key: &str, raw: &str) -> String {
-        if self.arg_is_string(tool_name, key) {
-            format!("\"{}\"", json_string_contents(raw))
-        } else {
-            let trimmed = raw.trim();
-            if serde_json::from_str::<Value>(trimmed).is_ok() {
-                trimmed.to_owned()
-            } else {
-                format!("\"{}\"", json_string_contents(raw))
-            }
-        }
+        let tools = self.options.tools.as_deref().unwrap_or_default();
+        let value = match Declared::parameter(tools, tool_name, key) {
+            Some(Declared::Text) => raw.into(),
+            Some(Declared::Mixed(schema, root)) => mixed_value(raw, schema, root, false),
+            None if tools.iter().all(|tool| tool.name != tool_name) => raw.into(),
+            _ if serde_json::from_str::<Value>(raw.trim()).is_ok() => return raw.trim().to_owned(),
+            _ => raw.into(),
+        };
+        value.to_string()
     }
 
     fn find_earliest<'a>(&self, markers: &[&'a str], include_stops: bool) -> Option<(usize, &'a str, bool)> {

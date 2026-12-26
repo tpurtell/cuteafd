@@ -119,12 +119,12 @@ std::string ExcludeFromStrings(std::string grammar, const std::vector<std::strin
 }
 
 std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
-    const std::string& marker, EBNFScriptCreator& script) {
+    const std::string& marker, EBNFScriptCreator& script, const std::set<std::string>& reserved) {
   std::string body;
   if (pattern) {
     body = RegexToEBNF(*pattern, false);
   } else {
-    if (shortest == 0 && longest == -1) return text;
+    if (shortest == 0 && longest == -1 && reserved.empty()) return text;
     auto count = [](const std::string& unit, int least, int most) {
       return unit + "{" + std::to_string(least) + "," + (most == -1 ? "" : std::to_string(most)) + "}";
     };
@@ -141,6 +141,11 @@ std::string RawText(const std::optional<std::string>& pattern, int shortest, int
   }
   auto safe = V41Subtract(V41RegularFSM(Grammar::FromEBNF("root ::= " + body)),
       V41RegularFSM(Grammar::FromEBNF("root ::= [^]* " + Literal(marker) + " [^]*")));
+  if (!reserved.empty()) {
+    std::vector<std::string> words;
+    for (const auto& word : reserved) words.push_back(Literal(word));
+    safe = V41Subtract(safe, V41RegularFSM(Grammar::FromEBNF("root ::= " + EBNFScriptCreator::Or(words))));
+  }
   if (V41Empty(safe)) throw std::invalid_argument("a string schema admits only text that contains " + marker);
   return V41EmitFSM(safe, script);
 }
@@ -175,7 +180,7 @@ std::string TemplateToolCallingConverter::GenerateString(const StringSpec& spec,
   if (!Outer()) return XMLToolCallingConverter::GenerateString(spec, name);
   return Typed("string", RawText(
       spec.pattern ? spec.pattern : spec.format ? JSONFormatToRegexPattern(*spec.format) : std::nullopt,
-      spec.min_length, spec.max_length, kText, form_.end_marker, ebnf_script_creator_));
+      spec.min_length, spec.max_length, kText, form_.end_marker, ebnf_script_creator_, reserved_));
 }
 std::string TemplateToolCallingConverter::GenerateBoolean(const BooleanSpec& spec, const std::string& name) {
   if (!Outer()) return XMLToolCallingConverter::GenerateBoolean(spec, name);
@@ -232,9 +237,33 @@ std::string TemplateToolCallingConverter::GenerateEnum(const EnumSpec& spec, con
   for (const auto& value : spec.json_values) alternatives.push_back("(" + GenerateConst({value}, name) + ")");
   return EBNFScriptCreator::Or(alternatives);
 }
+void TemplateToolCallingConverter::Reserve(const SchemaSpecPtr& option) {
+  if (std::holds_alternative<NullSpec>(option->spec)) reserved_.insert("null");
+  if (std::holds_alternative<BooleanSpec>(option->spec)) reserved_.insert({"true", "false"});
+  if (auto value = std::get_if<ConstSpec>(&option->spec); value && !Parse(value->json_value).is<std::string>()) reserved_.insert(value->json_value);
+  if (auto values = std::get_if<EnumSpec>(&option->spec))
+    for (const auto& value : values->json_values) if (!Parse(value).is<std::string>()) reserved_.insert(value);
+  if (auto any = std::get_if<AnyOfSpec>(&option->spec)) for (const auto& inner : any->options) Reserve(inner);
+  if (auto types = std::get_if<TypeArraySpec>(&option->spec)) for (const auto& type : types->type_schemas) Reserve(type);
+}
+std::string TemplateToolCallingConverter::GenerateAnyOf(const AnyOfSpec& spec, const std::string& name) {
+  const auto outside = reserved_;
+  if (Outer() && form_.python) for (const auto& option : spec.options) Reserve(option);
+  auto value = XMLToolCallingConverter::GenerateAnyOf(spec, name);
+  reserved_ = outside;
+  return value;
+}
+std::string TemplateToolCallingConverter::GenerateTypeArray(const TypeArraySpec& spec, const std::string& name) {
+  const auto outside = reserved_;
+  if (Outer() && form_.python) for (const auto& type : spec.type_schemas) Reserve(type);
+  auto value = XMLToolCallingConverter::GenerateTypeArray(spec, name);
+  reserved_ = outside;
+  return value;
+}
 std::string TemplateToolCallingConverter::GenerateRef(const RefSpec& spec, const std::string&) {
   // A reference reads differently as a parameter and inside JSON.
-  const auto key = (Outer() ? "parameter:" : "json:") + spec.uri;
+  auto key = (Outer() ? "parameter:" : "json:") + spec.uri;
+  for (const auto& word : reserved_) key += " " + word;
   if (auto found = refs_.find(key); found != refs_.end()) return found->second;
   auto name = ebnf_script_creator_.AllocateRuleName("template_ref");
   refs_[key] = name;

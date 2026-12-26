@@ -263,6 +263,16 @@ fn official_ernie_tool_completions_all_split_boundaries() {
             for &(head, tail) in &case_splits {
                 let at = format!("{name} at {} stream={stream}", head.len());
                 let parsed = parse(thinking, tools.clone(), vec![], stream, &[head, tail]);
+                // The official parser gives up on these declared parameters.
+                let decided = match name {
+                    "schema_nullable_null_ambiguous" => Some(("label", Value::Null)),
+                    "schema_union_digits_ambiguous" => Some(("code", json!(42))),
+                    _ => None,
+                };
+                if let Some((key, value)) = decided {
+                    assert_eq!((parsed.content.as_str(), parsed.calls.len(), &parsed.calls[0].1[key]), ("", 1, &value), "{at}");
+                    continue;
+                }
                 if case.get("error").is_some() {
                     // Official CompletionParseError: never a released call.
                     let content = text.trim_end_matches(END).trim_end_matches(MASK);
@@ -508,15 +518,12 @@ fn ernie_constraints_use_the_shared_structural_tag_path() {
     // The grammar is the tool's own schema with declared names only, strict or not.
     assert_eq!(tag["content"]["json_schema"]["additionalProperties"], false);
     assert_eq!(tag["content"]["json_schema"]["properties"], weather["function"]["parameters"]["properties"]);
-    // A parameter admitting a string beside another kind cannot be resolved
-    // under a grammar: refused when constrained, served unconstrained.
+    // A parameter may admit a string beside another kind.
     for property in [json!({"type":["string","null"]}), json!({"anyOf":[{"type":"string"},{"type":"integer"}]}),
         json!({"enum":["a", 1]}), json!({})] {
         let tool = json!({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"p":property}}}});
-        let body = json!({"model":"ernie-test","messages":[{"role":"user","content":"Go"}],"tools":[tool],"tool_choice":"required"});
-        let error = build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body).err().expect("refused");
-        assert!(error.message.contains("admits a string and another JSON type"), "{property}: {}", error.message);
-        assert!(request(json!({"tools":[tool]})).constraint.is_none());
+        let grammar = format(&request(json!({"tools":[tool],"tool_choice":"required"})));
+        assert_eq!(grammar["elements"][2]["content"]["tags"][0]["content"]["json_schema"]["properties"]["p"], property);
     }
     // Root patternProperties: refused when a pattern governs a declared
     // parameter (or does not compile); dropped losslessly otherwise.

@@ -1,5 +1,6 @@
 #pragma once
 #include "json_schema_converter_ext.h"
+#include <set>
 
 namespace xgrammar {
 // The arguments of a tool call exactly as a chat template writes them. The
@@ -37,6 +38,8 @@ class TemplateToolCallingConverter : public XMLToolCallingConverter {
   std::string GenerateConst(const ConstSpec&, const std::string&) override;
   std::string GenerateEnum(const EnumSpec&, const std::string&) override;
   std::string GenerateRef(const RefSpec&, const std::string&) override;
+  std::string GenerateAnyOf(const AnyOfSpec&, const std::string&) override;
+  std::string GenerateTypeArray(const TypeArraySpec&, const std::string&) override;
   std::string FormatProperty(const std::string&, const std::string&, const std::string&, int64_t) override;
   std::string FormatOtherProperty(const std::string&, const std::string&, const std::string&, const std::string&) override;
   std::string NextSeparator(bool = false) override;
@@ -44,6 +47,11 @@ class TemplateToolCallingConverter : public XMLToolCallingConverter {
   const TemplateToolForm& form_;
   RefResolver resolver_;
   std::unordered_map<std::string, std::string> refs_;
+  // JSON's words for other values that the parameter admits beside text. A
+  // parser reads them as those values, and Python's template would then write
+  // `None` for `null`.
+  std::set<std::string> reserved_;
+  void Reserve(const SchemaSpecPtr& option);
   // Whether a parameter, not JSON inside its value, is being written.
   bool Outer() const { return GetKeyPattern() != kBasicString; }
   // Whether the arguments themselves, not a parameter, are being written.
@@ -59,8 +67,9 @@ std::string CloseEmptyAlternative(std::string body, const std::string& empty);
 
 // A string parameter written raw: `text`, the rule for any text without the
 // closing `marker`, or what a pattern or else the length (-1: no limit) leaves of it.
+// `reserved` texts are left out, unless the limit is too long to count exactly.
 std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
-    const std::string& marker, EBNFScriptCreator& script);
+    const std::string& marker, EBNFScriptCreator& script, const std::set<std::string>& reserved = {});
 // Longer limits on a raw string's length are counted without a state for each.
 constexpr int kCountedExactly = 256;
 

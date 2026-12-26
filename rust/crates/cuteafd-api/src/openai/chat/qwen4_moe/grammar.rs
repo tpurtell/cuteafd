@@ -4,7 +4,7 @@
 //! something else (a quoted string, or a number beside a string) has to be a
 //! JSON string, which the parser accepts for every string parameter.
 use super::output::{PARAMETER_END, TOOL_CLOSE, TOOL_OPEN, parameter_value};
-use crate::openai::{constraints::compile_schema, tools::schema_kinds};
+use crate::openai::{constraints::compile_schema, schemas::narrowed, tools::schema_kinds};
 use anyhow::{Result, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -28,25 +28,6 @@ fn listed(schema: &Value) -> Option<Vec<Value>> {
     }
     let branches = schema.get("anyOf").or_else(|| schema.get("oneOf"))?.as_array()?;
     Some(branches.iter().map(listed).collect::<Option<Vec<_>>>()?.concat())
-}
-
-/// `schema` with the lists of its branches cut to the values each branch
-/// admits: the JSON grammar does not look at the keywords beside a list.
-/// Alternatives left without a value go; `None` if none is left.
-fn narrowed(schema: &Value) -> Option<Value> {
-    let mut narrow = schema.clone();
-    for key in ["anyOf", "oneOf"] {
-        let Some(branches) = narrow.get_mut(key).and_then(Value::as_array_mut) else { continue };
-        *branches = branches.iter().filter_map(|branch| {
-            let constant = branch.get("const").map(std::slice::from_ref);
-            let Some(values) = constant.or_else(|| branch.get("enum")?.as_array().map(Vec::as_slice)) else { return narrowed(branch) };
-            let Ok(validator) = compile_schema(branch) else { return Some(branch.clone()) };
-            let values: Vec<_> = values.iter().filter(|value| validator.is_valid(value)).collect();
-            (!values.is_empty()).then(|| json!({"enum": values}))
-        }).collect();
-        if branches.is_empty() { return None; }
-    }
-    Some(narrow)
 }
 
 /// Whether `schema` has only a type and keywords that say nothing about text.
