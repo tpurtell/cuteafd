@@ -518,3 +518,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
 #[cfg(test)]
 #[path = "scheduler_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fixture_tests.rs"]
+pub(super) mod fixture;

@@ -2,7 +2,7 @@ use super::*;
 use cuteafd_engine::prefix::{After, SnapshotKind};
 
 /// The settings of a server that sets none.
-fn served() -> PrefixArgs {
+pub(in crate::families::ling33) fn served() -> PrefixArgs {
     #[derive(clap::Parser)]
     struct Line { #[command(flatten)] prefix: PrefixArgs }
     <Line as clap::Parser>::try_parse_from(["ling33"]).unwrap().prefix

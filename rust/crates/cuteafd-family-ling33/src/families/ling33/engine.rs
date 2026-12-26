@@ -250,7 +250,7 @@ impl<'a> Engine<'a> {
         ensure!(sms.iter().all(|&sm| sm == sms[0]), "Ling-3.3 runs on two GPUs of the same kind, not with {sms:?} SMs");
         let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
             Ok(Part { device, weights: load(gpu, device, card)?, card, step: launch.step_layout(gpu)?,
-                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages)?, states: launch.state_layout(gpu, slots, marks)? })
+                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages, slots)?, states: launch.state_layout(gpu, slots, marks)? })
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, programs: &launch.steps, kda_state: launch.kda_state, decode_rows: shape.decode_rows,
             prefill_rows: shape.prefill_rows, context: shape.context };

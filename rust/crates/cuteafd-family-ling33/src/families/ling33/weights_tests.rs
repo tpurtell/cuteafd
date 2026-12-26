@@ -21,7 +21,7 @@ pub(crate) const BPW4: &[&str] = &["fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5
 pub(crate) const BPW2: &[&str] = &["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3"];
 
 /// Small matrices with the real names and block sizes. Layer 0 is dense, 2 and 3 have the sparse MLA.
-fn config() -> Ling33Config {
+pub(crate) fn config() -> Ling33Config {
     let official = Ling33Config::from_hf(&official_config()).unwrap();
     Ling33Config { hidden: 512, vocab: 256, layers: 4, attention: vec![Kda, Kda, SparseMla, SparseMla], first_dense: 1,
         dense_intermediate: 512, experts: 16, moe_intermediate: 512, shared_intermediate: 512, heads: 4, q_lora_rank: 256,
@@ -38,8 +38,10 @@ pub(crate) struct Package {
 }
 
 /// `exact` keeps a matrix in BF16, as FITQ may.
-pub(crate) fn package(codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
-    let cfg = config();
+pub(crate) fn package(codes: &[&str], exact: impl Fn(&str) -> bool) -> Package { package_of(config(), codes, exact) }
+
+/// As [`package`], for a model of another size.
+pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
     let mut records: Vec<Item> = Vec::new();
     let mut seed = 1;
     let plain = |seed: u32, dtype: &'static str, shape: &[usize]| {
