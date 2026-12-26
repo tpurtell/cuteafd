@@ -581,7 +581,7 @@ family_prefix_points() {
     # shared system prompt, which the next question then doesn't compute again.
     glm54) echo 2 ;;
     hy4_flash|glm5_flash|mimo_v2|glm5) echo auto ;;
-    kimi_k3|qwen4_moe|muse_spark|muse_glimmer|nemochonk) echo 0 ;;
+    kimi_k3|qwen4_moe|muse_spark|muse_glimmer|nemochonk|step5) echo 0 ;;
   esac
 }
 # Each shared-executor port opts in here after its serve CLI accepts the shape.

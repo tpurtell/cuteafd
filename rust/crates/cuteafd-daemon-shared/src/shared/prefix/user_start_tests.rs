@@ -4,7 +4,7 @@ use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER, KIMI_USER, LING_USER, M
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, kimi, ling3, mistral, muse, qwen4, qwen4_moe}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, kimi, ling3, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -46,6 +46,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let qwen4_moe: Load = |path| Ok(ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::Qwen4MoeEncoding::from_snapshot(path)?)));
     let muse: Load = |path| Ok(ModelEncoding::Muse(Arc::new(muse::MuseEncoding::from_snapshot(path)?)));
     let mistral: Load = |path| Ok(ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(path)?)));
+    let step5: Load = |path| Ok(ModelEncoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
         ("tencent--Hy4-flash", HY4_USER, hy4),
@@ -64,6 +65,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("meta-models--Muse-Glimmer-1.5-30B", MUSE_USER, muse),
         ("mistralai--NemoChonk-Nano-95B-A7B-Preview", MISTRAL_USER, mistral),
         ("mistralai--NemoChonk-Flash-422B-A24B-Preview", MISTRAL_USER, mistral),
+        ("stepfun-ai--Step-5-Preview", CHATML_USER, step5),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
