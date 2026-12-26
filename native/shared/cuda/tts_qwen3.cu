@@ -1747,10 +1747,27 @@ int32_t run_causal_conv1d_f32(TtsOwner* o,
 // Run 12Hz Speech Tokenizer Decoder (Explicit F32) on device codes o->t_all_codes[num_frames, 16].
 int32_t run_decoder_f32(TtsOwner* o, uint32_t num_frames,
                         float* host_out_f32, int16_t* host_out_i16,
-                        cuteafd_tts_checkpoint checkpoint = nullptr, void* ctx = nullptr,
-                        bool* stopped = nullptr) {
-  if (num_frames == 0 || num_frames > o->spec.max_decode_frames) return cudaErrorInvalidValue;
-  const int32_t T = static_cast<int32_t>(num_frames);
+                        uint32_t decoded, uint32_t stage_a_frames) {
+  if (decoded >= num_frames || num_frames > stage_a_frames ||
+      stage_a_frames > o->spec.max_decode_frames) return cudaErrorInvalidValue;
+  // cuBLAS can change the F32 reduction order with M. During synthesis the
+  // eventual EOS position is unknown, so use the same piece budget for every
+  // prefix and whole-piece call. Causal Stage A never reads future rows for
+  // a real query. Initialize the unused suffix once for valid RVQ lookups,
+  // then let the Talker overwrite it as each new frame is committed.
+  const int32_t T = static_cast<int32_t>(stage_a_frames);
+  cudaError_t ce;
+  if (decoded == 0) {
+    if (stage_a_frames > num_frames) {
+      ce = cudaMemsetAsync(o->t_all_codes + num_frames * CUTEAFD_TTS_NUM_CODE_GROUPS, 0,
+                           size_t(stage_a_frames - num_frames) * CUTEAFD_TTS_NUM_CODE_GROUPS *
+                               sizeof(int32_t), o->stream);
+      if (ce != cudaSuccess) return static_cast<int32_t>(ce);
+    }
+    ce = cudaMemsetAsync(o->work_arena + o->history_begin_offset, 0,
+                         o->history_total_bytes, o->stream);
+    if (ce != cudaSuccess) return static_cast<int32_t>(ce);
+  }
 
   // 1. Split-RVQ decode (fused inline embedding_sum / max(cluster_usage, 1e-5))
   const int64_t rvq_elems = static_cast<int64_t>(T) * kRvqDim;
@@ -1845,14 +1862,10 @@ int32_t run_decoder_f32(TtsOwner* o, uint32_t num_frames,
   tts_add_bias_f32_kernel<<<(pre_out_elems + 255) / 256, 256, 0, o->stream>>>(
       o->d_pre_x, w_f32(o, o->spec.pre_output_proj_b), T, kPreLatentDim);
 
-  // 4. Stage B: Exact causal tiling in tiles of kTileFrames (16 frames).
-  // Zero all causal conv & transconv history rings before tile 0.
-  cudaError_t ce = cudaMemsetAsync(o->work_arena + o->history_begin_offset, 0,
-                                   o->history_total_bytes, o->stream);
-  if (ce != cudaSuccess) return static_cast<int32_t>(ce);
-
-  for (int32_t tile_start = 0; tile_start < T; tile_start += kTileFrames) {
-    const int32_t tile_frames = std::min(kTileFrames, T - tile_start);
+  // Only advance the convolution and overlap rings for new real frames.
+  const int32_t end = static_cast<int32_t>(num_frames);
+  for (int32_t tile_start = decoded; tile_start < end; tile_start += kTileFrames) {
+    const int32_t tile_frames = std::min(kTileFrames, end - tile_start);
     const float* cur_in = o->d_pre_x + static_cast<int64_t>(tile_start) * kPreLatentDim;
     int32_t cur_len = tile_frames;
 
@@ -2007,12 +2020,6 @@ int32_t run_decoder_f32(TtsOwner* o, uint32_t num_frames,
     // Synchronize tile D2H before overwriting d_wav_f32/d_wav_i16 on next tile
     e = drain_stream(o, static_cast<int32_t>(cudaGetLastError()));
     if (e) return e;
-    // The next tile resumes with all convolution and overlap rings intact.
-    if (checkpoint && tile_start + tile_frames < T &&
-        !checkpoint(ctx, host_out_i16 + sample_offset, tile_frames)) {
-      *stopped = true;
-      return 0;
-    }
   }
 
   return 0;
@@ -2456,6 +2463,7 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
   }
 
   uint32_t num_frames = 0;
+  uint32_t decoded = 0;
   bool hit_max = false;
   while (num_frames < sampling->max_frames) {
     if (h_c0 == input->codec_eos_id) {
@@ -2552,8 +2560,19 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
     // Under elastic VMM (`external_backing`), checkpoint every Talker frame (~7.3 ms)
     // so LaunchGate::close_and_drain(15 ms) can preempt cleanly with zero extra CUDA syncs.
     const uint32_t ckpt_stride = o->external_backing ? 1u : 8u;
-    if (checkpoint && (num_frames % ckpt_stride == 0) && h_c0 != input->codec_eos_id &&
-        !checkpoint(ctx, nullptr, 0)) return 0;
+    // Yield before decoding too, so a tile never extends a generation turn.
+    // With c0 already sampled we know this tile isn't the final one.
+    if (checkpoint && num_frames % ckpt_stride == 0 && h_c0 != input->codec_eos_id) {
+      if (!checkpoint(ctx, nullptr, 0)) return 0;
+      if (num_frames - decoded == kTileFrames) {
+        e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16,
+                            decoded, sampling->max_frames);
+        if (e) return drain_stream(o, e);
+        const auto* pcm = output->out_pcm_i16 + decoded * CUTEAFD_TTS_SAMPLES_PER_FRAME;
+        if (!checkpoint(ctx, pcm, kTileFrames)) return 0;
+        decoded = num_frames;
+      }
+    }
   }
 
   if (output->out_codes && num_frames > 0) {
@@ -2572,11 +2591,9 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
       if (hit_max && (e = drain_stream(o, 0))) return e;
       if (!checkpoint(ctx, nullptr, 0)) return 0;
     }
-    // Preserve the whole-piece Stage A GEMM shapes for bitwise parity.
-    bool stopped = false;
+    // A single tile has never emitted a prefix. Keep its original shape.
     e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16,
-                        checkpoint, ctx, &stopped);
-    if (stopped) return 0;
+                        decoded, num_frames <= kTileFrames ? num_frames : sampling->max_frames);
     if (e) return drain_stream(o, e);
   }
 
@@ -2618,7 +2635,7 @@ extern "C" int32_t cuteafd_tts_decode_codes(void* owner,
       cudaMemcpyHostToDevice, o->stream));
   if (e) return drain_stream(o, e);
 
-  e = run_decoder_f32(o, num_frames, out_pcm_f32, out_pcm_i16);
+  e = run_decoder_f32(o, num_frames, out_pcm_f32, out_pcm_i16, 0, num_frames);
   if (e) return drain_stream(o, e);
   return 0;
 }

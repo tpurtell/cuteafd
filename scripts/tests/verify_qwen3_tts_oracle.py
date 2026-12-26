@@ -1926,49 +1926,73 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
             out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) != 0, "talker_step_oracle after synthesize_piece must fail"
 
-        # Force two complete tiles and a one-frame tail. A cancelled owner must
-        # be reusable, with no stale Talker state or causal decoder history.
+        # Compare streamed tiles against whole-piece synthesis, including an
+        # exact boundary, a short tail and speech beyond the 72-frame SWA.
         callback = ctypes.CFUNCTYPE(
             ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32
         )
         grouped = lib.cuteafd_tts_synthesize_grouped
         grouped.argtypes = [*lib.cuteafd_tts_synthesize_piece.argtypes, callback, ctypes.c_void_p]
         grouped.restype = ctypes.c_int32
-        samp.min_new_tokens = samp.max_frames = 33
-        samples = 33 * TTS_SAMPLES_PER_FRAME
-        pcm = np.empty(samples, dtype=np.int16)
-        waveform = np.empty(samples, dtype=np.float32)
-        codes = np.empty((33, TTS_NUM_CODE_GROUPS), dtype=np.int32)
-        out_struct.max_samples = samples
-        out_struct.out_pcm_i16 = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
-        out_struct.out_pcm_f32 = waveform.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        out_struct.out_codes = codes.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-        args = (sess.owner, ctypes.byref(inp), ctypes.byref(samp), ctypes.byref(out_struct))
-        assert lib.cuteafd_tts_synthesize_piece(*args) == 0
-        assert out_struct.out_num_frames == 33 and out_struct.out_hit_max_frames
-        arrays = (codes, waveform, pcm)
-        expected = [a.tobytes() for a in arrays]
-        for stop_at in (1, 6, None):
-            events = []
-            tiles = []
 
-            @callback
-            def resume(_ctx, ptr, frames):
-                events.append(frames)
-                if frames:
-                    tiles.append(ctypes.string_at(ptr, frames * TTS_SAMPLES_PER_FRAME * 2))
-                return int(len(events) != stop_at)
+        def counts():
+            ledger = TtsLedger()
+            assert lib.cuteafd_tts_get_ledger(sess.owner, ctypes.byref(ledger)) == 0
+            return ledger.utterances, ledger.frames_generated
 
-            for array in arrays:
-                array.view(np.uint8).fill(0xA5)
-            assert grouped(*args, resume, None) == 0
-            assert events == [0, 0, 0, 0, 0, 16, 16][:stop_at]
-            if stop_at:
-                assert not out_struct.out_num_frames and not out_struct.out_hit_max_frames
-            else:
-                assert out_struct.out_num_frames == 33 and out_struct.out_hit_max_frames
-                assert [a.tobytes() for a in arrays] == expected
-                assert b"".join(tiles) == pcm[:-TTS_SAMPLES_PER_FRAME].tobytes()
+        for minimum, limit in ((16, 16), (33, 33), (113, 113), (400, 400), (17, 400)):
+            samp.min_new_tokens, samp.max_frames = minimum, limit
+            samples = limit * TTS_SAMPLES_PER_FRAME
+            pcm = np.empty(samples, dtype=np.int16)
+            waveform = np.empty(samples, dtype=np.float32)
+            codes = np.empty((limit, TTS_NUM_CODE_GROUPS), dtype=np.int32)
+            out_struct.max_samples = samples
+            out_struct.out_pcm_i16 = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
+            out_struct.out_pcm_f32 = waveform.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            out_struct.out_codes = codes.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            args = (sess.owner, ctypes.byref(inp), ctypes.byref(samp), ctypes.byref(out_struct))
+            assert lib.cuteafd_tts_synthesize_piece(*args) == 0
+            length = out_struct.out_num_frames
+            capped = out_struct.out_hit_max_frames
+            assert minimum <= length <= limit and capped == (length == limit)
+            valid = length * TTS_SAMPLES_PER_FRAME
+            arrays = (codes[:length], waveform[:valid], pcm[:valid])
+            expected = [a.tobytes() for a in arrays]
+            # Eight-frame turns must be interleaved with completed tiles.
+            # The last tile always comes back in the ordinary piece result.
+            schedule = []
+            for end in range(8, length, 8):
+                schedule.append(0)
+                if end % 16 == 0:
+                    schedule.append(16)
+            schedule.append(0)
+            prefix = ((length - 1) // 16) * 16 * TTS_SAMPLES_PER_FRAME
+            # Cancel before audio, at first delivery and after resumption. Each
+            # subsequent call must be independent of all prior decoder history.
+            for stop_at in ((1, 3, 6, None) if length == 33 else (None,)):
+                events = []
+                tiles = []
+
+                @callback
+                def resume(_ctx, ptr, frames):
+                    events.append(frames)
+                    if frames:
+                        tiles.append(ctypes.string_at(ptr, frames * TTS_SAMPLES_PER_FRAME * 2))
+                    return int(len(events) != stop_at)
+
+                for array in arrays:
+                    array.view(np.uint8).fill(0xA5)
+                pieces, frames = counts()
+                assert grouped(*args, resume, None) == 0
+                assert counts() == ((pieces, frames) if stop_at else (pieces + 1, frames + length))
+                assert events == schedule[:stop_at]
+                if stop_at:
+                    assert not out_struct.out_num_frames and not out_struct.out_hit_max_frames
+                else:
+                    assert out_struct.out_num_frames == length and out_struct.out_hit_max_frames == capped
+                    for name, actual, want in zip(("codes", "waveform", "pcm"), arrays, expected):
+                        assert actual.tobytes() == want, (length, name)
+                    assert b"".join(tiles) == pcm[:prefix].tobytes()
     print("[memcheck] all standalone CUDA kernels + full engine lifecycle passed cleanly!")
 
 

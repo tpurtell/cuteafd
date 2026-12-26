@@ -243,8 +243,9 @@ int32_t cuteafd_tts_synthesize_piece(void* owner,
                                      const cuteafd_tts_sampling_params* sampling,
                                      cuteafd_tts_piece_output* output);
 
-/* Synchronous checkpoints after stream drain. pcm is null during generation,
- * otherwise a completed non-final waveform tile. Do not reenter the owner.
+/* Synchronous checkpoints after stream drain. During generation pcm is null
+ * at a frame-group boundary or points to a completed non-final waveform
+ * tile before the next group starts. Do not reenter the owner.
  * Return zero to stop immediately without further CUDA calls (success with
  * zero output frames). The final tile remains in the full piece output. */
 typedef int32_t (*cuteafd_tts_checkpoint)(void* ctx, const int16_t* pcm, uint32_t frames);
