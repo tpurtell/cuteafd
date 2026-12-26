@@ -1667,3 +1667,21 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
     assert!(hints.contains("missing required split program") && hints.contains("kda_output_h96"), "{hints}");
     Ok(())
 }
+
+#[test]
+fn unavailable_shard_diagnostics_use_kimi_trellis_index() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    testing::write_kimi_core_snapshot(dir.path(), false);
+    let shard = "model-00012.safetensors";
+    let path = dir.path().join(shard);
+    std::fs::remove_file(&path)?;
+    std::fs::write(path, b"TRUNCATED")?;
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let report = input.plan(&PlanOptions::default())?;
+    let error = report.config_error.unwrap();
+    for part in [shard, "header exceeds", ".trellis"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(report.hints.iter().all(|hint| !hint.how.contains("extend it")));
+    Ok(())
+}

@@ -36,6 +36,8 @@ pub struct CheckpointView {
     companion: Option<Arc<super::Companion>>,
     /// This checkpoint's own tensors a companion's stand in for, with their shards.
     replaced: Arc<BTreeMap<String, String>>,
+    /// Per-open failures. Absent files have no entry.
+    pub(super) shard_errors: BTreeMap<String, String>,
     pub(super) classification_headers: Arc<Vec<super::CheckpointTensor>>,
 }
 
@@ -425,7 +427,7 @@ impl CheckpointView {
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
-            classification_headers: Arc::default() })
+            shard_errors: BTreeMap::new(), classification_headers: Arc::default() })
     }
 
     /// This checkpoint without its own `replaced` tensors: nothing opens or charges them.
@@ -679,7 +681,7 @@ mod tests {
             reply_ref: None,
             companion: None,
             replaced: Arc::default(),
-            classification_headers: Arc::default(),
+            shard_errors: BTreeMap::new(), classification_headers: Arc::default(),
         };
         let lock = view.dense_checksums.clone();
         let _ = std::thread::spawn(move || {

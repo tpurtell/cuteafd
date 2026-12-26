@@ -210,7 +210,14 @@ impl Model {
         for (name, expected) in &model.tensors {
             if model.core.get_weight(name).is_some() { continue; }
             let Some(meta) = headers.get(name.as_str()) else {
-                ensure!(checkpoint.contains_tensor(name), "Kimi K3 checkpoint lacks {name}");
+                if !checkpoint.contains_tensor(name) {
+                    if let Some(reason) = name.strip_suffix(".weight")
+                        .and_then(|stem| checkpoint.unavailable_tensor(&format!("{stem}.trellis")))
+                    {
+                        anyhow::bail!("Kimi K3 checkpoint: {reason}");
+                    }
+                    anyhow::bail!("Kimi K3 checkpoint lacks {name}");
+                }
                 model.complete = false;
                 continue;
             };
