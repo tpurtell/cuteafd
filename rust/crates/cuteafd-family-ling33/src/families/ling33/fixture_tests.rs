@@ -499,6 +499,7 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         assert_eq!(request.len, 251);
         use scheduler::Backend as _;
         assert!(rig.backend.verify_device(&mut [(&mut request, &[5, 6])], true, &rig.pages).is_err(), "rows that may be rejected need a drafter");
+        assert_eq!((rig.backend.message_starts(), rig.backend.user_header()), (&["<role>"][..], Some(("<role>", "HUMAN</role>"))));
 
         // 12 proposed rows from 251 on: they complete the blocks 62 to 64, and block 64 is the first of the next index page.
         rig.backend.host().taps = Some(Box::new(NoTaps));

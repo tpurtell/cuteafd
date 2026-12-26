@@ -386,6 +386,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         ready::selector_ready(selector, &self.memory.devices, &planned)
     }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::LING_USER) }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
