@@ -132,20 +132,25 @@ pub fn first_header(tokens: &[u32], header: &[u32]) -> Option<usize> {
 /// [`plan_media`] plus a point at `shared`, the end of what separate conversations share. The
 /// prefill is always cut there, whatever the family's `reach`, and the chunk grid restarts: a
 /// prefill that restores this point and one that computes it run the same chunks after it.
+/// `chunk` gives the most rows per chunk for a stretch of that many rows, so a family that sizes its
+/// chunks by what is left to compute does that on each side of the cut.
 /// The point takes one of the `per_request` places; the deepest others share the rest.
 /// Without a `shared` worth keeping (short, already restored, no place) this is exactly
 /// [`plan_media`].
 #[allow(clippy::too_many_arguments)]
-pub fn plan_shared(resume: usize, len: usize, chunk: usize, boundaries: &[usize], shared: Option<usize>, reach: usize,
-    min_tokens: usize, policy: PointPolicy, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
+pub fn plan_shared(resume: usize, len: usize, chunk: impl Fn(usize) -> usize, boundaries: &[usize], shared: Option<usize>,
+    reach: usize, min_tokens: usize, policy: PointPolicy, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
     let shared = shared.filter(|&at| policy.per_request > 0 && at >= min_tokens.max(SHARED_START_MIN_TOKENS)
         && at > resume && at < len && crate::media::round_frontier(at, media) == at);
-    let Some(at) = shared else { return plan_media(resume, len, chunk, boundaries, reach, min_tokens, policy, media) };
+    let Some(at) = shared else {
+        return plan_media(resume, len, chunk(len - resume), boundaries, reach, min_tokens, policy, media);
+    };
     let others = policy.per_request - 1;
-    let tail = plan_media(at, len, chunk, boundaries, reach, min_tokens, PointPolicy { per_request: others, ..policy }, media);
+    let tail = plan_media(at, len, chunk(len - at), boundaries, reach, min_tokens,
+        PointPolicy { per_request: others, ..policy }, media);
     // Before the point only periodic ones are left to take, in the places the deeper ones leave.
     let before = PointPolicy { boundaries: 0, per_request: others - tail.points.len(), ..policy };
-    let mut schedule = plan_media(resume, at, chunk, &[], reach, min_tokens, before, media);
+    let mut schedule = plan_media(resume, at, chunk(at - resume), &[], reach, min_tokens, before, media);
     let offset = schedule.chunks.len();
     schedule.points.push((offset - 1, at));
     schedule.chunks.extend(tail.chunks);
@@ -161,16 +166,29 @@ mod tests {
 
     #[test]
     fn a_long_shared_start_gets_a_point_and_restarts_the_chunks() {
-        let cold = plan_shared(0, 11_643, 4096, &[], Some(9261), 0, 64, OFF, &[]);
+        let cold = plan_shared(0, 11_643, |_| 4096, &[], Some(9261), 0, 64, OFF, &[]);
         assert_eq!(cold.chunks, vec![4096, 8192, 9261, 11_643]);
         assert_eq!(cold.points, vec![(2, 9261)]);
         // Restored or computed, the chunks after the point are the same.
         for (len, resume) in [(11_643, 0), (24_354, 0), (24_354, 64), (24_354, 5000)] {
-            let cold = plan_shared(resume, len, 4096, &[], Some(9261), 0, 64, OFF, &[]);
-            let restored = plan_shared(9261, len, 4096, &[], Some(9261), 0, 64, OFF, &[]);
+            let cold = plan_shared(resume, len, |_| 4096, &[], Some(9261), 0, 64, OFF, &[]);
+            let restored = plan_shared(9261, len, |_| 4096, &[], Some(9261), 0, 64, OFF, &[]);
             let after: Vec<_> = cold.chunks.iter().copied().filter(|&end| end > 9261).collect();
             assert_eq!((after, vec![]), (restored.chunks, restored.points), "{len} from {resume}");
         }
+    }
+
+    /// DeepSeek V4 cuts a prompt into equal chunks.
+    #[test]
+    fn chunk_rows_depend_on_the_side_of_the_cut() {
+        let equal = |rows: usize| rows.div_ceil(rows.div_ceil(4096));
+        for resume in [0, 64, 5000] {
+            let cold = plan_shared(resume, 15_000, equal, &[], Some(9261), 0, 64, OFF, &[]);
+            let restored = plan_shared(9261, 15_000, equal, &[], Some(9261), 0, 64, OFF, &[]);
+            assert_eq!(restored.chunks, vec![12_131, 15_000]);
+            assert!(cold.chunks.ends_with(&[9261, 12_131, 15_000]), "{resume}: {:?}", cold.chunks);
+        }
+        assert_eq!(plan_shared(0, 9000, equal, &[], None, 0, 64, OFF, &[]).chunks, vec![3000, 6000, 9000]);
     }
 
     #[test]
@@ -182,17 +200,17 @@ mod tests {
                     let today = plan(resume, len, 4096, &boundaries, 7, 64, policy);
                     // None named, below the minimum, at the end, and (follow-up turns) already restored.
                     for shared in [None, Some(0), Some(SHARED_START_MIN_TOKENS - 1), Some(len), Some(resume)] {
-                        assert_eq!(plan_shared(resume, len, 4096, &boundaries, shared, 7, 64, policy, &[]), today);
+                        assert_eq!(plan_shared(resume, len, |_| 4096, &boundaries, shared, 7, 64, policy, &[]), today);
                     }
                     if resume >= 9261 {
-                        assert_eq!(plan_shared(resume, len, 4096, &boundaries, Some(9261), 7, 64, policy, &[]), today);
+                        assert_eq!(plan_shared(resume, len, |_| 4096, &boundaries, Some(9261), 7, 64, policy, &[]), today);
                     }
                 }
             }
         }
         // A cache minimum above the shared start would refuse the snapshot: no cut for nothing.
-        assert_eq!(plan_shared(0, 9400, 4096, &[], Some(2000), 0, 3000, OFF, &[]), plan(0, 9400, 4096, &[], 0, 3000, OFF));
-        let edge = plan_shared(0, 9400, 4096, &[], Some(SHARED_START_MIN_TOKENS), 0, 64, OFF, &[]);
+        assert_eq!(plan_shared(0, 9400, |_| 4096, &[], Some(2000), 0, 3000, OFF, &[]), plan(0, 9400, 4096, &[], 0, 3000, OFF));
+        let edge = plan_shared(0, 9400, |_| 4096, &[], Some(SHARED_START_MIN_TOKENS), 0, 64, OFF, &[]);
         assert_eq!(edge.points, vec![(0, SHARED_START_MIN_TOKENS)]);
     }
 
@@ -202,7 +220,7 @@ mod tests {
         // in front of the answer at 19,990.
         let points = |per_request| {
             let policy = PointPolicy { gap: 2048, boundaries: 1, per_request };
-            let p = plan_shared(0, 20_000, 2048, &[0, 5000, 19_990], Some(5000), 0, 64, policy, &[]);
+            let p = plan_shared(0, 20_000, |_| 2048, &[0, 5000, 19_990], Some(5000), 0, 64, policy, &[]);
             assert!(p.points.iter().all(|&(index, point)| p.chunks[index] == point));
             assert!(p.chunks.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= 2048));
             (p.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), p.chunks)
@@ -219,17 +237,17 @@ mod tests {
     #[test]
     fn the_shared_start_is_cut_even_within_the_familys_reach() {
         // Chunk ends 4096 and 8192 could reach back to 8000; the cut is there all the same.
-        let p = plan_shared(0, 9000, 4096, &[], Some(8000), 4096, 64, OFF, &[]);
+        let p = plan_shared(0, 9000, |_| 4096, &[], Some(8000), 4096, 64, OFF, &[]);
         assert_eq!((p.chunks, p.points), (vec![4096, 8000, 9000], vec![(1, 8000)]));
     }
 
     #[test]
     fn the_shared_start_keeps_image_rules() {
         let media = [cuteafd_core::MediaSpan { start: 2000, len: 600, key: crate::media::ImageKey([1; 32]).into() }];
-        let p = plan_shared(0, 9000, 4096, &[], Some(1500), 0, 64, OFF, &media);
+        let p = plan_shared(0, 9000, |_| 4096, &[], Some(1500), 0, 64, OFF, &media);
         assert_eq!((p.chunks, p.points), (vec![1500, 5596, 9000], vec![(0, 1500)]));
         // Never inside an image.
-        assert_eq!(plan_shared(0, 9000, 4096, &[], Some(2100), 0, 64, OFF, &media),
+        assert_eq!(plan_shared(0, 9000, |_| 4096, &[], Some(2100), 0, 64, OFF, &media),
             plan_media(0, 9000, 4096, &[], 0, 64, OFF, &media));
     }
 
