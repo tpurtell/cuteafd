@@ -124,6 +124,15 @@ def entries_for(repo, matrix, scope):
             for world in fitq_worlds(spark_packages_module(), 'qwen4moe'):
                 entries.append(dict(name=f'qwen4-moe-fitq-export-tp{world}', family='qwen4_moe',
                                     fitq_packages=packages, set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
+        if payload.get('export_glmf_fitq2') is True:
+            # The 4bpw cal-v5 and auto targets both use H (X for INT8 decode).
+            # Their uniform fq4 and fq6 NextN banks share the K4 pair.
+            registry = scopes_module(repo)._load_fitq_aot_registry()
+            tags = (registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']],
+                    registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR])
+            entries.append(dict(name='glmf-fitq2-export', family='glm5_flash',
+                                coordinator_only=[f'glmf:exl3-k{tag}-fitq' for tag in tags],
+                                set={'RTX_GPUS': '2', 'SPARK_COUNT': '0'}))
         # Card retirement does not drop previously released programs. Preserve
         # the v6 export recipes for retired checkpoints in complete releases.
         floor = matrix.with_name(Path(V6_MATRIX).name)
@@ -202,6 +211,12 @@ FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4)}
 
 def entry_scopes(repo, entry, environ=None):
     wip = scopes_module(repo)
+    if 'coordinator_only' in entry:
+        scopes = wip.family_scopes([], wip.read_config)
+        scopes['CUTEAFD_WIP_GLMF_AOT'] = 'ON'
+        scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
+        scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = ';'.join(entry['coordinator_only'])
+        return entry['family'], entry['set'], scopes
     if 'fitq_packages' in entry:
         scopes = wip.family_scopes([], wip.read_config)
         scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
@@ -341,11 +356,15 @@ def derive(repo, matrix, scope='all', environ=None):
     entries = entries_for(repo, matrix, scope)
     result = {PREFIX + key + '_AOT': 'OFF' for key in SWITCHES}
     result.update({PREFIX + key: '' for key in LISTS})
+    coordinator_only = set()
     for entry in entries:
         _, _, scopes = entry_scopes(repo, entry, environ)
         for key, value in scopes.items():
             suffix = key.removeprefix('CUTEAFD_WIP_')
             if suffix == 'COORDINATOR_EXPERT_FAMILIES':
+                if 'coordinator_only' in entry:
+                    coordinator_only.update(tokens(value))
+                    continue
                 suffix = 'EXPERT_FAMILIES'
             target = PREFIX + suffix
             if suffix in WIP_ONLY:
@@ -408,6 +427,9 @@ def derive(repo, matrix, scope='all', environ=None):
         result[PREFIX + 'SPARK_TP_ROLES'] = ';'.join(sorted(tokens(
             result[PREFIX + 'SPARK_TP_ROLES']) | {
                 f'tp{world}' for world in packages.package_worlds('v41', 'mxfp4') if world != 4}))
+    # Keep RTX-only packages out of Spark width expansion and the remote build.
+    result[PREFIX + 'COORDINATOR_ONLY_EXPERT_FAMILIES'] = ';'.join(sorted(
+        coordinator_only - tokens(result[PREFIX + 'EXPERT_FAMILIES'])))
     return result, entries
 
 

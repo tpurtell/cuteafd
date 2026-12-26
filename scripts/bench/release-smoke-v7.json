@@ -10,6 +10,7 @@
     },
     "fabric": true
   },
+  "export_glmf_fitq2": true,
   "export_qwen4_moe_fitq": true,
   "export_only_entries": [
     {

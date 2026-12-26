@@ -150,3 +150,21 @@ def test_the_wanted_capacities_are_those_of_a_regular_build(release):
     recipe = (ROOT / "native/cmake/shared/exl3.cmake").read_text()
     capacities = re.search(r'set\(CUTEAFD_EXL3_CAPACITIES "([0-9;]+)" CACHE', recipe)[1]
     assert tuple(map(int, capacities.split(";"))) == release.EXL3_CAPACITIES
+
+
+def test_glmf_fitq2_release_exports_target_and_nextn_on_rtx_only(release, monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    matrix = ROOT / release.DEFAULT_MATRIX
+    target = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
+    draft = "glmf:exl3-k4q4k6-fitq"
+    env, _ = release.derive(ROOT, matrix, "all", {})
+    key = "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
+    assert release.tokens(env[key]) == {target, draft}
+    assert not release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"]) & {target, draft}
+    assert "glmf:fitq=" not in env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"]
+    entry, = (e for e in release.requirements(ROOT, matrix, "all") if e["name"] == "glmf-fitq2-export")
+    assert entry["dual"] and not entry["spark_experts"]
+    assert set(entry["experts"]) == {target, draft}
+    programs = entry["fitq_slot_packages"][target]["programs"]["coordinator"]
+    assert {"m1-a8-decode", "m16-a8-decode", "m64-a8-decode"} <= set(programs)
+    assert not release.derive(ROOT, matrix, "glm5_flash", {})[0][key]

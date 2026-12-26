@@ -708,6 +708,10 @@ mapfile -t release_build_user_args < <(release_build_container_user_args_render 
 # the named export container, including failures before docker run.
 # --foreground keeps timeout and its client inside the cancellable leg group.
 coordinator_export_status=0
+coordinator_experts="${CUTEAFD_RELEASE_EXPERT_FAMILIES:-}"
+if [[ -n "${CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES:-}" ]]; then
+  coordinator_experts+="${coordinator_experts:+;}$CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
+fi
 compiler_cache_args=()
 cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$release_source_parent}" "$(release_build_container_home "$release_build_root")" "$release_toolchain_hash")" || release_die "cache plan failed"
 mapfile -t compiler_cache_args <<<"$cache_plan"
@@ -731,7 +735,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   "${compiler_cache_args[@]}" \
   "${export_cache_args[@]}" \
   -e "CUTEAFD_RELEASE_COORDINATOR_FEATURES=${CUTEAFD_RELEASE_COORDINATOR_FEATURES:-}" \
-  -e "CUTEAFD_RELEASE_EXPERT_FAMILIES=${CUTEAFD_RELEASE_EXPERT_FAMILIES:-}" \
+  -e "CUTEAFD_RELEASE_EXPERT_FAMILIES=$coordinator_experts" \
   -e "CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS=${CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS:-}" \
   -e "CUTEAFD_RELEASE_FP8_MOE_BF16_FAMILIES=$bf16_families" \
   -e "CUTEAFD_RELEASE_AUDIO_AOT=$audio_aot" \
