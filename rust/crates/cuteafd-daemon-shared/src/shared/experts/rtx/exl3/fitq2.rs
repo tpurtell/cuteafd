@@ -169,6 +169,13 @@ pub struct RtxRoutedPreflight {
 }
 
 impl RtxRoutedPreflight {
+    /// The directory of a deployment with one package.
+    pub fn package(&self) -> Result<&Path> {
+        ensure!(self.packages.len() == 1, "rank {} was checked with {} expert packages, and its caller takes one",
+            self.rank, self.packages.len());
+        Ok(&self.packages[0].package)
+    }
+
     /// `rank` of `tp` cards holds `layers` and binds up to `rows` rows of `package` (the rank layout's directory),
     /// inside `budget`.
     #[allow(clippy::too_many_arguments)]
@@ -2030,12 +2037,15 @@ mod tests {
     #[test]
     fn a_rank_runs_each_layer_on_the_programs_of_its_package() -> Result<()> {
         const CHILD: &str = "CUTEAFD_FITQ2_RTX_PACKAGES_CHILD";
+        const RAN: &str = "each layer ran on the programs of its package";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "shared::experts::rtx::exl3::fitq2::tests::a_rank_runs_each_layer_on_the_programs_of_its_package",
                     "--nocapture"])
                 .env(CHILD, "1").output()?;
-            ensure!(output.status.success(), "child failed: status={}\nstdout:\n{}\nstderr:\n{}", output.status,
+            // A filter that matches no test also exits with 0.
+            ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+                "child failed: status={}\nstdout:\n{}\nstderr:\n{}", output.status,
                 String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
@@ -2189,6 +2199,11 @@ mod tests {
             assert!(high[1].1.contains(&output) && low[0].1.contains(&output), "{label}");
         }
         assert!(call(UsagePhase::Decode, 53, 1).is_err(), "a layer the rank does not hold");
+        // Startup begins with the lane's first layer, whichever package the deployment lists first.
+        let turned = [entries[1].clone(), entries[0].clone()];
+        let turned = mount(&turned, check(&turned, &layers)?.workspace)?;
+        assert_eq!(turned.execution()?.prime_layers(), [25, 54]);
+        println!("{RAN}");
         Ok(())
     }
 

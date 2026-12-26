@@ -1224,7 +1224,10 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         &self.layers
     }
     fn prime_layers(&self) -> Vec<usize> {
-        self.packages.iter().map(|package| self.layers[package.members[0]]).collect()
+        // In the lane's order, not the deployment's: startup begins with the lane's first layer.
+        let mut first: Vec<usize> = self.packages.iter().map(|package| package.members[0]).collect();
+        first.sort_unstable();
+        first.into_iter().map(|member| self.layers[member]).collect()
     }
     fn device(&self) -> i32 {
         self.device.id
