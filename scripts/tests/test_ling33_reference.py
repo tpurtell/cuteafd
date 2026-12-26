@@ -50,3 +50,24 @@ def test_stored_mla_and_csa():
         with family.official_geometry():
             expected = ling.mla_attention(x[:length], w, c, pos[:, :length], numerics=family.numerics)
         assert (actual - expected).norm() / expected.norm() < 1e-4
+
+
+@pytest.mark.skipif(not os.environ.get("CUTEAFD_LING33_SNAPSHOT"), reason="requires Ling-3.3 FP8")
+def test_ling33_media():
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "python/reference"))
+    from PIL import Image
+    import torch
+    from families.ling33 import golden, media
+
+    family = golden.Family(os.environ["CUTEAFD_LING33_SNAPSHOT"], "cpu")
+    family.configure()
+    indices, fps = media.video_samples(12000, 24)
+    assert len(indices) == 512 and indices[0] == 0 and indices[-1] == 11999
+    assert fps == 512 * 24 / 12000
+    with Image.open(root / "third_party/transformers/tests/fixtures/tests_samples/COCO/apple.jpg") as image:
+        pixels, grid = media.image_pixels(image)
+    paired = pixels.view(-1, 3, 2, 16, 16)
+    assert torch.equal(paired[:, :, 0], paired[:, :, 1])
+    features = media.encode(family, pixels, grid)
+    assert features.shape == (len(pixels) // 4, 4096) and torch.isfinite(features).all()
