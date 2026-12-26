@@ -132,8 +132,8 @@ fn select(plan: &DenseRank<'_>) -> Result<BTreeMap<String, Selection>> {
     Ok(selected)
 }
 
-/// Both pricing and receiver construction borrow the same immutable plan.
-pub fn with_contract<T>(
+#[cfg(test)]
+fn with_contract<T>(
     view: &CheckpointView,
     mla_owners: Option<&[u8]>,
     embedding_rank: usize,
@@ -189,31 +189,7 @@ fn planned<T>(
 }
 
 #[cfg(test)]
-pub(super) fn mark_namespace(root: &std::path::Path) -> Result<()> {
-    let mark = |path: &std::path::Path, name: &std::ffi::CStr, data: &[u8]| -> Result<()> {
-        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-        // SAFETY: both strings are NUL-terminated and data is live throughout this call.
-        let result = unsafe {
-            libc::setxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                data.as_ptr().cast(),
-                data.len(),
-                0,
-            )
-        };
-        ensure!(result == 0, "setxattr: {}", std::io::Error::last_os_error());
-        Ok(())
-    };
-    mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
-    for entry in std::fs::read_dir(root)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "safetensors") {
-            mark(&path, c"user.sparknest.hosts", b"coordinator")?;
-        }
-    }
-    Ok(())
-}
+pub(super) use crate::shared::placement::fitq2_fixture::mark_namespace;
 
 #[test]
 fn glmf_dense_push_matches_mount() -> Result<()> {
@@ -284,12 +260,26 @@ fn glmf_dense_push_matches_mount() -> Result<()> {
             with_contract(&view, owners, embedding, |plans, contract, [a, b]| {
                 let budgets = [a.staging.bytes()?, b.staging.bytes()?];
                 let layouts = plans.each_ref().map(|p| p.layout().clone());
-                push_fitq2_dense::check_group_landing(
+                use crate::shared::memory::push_fitq2::{RoutedPush, RtxSet};
+                let experts = layers.each_ref().map(|layer| vec![layer.clone()]);
+                let set = |n: usize| {
+                    let refs = experts[n].iter().collect::<Vec<_>>();
+                    let push = RoutedPush::new(&refs, 0)?;
+                    RtxSet::new(
+                        view.snapshot(),
+                        experts[n].clone().into(),
+                        push.device_bytes(),
+                        push.tail_bytes(),
+                        push.pinned_bytes(),
+                    )
+                };
+                crate::shared::experts::rtx::push::tests::check_fitq2_alone(
                     &view,
                     layouts,
                     contract,
                     budgets,
-                    &layers,
+                    vec![[set(0)?, set(1)?]],
+                    &experts,
                     |n| {
                         let plan = &plans[n];
                         let device = Device {
@@ -312,6 +302,12 @@ fn glmf_dense_push_matches_mount() -> Result<()> {
                             sink.write_view(name, 0, &data)?;
                         }
                         Ok(sink)
+                    },
+                    |rank, arena| {
+                        let weights = group::adopt(&plans[rank], arena.allocation().device, arena)?;
+                        assert_eq!(weights.exact.contains_key(EMBEDDING), rank == embedding);
+                        assert_eq!(weights.head.is_some(), rank == 0);
+                        Ok(())
                     },
                 )
             })?;

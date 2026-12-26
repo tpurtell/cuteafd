@@ -24,7 +24,7 @@ pub struct LocalTp2<'a> {
 
 pub(in crate::families::glm5_flash) struct Pending<'a> {
     view: &'a CheckpointView,
-    plans: Vec<DenseRank<'a>>,
+    pub(super) plans: Vec<DenseRank<'a>>,
     inventory: CoreInventory,
     package: std::path::PathBuf,
     table_bytes: u64,
@@ -267,7 +267,8 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             if push_mode.is_some() {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_push;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
-                return admit_rtx_push(view, input, sms, rtx, process, &push::group::Price(view));
+                let price = push::group::Price::new(view, &process.encoders)?;
+                return admit_rtx_push(view, input, sms, rtx, process, &price);
             }
             admit_local(view, input, sms, &devices, &package, policy, process)
         };
@@ -434,6 +435,7 @@ impl Pending<'_> {
         cfg: &GlmNextConfig,
         admitted: &AdmittedGlmf,
         devices: &[Device<'a>],
+        media: crate::shared::experts::rtx::dense::Records,
     ) -> Result<LocalTp2<'a>> {
         let Self {
             view,
@@ -451,7 +453,7 @@ impl Pending<'_> {
         );
         let pushed = push.is_some();
         let (routed, target) = match push {
-            Some(group) => group.deliver(devices, &plans)?,
+            Some(group) => group.deliver(devices, media, &plans)?,
             None => mount_selected(view, admitted, devices, Some(&package), &plans)?,
         };
         let placement = &admitted.placement;

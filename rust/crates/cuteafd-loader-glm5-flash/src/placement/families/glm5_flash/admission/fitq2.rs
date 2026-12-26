@@ -30,15 +30,6 @@ pub struct Rtx<'a> {
     pub int8_codes: Vec<usize>,
 }
 
-/// The receiver consumes host tables and validation tails for both ranks.
-/// Each pinned transform runs after its rank's receive ring is unregistered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DenseReceiver {
-    pub ring: usize,
-    pub tables: usize,
-    pub pinned: usize,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutedReceiver {
     pub tail: usize,
@@ -46,30 +37,10 @@ pub struct RoutedReceiver {
     pub pinned: usize,
 }
 
-pub const RECEIVER_GROUP: &str = "GLM Flash FITQ push receiver";
-
-/// The two cards can be in different phases. On each card push_consumer
-/// drops the ring before Combined::done, then the dense initializer returns
-/// (dropping its scratch) before the expert set is initialized.
-pub fn receiver_charges(dense: &[DenseReceiver; 2], routed: &[RoutedReceiver; 2]) -> Vec<p::Allocation> {
-    dense.iter().zip(routed).enumerate().flat_map(|(rank, (d, r))| {
-        let charge = |name: &str, location, bytes: usize| p::Allocation::buffer(
-            format!("glmf.fitq2.push.{rank}.{name}"), location, bytes as u64,
-            p::Lifetime { first: p::Phase::Load, last: p::Phase::Load },
-            Category::Staging, RECEIVER_GROUP,
-        );
-        [
-            charge("pinned_peak", p::Location::PINNED, d.ring.max(d.pinned).max(r.pinned)),
-            charge("tables", p::Location::HOST, d.tables),
-            charge("routed_tail", p::Location::HOST, r.tail),
-            charge("routed_coverage", p::Location::HOST, r.coverage),
-        ]
-    }).filter(|a| a.bytes != 0).collect()
-}
-
 /// The daemon owns receiver recipes. The loader owns placement and the load ledger.
 pub trait PushPricing {
-    fn dense(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>]) -> Result<[DenseReceiver; 2]>;
+    fn receivers(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>],
+        routed: &[RoutedReceiver; 2]) -> Result<Vec<p::Allocation>>;
     fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
 }
 
@@ -244,7 +215,7 @@ pub(super) struct Profile<'a> {
     routed: Rc<Routed>,
     modes: Vec<LayerMode>,
     homes: Vec<Vec<DenseRank<'a>>>,
-    receivers: Option<Vec<[DenseReceiver; 2]>>,
+    receivers: Option<Vec<Vec<p::Allocation>>>,
 }
 
 impl<'a> Profile<'a> {
@@ -274,9 +245,14 @@ impl<'a> Profile<'a> {
             }
             homes.push(plans);
         }
-        let receivers = push.map(|price| homes.iter()
-            .map(|plans| price.dense(input.attention.mode, plans))
-            .collect::<Result<Vec<_>>>()).transpose()?;
+        let receivers = push.map(|price| {
+            // A local push has one full expert prefix. Each alternative here
+            // selects only the embedding home, both cards still receive.
+            let prefix = routed.prefixes.get(&input.experts.len()).context("missing full FITQ prefix")?;
+            let experts = prefix.receivers.as_slice().try_into()?;
+            homes.iter().map(|plans| price.receivers(input.attention.mode, plans, experts))
+                .collect::<Result<Vec<_>>>()
+        }).transpose()?;
         Ok(Self {
             receivers,
             modes,
@@ -385,12 +361,8 @@ impl<'a> Profile<'a> {
         let prefix = self.routed.prefixes.get(&count)
             .ok_or_else(|| invalid("missing FITQ staging candidate"))?;
         if let Some(receivers) = &self.receivers {
-            // Home selects one embedding placement, never a subset of the TP2
-            // group. Both ranks receive dense and routed weights concurrently.
             // No mounted reader, mount transient or MLA absorb buffer is created.
-            let routed = prefix.receivers.as_slice().try_into()
-                .map_err(|_| invalid("missing GLM Flash TP2 routed receiver"))?;
-            return Ok(receiver_charges(&receivers[home], routed).into_iter().map(component).collect());
+            return Ok(receivers[home].iter().cloned().map(component).collect());
         }
         let plans = &self.homes[home];
         let bytes = plans

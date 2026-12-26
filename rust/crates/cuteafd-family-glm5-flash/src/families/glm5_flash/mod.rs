@@ -4147,7 +4147,7 @@ impl Opened {
         let mut fitq_lanes = None;
         let (embedding, ((model, mut shares), tp2)) = if let Some(pending) = fitq_pending {
             let loaded = crate::shared::placement::load_while_admitting(admission, ||
-                pending.mount(&self.cfg, &admitted, &devices))?;
+                pending.mount(&self.cfg, &admitted, &devices, media))?;
             fitq_lanes = loaded.lanes;
             (loaded.embedding, ((loaded.model, vec![loaded.peer]), None))
         } else if let Some(native) = &native_admission {

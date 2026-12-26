@@ -846,6 +846,14 @@ pub fn host_demand<const N: usize>(
 }
 
 impl DenseHostDemand {
+    /// A coordinator FITQ rank unregisters its receive ring before Done, then
+    /// runs the dense and routed initializers serially on its receiver thread.
+    /// Sum the per-rank peaks across cards. Tails and coverage are separate.
+    pub fn coordinator_pinned_peak(&self, routed_pinned: usize) -> Result<usize> {
+        let ring = crate::shared::experts::rtx::push::ring_bytes()?;
+        Ok(ring.max(self.staging.staging_bytes).max(routed_pinned))
+    }
+
     // Combined::done consumes and drops the exact initializer (including
     // its pinned buffer) before starting the dense one on this rank.
     pub fn with_packed(self, packed: &PackedPlan) -> Result<HostStaging> {
