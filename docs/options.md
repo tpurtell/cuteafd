@@ -1095,7 +1095,7 @@ for decode graphs, which the server refuses until it has them.
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--draft` | none | refused: no drafter is built in |
-| `--vision` | `auto` | `auto` prefers a Spark for the bundled still-image tower, then an RTX card if it fits. `off` disables vision. `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Video and audio requests are unsupported. |
+| `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled still-image tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Video and audio requests are unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
