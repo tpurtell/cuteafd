@@ -9,6 +9,20 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
+`SPECULATOR=auto` selects `inclusionAI/Ling-3.3-flash-dspark` at
+`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`. Download it separately or use
+`SPECULATOR=off`. The launcher accepts `SPECULATOR_MODEL_ID` and
+`SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
+Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
+layers on two RTX cards. `MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
+`i8:i8`, `i4`, and `i4:i8`. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
+`PREFILL_WAVES` (1–3) and `PREFILL_PACKING` (`exact` or `unrestricted`).
+`DECODE_GRAPH_BUCKETS=on` opts into buckets. `PREFIX_PARTIAL=off` is required.
+FITQ 2.0 uses the planner's `EXL3_PREFILL=auto` and `EXL3_DECODE=auto` policies
+for INT8. `VISION=auto` requests Spark-first placement. Audio is unavailable.
+The Ling column in the tables below describes Ling-3.2 only.
+
 For Ling development builds, run
 `CUTEAFD_RELEASE_MATRIX=scripts/bench/release-smoke-ling3.json ./build.sh --scope ling3`.
 This enables `CUTEAFD_RELEASE_LING3_AOT=ON` for one or two RTX (`ling3` + `ling32`)

@@ -1286,6 +1286,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         shutil.copytree(checkpoint_source, staged, dirs_exist_ok=True, copy_function=os.link)
     if family_config.get("model_type") == "glm_moe_dsa" and not (hf / "hub/models--incoai--GLM-5.3-DFlash2").exists():
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
+    if model == "inclusionAI/Ling-3.3-flash":
+        _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
+                  "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
     if family_config.get("model_type") == "glm_loop":
         _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
                   "428b793910c9be5b32fe2113d88fd7c65943a44d")
@@ -4240,6 +4243,36 @@ def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message
     )
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-lfm3 --snapshot" not in result.stderr
+
+
+def _ling33_config(suffix=""):
+    cases = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/launch-families.json").read_text())
+    return next(case["config"] for case in cases if case["name"].startswith(f"Ling-3.3-flash{suffix} @"))
+
+
+@pytest.mark.parametrize("rtx,sparks,spec", [(1, 4, ""), (2, 0, "SPECULATOR=off\n")])
+def test_ling33_launch(tmp_path, rtx, sparks, spec):
+    result = _family_launch_result(
+        tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
+        "PREFILL_ROWS=2752\nMLA_KV_CACHE=i8\nVISION=off\n", extra_args=("--wip", "ling33-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    assert "--mtp" not in serve and "--native-mtp-layers" not in plan
+    assert "--prefill-packing exact" in serve
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert _kv_flag(plan, "--speculator") == ("off" if spec else "dspark")
+    if not spec:
+        draft = _kv_flag(plan, "--drafter-snapshot")
+        assert draft == _kv_flag(serve, "--draft")
+        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+    else:
+        assert "--drafter-snapshot" not in plan and "--draft " not in serve
 
 
 LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
