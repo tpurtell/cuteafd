@@ -4,27 +4,34 @@
 //! and everything that is built afterwards takes its sizes, formats and activations from it, never from the options.
 use super::{
     engine::Engine,
+    experts::{self, CardExperts},
+    host::Host,
     options::EngineArgs,
     owners,
     prefill::Limits,
-    scheduler::{Backend, Media, Sizes, Snapshots},
+    prefix::Recompute,
+    scheduler::{Backend, Media, Memory, Sizes, Snapshots, TextOnly},
     weights::{Card, Weights},
     weights_push::Peers,
 };
 use crate::shared::{
-    experts::rtx::dense::HostStaging,
-    inventory::RuntimeInventory,
+    experts::rtx::{dense::HostStaging, exl3::Exl3Tp2},
+    inventory::{pending_code, InventoryPhase, RuntimeInventory},
     memory::{budget, device::Device, weight_arena::{DeviceWeightArena, ReadyArena}},
     memory_report,
+    peer_split::probed_device,
     prefix::{budget::HostBudget, PrefixArgs},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
-use cuteafd_core::{memory_layout::ArenaTag, spark_reply::SparkReplyFormats};
+use cuteafd_core::{memory_layout::ArenaTag, memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}};
+use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, NativeLibrary};
+use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_ling33::{families::ling33::{
-    admission::{self, Cards, FactsRequest, TooSmall}, cache::PAGE_ROWS, catalog::Catalog, launch::{self, Launch, LaunchRequest},
-    placement::{Admitted, Ling33Inputs}, programs::Purpose}, plan::ID};
+    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, cache::PAGE_ROWS, catalog::Catalog, launch::{self, Launch, LaunchRequest},
+    placement::{Admitted, Ling33Inputs}, programs::Purpose, routed}, plan::ID};
 use cuteafd_loader_placement::{
+    placement::reserve,
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
     serving_capacity::prefill_waves::PrefillPlan,
 };
@@ -121,14 +128,14 @@ impl Planned {
         PrefixArgs { host_cache_bytes: HostBudget::Bytes(self.inputs.host_prefix.quota_bytes), ..args.clone() }
     }
 
-    fn open_engine<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>],
+    fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
         load: impl FnMut(usize, Device<'a>) -> Result<Weights<'a>>) -> Result<Engine<'a>> {
         let (sizes, mut load) = (self.sizes()?, load);
         Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, &[], |gpu, device, _| load(gpu, device))
     }
 
     /// The engine as planned on `devices`, with the dense weights read through the mount.
-    pub fn mounted<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
+    pub fn mounted<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
         ensure!(self.transfer.is_none(), "Ling-3.3's plan is for pushed weights");
         let admitted = self.launch.card_staging_bytes()?;
         self.open_engine(programs, devices, |gpu, device| {
@@ -140,7 +147,7 @@ impl Planned {
 
     /// The engine as planned on `devices`, with everything pushed in one group: the dense weights, and the experts of the
     /// cards and of `peers`. Returns each card's experts as they arrived, one arena per set.
-    pub fn pushed<'a, const N: usize>(&self, receivers: group::Receivers<N>, peers: Peers, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    pub fn pushed<'a, const N: usize>(&self, receivers: group::Receivers<N>, peers: Peers, programs: &'a Programs<'a>,
         devices: [Device<'a>; N]) -> Result<(Engine<'a>, Vec<Vec<ReadyArena<'a>>>)> {
         let mut delivered = receivers.deliver(&self.launch, peers, devices)?.into_iter();
         let mut experts = Vec::new();
@@ -215,6 +222,101 @@ pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>,
     let memory = backend.memory();
     let experts = owners::experts(&memory.devices, held, |inventory| backend.host().card_receipts(inventory))?;
     owners::check([backend.owners()?, experts].concat(), Vec::new(), &memory.plan, &memory.devices)
+}
+
+/// A launch that is ready to run.
+pub struct Runtime<'r, 'a> {
+    pub planned: &'r Planned,
+    pub backend: Backend<'a, TextOnly, Recompute>,
+    /// Compares the memory in use on the cards with the plan.
+    check_usage: &'r dyn Fn() -> Result<()>,
+}
+
+impl Runtime<'_, '_> {
+    /// What has to hold before the first request: a first step runs, the launch holds exactly what was planned, and the
+    /// cards have no more in use than that.
+    pub fn check_ready(&self) -> Result<()> {
+        check_memory(&self.backend, self.planned.on_cards().len())?;
+        (self.check_usage)()
+    }
+}
+
+/// Until the Sparks' side is wired into this server, every expert layer has to be on the cards.
+fn all_on_cards(sparks: usize) -> Result<()> {
+    ensure!(sparks == 0, "serve-ling33 does not start {sparks} Sparks yet: their admission and link wait for the loader's milestone 2b (#1398). \
+        Start without --peers and with RTX_EXPERT_LAYERS=all, which fits the 2 bpw package on two cards");
+    Ok(())
+}
+
+/// The engine with pushed weights, and each card's experts out of the arena that arrived for them.
+fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>, programs: &'a Programs<'a>, devices: &[Device<'a>],
+    checked: Vec<CardExperts>) -> Result<(Engine<'a>, Vec<Option<Exl3Tp2<'a>>>)> {
+    let (engine, arenas) = planned.pushed(receivers, Peers::None, programs, devices.try_into()?)?;
+    // One set of experts a card, or none on any.
+    let arenas = arenas.into_iter().flatten().collect();
+    Ok((engine, experts::adopt_cards(devices, &planned.launch.view, &planned.launch.bank, checked, arenas)?))
+}
+
+/// Plans the launch, loads it by the snapshot's route and hands it to `run`.
+pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
+    let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
+    args.attention.validate_view(&view)?;
+    crate::cli::publish_core_view(&view);
+    cuteafd_bench::context::set_family(ID);
+    // Both activations have experts of one size, so the process's geometry is that of either.
+    if let Err(other) = cuteafd_core::set_expert_geometry(routed::GEOMETRY) {
+        ensure!(other == routed::GEOMETRY, "this process already runs experts of {other:?}");
+    }
+    let ids = args.devices();
+    let host = mapped_preload::host_memory_before_process()?;
+    // SAFETY: the build's own library. It is dropped after everything that was made with it.
+    let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
+    let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
+    let sms = devices.iter().map(|device| device.run(|| Ok(u32::try_from(library.sm_count()?)?))).collect::<Result<Vec<_>>>()?;
+    if let [first, second] = ids[..] {
+        ensure!(probed_device(&library, first, Some(second))? == Some(second), "Ling-3.3 on two cards needs peer access between cards {first} and {second}");
+    }
+    let (launch, prefill) = open(args, &view, &sms)?;
+    all_on_cards(launch.bank.sparks)?;
+    let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
+    let wanted = launch.program_set();
+    let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
+        let (loaded, skipped) = programs.load_matching(|name| wanted.names.iter().any(|wanted| wanted == name))?;
+        tracing::info!(device = id, loaded, skipped, "Ling-3.3 programs loaded");
+        if ids.len() == 2 { library.peer_exchange_initialize()?; }
+        Ok(())
+    })?;
+    let policy = MemoryPolicy::current();
+    let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
+        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted)? })).collect::<Result<_>>()?;
+    let mut planned = Planned::solve(args, launch, prefill, Machine { cards: Cards::Measured(cards), sparks: Vec::new(), host }, spark_reply::requested())?;
+    let solved = planned.admitted.solved.clone();
+    planned.publish(args);
+    reserve::log_plan(&solved, ID);
+    planned.record(args, &inventory)?;
+
+    let held = planned.on_cards();
+    ensure!(planned.on_sparks().is_empty(), "Ling-3.3's plan leaves layers {:?} to Sparks that this launch does not have", planned.on_sparks());
+    let checked = experts::check_cards(&view, &planned.launch.catalog.cfg, &planned.launch.bank, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
+    let (engine, experts) = match planned.transfer.take() {
+        Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, &programs, &devices, checked)?,
+        Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, &programs, &devices, checked)?,
+        None => {
+            let engine = planned.mounted(&programs, &devices)?;
+            (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)
+        }
+    };
+    let sizes = planned.sizes()?;
+    let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, experts, None)?;
+    // Card 0 routes for both.
+    host.usage = planned.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(&library, geometry,
+        &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
+    memory_report::release_load_staging(&library)?;
+    let (pool, cfg) = (engine.index_pool()?, &planned.launch.catalog.cfg);
+    let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
+    let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    library.cuda_set_device(ids[0])?;
+    run(Runtime { planned: &planned, backend, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }
 
 #[cfg(test)]

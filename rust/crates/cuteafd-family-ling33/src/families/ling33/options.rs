@@ -95,7 +95,7 @@ pub struct EngineArgs {
     pub prefill_span_rows: Option<u64>,
     #[arg(long, value_enum, default_value_t)]
     pub prefill_packing: PackingMode,
-    /// Runs decode steps as CUDA graphs. Off until a run with real weights has shown what they gain.
+    /// Runs decode steps as CUDA graphs. They are not built yet, so only `false` is taken.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
@@ -131,7 +131,7 @@ impl EngineArgs {
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
         routed::check_sparks(self.peers.len())?;
-        launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
+        ensure!(!self.decode_graphs, "--decode-graphs: Ling-3.3-flash has no decode graphs yet (#1399); leave it out or set DECODE_GRAPHS=off");
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
         // Nothing drafts, encodes images or keeps snapshots yet, so the plan must not hold room for any of it.
@@ -235,6 +235,7 @@ mod tests {
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
             (&["--peers", "192.0.2.1:1,192.0.2.2:1,192.0.2.3:1"], "not on 3"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
+            (&["--decode-graphs", "true"], "no decode graphs yet (#1399)"),
         ] {
             let error = checked(flags).err().unwrap_or_else(|| panic!("{flags:?} was accepted"));
             assert!(format!("{error:#}").contains(message), "{flags:?}: {error:#}");

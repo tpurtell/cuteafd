@@ -133,3 +133,26 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
     assert!(!decode.core.is_int8() && decode.routed.is_int8());
     Ok(())
 }
+
+/// The first launch this server starts: the 2 bpw package with every expert layer on two cards. Its plan has nothing for
+/// Sparks, and a budget for the experts of each card.
+#[test]
+fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Result<()> {
+    let planned = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all"])?.planned()?;
+    assert_eq!((planned.launch.bank.sparks, planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
+    all_on_cards(planned.launch.bank.sparks)?;
+    let budgets = budget::available(&planned.admitted.solved, "rtx", 2)?;
+    assert!(budgets.len() == 2 && budgets.iter().all(|&bytes| bytes > 0 && bytes <= 96 << 30), "{budgets:?}");
+    let error = budget::available(&planned.admitted.solved, "rtx", 3).unwrap_err();
+    assert!(error.to_string().contains("no budget rtx2"), "{error:#}");
+    Ok(())
+}
+
+/// A launch that would leave layers to Sparks is refused before anything is loaded, with what starts instead.
+#[test]
+fn a_launch_with_sparks_is_refused_by_name() -> Result<()> {
+    let planned = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?.planned()?;
+    let error = all_on_cards(planned.launch.bank.sparks).unwrap_err().to_string();
+    assert!(error.contains("does not start 2 Sparks yet") && error.contains("#1398") && error.contains("RTX_EXPERT_LAYERS=all"), "{error}");
+    Ok(())
+}
