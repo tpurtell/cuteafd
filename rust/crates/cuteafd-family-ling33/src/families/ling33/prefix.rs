@@ -86,4 +86,4 @@ impl<'a> Snapshots<'a> for Recompute {
 
 #[cfg(test)]
 #[path = "prefix_tests.rs"]
-mod tests;
+pub(super) mod tests;

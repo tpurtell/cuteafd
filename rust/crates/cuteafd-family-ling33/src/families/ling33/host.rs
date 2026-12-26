@@ -68,6 +68,9 @@ pub trait Taps {
 enum Cards<'a> {
     One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
     Two(Pair<'a>),
+    /// Experts that compute nothing: the engine on the CPU fixture runs without a package of them.
+    #[cfg(test)]
+    Nothing,
 }
 
 /// The experts of two GPUs. `lanes` prefill units may be in flight.
@@ -118,12 +121,26 @@ impl<'a> Host<'a> {
                 }).collect::<Result<_>>()?
             }
         };
-        let head = match lead.weights.head()? {
-            Loaded::Bf16(_) => None,
-            Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
-                card.head_scratch.as_ref().context("Ling-3.3's plan has no scratch for its LM head")?, Tag::workspace("ling33/head"))?, logit_rows)),
-        };
+        let head = Self::head(programs, engine, card, logit_rows)?;
         Ok(Self { experts: cards, onboard, spark, head, taps: None, usage: None, requests: 0 })
+    }
+
+    fn head(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Option<(CoreHead<'a>, usize)>> {
+        let lead = engine.lead();
+        Ok(match lead.weights.head()? {
+            Loaded::Bf16(_) => None,
+            Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, lead.stream.device, lead.stream.raw,
+                card.head_scratch.as_ref().context("Ling-3.3's plan has no scratch for its LM head")?, Tag::workspace("ling33/head"))?, logit_rows)),
+        })
+    }
+
+    /// One GPU with every layer's experts on it, none of which computes anything.
+    #[cfg(test)]
+    pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Self> {
+        ensure!(engine.gpus.len() == 1, "the stand-in for Ling-3.3's experts is for one GPU");
+        let onboard = engine.list.layers.iter().filter(|layer| layer.routed).map(|layer| layer.layer).collect();
+        let experts = ActivationClass::ALL.map(|class| (class, Cards::Nothing)).into();
+        Ok(Self { experts, onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0 })
     }
 
     /// Everything allocated for the LM head and the counters of the routes. The experts on the cards report through
@@ -142,6 +159,8 @@ impl<'a> Host<'a> {
         self.experts.iter().try_for_each(|(class, cards)| match cards {
             Cards::One { experts, .. } => experts.allocation_receipts(inventory, &format!("{}.rank.0", class.package_family())),
             Cards::Two(pair) => pair.allocation_receipts(inventory, &format!("{}.pair", class.package_family())),
+            #[cfg(test)]
+            Cards::Nothing => Ok(()),
         })
     }
 
@@ -288,6 +307,8 @@ impl StepHost for Call<'_, '_> {
                             pair.enqueue_prefill(call.gpu, call.layer, call.wave - 1, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
                         }
                     }
+                    #[cfg(test)]
+                    Cards::Nothing => Ok(()),
                 }
             };
         }

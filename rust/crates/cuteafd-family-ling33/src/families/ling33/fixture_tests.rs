@@ -1,0 +1,609 @@
+//! The engine, the host's side and the scheduler's backend of a small Ling-3.3-flash on the CPU fixture, on one GPU: every
+//! allocation, binding, table and launch is the real one, only the kernels compute nothing.
+//!
+//! What stands in for something that is not there yet is here and in [`Host::on_fixture`]: experts that do nothing (the cards'
+//! loader), the two tables of the index pages that the loader's step layout gets with its second milestone (#1394), and a
+//! memory plan without owners.
+use super::*;
+use crate::families::ling33::{
+    engine::{Part, Plan},
+    host::Taps,
+    layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
+    memory::row_bytes,
+    pools,
+    prefix::{tests::served, Recompute},
+    programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
+    weights::{mount_host_bytes, tests::{config, package_of, plan as dense_plan, BPW4}, Weights},
+};
+use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
+use cuteafd_core::MlaKvLayout;
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
+    LIVE_ROWS_POINTER};
+use cuteafd_loader_ling33::families::ling33::{
+    cache::{CacheLayout, KdaState, StateLayout},
+    dense::{DenseCard, DensePrecision},
+    programs::StepPrograms,
+    step::{StepLayout, StepShape},
+    testing::{dense_programs_of, official_config},
+    Ling33Config,
+};
+use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy, serving_capacity::WeightArenaLayout};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(in crate::families::ling33) const SLOTS: usize = 4;
+const DECODE: usize = 64;
+const UNIT: usize = 256;
+const CONTEXT: usize = 4096;
+/// Record pages; a quarter as many index pages.
+const PAGES: usize = 128;
+const SCRATCH: usize = 1 << 20;
+const RANK: Rank = Rank { gpus: 1, gpu: 0, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 };
+
+/// The loader's step layout with the tables of the index pages.
+fn step_layout(cfg: &Ling33Config, shape: &StepShape) -> Result<StepLayout> {
+    let mut layout = shape.layout(cfg)?;
+    // A prefill unit's sequence without a complete block still has one column.
+    let columns = pools::pages(shape.context) + 1;
+    for arenas in [&mut layout.waves, &mut layout.uploads] {
+        for (n, (_, arena)) in arenas.iter_mut().enumerate() {
+            let (tables, rows) = if n == 0 { (shape.decode_rows, shape.decode_rows) } else { (shape.sequences, shape.prefill_rows) };
+            let mut fields = arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<Vec<_>>();
+            fields.extend([("pool_table".to_owned(), tables * columns * 4), ("pool_lengths".to_owned(), rows * 4)]);
+            *arena = WeightArenaLayout::new(arena.id().to_owned(), fields)?;
+        }
+    }
+    Ok(layout)
+}
+
+/// A plan that charges nobody. Nothing here compares it with what was allocated.
+fn empty_plan() -> planner::ResolvedPlan {
+    use planner::{Decisions, Facts, Operation, PhaseOrder, Pin, PrefillShape, Request, ResolvedPlan};
+    let request = Request { context: (CONTEXT as u64).into(), pool: Pin::Auto, onboard: Pin::Auto, prefill: Pin::Auto, operation: Operation::Serving,
+        resident_weight_limit: None, spark_reply_formats: Default::default() };
+    let decisions = Decisions { attention: Vec::new(), onboard_layers: Vec::new(), expert_homes: BTreeMap::new(), embedding: None, draft_home: None,
+        draft_traffic_bytes_per_cycle: 0, head_home: None, intake_home: None, encoder: None, prefill: PrefillShape { rows: UNIT as u64, waves: 1 },
+        lanes: 1, spark_reply_formats: None };
+    let facts = Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT, resident_weights: Vec::new(), allocations: Vec::new(), deferred: Vec::new(),
+        sequential: Vec::new(), reservations: Vec::new(), allowances: Vec::new(), driver_page_tables: Vec::new(), allocation_granularity: Vec::new() };
+    ResolvedPlan { pool_policy: None, encoder_diagnostics: Vec::new(), request, decisions, pool_tokens: (PAGES * PAGE_ROWS) as u64,
+        pool_page_rows: PAGE_ROWS as u64, budgets: Vec::new(), facts, phases: Vec::new() }
+}
+
+/// The step's programs of the small model, as the fixture registers them: the operands and scalars of the launch list, and what
+/// the export of the official model attests for each kind of program. `replay`: bytes of a KDA layer's replay rows.
+fn step_programs(cfg: &Ling33Config, replay: usize) -> Result<Vec<Value>> {
+    let official = Ling33Config::from_hf(&official_config())?;
+    let receipts: Value = serde_json::from_str(include_str!("programs/receipts.json"))?;
+    let receipts = receipts["programs"].as_array().context("receipts")?;
+    let decode = Route::decode(DECODE)?;
+    let attested = |wanted: &dyn Fn(Route) -> String, route: Route| [route, decode, Route::Prefill].into_iter().find_map(|route| {
+        let wanted = wanted(route);
+        receipts.iter().find(|receipt| receipt["base_program"] == wanted.as_str()).map(|receipt| receipt["geometry"].clone())
+    }).unwrap_or_else(|| json!({}));
+    let table = Table { offset: 0, width: 1, stride: 1 };
+    let shape = Shape { first: 0, rows: 1, spec: false, pages: table, pools: table };
+    let entry = |name: &str, pointers: Vec<&str>, kinds: Vec<&str>, capacity: usize, geometry: Value| json!({"name": name,
+        "pointers": pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+        "scalars": kinds.iter().map(|kind| json!({"type": kind})).collect::<Vec<_>>(),
+        "capacity_rows": capacity, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": SCRATCH}});
+    let mut out = BTreeMap::new();
+    for route in [decode, Route::Prefill] {
+        for op in &Schedule::new(cfg, 1, &[]).ops {
+            let Op::Program { kernel, pointers, scalars: values } = op else { continue };
+            let name = name(cfg, *kernel, route, RANK);
+            let mut geometry = attested(&|route| self::name(&official, *kernel, route, RANK), route);
+            if *kernel == Kernel::Kda { geometry["replay_bytes"] = replay.into(); }
+            let live = name.ends_with(LIVE);
+            if live { geometry["live_rows"] = true.into(); }
+            let kinds = scalars(values, &shape, route, DECODE, 1)?.iter().map(|scalar| match scalar {
+                Scalar::I32(_) => "int32", Scalar::I64(_) => "int64", Scalar::F32(_) => "float32" }).collect();
+            let pointers = pointers.iter().map(|&(operand, _)| operand).chain(live.then_some(LIVE_ROWS_POINTER)).collect();
+            out.insert(name.clone(), entry(&name, pointers, kinds, route.capacity(), geometry));
+        }
+    }
+    let mut geometry = attested(&|route| commit_name(route, RANK), decode);
+    (geometry["replay_bytes"], geometry["replay_rows"]) = (replay.into(), DECODE.into());
+    let commit = commit_name(decode, RANK);
+    out.insert(commit.clone(), entry(&commit, COMMIT_POINTERS.to_vec(), vec!["int32"; 4], DECODE, geometry));
+    Ok(out.into_values().collect())
+}
+
+/// A drafter that takes nothing: with one, a step's rows may be rejected.
+struct NoTaps;
+
+impl Taps for NoTaps {
+    fn tap(&self, _: usize, _: Buffer, _: Option<Buffer>, _: Rows) -> Result<()> { Ok(()) }
+}
+
+/// One launch that the fixture took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::families::ling33) struct Launched {
+    pub name: String,
+    pub pointers: Vec<usize>,
+    pub scalars: Vec<u64>,
+}
+
+pub(in crate::families::ling33) struct Rig<'a> {
+    fixture: &'a Fixture,
+    library: &'a NativeLibrary,
+    /// The registered programs, by the number a recorded launch has.
+    registered: Vec<String>,
+    pub backend: Backend<'a, TextOnly, Recompute>,
+    /// The record pages, which the prefix cache hands out in a server.
+    pub pages: RefPagePool,
+}
+
+/// Builds the small model on the fixture, with `waves` prefill units in flight, and hands it to `run`.
+pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    // Every matrix of the core in BF16, as FITQ may keep them: the encoded ones need the loader's plan of their scratch.
+    // 8 heads: a matrix with fewer outputs has no program.
+    let package = package_of(Ling33Config { heads: 8, ..config() }, BPW4, |name| !name.contains(".experts."));
+    let cfg = package.cfg.clone();
+    let shape = StepShape { gpus: 1, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS };
+    let states = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, SLOTS, 0, DECODE)?;
+    let mut manifest = dense_programs_of(&cfg, true);
+    let entries = manifest["programs"].as_array_mut().context("programs")?;
+    for entry in entries.iter_mut() {
+        for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
+    }
+    entries.extend(step_programs(&cfg, states.kda.replay_layer_bytes(states.decode_capacity)?)?);
+    let entries = entries.clone();
+    let fixture = Fixture::build_with_live_rows()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 8 << 30)?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "")?;
+    fixture.configure_device_flags(&library, 0)?;
+    // The mode in which the stand-in takes the helpers of a step, the token embedding among them.
+    fixture.peer_ordering_model(&library)?;
+    fixture.immediate_copies(&library)?;
+    fixture.register_programs(&library, &entries)?;
+    fixture.accept_program_launches(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
+    let planned = dense_plan(&package, 0, 1);
+    let card = planned.card(&package);
+    let arena = DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA)?;
+    let weights = Weights::load(device, &card, &arena, mount_host_bytes(&card)?)?;
+    let dense = DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch: None, head_scratch: None,
+        stacks: BTreeMap::new(), joined_bytes: 0, decoded_host_bytes: 0 };
+    let step_programs = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
+    let part = Part { device, weights, card: &dense, step: step_layout(&cfg, &shape)?,
+        cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES)?, states };
+    let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
+        kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, context: CONTEXT };
+    let engine = Engine::new(&programs, cfg, vec![part], plan, &[])?;
+    let rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense, waves)?;
+    // The rig goes before what it borrows.
+    let done = run(rig);
+    done
+}
+
+impl<'a> Rig<'a> {
+    fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
+        waves: usize) -> Result<Self> {
+        let host = Host::on_fixture(programs, &engine, dense, DECODE)?;
+        let pool = engine.index_pool()?;
+        let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
+            marks: 0 };
+        let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
+        let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: empty_plan(), devices: vec![0] }, PackingMode::default());
+        let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
+        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES, PAGE_ROWS) })
+    }
+
+    fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }
+
+    /// A request in `slot` with pages for `tokens` tokens.
+    pub fn request(&mut self, slot: usize, tokens: usize) -> Result<Placement> {
+        let pages = self.pages.alloc(tokens.div_ceil(PAGE_ROWS)).map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(scheduler::Backend::placement(&self.backend, pages, slot as i32))
+    }
+
+    /// Forgets the launches so far.
+    pub fn record(&self) -> Result<()> { self.fixture.record_program_launches(self.library) }
+
+    /// The step's own programs that were launched since [`Self::record`], in order. The matrices' programs are left out.
+    pub fn launched(&self) -> Result<Vec<Launched>> {
+        self.backend.engine.drain()?;
+        let own = names(self.cfg(), &self.backend.engine.list, DECODE, RANK)?;
+        Ok(self.fixture.program_launches(self.library)?.into_iter().filter_map(|launch| {
+            let name = self.registered[launch.index as usize].clone();
+            own.contains(&name).then_some(Launched { name, pointers: launch.ptrs, scalars: launch.scalars })
+        }).collect())
+    }
+
+    /// The programs of the launch list in its order, each with the names of its operands and the place of the scalar that says
+    /// whether rows may be rejected.
+    fn listed(&self, route: Route) -> Vec<(String, Vec<&'static str>, Option<usize>)> {
+        self.backend.engine.list.ops.iter().filter_map(|op| {
+            let Op::Program { kernel, pointers, scalars } = op else { return None };
+            Some((name(self.cfg(), *kernel, route, RANK), pointers.iter().map(|&(operand, _)| operand).collect(),
+                scalars.iter().position(|value| *value == Field::Spec)))
+        }).collect()
+    }
+
+    /// The operand `operand` of every launch of `kernel` among `launched`, in order.
+    fn operands(&self, launched: &[Launched], kernel: Kernel, route: Route, operand: &str) -> Vec<usize> {
+        let wanted = name(self.cfg(), kernel, route, RANK);
+        let at = self.listed(route).iter().find(|(name, ..)| *name == wanted).and_then(|(_, operands, _)| operands.iter().position(|name| *name == operand))
+            .unwrap_or_else(|| panic!("{wanted} has no operand {operand}"));
+        launched.iter().filter(|launch| launch.name == wanted).map(|launch| launch.pointers[at]).collect()
+    }
+
+    fn address(&self, wave: usize, buf: Buf) -> Result<usize> { Ok(self.backend.engine.buffer(0, wave, buf)?.ptr as usize) }
+
+    /// The first `entries` numbers of a buffer on the card.
+    fn read<T: Copy + Default>(&self, buffer: Buffer, entries: usize) -> Result<Vec<T>> {
+        let mut out = vec![T::default(); entries];
+        // SAFETY: only called for integers, which have no padding and take every bit pattern.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(out.as_slice())) };
+        self.backend.read(0, view(buffer, 0, bytes.len())?, bytes)?;
+        Ok(out)
+    }
+
+    fn table<T: Copy + Default>(&self, wave: usize, buf: Buf, entries: usize) -> Result<Vec<T>> {
+        self.read(self.backend.engine.buffer(0, wave, buf)?, entries)
+    }
+
+    /// The uploaded tables of the first `rows` rows of the step or unit in `wave`.
+    fn rows(&self, wave: usize, rows: usize) -> Result<RowTables> {
+        Ok(RowTables { positions_3d: self.table(wave, Buf::Positions3d, 3 * rows)?, seq_positions: self.table(wave, Buf::SeqPositions, rows)?,
+            kv_slots: self.table(wave, Buf::KvSlots, rows)?, pool_slots: self.table(wave, Buf::PoolSlots, rows)?,
+            kda_slots: self.table(wave, Buf::KdaSlots, rows)?, seq_first: self.table(wave, Buf::SeqFirst, rows)?,
+            pool_lengths: self.table(wave, Buf::PoolLengths, rows)? })
+    }
+
+    fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> {
+        self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), &self.pages)
+    }
+
+    /// A step over the next rows of `request`, which a drafter proposed if `spec`.
+    fn step(&self, request: &mut Placement, tokens: &[u32], spec: bool) -> Result<DeviceLogits> {
+        self.backend.step(&[(request, tokens)], &self.pages, spec, false)
+    }
+
+    /// Tells the backend what became of the `rows` rows of the last step, which started at `start`.
+    fn accept(&self, request: &mut Placement, start: usize, rows: &[u32], kept: Option<usize>, finished: bool, spec: bool) -> Result<()> {
+        use scheduler::Backend as _;
+        let mut draft = DraftState::default();
+        self.backend.accept(&mut [Verified { placement: request, seq: &mut draft, start, history: (), rows, first_row: 0,
+            kept: kept.map(|rows| (rows, 0)), finished, neural: false }], spec)
+    }
+
+    /// Length, index pages and free index pages of a slot.
+    fn index(&self, slot: usize) -> Result<(usize, Vec<u32>, usize)> {
+        let pool = self.backend.pool.borrow();
+        Ok((pool.len(slot)?, pool.pages(slot)?.to_vec(), pool.free()))
+    }
+}
+
+/// What a step uploads for each of its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowTables {
+    positions_3d: Vec<i64>,
+    seq_positions: Vec<i64>,
+    kv_slots: Vec<i64>,
+    pool_slots: Vec<i64>,
+    kda_slots: Vec<i32>,
+    seq_first: Vec<i32>,
+    pool_lengths: Vec<i32>,
+}
+
+impl RowTables {
+    fn part(&self, rows: Range<usize>) -> Self {
+        Self { positions_3d: self.positions_3d[3 * rows.start..3 * rows.end].to_vec(), seq_positions: self.seq_positions[rows.clone()].to_vec(),
+            kv_slots: self.kv_slots[rows.clone()].to_vec(), pool_slots: self.pool_slots[rows.clone()].to_vec(),
+            kda_slots: self.kda_slots[rows.clone()].to_vec(), seq_first: self.seq_first[rows.clone()].to_vec(),
+            pool_lengths: self.pool_lengths[rows].to_vec() }
+    }
+}
+
+fn text(tokens: usize) -> Vec<u32> { (0..tokens as u32).map(|n| 3 + n % 200).collect() }
+
+/// A prompt of three units: each runs every program of the list once and in its order, with its own rows, on the states and
+/// open blocks of the sequence and as final rows, so that the next unit goes on from what this one has left.
+#[test]
+fn every_unit_of_a_prompt_runs_the_list_in_order_and_leaves_final_states() -> Result<()> {
+    on_fixture(1, |mut rig| {
+        let mut request = rig.request(0, 700)?;
+        rig.record()?;
+        rig.prefill(&mut request, &text(600))?;
+        let launched = rig.launched()?;
+        let list = rig.listed(Route::Prefill);
+        let units = [256, 256, 88];
+        let expected = units.iter().flat_map(|&rows| list.iter().map(move |(name, ..)| (name.as_str(), rows))).collect::<Vec<_>>();
+        assert_eq!(launched.iter().map(|launch| (launch.name.as_str(), launch.scalars[0])).collect::<Vec<_>>(), expected);
+        for (launch, (name, _, spec)) in launched.iter().zip(list.iter().cycle()) {
+            if let Some(spec) = *spec { assert_eq!(launch.scalars[spec], 0, "{name} leaves its rows open"); }
+        }
+        // Every unit of a layer on the same state, convolution tail and open blocks: those of the sequence's layer.
+        let per_unit = |addresses: Vec<usize>| -> Vec<usize> { units.iter().flat_map(|_| addresses.clone()).collect() };
+        for (kernel, operand, layers) in [(Kernel::Kda, "state", [Buf::KdaState(0), Buf::KdaState(1)]), (Kernel::Kda, "conv_state", [Buf::KdaConv(0), Buf::KdaConv(1)]),
+            (Kernel::IndexProducer, "tails", [Buf::Tails(0), Buf::Tails(1)]), (Kernel::IndexProducer, "index_cache", [Buf::IndexKeys(0), Buf::IndexKeys(1)]),
+            (Kernel::RankPack, "kv_cache", [Buf::Records(0), Buf::Records(1)])] {
+            let wanted = per_unit(layers.iter().map(|&buf| rig.address(1, buf)).collect::<Result<_>>()?);
+            assert_eq!(rig.operands(&launched, kernel, Route::Prefill, operand), wanted, "{kernel:?} {operand}");
+        }
+        assert_eq!((request.len, rig.index(0)?), (600, (600, vec![0, 1, 2], PAGES / 4 - 3)));
+
+        // The tables of the last unit, as the card has them.
+        let found = rig.rows(1, 88)?;
+        let positions = 512..600i64;
+        let page = |position: i64| i64::from(request.pages[position as usize / PAGE_ROWS]) * PAGE_ROWS as i64 + position % PAGE_ROWS as i64;
+        assert_eq!(found, RowTables {
+            positions_3d: positions.clone().flat_map(|position| [position; 3]).collect(),
+            seq_positions: positions.clone().collect(),
+            kv_slots: positions.clone().map(page).collect(),
+            // Block 128 and on lie on the third index page, which is page 2.
+            pool_slots: positions.clone().map(|position| if position % 4 == 3 { 2 * 64 + position / 4 - 128 } else { -1 }).collect(),
+            kda_slots: vec![0; 88],
+            seq_first: vec![0; 88],
+            pool_lengths: positions.map(|position| ((position + 1) / 4) as i32).collect(),
+        });
+        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 10)?, request.pages[..10].iter().map(|&page| page as i32).collect::<Vec<_>>());
+        assert_eq!(rig.table::<i32>(1, Buf::PoolTable, 3)?, [0, 1, 2]);
+        assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 3)?, [0, 1, 2]);
+        Ok(())
+    })
+}
+
+/// Two units in flight take turns, and within a layer they still keep their order.
+#[test]
+fn units_in_flight_keep_their_order_in_every_layer() -> Result<()> {
+    on_fixture(2, |mut rig| {
+        let mut request = rig.request(0, 700)?;
+        rig.record()?;
+        rig.prefill(&mut request, &text(600))?;
+        let launched = rig.launched()?;
+        let list = rig.listed(Route::Prefill);
+        assert_eq!(launched.len(), 3 * list.len());
+        // The first operand of the norm is the unit's own residual stream; the third unit takes the place of the first.
+        let streams = [1, 2, 1].map(|wave| rig.address(wave, Buf::Hidden).unwrap());
+        let norm = name(rig.cfg(), Kernel::Norm, Route::Prefill, RANK);
+        let norms = launched.iter().filter(|launch| launch.name == norm).map(|launch| (launch.pointers[0], launch.scalars[0])).collect::<Vec<_>>();
+        let in_a_layer = [(streams[0], 256), (streams[1], 256), (streams[2], 88)];
+        // Two norms a layer and the last one: each of them by all units before the next one, or unit by unit.
+        let of_unit = |unit: usize| norms.iter().filter(|&&norm| norm == in_a_layer[unit]).count();
+        assert_eq!((of_unit(1), of_unit(0) + of_unit(2)), (9, 18));
+        for (kernel, operand, states) in [(Kernel::Kda, "state", [Buf::KdaState(0), Buf::KdaState(1)]),
+            (Kernel::IndexProducer, "tails", [Buf::Tails(0), Buf::Tails(1)])] {
+            let wanted = name(rig.cfg(), kernel, Route::Prefill, RANK);
+            let rows = launched.iter().filter(|launch| launch.name == wanted).map(|launch| launch.scalars[0]);
+            let on = rig.operands(&launched, kernel, Route::Prefill, operand);
+            for state in states {
+                let state = rig.address(1, state)?;
+                let order = on.iter().zip(rows.clone()).filter(|(&address, _)| address == state).map(|(_, rows)| rows).collect::<Vec<_>>();
+                assert_eq!(order, [256, 256, 88], "{kernel:?}: a later unit ran a layer first");
+            }
+        }
+        assert_eq!((request.len, rig.index(0)?.0), (600, 600));
+        Ok(())
+    })
+}
+
+/// A decode step runs the list once, in the programs that count their rows on the card. Rows that a drafter proposed leave
+/// the states open until the commit says which of them stay, and the index pages follow: across a block of 4 tokens, a record
+/// page and an index page.
+#[test]
+fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
+    on_fixture(2, |mut rig| {
+        let mut request = rig.request(0, 400)?;
+        rig.prefill(&mut request, &text(250))?;
+        let decode = Route::decode(DECODE)?;
+        let list = rig.listed(decode);
+        let free = rig.index(0)?.2;
+
+        rig.record()?;
+        assert_eq!(rig.step(&mut request, &[5], false)?.rows, 1);
+        let launched = rig.launched()?;
+        assert_eq!(launched.iter().map(|launch| (launch.name.as_str(), launch.scalars[0])).collect::<Vec<_>>(),
+            list.iter().map(|(name, ..)| (name.as_str(), 1)).collect::<Vec<_>>());
+        for (launch, (name, operands, spec)) in launched.iter().zip(&list) {
+            assert_eq!(launch.pointers.len(), operands.len() + usize::from(name.ends_with(LIVE)), "{name}");
+            if let Some(spec) = *spec { assert_eq!(launch.scalars[spec], 0, "{name}"); }
+        }
+        // Without a drafter a row is final and cannot be taken back.
+        assert!(rig.accept(&mut request, 250, &[5], Some(0), false, false).is_err());
+        rig.accept(&mut request, 250, &[5], Some(1), false, false)?;
+        assert_eq!((request.len, rig.index(0)?), (251, (251, vec![0], free)));
+        use scheduler::Backend as _;
+        assert!(rig.backend.verify_device(&mut [(&mut request, &[5, 6])], true, &rig.pages).is_err(), "rows that may be rejected need a drafter");
+
+        // 12 proposed rows from 251 on: they complete the blocks 62 to 64, and block 64 is the first of the next index page.
+        rig.backend.host().taps = Some(Box::new(NoTaps));
+        let proposed = text(12);
+        rig.record()?;
+        rig.step(&mut request, &proposed, true)?;
+        let launched = rig.launched()?;
+        let bucket = rig.backend.engine.bucket(12) as u64;
+        assert_eq!(launched.iter().map(|launch| (launch.name.as_str(), launch.scalars[0])).collect::<Vec<_>>(),
+            list.iter().map(|(name, ..)| (name.as_str(), bucket)).collect::<Vec<_>>());
+        for (launch, (name, _, spec)) in launched.iter().zip(&list) {
+            if let Some(spec) = *spec { assert_eq!(launch.scalars[spec], 1, "{name} would change a state for rows that may be rejected"); }
+        }
+        assert_eq!(rig.index(0)?, (263, vec![0, 1], free - 1));
+        let rows = rig.rows(0, bucket as usize)?;
+        let pages = request.pages.clone();
+        let slot = |position: usize| (pages[position / PAGE_ROWS] as usize * PAGE_ROWS + position % PAGE_ROWS) as i64;
+        assert_eq!(rows.kv_slots[..12], (251..263).map(slot).collect::<Vec<_>>());
+        assert_eq!(rows.pool_slots[..12], [62, -1, -1, -1, 63, -1, -1, -1, 64, -1, -1, -1]);
+        // The rows that fill the step up belong to no sequence.
+        assert_eq!((rows.seq_positions[11], rows.kda_slots[11]), (262, 0));
+        assert!(bucket > 12 && rows.seq_positions[12..].iter().all(|&position| position == -1) && rows.kda_slots[12..].iter().all(|&slot| slot == -1));
+        assert_eq!(rows.pool_lengths[..12], [63, 63, 63, 63, 64, 64, 64, 64, 65, 65, 65, 65]);
+
+        // Three of them stay: the sequence ends inside block 63, and the index page of block 64 is free again.
+        rig.record()?;
+        rig.accept(&mut request, 251, &proposed, Some(3), false, true)?;
+        let launched = rig.launched()?;
+        assert_eq!(launched.iter().map(|launch| (launch.name.clone(), launch.scalars.clone())).collect::<Vec<_>>(),
+            [(commit_name(decode, RANK), vec![1, 2, SLOTS as u64, 2])]);
+        let engine = &rig.backend.engine;
+        assert_eq!(launched[0].pointers, [Buf::KdaState(0), Buf::KdaConv(0), Buf::KdaReplay(0)].map(|buf| rig.address(0, buf).unwrap()).into_iter()
+            .chain([engine.gpus[0].wave_buffer(0, "tables")?.ptr as usize, rig.address(0, Buf::Tails(0))?, rig.address(0, Buf::IndexReplay(0))?]).collect::<Vec<_>>());
+        assert_eq!(rig.read::<i32>(engine.gpus[0].wave_buffer(0, "tables")?, 3)?, [0, 0, 3]);
+        assert_eq!((request.len, rig.index(0)?), (254, (254, vec![0], free)));
+
+        // The next rows go on from there, over the end of the record page and of the index page, and all of them stay.
+        rig.step(&mut request, &proposed[..4], true)?;
+        let rows = rig.rows(0, 4)?;
+        assert_eq!((rows.kv_slots, rows.pool_slots), ((254..258).map(slot).collect(), vec![-1, 63, -1, -1]));
+        rig.accept(&mut request, 254, &proposed[..4], Some(4), false, true)?;
+        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        rig.step(&mut request, &proposed[..3], true)?;
+        assert_eq!(rig.rows(0, 3)?.pool_slots, [-1, 64 + 0, -1]);
+        assert_eq!(rig.index(0)?.1.len(), 2);
+
+        // None of them stays, then the sequence ends: no commit, and the pages are as they were.
+        rig.accept(&mut request, 258, &proposed[..3], Some(0), false, true)?;
+        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        rig.step(&mut request, &proposed[..3], true)?;
+        rig.record()?;
+        rig.accept(&mut request, 258, &proposed[..3], None, true, true)?;
+        assert!(rig.launched()?.is_empty());
+        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        Ok(())
+    })
+}
+
+/// Three prompts in one unit against each of them alone: the same tables for every row, the programs that take one sequence at
+/// a time once for each with its rows and its own states, and all others once over all rows.
+#[test]
+fn prompts_in_one_unit_run_as_each_of_them_alone() -> Result<()> {
+    on_fixture(1, |mut rig| {
+        let lengths = [30, 100, 7];
+        let prompts = lengths.map(text);
+        let mut requests = (0..3).map(|slot| rig.request(slot, lengths[slot])).collect::<Result<Vec<_>>>()?;
+        let per_sequence = [Kernel::Kda, Kernel::IndexProducer, Kernel::IndexTopk, Kernel::IndexExpand];
+        let mut alone = Vec::new();
+        for (request, prompt) in requests.iter_mut().zip(&prompts) {
+            rig.record()?;
+            rig.prefill(request, prompt)?;
+            alone.push((rig.rows(1, prompt.len())?, rig.launched()?));
+        }
+        // In the order in which the pool hands them out again.
+        for request in requests.iter_mut().rev() {
+            rig.backend.pool.borrow_mut().release(request.slot)?;
+            request.len = 0;
+        }
+
+        rig.record()?;
+        let mut sequences = requests.iter_mut().zip(&prompts).map(|(request, prompt)| (request, &prompt[..])).collect::<Vec<_>>();
+        rig.backend.prefill(&mut sequences, 1, Vec::new(), &rig.pages)?;
+        let (together, launched) = (rig.rows(1, 137)?, rig.launched()?);
+        let mut first = 0;
+        for (n, (rows, _)) in alone.iter().enumerate() {
+            assert_eq!(&together.part(first..first + lengths[n]), rows, "prompt {n}");
+            first += lengths[n];
+        }
+        assert_eq!(together.kda_slots[29..31], [0, 1]);
+        assert!(together.seq_first.iter().all(|&first| first == 0));
+        // Every sequence has the pages it had alone, one table behind the other.
+        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 4)?, requests.iter().flat_map(|request| request.pages.iter().map(|&page| page as i32)).collect::<Vec<_>>());
+        assert_eq!(rig.table::<i32>(1, Buf::PoolTable, 3)?, [0, 1, 2]);
+        assert_eq!((0..3).map(|slot| rig.index(slot).map(|index| (index.0, index.1))).collect::<Result<Vec<_>>>()?,
+            [(30, vec![0]), (100, vec![1]), (7, vec![2])]);
+
+        let list = rig.listed(Route::Prefill);
+        let kernels = rig.backend.engine.list.ops.iter().filter_map(|op| if let Op::Program { kernel, .. } = op { Some(*kernel) } else { None }).collect::<Vec<_>>();
+        let expected = list.iter().zip(&kernels).flat_map(|((name, ..), kernel)| {
+            let rows = if per_sequence.contains(kernel) { lengths.to_vec() } else { vec![137] };
+            rows.into_iter().map(move |rows| (name.as_str(), rows as u64))
+        }).collect::<Vec<_>>();
+        assert_eq!(launched.iter().map(|launch| (launch.name.as_str(), launch.scalars[0])).collect::<Vec<_>>(), expected);
+        // A sequence's launch works on the same state as alone, and on its own rows of the planes.
+        let (hidden, out) = (rig.cfg().hidden * 2, row_bytes(rig.cfg(), Buf::KdaOut, 1).context("rows")?);
+        for (operand, row) in [("state", 0), ("conv_state", 0), ("out", out), ("slots", 4)] {
+            let found = rig.operands(&launched, Kernel::Kda, Route::Prefill, operand);
+            let mut first = 0;
+            for (n, (_, launches)) in alone.iter().enumerate() {
+                let solo = rig.operands(launches, Kernel::Kda, Route::Prefill, operand);
+                assert_eq!([found[n], found[3 + n]], [solo[0] + first * row, solo[1] + first * row], "{operand} of prompt {n}");
+                first += lengths[n];
+            }
+        }
+        let inputs = rig.operands(&launched, Kernel::IndexProducer, Route::Prefill, "x");
+        assert_eq!(inputs[..3], [0, 30, 130].map(|first| rig.address(1, Buf::Input).unwrap() + first * hidden));
+        // Every sequence has its own page table and its own index pages.
+        let tables = rig.operands(&launched, Kernel::IndexExpand, Route::Prefill, "page_table");
+        assert_eq!(tables[..3], [0, 1, 3].map(|entry| rig.address(1, Buf::PageTable).unwrap() + entry * 4));
+        let tables = rig.operands(&launched, Kernel::IndexTopk, Route::Prefill, "page_table");
+        assert_eq!(tables[..3], [0, 1, 2].map(|entry| rig.address(1, Buf::PoolTable).unwrap() + entry * 4));
+        assert_eq!(requests.iter().map(|request| request.len).collect::<Vec<_>>(), lengths);
+        Ok(())
+    })
+}
+
+/// Index pages are taken as blocks fill, given back with rows nobody accepted and with the request, and are there again for a
+/// sequence that goes on from a given length.
+#[test]
+fn index_pages_are_reserved_released_and_restored() -> Result<()> {
+    on_fixture(1, |mut rig| {
+        use scheduler::Backend as _;
+        let all = PAGES / 4;
+        rig.backend.first_step()?;
+        assert_eq!(rig.index(0)?, (0, vec![], all));
+        let owners = rig.backend.owners()?;
+        let ids = owners.iter().map(|owner| owner.id.as_str()).collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), owners.len());
+        for id in ["ling33.r0.kda.state", "ling33.r0.kda.conv", "ling33.r0.csa.tails", "ling33.cache.0.kv", "ling33.cache.0.index",
+            "ling33.cache.0.index_pages", "ling33.cache.0.index_pages.upload", "ling33.scratch.0"] {
+            assert!(ids.contains(id), "no {id} among {ids:?}");
+        }
+
+        let mut request = rig.request(0, 600)?;
+        rig.prefill(&mut request, &text(10))?;
+        rig.backend.host().taps = Some(Box::new(NoTaps));
+        rig.step(&mut request, &text(60), true)?;
+        assert_eq!(rig.index(0)?, (70, vec![0], all - 1));
+        // The request is cancelled before anyone accepts.
+        rig.backend.accept(&mut [], true)?;
+        rig.backend.cancel(&request)?;
+        assert_eq!(rig.index(0)?, (10, vec![0], all - 1));
+        rig.prefill(&mut request, &text(240))?;
+
+        // Another sequence goes on at row 300, with the pages of its 75 blocks, in the order of its blocks on the card.
+        let mut other = rig.request(1, 400)?;
+        rig.backend.pool.borrow_mut().restore(1, 300)?;
+        other.len = 300;
+        assert_eq!(rig.index(1)?, (300, vec![1, 2], all - 3));
+        rig.step(&mut other, &[9], false)?;
+        assert_eq!(rig.rows(0, 1)?.pool_lengths, [75]);
+        assert_eq!(rig.table::<i32>(0, Buf::PoolTable, 2)?, [1, 2]);
+        assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 3)?, [0, 0, 1]);
+        rig.accept(&mut other, 300, &[9], Some(1), false, false)?;
+
+        // No page is left for the rows of the first sequence: its step is refused, nothing has changed, and the engine goes on.
+        rig.backend.pool.borrow_mut().restore(2, CONTEXT)?;
+        rig.backend.pool.borrow_mut().restore(3, (all - 3 - CONTEXT / 256) * 256)?;
+        assert_eq!(rig.index(3)?.2, 0);
+        assert!(rig.step(&mut request, &text(12), true).unwrap_err().to_string().contains("index pool has 0 pages"));
+        assert_eq!((rig.index(0)?, rig.index(1)?.0), ((250, vec![0], 0), 301));
+        rig.backend.require_live()?;
+        rig.step(&mut request, &[4], true)?;
+
+        // A new request in the slot starts without a page.
+        let pages = rig.pages.alloc(1).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let fresh = rig.backend.placement(pages, 1);
+        assert_eq!((fresh.len, rig.index(1)?), (0, (0, vec![], 2)));
+        Ok(())
+    })
+}
+
+/// A deployment without snapshots opens a cache over the engine's record pages that keeps nothing.
+#[test]
+fn the_engine_opens_a_cache_that_keeps_nothing() -> Result<()> {
+    on_fixture(1, |mut rig| {
+        use scheduler::Backend as _;
+        let (family, cache) = rig.backend.prefix_cache(&served(), SLOTS)?;
+        let layout = &rig.backend.engine.gpus[0].cache.layout;
+        assert_eq!((cache.enabled(), cache.pool().capacity(), family.layout().page_bytes), (false, PAGES, 2 * layout.page_bytes));
+        assert!(rig.backend.owners()?.iter().all(|owner| !owner.id.contains("mark")));
+        let asked = PrefixArgs { prefix_cache_entries: 4, ..served() };
+        assert!(rig.backend.prefix_cache(&asked, SLOTS).err().is_some_and(|error| error.to_string().contains("keeps no prefix snapshots yet")));
+        rig.backend.sizes.marks = 2;
+        assert!(rig.backend.prefix_cache(&served(), SLOTS).err().is_some_and(|error| error.to_string().contains("its plan has 2 on the cards")));
+        Ok(())
+    })
+}
