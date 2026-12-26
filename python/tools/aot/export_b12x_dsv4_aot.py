@@ -4948,8 +4948,8 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-a8-decode-families",
                         help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf,glm54)")
     parser.add_argument("--fitq-dense-codes",
-                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f, glmf and ling33 get: "
-                             "fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
+                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f, glmf, glm54 and ling33 get: "
+                             "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")

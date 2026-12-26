@@ -121,3 +121,70 @@ fn a_missing_int8_program_is_refused_by_tensor() {
     assert!(error.contains("EXL3_PREFILL=core:exact"), "{error}");
     package.resolve(1, EXACT, &programs).unwrap();
 }
+
+#[test]
+fn stock_2bpw_sub2_dense_codes_resolve_stack_and_hint_when_missing() {
+    // Exercises the sub-2-bit rot_out=128 dense-core width assignments from the stock `fitq v2.0.1`
+    // GLM-5.4 2.00 bpw width_map (#1411, #37900): L1/3/5 q_b_proj and L2 o_proj in fq1p5,
+    // L0/L2 q_b_proj promoted to BF16 exact, dense gate/up in fq1p5 (stacked), plus fq0p5..fq1p75.
+    // Note: stock `--head fq6 --vision fq6` (`rot_out=1`, awaiting `#1405` engine wiring) and TP2
+    // BF16 `shared_experts.down_proj` under `--protect auto` are separate gaps outside this fixture.
+    let dir = tempfile::tempdir().unwrap();
+    let keep = |name: &str| {
+        name.ends_with("layers.0.self_attn.q_b_proj.weight")
+            || name.ends_with("layers.2.self_attn.q_b_proj.weight")
+            || name.ends_with("self_attn.q_a_proj.weight")
+    };
+    let select = |name: &str| match name {
+        n if n.ends_with("layers.1.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.3.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.5.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.2.self_attn.o_proj.weight")
+            || n.ends_with("layers.0.mlp.gate_proj.weight")
+            || n.ends_with("layers.0.mlp.up_proj.weight") => "fq1p5",
+        n if n.ends_with("layers.4.self_attn.q_b_proj.weight") => "fq0p5",
+        n if n.ends_with("layers.6.self_attn.q_b_proj.weight") => "fq0p75",
+        n if n.ends_with("layers.7.self_attn.q_b_proj.weight") => "fq1",
+        n if n.ends_with("layers.8.self_attn.q_b_proj.weight") => "fq1p25",
+        n if n.ends_with("layers.9.self_attn.q_b_proj.weight") => "fq1p75",
+        n if n.ends_with("layers.1.mlp.gate_proj.weight") => "fq2",
+        n if n.ends_with("layers.1.mlp.up_proj.weight") => "fq2p5",
+        _ => "fq6",
+    };
+    testing::write_coded(dir.path(), keep, select);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let pkg = Package { catalog: Catalog::open(&view).unwrap(), view, _dir: dir };
+
+    // Default fq6/plain8 PROGRAMS.json refuses and hints every missing extra code cleanly.
+    let default_programs = testing::dense_programs();
+    let err = pkg.resolve(1, INT8, &default_programs).unwrap_err().to_string();
+    assert!(
+        err.contains("CUTEAFD_FITQ_DENSE_CODES=\"fq0p5;fq0p75;fq1;fq1p25;fq1p5;fq1p75;fq2;fq2p5\""),
+        "{err}"
+    );
+
+    // With all extra dense codes installed, both 1-GPU and 2-GPU INT8 and EXACT resolve cleanly.
+    let extra = ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5"];
+    let programs = testing::dense_programs_with(&extra);
+    for gpus in [1, 2] {
+        let int8 = pkg.resolve(gpus, INT8, &programs).unwrap();
+        // Layer 0 gate/up share fq1p5 -> stacked; layer 1 gate/up differ (fq2 vs fq2p5) -> unstacked.
+        let l0_gate = "model.language_model.layers.0.mlp.gate_proj";
+        let l1_gate = "model.language_model.layers.1.mlp.gate_proj";
+        assert_eq!(int8.cards[0].stacks[l0_gate].codebook(), "fitq_fq1p5");
+        assert!(!int8.cards[0].stacks.contains_key(l1_gate));
+        assert_eq!(int8.cards[0].stacks.len(), 77);
+        for book in ["fitq_fq0p5", "fitq_fq0p75", "fitq_fq1", "fitq_fq1p25", "fitq_fq1p5", "fitq_fq1p75"] {
+            assert!(int8.programs.iter().any(|p| p.contains(book) && p.ends_with("_a8")), "missing A8 prefill for {book}");
+            assert!(int8.programs.iter().any(|p| p.contains(book) && p.ends_with("_a8_decode_live")), "missing live A8 decode for {book}");
+        }
+        assert!(int8.programs.iter().any(|p| p.contains("gate_up") && p.contains("fitq_fq1p5") && p.ends_with("_a8_decode_live")));
+        // Exact packed tile + scale payload bytes for fq1p5 L1 q_b_proj ([16384/gpus, 2048], 48 B/tile).
+        let qb = int8.cards[0].staging.iter().find(|s| s.stem == "model.language_model.layers.1.self_attn.q_b_proj").unwrap();
+        let n = 16_384 / gpus;
+        assert_eq!(qb.payload_bytes, n * 2048 / 256 * 48 + 4 * n);
+        let exact = pkg.resolve(gpus, EXACT, &programs).unwrap();
+        assert!(exact.cards[0].stacks.is_empty());
+        assert!(!exact.programs.iter().any(|p| p.contains("_a8")));
+    }
+}

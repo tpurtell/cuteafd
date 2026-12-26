@@ -105,8 +105,9 @@ stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`;
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
 runtime, `EXL3_DECODE=auto` stays at 16 bits until hardware qualification. See
 [FITQ INT8 decode](../options.md#fitq-int8-decode) for row and topology limits.
-Core, head and drafter matrices may also be `fq4`, `fq4p5`, `fq5` or `fq5p5`, each in its own code, on a build with
-[`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes).
+Core, head and drafter matrices may also be `fq0p5` through `fq5p5`, each in its own code, on a build with
+[`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes) (`fq0p5` through `fq1p75` are CPU-tested so far;
+`fq0p5` through `fq3p5` are not decoded by the host BF16 head path).
 
 ## FITQp K4 fidelity
 

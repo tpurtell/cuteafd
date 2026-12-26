@@ -1028,6 +1028,12 @@ fn thresholds_from_specs(
 fn tile_bytes(bits: usize) -> Option<usize> {
     match bits {
         3 | 4 | 5 | 6 | 8 => Some(32 * bits),
+        20050 => Some(16),
+        20075 => Some(24),
+        20100 => Some(32),
+        20125 => Some(40),
+        20150 => Some(48),
+        20175 => Some(56),
         2020 => Some(64),
         10325 => Some(80),
         2030 => Some(96),
@@ -1040,7 +1046,10 @@ fn tile_bytes(bits: usize) -> Option<usize> {
 }
 
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
-    matches!((codebook, bits), ("fitq_fq2", 2020) | ("fitq_q3k2p5", 10325)
+    matches!((codebook, bits),
+        ("fitq_fq0p5", 20050) | ("fitq_fq0p75", 20075) | ("fitq_fq1", 20100)
+        | ("fitq_fq1p25", 20125) | ("fitq_fq1p5", 20150) | ("fitq_fq1p75", 20175)
+        | ("fitq_fq2", 2020) | ("fitq_q3k2p5", 10325)
         | ("fitq_fq3", 2030) | ("fitq_q2k3p5", 10235)
         | ("fitq_t4", 4) | ("fitq_q3k4p5", 10345) | ("fitq_q3k5", 1035)
         | ("fitq_q3k5p5", 10355) | ("fitq_q4k6", 6) | ("fitq_plain8", 8))
@@ -2317,7 +2326,9 @@ mod tests {
     }
     #[test]
     fn fitq_programs_require_their_row_scales_after_the_tiles() {
-        for (codebook, bits) in [("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
+        for (codebook, bits) in [("fitq_fq0p5", 20050), ("fitq_fq0p75", 20075), ("fitq_fq1", 20100),
+            ("fitq_fq1p25", 20125), ("fitq_fq1p5", 20150), ("fitq_fq1p75", 20175),
+            ("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
             ("fitq_q2k3p5", 10235), ("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
             ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
@@ -2352,7 +2363,9 @@ mod tests {
 
     #[test]
     fn input_k_order_enforces_fitq2_for_fitq_and_natural_for_non_fitq() {
-        for (codebook, bits) in [("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
+        for (codebook, bits) in [("fitq_fq0p5", 20050), ("fitq_fq0p75", 20075), ("fitq_fq1", 20100),
+            ("fitq_fq1p25", 20125), ("fitq_fq1p5", 20150), ("fitq_fq1p75", 20175),
+            ("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
             ("fitq_q2k3p5", 10235), ("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
             ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
@@ -5730,12 +5743,18 @@ mod bits_tests {
         }
         // Each stream has its own marker and exact physical width.
         for (book, bits, bytes) in [
+            ("fitq_fq0p5", 20050, 16), ("fitq_fq0p75", 20075, 24), ("fitq_fq1", 20100, 32),
+            ("fitq_fq1p25", 20125, 40), ("fitq_fq1p5", 20150, 48), ("fitq_fq1p75", 20175, 56),
             ("fitq_fq2", 2020, 64), ("fitq_q3k2p5", 10325, 80), ("fitq_fq3", 2030, 96), ("fitq_q2k3p5", 10235, 112),
             ("fitq_q3k4p5", 10345, 144), ("fitq_q3k5", 1035, 160), ("fitq_q3k5p5", 10355, 176)] {
             assert_eq!(tile_bytes(bits), Some(bytes));
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), book, "p")).is_ok());
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err());
+            assert!(A8StackKey::new(6144, vec![12288, 12288], bits, book).is_some(), "{book}");
         }
+        assert!(DenseTrellisPolicy::parse(&entry(Some(20175), "fitq_fq1p5", "p")).is_err());
+        assert!(DenseTrellisPolicy::parse(&entry(Some(6), "fitq_fq1p5", "p")).is_err());
+        assert!(A8StackKey::new(6144, vec![12288, 12288], 20175, "fitq_fq1p5").is_none());
         assert!(DenseTrellisPolicy::parse(&entry(Some(6), "fitq_t6", "p")).is_err());
         assert!(DenseTrellisPolicy::parse(&entry(Some(3), "fitq_t4", "p")).is_err());
         assert!(DenseTrellisPolicy::parse(&entry(Some(5), "fitq_q4k6", "p")).is_err());
@@ -5786,7 +5805,11 @@ mod a8_tests {
 
     #[test]
     fn policy_names_a8_only_for_fitq_codebooks_and_prefixes_it() {
-        for (book, bits) in [("fitq_q4k6", 6), ("fitq_plain8", 8)] {
+        for (book, bits) in [
+            ("fitq_fq0p5", 20050), ("fitq_fq0p75", 20075), ("fitq_fq1", 20100),
+            ("fitq_fq1p25", 20125), ("fitq_fq1p5", 20150), ("fitq_fq1p75", 20175),
+            ("fitq_q4k6", 6), ("fitq_plain8", 8),
+        ] {
             for side in [1, 2] {
                 let family = json!({"abi_version": 1, "row_policies": [row(book, bits, side, true)]});
                 let p = DenseTrellisPolicy::from_geometry_metadata(&family, 4096, 1024, side, bits, book).unwrap();

@@ -723,7 +723,10 @@ mod tests {
         let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
         let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
         assert!(DenseRank::mtp(&baseline, order).is_err());
-        for code in ["fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16"] {
+        for code in [
+            "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+            "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16",
+        ] {
             generate_mtp_checkpoint(dir.path(), code)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
@@ -733,12 +736,7 @@ mod tests {
                 plan_routed_staging(&view, 1, 0, false, false, order)?.len(),
                 2
             );
-            let plan = DenseRank::mtp(&view, order);
-            if code == "fq1p75" {
-                assert!(plan.err().unwrap().to_string().contains("eh_proj"));
-                continue;
-            }
-            let plan = plan?;
+            let plan = DenseRank::mtp(&view, order)?;
             let bank = plan.mtp_routed().unwrap();
             assert_eq!(bank.projections.len(), 6);
             assert_eq!(bank.tiers.len(), 2);

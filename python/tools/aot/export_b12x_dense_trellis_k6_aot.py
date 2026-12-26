@@ -595,11 +595,16 @@ FITQ_DENSE_FAMILIES = ("glmf", "glm54", "qwen4moe", "nemochonk", "glimmer", "lin
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
-FITQ_EXTRA_CODES = {"fq2": ("fitq_fq2", 2020), "fq2p5": ("fitq_q3k2p5", 10325),
-                    "fq3": ("fitq_fq3", 2030), "fq3p5": ("fitq_q2k3p5", 10235),
-                    "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
-                    "fq5p5": ("fitq_q3k5p5", 10355)}
-FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "ling33")
+FITQ_EXTRA_CODES = {
+    "fq0p5": ("fitq_fq0p5", 20050), "fq0p75": ("fitq_fq0p75", 20075),
+    "fq1": ("fitq_fq1", 20100), "fq1p25": ("fitq_fq1p25", 20125),
+    "fq1p5": ("fitq_fq1p5", 20150), "fq1p75": ("fitq_fq1p75", 20175),
+    "fq2": ("fitq_fq2", 2020), "fq2p5": ("fitq_q3k2p5", 10325),
+    "fq3": ("fitq_fq3", 2030), "fq3p5": ("fitq_q2k3p5", 10235),
+    "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
+    "fq5p5": ("fitq_q3k5p5", 10355),
+}
+FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "glm54", "ling33")
 
 
 def shared_codebooks(families):

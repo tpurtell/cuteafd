@@ -115,6 +115,11 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
     write_as(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, keep, edit);
 }
 
+/// [`write_with`], with each encoded core matrix assigned the code returned by `core_code` (sparse extents, no bytes).
+pub fn write_coded(dir: &Path, keep: impl Fn(&str) -> bool, core_code: impl Fn(&str) -> &'static str) {
+    write_package_inner(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, keep, expert_code, &[], false, core_code, |_| {});
+}
+
 /// [`write_with`], with the tensors of another configuration. `config.json` stays the official one, and only [`open`]
 /// accepts such a package.
 pub fn write_as(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Value)) {
@@ -183,6 +188,11 @@ pub fn decode_core(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool)
 
 fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str,
     live: &[usize], core: Option<fn(&str) -> &'static str>, edit: impl Fn(&mut Value)) {
+    write_package_inner(cfg, dir, keep, code, live, core.is_some(), |name| core.map_or("fq6", |select| select(name)), edit);
+}
+
+fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str,
+    live: &[usize], fill_core: bool, core_code: impl Fn(&str) -> &'static str, edit: impl Fn(&mut Value)) {
     let config = config();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     let mut signs = BTreeSet::new();
@@ -196,19 +206,19 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
             _ => (-1, "core"),
         };
         let filled = |expert: Option<usize>| layer >= 0 && live.contains(&(layer as usize)) && group == "experts"
-            && (core.is_some() || expert.is_none_or(|expert| live::EXPERTS.contains(&expert)));
+            && (fill_core || expert.is_none_or(|expert| live::EXPERTS.contains(&expert)));
         let mut linear = |code| {
             let [n, k] = shape[..] else { unreachable!("{name}") };
             let sign = if layer < 0 { format!("head.in.{group}.k{k}") } else { format!("L{layer}.in.{group}.k{k}") };
             if signs.insert(sign.clone()) {
                 let (record, mut parts) = signs_record(k, 128, live::sign_seed(layer.max(0) as usize, k));
-                if !(filled(None) || core.is_some() && group == "core") { parts[0].3.clear(); }
+                if !(filled(None) || fill_core && group == "core") { parts[0].3.clear(); }
                 records.push((sign.clone(), layer, (record, parts)));
             }
             match tensor.role {
                 Role::Expert { layer, expert, operand } if filled(Some(expert)) =>
                     linear_record(code, [n, k], [128, 128], &sign, live::seed(layer, expert, operand)),
-                Role::Layer { .. } if core.is_some() => {
+                Role::Layer { .. } if fill_core => {
                     let (record, mut parts) = linear_record(code, [n, k], [128, 128], &sign, core_seed(&name));
                     let scales = parts.iter_mut().find(|part| part.0 == "s_row").unwrap();
                     scales.3 = scales.3.chunks_exact(4).flat_map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * core_scale(k)).to_le_bytes()).collect();
@@ -225,7 +235,7 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
                 vec![// A scale of 0 is refused.
                     PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
-            (Forms::Expert | Forms::Core, _) => linear(core.map_or("fq6", |select| select(&name))),
+            (Forms::Expert | Forms::Core, _) => linear(core_code(&name)),
         };
         records.push((name, layer, record));
     }
@@ -240,8 +250,15 @@ fn write_package_with(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> bo
 /// `plain8`, each in 16 bits, as INT8 prefill and as INT8 decode, `gate` and `up` also stacked, and the BF16 programs.
 pub fn dense_programs() -> Value { dense_programs_of(&GlmLoopConfig::from_hf(&config()).unwrap()) }
 
+/// [`dense_programs`] with extra opt-in FITQ dense codes (`fq0p5`..`fq5p5`) added alongside `fq6` and `plain8`.
+pub fn dense_programs_with(extra: &[&str]) -> Value {
+    dense_programs_of_with(&GlmLoopConfig::from_hf(&config()).unwrap(), extra)
+}
+
 /// [`dense_programs`] for the matrices of another configuration.
-pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value {
+pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value { dense_programs_of_with(cfg, &[]) }
+
+pub fn dense_programs_of_with(cfg: &GlmLoopConfig, extra: &[&str]) -> Value {
     use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, fitq_a8_scratch_bytes,
         FITQ_A8_DECODE_MAX_ROWS};
     use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::AttentionPlacement};
@@ -289,7 +306,13 @@ pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value {
     }
     let dense = |name: &str| format!("dense_trellis_k6_{name}");
     let (mut policies, mut records) = (Vec::new(), Vec::new());
-    for (book, bits, suffix) in [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")] {
+    let extra_codes: Vec<_> = extra.iter().map(|code| {
+        let marker = cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER
+            .iter().find(|(name, _)| name == code).unwrap().1;
+        let bits = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
+        (cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::FitqF32.native_name(marker), bits, "")
+    }).collect();
+    for (book, bits, suffix) in [("fitq_q4k6", 6, ""), ("fitq_plain8", 8, "_k8")].into_iter().chain(extra_codes) {
         let int8 = |k: usize, n: usize, rows: usize| json!({"input_features":k,"output_features":n,"codebook":book,
             "max_rows":rows,"exact_row_cap":rows,"activation_precision":"int8_k128"});
         let with = |mut geometry: Value, more: Value| {

@@ -893,7 +893,8 @@ mod tests {
     use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextConfig,
         serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
     use cuteafd_loader_io::formats::{dense_trellis::{LoadedDenseTrellis, NativeTrellisShard, TrellisSide},
-        exl3_storage::{Exl3Codebook, FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5,
+        exl3_storage::{Exl3Codebook, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5,
+            FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5,
             FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6}};
     use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, placement::*};
     use serde_json::json;
@@ -922,7 +923,8 @@ mod tests {
         use cuteafd_loader_glm5_flash::families::glm5_flash::{core::CoreInventory,core_admission::fixture::package};
         use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision,Policy};
         const ROWS: usize = 128;
-        const CODES: [usize; 9] = [FITQ_Q4K6, FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5,
+        const CODES: [usize; 15] = [FITQ_Q4K6, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
+            FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5,
             4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5];
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
