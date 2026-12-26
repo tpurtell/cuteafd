@@ -44,7 +44,26 @@ fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Resu
     Ok(shape.map(|n| n as u32))
 }
 
+impl VideoPolicy {
+    /// Bound the retained THWC output independently of the original decoder
+    /// frame. 3.3 has 128 cells of 32x32 at minimum. Rounding each edge up
+    /// after a minimum resize costs at most 256 cells: for short edge j>=2
+    /// the other is at most ceil(128/(j-1)), and for j=1 aspect <=200 gives
+    /// at most 160. The total-pixel arm is smaller (2*33,554,432 pixels).
+    pub fn video_limits(self) -> MediaLimits {
+        let mut limits = MediaLimits::default();
+        if self == VideoPolicy::Flash33 {
+            limits.decoded_bytes = self.max_frames() * 256 * 32 * 32 * 3;
+        }
+        limits
+    }
+}
+
 impl super::StillProcessor {
+    pub fn video_limits(&self) -> MediaLimits {
+        self.policy.video_limits()
+    }
+
     /// Use the sampling and resize policy of this exact checkpoint.
     pub fn decode_video(
         &self,
@@ -52,7 +71,13 @@ impl super::StillProcessor {
         limits: &MediaLimits,
         deadline: Instant,
     ) -> Result<SampledClip> {
-        SampledClip::decode_for(self.policy, bytes, limits, deadline)
+        SampledClip::decode_bounded(
+            self.policy,
+            bytes,
+            limits,
+            deadline,
+            self.preparer.config().max_image_tokens,
+        )
     }
 }
 
@@ -69,7 +94,30 @@ impl SampledClip {
         limits: &MediaLimits,
         deadline: Instant,
     ) -> Result<Self> {
-        let reader = VideoReader::open(bytes, limits, deadline)?;
+        Self::decode_bounded(
+            policy,
+            bytes,
+            limits,
+            deadline,
+            cuteafd_loader_ling3::families::ling3::vision::MAX_MERGED_ROWS,
+        )
+    }
+
+    fn decode_bounded(
+        policy: VideoPolicy,
+        bytes: Vec<u8>,
+        limits: &MediaLimits,
+        deadline: Instant,
+        rows: usize,
+    ) -> Result<Self> {
+        // A larger sampled sequence does not allow larger individual input frames.
+        let mut source = limits.clone();
+        if policy == VideoPolicy::Flash33 {
+            source.decoded_bytes = source
+                .decoded_bytes
+                .min(MediaLimits::default().decoded_bytes);
+        }
+        let reader = VideoReader::open(bytes, &source, deadline)?;
         let sample = VideoSampling::sample(
             policy,
             reader.frames(),
@@ -77,13 +125,18 @@ impl SampledClip {
         )?;
         let frames = sample.indices().len();
         let [w, h] = canvas(policy, reader.dimensions(), frames)?;
+        ensure!(
+            u64::from(w / 32) * u64::from(h / 32) <= rows as u64,
+            "Ling video grid exceeds admitted tower rows"
+        );
         let extent = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(frames * 3))
             .filter(|&n| n <= limits.decoded_bytes)
             .context("Ling clip exceeds decode budget")?;
         let rgb = reader.decode(sample.indices(), |next| {
-            let mut rgb = Vec::with_capacity(extent);
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(extent)?;
             for _ in sample.indices() {
                 let frame = next()?;
                 rgb.extend_from_slice(&resize_video_cubic(&frame, w, h)?.data);
@@ -172,6 +225,12 @@ mod tests {
         assert_eq!(sample.indices()[511], 8999);
         assert_eq!(canvas(p, [1920, 1080], 512)?, [480, 256]);
         assert_eq!(canvas(p, [320, 180], 512)?, [512, 288]);
+        assert_eq!(canvas(p, [127, 1], 512)?, [4096, 64]);
+        assert_eq!(p.video_limits().decoded_bytes, 512 * 4096 * 64 * 3);
+        assert_eq!(
+            VideoPolicy::Flash32.video_limits().decoded_bytes,
+            MediaLimits::default().decoded_bytes
+        );
         assert_eq!(VideoSampling::new(9000, 30.)?.indices().len(), 32);
         Ok(())
     }
