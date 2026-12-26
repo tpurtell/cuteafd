@@ -1940,7 +1940,7 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
             assert lib.cuteafd_tts_get_ledger(sess.owner, ctypes.byref(ledger)) == 0
             return ledger.utterances, ledger.frames_generated
 
-        for minimum, limit in ((16, 16), (33, 33), (113, 113), (400, 400), (17, 400)):
+        for minimum, limit in ((16, 16), (32, 32), (33, 33), (113, 113), (400, 400), (17, 400)):
             samp.min_new_tokens, samp.max_frames = minimum, limit
             samples = limit * TTS_SAMPLES_PER_FRAME
             pcm = np.empty(samples, dtype=np.int16)
@@ -1958,6 +1958,25 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
             valid = length * TTS_SAMPLES_PER_FRAME
             arrays = (codes[:length], waveform[:valid], pcm[:valid])
             expected = [a.tobytes() for a in arrays]
+            if limit == 32:
+                # The callback ABI requires PCM16. Plain F32-only synthesis
+                # remains valid and must produce exactly the same waveform.
+                out_struct.out_pcm_i16 = None
+                calls = []
+
+                @callback
+                def unexpected(_ctx, _ptr, frames):
+                    calls.append(frames)
+                    return 0
+
+                before = counts()
+                assert grouped(*args, unexpected, None) != 0
+                assert not calls and counts() == before
+                waveform.view(np.uint8).fill(0xA5)
+                assert lib.cuteafd_tts_synthesize_piece(*args) == 0
+                assert waveform.tobytes() == expected[1]
+                out_struct.out_pcm_i16 = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
+
             # Eight-frame turns must be interleaved with completed tiles.
             # The last tile always comes back in the ordinary piece result.
             schedule = []
@@ -1969,14 +1988,17 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
             prefix = ((length - 1) // 16) * 16 * TTS_SAMPLES_PER_FRAME
             # Cancel before audio, at first delivery and after resumption. Each
             # subsequent call must be independent of all prior decoder history.
-            for stop_at in ((1, 3, 6, None) if length == 33 else (None,)):
+            # Also cancel on delivery and just before the final full tile
+            # for an exact two-tile piece, then reuse the same owner.
+            stops = {32: (3, len(schedule)), 33: (1, 3, 6)}
+            for stop_at in (*stops.get(limit, ()), None):
                 events = []
                 tiles = []
 
                 @callback
                 def resume(_ctx, ptr, frames):
-                    events.append(frames)
-                    if frames:
+                    events.append((frames, bool(ptr)))
+                    if frames and ptr:
                         tiles.append(ctypes.string_at(ptr, frames * TTS_SAMPLES_PER_FRAME * 2))
                     return int(len(events) != stop_at)
 
@@ -1985,7 +2007,9 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
                 pieces, frames = counts()
                 assert grouped(*args, resume, None) == 0
                 assert counts() == ((pieces, frames) if stop_at else (pieces + 1, frames + length))
-                assert events == schedule[:stop_at]
+                assert events == [(n, n > 0) for n in schedule[:stop_at]]
+                delivered = sum(schedule[:stop_at]) * TTS_SAMPLES_PER_FRAME * 2
+                assert b"".join(tiles) == expected[2][:delivered]
                 if stop_at:
                     assert not out_struct.out_num_frames and not out_struct.out_hit_max_frames
                 else:

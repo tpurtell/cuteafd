@@ -2387,8 +2387,13 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
                                                   const cuteafd_tts_sampling_params* sampling,
                                                   cuteafd_tts_piece_output* output,
                                                   cuteafd_tts_checkpoint checkpoint, void* ctx) {
-  if (checkpoint && (!output || !output->out_pcm_i16)) return cudaErrorInvalidValue;
   if (!owner || !input || !sampling || !output) return cudaErrorInvalidValue;
+  // Hold the validated destinations across callbacks. Only a grouped caller
+  // receiving tile pointers needs PCM16. Plain synthesis can be F32-only.
+  auto* const pcm_i16 = output->out_pcm_i16;
+  auto* const pcm_f32 = output->out_pcm_f32;
+  auto* const codes = output->out_codes;
+  if (checkpoint && !pcm_i16) return cudaErrorInvalidValue;
   auto* o = static_cast<TtsOwner*>(owner);
   if (o->faulted || !o->weights_committed) return cudaErrorInvalidValue;
   if (sampling->max_frames == 0 || sampling->max_frames > o->spec.max_decode_frames) {
@@ -2408,7 +2413,7 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
       static_cast<uint64_t>(o->spec.max_talker_positions)) {
     return cudaErrorInvalidValue;
   }
-  if ((output->out_pcm_i16 || output->out_pcm_f32) &&
+  if ((pcm_i16 || pcm_f32) &&
       output->max_samples < uint64_t(sampling->max_frames) * CUTEAFD_TTS_SAMPLES_PER_FRAME) {
     return cudaErrorInvalidValue;
   }
@@ -2565,19 +2570,19 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
     if (checkpoint && num_frames % ckpt_stride == 0 && h_c0 != input->codec_eos_id) {
       if (!checkpoint(ctx, nullptr, 0)) return 0;
       if (num_frames - decoded == kTileFrames) {
-        e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16,
+        e = run_decoder_f32(o, num_frames, pcm_f32, pcm_i16,
                             decoded, sampling->max_frames);
         if (e) return drain_stream(o, e);
-        const auto* pcm = output->out_pcm_i16 + decoded * CUTEAFD_TTS_SAMPLES_PER_FRAME;
+        const auto* pcm = pcm_i16 + decoded * CUTEAFD_TTS_SAMPLES_PER_FRAME;
         if (!checkpoint(ctx, pcm, kTileFrames)) return 0;
         decoded = num_frames;
       }
     }
   }
 
-  if (output->out_codes && num_frames > 0) {
+  if (codes && num_frames > 0) {
     e = static_cast<int32_t>(cudaMemcpyAsync(
-        output->out_codes, o->t_all_codes,
+        codes, o->t_all_codes,
         size_t(num_frames) * CUTEAFD_TTS_NUM_CODE_GROUPS * sizeof(int32_t),
         cudaMemcpyDeviceToHost, o->stream));
     e = drain_stream(o, e);
@@ -2585,14 +2590,14 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
   }
 
   // 4. Decode codes -> explicit-F32 12Hz waveform
-  if (num_frames > 0 && (output->out_pcm_f32 || output->out_pcm_i16)) {
+  if (num_frames > 0 && (pcm_f32 || pcm_i16)) {
     // The max-frame path exits with the last codes copy still queued.
     if (checkpoint) {
       if (hit_max && (e = drain_stream(o, 0))) return e;
       if (!checkpoint(ctx, nullptr, 0)) return 0;
     }
     // A single tile has never emitted a prefix. Keep its original shape.
-    e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16,
+    e = run_decoder_f32(o, num_frames, pcm_f32, pcm_i16,
                         decoded, num_frames <= kTileFrames ? num_frames : sampling->max_frames);
     if (e) return drain_stream(o, e);
   }

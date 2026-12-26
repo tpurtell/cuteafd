@@ -180,7 +180,7 @@ typedef struct cuteafd_tts_piece_input {
 } cuteafd_tts_piece_input;
 
 typedef struct cuteafd_tts_piece_output {
-  int16_t* out_pcm_i16;          /* optional host buffer of >= max_frames * 1920 samples */
+  int16_t* out_pcm_i16;          /* >= max_frames * 1920 samples, required with checkpoint */
   float* out_pcm_f32;            /* optional host buffer of >= max_frames * 1920 samples */
   uint64_t max_samples;
   int32_t* out_codes;            /* optional host buffer of >= max_frames * 16 int32s */
@@ -245,7 +245,8 @@ int32_t cuteafd_tts_synthesize_piece(void* owner,
 
 /* Synchronous checkpoints after stream drain. During generation pcm is null
  * at a frame-group boundary or points to a completed non-final waveform
- * tile before the next group starts. Do not reenter the owner.
+ * tile before the next group starts. A non-null checkpoint requires
+ * out_pcm_i16. Keep buffers valid through return and do not reenter the owner.
  * Return zero to stop immediately without further CUDA calls (success with
  * zero output frames). The final tile remains in the full piece output. */
 typedef int32_t (*cuteafd_tts_checkpoint)(void* ctx, const int16_t* pcm, uint32_t frames);
