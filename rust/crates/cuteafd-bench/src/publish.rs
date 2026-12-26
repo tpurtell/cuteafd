@@ -2017,6 +2017,9 @@ mod tests {
             "glm53-flash-fitqp-k4-mc-min", "glm53-flash-fitqp-k4-mc-max",
             "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
             "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
+            "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-k6-max",
+            "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
+            "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max",
         ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
@@ -2041,7 +2044,10 @@ mod tests {
             "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max",
             "glm53-flash-fitqp-k4-mc-min", "glm53-flash-fitqp-k4-mc-max",
             "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
-            "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max"]));
+            "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
+            "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-k6-max",
+            "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
+            "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

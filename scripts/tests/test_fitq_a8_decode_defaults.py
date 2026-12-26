@@ -427,7 +427,7 @@ FITQ_CONFIGS = sorted(path.stem for path in (ROOT / "examples/configs").glob("*f
 
 def test_every_fitq_config_says_so_in_its_name():
     named = {path.stem for path in (ROOT / "examples/configs").glob("*.config") if "fitq" in path.read_text().lower()}
-    assert named == set(FITQ_CONFIGS) and {name.split("-")[0] for name in named} >= {"hy4", "muse", "qwen4"}
+    assert named == set(FITQ_CONFIGS) and {name.split("-")[0] for name in named} >= {"hy4.1", "muse", "qwen4"}
 
 
 @pytest.mark.parametrize("config", ["all", "nemochonk-nano-mxfp4-min", *FITQ_CONFIGS])
