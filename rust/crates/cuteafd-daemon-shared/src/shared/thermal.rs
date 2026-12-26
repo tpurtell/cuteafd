@@ -541,8 +541,9 @@ mod tests {
             Self { base: Instant::now(), offset_ms: AtomicU64::new(0), reads: AtomicUsize::new(0) }
         }
         fn now(&self) -> Instant {
-            self.reads.fetch_add(1, Ordering::AcqRel);
-            self.base + Duration::from_millis(self.offset_ms.load(Ordering::Acquire))
+            let offset_ms = self.offset_ms.load(Ordering::Acquire);
+            self.reads.fetch_add(1, Ordering::Release);
+            self.base + Duration::from_millis(offset_ms)
         }
         fn set(&self, elapsed: Duration) {
             self.offset_ms.store(elapsed.as_millis() as u64, Ordering::Release);
@@ -552,6 +553,24 @@ mod tests {
             while self.reads.load(Ordering::Acquire) < expected {
                 assert!(Instant::now() < until, "timed out waiting for clock reads >= {expected}");
                 std::thread::yield_now();
+            }
+        }
+    }
+
+    fn accept_within(listener: &UnixListener, timeout: Duration, what: &str) -> UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "timed out waiting to accept {what}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("accept failed ({what}): {e}"),
             }
         }
     }
@@ -813,7 +832,7 @@ mod tests {
         let _ring = lock_ring();
         let tmp = TempSocketDir::new();
         let listener = UnixListener::bind(&tmp.socket).unwrap();
-        listener.set_nonblocking(false).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let clock = Arc::new(FakeClock::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (fb_entered_tx, fb_entered_rx) = std::sync::mpsc::channel::<usize>();
@@ -871,7 +890,7 @@ mod tests {
         };
 
         // 1. Initial connection emits only all-null GPU frames from t = 0..=11s.
-        let (mut initial_client, _) = listener.accept().unwrap();
+        let mut initial_client = accept_within(&listener, Duration::from_secs(2), "initial stream");
         clock.wait_reads(1); // stream_phase entry at t = 0s
         for sec in 1..=11 {
             clock.set(Duration::from_secs(sec));
@@ -894,7 +913,7 @@ mod tests {
         clock.set(Duration::from_secs(16));
         fb_step_tx.send(()).unwrap();
         assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let (mut null_probe_client, _) = listener.accept().unwrap();
+        let mut null_probe_client = accept_within(&listener, Duration::from_secs(2), "null recovery probe");
         null_probe_client.write_all(monitor_null_reading_line().as_bytes()).unwrap();
 
         clock.set(Duration::from_secs(17));
@@ -904,19 +923,17 @@ mod tests {
         drop(null_probe_client);
 
         // Verify retry backoff is honored (t = 19s < 17s + 5s): listener sees no early connect.
-        listener.set_nonblocking(true).unwrap();
         clock.set(Duration::from_secs(19));
         fb_step_tx.send(()).unwrap();
         assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "must honor null_retry backoff instead of thrashing the socket");
-        listener.set_nonblocking(false).unwrap();
 
         // 3. Recovery: advance to t = 22s (17s + 5s), probe connects, publisher sends valid GPU frame.
         clock.set(Duration::from_secs(22));
         fb_step_tx.send(()).unwrap();
         assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let (mut recovered_client, _) = listener.accept().unwrap();
+        let mut recovered_client = accept_within(&listener, Duration::from_secs(2), "recovery stream");
         recovered_client.write_all(monitor_valid_line(54.0, 12.5, 1800.0, 42.0).as_bytes()).unwrap();
 
         let reads_before_recovery = clock.reads.load(Ordering::Acquire);
@@ -1157,7 +1174,7 @@ mod tests {
         };
 
         // 1. Stream starts healthy with [GPU-A (70C), GPU-B (65C)] at t = 1s.
-        let (mut initial_client, _) = listener.accept().unwrap();
+        let mut initial_client = accept_within(&listener, Duration::from_secs(2), "initial dual-GPU stream");
         clock.wait_reads(1); // stream_phase entry at t = 0s
         clock.set(Duration::from_secs(1));
         initial_client.write_all(dual_gpu_stream_line(Some(70.0), Some(65.0)).as_bytes()).unwrap();
@@ -1200,7 +1217,7 @@ mod tests {
         clock.set(Duration::from_secs(17));
         fb_step_tx.send(()).unwrap();
         assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let (mut partial_probe, _) = listener.accept().unwrap();
+        let mut partial_probe = accept_within(&listener, Duration::from_secs(2), "partial-null probe");
         partial_probe.write_all(dual_gpu_stream_line(None, Some(66.0)).as_bytes()).unwrap();
         clock.set(Duration::from_secs(18));
         fb_step_tx.send(()).unwrap();
@@ -1213,7 +1230,7 @@ mod tests {
         clock.set(Duration::from_secs(23));
         fb_step_tx.send(()).unwrap();
         assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let (mut recovered_client, _) = listener.accept().unwrap();
+        let mut recovered_client = accept_within(&listener, Duration::from_secs(2), "dual-GPU recovery stream");
         recovered_client.write_all(dual_gpu_stream_line(Some(72.0), Some(67.0)).as_bytes()).unwrap();
 
         let reads_before_recovery = clock.reads.load(Ordering::Acquire);
