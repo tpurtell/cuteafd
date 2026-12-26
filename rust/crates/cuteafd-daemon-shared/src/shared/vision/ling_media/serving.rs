@@ -46,14 +46,14 @@ pub fn prepare_clip(
         |index, _, _, frame| {
             first.extend_from_slice(frame);
             if index % 2 == 1 {
-                pairs.push(std::mem::take(&mut first));
+                pairs.push(preparer.retain_ling_pair(std::mem::take(&mut first))?);
             }
             Ok(())
         },
     )?;
     if !first.is_empty() {
         first.extend_from_within(..);
-        pairs.push(first);
+        pairs.push(preparer.retain_ling_pair(first)?);
     }
     let grid = ImageGrid {
         t: 1,
@@ -76,7 +76,7 @@ pub fn prepare_clip(
             key,
             grid,
             pixels,
-            rgb8: rgb.into(),
+            rgb8: rgb,
             tokens: w * h / 1024,
         }));
     }
@@ -188,4 +188,50 @@ impl EncoderClient for ClipEncoder {
             self.inner.cancel(ticket);
         }
     }
+}
+
+#[test]
+fn pair_queue_cancels_between_pairs_then_restores_at_pair_boundary() {
+    use crate::shared::vision::{local::LocalEncoder, EncoderService};
+    use cuteafd_engine::media::{
+        EmbeddingCache, ImageKey, MediaAdmission, MediaPoll, MediaSpan, MediaWaiter, RequestMedia,
+    };
+    use cuteafd_loader_io::media::ImageFamily;
+
+    let (service, reply) = EncoderService::clip_queue_for_test();
+    let config = ProcessorConfig::for_family(ImageFamily::LingStill);
+    let encoder = ClipEncoder {
+        inner: Encoder::Local(LocalEncoder::new(service, &config, 4096, 4096)),
+        lut: Some(Box::new(config.normalization_parameters())),
+        running: None,
+    };
+    let mut queue = MediaAdmission::new(EmbeddingCache::new(32768), encoder, 2);
+    queue.set_temporal_limit(256);
+    let pair = |id: u8| {
+        let rgb: Vec<u8> = (0..6144).map(|v| (v as u8).wrapping_add(id)).collect();
+        EncodeJob::image(ImageKey([id; 32]), [2, 2, 2], rgb.into(), 1, 4096)
+    };
+    let request = |id, resume| {
+        let jobs = vec![pair(1), pair(2), pair(3)];
+        let spans = jobs.iter().enumerate().map(|(start, job)| MediaSpan {
+            start, len: 1, key: job.key,
+        }).collect();
+        MediaWaiter::new(id, RequestMedia::new(spans, 4096, 3).unwrap(), jobs, resume).unwrap()
+    };
+    queue.enqueue(request(1, 0)).unwrap();
+    let finish = |id, cancelled| {
+        let (pixels, dropped) = reply(Ok((0..4096u16).collect()));
+        assert_eq!(pixels.as_slice(), pair(id).image_input().unwrap().1.as_ref());
+        assert_eq!(dropped, cancelled);
+    };
+    finish(1, false);
+    queue.progress_temporal(|_| false);
+    queue.progress_temporal(|id| *id == 1);
+    finish(2, true);
+    queue.enqueue(request(2, 2)).unwrap();
+    finish(3, false);
+    let MediaPoll::Ready(ready) = queue.poll(|_| false) else { panic!("missing restored clip") };
+    assert_eq!(*ready.job(), 2);
+    assert!(ready.media().ready(2, 3));
+    assert_eq!(queue.stats(0, 0).encodes, 3);
 }

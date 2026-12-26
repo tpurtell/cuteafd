@@ -71,7 +71,7 @@ impl VideoPolicy {
     pub fn video_limits(self) -> MediaLimits {
         let mut limits = MediaLimits::default();
         if self == VideoPolicy::Flash33 {
-            limits.decoded_bytes = self.max_frames() * 256 * 32 * 32 * 3;
+            limits.decoded_bytes = cuteafd_loader_io::media::LING33_VIDEO_RGB_BYTES;
         }
         limits
     }
@@ -149,7 +149,10 @@ impl SampledClip {
                 .decoded_bytes
                 .min(MediaLimits::default().decoded_bytes);
         }
-        let reader = VideoReader::open(bytes, &source, deadline)?;
+        let mut reader = VideoReader::open(bytes, &source, deadline)?;
+        if policy == VideoPolicy::Flash33 {
+            reader.orient_for_display()?;
+        }
         let sample = VideoSampling::sample(
             policy,
             reader.frames(),

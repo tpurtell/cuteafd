@@ -576,6 +576,7 @@ fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
     let sample = still.decode_video(bytes.clone(), &still.video_limits(), deadline)?;
     let clip = sample.clip()?;
     let [frames, h, w] = clip.frames_hw;
+    if std::env::var_os("CUTEAFD_LING_VIDEO_PORTRAIT").is_some() { ensure!(h > w); }
     ensure!(frames > 32 && frames % 2 == 1);
     let (inside, pairs) = prepare_clip(&still.preparer(), bytes, deadline)?;
     let tokenizer = cuteafd_loader_io::cached_tokenizer(&root)?;
