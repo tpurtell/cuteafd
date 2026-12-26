@@ -1,61 +1,89 @@
 use super::*;
-use crate::families::ling33::memory::row_bytes;
+use crate::families::ling33::memory::{check, spare, wanted};
 use cuteafd_loader_ling33::families::ling33::{step::StepShape, testing::official_config};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Tables the loader's plan does not have yet (#1394, second milestone). When it has them this list is empty.
-const NOT_PLANNED: [&str; 2] = ["pool_table", "pool_lengths"];
+const EXTENT: Extent = Extent { decode_rows: 128, prefill_rows: 2752, logit_rows: 128, sequences: 16, context: 1 << 20 };
 
-fn operands(schedule: &Schedule, gpu: usize) -> BTreeSet<Buf> {
-    let mut bufs = BTreeSet::new();
-    for (_, op) in schedule.ops.iter().enumerate().filter(|&(at, _)| schedule.runs_on(at, gpu)) {
-        match op {
-            Op::Program { pointers, .. } => bufs.extend(pointers.iter().map(|&(_, buf)| buf)),
-            &(Op::Project { input, output, .. } | Op::ProjectHalf { input, output, .. }) => bufs.extend([input, output]),
-            Op::ProjectStack { input, outputs, .. } => bufs.extend(outputs.iter().copied().chain([*input])),
-            &Op::Join { output, .. } => bufs.extend([Buf::Half, output]),
-            Op::SelectRoutes { .. } => bufs.extend([Buf::RouterLogits, Buf::RouteIds, Buf::RouteWeights]),
-            Op::Embed | Op::Head | Op::Tap { .. } | Op::Share => bufs.extend([Buf::Hidden, Buf::Input]),
-            Op::Hand { .. } => { bufs.insert(Buf::Delta); }
-            Op::SendExperts { .. } | Op::LandExperts { .. } => bufs.extend([Buf::Wire, Buf::Shared, Buf::Delta]),
-        }
-    }
-    bufs
+/// The loader's arenas of one GPU of the official model, with what the engine uses in each.
+fn planned(cfg: &Ling33Config, gpus: usize, gpu: usize) -> Vec<(Space, WeightArenaLayout, BTreeMap<&'static str, usize>)> {
+    let shape = StepShape { gpus, gpu, decode_rows: EXTENT.decode_rows, prefill_rows: EXTENT.prefill_rows, waves: 3, context: EXTENT.context,
+        sequences: EXTENT.sequences };
+    assert_eq!(shape.logit_rows(), EXTENT.logit_rows);
+    let layout = shape.layout(cfg).unwrap();
+    let bufs = operands(&Schedule::new(cfg, gpus, &[]), gpu, gpus);
+    std::iter::once((Space::Step, layout.step)).chain(layout.waves.into_iter().enumerate()
+        .map(|(wave, (_, arena))| (if wave == 0 { Space::Decode } else { Space::Unit }, arena)))
+        .map(|(space, arena)| (space, arena, wanted(cfg, &bufs, gpus, gpu, &EXTENT, space).unwrap())).collect()
 }
 
-/// The planner's buffers are as long as the rows that the engine puts into them.
+fn fields(arena: &WeightArenaLayout) -> Vec<(String, usize)> {
+    arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect()
+}
+
+fn refusal(arena: &WeightArenaLayout, fields: Vec<(String, usize)>, wanted: &BTreeMap<&'static str, usize>) -> String {
+    let changed = WeightArenaLayout::new(arena.id().to_owned(), fields).unwrap();
+    check(&changed, wanted, |_| false).expect_err("a plan that is not the engine's").to_string()
+}
+
+/// The plan has every buffer the engine uses with exactly its bytes, and nothing else but what is listed as spare.
 #[test]
-fn the_planned_buffers_hold_what_the_launches_use() {
+fn the_plan_and_the_engine_agree_on_every_buffer() {
+    let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+    let mut left_alone = BTreeSet::new();
+    for (gpus, gpu) in [(1, 0), (2, 0), (2, 1)] {
+        for (space, arena, wanted) in planned(&cfg, gpus, gpu) {
+            check(&arena, &wanted, |name| spare(name, gpus, gpu, space)).unwrap();
+            left_alone.extend(arena.views().iter().filter(|(name, _)| !wanted.contains_key(name.as_str()))
+                .map(|(name, _)| (name.clone(), gpus, gpu, space == Space::Unit)));
+        }
+    }
+    // When the loader drops one of these, it goes from `spare` too.
+    let name = |name: &str, gpus, gpu, unit| (name.to_owned(), gpus, gpu, unit);
+    assert_eq!(left_alone, BTreeSet::from([name("half", 1, 0, false), name("ids", 2, 1, false), name("ids", 2, 1, true),
+        name("select", 2, 1, false), name("select", 2, 1, true), name("step_header", 1, 0, true), name("step_header", 2, 0, true),
+        name("step_header", 2, 1, true)]));
+}
+
+/// The MLP's gate under the name of the KDA layer's is the larger buffer: it would be bound without an error.
+#[test]
+fn a_buffer_under_the_name_of_another_is_refused_by_name() {
     let cfg = Ling33Config::from_hf(&official_config()).unwrap();
     for (gpus, gpu) in [(1, 0), (2, 0), (2, 1)] {
-        let shape = StepShape { gpus, gpu, decode_rows: 128, prefill_rows: 2752, waves: 3, context: 1 << 20, sequences: 16 };
-        let layout = shape.layout(&cfg).unwrap();
-        let bufs = operands(&Schedule::new(&cfg, gpus, &[]), gpu);
-        for (n, (_, wave)) in layout.waves.iter().enumerate() {
-            let rows = if n == 0 { 128 } else { 2752 };
-            // Several operands may share a buffer: the last one ends it.
-            let mut ends = BTreeMap::<&str, (usize, usize)>::new();
-            for &buf in &bufs {
-                let Some((arena, name)) = place(buf) else { continue };
-                let (found, rows) = match arena { Arena::Wave => (wave.view(name), rows), Arena::Step => (layout.step.view(name), 2752) };
-                if NOT_PLANNED.contains(&name) {
-                    assert!(found.is_none(), "the plan has {name} now");
-                    continue;
+        for (_, arena, wanted) in planned(&cfg, gpus, gpu) {
+            let used = fields(&arena).into_iter().filter(|(name, _)| wanted.contains_key(name.as_str())).collect::<Vec<_>>();
+            assert_eq!(used.len(), wanted.len());
+            // Any two of them that differ in size.
+            for a in 0..used.len() {
+                for b in a + 1..used.len() {
+                    if used[a].1 == used[b].1 { continue; }
+                    let mut swapped = used.clone();
+                    (swapped[a].1, swapped[b].1) = (used[b].1, used[a].1);
+                    let error = refusal(&arena, swapped, &wanted);
+// The first of the two in the order of the names is the one reported.
+                    assert!([(a, b), (b, a)].iter().any(|&(at, other)| error.ends_with(&format!(": {} has {} bytes in the plan, Ling-3.3's rows take {}",
+                        used[at].0, used[other].1, used[at].1))), "{error}");
                 }
-                let found = found.unwrap_or_else(|| panic!("the plan has no {name} on GPU {gpu} of {gpus}")).bytes();
-                let Some(row) = row_bytes(&cfg, buf, gpus) else { continue };
-                let end = ends.entry(name).or_default();
-                *end = (found, end.1.max(inner(&cfg, buf, gpus, 2752) + rows * row));
             }
-            for (name, (found, needed)) in ends { assert_eq!(found, needed, "{name} on GPU {gpu} of {gpus}"); }
-            // One table per row in decode; per sequence in prefill, at most 16 of them.
-            let tables = if n == 0 { 128 } else { 16 };
-            assert!(wave.view("page_table").unwrap().bytes() >= tables * 16384 * 4, "{gpus} GPUs");
-            if n == 0 { assert!(wave.view("tables").unwrap().bytes() >= 3 * 16 * 4); }
         }
-        if gpus == 2 { assert!(layout.step.view("reduction").unwrap().bytes() >= 2752 * cfg.hidden * 4); }
-        if gpu == 0 { assert!(layout.step.view("logits").is_some()); }
     }
+    let (_, step, wanted) = planned(&cfg, 1, 0).remove(0);
+    let used = fields(&step).into_iter().filter(|(name, _)| wanted.contains_key(name.as_str())).collect::<Vec<_>>();
+    let bytes = |wanted: &str| used.iter().find(|(name, _)| name == wanted).unwrap().1;
+    let with = |change: &dyn Fn(&str, usize) -> Option<(String, usize)>| used.iter().filter_map(|(name, bytes)| change(name, *bytes)).collect::<Vec<_>>();
+    let (kda, mlp) = (bytes("kda_gate"), bytes("gate"));
+    assert!(kda < mlp);
+    let swapped = with(&|name, bytes| Some((name.to_owned(), match name { "kda_gate" => mlp, "gate" => kda, _ => bytes })));
+    assert_eq!(refusal(&step, swapped, &wanted), format!("ling33.step.0: gate has {kda} bytes in the plan, Ling-3.3's rows take {mlp}"));
+    let larger = with(&|name, bytes| Some((name.to_owned(), bytes + if name == "kda_gate" { 64 } else { 0 })));
+    assert_eq!(refusal(&step, larger, &wanted), format!("ling33.step.0: kda_gate has {} bytes in the plan, Ling-3.3's rows take {kda}", kda + 64));
+    let old = with(&|name, bytes| Some((if name == "gate" { "ffn_gate" } else { name }.to_owned(), bytes)));
+    assert_eq!(refusal(&step, old, &wanted), "ling33.step.0 has no buffer gate");
+    let more = used.iter().cloned().chain([("ffn_gate".to_owned(), mlp)]).collect();
+    assert_eq!(refusal(&step, more, &wanted), "ling33.step.0: nothing of Ling-3.3 uses the planned ffn_gate");
+    let less = with(&|name, bytes| (name != "kda_v").then(|| (name.to_owned(), bytes)));
+    assert_eq!(refusal(&step, less, &wanted), "ling33.step.0 has no buffer kda_v");
 }
 
 /// States and open blocks are found by the number of a layer among its kind, on the GPU that has it.
@@ -68,7 +96,7 @@ fn every_gpu_finds_the_states_of_its_own_layers() {
             let cache = CacheLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, 64, 4).unwrap();
             let states = StateLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, KdaState::F32, 4, 0, 64).unwrap();
             let mla = cfg.mla_layers();
-            for buf in operands(&schedule, gpu) {
+            for buf in operands(&schedule, gpu, gpus) {
                 match buf {
                     Buf::Records(n) | Buf::IndexKeys(n) => assert!(cache.local_bank(n).is_some(), "MLA layer {n} on GPU {gpu} of {gpus}"),
                     Buf::Tails(n) | Buf::IndexReplay(n) => assert!(states.owned_mla_layers.contains(&mla[n]), "MLA layer {n} on GPU {gpu} of {gpus}"),

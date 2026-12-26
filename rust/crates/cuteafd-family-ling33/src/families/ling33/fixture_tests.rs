@@ -2,15 +2,13 @@
 //! allocation, binding, table and launch is the real one, only the kernels compute nothing.
 //!
 //! What stands in for something that is not there yet is here and in [`Host::on_fixture`]: experts that do nothing (the cards'
-//! loader), the two tables of the index pages that the loader's step layout gets with its second milestone (#1394), and a
-//! memory plan without owners.
+//! loader) and a memory plan without owners.
 use super::*;
 use crate::families::ling33::{
     engine::{Part, Plan},
     host::Taps,
     layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
     memory::row_bytes,
-    pools,
     prefix::{tests::served, Recompute},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
     weights::{mount_host_bytes, tests::{config, package_of, plan as dense_plan, BPW4}, Weights},
@@ -23,11 +21,11 @@ use cuteafd_loader_ling33::families::ling33::{
     cache::{CacheLayout, KdaState, StateLayout},
     dense::{DenseCard, DensePrecision},
     programs::StepPrograms,
-    step::{StepLayout, StepShape},
+    step::StepShape,
     testing::{dense_programs_of, official_config},
     Ling33Config,
 };
-use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,26 +33,12 @@ pub(in crate::families::ling33) const SLOTS: usize = 4;
 const DECODE: usize = 64;
 const UNIT: usize = 256;
 const CONTEXT: usize = 4096;
-/// Record pages; a quarter as many index pages.
+/// Record pages.
 const PAGES: usize = 128;
+/// A quarter as many index pages, and one for the open end of every sequence.
+const INDEX_PAGES: usize = PAGES / 4 + SLOTS;
 const SCRATCH: usize = 1 << 20;
 const RANK: Rank = Rank { gpus: 1, gpu: 0, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 };
-
-/// The loader's step layout with the tables of the index pages.
-fn step_layout(cfg: &Ling33Config, shape: &StepShape) -> Result<StepLayout> {
-    let mut layout = shape.layout(cfg)?;
-    // A prefill unit's sequence without a complete block still has one column.
-    let columns = pools::pages(shape.context) + 1;
-    for arenas in [&mut layout.waves, &mut layout.uploads] {
-        for (n, (_, arena)) in arenas.iter_mut().enumerate() {
-            let (tables, rows) = if n == 0 { (shape.decode_rows, shape.decode_rows) } else { (shape.sequences, shape.prefill_rows) };
-            let mut fields = arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<Vec<_>>();
-            fields.extend([("pool_table".to_owned(), tables * columns * 4), ("pool_lengths".to_owned(), rows * 4)]);
-            *arena = WeightArenaLayout::new(arena.id().to_owned(), fields)?;
-        }
-    }
-    Ok(layout)
-}
 
 /// A plan that charges nobody. Nothing here compares it with what was allocated.
 fn empty_plan() -> planner::ResolvedPlan {
@@ -166,12 +150,12 @@ pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> Fn
     let arena = DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA)?;
     let weights = Weights::load(device, &card, &arena, mount_host_bytes(&card)?)?;
     let dense = DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch: None, head_scratch: None,
-        stacks: BTreeMap::new(), joined_bytes: 0, decoded_host_bytes: 0 };
+        stacks: BTreeMap::new(), joined_bytes: 0, decoded_host_bytes: 0, exact_mount_host_bytes: 0 };
     let step_programs = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
-    let part = Part { device, weights, card: &dense, step: step_layout(&cfg, &shape)?,
+    let part = Part { device, weights, card: &dense, step: shape.layout(&cfg)?,
         cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES, SLOTS)?, states };
     let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
-        kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, context: CONTEXT };
+        kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: CONTEXT };
     let engine = Engine::new(&programs, cfg, vec![part], plan, &[])?;
     let rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense, waves)?;
     // The rig goes before what it borrows.
@@ -325,7 +309,7 @@ fn every_unit_of_a_prompt_runs_the_list_in_order_and_leaves_final_states() -> Re
             let wanted = per_unit(layers.iter().map(|&buf| rig.address(1, buf)).collect::<Result<_>>()?);
             assert_eq!(rig.operands(&launched, kernel, Route::Prefill, operand), wanted, "{kernel:?} {operand}");
         }
-        assert_eq!((request.len, rig.index(0)?), (600, (600, vec![0, 1, 2], PAGES / 4 - 3)));
+        assert_eq!((request.len, rig.index(0)?), (600, (600, vec![0, 1, 2], INDEX_PAGES - 3)));
 
         // The tables of the last unit, as the card has them.
         let found = rig.rows(1, 88)?;
@@ -541,7 +525,7 @@ fn prompts_in_one_unit_run_as_each_of_them_alone() -> Result<()> {
 fn index_pages_are_reserved_released_and_restored() -> Result<()> {
     on_fixture(1, |mut rig| {
         use scheduler::Backend as _;
-        let all = PAGES / 4;
+        let all = INDEX_PAGES;
         rig.backend.first_step()?;
         assert_eq!(rig.index(0)?, (0, vec![], all));
         let owners = rig.backend.owners()?;

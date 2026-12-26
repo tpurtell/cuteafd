@@ -189,11 +189,9 @@ fn lists_for_the_plan() {
             _ => {}
         }
         for buf in list {
-            let third = crate::families::ling33::memory::kda_input(buf);
-            let Some(name) = field(buf).or(third.map(|_| crate::families::ling33::memory::KDA_INPUTS)) else { continue };
+            let Some(name) = field(buf) else { continue };
             if !seen.insert(name) { continue; }
-            let buf = if third.is_some() { Buf::KdaQ } else { buf };
-            let bytes = |gpus| row_bytes(&cfg, buf, gpus).map_or("table".to_owned(), |bytes| (bytes * if third.is_some() { 3 } else { 1 }).to_string());
+            let bytes = |gpus| row_bytes(&cfg, buf, gpus).map_or("table".to_owned(), |bytes| bytes.to_string());
             let uploaded = matches!(buf, Buf::Positions3d | Buf::SeqPositions | Buf::KvSlots | Buf::PoolSlots | Buf::KdaSlots | Buf::SeqFirst
                 | Buf::PageTable | Buf::PoolTable | Buf::PoolLengths);
             let arena = if uploaded { "wave, uploaded" } else if buf.outlives_part() { "wave" } else { "step" };
