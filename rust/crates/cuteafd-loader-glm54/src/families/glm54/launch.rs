@@ -94,6 +94,8 @@ pub struct CardExperts {
     pub arenas: Vec<Vec<WeightArenaLayout>>,
     /// What the programs of one card allocate as soon as it holds a layer: scratch, and the replies.
     pub workspace: [u64; 2],
+    /// The single allocations of that scratch.
+    pub scratch: Vec<u64>,
 }
 
 /// What one Spark allocates.
@@ -160,7 +162,7 @@ impl Launch {
             (1..=staged.len()).map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held]))).collect()
         }).collect::<Result<_>>()?;
         let [scratch, output] = self.bank.card_workspace()?;
-        Ok(CardExperts { arenas, workspace: [scratch as u64, output as u64] })
+        Ok(CardExperts { arenas, workspace: [scratch as u64, output as u64], scratch: self.bank.card_scratch()? })
     }
 
     /// `[held][rank]`: what each Spark allocates when the cards hold the first `held` layers of [`Self::order`].

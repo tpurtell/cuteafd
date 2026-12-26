@@ -215,11 +215,16 @@ impl RoutedBank {
 
     /// What the programs of one card allocate: scratch, and the replies.
     pub fn card_workspace(&self) -> Result<[usize; 2]> {
+        let scratch = self.card_scratch()?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
+        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+    }
+
+    /// Every single allocation of the scratch on one card.
+    pub fn card_scratch(&self) -> Result<Vec<u64>> {
         let capacities = self.programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
         let manifests = load_installed_manifests(&self.card_dir(), &capacities, self.programs)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
-        let scratch = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.bytes()?;
-        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+        Ok(Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.requests())
     }
 
     /// What the executions of one Spark allocate: exact from its layout, else from the exporter's recipe.

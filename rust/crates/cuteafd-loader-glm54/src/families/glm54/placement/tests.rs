@@ -195,6 +195,22 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
     }
 }
 
+/// The expert programs' scratch is many allocations, and the driver rounds every one of them (#1202: 21 at 3 bits, 15 MiB).
+#[test]
+fn the_card_pays_the_rounding_of_every_scratch_allocation() {
+    let (inputs, Admitted { placement, solved }) = admitted(Case { code: "fq3", sparks: 2, ..CASE });
+    let requests = &inputs.card_experts.scratch;
+    assert_eq!(requests.iter().sum::<u64>(), inputs.card_experts.workspace[0]);
+    let id = format!("glm54.experts.0.scratch.{}", placement.onboard_layers);
+    let tail = solved.facts.allocation_granularity.iter().find(|tail| tail.id == format!("{id}.tail")).unwrap();
+    assert_eq!(tail.backings, [GranularityBacking { backing: id, requests: requests.clone() }]);
+    let lost = |bytes: u64| rounded(bytes as usize) - bytes;
+    let large: Vec<u64> = requests.iter().copied().filter(|&bytes| bytes > SM120_SHARED_REQUEST_BYTES).collect();
+    assert!(large.len() > 1, "{requests:?}");
+    assert_eq!(tail.bytes().unwrap(), large.iter().map(|&bytes| lost(bytes)).sum::<u64>());
+    assert!(tail.bytes().unwrap() > lost(inputs.card_experts.workspace[0]));
+}
+
 /// One card and two Sparks need the package with 3-bit experts. At 4 bits both Sparks lack the same, and the card is full.
 #[test]
 fn a_launch_that_does_not_fit_says_what_each_device_lacks() {

@@ -105,6 +105,7 @@ fn cards_allocate_what_the_exports_record() -> Result<()> {
             &RoutedRequest { cards, rows, prefill, ..launch(&programs) })?;
         assert_eq!(bank.programs.prefill, if prefill == Request::Auto { Policy::Int8 } else { Policy::Exact });
         assert_eq!(bank.card_workspace()?, [scratch, rows * 1536 * 4], "{cards} cards, {rows} rows, {prefill}");
+        assert_eq!(bank.card_scratch()?.iter().sum::<u64>(), scratch as u64);
     }
     Ok(())
 }
