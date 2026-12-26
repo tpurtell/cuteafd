@@ -684,42 +684,60 @@ fn transcript_json(format: TranscriptionResponseFormat, out: &TranscriptionOutpu
     body
 }
 
-async fn run_transcription(
+/// Construct before the first body poll so even a never-polled SSE response
+/// retains its request metadata. Only the backend can report final token counts.
+struct PendingUsage(Option<UsageHandle>);
+
+impl Drop for PendingUsage {
+    fn drop(&mut self) {
+        if let Some(usage) = &self.0 {
+            usage.stop("cancelled");
+        }
+    }
+}
+
+fn run_transcription(
     canonical_model_id: String,
     backend: Arc<dyn TranscriptionBackend>,
     req: TranscriptionRequest,
     usage: Option<UsageHandle>,
-) -> Result<TranscriptionOutput, GatewayError> {
-    let requested_model = req.model.clone();
+) -> impl std::future::Future<Output = Result<TranscriptionOutput, GatewayError>> {
     let stream = matches!(req.stream, TranscriptionStream::Active(_));
-    let result = backend.transcribe(req).await;
-    if let Some(usage) = usage {
+    if let Some(usage) = &usage {
         usage.details(Details {
-            model_requested: Some(requested_model),
+            model_requested: Some(req.model.clone()),
             model_served: Some(canonical_model_id.clone()),
             stream,
             n_audio: Some(1),
-            stop_reason: result.as_ref().ok().map(|out| out.finish_reason.clone()),
             ..Default::default()
         });
-        match &result {
-            Ok(out) => usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0),
-            Err(err) if err.kind == ErrorKind::Overloaded => usage.engine_error("sidecar_unavailable"),
-            Err(_) if stream => usage.engine_error("transcription_failed"),
-            Err(_) => {}
-        }
     }
-    if let Ok(out) = &result {
-        if out.truncated {
-            tracing::warn!(
-                model = canonical_model_id,
-                output_tokens = out.output_tokens,
-                finish_reason = %out.finish_reason,
-                "ASR transcription hit max_new_tokens cap; marking response truncated"
-            );
+    let mut pending = PendingUsage(usage);
+    async move {
+        let result = backend.transcribe(req).await;
+        if let Some(usage) = pending.0.take() {
+            match &result {
+                Ok(out) => {
+                    usage.stop(&out.finish_reason);
+                    usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0);
+                }
+                Err(err) if err.kind == ErrorKind::Overloaded => usage.engine_error("sidecar_unavailable"),
+                Err(_) if stream => usage.engine_error("transcription_failed"),
+                Err(_) => {}
+            }
         }
+        if let Ok(out) = &result {
+            if out.truncated {
+                tracing::warn!(
+                    model = canonical_model_id,
+                    output_tokens = out.output_tokens,
+                    finish_reason = %out.finish_reason,
+                    "ASR transcription hit max_new_tokens cap; marking response truncated"
+                );
+            }
+        }
+        result
     }
-    result
 }
 
 pub(crate) fn stream_transcription(
@@ -734,11 +752,11 @@ pub(crate) fn stream_transcription(
     let format = req.response_format;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     req.stream = TranscriptionStream::Active(tx);
+    let mut result = Box::pin(run_transcription(canonical_model_id, backend, req, usage));
     let frames = async_stream::stream! {
         // The body owns admission and the backend future. Disconnect drops
         // both, closing the worker reply or cancelling the outstanding RPC.
         let _permit = permit;
-        let mut result = Box::pin(run_transcription(canonical_model_id, backend, req, usage));
         let event = |body: serde_json::Value| Ok::<_, std::convert::Infallible>(
             Event::default().data(body.to_string())
         );
