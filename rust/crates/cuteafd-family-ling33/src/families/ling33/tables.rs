@@ -33,6 +33,7 @@ impl Layout {
 }
 
 /// Consecutive rows of one sequence in a step.
+#[derive(Clone, Copy)]
 pub struct Span<'p> {
     /// Its request slot, which is also the slot of its recurrent states and open blocks.
     pub slot: usize,
