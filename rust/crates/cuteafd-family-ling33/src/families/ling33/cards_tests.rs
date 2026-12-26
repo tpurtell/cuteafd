@@ -257,3 +257,34 @@ fn a_copy_waits_for_the_other_gpu_to_be_done_with_its_rows() -> Result<()> {
         Ok(())
     })
 }
+
+/// The stand-in keeps every operation that two GPUs exchange in a list of 65,536 (`PEER_MODEL_OPS` in the fixture's
+/// source) until a test forgets them. When the list is full, the next push fails with status 1, whatever its rows are: a
+/// long test on two GPUs that ends in "peer push of ... bytes failed with CUDA error 1" has filled the list.
+#[test]
+fn the_stand_in_refuses_a_push_when_its_list_of_exchanges_is_full() -> Result<()> {
+    const LIST: usize = 65536;
+    on_cards(TWO, |mut rig| {
+        let (fixture, library) = rig.fixture();
+        let tokens = text(CONTEXT);
+        let mut requests = [rig.request(0, CONTEXT)?, rig.request(1, CONTEXT)?];
+        rig.backend.engine.drain()?;
+        fixture.forget_peer_operations(library)?;
+        // Four rows at a time, inside units and across their ends, in two requests: about 36 operations a call.
+        let mut calls = 0;
+        let error = 'full: {
+            for request in &mut requests {
+                for rows in tokens.chunks(4) {
+                    if let Err(error) = rig.prefill(request, rows).and_then(|()| rig.backend.engine.drain()) { break 'full format!("{error:#}"); }
+                    calls += 1;
+                }
+            }
+            panic!("{calls} calls left {} operations and the list of {LIST} has room", fixture.peer_operations(library)?.len());
+        };
+        eprintln!("{calls} calls of 4 rows went through, then: {error}");
+        assert!(error.contains("peer push of") && error.contains("failed with CUDA error 1"), "{error}");
+        // The list takes an operation or returns 1, so the push that failed found it exactly full.
+        assert_eq!(fixture.peer_operations(library)?.len(), LIST, "{error}");
+        Ok(())
+    })
+}
