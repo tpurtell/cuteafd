@@ -10,12 +10,12 @@
 //!   host staging immediately, runs one deterministic warm-up synthesis before readiness, and
 //!   streams incremental 24 kHz PCM16 frame groups using `#1314` bounded cancellation checkpoints.
 //! - Coordinator side (`RemoteSparkTtsBackend` + `connect_remote_spark_tts_sidecar`): verifies
-//!   `plan_hash`, `rank`, `sidecar_only == dedicated`, capability `"qwen3-tts"`, model ID,
-//!   optional revision, voices/languages, and exact native ledger (`other_bytes == 0`) via
-//!   `PROBE` + `HEALTH`; charges `0 B` coordinator RTX VRAM and acquires zero `GpuTurn`; serves
-//!   both `POST /v1/audio/speech` (WAV, streaming PCM, G.711, FFmpeg FLAC/MP3/Opus/AAC) and
-//!   `/v1/realtime` streaming `Synthesizer` with cooperative `OP_TTS_CANCEL` barge-in drain and
-//!   automatic 5 s `HEALTH` recovery on dedicated ranks.
+//!   `plan_hash`, `rank`, `sidecar_only` worker mode (decoupled from `dedicated` fault isolation),
+//!   capability `"qwen3-tts"`, model ID, optional revision, voices/languages, and exact native ledger
+//!   (`other_bytes == 0`) via `PROBE` + `HEALTH`; charges `0 B` coordinator RTX VRAM and acquires
+//!   zero `GpuTurn`; serves both `POST /v1/audio/speech` (WAV, streaming PCM, G.711, FFmpeg
+//!   FLAC/MP3/Opus/AAC) and `/v1/realtime` streaming `Synthesizer` with cooperative `OP_TTS_CANCEL`
+//!   barge-in drain and automatic 5 s `HEALTH` recovery on dedicated ranks.
 
 use std::{
     future::Future,
@@ -400,6 +400,18 @@ fn run_spark_tts_request_with_runner(
             true
         });
 
+        // Sticky CUDA context faults MUST take priority over simultaneous cancellation so a
+        // concurrent cancel can never mask a poisoned CUDA context and bypass quarantine.
+        if let Err(ref err) = piece_res {
+            if err.is_sticky_cuda_fault() {
+                let code = err.native_status_code().unwrap_or(700);
+                return Err(SidecarTtsExecutionError::FatalCuda {
+                    code,
+                    message: format!("Qwen3-TTS native CUDA fault: {err}"),
+                });
+            }
+        }
+
         if mid_piece_cancelled || cancelled.load(Ordering::Acquire) {
             return Err(SidecarTtsExecutionError::Cancelled(TtsCancelPhase::MidPiece));
         }
@@ -709,8 +721,12 @@ pub struct RemoteSparkTtsSpec {
     pub deduction_bytes: Option<u64>,
     pub native_ledger_bytes: Option<u64>,
     pub blas_bytes: Option<u64>,
+    /// True when the Spark worker runs in `--sidecar-only` worker mode (no primary experts
+    /// or engram on this rank; includes both pure idle Sparks and encoder/drafter-only ranks).
+    pub sidecar_only: bool,
     /// True ONLY when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
-    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` recovery.
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` recovery and
+    /// standalone `--sidecar-only` Interval-1 reconciliation.
     pub dedicated: bool,
     pub placement_reason: String,
     pub health_poll_interval: Duration,
@@ -746,9 +762,12 @@ impl RemoteSparkTtsSpec {
         );
         let model_id = args.resolved_tts_model_id();
         let aliases = args.resolved_tts_aliases(&model_id)?;
+        let sidecar_only = args.tts_sidecar_only || args.tts_dedicated;
         let placement_reason = args.tts_placement_reason.clone().unwrap_or_else(|| {
             if args.tts_dedicated {
                 format!("idle Spark spark{spark_rank} (--sidecar-only)")
+            } else if sidecar_only {
+                format!("encoder/drafter Spark spark{spark_rank} (--sidecar-only)")
             } else {
                 format!("shared expert Spark spark{spark_rank}")
             }
@@ -765,6 +784,7 @@ impl RemoteSparkTtsSpec {
             deduction_bytes: args.tts_deduction_bytes,
             native_ledger_bytes: args.tts_native_ledger_bytes,
             blas_bytes: args.tts_blas_bytes,
+            sidecar_only,
             dedicated: args.tts_dedicated,
             placement_reason,
             health_poll_interval: Duration::from_secs(5),
@@ -919,6 +939,18 @@ impl RemoteSparkTtsBackend {
         external_cancel: Option<Arc<AtomicBool>>,
         channel_cap: usize,
     ) -> std::result::Result<SpeechChunkReceiver, SpeechError> {
+        let (rx, _done_pieces_rx) = self
+            .open_streaming_chunks_with_done(req, external_cancel, channel_cap)
+            .await?;
+        Ok(rx)
+    }
+
+    async fn open_streaming_chunks_with_done(
+        &self,
+        req: SidecarTtsRequest,
+        external_cancel: Option<Arc<AtomicBool>>,
+        channel_cap: usize,
+    ) -> std::result::Result<(SpeechChunkReceiver, tokio::sync::oneshot::Receiver<u32>), SpeechError> {
         if let Some(reason) = self.health.current_reason() {
             return Err(SpeechError::Unavailable(reason));
         }
@@ -930,6 +962,7 @@ impl RemoteSparkTtsBackend {
             .map_err(|err| map_rpc_error_to_speech(err, self.spark_rank, self.dedicated, &self.health))?;
 
         let (tx, rx) = mpsc::channel::<Result<SpeechChunk, SpeechError>>(channel_cap.max(1) + 1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<u32>();
         let client = self.client.clone();
         let health = Arc::clone(&self.health);
         let counters = Arc::clone(&self.counters);
@@ -988,10 +1021,11 @@ impl RemoteSparkTtsBackend {
                             return;
                         }
                     }
-                    Ok(Some(SidecarTtsStreamEvent::Done(_done))) => {
+                    Ok(Some(SidecarTtsStreamEvent::Done(done))) => {
                         if count_utterance {
                             counters.utterances_total.fetch_add(1, Ordering::Relaxed);
                         }
+                        let _ = done_tx.send(done.pieces);
                         return;
                     }
                     Ok(None) => return,
@@ -1003,7 +1037,7 @@ impl RemoteSparkTtsBackend {
                 }
             }
         });
-        Ok(rx)
+        Ok((rx, done_rx))
     }
 }
 
@@ -1285,7 +1319,6 @@ impl Synthesizer for RemoteSparkTtsBackend {
                         count_utterance: false,
                         inject_prelaunch_alloc_failure: false,
                     };
-                    piece_offset = piece_offset.saturating_add(1);
 
                     let open_res = tokio::select! {
                         biased;
@@ -1305,15 +1338,15 @@ impl Synthesizer for RemoteSparkTtsBackend {
                             );
                             return;
                         }
-                        res = backend.open_streaming_chunks(
+                        res = backend.open_streaming_chunks_with_done(
                             tts_req,
                             Some(Arc::clone(&prod_cancelled)),
                             8,
                         ) => res,
                     };
 
-                    let mut chunk_rx = match open_res {
-                        Ok(rx) => rx,
+                    let (mut chunk_rx, done_pieces_rx) = match open_res {
+                        Ok(pair) => pair,
                         Err(err) => {
                             if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
                                 return;
@@ -1410,6 +1443,10 @@ impl Synthesizer for RemoteSparkTtsBackend {
                             None => break,
                         }
                     }
+                    // Advance realtime seed offsets by the actual split prompt count reported
+                    // in DONE.pieces so multi-piece prompts never reuse seeds on later sentences.
+                    let produced_pieces = done_pieces_rx.await.unwrap_or(1).max(1) as usize;
+                    piece_offset = piece_offset.saturating_add(produced_pieces);
                 }
 
                 if !had_error
@@ -1507,6 +1544,11 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
     spec: RemoteSparkTtsSpec,
     reconcile_here: bool,
 ) -> Result<RunningRemoteSparkTtsSidecar> {
+    ensure!(
+        !spec.dedicated || spec.sidecar_only,
+        "spark{} invalid RemoteSparkTtsSpec: dedicated=true requires sidecar_only=true",
+        spec.spark_rank
+    );
     let expected_hash_hex = encode_hex_32(&spec.plan_hash);
     let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
 
@@ -1577,9 +1619,10 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
         probe.rank
     );
     ensure!(
-        probe.sidecar_only == spec.dedicated,
-        "spark{} CAFDSC03 PROBE hosting mode mismatch: coordinator expected dedicated={} but worker reported sidecar_only={}",
+        probe.sidecar_only == spec.sidecar_only,
+        "spark{} CAFDSC03 PROBE hosting mode mismatch: coordinator expected sidecar_only={} (dedicated={}) but worker reported sidecar_only={}",
         spec.spark_rank,
+        spec.sidecar_only,
         spec.dedicated,
         probe.sidecar_only
     );
@@ -1618,6 +1661,14 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
         spec.spark_rank,
         spec.spark_rank,
         health.rank
+    );
+    ensure!(
+        health.sidecar_only == spec.sidecar_only,
+        "spark{} CAFDSC03 HEALTH hosting mode mismatch: coordinator expected sidecar_only={} (dedicated={}) but worker reported sidecar_only={}",
+        spec.spark_rank,
+        spec.sidecar_only,
+        spec.dedicated,
+        health.sidecar_only
     );
     ensure!(
         health.capabilities.iter().any(|c| c == "qwen3-tts"),
@@ -1752,6 +1803,7 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
         reason = %spec.placement_reason,
         bytes = owner.planned_total_bytes,
         primary_kv_delta_bytes = 0u64,
+        sidecar_only = spec.sidecar_only,
         dedicated = spec.dedicated,
         peer = %spec.peer,
         plan_hash = %expected_hash_hex,
@@ -1801,7 +1853,13 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
                             .is_some_and(|l| {
                                 l.other_bytes == 0 && l.total_bytes() == bg_expected_ledger
                             });
-                        if h.ok && h.plan_hash == bg_hash && has_tts_cap && model_ok && ledger_ok {
+                        if h.ok
+                            && h.plan_hash == bg_hash
+                            && h.sidecar_only
+                            && has_tts_cap
+                            && model_ok
+                            && ledger_ok
+                        {
                             if !bg_health.healthy.load(Ordering::Acquire) {
                                 tracing::info!(
                                     rank = bg_rank,
@@ -1852,6 +1910,7 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
     let stats_rank = spec.spark_rank;
     let stats_reason = spec.placement_reason.clone();
     let stats_bytes = owner.planned_total_bytes;
+    let stats_sidecar_only = spec.sidecar_only;
     let stats_dedicated = spec.dedicated;
     let stats_ledger = tts_ledger;
     let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
@@ -1867,6 +1926,7 @@ pub async fn connect_remote_spark_tts_sidecar_with_reconcile(
             "reason": stats_reason,
             "bytes": stats_bytes,
             "primary_kv_delta_bytes": 0,
+            "sidecar_only": stats_sidecar_only,
             "dedicated": stats_dedicated,
             "worker_rss_bytes": stats_health.last_worker_rss.load(Ordering::Relaxed),
             "utterances_total": stats_counters.utterances_total.load(Ordering::Relaxed),
@@ -1941,6 +2001,8 @@ mod tests {
         fail_mid_piece_release: Option<Arc<AtomicBool>>,
         synth_calls: Arc<AtomicU64>,
         cancel_seen: Arc<AtomicBool>,
+        pieces_per_call: Arc<Mutex<Vec<u32>>>,
+        recorded_seed_offsets: Arc<Mutex<Vec<(u64, usize)>>>,
     }
 
     impl LoopbackTtsHandler {
@@ -1956,6 +2018,8 @@ mod tests {
                 fail_mid_piece_release: None,
                 synth_calls: Arc::new(AtomicU64::new(0)),
                 cancel_seen: Arc::new(AtomicBool::new(false)),
+                pieces_per_call: Arc::new(Mutex::new(Vec::new())),
+                recorded_seed_offsets: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -2054,6 +2118,17 @@ mod tests {
             emit: &mut dyn FnMut(SidecarTtsStreamChunk) -> bool,
         ) -> std::result::Result<SidecarTtsDoneResponse, SidecarTtsExecutionError> {
             self.synth_calls.fetch_add(1, Ordering::Relaxed);
+            self.recorded_seed_offsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((req.utterance_seed, req.piece_index_offset));
+            let reported_pieces = {
+                let mut queue = self
+                    .pieces_per_call
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if queue.is_empty() { 1 } else { queue.remove(0) }
+            };
             let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
             let resolved = cfg
                 .resolve_voice_and_language(req.voice.as_deref(), req.language.as_deref(), "vivian")
@@ -2109,7 +2184,7 @@ mod tests {
                 total_frames: 3,
                 total_samples: 3 * TTS_SAMPLES_PER_FRAME as u64,
                 text_tokens: 5,
-                pieces: 1,
+                pieces: reported_pieces,
                 hit_max_frames: false,
                 speaker: resolved.speaker,
                 language: resolved.language_name,
@@ -2161,6 +2236,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "loopback idle spark0".into(),
             health_poll_interval: Duration::from_millis(40),
@@ -2332,6 +2408,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "rev mismatch test".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -2363,6 +2440,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "ledger mismatch test".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -2448,6 +2526,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "cassowary SM121 --sidecar-only loopback qualification".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -2637,6 +2716,352 @@ mod tests {
         if let Some(path) = report_path {
             std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_cuda_fault_takes_priority_over_simultaneous_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::tokenizer::test_helpers::write_synthetic_qwen2_bpe_snapshot(dir.path());
+        let tokenizer = Qwen3TtsTokenizer::from_snapshot(dir.path())?;
+        let config = Qwen3TtsConfig::custom_voice_0b6_default();
+
+        // Case A: cancellation flag flips true concurrently during piece execution AND the
+        // native piece returns sticky CUDA fault 700 -> MUST return FatalCuda (never Cancelled)
+        // so start_spark_tts_worker always quarantines ManuallyDrop<NativeTts> and exits fatally.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (chunk_tx, _chunk_rx) = std::sync::mpsc::sync_channel(8);
+        let next_seed = AtomicU64::new(1);
+        let req = SidecarTtsRequest {
+            request_id: "sticky-vs-cancel-a".into(),
+            text: "Hello world".into(),
+            voice: Some("vivian".into()),
+            language: Some("english".into()),
+            instructions: None,
+            stream: true,
+            max_piece_chars: None,
+            utterance_seed: 1,
+            piece_index_offset: 0,
+            deadline_ms: 0,
+            count_utterance: true,
+            inject_prelaunch_alloc_failure: false,
+        };
+        let err_a = run_spark_tts_request_with_runner(
+            &config,
+            &tokenizer,
+            "vivian",
+            512,
+            4_096,
+            &next_seed,
+            &req,
+            &cancelled,
+            &chunk_tx,
+            |_prompt, _sampling, checkpoint| {
+                // Cancel arrives mid-piece; checkpoint returns false, then native layer surfaces
+                // sticky CUDA illegal memory access (700).
+                cancelled.store(true, Ordering::Release);
+                let keep_going = checkpoint(&[100i16; TTS_SAMPLES_PER_FRAME]);
+                assert!(!keep_going);
+                Err(TtsError::Native(700))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_a, SidecarTtsExecutionError::FatalCuda { code: 700, .. }),
+            "sticky CUDA fault must override simultaneous mid-piece cancel, got {err_a:?}"
+        );
+
+        // Case B: chunk receiver drops mid-piece (setting mid_piece_cancelled = true) AND
+        // native layer surfaces sticky CUDA fault 719 -> still FatalCuda { code: 719 }.
+        let cancelled_b = Arc::new(AtomicBool::new(false));
+        let (chunk_tx_b, chunk_rx_b) = std::sync::mpsc::sync_channel(1);
+        drop(chunk_rx_b);
+        let err_b = run_spark_tts_request_with_runner(
+            &config,
+            &tokenizer,
+            "vivian",
+            512,
+            4_096,
+            &next_seed,
+            &req,
+            &cancelled_b,
+            &chunk_tx_b,
+            |_prompt, _sampling, checkpoint| {
+                let keep_going = checkpoint(&[200i16; TTS_SAMPLES_PER_FRAME]);
+                assert!(!keep_going);
+                Err(TtsError::Native(719))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_b, SidecarTtsExecutionError::FatalCuda { code: 719, .. }),
+            "sticky CUDA fault 719 must override closed-channel mid-piece cancel, got {err_b:?}"
+        );
+
+        // Case C: non-sticky native error while cancelled still surfaces Cancelled cleanly.
+        let cancelled_c = Arc::new(AtomicBool::new(false));
+        let (chunk_tx_c, _chunk_rx_c) = std::sync::mpsc::sync_channel(8);
+        let err_c = run_spark_tts_request_with_runner(
+            &config,
+            &tokenizer,
+            "vivian",
+            512,
+            4_096,
+            &next_seed,
+            &req,
+            &cancelled_c,
+            &chunk_tx_c,
+            |_prompt, _sampling, checkpoint| {
+                cancelled_c.store(true, Ordering::Release);
+                let _ = checkpoint(&[50i16; TTS_SAMPLES_PER_FRAME]);
+                Err(TtsError::Native(2))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_c, SidecarTtsExecutionError::Cancelled(TtsCancelPhase::MidPiece)),
+            "non-sticky error with concurrent cancel should report Cancelled, got {err_c:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn realtime_synthesizer_advances_seed_offset_by_actual_done_pieces() -> Result<()> {
+        let secret = SidecarAuthSecret::from_bytes([0x61; 32]);
+        let plan_hash = [0x62; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+
+        let handler = LoopbackTtsHandler::new(&plan_hex);
+        *handler.pieces_per_call.lock().unwrap() = vec![3, 2, 1];
+        let recorded = Arc::clone(&handler.recorded_seed_offsets);
+
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(handler),
+        )?;
+
+        let remote = connect_remote_spark_tts_sidecar(RemoteSparkTtsSpec {
+            peer: server.address(),
+            secret,
+            plan_hash,
+            spark_rank: 0,
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            revision: Some(crate::config::DEFAULT_TTS_REVISION.into()),
+            aliases: vec!["qwen3-tts".into()],
+            default_voice: "vivian".into(),
+            deduction_bytes: None,
+            native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
+            blas_bytes: None,
+            sidecar_only: true,
+            dedicated: true,
+            placement_reason: "seed offset progression test".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await?;
+
+        let backend = remote.backend();
+        let (text_tx, text_rx) = mpsc::channel(8);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut audio_stream = Synthesizer::synthesize_stream(
+            &backend,
+            SynthesisRequest {
+                voice: Some("vivian".into()),
+                format: "pcm16".into(),
+                language: Some("english".into()),
+                generation_id: 99,
+            },
+            text_rx,
+            cancel_rx,
+        )
+        .await
+        .expect("realtime stream opens");
+
+        // Send 3 distinct sentences (with trailing whitespace so StreamingSentenceSplitter
+        // flushes each sentence boundary cleanly); sentence 1 reports 3 pieces, sentence 2
+        // reports 2 pieces, sentence 3 reports 1 piece.
+        text_tx
+            .send("First long sentence that splits into three pieces. ".into())
+            .await?;
+        text_tx
+            .send("Second sentence that splits into two pieces. ".into())
+            .await?;
+        text_tx.send("Third short sentence.".into()).await?;
+        drop(text_tx);
+
+        let mut received_chunks = 0usize;
+        while let Some(item) = next_audio_chunk(&mut audio_stream).await {
+            let chunk = item.expect("valid audio chunk");
+            assert_eq!(chunk.generation_id, 99);
+            received_chunks += 1;
+        }
+        assert_eq!(received_chunks, 9);
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "expected 3 sentence RPC calls, got {calls:?}");
+        // Same base utterance_seed across all sentences in the generation:
+        assert_eq!(calls[0].0, calls[1].0);
+        assert_eq!(calls[1].0, calls[2].0);
+        // Piece index offsets advance by actual DONE.pieces (0 -> +3 = 3 -> +2 = 5):
+        assert_eq!(
+            calls.iter().map(|&(_, off)| off).collect::<Vec<_>>(),
+            vec![0, 3, 5],
+            "realtime piece_index_offset must advance by actual DONE.pieces"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_spark_tts_decouples_sidecar_only_worker_mode_from_dedicated_fault_isolation()
+    -> Result<()> {
+        let secret = SidecarAuthSecret::from_bytes([0x63; 32]);
+        let plan_hash = [0x64; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+
+        // Worker runs `--sidecar-only` alongside an encoder (`sidecar_only = true`), while
+        // coordinator marks fault isolation as non-dedicated (`dedicated = false`).
+        let sidecar_only_server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(LoopbackTtsHandler::new(&plan_hex)),
+        )?;
+
+        // 1. CLI parsing: `--sidecar-tts-sidecar-only` alone sets `sidecar_only=true, dedicated=false`,
+        //    while `--sidecar-tts-dedicated` implies `sidecar_only=true, dedicated=true`.
+        let key_dir = tempfile::tempdir()?;
+        let key_path = key_dir.path().join("auth.key");
+        std::fs::write(&key_path, secret.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let enc_args = SidecarArgs {
+            tts_peer: Some(sidecar_only_server.address().to_string()),
+            tts_auth_file: Some(key_path.clone()),
+            tts_plan_hash: Some(plan_hex.clone()),
+            tts_spark_rank: Some(0),
+            tts_sidecar_only: true,
+            tts_dedicated: false,
+            ..Default::default()
+        };
+        enc_args.validate_cpu(false)?;
+        let mut enc_spec = RemoteSparkTtsSpec::from_args(&enc_args)?;
+        assert!(enc_spec.sidecar_only);
+        assert!(!enc_spec.dedicated);
+        enc_spec.install_process_deductions = false;
+        let connected = connect_remote_spark_tts_sidecar(enc_spec).await?;
+        assert!(connected.is_healthy());
+        assert!(!connected.dedicated());
+        assert!(
+            connected.reconcile_report().is_none(),
+            "encoder-only + sidecar rank must not run standalone --sidecar-only reconcile"
+        );
+        let stats = (connected.entry().stats.as_ref().unwrap())();
+        assert_eq!(stats["sidecar_only"], true);
+        assert_eq!(stats["dedicated"], false);
+        drop(connected);
+
+        let ded_args = SidecarArgs {
+            tts_peer: Some(sidecar_only_server.address().to_string()),
+            tts_auth_file: Some(key_path),
+            tts_plan_hash: Some(plan_hex.clone()),
+            tts_spark_rank: Some(0),
+            tts_sidecar_only: false,
+            tts_dedicated: true,
+            ..Default::default()
+        };
+        let ded_spec = RemoteSparkTtsSpec::from_args(&ded_args)?;
+        assert!(ded_spec.sidecar_only);
+        assert!(ded_spec.dedicated);
+
+        // 2. Impossible spec (`dedicated=true, sidecar_only=false`) fails closed immediately!
+        let err_invalid = connect_remote_spark_tts_sidecar(RemoteSparkTtsSpec {
+            peer: sidecar_only_server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            revision: Some(crate::config::DEFAULT_TTS_REVISION.into()),
+            aliases: vec!["qwen3-tts".into()],
+            default_voice: "vivian".into(),
+            deduction_bytes: None,
+            native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
+            blas_bytes: None,
+            sidecar_only: false,
+            dedicated: true,
+            placement_reason: "invalid dedicated without sidecar_only".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected dedicated=true without sidecar_only=true to fail closed")
+        .to_string();
+        assert!(
+            err_invalid.contains("dedicated=true requires sidecar_only=true"),
+            "{err_invalid}"
+        );
+
+        // 3. Real mismatch (`sidecar_only=false` vs worker `sidecar_only=true`) still fails closed!
+        let err_mismatch = connect_remote_spark_tts_sidecar(RemoteSparkTtsSpec {
+            peer: sidecar_only_server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            revision: Some(crate::config::DEFAULT_TTS_REVISION.into()),
+            aliases: vec!["qwen3-tts".into()],
+            default_voice: "vivian".into(),
+            deduction_bytes: None,
+            native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
+            blas_bytes: None,
+            sidecar_only: false,
+            dedicated: false,
+            placement_reason: "shared expected vs sidecar_only worker".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected hosting mode mismatch")
+        .to_string();
+        assert!(err_mismatch.contains("hosting mode mismatch"), "{err_mismatch}");
+
+        // 4. Reverse mismatch (`sidecar_only=true, dedicated=false` vs shared worker `sidecar_only=false`)
+        //    also fails closed!
+        let mut shared_handler = LoopbackTtsHandler::new(&plan_hex);
+        shared_handler.sidecar_only = false;
+        let shared_server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(shared_handler),
+        )?;
+        let err_rev = connect_remote_spark_tts_sidecar(RemoteSparkTtsSpec {
+            peer: shared_server.address(),
+            secret,
+            plan_hash,
+            spark_rank: 0,
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            revision: Some(crate::config::DEFAULT_TTS_REVISION.into()),
+            aliases: vec!["qwen3-tts".into()],
+            default_voice: "vivian".into(),
+            deduction_bytes: None,
+            native_ledger_bytes: Some(TTS_NATIVE_LEDGER_BYTES),
+            blas_bytes: None,
+            sidecar_only: true,
+            dedicated: false,
+            placement_reason: "sidecar_only expected vs shared worker".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected reverse hosting mode mismatch")
+        .to_string();
+        assert!(err_rev.contains("hosting mode mismatch"), "{err_rev}");
         Ok(())
     }
 }

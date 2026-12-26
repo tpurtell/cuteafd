@@ -821,6 +821,7 @@ def test_sidecar_tts_auto_defers_cuda_module_loading_lazy_until_resolved(tmp_pat
     assert spark_ok.returncode == 0, spark_ok.stderr
     argv = _extract_serve_argv(spark_ok, "serve-glmf")
     assert argv[argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
+    assert "--sidecar-tts-sidecar-only" in argv
     assert "--sidecar-tts-dedicated" in argv
     assert "CUDA_MODULE_LOADING=LAZY" in argv
     assert "CUDA_MODULE_LOADING=EAGER" not in argv
@@ -940,3 +941,119 @@ def test_sidecar_tts_and_asr_cohosted_and_spread_across_sparks_with_hub_mounts(t
         assert w[w.index("--sidecar-plan-hash") + 1] == s_tts_hash
         dsts = _docker_mount_destinations(w)
         assert len(dsts) == len(set(dsts)), f"duplicate spread worker mounts: {dsts}"
+
+
+def test_sidecar_tts_encoder_only_spark_decouples_sidecar_only_from_dedicated(tmp_path: Path) -> None:
+    # 1. `coordinator-gpus.py sidecar-admit --kind tts`: on an encoder-only or drafter-only
+    #    Spark rank (`experts=False, engram=False, encoder=...` or `drafter=True`), worker mode
+    #    MUST be `sidecar_only=True` while fault isolation stays `truly_dedicated=False`.
+    enc_dep = tmp_path / "encoder_only_plan.json"
+    enc_dep.write_text(json.dumps({
+        "spark_ranks": 2,
+        "spark_expert_world": 1,
+        "tts_sizing": TTS_SIZING,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": False, "encoder": None},
+            {"rank": 1, "experts": False, "engram": False, "encoder": {"kind": {"kind": "spark", "rank": 1}}},
+        ],
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "items": [
+                {"category": "weights", "bytes": 90 * GIB},
+                {"category": "kv", "bytes": 6 * GIB},
+            ]},
+            {"kind": "spark", "index": 0, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 60 * GIB}]},
+            {"kind": "spark", "index": 1, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 4 * GIB}]},
+        ]},
+    }))
+    admit = _selector(
+        tmp_path / "admit-enc-only", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(enc_dep),
+        "--sidecar-device", "auto", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert admit.returncode == 0, admit.stderr
+    data = json.loads(admit.stdout)
+    assert data["placement"] == "spark"
+    assert data["spark_rank"] == 1
+    assert data["sidecar_only"] is True
+    assert data["truly_dedicated"] is False
+
+    # Drafter-only Spark rank also has `sidecar_only=True, truly_dedicated=False`.
+    drafter_dep = tmp_path / "drafter_only_plan.json"
+    drafter_dep.write_text(json.dumps({
+        "spark_ranks": 2,
+        "spark_expert_world": 1,
+        "tts_sizing": TTS_SIZING,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": False, "encoder": None},
+            {"rank": 1, "experts": False, "engram": False, "encoder": None, "drafter": True},
+        ],
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "items": [
+                {"category": "weights", "bytes": 90 * GIB},
+                {"category": "kv", "bytes": 6 * GIB},
+            ]},
+            {"kind": "spark", "index": 0, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 60 * GIB}]},
+            {"kind": "spark", "index": 1, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 4 * GIB}]},
+        ]},
+    }))
+    drafter_admit = _selector(
+        tmp_path / "admit-drafter-only", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(drafter_dep),
+        "--sidecar-device", "auto", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert drafter_admit.returncode == 0, drafter_admit.stderr
+    drafter_data = json.loads(drafter_admit.stdout)
+    assert drafter_data["spark_rank"] == 1
+    assert drafter_data["sidecar_only"] is True
+    assert drafter_data["truly_dedicated"] is False
+
+    # 2. End-to-end `run-family.sh` launch with rank 1 as encoder-only + TTS sidecar:
+    #    - Worker on rank 1 receives BOTH `--sidecar-only` and `--encoder-only`
+    #    - Coordinator receives `--sidecar-tts-sidecar-only` and does NOT receive `--sidecar-tts-dedicated`
+    tts_snap = _make_fake_tts_snapshot(tmp_path / "tts-snap")
+    sparks_2 = (
+        "SPARK_COUNT=2\n"
+        "SPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+        "SPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    )
+    enc_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 2,
+        "spark_expert_world": 1,
+        "encoder": {"kind": {"kind": "spark", "rank": 1}, "replicas": []},
+        "encoder_plan_hash": "a" * 64,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": False, "encoder": None},
+            {"rank": 1, "experts": False, "engram": False, "encoder": {"kind": {"kind": "spark", "rank": 1}, "replicas": []}},
+        ],
+    }
+    res = _family_launch_result(
+        tmp_path / "launch-enc-only-tts",
+        {**SPLIT_CONFIGS["glm5_flash"], "vision_config": {"hidden_size": 1024}},
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=auto\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_TTS={tts_snap}\n"
+            + sparks_2
+        ),
+        physical_gpus=(0,),
+        encoder_plan=enc_plan,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready\nsidecar-only worker ready\nvision encoder ready"},
+        execute_workers=True,
+    )
+    assert res.returncode == 0, res.stderr
+    c_argv = _extract_serve_argv(res, "serve-glmf")
+    assert c_argv[c_argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
+    assert c_argv[c_argv.index("--sidecar-tts-spark-rank") + 1] == "1"
+    assert "--sidecar-tts-sidecar-only" in c_argv
+    assert "--sidecar-tts-dedicated" not in c_argv
+
+    workers = [a for a in _extract_worker_docker_argvs(res) if "--sidecar-listen" in a]
+    assert len(workers) == 1, res.stderr
+    w = workers[0]
+    assert "--sidecar-only" in w
+    assert "--encoder-only" in w
+    assert w[w.index("--sidecar-tts-snapshot") + 1] == str(tts_snap)

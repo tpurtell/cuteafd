@@ -798,6 +798,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                 "is_idle": is_idle,
                 "has_worker": has_worker,
                 "has_media": has_media,
+                "has_drafter": has_drafter,
                 "has_blas": has_blas,
                 "sidecar_count": sidecar_count,
                 "free_bytes": free_bytes,
@@ -816,7 +817,14 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         else:
             eligible = [c for c in spark_candidates if (not idle_only) or c["is_idle"]]
             # RFC §3.2 fixed deterministic rank order (`remaining_free` is NEVER a sort key!):
-            eligible.sort(key=lambda c: (not c["is_idle"], c["sidecar_count"], c["has_media"], c["rank"]))
+            eligible.sort(
+                key=lambda c: (
+                    not c["is_idle"],
+                    c["sidecar_count"],
+                    c["has_media"] or c["has_drafter"],
+                    c["rank"],
+                )
+            )
 
         chosen_spark = None
         chosen_price = None
@@ -850,14 +858,25 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             sidecar_only = chosen_spark["is_idle"]
             # Truly dedicated means zero primary experts/engram/media/drafter on this rank
             # (co-hosted sidecars on an idle Spark are STILL dedicated `--sidecar-only`!).
-            truly_dedicated = sidecar_only and (not chosen_spark["has_media"])
+            # An encoder-only or drafter-only rank still runs `expertd-native --sidecar-only`
+            # (worker mode: `sidecar_only=True`), while fault isolation stays non-dedicated
+            # (`truly_dedicated=False`) because the rank also serves primary media/drafter work.
+            truly_dedicated = (
+                sidecar_only
+                and (not chosen_spark["has_media"])
+                and (not chosen_spark["has_drafter"])
+            )
             reason = (
                 f"explicit pin spark:{rank}"
                 if effective == "spark-pin"
                 else (
                     f"idle Spark spark{rank} (--sidecar-only, 0 primary expert interference)"
-                    if chosen_spark["is_idle"]
-                    else f"shared expert Spark spark{rank} (explicit SIDECAR_DEVICE=spark / override)"
+                    if truly_dedicated
+                    else (
+                        f"encoder/drafter Spark spark{rank} (--sidecar-only, non-dedicated fault isolation)"
+                        if sidecar_only
+                        else f"shared expert Spark spark{rank} (explicit SIDECAR_DEVICE=spark / override)"
+                    )
                 )
             )
             return {

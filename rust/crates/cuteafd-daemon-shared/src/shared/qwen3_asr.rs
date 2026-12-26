@@ -2906,8 +2906,12 @@ pub struct RemoteSparkAsrSpec {
     pub deduction_bytes: Option<u64>,
     pub native_ledger_bytes: Option<u64>,
     pub blas_bytes: Option<u64>,
+    /// True when the Spark worker runs in `--sidecar-only` worker mode (no primary experts
+    /// or engram on this rank; includes both pure idle Sparks and encoder/drafter-only ranks).
+    pub sidecar_only: bool,
     /// True ONLY when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
-    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` recovery.
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` recovery and
+    /// standalone `--sidecar-only` Interval-1 reconciliation.
     pub dedicated: bool,
     pub placement_reason: String,
     /// Background `HEALTH` recovery poll interval for truly dedicated ranks (default 5 s).
@@ -2948,9 +2952,12 @@ impl RemoteSparkAsrSpec {
         );
         let model_id = args.resolved_asr_model_id();
         let aliases = args.resolved_asr_aliases(&model_id)?;
+        let sidecar_only = args.asr_sidecar_only || args.asr_dedicated;
         let placement_reason = args.asr_placement_reason.clone().unwrap_or_else(|| {
             if args.asr_dedicated {
                 format!("idle Spark spark{spark_rank} (--sidecar-only)")
+            } else if sidecar_only {
+                format!("encoder/drafter Spark spark{spark_rank} (--sidecar-only)")
             } else {
                 format!("shared expert Spark spark{spark_rank}")
             }
@@ -2967,6 +2974,7 @@ impl RemoteSparkAsrSpec {
             deduction_bytes: args.asr_deduction_bytes,
             native_ledger_bytes: args.asr_native_ledger_bytes,
             blas_bytes: args.asr_blas_bytes,
+            sidecar_only,
             dedicated: args.asr_dedicated,
             placement_reason,
             health_poll_interval: Duration::from_secs(5),
@@ -3237,6 +3245,11 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
     spec: RemoteSparkAsrSpec,
     reconcile_here: bool,
 ) -> Result<RunningRemoteSparkAsrSidecar> {
+    ensure!(
+        !spec.dedicated || spec.sidecar_only,
+        "spark{} invalid RemoteSparkAsrSpec: dedicated=true requires sidecar_only=true",
+        spec.spark_rank
+    );
     let expected_hash_hex = encode_hex_32(&spec.plan_hash);
     let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
 
@@ -3307,9 +3320,10 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
         probe.rank
     );
     ensure!(
-        probe.sidecar_only == spec.dedicated,
-        "spark{} CAFDSC03 PROBE hosting mode mismatch: coordinator expected dedicated={} but worker reported sidecar_only={}",
+        probe.sidecar_only == spec.sidecar_only,
+        "spark{} CAFDSC03 PROBE hosting mode mismatch: coordinator expected sidecar_only={} (dedicated={}) but worker reported sidecar_only={}",
         spec.spark_rank,
+        spec.sidecar_only,
         spec.dedicated,
         probe.sidecar_only
     );
@@ -3394,6 +3408,7 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
         reason = %spec.placement_reason,
         bytes = owner.planned_total_bytes,
         primary_kv_delta_bytes = 0u64,
+        sidecar_only = spec.sidecar_only,
         dedicated = spec.dedicated,
         peer = %spec.peer,
         plan_hash = %expected_hash_hex,
@@ -3473,6 +3488,7 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
     let stats_rank = spec.spark_rank;
     let stats_reason = spec.placement_reason.clone();
     let stats_bytes = owner.planned_total_bytes;
+    let stats_sidecar_only = spec.sidecar_only;
     let stats_dedicated = spec.dedicated;
     let stats_ledger = asr_ledger;
     let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
@@ -3488,6 +3504,7 @@ pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
             "reason": stats_reason,
             "bytes": stats_bytes,
             "primary_kv_delta_bytes": 0,
+            "sidecar_only": stats_sidecar_only,
             "dedicated": stats_dedicated,
             "worker_rss_bytes": stats_health.last_worker_rss.load(Ordering::Relaxed),
             "requests": stats_counters.requests.load(Ordering::Relaxed),
@@ -4572,6 +4589,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "kakapo SM121 --sidecar-only loopback qualification".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -5169,6 +5187,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "idle Spark test".into(),
             health_poll_interval: Duration::from_millis(50),
@@ -5284,6 +5303,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "dedicated --sidecar-only test".into(),
             health_poll_interval: Duration::from_millis(40),
@@ -5520,6 +5540,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "settled probe test".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -5554,6 +5575,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "settling timeout test".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -5576,8 +5598,60 @@ mod tests {
         );
         drop(never_settled);
 
-        // 2. Hosting mode mismatch MUST fail closed in BOTH directions:
-        //    (a) coordinator expects shared (dedicated=false) but worker reports sidecar_only=true
+        // 2. Decoupled worker mode vs fault isolation:
+        //    (a0) encoder-only + sidecar rank (`sidecar_only=true, dedicated=false`) MUST connect
+        //         cleanly to a `--sidecar-only` worker without running standalone reconcile!
+        let encoder_only_connected = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            sidecar_only: true,
+            dedicated: false,
+            placement_reason: "encoder-only + sidecar rank".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await?;
+        assert!(!encoder_only_connected.dedicated());
+        assert!(encoder_only_connected.reconcile_report().is_none());
+        drop(encoder_only_connected);
+
+        //    (a1) invalid spec (`dedicated=true, sidecar_only=false`) MUST fail closed immediately!
+        let err_invalid = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            sidecar_only: false,
+            dedicated: true,
+            placement_reason: "invalid dedicated without sidecar_only".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected invalid dedicated=true, sidecar_only=false failure")
+        .to_string();
+        assert!(err_invalid.contains("dedicated=true requires sidecar_only=true"), "{err_invalid}");
+
+        //    (a) coordinator expects shared (sidecar_only=false, dedicated=false) but worker reports sidecar_only=true
         let err_a = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
             peer: server.address(),
             secret: secret.clone(),
@@ -5590,6 +5664,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: false,
             dedicated: false,
             placement_reason: "mismatch shared vs sidecar_only".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -5598,12 +5673,12 @@ mod tests {
         })
         .await
         .err()
-        .expect("expected hosting mode mismatch (dedicated=false vs sidecar_only=true)")
+        .expect("expected hosting mode mismatch (sidecar_only=false vs sidecar_only=true)")
         .to_string();
         assert!(err_a.contains("hosting mode mismatch"), "{err_a}");
         drop(server);
 
-        //    (b) coordinator expects dedicated (dedicated=true) but worker reports sidecar_only=false
+        //    (b) coordinator expects dedicated (sidecar_only=true, dedicated=true) but worker reports sidecar_only=false
         let shared_server = SidecarRpcServer::start(
             SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
             Arc::new(ConfigurableProbeHandler {
@@ -5625,6 +5700,7 @@ mod tests {
             deduction_bytes: None,
             native_ledger_bytes: None,
             blas_bytes: None,
+            sidecar_only: true,
             dedicated: true,
             placement_reason: "mismatch dedicated vs shared".into(),
             health_poll_interval: Duration::from_secs(5),
@@ -5633,7 +5709,7 @@ mod tests {
         })
         .await
         .err()
-        .expect("expected hosting mode mismatch (dedicated=true vs sidecar_only=false)")
+        .expect("expected hosting mode mismatch (sidecar_only=true vs sidecar_only=false)")
         .to_string();
         assert!(err_b.contains("hosting mode mismatch"), "{err_b}");
         Ok(())
