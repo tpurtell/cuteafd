@@ -99,6 +99,37 @@ impl SampledClip {
         })
     }
 
+    /// Submit via the planner-selected local or remote encoder.
+    pub fn submit_on(
+        &self,
+        processor: &super::StillProcessor,
+        encoder: &mut crate::shared::vision::encoder::Encoder,
+        template: &[u32],
+        context: usize,
+    ) -> Result<super::PendingClip> {
+        use crate::shared::vision::encoder::Encoder;
+        match encoder {
+            Encoder::Local(client) => self.submit(processor, &client.service, template, context),
+            Encoder::Off => anyhow::bail!("Ling vision is disabled"),
+            Encoder::Remote(client) => {
+                ensure!(
+                    self.policy == processor.policy,
+                    "Ling clip sampled for a different checkpoint"
+                );
+                let (shape, mut encoded) = processor.plan_video(template, self.clip()?, context)?;
+                let ticket = client.submit_ling_clip(
+                    self.rgb.clone(),
+                    shape,
+                    std::mem::take(&mut encoded.features),
+                )?;
+                Ok(super::PendingClip {
+                    ticket,
+                    encoded: Some(encoded),
+                })
+            }
+        }
+    }
+
     /// Share the decoded buffer so queue pressure can be retried without decoding again.
     pub fn submit(
         &self,

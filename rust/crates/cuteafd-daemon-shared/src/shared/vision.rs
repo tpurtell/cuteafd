@@ -287,6 +287,10 @@ impl TowerSpec {
     pub fn from_snapshot(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
         let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join(name))?;
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
+        if ling_model(&cfg) == Some(LingModel::Flash33) {
+            return Self::ling_still(snapshot, max_tokens);
+        }
         match cfg["model_type"].as_str() {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
             Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),

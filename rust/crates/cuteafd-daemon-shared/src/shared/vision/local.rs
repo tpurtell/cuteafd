@@ -21,7 +21,7 @@ struct RunningBatch {
     elapsed_ms: f64,
 }
 pub struct LocalEncoder {
-    service: EncoderService,
+    pub(super) service: EncoderService,
     lut: Arc<[f32; 768]>,
     width: usize,
     limits: cuteafd_core::media::ImageEncodeLimits,

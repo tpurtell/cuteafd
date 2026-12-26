@@ -403,13 +403,16 @@ fn configure(s: &TcpStream, timeout: Duration) -> Result<()> {
     s.set_read_timeout(Some(timeout)).map_err(error)?;
     s.set_write_timeout(Some(timeout)).map_err(error)
 }
+mod ling;
+enum Queued { Media(Work), Clip(ling::Clip) }
 struct Work {
     job: EncodeJob,
     reply: mpsc::SyncSender<Result<EncodeOutput>>,
     cancelled: Arc<AtomicBool>,
 }
 struct Replica {
-    queue: Option<mpsc::SyncSender<Work>>,
+    queue: Option<mpsc::SyncSender<Queued>>,
+    clip: Arc<()>,
     socket: TcpStream,
     failed: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
@@ -480,7 +483,7 @@ impl RemoteEncoder {
             let failed = Arc::new(AtomicBool::new(false));
             let failure = failed.clone();
             let health = this.healthy.clone();
-            let (queue, jobs) = mpsc::sync_channel::<Work>(128);
+            let (queue, jobs) = mpsc::sync_channel::<Queued>(128);
             let expected = expected.clone();
             let owner = thread::Builder::new()
                 .name("remote-vision-owner".into())
@@ -498,6 +501,19 @@ impl RemoteEncoder {
                                         failure.store(true, Ordering::Release);
                                         _health.0.store(false, Ordering::Release);
                                     }
+                                }
+                                continue;
+                            }
+                        };
+                        let work = match work {
+                            Queued::Media(work)=>work,
+                            Queued::Clip(clip)=>{
+                                if failure.load(Ordering::Acquire) { continue; }
+                                if let Err(error)=clip.exchange(&mut stream) {
+                                    tracing::warn!(%address,%error,"Ling clip exchange failed");
+                                    failure.store(true, Ordering::Release);
+                                    _health.0.store(false, Ordering::Release);
+                                    break;
                                 }
                                 continue;
                             }
@@ -523,6 +539,7 @@ impl RemoteEncoder {
                 .map_err(error)?;
             this.replicas.push(Replica {
                 queue: Some(queue),
+                clip: Arc::new(()),
                 socket,
                 failed,
                 owner: Some(owner),
@@ -565,11 +582,11 @@ impl EncoderClient for RemoteEncoder {
             .queue
             .as_ref()
             .ok_or_else(|| error("vision encoder stopped"))?
-            .try_send(Work {
+            .try_send(Queued::Media(Work {
                 job,
                 reply,
                 cancelled: cancelled.clone(),
-            })
+            }))
             .map_err(|failure| match failure {
                 mpsc::TrySendError::Full(_) => MediaError::QueueFull,
                 mpsc::TrySendError::Disconnected(_) => error("vision encoder unavailable"),
@@ -704,10 +721,21 @@ impl EncoderServer {
         lut: Arc<[f32; 768]>,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::start_vision(address,handshake,service,lut,timeout,false)
+    }
+    pub(super) fn start_vision(
+        address: SocketAddr,
+        handshake: EncoderHandshake,
+        service: Arc<EncoderService>,
+        lut: Arc<[f32; 768]>,
+        timeout: Duration,
+        ling_video:bool,
+    ) -> Result<Self> {
         handshake.validate()?;
         let health = service.clone();
         let patch_size = handshake.patch_size;
-        Self::start_backend(
+        Self::start_with_video(
+            ling_video.then(||(service.clone(),lut.clone())),
             address,
             handshake.into(),
             timeout,
@@ -817,6 +845,20 @@ impl EncoderServer {
         handshake: Handshake,
         timeout: Duration,
         healthy: H,
+        encode: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&EncodeJob) -> Result<EncodeOutput> + Send + 'static,
+        H: Fn() -> bool + Send + 'static,
+    {
+        Self::start_with_video(None,address,handshake,timeout,healthy,encode)
+    }
+    fn start_with_video<F, H>(
+        video: Option<ling::Owner>,
+        address: SocketAddr,
+        handshake: Handshake,
+        timeout: Duration,
+        healthy: H,
         mut encode: F,
     ) -> Result<Self>
     where
@@ -858,6 +900,7 @@ impl EncoderServer {
                                             &stopped,
                                             &healthy,
                                             &mut encode,
+                                            video.as_ref(),
                                         )
                                     })
                             });
@@ -902,6 +945,7 @@ fn serve_connection<F, H>(
     stop: &AtomicBool,
     healthy: &H,
     encode: &mut F,
+    video: Option<&ling::Owner>,
 ) -> Result<()>
 where
     F: FnMut(&EncodeJob) -> Result<EncodeOutput>,
@@ -915,6 +959,10 @@ where
         }
         if opcode == 0 {
             put_u32(s, 0)?;
+            continue;
+        }
+        if let (ling::GRID,Handshake::Image(hs),Some(owner))=(opcode,handshake,video) {
+            ling::serve(s,hs,owner)?;
             continue;
         }
         let job = match (opcode, handshake) {
@@ -1331,6 +1379,28 @@ mod tests {
             4096,
         )
     }
+    #[test]
+    fn ling33_remote_clip_preserves_temporal_pairs_and_odd_tail() {
+        let (service, reply) = EncoderService::clip_queue_for_test();
+        let server = EncoderServer::start_vision(
+            "127.0.0.1:0".parse().unwrap(), handshake(), Arc::new(service),
+            Arc::new([0.;768]), IO, true,
+        ).unwrap();
+        let mut client = RemoteEncoder::connect(vec![server.address], handshake(), IO).unwrap();
+        let rgb = Arc::new((0..3*32*32*3).map(|v|v as u8).collect::<Vec<_>>());
+        let submit = |client:&mut RemoteEncoder| client.submit_ling_clip(rgb.clone(),[3,2,2],vec![0;8192]);
+        assert!(client.submit_ling_clip(rgb.clone(), [3,1,4],vec![0;8192]).is_err());
+        let first=submit(&mut client).unwrap();
+        assert!(matches!(submit(&mut client), Err(MediaError::QueueFull)));
+        let output: Vec<u16> = (0..8192).collect();
+        for (pair, expected) in rgb.chunks(2*32*32*3).zip(output.chunks(4096)) {
+            let (received,cancelled)=reply(Ok(expected.to_vec()));
+            assert!(!cancelled);
+            assert_eq!(received.as_slice(),pair);
+        }
+        assert_eq!(first.wait().unwrap(), output);
+    }
+
     fn server() -> EncoderServer {
         EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),

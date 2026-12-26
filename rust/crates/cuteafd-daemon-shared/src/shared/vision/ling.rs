@@ -6,8 +6,7 @@ use cuteafd_loader_ling3::families::ling3::vision::{
 };
 
 impl TowerSpec {
-    /// Explicit qualification path for VitRuntime::load and push::Contribution.
-    /// Keep out of from_snapshot until Ling positions and serving are qualified.
+    /// Bundled Bailing tower. Ling-3.2 still requires explicit qualification.
     pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
@@ -174,7 +173,7 @@ impl EncoderService {
             batch: false,
         };
         (service, move |result| {
-            let work = jobs.try_recv().expect("missing queued clip");
+            let work = jobs.recv_timeout(std::time::Duration::from_secs(5)).expect("missing queued clip");
             let EncoderJob::LingClip(job) = work.job else {
                 panic!("expected a clip")
             };
