@@ -2196,7 +2196,9 @@ extern "C" int32_t cuteafd_tts_bind_external_va(void* owner,
     return cudaErrorInvalidValue;
   }
   auto* o = static_cast<TtsOwner*>(owner);
-  if (!o->external_backing || o->weights_committed) return cudaErrorInvalidValue;
+  if (!o->external_backing || o->weights_committed || o->weights != nullptr) {
+    return cudaErrorInvalidValue;
+  }
   if (weights_bytes < o->ledger.weights_bytes || kv_bytes < o->ledger.kv_bytes ||
       workspace_bytes < o->ledger.workspace_bytes) {
     return cudaErrorMemoryAllocation;
@@ -2279,7 +2281,9 @@ extern "C" int32_t cuteafd_tts_upload(void* owner, uint64_t offset, const void* 
                                       uint64_t bytes) {
   if (!owner || !data || bytes == 0) return cudaErrorInvalidValue;
   auto* o = static_cast<TtsOwner*>(owner);
-  if (o->faulted || o->weights_committed) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->faulted || o->weights_committed) {
+    return cudaErrorInvalidValue;
+  }
   if (offset > o->spec.weight_bytes || bytes > o->spec.weight_bytes - offset) {
     return cudaErrorInvalidValue;
   }
@@ -2299,6 +2303,9 @@ extern "C" int32_t cuteafd_tts_commit_weights(void* owner) {
   if (!owner) return cudaErrorInvalidValue;
   auto* o = static_cast<TtsOwner*>(owner);
   if (o->faulted) return cudaErrorIllegalAddress;
+  if (o->external_backing || !o->weights || !o->kv_arena || !o->work_arena) {
+    return cudaErrorInvalidValue;
+  }
   int32_t e = drain_stream(o, 0);
   if (!e) o->weights_committed = true;
   return e;

@@ -1052,7 +1052,9 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_bind_external_va(
     return cudaErrorInvalidValue;
   }
   auto* o = static_cast<AudioOwner*>(opaque);
-  if (!o->external_backing || o->uploaded) return cudaErrorInvalidValue;
+  if (!o->external_backing || o->uploaded || o->weights != nullptr) {
+    return cudaErrorInvalidValue;
+  }
   if (weights_bytes < o->ledger.weights || workspace_bytes < o->ledger.workspace_total) {
     return cudaErrorMemoryAllocation;
   }
@@ -1176,7 +1178,7 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_reinit_external(void* opaque) {
 extern "C" int32_t cuteafd_qwen3_asr_audio_weight_arena(void* opaque, void** out_arena) {
   if (!opaque || !out_arena) return cudaErrorInvalidValue;
   auto* o = static_cast<AudioOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded) return cudaErrorInvalidValue;
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1190,7 +1192,9 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_upload_weights(
     void* opaque, const void* host_weights, uint64_t bytes) {
   if (!opaque || !host_weights) return cudaErrorInvalidValue;
   auto* o = static_cast<AudioOwner*>(opaque);
-  if (o->uploaded || bytes != o->spec.weight_bytes) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded || bytes != o->spec.weight_bytes) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1203,7 +1207,9 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_upload_weights(
 extern "C" int32_t cuteafd_qwen3_asr_audio_commit_weights(void* opaque) {
   if (!opaque) return cudaErrorInvalidValue;
   auto* o = static_cast<AudioOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || !o->workspace || o->uploaded) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1610,6 +1616,7 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_output_ptr(
     void* opaque, const uint16_t** out_ptr, void** out_stream) {
   if (!opaque || !out_ptr) return cudaErrorInvalidValue;
   auto* o = static_cast<AudioOwner*>(opaque);
+  if (!o->aut_out) return cudaErrorInvalidValue;
   *out_ptr = o->aut_out;
   if (out_stream) *out_stream = static_cast<void*>(o->stream);
   return 0;

@@ -997,7 +997,9 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_bind_external_va(
     return cudaErrorInvalidValue;
   }
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (!o->external_backing || o->uploaded) return cudaErrorInvalidValue;
+  if (!o->external_backing || o->uploaded || o->weights != nullptr) {
+    return cudaErrorInvalidValue;
+  }
   if (weights_bytes < o->ledger.weights || kv_bytes < o->ledger.kv ||
       workspace_bytes < o->ledger.workspace_total) {
     return cudaErrorMemoryAllocation;
@@ -1081,7 +1083,7 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_reinit_external(void* opaque) {
 extern "C" int32_t cuteafd_qwen3_asr_decoder_weight_arena(void* opaque, void** out_arena) {
   if (!opaque || !out_arena) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded) return cudaErrorInvalidValue;
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1095,7 +1097,9 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_upload_weights(
     void* opaque, const void* host_weights, uint64_t bytes) {
   if (!opaque || !host_weights) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded || bytes != o->spec.weight_bytes) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded || bytes != o->spec.weight_bytes) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1109,7 +1113,9 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_upload_weights(
 extern "C" int32_t cuteafd_qwen3_asr_decoder_commit_weights(void* opaque) {
   if (!opaque) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || !o->kv || !o->workspace || o->uploaded) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
