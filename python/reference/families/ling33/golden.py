@@ -14,6 +14,12 @@ import layer_major
 from families.ling3 import golden as base, sources, vision
 from families.ling33 import model
 
+ROOT_ARITHMETIC = {
+    "source": "Independent PyTorch port of inclusionAI/Ling-3.3-flash dc830a57",
+    "arithmetic": "FP8 weights with 128x128 block scales expanded in FP32, 63 KDA and 9 CSA "
+                  "layers with BF16 M-RoPE phases and FP32 pooled-key scoring. "
+                  "SwiGLU post-activation clamp 10 in layers 64 through 71.",
+}
 REVISION = "dc830a57e4d00d675978946b7a48f33115a6af6c"
 PINS = {
     "config.json": "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11",
@@ -79,7 +85,7 @@ class Family(base.Family):
         return {
             "reference": "Ling-3.3-flash layer-major F32 text reference with BF16 M-RoPE phases",
             "source_identity_provider": "families.ling33.golden",
-            "root_arithmetic": "FP8 block weights expanded in FP32, FP32 CSA, BF16 cos/sin",
+            "root_arithmetic": ROOT_ARITHMETIC,
             "official_geometry": "Full-M projections, router and head, untiled CSA, 64-token KDA",
             "open_decisions": {"numerics": self.numerics.as_dict(),
                                base.NUMERICS_PIN: base.numerics_digest(self.numerics)},

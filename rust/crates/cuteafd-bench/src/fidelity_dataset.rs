@@ -1166,7 +1166,6 @@ const LING3_ROUNDING_POINTS: [&str; 4] = ["kda_conv_round", "kda_qk_round", "mla
 fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
     let source = &provenance["source_pin"];
     let definition = &provenance["reference_definition"];
-    let forward = &provenance["official_forward"];
     let sha256 = |value: &Value| value.as_str().is_some_and(|s| s.len() == 64 &&
         s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     manifest["root_checkpoint"]["id"] == LING3_ROOT
@@ -1188,7 +1187,39 @@ fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && LING3_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
         && LING3_ROUNDING_POINTS.iter().all(|name| definition["rounding_points"][*name] == "f32")
         && definition["bf16_rounding_points"] == json!([])
-        && definition["tile_geometry"]["linear_rows"] == 128
+        && ling_forward_passes(provenance)
+}
+
+fn ling33_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    const ROOT: &str = "inclusionAI/Ling-3.3-flash";
+    const REVISION: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    let source = &provenance["source_pin"];
+    let definition = &provenance["reference_definition"];
+    let upstream = &source["upstream"];
+    manifest["root_checkpoint"]["id"] == ROOT
+        && manifest["root_checkpoint"]["revision"] == REVISION
+        && manifest["vocab"] == 157184
+        && provenance["source_identity_provider"] == "families.ling33.golden"
+        && source["checkpoint"] == ROOT && source["revision"] == REVISION
+        && upstream["config.json"] == provenance["snapshot_identity"]["config_sha256"]
+        && upstream["config.json"] == "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11"
+        && upstream["model.safetensors.index.json"] == "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca"
+        && upstream["modeling_bailing_moe_v3_3.py"] == "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2"
+        && ["numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
+            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256",
+            "ling33_model_sha256", "ling33_golden_sha256"]
+            .iter().all(|key| source[*key].as_str().is_some_and(|s| s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))))
+        && definition["rounding_points"] == json!({"kda_conv_round": "f32", "kda_qk_round": "f32",
+            "mla_gate_round": "f32", "rope_phase_round": "bf16"})
+        && definition["bf16_rounding_points"] == json!(["rope_phase_round"])
+        && ling_forward_passes(provenance)
+}
+
+fn ling_forward_passes(provenance: &Value) -> bool {
+    let definition = &provenance["reference_definition"];
+    let forward = &provenance["official_forward"];
+    definition["tile_geometry"]["linear_rows"] == 128
         && definition["harness_commit"] == provenance["harness_commit"]
         && forward["passed"] == true
         && forward["limits"] == json!({"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01})
@@ -2185,6 +2216,8 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             nemochonk_reference_sources(provenance, manifest)
         } else if manifest["family"] == "glm54" {
             glm54_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "ling33" {
+            ling33_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling3" {
             ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {

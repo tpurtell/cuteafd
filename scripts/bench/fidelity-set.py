@@ -28,10 +28,11 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "glm54", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "muse_glimmer", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3")
+            "muse_spark", "muse_glimmer", "mistral_large4", "nemochonk", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo", "ling3", "ling33")
 # Ling's tokenizer_config.json chat_template defaults enable_thinking to false while its
 # chat_template.jinja defaults to true; pin the thinking-on, preserved-thinking recipe.
-TEMPLATE_KWARGS = {"ling3": {"enable_thinking": True, "preserve_thinking": True}}
+TEMPLATE_KWARGS = {family: {"enable_thinking": True, "preserve_thinking": True}
+                   for family in ("ling3", "ling33")}
 REPO_FILES = ["rust/crates/cuteafd-api/src/openai/probe.rs", "scripts/bench/bench-agentic-session.py",
               "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
               "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
