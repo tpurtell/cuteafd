@@ -117,9 +117,13 @@ is refused.
   refused at the start. They have run on a card with a small model, not yet with GLM-5.4's weights.
 - A request goes on from a stored one only where a snapshot was taken, because the second pass keeps just its last
   rows. `PREFIX_PARTIAL=on` is refused. Snapshots are taken at the end of the prompt and of the answer, in front of the
-  first user message if at least 1,024 tokens of tools and system prompt come before it, and in front of the last two
-  messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`; `0` turns both off). Another question behind the same
-  system prompt doesn't compute it again.
+  first user message if at least 1,024 tokens of tools and system prompt come before it, and in front of the start of the
+  answer (`PREFIX_POINT_BOUNDARIES=auto`, the default, is the same as `1`; `0` turns both off). Another question behind
+  the same system prompt doesn't compute it again: with the K3 package on one RTX and two Sparks, a second session took
+  2.1 s instead of 7.3 s, and the first prompt with a new system prompt 0.56 s longer. TJ decided on these numbers that
+  it is on by default (Ask #428); [options.md](../options.md) says how they were measured and what was not.
+- `PREFIX_POINT_BOUNDARIES=2` adds a snapshot in front of the last message. It helps if a long document stands in an
+  earlier message and only the last question changes; recorded Claude Code sessions gained nothing from it.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
 - The host cache is on: `HOST_CACHE_BYTES=auto` takes what the served contexts can fill, in whole chunks of 256 MiB,
   but at most a quarter of the host's memory, or of the container's limit, and at most 32 GiB. The smallest size is

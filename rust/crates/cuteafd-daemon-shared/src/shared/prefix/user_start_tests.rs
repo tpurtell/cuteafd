@@ -169,7 +169,7 @@ async fn glm54_is_cut_in_front_of_the_first_user_message() -> Result<()> {
     let config: Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
     let images = Glm54Images::from_config(&config, 154_880)?;
     let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
-    let starts = MessageStarts::load(&snapshot, &GLM_MESSAGE_STARTS, Some(GLM_USER), true)?;
+    let starts = MessageStarts::load(&snapshot, &GLM_MESSAGE_STARTS, Some(GLM_USER), true)?.with_boundaries_by_default(1);
     let user = &starts.user;
     ensure!(user.len() == 1, "{user:?}");
     let quote = "[gMASK]<sop><|system|><|user|><|assistant|><|observation|><think></think><|begin_of_image|><|image|><|end_of_image|>";
@@ -198,7 +198,7 @@ async fn glm54_is_cut_in_front_of_the_first_user_message() -> Result<()> {
             ensure!(before.contains("SYSTEM_PART") && before.contains("TOOL_PART") && !before.contains("QUESTION"), "{case}");
             ensure!(after.starts_with("<|user|>QUESTION") && after.contains("ENVIRONMENT") && !after.contains("_PART"), "{case}");
             openings.insert(before[..before.find("# Tools").context("no tools")?].to_owned());
-            // Without message boundaries, and with the two that run.sh asks for.
+            // The server's default is one message boundary.
             for flags in [&["serve"][..], &["serve", "--prefix-point-boundaries", "2"]] {
                 let prefix = Cli::parse_from(flags).prefix;
                 let plan = |resume| prefix.plan(&starts, tokens, resume, |_| 1000, Some(0), spans);
