@@ -15,7 +15,7 @@ use super::{
     weights_push::Peers,
 };
 use crate::shared::{
-    experts::rtx::{dense::HostStaging, exl3::Exl3Tp2},
+    experts::rtx::exl3::Exl3Tp2,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
     memory::{budget, device::Device, weight_arena::{DeviceWeightArena, ReadyArena}},
     memory_report,
@@ -64,9 +64,6 @@ pub struct Planned {
     pub transfer: Option<Transfer>,
 }
 
-/// What the push of the vision tower takes on the host. This server has no tower.
-fn tower_staging() -> Option<HostStaging> { None }
-
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
 pub fn open(args: &EngineArgs, view: &CheckpointView, sms: &[u32]) -> Result<(Launch, PrefillPlan)> {
     let catalog = Catalog::open(view)?;
@@ -100,7 +97,7 @@ impl Planned {
             Err(error) => error,
         })?;
         let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
-        let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted, tower_staging())? {
+        let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
             Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
             None => (inputs, admitted, None),
         };

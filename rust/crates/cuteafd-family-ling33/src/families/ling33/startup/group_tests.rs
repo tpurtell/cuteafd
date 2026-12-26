@@ -159,21 +159,35 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     let snapshot = plan.launch.view.snapshot();
     setxattr(snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
     setxattr(snapshot.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
-    let admit = |inputs: &Ling33Inputs, tower: Option<HostStaging>| admit_transfer(route(snapshot, 2)?, &plan.launch, inputs, &plan.admitted, tower);
+    let pushed = admit_transfer(route(snapshot, 2)?, &plan.launch, &plan.inputs, &plan.admitted)?.context("not pushed")?;
     if vision == MediaMode::Off {
-        let pushed = admit(&plan.inputs, None)?.context("not pushed")?;
         assert!(matches!(pushed.transfer, Transfer::Pair(_)));
         assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")));
         return Ok(());
     }
-    let error = admit(&plan.inputs, None).err().context("admitted without the tower")?.to_string();
-    assert!(error.contains("its push receiver is not known"), "{error}");
-
+    let mounted = plan.inputs.vision.as_ref().unwrap().decoded_host_bytes;
+    assert!(mounted > 0);
+    let mut decode = pushed.admitted.solved.facts.allocations.iter().filter(|a| a.group == "vision Bf16Rows host decode");
+    if vision == MediaMode::Auto {
+        let owner = decode.next().context("missing Spark decode")?;
+        assert_eq!(owner.location, spark_location(0));
+        assert_eq!(owner.bytes, mounted);
+        assert!(decode.next().is_none());
+        assert!(pushed.inputs.weight_load.iter().all(|a| a.id != "ling33.push.tower"));
+        return Ok(());
+    }
+    assert!(decode.next().is_none());
+    let spec = TowerSpec::ling_still(snapshot, VISION_MAX_MERGED_ROWS)?;
+    assert_eq!(spec.decoded_host_bytes(false) as u64, mounted);
+    let actual = spec.push_host_staging()?;
+    assert_eq!(actual.table_bytes, spec.decoded_host_bytes(true));
+    assert!(actual.staging_bytes > 0 && actual.table_bytes > 0);
+    let admit = |inputs: &Ling33Inputs, tower: HostStaging| price(&plan.launch, inputs, &plan.admitted, || Ok(tower), Transfer::Pair);
     let tower = |staging_bytes| HostStaging { staging_bytes, table_bytes: 5 << 20, ..Default::default() };
     let mut loads = Vec::new();
     // The tower's group is smaller than the engine's, then larger.
     for tower in [tower(1 << 20), tower(8 << 30)] {
-        let pushed = admit(&plan.inputs, Some(tower))?.context("not pushed")?;
+        let pushed = admit(&plan.inputs, tower)?;
         assert_eq!(pushed.inputs.weight_load.iter().filter(|owner| matches!(owner.location.device, Place::Spark(_))).count(), 3 * sparks);
         let host = pushed.inputs.weight_load.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location));
         loads.push((host.map(|owner| owner.bytes).sum::<u64>(), ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
@@ -184,20 +198,24 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
         let mut inputs = plan.inputs.clone();
         let host = inputs.budgets.iter_mut().find(|budget| budget.locations.contains(&Location::HOST)).unwrap();
         host.headroom += pushed.admitted.solved.remaining(&host.id, Phase::Load).unwrap();
-        admit(&inputs, Some(tower))?;
+        admit(&inputs, tower)?;
         inputs.budgets.iter_mut().find(|budget| budget.locations.contains(&Location::HOST)).unwrap().headroom += 1;
-        let error = format!("{:#}", admit(&inputs, Some(tower)).err().context("admitted without the memory")?);
+        let error = format!("{:#}", admit(&inputs, tower).err().context("admitted without the memory")?);
         assert!(error.contains("push staging does not fit") && error.contains("'host' during checkpoint loading"), "{error}");
     }
     let [(engine, small), (charged, large)] = loads[..] else { unreachable!() };
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
-    let stored = stored_tower(&plan.launch, &plan.inputs)?;
-    assert!(stored.staging_bytes > 0 && stored.table_bytes > 0);
+    let charged = pushed.inputs.weight_load.iter().filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
+        .map(|a| a.bytes).sum::<u64>();
+    assert_eq!(charged, engine.max(tower_host_bytes(actual)?));
     Ok(())
 }
 
 #[test]
 fn a_full_package_is_planned_for_a_push_with_sparks() -> Result<()> { check_full(testing::expert_code_4bpw, 4, MediaMode::Rtx(Some(0))) }
+
+#[test]
+fn pushed_cards_leave_spark_vision_on_the_mount() -> Result<()> { check_full(testing::expert_code_4bpw, 4, MediaMode::Auto) }
 
 #[test]
 fn a_full_package_is_planned_for_a_push_without_sparks() -> Result<()> { check_full(testing::expert_code_2bpw, 0, MediaMode::Off) }

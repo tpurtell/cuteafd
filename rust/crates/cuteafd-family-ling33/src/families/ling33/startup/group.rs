@@ -7,11 +7,11 @@ use crate::families::ling33::weights_push::{Delivered, Group, Peers};
 use crate::shared::{
     experts::rtx::{dense::HostStaging, push::{load_alone_with_media, ring_bytes, PushPolicy}},
     memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}},
-    vision::push::Contribution,
+    vision::{push::Contribution, TowerSpec},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader_ling33::families::ling33::{admission, launch::Launch, placement::{spark_location, Admitted, Ling33Inputs}};
+use cuteafd_loader_ling33::families::ling33::{admission, catalog::VISION_MAX_MERGED_ROWS, launch::Launch, placement::{spark_location, Admitted, Ling33Inputs}};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging,
     placement::planner::{Allocation, Lifetime, Location, Phase},
@@ -106,15 +106,6 @@ impl<const N: usize> Receivers<N> {
 /// The host memory of [`land_tower`]: the ring of its one rank, which `HostStaging` never counts, and what fills from it.
 fn tower_host_bytes(staging: HostStaging) -> Result<u64> { Ok(u64::try_from(ring_bytes()? + staging.bytes()?)?) }
 
-/// For a plan without `TowerSpec::push_host_staging` (#1401): the steps never stage more than the whole tower.
-fn stored_tower(launch: &Launch, inputs: &Ling33Inputs) -> Result<HostStaging> {
-    let records = &launch.view.fitq2().context("Ling-3.3 pushes FITQ 2.0 packages")?.records;
-    let staging_bytes = launch.catalog.vision().filter_map(|(name, _)| records.get(name))
-        .flat_map(|record| record.parts.values()).map(|part| part.byte_length as usize).sum();
-    let table_bytes = inputs.vision.as_ref().map_or(0, |vision| vision.decoded_host_bytes as usize);
-    Ok(HostStaging { staging_bytes, table_bytes, ..Default::default() })
-}
-
 /// The receivers of one card or two.
 pub enum Transfer {
     Single(Receivers<1>),
@@ -129,8 +120,9 @@ pub struct Pushed {
 }
 
 /// Solves the plan again with the receivers of a push in place of the mounted reader. `None` for a mounted snapshot.
-/// `tower` is `TowerSpec::push_host_staging`; a plan with the vision tower on a card needs it.
-pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: Option<HostStaging>) -> Result<Option<Pushed>> {
+pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted) -> Result<Option<Pushed>> {
+    // Only the RTX tower uses a push receiver. Spark replicas always decode their own mounted snapshot.
+    let tower = || TowerSpec::ling_still(launch.view.snapshot(), VISION_MAX_MERGED_ROWS)?.push_host_staging();
     Ok(policy.plan(|| match launch.shape.gpus {
         1 => price(launch, inputs, prior, tower, Transfer::Single),
         2 => price(launch, inputs, prior, tower, Transfer::Pair),
@@ -138,13 +130,13 @@ pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs
     })?)
 }
 
-fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: Option<HostStaging>,
+fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: impl FnOnce() -> Result<HostStaging>,
     transfer: fn(Receivers<N>) -> Transfer) -> Result<Pushed> {
     let receivers = Receivers::plan(&Group::<N>::of(launch)?, &Experts::of(launch, inputs, prior.placement.onboard_layers)?)?;
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
-            let tower = tower_host_bytes(tower.context("Ling-3.3's plan has the vision tower on a card, and its push receiver is not known")?)?;
+            let tower = tower_host_bytes(tower()?)?;
             let engine = receivers.charges.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
                 .map(|owner| owner.bytes).sum::<u64>();
             if tower > engine {
@@ -166,8 +158,7 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
 /// For `cuteafd plan --layout`, so that it charges a pushed launch as the server does.
 pub fn register_push_planner() {
     admission::register_push_planner(|launch, inputs, prior| {
-        let tower = stored_tower(launch, inputs)?;
-        Ok(admit_transfer(PushPolicy::Required, launch, inputs, prior, Some(tower))?.context("a required push was not planned")?.admitted)
+        Ok(admit_transfer(PushPolicy::Required, launch, inputs, prior)?.context("a required push was not planned")?.admitted)
     });
 }
 
