@@ -1106,7 +1106,12 @@ Ling samples at 2 fps up to 512 frames. Each temporal pair uses one vision grid 
 The release image includes FFmpeg and FFprobe. A WIP image missing either program returns HTTP 503.
 The decoder applies quarter-turn display rotation and uses the source rate for timestamps even below 1 fps.
 Each grid must fit 4,096 vision tokens after resizing. Short 4K clips with fewer than 16 sampled frames
-can exceed this limit. Downscale the source in that case. Requests share 384 MiB for retained RGB pairs.
+can exceed this limit. Downscale the source in that case. With vision enabled the plan reserves
+384 MiB of host memory for RGB pairs even when idle. Concurrent requests share this space until
+encoding or prefix restoration completes. If it is busy the server returns HTTP 503 with `Retry-After`.
+Fetching and preparing a clip share a 60-second deadline. Each submitted pair has 60 seconds to encode.
+Queued pairs time out after 60 seconds without a submission or completion on the video lane.
+There is no cumulative timeout across all pair encodes.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the

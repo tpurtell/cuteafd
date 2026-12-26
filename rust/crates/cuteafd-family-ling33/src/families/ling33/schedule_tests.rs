@@ -603,6 +603,21 @@ fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
         assert_eq!(round_frontier(span.start+1, media.spans()), span.start);
         assert_ne!(prompt.keys.tokens()[span.start], expected[span.start]);
     }
+    // Exercise both ways into active decode. The encoder inputs must survive
+    // a stale prefix, but never remain charged through the answer.
+    use cuteafd_engine::media::{EmbeddingCache, FakeEncoder, MediaPoll, MediaWaiter};
+    let pixels = pairs.iter().map(|p| Arc::downgrade(&p.rgb8)).collect::<Vec<_>>();
+    drop(pairs);
+    let mut queue = MediaAdmission::new(EmbeddingCache::new(512 << 20), FakeEncoder::default(), 1);
+    queue.set_encode_limits(16, usize::MAX);
+    queue.set_temporal_limit(256);
+    let resume = if h > w { expected.len() } else { 0 };
+    let waiter = MediaWaiter::new(prompt, media, jobs, resume)?;
+    queue.enqueue(waiter).map_err(|(_, error)| error)?;
+    let MediaPoll::Ready(ready) = queue.poll(|_| false) else { anyhow::bail!("clip not ready") };
+    assert_eq!(queue.encoder().submitted == 0, resume > 0);
+    let (prompt, media) = ready.reconcile(resume).ok().expect("prefix unchanged").into_parts();
+    assert!(pixels.iter().all(|weak| weak.upgrade().is_none()));
     assert_eq!(still.positions(&expected, &prompt.job, &media)?.rows(0, expected.len())?,
         positions.rows(0, expected.len())?);
     Ok(())

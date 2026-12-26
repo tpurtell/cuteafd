@@ -537,7 +537,7 @@ impl StillProcessor {
     /// the enclosed image pad expands. Probe ids are already expanded.
     pub fn prepare(
         &self,
-        job: NativeRequest,
+        mut job: NativeRequest,
         tokens: Vec<u32>,
         context: usize,
     ) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
@@ -622,6 +622,14 @@ impl StillProcessor {
         let keys = MediaKeys::new(&tokens, self.markers.vocabulary, &spans)?;
         let media = RequestMedia::new(spans, self.hidden, tokens.len())?;
         probe::image_echo(&job, media.spans())?;
+        if video {
+            // EncodeJob keeps pixels through any prefix reconciliation retries.
+            // Once admission consumes the waiter, only grid metadata and keys
+            // are needed for M-RoPE and the rest of the answer.
+            for image in &mut job.media {
+                Arc::make_mut(image).rgb8 = Arc::default();
+            }
+        }
         Ok((Prompt { job, tokens, keys }, media, jobs))
     }
 }
