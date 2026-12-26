@@ -47,6 +47,12 @@ pub fn load_alone_with_media<'a, T>(snapshot: &std::path::Path,
     Ok(owners)
 }
 
+/// The receive ring of one coordinator rank, in any group.
+pub fn ring_bytes() -> Result<usize> {
+    use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
+}
+
 /// The group of `SparkAdmission::load_fitq2_core_routed` for a layout without Sparks: the cards hold every expert.
 pub fn load_fitq2_alone<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     devices: [crate::shared::memory::device::Device<'d>; N],
@@ -333,7 +339,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
             })
         }).collect::<Result<Vec<_>>>()?;
         let arena = if arena.is_empty() { None } else { Some(Sets::new(arena)?) };
-        let ring_bytes = slots.checked_mul(slot_bytes).context("push ring bytes overflow")?;
+        let ring_bytes = RegisteredRing::registered_bytes(slots, slot_bytes)?;
         let ring = join_stage(group, rank, device.id, "host-ring registration", ring_bytes,
             || RegisteredRing::new(library, slots, slot_bytes, Tag::staging("experts/rtx-push-ring"))
                 .map_err(|source| PushStartupError::StagingAllocation { device: device.id,
@@ -635,7 +641,6 @@ struct HostStagingBound {
 }
 
 fn sets_host_envelope(plans: &[&[CoordinatorExpertPlan]], dense: &[super::dense::HostStaging]) -> Result<HostStagingBound> {
-    use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     ensure!(dense.is_empty() || dense.len() == plans.len(), "push dense host rank identity");
     let sum = |plans: &[CoordinatorExpertPlan], bytes: fn(&CoordinatorExpertPlan) -> Result<usize>| -> Result<u64> {
         plans.iter().try_fold(0u64, |total, plan| total.checked_add(u64::try_from(bytes(plan)?)?)
@@ -645,7 +650,7 @@ fn sets_host_envelope(plans: &[&[CoordinatorExpertPlan]], dense: &[super::dense:
     let dense = (0..plans.len()).map(|rank| dense.get(rank).map_or(Ok(0), |p| p.bytes())
         .and_then(|bytes| Ok(u64::try_from(bytes)?))).collect::<Result<Vec<_>>>()?;
     let retained = plans.iter().map(|plans| sum(plans, CoordinatorExpertPlan::retained_host_bytes)).collect::<Result<Vec<_>>>()?;
-    let rings = (plans.len() * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES) as u64;
+    let rings = (plans.len() * ring_bytes()?) as u64;
     let total = expert.iter().chain(&dense).chain(&retained).try_fold(rings, |sum, bytes|
         sum.checked_add(*bytes).context("coordinator push host staging extent overflow"))?;
     Ok(HostStagingBound { total, expert, dense, retained })
