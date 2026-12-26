@@ -60,10 +60,12 @@ Loading onto two RTX cards through the mount has not been measured.
 | 1 RTX + 2 Sparks | 3 bits | 763,072 | 9 |
 | 1 RTX + 2 Sparks | 4 bits | refused: each Spark lacks memory | |
 | 1 RTX + 4 Sparks | 3 or 4 bits | 1,418,176 | 0 |
-| 2 RTX + 2 Sparks | 4 bits | 823,680 | 25 |
-| 2 RTX + 4 Sparks | 3 bits | 2,128,128 | 15 |
-| 2 RTX + 4 Sparks | 4 bits | 2,153,472 | 11 |
+| 2 RTX + 2 Sparks | 4 bits | 823,296 | 25 |
+| 2 RTX + 4 Sparks | 3 bits | 2,127,872 | 15 |
+| 2 RTX + 4 Sparks | 4 bits | 2,153,088 | 11 |
 
+- The runs on two cards described on this page were made while the plan charged 12 MiB per card for the driver. It now charges
+  20 MiB there, which makes these pools 256 or 384 tokens smaller.
 - 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
 - One request can use at most the whole pool. On 1 RTX + 2 Sparks that is less than the 1M context.
 - 0, 1, 3 and more than 4 Sparks are refused. The message says what helps: the package with 3-bit experts, 4 Sparks or
@@ -345,4 +347,4 @@ As of 2026-12-27:
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; the same output with and without the drafter in 10 of 10 cases; the [full quality test](#glm-54) in prefill and decode; the card at 94.48 of 94.56 GiB planned, at least 505 MiB free; with images off six of six answers right; with images on its [speed](#speed) with a build of GLM-5.4 alone, a prompt of 7,017 tokens with a second question from the prefix cache, and two questions about an image, all four right |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push, vision tower on a Spark; answers: 5 of 6 passed the check (the sixth, a function, runs correctly, but the check counted its draft in the thinking as repetition); a prompt of 7,017 tokens with a second question from the prefix cache and two questions about an image, all four right; 8 of 9 image requests, one without an answer after 6,000 tokens, cause open (#1421); [speed](#speed); the cards at 94.81 of 94.87 and 94.06 of 94.13 GiB planned, at least 169 MiB free. Not run: the quality test, `glm54-golden`, the drafter against none, `qualify-prefix-cache.py` |
 | The server on two RTX PRO 6000 and four Sparks, 3-bit package with the real weights | the same with the same results, without the nine image requests; the cards at 94.80 of 94.87 and 94.06 of 94.13 GiB planned, at least 173 MiB free |
-| What the driver takes on a card while loading, real weights | the plan charges 12 MiB per card; measured 8 to 12 MiB on one card, 12 MiB on each of two with 3 bits, and **16 MiB on each of two with 4 bits**, so 4 MiB more than charged |
+| What the driver takes on a card while loading, real weights | one card: measured 8 to 12 MiB, charged 12. Each of two cards: measured 12 MiB with 3 bits and 16 MiB with 4 bits, charged 20 since this change; the runs themselves were still planned with 12 |

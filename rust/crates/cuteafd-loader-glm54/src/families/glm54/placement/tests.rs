@@ -211,14 +211,16 @@ fn the_card_pays_the_rounding_of_every_scratch_allocation() {
     assert!(tail.bytes().unwrap() > lost(inputs.card_experts.workspace[0]));
 }
 
-/// What the driver takes after the sample is charged on every card, beside the code and the stream slabs (#1202).
+/// What the driver takes after the sample is charged on every card, beside the code and the stream slabs (#1202), and
+/// each of two cards pays more than one alone (#1212).
 #[test]
 fn every_card_pays_what_the_driver_takes_after_the_sample() {
-    for gpus in [1, 2] {
+    for (gpus, mib) in [(1, 12), (2, 20)] {
         let (_, Admitted { placement, .. }) = admitted(Case { code: "fq3", gpus, sparks: 2, ..CASE });
+        assert_eq!(placement.items.len(), gpus);
         for (gpu, items) in placement.items.iter().enumerate() {
             let name = format!("glm54/driver-after-sample/gpu{gpu}");
-            assert_eq!(items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>(), 12 << 20, "{items:?}");
+            assert_eq!(items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>(), mib << 20, "{items:?}");
         }
     }
 }
