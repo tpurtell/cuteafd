@@ -5880,7 +5880,7 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
     assert _kv_flag(plan, "--gqa-kv-cache") == setting
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
-    assert _kv_flag(serve, "--prefix-point-boundaries") == (None if family == "qwen4_moe" else "1")
+    assert _kv_flag(serve, "--prefix-point-boundaries") == ("0" if family == "qwen4_moe" else "1")
 
 
 def test_qwen_chat_boundary_can_be_disabled(tmp_path):
