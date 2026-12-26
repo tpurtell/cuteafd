@@ -2499,3 +2499,59 @@ fn equal_priority_wake_rechecks_live_active_and_never_cancels_racing_voice_reque
     let _ = pool.release(&held_pages);
 }
 
+#[test]
+fn pre_primary_cublas_elastic_plan_suppresses_duplicate_eager_blas_reserve() {
+    use crate::shared::elastic_vmm::{
+        device_has_pre_primary_cublas, install_elastic_sidecar_plans, ElasticSidecarPlan,
+        ELASTIC_SLOT_LFM3, ELASTIC_SLOT_TTS,
+    };
+
+    let _lock = reconcile::test_remote_arena_lock();
+    let dev = 94i32;
+    assert!(!device_has_pre_primary_cublas(dev));
+
+    // LFM3-only plan (pure CuTe, pre_primary_cublas_initialized = false) leaves device false.
+    let lfm3_plan = ElasticSidecarPlan {
+        slot_id: ELASTIC_SLOT_LFM3,
+        sidecar_id: "lfm3".into(),
+        priority: SidecarPriority::ActiveLlm,
+        device: dev,
+        spec: lfm3_slot_spec(ELASTIC_SLOT_LFM3, "lfm3", 2),
+        host_mirror: SidecarHostMirror {
+            sidecar_id: "lfm3".into(),
+            bytes: 64 * MIB,
+        },
+        pre_primary_cublas_initialized: false,
+        spawn: Box::new(|_| anyhow::bail!("unused in test")),
+    };
+    {
+        let _guard = install_elastic_sidecar_plans(vec![lfm3_plan]);
+        assert!(!device_has_pre_primary_cublas(dev));
+    }
+
+    // TTS/ASR plan (pre_primary_cublas_initialized = true) marks `dev` as already having
+    // cuBLAS initialized before primary baseline, and clears cleanly on guard drop!
+    let tts_plan = ElasticSidecarPlan {
+        slot_id: ELASTIC_SLOT_TTS,
+        sidecar_id: "tts".into(),
+        priority: SidecarPriority::VoiceRealtime,
+        device: dev,
+        spec: lfm3_slot_spec(ELASTIC_SLOT_TTS, "tts", 2),
+        host_mirror: SidecarHostMirror {
+            sidecar_id: "tts".into(),
+            bytes: 64 * MIB,
+        },
+        pre_primary_cublas_initialized: true,
+        spawn: Box::new(|_| anyhow::bail!("unused in test")),
+    };
+    {
+        let _guard = install_elastic_sidecar_plans(vec![tts_plan]);
+        assert!(device_has_pre_primary_cublas(dev));
+        assert!(!device_has_pre_primary_cublas(dev + 1));
+    }
+    assert!(
+        !device_has_pre_primary_cublas(dev),
+        "ElasticSidecarPlanGuard::drop must clear pre_primary_cublas device set"
+    );
+}
+

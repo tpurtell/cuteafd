@@ -507,6 +507,10 @@ type AudioEncodeFn = unsafe extern "C" fn(
 ) -> i32;
 type AudioOutputPtrFn =
     unsafe extern "C" fn(*mut c_void, *mut *const u16, *mut *mut c_void) -> i32;
+type AudioCreateExternalColdFn =
+    unsafe extern "C" fn(*const Qwen3AsrAudioSpec, i32, *mut *mut c_void) -> i32;
+type AudioBindExternalVaFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64) -> i32;
 type AudioLedgerFn = unsafe extern "C" fn(*mut c_void, *mut Qwen3AsrAudioLedger) -> i32;
 
 /// Borrowed handle to device-resident BF16 AuT embeddings `[token_count, 1024]`
@@ -640,6 +644,72 @@ impl NativeQwen3AsrAudio {
     /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
     /// addresses on `device` for the lifetime of this owner, and must be physically backed
     /// (with weights uploaded and `reinit_external()` completed) before calling `encode_to_device`.
+    /// Track 5 Elastic VMM Phase 1: create a cold external AuT owner that precomputes CPU
+    /// constants, creates the stream, and pre-warms cuBLAS + `cufftSetAutoAllocation(0)` cuFFT
+    /// plan BEFORE primary baseline sampling (`0 B` sidecar weight/workspace arenas).
+    ///
+    /// # Safety
+    /// Must run on the dedicated ASR worker OS thread that later invokes `bind_external_va`
+    /// and inference.
+    pub unsafe fn open_external_cold(
+        path: &Path,
+        spec: &Qwen3AsrAudioSpec,
+        device: i32,
+    ) -> Result<Self, Qwen3AsrError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_cold = *library
+            .get::<AudioCreateExternalColdFn>(b"cuteafd_qwen3_asr_audio_create_external_cold\0")?;
+        let encode_fn = *library.get::<AudioEncodeFn>(b"cuteafd_qwen3_asr_audio_encode\0")?;
+        let output_ptr_fn =
+            *library.get::<AudioOutputPtrFn>(b"cuteafd_qwen3_asr_audio_output_ptr\0")?;
+        let ledger_fn = *library.get::<AudioLedgerFn>(b"cuteafd_qwen3_asr_audio_get_ledger\0")?;
+        let mut owner = std::ptr::null_mut();
+        check(create_cold(spec, device, &mut owner))?;
+        if owner.is_null() {
+            return Err(Qwen3AsrError::InvalidInput(
+                "cuteafd_qwen3_asr_audio_create_external_cold returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            encode_fn,
+            output_ptr_fn,
+            ledger_fn,
+            backings: Default::default(),
+            external_backing: true,
+            device,
+            max_samples: spec.max_samples as usize,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Track 5 Elastic VMM Phase 2: bind invariant `weights_va` / `workspace_va` slices onto
+    /// an already-prewarmed cold AuT owner (`0 B` GPU allocations, zero GPU dereferences).
+    ///
+    /// # Safety
+    /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
+    /// addresses on `self.device` for the lifetime of this owner.
+    pub unsafe fn bind_external_va(
+        &mut self,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<(), Qwen3AsrError> {
+        let bind_fn = *self
+            .library
+            .get::<AudioBindExternalVaFn>(b"cuteafd_qwen3_asr_audio_bind_external_va\0")?;
+        check(bind_fn(
+            self.owner,
+            weights_va,
+            weights_bytes,
+            workspace_va,
+            workspace_bytes,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,
@@ -877,6 +947,17 @@ type DecDecodeBatchFn = unsafe extern "C" fn(
     *mut u32,
     *mut f32,
 ) -> i32;
+type DecCreateExternalColdFn =
+    unsafe extern "C" fn(*const Qwen3AsrDecoderSpec, i32, *mut *mut c_void) -> i32;
+type DecBindExternalVaFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+) -> i32;
 type DecLedgerFn = unsafe extern "C" fn(*mut c_void, *mut Qwen3AsrDecoderLedger) -> i32;
 type DecGetBackingsFn = unsafe extern "C" fn(*mut c_void, *mut RawDecoderBackings) -> i32;
 type DecDestroyBackingsFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
@@ -1038,6 +1119,82 @@ impl NativeQwen3AsrDecoder {
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device` for
     /// the lifetime of this owner, and must be physically backed (with weights uploaded and
     /// `reinit_external()` completed) before calling `prefill`, `prefill_chunk`, or `decode_one`.
+    /// Track 5 Elastic VMM Phase 1: create a cold external decoder owner that creates stream/event
+    /// and pre-warms the thread-local cuBLAS handle BEFORE primary baseline sampling (`0 B`
+    /// sidecar weight/KV/workspace arenas).
+    ///
+    /// # Safety
+    /// Must run on the dedicated ASR worker OS thread that later invokes `bind_external_va`
+    /// and inference.
+    pub unsafe fn open_external_cold(
+        path: &Path,
+        spec: &Qwen3AsrDecoderSpec,
+        device: i32,
+    ) -> Result<Self, Qwen3AsrError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_cold = *library.get::<DecCreateExternalColdFn>(
+            b"cuteafd_qwen3_asr_decoder_create_external_cold\0",
+        )?;
+        let prefill_fn = *library.get::<DecPrefillFn>(b"cuteafd_qwen3_asr_decoder_prefill\0")?;
+        let prefill_chunk_fn =
+            *library.get::<DecPrefillChunkFn>(b"cuteafd_qwen3_asr_decoder_prefill_chunk\0")?;
+        let decode_batch_fn =
+            *library.get::<DecDecodeBatchFn>(b"cuteafd_qwen3_asr_decoder_decode_batch\0")?;
+        let ledger_fn =
+            *library.get::<DecLedgerFn>(b"cuteafd_qwen3_asr_decoder_get_ledger\0")?;
+        let mut owner = std::ptr::null_mut();
+        check(create_cold(spec, device, &mut owner))?;
+        if owner.is_null() {
+            return Err(Qwen3AsrError::InvalidInput(
+                "cuteafd_qwen3_asr_decoder_create_external_cold returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            prefill_fn,
+            prefill_chunk_fn,
+            decode_batch_fn,
+            ledger_fn,
+            backings: DecoderBackings::default(),
+            external_backing: true,
+            device,
+            pool_tokens: spec.pool_tokens as usize,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Track 5 Elastic VMM Phase 2: bind invariant `weights_va`/`kv_va`/`workspace_va` slices
+    /// onto an already-prewarmed cold decoder owner (`0 B` GPU allocations).
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `self.device`
+    /// for the lifetime of this owner.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn bind_external_va(
+        &mut self,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        kv_va: *mut c_void,
+        kv_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<(), Qwen3AsrError> {
+        let bind_fn = *self
+            .library
+            .get::<DecBindExternalVaFn>(b"cuteafd_qwen3_asr_decoder_bind_external_va\0")?;
+        check(bind_fn(
+            self.owner,
+            weights_va,
+            weights_bytes,
+            kv_va,
+            kv_bytes,
+            workspace_va,
+            workspace_bytes,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,

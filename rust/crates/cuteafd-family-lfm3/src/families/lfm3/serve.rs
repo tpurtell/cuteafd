@@ -1702,6 +1702,7 @@ pub fn prepare_elastic_sidecar_plan(
         device,
         spec: slot_spec,
         host_mirror,
+        pre_primary_cublas_initialized: false,
         spawn,
     })
 }

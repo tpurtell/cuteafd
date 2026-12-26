@@ -2134,28 +2134,14 @@ extern "C" int32_t cuteafd_tts_create(const cuteafd_tts_spec* spec, int32_t devi
   return 0;
 }
 
-extern "C" int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int32_t device,
-                                               void* weights_va, uint64_t weights_bytes,
-                                               void* kv_va, uint64_t kv_bytes,
-                                               void* workspace_va, uint64_t workspace_bytes,
-                                               void** out_owner) {
-  if (!spec || !out_owner || !weights_va || !kv_va || !workspace_va) {
-    return cudaErrorInvalidValue;
-  }
-  if ((reinterpret_cast<uintptr_t>(weights_va) % kAlign) != 0 ||
-      (reinterpret_cast<uintptr_t>(kv_va) % kAlign) != 0 ||
-      (reinterpret_cast<uintptr_t>(workspace_va) % kAlign) != 0) {
-    return cudaErrorInvalidValue;
-  }
+extern "C" int32_t cuteafd_tts_create_external_cold(const cuteafd_tts_spec* spec, int32_t device,
+                                                    void** out_owner) {
+  if (!spec || !out_owner) return cudaErrorInvalidValue;
   *out_owner = nullptr;
 
   cuteafd_tts_ledger ledger{};
   int32_t e = cuteafd_tts_required(spec, &ledger);
   if (e) return e;
-  if (weights_bytes < ledger.weights_bytes || kv_bytes < ledger.kv_bytes ||
-      workspace_bytes < ledger.workspace_bytes) {
-    return cudaErrorMemoryAllocation;
-  }
 
   int current = -1;
   e = static_cast<int32_t>(cudaGetDevice(&current));
@@ -2172,21 +2158,77 @@ extern "C" int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int
   o->ledger.device_allocations = 0;
   o->device = device;
   o->external_backing = true;
+
+  auto cleanup = [&](int32_t err) -> int32_t {
+    o->blas_owner.reset();
+    o->blas = nullptr;
+    if (o->stream) {
+      cudaStreamDestroy(o->stream);
+      o->stream = nullptr;
+    }
+    delete o;
+    return err;
+  };
+
+  e = static_cast<int32_t>(cudaStreamCreateWithFlags(&o->stream, cudaStreamNonBlocking));
+  if (e) return cleanup(e);
+
+  // Pre-warm thread-local cuBLAS handle & EAGER modules at boot (before primary baseline
+  // sampling) while allocating ZERO sidecar weights/KV/workspace arenas.
+  cublasStatus_t bst = cuteafd::borrow_blas(false, o->blas_owner, "sidecar/qwen3-tts/workspace");
+  if (bst != CUBLAS_STATUS_SUCCESS) return cleanup(bs(bst));
+  o->blas = o->blas_owner->gemm;
+
+  *out_owner = o;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_tts_bind_external_va(void* owner,
+                                                void* weights_va, uint64_t weights_bytes,
+                                                void* kv_va, uint64_t kv_bytes,
+                                                void* workspace_va, uint64_t workspace_bytes) {
+  if (!owner || !weights_va || !kv_va || !workspace_va) {
+    return cudaErrorInvalidValue;
+  }
+  if ((reinterpret_cast<uintptr_t>(weights_va) % kAlign) != 0 ||
+      (reinterpret_cast<uintptr_t>(kv_va) % kAlign) != 0 ||
+      (reinterpret_cast<uintptr_t>(workspace_va) % kAlign) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  auto* o = static_cast<TtsOwner*>(owner);
+  if (!o->external_backing || o->weights_committed) return cudaErrorInvalidValue;
+  if (weights_bytes < o->ledger.weights_bytes || kv_bytes < o->ledger.kv_bytes ||
+      workspace_bytes < o->ledger.workspace_bytes) {
+    return cudaErrorMemoryAllocation;
+  }
   o->weights = static_cast<uint8_t*>(weights_va);
   o->kv_arena = static_cast<uint8_t*>(kv_va);
   o->work_arena = static_cast<uint8_t*>(workspace_va);
-
-  e = static_cast<int32_t>(cudaStreamCreateWithFlags(&o->stream, cudaStreamNonBlocking));
-  if (e) {
-    delete o;
-    return e;
-  }
-
   // Pure pointer arithmetic across invariant external VAs (zero GPU dereferences while Cold).
   layout_kv(o);
   layout_workspace(o);
+  return 0;
+}
 
-  *out_owner = o;
+extern "C" int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int32_t device,
+                                               void* weights_va, uint64_t weights_bytes,
+                                               void* kv_va, uint64_t kv_bytes,
+                                               void* workspace_va, uint64_t workspace_bytes,
+                                               void** out_owner) {
+  if (!spec || !out_owner || !weights_va || !kv_va || !workspace_va) {
+    return cudaErrorInvalidValue;
+  }
+  *out_owner = nullptr;
+  void* owner = nullptr;
+  int32_t e = cuteafd_tts_create_external_cold(spec, device, &owner);
+  if (e) return e;
+  e = cuteafd_tts_bind_external_va(
+      owner, weights_va, weights_bytes, kv_va, kv_bytes, workspace_va, workspace_bytes);
+  if (e) {
+    (void)cuteafd_tts_destroy(owner);
+    return e;
+  }
+  *out_owner = owner;
   return 0;
 }
 
@@ -2210,6 +2252,7 @@ extern "C" int32_t cuteafd_tts_reinit_external(void* owner) {
   auto* o = static_cast<TtsOwner*>(owner);
   if (!o->external_backing) return cudaErrorInvalidValue;
   if (o->faulted) return cudaErrorIllegalAddress;
+  if (!o->weights || !o->kv_arena || !o->work_arena) return cudaErrorInvalidValue;
   int cur = -1;
   int32_t e = static_cast<int32_t>(cudaGetDevice(&cur));
   if (e) return e;
