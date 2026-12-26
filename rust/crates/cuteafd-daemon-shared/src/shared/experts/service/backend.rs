@@ -1020,18 +1020,14 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
 }
 
 pub(super) fn fitq2_workspace(
-    _source: &super::Fitq2SparkSource,
     config: &NativeExpertServiceConfig,
     prepared: &super::modules::Fitq2PreparedRank,
 ) -> Result<usize> {
     let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
     let selected_layers: Vec<usize> = prepared.staged_layers.iter().map(|(layer, _)| *layer).collect();
     cuteafd_core::ExpertPackage::check_cover(&prepared.packages, &selected_layers)?;
-    let active: Vec<&cuteafd_core::ExpertPackage> = prepared
-        .packages
-        .iter()
-        .filter(|entry| selected_layers.iter().any(|l| entry.layers.contains(l)))
-        .collect();
+    let active: Vec<&cuteafd_core::ExpertPackage> =
+        cuteafd_core::ExpertPackage::held(&prepared.packages, &selected_layers).into_iter().map(|(entry, _)| entry).collect();
     let lead_geometry = prepared.packages[0].geometry;
     let ws = spark_execution_workspace(config, |capacity, _, staging_rows, _| {
         let device = Exl3Worker::plan_for_packages_with_geometry(
@@ -1061,7 +1057,7 @@ pub(super) fn load_fitq2<'a>(
     if let Some(stream) = push {
         return super::push_fitq2::load(library, source, config, prepared, stream);
     }
-    let workspace = fitq2_workspace(source, config, &prepared)?;
+    let workspace = fitq2_workspace(config, &prepared)?;
     let super::modules::Fitq2PreparedRank {
         packages,
         exports: _,

@@ -52,6 +52,15 @@ impl ExpertPackage {
         entries.iter().find(|entry| entry.layers.contains(&layer)).ok_or(ExpertPackageError::Uncovered { layer })
     }
 
+    /// Of `entries`, those with one of `layers`, each with the ascending positions in `layers` of its layers. An entry
+    /// without a layer there binds no program and allocates nothing.
+    pub fn held<'e>(entries: &'e [Self], layers: &[usize]) -> Vec<(&'e Self, Vec<usize>)> {
+        entries.iter().filter_map(|entry| {
+            let members: Vec<usize> = (0..layers.len()).filter(|&index| entry.layers.contains(&layers[index])).collect();
+            (!members.is_empty()).then_some((entry, members))
+        }).collect()
+    }
+
     /// [`Self::check`], and every one of `layers` has its entry.
     pub fn check_cover(entries: &[Self], layers: &[usize]) -> Result<(), ExpertPackageError> {
         Self::check(entries)?;
@@ -94,6 +103,12 @@ mod tests {
         assert_eq!(ExpertPackage::of(&entries, 63).unwrap().package, PathBuf::from("plain"));
         assert_eq!(ExpertPackage::of(&entries, 64).unwrap().geometry, ExpertGeometry::LING33_CLAMP10);
         assert_eq!(ExpertPackage::check_cover(&entries, &[3]), Err(ExpertPackageError::Uncovered { layer: 3 }));
+        // Only the packages with a layer among those held, each with the places of its layers.
+        let held = |layers: &[usize]| ExpertPackage::held(&entries, layers).into_iter()
+            .map(|(entry, members)| (entry.package.to_str().unwrap(), members)).collect::<Vec<_>>();
+        assert_eq!(held(&[62, 63, 64]), [("plain", vec![0, 1]), ("clamped", vec![2])]);
+        assert_eq!(held(&[70, 71]), [("clamped", vec![0, 1])]);
+        assert_eq!(held(&[]), []);
     }
 
     #[test]
