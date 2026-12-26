@@ -42,6 +42,19 @@ fn write_exported_buffers(bank: &RoutedBank) -> Result<()> {
         class(bank.routed), bank.programs, bank.rows))
 }
 
+/// Programs for the cards of `bank` that compute nothing, with the buffers the exporter writes: by activation, then by the
+/// rows they take. They have to outlive the experts that run them.
+pub(in crate::families::ling33) fn install_card_programs(bank: &RoutedBank) -> Result<[Vec<cuteafd_ffi::NativeLibrary>; 2]> {
+    write_exported_buffers(bank)?;
+    let capacities = bank.programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), bank.rows)?;
+    let install = |held: ActivationClass| {
+        let directories: Vec<_> = capacities.iter().map(|&capacity| bank.card_dir(held).join(bank.programs.export(capacity))).collect();
+        install_cpu_slot_modules(&directories, held.geometry(), bank.cards, class(bank.routed), 4)
+    };
+    let [first, second] = ActivationClass::ALL;
+    Ok([install(first)?, install(second)?])
+}
+
 /// The records of `programs` for one activation on one of `world` cards or Sparks, with the buffers the exporter writes.
 fn write_exported(directory: &std::path::Path, held: ActivationClass, world: usize, spark: bool, class: SlotClass,
     programs: RoutedPrograms, rows: usize) -> Result<()> {
@@ -232,12 +245,8 @@ fn a_card_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
     fixture.configure_memory(&library, 0, 96 << 30)?;
     let build = tempfile::tempdir_in(fixture.directory())?;
     let bank = bank(package(), build.path(), 1, 0)?;
-    let routed = catalog.routed_programs(view)?;
     let capacities = bank.programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), ROWS)?;
-    let modules = ActivationClass::ALL.map(|held| {
-        let directories: Vec<_> = capacities.iter().map(|&capacity| bank.card_dir(held).join(bank.programs.export(capacity))).collect();
-        install_cpu_slot_modules(&directories, held.geometry(), 1, class(routed), 4).unwrap()
-    });
+    let modules = install_card_programs(&bank)?;
     let device = Device { library: &library, id: 0 };
     let checked = preflight(view, &catalog.cfg, &bank, &[63, 64], &[0], &[usize::MAX])?;
     let mut lane = mount_cards(&[device], view, &bank, checked)?.pop().flatten().context("a card without experts")?;

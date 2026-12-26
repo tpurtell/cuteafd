@@ -197,13 +197,14 @@ void fixture_extent_only(void) { extent_only = 1; immediate_copies = 1; }
 int fixture_is_extent_only(void) { return extent_only; }
 static void event(char value);
 void fixture_emit_event(char value) { event(value); }
+/* Extent-only mode takes these launches and computes nothing, like its copies. */
 int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
     void *out, uint64_t count, uint32_t dtype, void *stream) {
-    (void)routed; (void)shared; (void)out; (void)count; (void)dtype; (void)stream; return 1;
+    (void)routed; (void)shared; (void)out; (void)count; (void)dtype; (void)stream; return extent_only ? 0 : 1;
 }
 int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out,
     uint64_t count, uint32_t dtype, void *stream) {
-    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return 1;
+    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return extent_only ? 0 : 1;
 }
 /* Allocation-only expert construction resolves these ABIs but never launches. */
 int64_t cuteafd_l2_cache_bytes(void) { return 96 * 1024 * 1024; }
