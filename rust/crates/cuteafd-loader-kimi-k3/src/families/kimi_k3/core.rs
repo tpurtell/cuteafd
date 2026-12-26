@@ -572,10 +572,19 @@ impl CoreInventory {
                     && expected.get(&format!("{stem}.weight")).is_some_and(|shape|
                         shape.first() == Some(&(cfg.kv_lora_rank + cfg.qk_rope_dim))),
             }))?;
+        // Plain BF16 checkpoints may be incomplete. Only require weights
+        // consumed by FP8 conversion or a mixed attention group here.
+        let require_weight = |name: &str| -> Result<()> {
+            if let Some(reason) = checkpoint.unavailable_tensor(name) {
+                anyhow::bail!("Kimi K3 checkpoint: {reason}");
+            }
+            Ok(())
+        };
         let mut native = BTreeMap::new();
         for (name, shape) in expected {
             let Some(stem) = name.strip_suffix(".weight") else { continue; };
             if checkpoint.converts_to_fp8(name) {
+                require_weight(name)?;
                 let actual = &checkpoint.header(name).context("validated Kimi FP8 header disappeared")?.shape;
                 ensure!(actual == shape, "{name}: Kimi FP8 expected {shape:?}, found {actual:?}");
                 let axis = split(stem).or_else(|| dense_ffn_split(stem)).context("Kimi FP8 split missing")?;
@@ -590,6 +599,7 @@ impl CoreInventory {
             if !projections.keys().any(|s| s.rsplit_once('.').is_some_and(|(parent, _)| parent == group)) {
                 continue;
             }
+            require_weight(name)?;
             let selected = checkpoint.projection(stem)?;
             let cuteafd_loader_placement::plan::checkpoint::ProjectionStorage::Native { dtype, shape: actual } = selected.storage else { continue; };
             ensure!(stem.ends_with(".o_proj") || stem.ends_with(".q_b_proj"),
