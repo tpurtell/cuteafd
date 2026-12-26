@@ -176,7 +176,7 @@ impl Launch {
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
         let ranks = (0..sparks).map(|rank| Ok((
             self.bank.spark_layers(&self.view, rank, &order)?,
-            self.bank.spark_workspace(rank, &executions)?.total().context("Spark workspace overflow")?,
+            self.bank.spark_workspace(rank, &executions)?,
         ))).collect::<Result<Vec<_>>>()?;
         (0..=order.len()).map(|held| {
             if held == order.len() { return Ok(vec![SparkCharge::default(); sparks]); }
@@ -184,8 +184,8 @@ impl Launch {
                 spark_ranks: sparks, prefill_lanes: 1 };
             ranks.iter().enumerate().map(|(rank, (staged, workspace))| {
                 let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
-                let owners = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings, io.endpoint_staging, *workspace]
-                    .into_iter().try_fold(0u64, u64::checked_add).context("Spark owners overflow")?;
+                // The execution slots already hold input rows, routes and the output plane.
+                let owners = io.serve_owners(*workspace)?;
                 let experts = rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?.bytes() as u64;
                 Ok(SparkCharge { experts, owners, runtime })
             }).collect()

@@ -117,7 +117,8 @@ def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
         geometries.update({cls: set(re.findall(r'"(\w+)"', names)) for cls in re.findall(r"Self::(\w)", classes)})
     assert list(registry.FITQ_SLOT_CLASSES) == list(registry.FITQ_SLOT_CLASS_GEOMETRIES) == sorted(tables, key="LMHX".index)
     package = {"glmf": "glm5_flash", "qwen4moe": "qwen4_moe", "nemochonk_nano": "nemochonk",
-               "nemochonk_flash": "nemochonk", "hy4f": "hy4_flash", "glm": "glm54"}
+               "nemochonk_flash": "nemochonk", "hy4f": "hy4_flash", "glm": "glm54",
+               "ling33_unclamped": "ling33", "ling33_clamp10": "ling33"}
     for cls, bits in registry.FITQ_SLOT_CLASSES.items():
         block = re.search(rf"const {tables[cls]}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
         assert tuple(symbols[s.strip()] for s in block.split(",") if s.strip()) == bits, cls
@@ -134,7 +135,7 @@ def test_exporter_registry_has_the_engines_classes_names_and_families() -> None:
     for geometry in registry.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]:
         for cls, bits in registry.fitq_slot_classes(geometry).items():
             program = registry.fitq_slot_a8_decode(geometry, cls)
-            assert program == ("X" if cls == "H" and geometry in ("glmf", "hy4f") else cls)
+            assert program == ("X" if cls == "H" and geometry in ("glmf", "hy4f", *registry.LING33_EXPERTS) else cls)
             assert registry.fitq_slot_bits("a8_decode", program, bits)
     assert not registry.fitq_slot_bits("a16_decode", "X", registry.FITQ_SLOT_CLASSES["H"])
     assert "(Self::H, SlotKernel::A8Decode, Self::X)" in source

@@ -1716,7 +1716,7 @@ mod tests {
                 .env(CHILD, "1")
                 .output()?;
             ensure!(
-                output.status.success(),
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "load_fitq2 child failed: status={}\nstdout:\n{}\nstderr:\n{}",
                 output.status,
                 String::from_utf8_lossy(&output.stdout),
@@ -1994,6 +1994,23 @@ mod tests {
             device, &view, pkg.path(), RtxShard::Tp2 { rank: 0 }, vec![1], stale, 2 << 30,
         ).err().context("accepted changed FITQ workspace")?;
         assert!(err.to_string().contains("workspace changed after admission"));
+        assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
+
+        // Push must use the same geometry, exact workspace and matched TP2
+        // layers, even before the first arena allocation.
+        use crate::shared::experts::rtx::exl3::glmf_fitq2::RoutedDelivery;
+        let delivery = |rank: u8, ws, budget| RoutedDelivery::prepare(
+            &view, i32::from(rank), pkg.path(), RtxShard::Tp2 { rank }, &[1], ws, budget,
+        );
+        assert!(delivery(0, stale, 2 << 30).is_err());
+        assert!(delivery(0, workspace(128)?, 1 << 30).is_err());
+        let left = delivery(0, workspace(128)?, 2 << 30)?;
+        let right = delivery(1, workspace(128)?, 2 << 30)?;
+        assert!(left.set(0, 0).is_err());
+        let a = left.set(2 << 30, 2 << 30)?;
+        let b = right.set(2 << 30, 2 << 30)?;
+        a.check_pair(&b)?;
+        assert!(a.check_pair(&a).is_err());
         assert_eq!(fixture.events()?.matches('D').count(), allocs_before);
 
         // 1. Undersized budget fails closed inside `load_fitq2` admission BEFORE any CUDA alloc.

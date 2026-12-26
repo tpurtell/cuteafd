@@ -155,6 +155,36 @@ fn admitted(case: Case) -> (Arc<Glm54Inputs>, Admitted) {
 fn rounded(bytes: usize) -> u64 { (bytes as u64).next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES) }
 
 #[test]
+fn spark_charge_counts_intake_once() -> anyhow::Result<()> {
+    use crate::families::glm54::routed;
+    use cuteafd_loader_placement::placement::SparkWorkingSet;
+
+    let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 2752,
+        ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None };
+    let executions = routed::spark_executions(2752, 64, 3)?;
+    // Per-rank device workspace from the K4 worker ledgers at decode 64 and prefill 2752.
+    for (sparks, device) in [(2, 177_531_992), (4, 162_942_040)] {
+        let launch = Case { sparks, ..CASE }.launch()?;
+        let charges = launch.spark_charges()?;
+        let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks)?;
+        let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: (3..78).collect(),
+            spark_ranks: sparks, prefill_lanes: 1 };
+        for rank in 0..sparks {
+            let workspace = launch.bank.spark_workspace(rank, &executions)?;
+            assert_eq!((workspace.device_bytes, workspace.pinned_bytes), (device, 532_480));
+            let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
+            assert!(io.intake > 0);
+            let expected = device + 532_480 + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging;
+            for active in &charges[..charges.len() - 1] {
+                assert_eq!(active[rank].owners, expected);
+            }
+            assert_eq!(charges.last().unwrap()[rank].owners, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn every_layout_is_planned_or_refused_for_the_right_reason() {
     for (code, half_bits) in [("fq4", 8), ("fq3", 6)] {
         // 75 layers of 256 experts with three matrices of 2048 x 6144: 337.5 and 253.1 GiB.

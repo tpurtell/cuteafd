@@ -10,22 +10,39 @@ use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::routed_programs;
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging, plan_routed_layer_staging_abi,
+        ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms, RoutedLayerStaging, plan_routed_layer_staging_abi,
     },
     plan::checkpoint::CheckpointView,
 };
 use std::collections::BTreeSet;
 
-pub(in crate::shared::experts) fn plan(
+/// Resolve the manifest-wide ABI once for the rank, including when the
+/// selected suffix contains fewer distinct codes than the full checkpoint.
+pub(in crate::shared::experts) fn plans(
+    view: &CheckpointView,
+    layers: &[usize],
+    world: usize,
+    rank: usize,
+    policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    spark: bool,
+) -> Result<(Fitq2RoutedPrograms, Vec<RoutedLayerStaging>)> {
+    let programs = routed_programs(view)?.context("missing GLM Flash FITQ 2.0 routed layers")?;
+    let plans = layers.iter()
+        .map(|&layer| plan(view, layer, world, rank, policy, spark, programs))
+        .collect::<Result<_>>()?;
+    Ok((programs, plans))
+}
+
+fn plan(
     view: &CheckpointView,
     layer: usize,
     world: usize,
     rank: usize,
     policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     spark: bool,
+    programs: Fitq2RoutedPrograms,
 ) -> Result<RoutedLayerStaging> {
     let geometry = ExpertGeometry::GLM5_FLASH;
-    let programs = routed_programs(view)?.context("missing GLM Flash FITQ 2.0 routed layers")?;
     let records = &view.fitq2().context("missing FITQ 2.0 manifest")?.records;
     let short = format!("model.layers.{layer}.mlp");
     let long = format!("model.language_model.layers.{layer}.mlp");
