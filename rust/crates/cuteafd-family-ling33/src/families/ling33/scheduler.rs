@@ -1,7 +1,8 @@
 //! Ling-3.3-flash under the shared scheduler, which owns admission, batching, token selection and acceptance.
 use super::{
     engine::{Engine, Frame},
-    host::{Call, Host, Job, Rows},
+    host::{Call, Host, Job, Rows, Taps},
+    layers::Schedule,
     owners::Owner,
     pools::{self, IndexTable, UNIT_ROWS},
     prefill::{self, Runner},
@@ -305,6 +306,21 @@ impl<'a, M, X> Backend<'a, M, X> {
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
         Ok(())
+    }
+
+    /// From now on every step hands `taps` the stream after each layer. For the self-test's dump, which owns the backend: a
+    /// server's list has no taps without a drafter, and the launches of the list stay as they are.
+    pub(super) fn tap_every_layer(&mut self, taps: Box<dyn Taps + 'a>) {
+        let engine = &mut self.engine;
+        engine.list = Schedule::new(&engine.cfg, engine.gpus.len(), &(1..=engine.cfg.layers).collect::<Vec<_>>());
+        self.host.borrow_mut().taps = Some(taps);
+    }
+
+    /// Prefills `tokens` with the logits of the last `logit_rows` rows, and hands over `taps` of them.
+    pub(super) fn prefill_tapped(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool)
+        -> Result<DeviceLogits> {
+        self.prefill(&mut [(placement, tokens)], logit_rows, taps, pool)?;
+        self.logits(logit_rows)
     }
 
     /// Runs one row through all layers, before any request does. Afterwards everything that steps allocate is there, and
