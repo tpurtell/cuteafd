@@ -606,6 +606,8 @@ pub(crate) fn load_fitq2_layers<'a>(
     let arena = DeviceWeightArena::new(device, layout, tag)?;
     let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
     let mut stager = Fitq2Stager::new(view.snapshot());
+    // The host buffers are kept from layer to layer, so the largest plan covers them all.
+    let planned = plans.iter().map(|(p, _)| p.transient_expert_staging_bytes).max().unwrap_or(0);
     for (p, _) in &plans {
         let stats = stager.routed_layer(
             p,
@@ -615,11 +617,11 @@ pub(crate) fn load_fitq2_layers<'a>(
             },
         )?;
         ensure!(
-            stats.peak_transient_bytes as u64 <= p.transient_expert_staging_bytes,
+            stats.peak_transient_bytes as u64 <= planned,
             "{}: FITQ 2.0 transient staging peak {} exceeded planned bound {}",
             p.layer_prefix,
             stats.peak_transient_bytes,
-            p.transient_expert_staging_bytes
+            planned
         );
     }
     let times = stager.times();
