@@ -5,10 +5,11 @@
 //! flight, then one served decode row per step). A mismatch is recorded with its first
 //! differing row or state part and the checks go on; only an engine error stops the run.
 //! The checks drive a [`Runner`]: the mounted adapter, or a host model in the tests.
+use super::{golden_scores::read_u32_bin, prefill_pipeline::prefill_units};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range, path::{Path, PathBuf}};
 
 /// The narrow step every launch also decodes at.
 const NARROW_ROWS: usize = 8;
@@ -54,7 +55,66 @@ pub trait Runner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Check { pub name: String, pub pass: bool, pub gated: bool, pub detail: String }
+pub struct Check {
+    pub name: String,
+    pub pass: bool,
+    pub gated: bool,
+    pub detail: String,
+    /// The ticket whose work the case needs before it can run. Such a case has proved nothing and fails nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<u32>,
+}
+
+/// What every family's check is told beside the options of its engine.
+#[derive(Debug, Clone, clap::Args)]
+pub struct RunArgs {
+    /// Token ids as little-endian 32-bit integers. The default is a fixed sequence of ordinary tokens.
+    #[arg(long)]
+    pub tokens: Option<PathBuf>,
+    /// Rows of the long prompt. The default fills every prefill unit that can be in flight.
+    #[arg(long)]
+    pub prompt_rows: Option<usize>,
+    /// Writes the checks and the digests of the reference run as JSON.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+    /// The `--report` of an earlier run, whose digests must be the same.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+}
+
+impl RunArgs {
+    /// The report of `--baseline`. Read before anything is loaded, as are the tokens.
+    pub fn baseline(&self) -> Result<Option<Report>> { self.baseline.as_deref().map(Report::read).transpose() }
+
+    /// The tokens of `--tokens`.
+    pub fn tokens(&self) -> Result<Option<Vec<u32>>> { self.tokens.as_deref().map(read_u32_bin).transpose() }
+
+    /// Writes `--report`, also of a run that an error has stopped, which leaves the checks it finished. Then the error, or the
+    /// verdict of the checks.
+    pub fn finish(&self, report: &Report, finished: Result<()>) -> Result<()> {
+        if let Some(path) = &self.report { report.write(path)?; }
+        finished?;
+        report.verdict()
+    }
+}
+
+/// Ordinary tokens, no two neighbours alike.
+pub fn some_tokens(rows: usize) -> Vec<u32> { (0..rows as u32).map(|n| 1000 + n * 7919 % 100_000).collect() }
+
+/// The tokens a check runs: those that were read, or ordinary ones for a launch of `context` rows. All are in a vocabulary of
+/// `vocab`.
+pub fn run_tokens(read: Option<Vec<u32>>, context: usize, vocab: usize) -> Result<Vec<u32>> {
+    let tokens = read.unwrap_or_else(|| some_tokens(context.min(1 << 16)));
+    ensure!(tokens.iter().all(|&token| (token as usize) < vocab), "--tokens has ids past the vocabulary");
+    Ok(tokens)
+}
+
+/// The units of a prefill of `rows` rows as a scheduler runs it: calls that fill every unit in flight, each cut by itself.
+pub fn served_units(rows: usize, unit_rows: usize, waves: usize, min_rows: usize) -> Result<Vec<Vec<Range<usize>>>> {
+    let call = unit_rows * waves;
+    (0..rows).step_by(call.max(1)).map(|first| Ok(prefill_units(call.min(rows - first), unit_rows, waves, min_rows)?.into_iter()
+        .map(|unit| first + unit.start..first + unit.end).collect())).collect()
+}
 
 /// What one golden run proved, and the reference outputs another run can be compared with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,11 +130,27 @@ pub struct Report {
 impl Report {
     pub fn new(command: &'static str) -> Self { Self { command, ..Default::default() } }
 
-    fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
-        let check = Check { name: name.into(), pass: differences.is_empty(), gated,
+    pub fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        std::fs::write(path, serde_json::to_vec_pretty(self)?).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// A case with its verdict: it passes without `differences`. Only a `gated` one can fail the run.
+    pub fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
+        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None,
             detail: if differences.is_empty() { "ok".into() } else { differences.join("; ") } };
         println!("{} {} {}{}: {}", self.command, if check.pass { "PASS" } else { "FAIL" }, check.name,
             if gated { "" } else { " (reported, not gated)" }, check.detail);
+        self.checks.push(check);
+    }
+
+    /// A case that cannot run before the work of `ticket` is there. It is listed, so that nobody reads its absence as a pass.
+    pub fn waiting(&mut self, name: impl Into<String>, ticket: u32) {
+        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: waits for #{ticket}"), waits_for: Some(ticket) };
+        println!("{} WAIT {}: {}", self.command, check.name, check.detail);
         self.checks.push(check);
     }
 
@@ -101,6 +177,16 @@ impl Report {
 
     pub fn failed(&self) -> Vec<&str> {
         self.checks.iter().filter(|check| check.gated && !check.pass).map(|check| check.name.as_str()).collect()
+    }
+
+    /// An error that names the failed checks, or the line that says how many ran and how many still wait.
+    pub fn verdict(&self) -> Result<()> {
+        let (failed, command) = (self.failed(), self.command);
+        ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.checks.len(), failed.join("; "));
+        let waiting = self.checks.iter().filter(|check| check.waits_for.is_some()).count();
+        let run = self.checks.len() - waiting;
+        if waiting == 0 { println!("{command} PASS: {run} checks"); } else { println!("{command} PASS: {run} checks; {waiting} not run, waiting for their tickets"); }
+        Ok(())
     }
 }
 

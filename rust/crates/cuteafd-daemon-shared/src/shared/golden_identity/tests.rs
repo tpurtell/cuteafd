@@ -318,3 +318,67 @@ fn a_launch_without_graphs_runs_the_other_checks() -> Result<()> {
         "96 rows: eager decode at 64 rows per step equals served decode"]);
     Ok(())
 }
+
+/// The last call of a prompt is cut by itself: here into halves, though every other unit is full.
+#[test]
+fn the_reference_runs_the_units_of_every_served_call() -> Result<()> {
+    let (unit, waves, least) = (2752, 3, 256);
+    assert_eq!(served_units(11008, unit, waves, least)?, [vec![0..2752, 2752..5504, 5504..8256], vec![8256..9664, 9664..11008]]);
+    for rows in [0, 1, 56, 2752, 8256, 8257, 9000, 20000] {
+        let units = served_units(rows, unit, waves, least)?;
+        for call in &units {
+            // What a backend makes of the same call.
+            let (first, end) = (call[0].start, call[call.len() - 1].end);
+            let cut = prefill_units(end - first, unit, waves, least)?;
+            assert_eq!(call.iter().map(|unit| unit.start - first..unit.end - first).collect::<Vec<_>>(), cut);
+        }
+        assert!(units.iter().flatten().scan(0, |at, unit| { let next = unit.start == *at; *at = unit.end; Some(next) }).all(|next| next));
+        assert_eq!(units.last().map_or(0, |call| call[call.len() - 1].end), rows);
+    }
+    Ok(())
+}
+
+/// A case that waits for a ticket is in the report under its name and with its ticket, and neither passes nor fails the run.
+#[test]
+fn a_case_that_waits_for_a_ticket_is_listed_and_fails_nothing() -> Result<()> {
+    let mut report = Report::new("test");
+    report.push("a case that ran", true, Vec::new());
+    report.waiting("restore at row 100", 1399);
+    assert!(report.failed().is_empty());
+    report.verdict()?;
+    let waiting = &report.checks[1];
+    assert_eq!((waiting.name.as_str(), waiting.pass, waiting.gated, waiting.waits_for), ("restore at row 100", false, false, Some(1399)));
+    assert!(waiting.detail.contains("#1399"), "{}", waiting.detail);
+    // The file says which is which, and a report from before this field still reads.
+    let written = serde_json::to_value(&report)?;
+    assert_eq!((written["checks"][0].get("waits_for"), &written["checks"][1]["waits_for"]), (None, &serde_json::json!(1399)));
+    assert_eq!(serde_json::from_value::<Report>(written)?.checks, report.checks);
+    Ok(())
+}
+
+/// What a run leaves behind: its report, also after an error, and a verdict that names every failed check.
+#[test]
+fn a_run_writes_its_report_and_names_what_failed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let args = RunArgs { tokens: None, prompt_rows: None, report: Some(dir.path().join("report.json")), baseline: None };
+    let mut report = Report::new("test");
+    report.push("first", true, vec!["row 3 differs".into()]);
+    report.push("reported", false, vec!["last bits".into()]);
+    report.outputs.insert("prefill: logits".into(), "00".into());
+    let stopped = args.finish(&report, Err(anyhow::anyhow!("the engine stopped"))).unwrap_err();
+    assert_eq!(stopped.to_string(), "the engine stopped");
+    let again = RunArgs { baseline: args.report.clone(), ..args.clone() };
+    assert_eq!(again.baseline()?.map(|read| (read.checks, read.outputs)), Some((report.checks.clone(), report.outputs.clone())));
+    assert_eq!(args.finish(&report, Ok(())).unwrap_err().to_string(), "test: 1 of 2 checks failed: first");
+    Ok(())
+}
+
+#[test]
+fn the_tokens_of_a_run_lie_in_the_vocabulary() -> Result<()> {
+    let ordinary = run_tokens(None, 1 << 20, 200_000)?;
+    assert!(ordinary.len() == 1 << 16 && ordinary.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(run_tokens(Some(vec![5, 9]), 4096, 10)?, [5, 9]);
+    assert!(run_tokens(Some(vec![5, 10]), 4096, 10).unwrap_err().to_string().contains("past the vocabulary"));
+    assert!(run_tokens(None, 4096, 100_000).is_err());
+    Ok(())
+}
