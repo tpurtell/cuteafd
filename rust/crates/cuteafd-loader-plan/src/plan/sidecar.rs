@@ -70,9 +70,11 @@ pub const TTS_RPC_BUFFER_BYTES: u64 = 16 * 4_096 + 8_388_608;
 /// `64 * 64 KiB` queued prompts + `4 MiB` token stream staging = `8,388,608 B` (`8.00 MiB`).
 pub const LFM3_RPC_BUFFER_BYTES: u64 = 64 * 65_536 + 4_194_304;
 
-/// Conservative cuFFT workspace allowance used for offline Qwen3-ASR ledger sizing (4 MiB;
-/// runtime admission uses the exact `cufftEstimateMany` value from `NativeQwen3AsrAudio::required`).
-pub const ASR_OFFLINE_FFT_WORKSPACE_BYTES: u64 = 4 << 20;
+/// Exact 256 B-aligned cuFFT workspace floor for offline Qwen3-ASR ledger sizing.
+/// Measured `cufftEstimateMany` -> `align256(0.max(256)) == 256 B` identically on both
+/// SM120 RTX (`asr1292-p2-r2-live-tp2`, `asr1292-p2-r3-live-glmf`) and SM121 GB10
+/// (`kakapo` `#36601`, `emu` `#36753`), yielding exact `2,604,170,240 B` at `pool_tokens=8192`.
+pub const ASR_OFFLINE_FFT_WORKSPACE_BYTES: u64 = 256;
 
 /// Exact measured native CUDA ledger for `Qwen3-TTS-12Hz-0.6B-CustomVoice` (PR 1 eager, `2.651 GiB`).
 pub const TTS_NATIVE_LEDGER_BYTES: u64 = 2_846_490_624;
@@ -1187,11 +1189,8 @@ mod tests {
     #[test]
     fn sm121_exact_pricing_matches_rfc_table_with_zero_margins() -> Result<()> {
         let asr_native = qwen3_asr_native_ledger_bytes(8_192)?;
-        // Tied weights (1,492.36 MiB) + 896.00 MiB BF16 KV + workspace (~99 MiB) ~= 2,487.53 MiB (~2.43 GiB)
-        assert!(
-            (2_450 * MIB..=2_550 * MIB).contains(&asr_native),
-            "unexpected ASR native ledger: {asr_native}"
-        );
+        // Tied weights (1,564,852,480 B) + BF16 KV (939,524,096 B) + workspace (99,793,664 B) = 2,604,170,240 B exact.
+        assert_eq!(asr_native, 2_604_170_240);
 
         let solo_existing = price_spark_sidecar(SidecarKind::Asr, asr_native, true, false)?;
         assert_eq!(solo_existing.process_resident_bytes, 0);
@@ -1206,15 +1205,12 @@ mod tests {
             solo_existing.runtime_overhead_bytes,
             SM121_CUBLASLT_INIT_BYTES + SM121_CUFFT_INIT_BYTES + ASR_SPARK_RUNTIME_HOST_BYTES
         );
-        // Solo on existing expert worker ~= 3.18 GiB (native + page tables + cuBLAS + cuBLASLt + cuFFT + host runtime + 57.6M RPC)
-        assert!(
-            (3_200 * MIB..=3_350 * MIB).contains(&solo_existing.total_bytes),
-            "solo ASR price {} MiB",
-            solo_existing.total_bytes / MIB
-        );
+        // Solo on existing expert worker = 3,415,958,912 B (3.181 GiB) exact.
+        assert_eq!(solo_existing.total_bytes, 3_415_958_912);
 
         let shared_blas = price_spark_sidecar(SidecarKind::Asr, asr_native, true, true)?;
         assert_eq!(shared_blas.blas_init_bytes, 0);
+        assert_eq!(shared_blas.total_bytes, 3_257_283_968);
         assert_eq!(
             solo_existing.total_bytes - shared_blas.total_bytes,
             SM121_CUBLAS_INIT_BYTES

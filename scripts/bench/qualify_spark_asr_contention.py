@@ -187,7 +187,8 @@ def cafdsc03_rpc(
             raise RuntimeError(f"unexpected CAFDSC03 magic: {greeting[:8]!r}")
         nonce = greeting[8:40]
         mac = hmac.new(secret, CAFDSC03_MAGIC + plan_hash + nonce, hashlib.sha256).digest()
-        hdr = mac + struct.pack("<HI", op, len(payload))
+        total_payload_len = len(payload) + (len(pcm_bytes) if op == OP_ASR_REQ else 0)
+        hdr = mac + struct.pack("<HI", op, total_payload_len)
         sock.sendall(hdr)
         if payload:
             sock.sendall(payload)
@@ -311,6 +312,10 @@ def evaluate_contention_arms(
             failures.append(f"arm {arm.arm}: non-positive primary_p99_step_ms")
         if arm.primary_errors != 0:
             failures.append(f"arm {arm.arm}: primary had {arm.primary_errors} error(s)")
+        if arm.rtx_kv_bytes <= 0:
+            failures.append(
+                f"arm {arm.arm}: missing/non-positive RTX KV bytes (rtx_kv_bytes={arm.rtx_kv_bytes})"
+            )
         if arm.decode_step_count < 1:
             failures.append(
                 f"arm {arm.arm}: missing per-step decode telemetry (decode_step_count={arm.decode_step_count})"
@@ -625,6 +630,33 @@ def _post_asr_multipart(
         return err.code, None, max(0.0, time.monotonic() - t0)
 
 
+def _extract_rtx_kv_bytes(stats: dict[str, Any]) -> int:
+    """Sum measured ready RTX KV pool bytes from `/v1/stats` `memory_reconciliation.ready.devices`."""
+    rec = stats.get("memory_reconciliation")
+    if not isinstance(rec, dict):
+        return 0
+    ready = rec.get("ready")
+    if not isinstance(ready, dict):
+        return 0
+    devices = ready.get("devices")
+    if not isinstance(devices, list):
+        return 0
+    total = 0
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        name = str(dev.get("device") or "")
+        if not name.startswith("rtx"):
+            continue
+        owners = dev.get("owners")
+        if not isinstance(owners, dict):
+            continue
+        kv = owners.get("kv_bytes")
+        if isinstance(kv, int) and not isinstance(kv, bool) and kv > 0:
+            total += kv
+    return total
+
+
 def _measure_primary_arm(
     arm_name: str,
     api_url: str,
@@ -636,7 +668,7 @@ def _measure_primary_arm(
     concurrent_asr_wav: bytes | None = None,
 ) -> ArmMetrics:
     _, stats_before = _http_json(f"{api_url}/v1/stats", api_key=api_key)
-    rtx_kv_bytes = int(stats_before.get("kv_cache", {}).get("pool_bytes") or 0)
+    rtx_kv_bytes = _extract_rtx_kv_bytes(stats_before)
 
     # Untimed warm-up request (AGENTS.md measurement discipline).
     _http_json(
@@ -724,7 +756,7 @@ def _measure_primary_arm(
 def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
     if metrics.arm != arm_name:
         return False
-    if metrics.primary_errors != 0 or metrics.decode_step_count < 1:
+    if metrics.primary_errors != 0 or metrics.decode_step_count < 1 or metrics.rtx_kv_bytes <= 0:
         return False
     if arm_name == "live_300s":
         return (
@@ -756,7 +788,7 @@ def run_self_test() -> int:
             "sidecar": "qwen3-asr",
             "weights_bytes": 1_564_852_480,
             "kv_bytes": 939_524_096,
-            "workspace_bytes": 103_987_712,
+            "workspace_bytes": 99_793_664,
             "graphs_bytes": 0,
             "other_bytes": 0,
         }],
@@ -935,6 +967,30 @@ def run_self_test() -> int:
     bad_kv_report = evaluate_contention_arms(baseline, loaded_idle, bad_kv_live, cancel, fault_ok)
     assert bad_kv_report["verdict"] == "FAIL"
     assert any("RTX KV loss" in f for f in bad_kv_report["failures"])
+
+    # Zero/missing RTX KV bytes MUST fail closed (never vacuously pass 0 - 0 == 0!).
+    assert _extract_rtx_kv_bytes({"kv_cache": {"pool_bytes": 123}}) == 0
+    assert _extract_rtx_kv_bytes({
+        "memory_reconciliation": {
+            "ready": {
+                "devices": [
+                    {"device": "rtx0", "owners": {"kv_bytes": 48 * GIB}},
+                    {"device": "spark0", "owners": {"kv_bytes": 16 * GIB}},
+                ]
+            }
+        }
+    }) == 48 * GIB
+    zero_kv_base = ArmMetrics("baseline", 85.4, 12.1, 0, 0, decode_step_count=380, overlap_step_count=380)
+    zero_kv_idle = ArmMetrics("loaded_idle", 85.2, 12.2, 0, 0, decode_step_count=380, overlap_step_count=380)
+    zero_kv_live = ArmMetrics(
+        "live_300s", 83.9, 12.6, 0, 0,
+        asr_requests_ok=1, decode_step_count=380, overlap_step_count=240,
+        asr_compute_window_ms=(asr_compute_start, asr_compute_end),
+    )
+    assert arm_succeeded("baseline", zero_kv_base) is False
+    zero_kv_report = evaluate_contention_arms(zero_kv_base, zero_kv_idle, zero_kv_live, cancel, fault_ok)
+    assert zero_kv_report["verdict"] == "FAIL"
+    assert any("non-positive RTX KV bytes" in f for f in zero_kv_report["failures"])
 
     bad_fault = evaluate_fault_isolation(503, 0, 503)  # worker poisoned!
     assert not bad_fault.passed

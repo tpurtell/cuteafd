@@ -2021,7 +2021,7 @@ if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
     args[args.index("--speculator") + 1] = deployment["speculator"]
 if value("--sidecar-asr-pool-tokens"):
     pool = int(value("--sidecar-asr-pool-tokens"))
-    deployment["asr_sizing"] = dict(pool_tokens=pool, native_ledger_bytes={8192: 2_608_364_288, 8256: 2_615_704_576}[pool])
+    deployment["asr_sizing"] = dict(pool_tokens=pool, native_ledger_bytes={8192: 2_604_170_240, 8256: 2_611_510_528}[pool])
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
 if os.environ.get("STUB_PLAN_EXL3_DECODE"):
     # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.

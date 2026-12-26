@@ -33,8 +33,8 @@ FAMILY_KEYS = ROOT / "scripts/lib/family-keys.sh"
 GIB = 1 << 30
 MIB = 1 << 20
 # Planner outputs pinned by deployment_prices_asr_only_for_requested_pool.
-ASR_8K = {"pool_tokens": 8192, "native_ledger_bytes": 2_608_364_288}
-ASR_4K = {"pool_tokens": 4096, "native_ledger_bytes": 2_138_601_216}
+ASR_8K = {"pool_tokens": 8192, "native_ledger_bytes": 2_604_170_240}
+ASR_4K = {"pool_tokens": 4096, "native_ledger_bytes": 2_134_407_168}
 
 
 def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:

@@ -864,7 +864,7 @@ def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_witho
     lfm3_static = cg.LFM3_SIDECAR_TP1_GRAPHS_BYTES + slab_bytes
     lfm3_slot = ((cg.estimate_lfm3_sidecar_bytes(131_072, 8, decode_graphs=False) + slab_bytes - 1) // slab_bytes) * slab_bytes
     asr_bytes = cg.planned_asr_sidecar_bytes(
-        {"asr_sizing": {"pool_tokens": 8_192, "native_ledger_bytes": 2_608_364_288}},
+        {"asr_sizing": {"pool_tokens": 8_192, "native_ledger_bytes": 2_604_170_240}},
         8_192,
     )
     tts_bytes = sum(cg.TTS_OWNER_BYTES.values())

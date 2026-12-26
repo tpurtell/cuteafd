@@ -596,10 +596,10 @@ mod tests {
         assert!(plan()?.with_asr_pool(Some(4097)).is_err());
         // Keep the launcher sandbox in sync, including the page-table alignment step at 8256.
         for (pool, expected) in [
-            (4096, 2_138_601_216_u64),
-            (8192, 2_608_364_288),
-            (8256, 2_615_704_576),
-            (65536, 9_185_047_296),
+            (4096, 2_134_407_168_u64),
+            (8192, 2_604_170_240),
+            (8256, 2_611_510_528),
+            (65536, 9_180_853_248),
         ] {
             let value = serde_json::to_value(plan()?.with_asr_pool(Some(pool))?)?;
             assert_eq!(value["asr_sizing"]["pool_tokens"], pool);
