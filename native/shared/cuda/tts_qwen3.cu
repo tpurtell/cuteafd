@@ -1082,6 +1082,7 @@ struct TtsOwner {
   int device = 0;
   bool weights_committed = false;
   bool faulted = false;
+  bool external_backing = false;
   int32_t next_valid_talker_pos = -1;  // -1 until talker_prefill_oracle succeeds
   cudaStream_t stream = nullptr;
   std::shared_ptr<cuteafd::BlasOwner> blas_owner;
@@ -2133,6 +2134,104 @@ extern "C" int32_t cuteafd_tts_create(const cuteafd_tts_spec* spec, int32_t devi
   return 0;
 }
 
+extern "C" int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int32_t device,
+                                               void* weights_va, uint64_t weights_bytes,
+                                               void* kv_va, uint64_t kv_bytes,
+                                               void* workspace_va, uint64_t workspace_bytes,
+                                               void** out_owner) {
+  if (!spec || !out_owner || !weights_va || !kv_va || !workspace_va) {
+    return cudaErrorInvalidValue;
+  }
+  if ((reinterpret_cast<uintptr_t>(weights_va) % kAlign) != 0 ||
+      (reinterpret_cast<uintptr_t>(kv_va) % kAlign) != 0 ||
+      (reinterpret_cast<uintptr_t>(workspace_va) % kAlign) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  *out_owner = nullptr;
+
+  cuteafd_tts_ledger ledger{};
+  int32_t e = cuteafd_tts_required(spec, &ledger);
+  if (e) return e;
+  if (weights_bytes < ledger.weights_bytes || kv_bytes < ledger.kv_bytes ||
+      workspace_bytes < ledger.workspace_bytes) {
+    return cudaErrorMemoryAllocation;
+  }
+
+  int current = -1;
+  e = static_cast<int32_t>(cudaGetDevice(&current));
+  if (e) return e;
+  if (current != device) {
+    e = static_cast<int32_t>(cudaSetDevice(device));
+    if (e) return e;
+  }
+
+  auto* o = new (std::nothrow) TtsOwner{};
+  if (!o) return cudaErrorMemoryAllocation;
+  o->spec = *spec;
+  o->ledger = ledger;
+  o->ledger.device_allocations = 0;
+  o->device = device;
+  o->external_backing = true;
+  o->weights = static_cast<uint8_t*>(weights_va);
+  o->kv_arena = static_cast<uint8_t*>(kv_va);
+  o->work_arena = static_cast<uint8_t*>(workspace_va);
+
+  e = static_cast<int32_t>(cudaStreamCreateWithFlags(&o->stream, cudaStreamNonBlocking));
+  if (e) {
+    delete o;
+    return e;
+  }
+
+  // Pure pointer arithmetic across invariant external VAs (zero GPU dereferences while Cold).
+  layout_kv(o);
+  layout_workspace(o);
+
+  *out_owner = o;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_tts_stream(void* owner, void** out_stream) {
+  if (!owner || !out_stream) return cudaErrorInvalidValue;
+  *out_stream = static_cast<void*>(static_cast<TtsOwner*>(owner)->stream);
+  return 0;
+}
+
+extern "C" int32_t cuteafd_tts_invalidate_external(void* owner) {
+  if (!owner) return cudaErrorInvalidValue;
+  auto* o = static_cast<TtsOwner*>(owner);
+  if (!o->external_backing) return cudaErrorInvalidValue;
+  o->weights_committed = false;
+  o->next_valid_talker_pos = -1;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_tts_reinit_external(void* owner) {
+  if (!owner) return cudaErrorInvalidValue;
+  auto* o = static_cast<TtsOwner*>(owner);
+  if (!o->external_backing) return cudaErrorInvalidValue;
+  if (o->faulted) return cudaErrorIllegalAddress;
+  int cur = -1;
+  int32_t e = static_cast<int32_t>(cudaGetDevice(&cur));
+  if (e) return e;
+  if (cur != o->device) {
+    e = static_cast<int32_t>(cudaSetDevice(o->device));
+    if (e) return e;
+  }
+  if (!o->blas_owner) {
+    cublasStatus_t bst = cuteafd::borrow_blas(false, o->blas_owner, "sidecar/qwen3-tts/workspace");
+    if (bst != CUBLAS_STATUS_SUCCESS) return bs(bst);
+    o->blas = o->blas_owner->gemm;
+  }
+  // Zero KV and workspace arenas asynchronously on o->stream; caller fences bounded before Resident.
+  e = static_cast<int32_t>(cudaMemsetAsync(o->kv_arena, 0, o->ledger.kv_bytes, o->stream));
+  if (e) return e;
+  e = static_cast<int32_t>(cudaMemsetAsync(o->work_arena, 0, o->ledger.workspace_bytes, o->stream));
+  if (e) return e;
+  o->next_valid_talker_pos = -1;
+  o->weights_committed = true;
+  return 0;
+}
+
 extern "C" int32_t cuteafd_tts_upload(void* owner, uint64_t offset, const void* data,
                                       uint64_t bytes) {
   if (!owner || !data || bytes == 0) return cudaErrorInvalidValue;
@@ -2194,15 +2293,21 @@ extern "C" int32_t cuteafd_tts_destroy(void* owner) {
     if (!first) first = err;
   };
   if (o->work_arena) {
-    save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->work_arena, cudaFree(o->work_arena))));
+    if (!o->external_backing) {
+      save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->work_arena, cudaFree(o->work_arena))));
+    }
     o->work_arena = nullptr;
   }
   if (o->kv_arena) {
-    save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->kv_arena, cudaFree(o->kv_arena))));
+    if (!o->external_backing) {
+      save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->kv_arena, cudaFree(o->kv_arena))));
+    }
     o->kv_arena = nullptr;
   }
   if (o->weights) {
-    save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->weights, cudaFree(o->weights))));
+    if (!o->external_backing) {
+      save(static_cast<int32_t>(CUTEAFD_TRACK_FREE(o->weights, cudaFree(o->weights))));
+    }
     o->weights = nullptr;
   }
   if (o->stream) {
@@ -2290,6 +2395,10 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
       cudaMemcpyAsync(&h_c0, o->t_step_codes, sizeof(int32_t), cudaMemcpyDeviceToHost, o->stream));
   e = drain_stream(o, e);
   if (e) return e;
+  if (o->external_backing && checkpoint && h_c0 != input->codec_eos_id &&
+      !checkpoint(ctx, nullptr, 0)) {
+    return 0;
+  }
 
   TtsCpEmbedTables cp_tables{};
   for (int k = 0; k < CUTEAFD_TTS_NUM_CODE_GROUPS - 1; ++k) {
@@ -2390,7 +2499,10 @@ extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
     e = drain_stream(o, e);
     if (e) return e;
     // The next c0 and absolute frame counter stay live across the handoff.
-    if (checkpoint && num_frames % 8 == 0 && h_c0 != input->codec_eos_id &&
+    // Under elastic VMM (`external_backing`), checkpoint every Talker frame (~7.3 ms)
+    // so LaunchGate::close_and_drain(15 ms) can preempt cleanly with zero extra CUDA syncs.
+    const uint32_t ckpt_stride = o->external_backing ? 1u : 8u;
+    if (checkpoint && (num_frames % ckpt_stride == 0) && h_c0 != input->codec_eos_id &&
         !checkpoint(ctx, nullptr, 0)) return 0;
   }
 

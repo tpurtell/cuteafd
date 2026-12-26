@@ -310,7 +310,10 @@ fn run_spark_tts_request_with_runner(
             param: Some(param.to_owned()),
             message,
         },
-        SpeechError::Unavailable(msg) | SpeechError::Internal(msg) => {
+        SpeechError::Unavailable(msg)
+        | SpeechError::Busy(msg)
+        | SpeechError::Evicted(msg)
+        | SpeechError::Internal(msg) => {
             SidecarTtsExecutionError::Recoverable(msg)
         }
     })?;

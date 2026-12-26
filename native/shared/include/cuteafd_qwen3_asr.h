@@ -69,6 +69,23 @@ int32_t cuteafd_qwen3_asr_audio_create(
     const cuteafd_media_tags* tags,
     void** out_owner);
 
+/* Track 5 Elastic VMM: bind AuT encoder onto pre-reserved invariant external VAs
+ * (`weights_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
+ * ZERO GPU dereferences while Cold. Call `reinit_external` under LaunchGate(Waking)
+ * after uploading weights into `weights_va`. */
+int32_t cuteafd_qwen3_asr_audio_create_external(
+    const cuteafd_qwen3_asr_audio_spec* spec,
+    int32_t device,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes,
+    void** out_owner);
+
+int32_t cuteafd_qwen3_asr_audio_stream(void* owner, void** out_stream);
+int32_t cuteafd_qwen3_asr_audio_invalidate_external(void* owner);
+int32_t cuteafd_qwen3_asr_audio_reinit_external(void* owner);
+
 int32_t cuteafd_qwen3_asr_audio_weight_arena(void* owner, void** out_arena);
 int32_t cuteafd_qwen3_asr_audio_upload_weights(void* owner, const void* host_weights, uint64_t bytes);
 int32_t cuteafd_qwen3_asr_audio_commit_weights(void* owner);

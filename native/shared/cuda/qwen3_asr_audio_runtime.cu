@@ -608,6 +608,10 @@ struct AudioOwner {
   uint16_t* fc1_bf16 = nullptr;
 
   bool uploaded = false;
+  bool external_backing = false;
+  std::vector<float> host_hann;
+  std::vector<float> host_mel_fb;
+  std::vector<uint16_t> host_sin_pos;
 };
 
 int bs(cublasStatus_t s) { return cuteafd::raw_cuda_status(s); }
@@ -829,20 +833,28 @@ int release_owner(AudioOwner* o, uint32_t* released) {
   o->blas_owner.reset();
   o->blas = nullptr;
   if (o->weights) {
-    int e = static_cast<int>(cudaFree(o->weights));
-    if (!e) {
-      *released |= CUTEAFD_MEDIA_RELEASED_WEIGHTS;
+    if (o->external_backing) {
       o->weights = nullptr;
+    } else {
+      int e = static_cast<int>(cudaFree(o->weights));
+      if (!e) {
+        *released |= CUTEAFD_MEDIA_RELEASED_WEIGHTS;
+        o->weights = nullptr;
+      }
+      if (!first) first = e;
     }
-    if (!first) first = e;
   }
   if (o->workspace) {
-    int e = static_cast<int>(cudaFree(o->workspace));
-    if (!e) {
-      *released |= CUTEAFD_MEDIA_RELEASED_WORKSPACE;
+    if (o->external_backing) {
       o->workspace = nullptr;
+    } else {
+      int e = static_cast<int>(cudaFree(o->workspace));
+      if (!e) {
+        *released |= CUTEAFD_MEDIA_RELEASED_WORKSPACE;
+        o->workspace = nullptr;
+      }
+      if (!first) first = e;
     }
-    if (!first) first = e;
   }
   if (o->stream) {
     int e = static_cast<int>(cudaStreamDestroy(o->stream));
@@ -950,6 +962,150 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_create(
   if (e) return fail(e);
 
   *out_owner = o;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_audio_create_external(
+    const cuteafd_qwen3_asr_audio_spec* spec,
+    int32_t device,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes,
+    void** out_owner) {
+  if (!out_owner || !weights_va || !workspace_va) return cudaErrorInvalidValue;
+  if ((reinterpret_cast<uintptr_t>(weights_va) % 256ULL) != 0 ||
+      (reinterpret_cast<uintptr_t>(workspace_va) % 256ULL) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  *out_owner = nullptr;
+  cuteafd_qwen3_asr_audio_ledger ledger{};
+  int e = cuteafd_qwen3_asr_audio_required(spec, &ledger);
+  if (e) return e;
+  if (weights_bytes < ledger.weights || workspace_bytes < ledger.workspace_total) {
+    return cudaErrorMemoryAllocation;
+  }
+  e = static_cast<int>(cudaSetDevice(device));
+  if (e) return e;
+
+  auto* o = new (std::nothrow) AudioOwner;
+  if (!o) return cudaErrorMemoryAllocation;
+  o->spec = *spec;
+  o->device = device;
+  o->ledger = ledger;
+  o->ledger.device_allocations = 0;
+  o->external_backing = true;
+  o->weights = static_cast<unsigned char*>(weights_va);
+  o->workspace = static_cast<unsigned char*>(workspace_va);
+  // Precompute small CPU constant tables once so every elastic wake copies asynchronously
+  // without CPU recomputation and without touching any GPU memory while Cold.
+  build_periodic_hann_400(o->host_hann);
+  build_slaney_mel_filterbank(o->host_mel_fb);
+  build_sinusoids_pos_bf16(o->host_sin_pos);
+
+  int low = 0, high = 0;
+  e = static_cast<int>(cudaDeviceGetStreamPriorityRange(&low, &high));
+  if (e) {
+    delete o;
+    return e;
+  }
+  e = static_cast<int>(cudaStreamCreateWithPriority(&o->stream, cudaStreamNonBlocking, low));
+  if (e) {
+    delete o;
+    return e;
+  }
+
+  // Pure pointer arithmetic across invariant external VAs (zero GPU dereferences while Cold).
+  layout_workspace(o, ledger.fft_workspace);
+
+  *out_owner = o;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_audio_stream(void* opaque, void** out_stream) {
+  if (!opaque || !out_stream) return cudaErrorInvalidValue;
+  *out_stream = static_cast<void*>(static_cast<AudioOwner*>(opaque)->stream);
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_audio_invalidate_external(void* opaque) {
+  if (!opaque) return cudaErrorInvalidValue;
+  auto* o = static_cast<AudioOwner*>(opaque);
+  if (!o->external_backing) return cudaErrorInvalidValue;
+  o->uploaded = false;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_audio_reinit_external(void* opaque) {
+  if (!opaque) return cudaErrorInvalidValue;
+  auto* o = static_cast<AudioOwner*>(opaque);
+  if (!o->external_backing) return cudaErrorInvalidValue;
+  int device = -1;
+  int e = static_cast<int>(cudaGetDevice(&device));
+  if (e) return e;
+  if (device != o->device) {
+    e = static_cast<int>(cudaSetDevice(o->device));
+    if (e) return e;
+  }
+
+  if (!o->blas_owner) {
+    e = bs(cuteafd::borrow_blas(false, o->blas_owner, "sidecar/qwen3-asr/workspace"));
+    if (e) return e;
+    o->blas = o->blas_owner->gemm;
+  }
+  e = bind_blas(o);
+  if (e) return e;
+
+  if (!o->fft) {
+    cufftHandle fft = 0;
+    e = fs(cufftCreate(&fft));
+    if (e) return e;
+    e = fs(cufftSetAutoAllocation(fft, 0));
+    if (e) {
+      (void)cufftDestroy(fft);
+      return e;
+    }
+    int n = kNfft;
+    size_t real_work = 0;
+    e = fs(cufftMakePlanMany(
+        fft, 1, &n, nullptr, 1, kNfft, nullptr, 1, kHalfFft, CUFFT_R2C,
+        o->stft_tile_frames, &real_work));
+    if (e) {
+      (void)cufftDestroy(fft);
+      return e;
+    }
+    if (real_work > o->ledger.fft_workspace) {
+      (void)cufftDestroy(fft);
+      return cudaErrorMemoryAllocation;
+    }
+    o->fft = fft;
+  }
+  e = fs(cufftSetWorkArea(o->fft, o->fft_workspace));
+  if (e) return e;
+  e = fs(cufftSetStream(o->fft, o->stream));
+  if (e) return e;
+
+  // Re-upload persistent constant tables and zero output buffers asynchronously on o->stream;
+  // caller fences o->stream with bounded wait before promoting LaunchGate to Resident.
+  e = static_cast<int>(cudaMemcpyAsync(
+      o->hann, o->host_hann.data(), o->host_hann.size() * sizeof(float),
+      cudaMemcpyHostToDevice, o->stream));
+  if (e) return e;
+  e = static_cast<int>(cudaMemcpyAsync(
+      o->mel_filter, o->host_mel_fb.data(), o->host_mel_fb.size() * sizeof(float),
+      cudaMemcpyHostToDevice, o->stream));
+  if (e) return e;
+  e = static_cast<int>(cudaMemcpyAsync(
+      o->sin_pos, o->host_sin_pos.data(), o->host_sin_pos.size() * sizeof(uint16_t),
+      cudaMemcpyHostToDevice, o->stream));
+  if (e) return e;
+  e = static_cast<int>(cudaMemsetAsync(
+      o->aut_hidden, 0, uint64_t(o->max_tokens) * kDModel * sizeof(uint16_t), o->stream));
+  if (e) return e;
+  e = static_cast<int>(cudaMemsetAsync(
+      o->aut_out, 0, uint64_t(o->max_tokens) * kOutputDim * sizeof(uint16_t), o->stream));
+  if (e) return e;
+  o->uploaded = true;
   return 0;
 }
 
@@ -1374,8 +1530,11 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_encode(
         host_out_bf16, o->aut_out, expected_out_bytes, cudaMemcpyDeviceToHost, o->stream));
     e = drain(o, e);
     if (e) return e;
-  } else {
+  } else if (!o->external_backing) {
     // Keep zero-copy path stream-ordered (caller waits on o->stream or drains).
+    // Elastic external-backing callers drop LaunchGuard immediately after async
+    // enqueue and perform a bounded stream event wait outside LaunchGate so long
+    // 300 s clips never block LaunchGate::close_and_drain(15 ms).
     e = drain(o, 0);
     if (e) return e;
   }
@@ -1403,6 +1562,10 @@ extern "C" int32_t cuteafd_qwen3_asr_audio_get_backings(
     void* opaque, cuteafd_media_backings* out) {
   if (!opaque || !out) return cudaErrorInvalidValue;
   auto* o = static_cast<AudioOwner*>(opaque);
+  if (o->external_backing) {
+    *out = {nullptr, 0, nullptr, 0};
+    return 0;
+  }
   *out = {
       o->weights, o->weights ? o->ledger.weights : 0,
       o->workspace, o->workspace ? o->ledger.workspace_total : 0,

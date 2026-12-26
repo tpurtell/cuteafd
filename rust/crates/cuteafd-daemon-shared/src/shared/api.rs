@@ -288,12 +288,19 @@ impl SidecarArgs {
     }
 
     pub fn elastic_vmm_config(&self) -> crate::shared::elastic_vmm::ElasticVmmConfig {
+        let voice_stage_timeout_ms = if self.sidecar_stage_timeout_ms
+            != crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_STAGE_TIMEOUT_MS
+        {
+            self.sidecar_stage_timeout_ms
+        } else {
+            crate::shared::elastic_vmm::config::DEFAULT_VOICE_STAGE_TIMEOUT_MS
+        };
         crate::shared::elastic_vmm::ElasticVmmConfig {
             enabled: self.elastic_vmm_enabled(),
             slab_mib: self.elastic_vmm_slab_mib,
             prefix_floor: self.sidecar_prefix_floor,
             stage_timeout_ms: self.sidecar_stage_timeout_ms,
-            voice_stage_timeout_ms: crate::shared::elastic_vmm::config::DEFAULT_VOICE_STAGE_TIMEOUT_MS,
+            voice_stage_timeout_ms,
             min_dwell_ms: self.elastic_vmm_min_dwell_ms,
             idle_evict_ms: self.elastic_vmm_idle_evict_ms,
         }

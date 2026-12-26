@@ -1783,3 +1783,368 @@ fn live_sidecar_owner_updates_preserve_exact_zero_residual_conservation_across_c
     drop(guard);
 }
 
+#[test]
+fn priority_arbitration_voice_preempts_lfm3_and_coexists_with_zero_deadlock() {
+    use crate::shared::elastic_vmm::{
+        ELASTIC_SLOT_ASR, ELASTIC_SLOT_LFM3, ELASTIC_SLOT_TTS,
+    };
+
+    let cfg = ElasticVmmConfig {
+        enabled: true,
+        prefix_floor: 0.05,
+        min_dwell_ms: 5_000,
+        ..Default::default()
+    };
+    // 2 planes x 3 slabs = 6 slabs total; slab 0 pinned -> 4 lendable slabs across groups 1 & 2.
+    // Give each sidecar a 2-slab slot, and artificially occupy group 1 on the primary pool so only
+    // 1 sidecar (group 2, 2 slabs) can be resident at a time — forcing full priority arbitration!
+    let (mut coord, mut pool) = make_coordinator(2, 3, 65_536, cfg);
+    // Reserve slab group 1's pages on primary so only group 2 (2 slabs) is free for sidecars.
+    let group1_pages = coord.slab_map().pages_in_group(1);
+    let held_pages = pool.alloc(group1_pages.len()).unwrap();
+    assert_eq!(held_pages.len(), group1_pages.len());
+
+    let mut lfm3 = lfm3_slot_spec(ELASTIC_SLOT_LFM3, "lfm3", 2);
+    lfm3.priority = SidecarPriority::ActiveLlm;
+    let mut asr = lfm3_slot_spec(ELASTIC_SLOT_ASR, "asr", 2);
+    asr.priority = SidecarPriority::VoiceRealtime;
+    asr.static_graph_and_const_bytes = 0;
+    asr.graphs_bytes = 0;
+    asr.graphs_resident_bytes = Some((0, 0));
+    let mut tts = lfm3_slot_spec(ELASTIC_SLOT_TTS, "tts", 2);
+    tts.priority = SidecarPriority::VoiceRealtime;
+    tts.static_graph_and_const_bytes = 0;
+    tts.graphs_bytes = 0;
+    tts.graphs_resident_bytes = Some((0, 0));
+
+    let _g_lfm3 = coord.register_sidecar(lfm3).unwrap();
+    let _g_asr = coord.register_sidecar(asr).unwrap();
+    let _g_tts = coord.register_sidecar(tts).unwrap();
+
+    let t0 = Instant::now();
+
+    // 1. Wake LFM3 and mark it ACTIVE inside min_dwell_ms.
+    let gen_lfm3 = coord.begin_wake(ELASTIC_SLOT_LFM3, &mut pool, t0).unwrap();
+    coord
+        .complete_wake(ELASTIC_SLOT_LFM3, gen_lfm3, Ok(()), &mut pool, t0)
+        .unwrap();
+    coord.set_active_requests(ELASTIC_SLOT_LFM3, 1, t0).unwrap();
+
+    // 2. VoiceRealtime ASR wakes on tight pool -> MUST preempt active LFM3!
+    let evicted = coord
+        .evict_one_sidecar_for_wake(ELASTIC_SLOT_ASR, &mut pool, t0)
+        .unwrap();
+    assert_eq!(evicted.as_ref().map(|(id, active, _)| (*id, *active)), Some((ELASTIC_SLOT_LFM3, true)));
+    assert_eq!(
+        coord.sidecar_state(ELASTIC_SLOT_LFM3),
+        Some(&SidecarSlotState::Cold)
+    );
+    let gen_asr = coord.begin_wake(ELASTIC_SLOT_ASR, &mut pool, t0).unwrap();
+    coord
+        .complete_wake(ELASTIC_SLOT_ASR, gen_asr, Ok(()), &mut pool, t0)
+        .unwrap();
+    coord.set_active_requests(ELASTIC_SLOT_ASR, 1, t0).unwrap();
+
+    // 3. While ASR is ACTIVE VoiceRealtime:
+    //    - ActiveLlm LFM3 MUST NOT preempt active ASR!
+    assert_eq!(
+        coord
+            .evict_one_sidecar_for_wake(ELASTIC_SLOT_LFM3, &mut pool, t0)
+            .unwrap(),
+        None
+    );
+    //    - Equal-priority TTS MUST NOT preempt active ASR either (prevents voice thrashing)!
+    assert_eq!(
+        coord
+            .evict_one_sidecar_for_wake(ELASTIC_SLOT_TTS, &mut pool, t0)
+            .unwrap(),
+        None
+    );
+
+    // 4. Once ASR finishes its utterance (idle Resident inside min_dwell_ms):
+    //    - Lower-priority LFM3 STILL respects min_dwell_ms!
+    coord.set_active_requests(ELASTIC_SLOT_ASR, 0, t0).unwrap();
+    assert_eq!(
+        coord
+            .evict_one_sidecar_for_wake(ELASTIC_SLOT_LFM3, &mut pool, t0 + Duration::from_secs(1))
+            .unwrap(),
+        None
+    );
+    //    - Equal-priority VoiceRealtime TTS cleanly takes over idle ASR for voice turn handoff!
+    let handoff = coord
+        .evict_one_sidecar_for_wake(ELASTIC_SLOT_TTS, &mut pool, t0 + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(handoff.as_ref().map(|(id, active, _)| (*id, *active)), Some((ELASTIC_SLOT_ASR, false)));
+    assert_eq!(
+        coord.sidecar_state(ELASTIC_SLOT_ASR),
+        Some(&SidecarSlotState::Cold)
+    );
+    let gen_tts = coord
+        .begin_wake(ELASTIC_SLOT_TTS, &mut pool, t0 + Duration::from_secs(1))
+        .unwrap();
+    coord
+        .complete_wake(
+            ELASTIC_SLOT_TTS,
+            gen_tts,
+            Ok(()),
+            &mut pool,
+            t0 + Duration::from_secs(1),
+        )
+        .unwrap();
+
+    // 5. After min_dwell_ms elapses while TTS is idle, LFM3 can reclaim idle TTS cleanly!
+    let t_after_dwell = t0 + Duration::from_secs(10);
+    let reclaimed = coord
+        .evict_one_sidecar_for_wake(ELASTIC_SLOT_LFM3, &mut pool, t_after_dwell)
+        .unwrap();
+    assert_eq!(reclaimed.as_ref().map(|(id, active, _)| (*id, *active)), Some((ELASTIC_SLOT_TTS, false)));
+    assert_eq!(
+        coord.sidecar_state(ELASTIC_SLOT_TTS),
+        Some(&SidecarSlotState::Cold)
+    );
+
+    // 6. Reload LFM3 -> verify zero-scrubbed reclaim & clean wake!
+    let gen_lfm3_2 = coord
+        .begin_wake(ELASTIC_SLOT_LFM3, &mut pool, t_after_dwell)
+        .unwrap();
+    assert!(gen_lfm3_2 > gen_lfm3);
+    coord
+        .complete_wake(ELASTIC_SLOT_LFM3, gen_lfm3_2, Ok(()), &mut pool, t_after_dwell)
+        .unwrap();
+    let _ = pool.release(&held_pages);
+}
+
+#[test]
+fn audio_asr_and_tts_reconcile_conservation_and_host_ram_budget_admission() {
+    use crate::shared::elastic_vmm::{ELASTIC_SLOT_ASR, ELASTIC_SLOT_LFM3, ELASTIC_SLOT_TTS};
+    use crate::shared::memory_report::reconcile::{
+        capture_and_qualify_with, record_sidecar_owners, sidecar_owners_snapshot,
+        update_sidecar_owners,
+    };
+    use crate::shared::prefix::budget::{
+        admit_with_sidecar_mirrors_for_memory, resolve_bytes_with_sidecar_mirrors,
+        sidecar_host_mirrors_stats_json, HostMemory, SidecarHostMirror,
+    };
+    use cuteafd_core::memory_policy::DeviceBreakdown;
+    use cuteafd_engine::prefix::FamilyLayout;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let _lock = reconcile::test_remote_arena_lock();
+    let device = 98i32;
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    let primary_weights = 22_000 * mib;
+    let primary_kv_slabs = 48_000 * mib; // 3000 * 16 MiB
+    let dummy = 16 * mib;
+    let lfm3_graphs = 122 * mib;
+    let total = 96_000 * mib;
+
+    let owners = DeviceBreakdown {
+        device: "rtx0".into(),
+        cap_bytes: total,
+        weights_bytes: primary_weights,
+        workspace_bytes: 0,
+        reserve: vec![],
+        reserve_overridden: false,
+        kv_bytes: primary_kv_slabs,
+        other_bytes: 0,
+    };
+    let inputs = json!({
+        "device.rtx0": owners,
+        "memory_reconciliation_provenance": { "devices": [{ "device": device }] }
+    });
+
+    // Exact realistic ASR (156*16 MiB) + TTS (170*16 MiB) + LFM3 (170*16 MiB) slots!
+    let asr_cold = SidecarOwnerAccounting {
+        sidecar: "asr".into(),
+        device,
+        graphs_bytes: 0,
+        graphs_resident_bytes: Some((0, 0)),
+        other_bytes: 0,
+        pool_tokens: 8_192,
+        served_context: 8_192,
+        elastic_vmm: true,
+        static_graph_and_const_bytes: 0,
+        dummy_zero_slab_bytes: dummy,
+        host_weights_mirror_bytes: 1_564_852_480,
+        ..Default::default()
+    };
+    let tts_cold = SidecarOwnerAccounting {
+        sidecar: "tts".into(),
+        device,
+        graphs_bytes: 0,
+        graphs_resident_bytes: Some((0, 0)),
+        other_bytes: 0,
+        pool_tokens: 4_096,
+        served_context: 4_096,
+        elastic_vmm: true,
+        static_graph_and_const_bytes: 0,
+        dummy_zero_slab_bytes: dummy,
+        host_weights_mirror_bytes: 2_268_872_960,
+        ..Default::default()
+    };
+    let lfm3_cold = SidecarOwnerAccounting {
+        sidecar: "lfm3".into(),
+        device,
+        graphs_bytes: lfm3_graphs,
+        graphs_resident_bytes: Some((0, 0)),
+        other_bytes: 0,
+        pool_tokens: 131_072,
+        served_context: 131_072,
+        elastic_vmm: true,
+        static_graph_and_const_bytes: lfm3_graphs,
+        dummy_zero_slab_bytes: dummy,
+        host_weights_mirror_bytes: 1_745 * mib,
+        ..Default::default()
+    };
+
+    let g_asr = record_sidecar_owners(asr_cold.clone()).unwrap();
+    let g_tts = record_sidecar_owners(tts_cold.clone()).unwrap();
+    let g_lfm3 = record_sidecar_owners(lfm3_cold.clone()).unwrap();
+
+    // Physical VRAM used is IDENTICAL across Cold -> Resident -> Cold!
+    let physical_used = primary_weights + primary_kv_slabs + dummy;
+    let check_state = |expected_borrowed: u64, expected_quarantined: u64| {
+        let mut snap =
+            json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+        let _ = capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|d| Ok((d == device).then_some(((total - physical_used) as usize, total as usize, 0))),
+            &|_, _| None,
+        );
+        let row = &snap["ready"]["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["owners"]["other_bytes"].as_u64(), Some(0));
+        assert_eq!(row["elastic_vmm_conservation"]["conserved"], json!(true));
+        assert_eq!(
+            row["elastic_vmm_conservation"]["dummy_zero_slab_bytes"].as_u64(),
+            Some(dummy),
+            "dummy_zero_slab_bytes must be counted ONCE across all 3 elastic sidecars"
+        );
+        assert_eq!(
+            row["elastic_vmm_conservation"]["primary_active_kv_bytes"].as_u64(),
+            Some(primary_kv_slabs - expected_borrowed - expected_quarantined)
+        );
+    };
+
+    // 1. All 3 Cold -> 0 B borrowed VRAM!
+    check_state(0, 0);
+    assert_eq!(
+        sidecar_owners_snapshot("asr")["host_owner"]["owner"],
+        json!("sidecar/asr/host-weights")
+    );
+    assert_eq!(
+        sidecar_owners_snapshot("tts")["host_owner"]["owner"],
+        json!("sidecar/tts/host-weights")
+    );
+
+    // 2. All 3 Resident concurrently (exact ASR + TTS + LFM3 slab sums)!
+    let asr_res = SidecarOwnerAccounting {
+        borrowed_weights_bytes: 1_564_852_480,
+        borrowed_kv_bytes: 939_524_096,
+        borrowed_workspace_bytes: 99_793_664,
+        slab_rounding_slack_bytes: 13_075_456,
+        ..asr_cold.clone()
+    };
+    let tts_res = SidecarOwnerAccounting {
+        borrowed_weights_bytes: 2_268_872_960,
+        borrowed_kv_bytes: 474_284_032,
+        borrowed_workspace_bytes: 102_811_648,
+        slab_rounding_slack_bytes: 6_158_080,
+        ..tts_cold.clone()
+    };
+    let lfm3_res = SidecarOwnerAccounting {
+        borrowed_weights_bytes: 1_745 * mib,
+        borrowed_kv_bytes: 792 * mib,
+        borrowed_workspace_bytes: 180 * mib,
+        slab_rounding_slack_bytes: 3 * mib,
+        ..lfm3_cold.clone()
+    };
+    update_sidecar_owners(&g_asr, asr_res).unwrap();
+    update_sidecar_owners(&g_tts, tts_res).unwrap();
+    update_sidecar_owners(&g_lfm3, lfm3_res).unwrap();
+    let expected_all3 = 2_617_245_696u64 + 2_852_126_720u64 + (2_720 * mib);
+    check_state(expected_all3, 0);
+
+    // 3. Evict ASR & TTS back to Cold while LFM3 stays Resident -> exact reclaim!
+    update_sidecar_owners(&g_asr, asr_cold.clone()).unwrap();
+    update_sidecar_owners(&g_tts, tts_cold.clone()).unwrap();
+    check_state(2_720 * mib, 0);
+
+    // 4. Quarantine TTS -> conservation still holds with quarantined_slab_bytes!
+    let tts_quar = SidecarOwnerAccounting {
+        quarantined_slab_bytes: 2_852_126_720,
+        ..tts_cold.clone()
+    };
+    update_sidecar_owners(&g_tts, tts_quar).unwrap();
+    check_state(2_720 * mib, 2_852_126_720);
+
+    drop(g_asr);
+    drop(g_tts);
+    drop(g_lfm3);
+
+    // 5. Verify pinned host RAM admission admits sidecar/{lfm3,asr,tts}/host-weights
+    //    BEFORE primary host prefix cache and exposes exact owner rows!
+    let _ = (ELASTIC_SLOT_LFM3, ELASTIC_SLOT_ASR, ELASTIC_SLOT_TTS);
+    let mirrors = vec![
+        SidecarHostMirror {
+            sidecar_id: "lfm3".into(),
+            bytes: 1_745 * mib,
+        },
+        SidecarHostMirror {
+            sidecar_id: "asr".into(),
+            bytes: 1_564_852_480,
+        },
+        SidecarHostMirror {
+            sidecar_id: "tts".into(),
+            bytes: 2_268_872_960,
+        },
+    ];
+    let stats_json = sidecar_host_mirrors_stats_json(&mirrors);
+    assert_eq!(stats_json["space"], json!("pinned"));
+    let owners_arr = stats_json["owners"].as_array().unwrap();
+    assert_eq!(owners_arr[0]["owner"], json!("sidecar/lfm3/host-weights"));
+    assert_eq!(owners_arr[1]["owner"], json!("sidecar/asr/host-weights"));
+    assert_eq!(owners_arr[2]["owner"], json!("sidecar/tts/host-weights"));
+
+    let layout = FamilyLayout {
+        open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+        page_rows: 64,
+        pages: 4096,
+        page_bytes: mib as usize,
+        mark_bytes: mib as usize,
+        draft_bytes: 0,
+        rule: cuteafd_core::prefix::ReuseRule::EXACT,
+        mark_store: Default::default(),
+        page_owners: Default::default(),
+        draft_page_bytes: 0,
+    };
+    let host_mem = HostMemory {
+        total: 128 * gib,
+        available: 96 * gib,
+    };
+    let (prefix_bytes, total_mirrors) =
+        resolve_bytes_with_sidecar_mirrors(layout, None, 8, 65_536, 512 * mib, host_mem, &mirrors, 0)
+            .unwrap();
+    assert_eq!(total_mirrors, 1_745 * mib + 1_564_852_480 + 2_268_872_960);
+    assert!(prefix_bytes > 0);
+    let admitted_host = admit_with_sidecar_mirrors_for_memory(
+        host_mem,
+        vec![],
+        prefix_bytes,
+        &mirrors,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(admitted_host.shortfall_bytes, 0);
+    let item_names: Vec<&str> = admitted_host.items.iter().map(|i| i.group.as_str()).collect();
+    assert!(item_names.contains(&"sidecar/asr/host-weights"));
+    assert!(item_names.contains(&"sidecar/tts/host-weights"));
+    assert!(item_names.contains(&"sidecar/lfm3/host-weights"));
+}
+

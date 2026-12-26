@@ -834,6 +834,116 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
         Ok(outcomes)
     }
 
+    /// Evict ONE eligible co-resident sidecar (`other != requester_slot_id`) to free slabs
+    /// for a waking `requester_slot_id`, enforcing RFC §3 strict priority arbitration without
+    /// deadlocking (`VoiceRealtime` ASR/TTS > `ActiveLlm` LFM3 > `Resident` warm LRU):
+    /// 1. Idle `Resident` victims past `min_dwell_ms` (lower priority first, then oldest LRU).
+    /// 2. Idle `Resident` victims with strictly lower priority (`other < requester`) even inside
+    ///    `min_dwell_ms` (e.g. `ASR`/`TTS` waking evicts idle `LFM3` immediately).
+    /// 3. Active or `Waking` victims with strictly lower priority (`other < requester`, e.g.
+    ///    `VoiceRealtime` ASR/TTS preempting active `ActiveLlm` LFM3).
+    /// 4. Idle `Resident` victims with equal priority (`other == requester`, e.g. `ASR -> TTS`
+    ///    conversational turn-taking on tight pools) even inside `min_dwell_ms`; active
+    ///    equal-priority voice sidecars are NEVER preempted.
+    ///
+    /// Returns `Ok(Some((victim_slot_id, was_active, outcome)))` when a victim was evicted, or
+    /// `Ok(None)` when no eligible victim exists.
+    pub fn evict_one_sidecar_for_wake(
+        &mut self,
+        requester_slot_id: u32,
+        pool: &mut RefPagePool,
+        now: Instant,
+    ) -> Result<Option<(u32, bool, EvictOutcome)>, CoordinatorError> {
+        let requester_prio = self
+            .sidecars
+            .get(&requester_slot_id)
+            .ok_or(CoordinatorError::UnknownSlot(requester_slot_id))?
+            .spec
+            .priority;
+        let min_dwell = Duration::from_millis(self.config.min_dwell_ms);
+
+        // Tier 1: idle Resident past min_dwell_ms (lower priority first, then oldest LRU).
+        let tier1 = self
+            .sidecars
+            .iter()
+            .filter(|&(&id, _)| id != requester_slot_id)
+            .filter_map(|(&id, slot)| match &slot.state {
+                SidecarSlotState::Resident {
+                    active_requests: 0,
+                    resident_since,
+                    last_active_at,
+                    ..
+                } if now.saturating_duration_since(*resident_since) >= min_dwell => {
+                    Some((slot.spec.priority, *last_active_at, id))
+                }
+                _ => None,
+            })
+            .min();
+        if let Some((_, _, victim_id)) = tier1 {
+            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
+            return Ok(Some((victim_id, false, outcome)));
+        }
+
+        // Tier 2: idle Resident with strictly lower priority (even inside min_dwell_ms).
+        let tier2 = self
+            .sidecars
+            .iter()
+            .filter(|&(&id, slot)| id != requester_slot_id && slot.spec.priority < requester_prio)
+            .filter_map(|(&id, slot)| match &slot.state {
+                SidecarSlotState::Resident {
+                    active_requests: 0,
+                    last_active_at,
+                    ..
+                } => Some((slot.spec.priority, *last_active_at, id)),
+                _ => None,
+            })
+            .min();
+        if let Some((_, _, victim_id)) = tier2 {
+            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
+            return Ok(Some((victim_id, false, outcome)));
+        }
+
+        // Tier 3: active or Waking victim with strictly lower priority (VoiceRealtime > ActiveLlm).
+        let tier3 = self
+            .sidecars
+            .iter()
+            .filter(|&(&id, slot)| id != requester_slot_id && slot.spec.priority < requester_prio)
+            .filter_map(|(&id, slot)| match &slot.state {
+                SidecarSlotState::Waking { .. } => Some((slot.spec.priority, 0u8, id)),
+                SidecarSlotState::Resident { .. }
+                | SidecarSlotState::Quiescing { .. }
+                | SidecarSlotState::Evicting { .. } => Some((slot.spec.priority, 1u8, id)),
+                SidecarSlotState::Cold | SidecarSlotState::Faulted { .. } => None,
+            })
+            .min();
+        if let Some((_, _, victim_id)) = tier3 {
+            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
+            return Ok(Some((victim_id, true, outcome)));
+        }
+
+        // Tier 4: idle Resident with equal priority (e.g. ASR -> TTS voice handoff on tight pool);
+        // active equal-priority sidecars are NEVER preempted.
+        let tier4 = self
+            .sidecars
+            .iter()
+            .filter(|&(&id, slot)| id != requester_slot_id && slot.spec.priority == requester_prio)
+            .filter_map(|(&id, slot)| match &slot.state {
+                SidecarSlotState::Resident {
+                    active_requests: 0,
+                    last_active_at,
+                    ..
+                } => Some((*last_active_at, id)),
+                _ => None,
+            })
+            .min();
+        if let Some((_, victim_id)) = tier4 {
+            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
+            return Ok(Some((victim_id, false, outcome)));
+        }
+
+        Ok(None)
+    }
+
     /// Build exact live [`SidecarOwnerAccounting`] for `slot_id` across `Cold`, `Waking`,
     /// `Resident`, `Quiescing`, `Evicting`, and `Faulted/Quarantined` states.
     pub fn sidecar_accounting(&self, slot_id: u32) -> Result<SidecarOwnerAccounting, CoordinatorError> {

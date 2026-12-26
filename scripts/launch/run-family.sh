@@ -1265,13 +1265,14 @@ shared_sidecar_args() {
   ((lfm3_enabled && !lfm3_pinned)) && admit_order+=(lfm3)
   if ((asr_enabled)) && [[ "$asr_gpu" != spark* && "$asr_gpu" != rtx:* ]]; then admit_order+=(asr); fi
 
-  local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib="" lfm3_slot_mib="" lfm3_lend_mib=""
-  local asr_placement="" asr_device="" asr_est_mib="" asr_rem_mib=""
+  local lfm3_device="" lfm3_est_bytes=0 lfm3_est_mib="" lfm3_rem_mib="" lfm3_slot_mib="" lfm3_lend_mib=""
+  local asr_placement="" asr_device="" asr_est_bytes=0 asr_est_mib="" asr_rem_mib="" asr_slot_mib="" asr_lend_mib=""
   local asr_admit_json=""
-  local tts_placement="" tts_device="" tts_est_mib="" tts_rem_mib=""
+  local tts_placement="" tts_device="" tts_est_bytes=0 tts_est_mib="" tts_rem_mib="" tts_slot_mib="" tts_lend_mib=""
   local tts_admit_json="" tts_owner_bytes=""
   local -A rem_mib_by_device=()
   local -a non_lfm3_reserved_args=() reserved_spark_args=()
+  local elastic_dummy_reserved=0
   local kind
   for kind in "${admit_order[@]}"; do
     if [[ "$kind" == lfm3 ]]; then
@@ -1279,6 +1280,7 @@ shared_sidecar_args() {
       local -a lfm3_extra=()
       if [[ "$elastic_vmm" == on ]]; then
         lfm3_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+        ((elastic_dummy_reserved == 0)) || lfm3_extra+=(--elastic-dummy-reserved)
       fi
       admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
         --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
@@ -1290,16 +1292,22 @@ shared_sidecar_args() {
         ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       lfm3_device="$(jq -er '.logical_device' <<<"$admit_json")" || release_die "invalid sidecar admission JSON"
       est_bytes="$(jq -er '.estimated_bytes' <<<"$admit_json")"
+      lfm3_est_bytes="$est_bytes"
       lfm3_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$admit_json")"
       lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
       if [[ "$elastic_vmm" == on ]]; then
         lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$admit_json")"
         lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+        elastic_dummy_reserved=1
       fi
       reserved_args+=(--reserved-bytes "${lfm3_device}:${est_bytes}")
       rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
     elif [[ "$kind" == asr ]]; then
-      local -a spark_sample_args=()
+      local -a spark_sample_args=() asr_elastic_extra=()
+      if [[ "$elastic_vmm" == on ]]; then
+        asr_elastic_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+        ((elastic_dummy_reserved == 0)) || asr_elastic_extra+=(--elastic-dummy-reserved)
+      fi
       if ((${dry_run_total_capacity:-0} == 0 && configured_sparks > 0)) && [[ "$asr_gpu" != rtx* && "$sidecar_device" != rtx ]]; then
         if [[ -z "$spark_samples" && "${dry_run:-0}" == 0 ]]; then
           local -a _sc_sample_hosts=()
@@ -1321,7 +1329,8 @@ shared_sidecar_args() {
         ${spark_sample_args[@]+"${spark_sample_args[@]}"} \
         ${reserved_spark_args[@]+"${reserved_spark_args[@]}"} \
         ${reserved_args[@]+"${reserved_args[@]}"} \
-        ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+        ${extra[@]+"${extra[@]}"} ${asr_elastic_extra[@]+"${asr_elastic_extra[@]}"} \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       asr_placement="$(jq -er '.placement // "rtx"' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
       if [[ "$asr_placement" == spark ]]; then
         local _asr_sr _asr_sb
@@ -1329,17 +1338,25 @@ shared_sidecar_args() {
         _asr_sb="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
         reserved_spark_args+=(--reserved-spark-rank "${_asr_sr}:${_asr_sb}:1")
       else
-        local asr_est_bytes
         asr_device="$(jq -er '.logical_device' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
         asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
         asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
         asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
+        if [[ "$elastic_vmm" == on ]]; then
+          asr_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
+          asr_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
+          elastic_dummy_reserved=1
+        fi
         reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
         non_lfm3_reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
         rem_mib_by_device["$asr_device"]="$asr_rem_mib"
       fi
     else
-      local -a tts_spark_sample_args=()
+      local -a tts_spark_sample_args=() tts_elastic_extra=()
+      if [[ "$elastic_vmm" == on ]]; then
+        tts_elastic_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+        ((elastic_dummy_reserved == 0)) || tts_elastic_extra+=(--elastic-dummy-reserved)
+      fi
       if ((${dry_run_total_capacity:-0} == 0 && configured_sparks > 0)) && [[ "$tts_gpu_sel" != rtx* && "$sidecar_device" != rtx ]]; then
         if [[ -z "$spark_samples" && "${dry_run:-0}" == 0 ]]; then
           local -a _tts_sample_hosts=()
@@ -1360,7 +1377,8 @@ shared_sidecar_args() {
         ${tts_spark_sample_args[@]+"${tts_spark_sample_args[@]}"} \
         ${reserved_spark_args[@]+"${reserved_spark_args[@]}"} \
         ${reserved_args[@]+"${reserved_args[@]}"} \
-        ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+        ${extra[@]+"${extra[@]}"} ${tts_elastic_extra[@]+"${tts_elastic_extra[@]}"} \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       tts_placement="$(jq -er '.placement // "rtx"' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
       if [[ "$tts_placement" == spark ]]; then
         local _tts_sr _tts_sb
@@ -1368,13 +1386,19 @@ shared_sidecar_args() {
         _tts_sb="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
         reserved_spark_args+=(--reserved-spark-rank "${_tts_sr}:${_tts_sb}:1")
       else
-        local tts_est_bytes
+        local tts_native_check_bytes
         tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
         tts_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
-        tts_owner_bytes="$(jq -ce '.owner_bytes | select((add) == $total)' --argjson total "$tts_est_bytes" <<<"$tts_admit_json")" ||
+        tts_native_check_bytes="$(jq -er '.native_ledger_bytes // .estimated_bytes' <<<"$tts_admit_json")"
+        tts_owner_bytes="$(jq -ce '.owner_bytes | select((add) == $total)' --argjson total "$tts_native_check_bytes" <<<"$tts_admit_json")" ||
           release_die "TTS owner charges do not match admission"
         tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
         tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
+        if [[ "$elastic_vmm" == on ]]; then
+          tts_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
+          tts_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
+          elastic_dummy_reserved=1
+        fi
         reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
         non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
         rem_mib_by_device["$tts_device"]="$tts_rem_mib"
@@ -1382,24 +1406,54 @@ shared_sidecar_args() {
     fi
   done
 
-  # Recheck elastic LFM3 lendable KV against the final co-resident reservations
-  # (ASR/TTS admitted on the same GPU after LFM3), passing ONLY non-LFM3
-  # reservations so LFM3's own static reserve is never double-counted.
-  # Keep the recheck headroom scoped strictly to `lfm3_device` so an ASR
-  # summary on a different GPU is never overwritten by `lfm3_device` headroom.
-  if ((lfm3_enabled)) && [[ "$elastic_vmm" == on ]] && ((${#non_lfm3_reserved_args[@]} > 0)); then
-    local recheck_json
-    local -a lfm3_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
-    recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
-      --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${lfm3_device}" \
-      --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
-      "${non_lfm3_reserved_args[@]}" \
-      ${extra[@]+"${extra[@]}"} "${lfm3_recheck_extra[@]}" \
-      ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
-    lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
-    lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$recheck_json")"
-    lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
-    rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
+  # Recheck elastic RTX sidecars against the final cumulative static reserves
+  # on the same GPU (e.g., TTS admitted before LFM3's 122 MiB graph reserve),
+  # never double-counting any sidecar's own static reserve or the shared dummy slab.
+  if [[ "$elastic_vmm" == on ]]; then
+    if ((lfm3_enabled)) && ((${#non_lfm3_reserved_args[@]} > 0)); then
+      local recheck_json
+      local -a lfm3_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+      ((asr_est_bytes + tts_est_bytes == 0)) || lfm3_recheck_extra+=(--elastic-dummy-reserved)
+      recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+        --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${lfm3_device}" \
+        --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
+        "${non_lfm3_reserved_args[@]}" \
+        ${extra[@]+"${extra[@]}"} "${lfm3_recheck_extra[@]}" \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+      lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+      lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$recheck_json")"
+      lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+      rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
+    fi
+    if ((tts_enabled)) && [[ "$tts_placement" != spark ]] && ((lfm3_enabled && lfm3_est_bytes > 0)); then
+      local tts_recheck_json
+      local -a tts_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor" --elastic-dummy-reserved)
+      local tts_other_bytes=$((lfm3_est_bytes + asr_est_bytes))
+      tts_recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+        --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${tts_device}" \
+        --reserved-bytes "${tts_device}:${tts_other_bytes}" \
+        ${extra[@]+"${extra[@]}"} "${tts_recheck_extra[@]}" \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+      tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_recheck_json")"
+      tts_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$tts_recheck_json")"
+      tts_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$tts_recheck_json")"
+      rem_mib_by_device["$tts_device"]="$tts_rem_mib"
+    fi
+    if ((asr_enabled)) && [[ "$asr_placement" != spark ]] && ((lfm3_enabled && lfm3_est_bytes > 0)); then
+      local asr_recheck_json
+      local -a asr_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor" --elastic-dummy-reserved)
+      local asr_other_bytes=$((lfm3_est_bytes + tts_est_bytes))
+      asr_recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+        --kind asr --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${asr_device}" \
+        --pool-tokens "$asr_pool" \
+        --reserved-bytes "${asr_device}:${asr_other_bytes}" \
+        ${extra[@]+"${extra[@]}"} "${asr_recheck_extra[@]}" \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+      asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_recheck_json")"
+      asr_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$asr_recheck_json")"
+      asr_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$asr_recheck_json")"
+      rem_mib_by_device["$asr_device"]="$asr_rem_mib"
+    fi
   fi
 
   # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
@@ -1573,7 +1627,11 @@ shared_sidecar_args() {
         --sidecar-tts-default-voice "$tts_default_voice"
       )
       [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
-      sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
+      if [[ "$elastic_vmm" == on ]]; then
+        sidecar_tts_summary="$tts_model_id on logical GPU $tts_device via ELASTIC_VMM (default_voice=$tts_default_voice, static reserve ~${tts_est_mib} MiB, elastic slot ${tts_slot_mib} MiB from ${tts_lend_mib} MiB lendable primary KV, slab=${elastic_slab_mib} MiB)"
+      else
+        sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
+      fi
     fi
   fi
 
@@ -1605,6 +1663,8 @@ shared_sidecar_args() {
     if ((asr_enabled)); then
       if [[ "$asr_placement" == spark ]]; then
         summary_parts+=("$asr_spark_summary")
+      elif [[ "$elastic_vmm" == on ]]; then
+        summary_parts+=("$asr_model_id on logical GPU $asr_device via ELASTIC_VMM (pool=$asr_pool, max_new_tokens=$asr_max_new, static reserve ~${asr_est_mib} MiB, elastic slot ${asr_slot_mib} MiB from ${asr_lend_mib} MiB lendable primary KV, slab=${elastic_slab_mib} MiB)")
       else
         local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
         summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_dev_rem_mib} MiB primary KV headroom left)")

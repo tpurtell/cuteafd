@@ -734,7 +734,12 @@ pub async fn execute_transcription(
                     ..Default::default()
                 });
                 if err.kind == ErrorKind::Overloaded {
-                    usage.engine_error("sidecar_unavailable");
+                    let code = match err.code.as_deref() {
+                        Some("sidecar_busy") => "sidecar_busy",
+                        Some("evicted_for_primary_kv") => "evicted_for_primary_kv",
+                        _ => "sidecar_unavailable",
+                    };
+                    usage.engine_error(code);
                 }
             }
             err.openai_response()

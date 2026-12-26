@@ -351,6 +351,8 @@ def parse_args() -> argparse.Namespace:
                          help="ELASTIC_VMM=on: require RTX PRO 6000 (1 GPU) and verify lendable KV >= elastic slot")
     sidecar.add_argument("--elastic-vmm-slab-mib", type=int, default=16)
     sidecar.add_argument("--sidecar-prefix-floor", type=float, default=0.25)
+    sidecar.add_argument("--elastic-dummy-reserved", action="store_true",
+                         help="per-device elastic dummy-zero slab is already counted by an earlier elastic sidecar")
     sidecar.add_argument("--reclaim-pid", action="append", type=int, default=[])
     sidecar.add_argument("--total-capacity", action="store_true",
                          help="check total GPU capacity only; do not read live free memory")
@@ -921,9 +923,9 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     slab_mib = int(getattr(args, "elastic_vmm_slab_mib", 16))
     prefix_floor = float(getattr(args, "sidecar_prefix_floor", 0.25))
     if elastic_vmm:
-        if kind != "lfm3":
+        if kind not in ("lfm3", "asr", "tts"):
             raise SelectionError(
-                f"ELASTIC_VMM=on is currently admitted only for SIDECAR_LFM3 (got kind={kind})"
+                f"ELASTIC_VMM=on is unsupported for sidecar kind={kind}"
             )
         if slab_mib < 16 or slab_mib % 16 != 0:
             raise SelectionError(
@@ -998,13 +1000,20 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     reasons = []
     if elastic_vmm:
         slab_bytes = slab_mib * MIB
-        graphs_bytes = 0 if args.no_decode_graphs else LFM3_SIDECAR_TP1_GRAPHS_BYTES
-        static_reserve_bytes = graphs_bytes + slab_bytes
-        raw_elastic_slot = estimate_lfm3_sidecar_bytes(
-            pool_tokens,
-            args.max_concurrent,
-            decode_graphs=False,
-        )
+        dummy_bytes = 0 if getattr(args, "elastic_dummy_reserved", False) else slab_bytes
+        if kind == "lfm3":
+            graphs_bytes = 0 if args.no_decode_graphs else LFM3_SIDECAR_TP1_GRAPHS_BYTES
+            static_reserve_bytes = graphs_bytes + dummy_bytes
+            raw_elastic_slot = estimate_lfm3_sidecar_bytes(
+                pool_tokens,
+                args.max_concurrent,
+                decode_graphs=False,
+            )
+        else:
+            # Elastic Qwen3-ASR and Qwen3-TTS have zero static CUDA graph reserves and
+            # hold 0 B physical VRAM while Cold (only the shared per-device dummy slab once).
+            static_reserve_bytes = dummy_bytes
+            raw_elastic_slot = sidecar_bytes
         elastic_slot_bytes = math.ceil(raw_elastic_slot / slab_bytes) * slab_bytes
         for logical in candidate_ranks:
             gpu = selected[logical]
@@ -1026,29 +1035,34 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                     f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
                     f"{available_kv // MIB} MiB elastic KV pool ({lendable_kv // MIB} MiB lendable "
                     f"above slab 0 and {int(round(prefix_floor * 100))}% prefix floor), "
-                    f"which cannot hold {elastic_slot_bytes // MIB} MiB elastic LFM3 sidecar slot "
+                    f"which cannot hold {elastic_slot_bytes // MIB} MiB elastic {label} sidecar slot "
                     f"(slab={slab_mib} MiB, static reserve={math.ceil(static_reserve_bytes / MIB)} MiB)"
                 )
         if not evaluated:
             raise SelectionError(
-                "insufficient lendable primary KV for ELASTIC_VMM=on LFM3 sidecar: "
+                f"insufficient lendable primary KV for ELASTIC_VMM=on {label} sidecar: "
                 + "; ".join(reasons)
-                + "; lower SIDECAR_LFM3_POOL_TOKENS, lower SIDECAR_PREFIX_FLOOR, or set ELASTIC_VMM=off"
+                + "; lower SIDECAR_PREFIX_FLOOR or set ELASTIC_VMM=off"
             )
         evaluated.sort(key=lambda item: (-item[0], item[1]))
         lendable_kv, logical, gpu, headroom, available_kv = evaluated[0]
         return {
             "kind": kind,
+            "placement": "rtx",
             "logical_device": logical,
             "gpu_index": gpu.index,
             "gpu_uuid": gpu.uuid,
             "elastic_vmm": True,
             "estimated_bytes": static_reserve_bytes,
             "static_reserve_bytes": static_reserve_bytes,
+            "native_ledger_bytes": raw_elastic_slot,
             "elastic_slot_bytes": elastic_slot_bytes,
             "lendable_kv_bytes": lendable_kv,
+            **({"owner_bytes": tts_sizing["owner_bytes"]} if kind == "tts" and tts_sizing is not None else {}),
             "primary_kv_headroom_bytes": headroom,
             "remaining_primary_kv_bytes": available_kv,
+            "primary_kv_delta_bytes": 0,
+            "reason": f"coordinator rtx:{logical} (elastic VMM)",
         }
 
     for logical in candidate_ranks:

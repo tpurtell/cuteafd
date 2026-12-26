@@ -481,6 +481,18 @@ type AudioCreateFn = unsafe extern "C" fn(
     *const super::media_backings::RawTags,
     *mut *mut c_void,
 ) -> i32;
+type AudioCreateExternalFn = unsafe extern "C" fn(
+    *const Qwen3AsrAudioSpec,
+    i32,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut *mut c_void,
+) -> i32;
+type AudioStreamFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type AudioExternalOpFn = unsafe extern "C" fn(*mut c_void) -> i32;
+type AudioDestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type AudioUploadFn = unsafe extern "C" fn(*mut c_void, *const u8, u64) -> i32;
 type AudioObserver =
     unsafe extern "C" fn(*mut c_void, i32, *const c_void, i32, i32, i32) -> i32;
@@ -531,6 +543,7 @@ pub struct NativeQwen3AsrAudio {
     output_ptr_fn: AudioOutputPtrFn,
     ledger_fn: AudioLedgerFn,
     backings: super::media_backings::MediaBackings,
+    external_backing: bool,
     device: i32,
     max_samples: usize,
     _thread: PhantomData<Rc<()>>,
@@ -595,6 +608,7 @@ impl NativeQwen3AsrAudio {
                 output_ptr_fn,
                 ledger_fn,
                 backings: Default::default(),
+                external_backing: false,
                 device,
                 max_samples: spec.max_samples as usize,
                 _thread: PhantomData,
@@ -615,6 +629,93 @@ impl NativeQwen3AsrAudio {
             }
             check(upload(result.owner, weights.as_ptr(), weights.len() as u64))?;
             Ok(result)
+        }
+    }
+
+    /// Track 5 Elastic VMM: bind AuT encoder onto pre-reserved invariant external VAs
+    /// (`weights_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
+    /// ZERO GPU dereferences while `Cold`.
+    ///
+    /// # Safety
+    /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
+    /// addresses on `device` for the lifetime of this owner, and must be physically backed
+    /// (with weights uploaded and `reinit_external()` completed) before calling `encode_to_device`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn open_external(
+        path: &Path,
+        spec: &Qwen3AsrAudioSpec,
+        device: i32,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<Self, Qwen3AsrError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_ext =
+            *library.get::<AudioCreateExternalFn>(b"cuteafd_qwen3_asr_audio_create_external\0")?;
+        let encode_fn = *library.get::<AudioEncodeFn>(b"cuteafd_qwen3_asr_audio_encode\0")?;
+        let output_ptr_fn =
+            *library.get::<AudioOutputPtrFn>(b"cuteafd_qwen3_asr_audio_output_ptr\0")?;
+        let ledger_fn = *library.get::<AudioLedgerFn>(b"cuteafd_qwen3_asr_audio_get_ledger\0")?;
+        let mut owner = std::ptr::null_mut();
+        check(create_ext(
+            spec,
+            device,
+            weights_va,
+            weights_bytes,
+            workspace_va,
+            workspace_bytes,
+            &mut owner,
+        ))?;
+        if owner.is_null() {
+            return Err(Qwen3AsrError::InvalidInput(
+                "cuteafd_qwen3_asr_audio_create_external returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            encode_fn,
+            output_ptr_fn,
+            ledger_fn,
+            backings: Default::default(),
+            external_backing: true,
+            device,
+            max_samples: spec.max_samples as usize,
+            _thread: PhantomData,
+        })
+    }
+
+    pub fn stream(&self) -> Result<*mut c_void, Qwen3AsrError> {
+        // SAFETY: live thread-confined owner.
+        unsafe {
+            let f = *self
+                .library
+                .get::<AudioStreamFn>(b"cuteafd_qwen3_asr_audio_stream\0")?;
+            let mut stream = std::ptr::null_mut();
+            check(f(self.owner, &mut stream))?;
+            Ok(stream)
+        }
+    }
+
+    pub fn invalidate_external(&mut self) -> Result<(), Qwen3AsrError> {
+        // SAFETY: live external-backed owner.
+        unsafe {
+            let f = *self
+                .library
+                .get::<AudioExternalOpFn>(b"cuteafd_qwen3_asr_audio_invalidate_external\0")?;
+            check(f(self.owner))
+        }
+    }
+
+    pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
+        // SAFETY: live external-backed owner with mapped slabs under LaunchGate(Waking).
+        unsafe {
+            let f = *self
+                .library
+                .get::<AudioExternalOpFn>(b"cuteafd_qwen3_asr_audio_reinit_external\0")?;
+            check(f(self.owner))
         }
     }
 
@@ -670,9 +771,18 @@ impl Drop for NativeQwen3AsrAudio {
         if !self.owner.is_null() {
             // SAFETY: exclusive thread-confined owner, destroyed once.
             unsafe {
-                let _ = self
-                    .backings
-                    .destroy(&self.library, "cuteafd_qwen3_asr_audio", self.owner);
+                if self.external_backing {
+                    if let Ok(destroy) = self
+                        .library
+                        .get::<AudioDestroyFn>(b"cuteafd_qwen3_asr_audio_destroy\0")
+                    {
+                        let _ = destroy(self.owner);
+                    }
+                } else {
+                    let _ = self
+                        .backings
+                        .destroy(&self.library, "cuteafd_qwen3_asr_audio", self.owner);
+                }
             }
             self.owner = std::ptr::null_mut();
         }
@@ -713,6 +823,20 @@ type DecCreateFn = unsafe extern "C" fn(
     *const RawDecoderTags,
     *mut *mut c_void,
 ) -> i32;
+type DecCreateExternalFn = unsafe extern "C" fn(
+    *const Qwen3AsrDecoderSpec,
+    i32,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut *mut c_void,
+) -> i32;
+type DecStreamFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type DecExternalOpFn = unsafe extern "C" fn(*mut c_void) -> i32;
+type DecDestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type DecUploadFn = unsafe extern "C" fn(*mut c_void, *const u8, u64) -> i32;
 type DecPrefillFn = unsafe extern "C" fn(
     *mut c_void,
@@ -773,6 +897,7 @@ pub struct NativeQwen3AsrDecoder {
     decode_batch_fn: DecDecodeBatchFn,
     ledger_fn: DecLedgerFn,
     backings: DecoderBackings,
+    external_backing: bool,
     device: i32,
     pool_tokens: usize,
     _thread: PhantomData<Rc<()>>,
@@ -860,6 +985,7 @@ impl NativeQwen3AsrDecoder {
                 decode_batch_fn,
                 ledger_fn,
                 backings: DecoderBackings::default(),
+                external_backing: false,
                 device,
                 pool_tokens: spec.pool_tokens as usize,
                 _thread: PhantomData,
@@ -901,6 +1027,101 @@ impl NativeQwen3AsrDecoder {
             check(status)?;
             check(upload(result.owner, weights.as_ptr(), weights.len() as u64))?;
             Ok(result)
+        }
+    }
+
+    /// Track 5 Elastic VMM: bind Qwen3-ASR decoder onto pre-reserved invariant external VAs
+    /// (`weights_va`, `kv_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
+    /// ZERO GPU dereferences while `Cold`.
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device` for
+    /// the lifetime of this owner, and must be physically backed (with weights uploaded and
+    /// `reinit_external()` completed) before calling `prefill`, `prefill_chunk`, or `decode_one`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn open_external(
+        path: &Path,
+        spec: &Qwen3AsrDecoderSpec,
+        device: i32,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        kv_va: *mut c_void,
+        kv_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<Self, Qwen3AsrError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_ext =
+            *library.get::<DecCreateExternalFn>(b"cuteafd_qwen3_asr_decoder_create_external\0")?;
+        let prefill_fn = *library.get::<DecPrefillFn>(b"cuteafd_qwen3_asr_decoder_prefill\0")?;
+        let prefill_chunk_fn =
+            *library.get::<DecPrefillChunkFn>(b"cuteafd_qwen3_asr_decoder_prefill_chunk\0")?;
+        let decode_batch_fn =
+            *library.get::<DecDecodeBatchFn>(b"cuteafd_qwen3_asr_decoder_decode_batch\0")?;
+        let ledger_fn =
+            *library.get::<DecLedgerFn>(b"cuteafd_qwen3_asr_decoder_get_ledger\0")?;
+        let mut owner = std::ptr::null_mut();
+        check(create_ext(
+            spec,
+            device,
+            weights_va,
+            weights_bytes,
+            kv_va,
+            kv_bytes,
+            workspace_va,
+            workspace_bytes,
+            &mut owner,
+        ))?;
+        if owner.is_null() {
+            return Err(Qwen3AsrError::InvalidInput(
+                "cuteafd_qwen3_asr_decoder_create_external returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            prefill_fn,
+            prefill_chunk_fn,
+            decode_batch_fn,
+            ledger_fn,
+            backings: DecoderBackings::default(),
+            external_backing: true,
+            device,
+            pool_tokens: spec.pool_tokens as usize,
+            _thread: PhantomData,
+        })
+    }
+
+    pub fn stream(&self) -> Result<*mut c_void, Qwen3AsrError> {
+        // SAFETY: live thread-confined owner.
+        unsafe {
+            let f = *self
+                .library
+                .get::<DecStreamFn>(b"cuteafd_qwen3_asr_decoder_stream\0")?;
+            let mut stream = std::ptr::null_mut();
+            check(f(self.owner, &mut stream))?;
+            Ok(stream)
+        }
+    }
+
+    pub fn invalidate_external(&mut self) -> Result<(), Qwen3AsrError> {
+        // SAFETY: live external-backed owner.
+        unsafe {
+            let f = *self
+                .library
+                .get::<DecExternalOpFn>(b"cuteafd_qwen3_asr_decoder_invalidate_external\0")?;
+            check(f(self.owner))
+        }
+    }
+
+    pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
+        // SAFETY: live external-backed owner with mapped slabs under LaunchGate(Waking).
+        unsafe {
+            let f = *self
+                .library
+                .get::<DecExternalOpFn>(b"cuteafd_qwen3_asr_decoder_reinit_external\0")?;
+            check(f(self.owner))
         }
     }
 
@@ -1093,7 +1314,14 @@ impl Drop for NativeQwen3AsrDecoder {
         if !self.owner.is_null() {
             // SAFETY: exclusive thread-confined owner; detach ledger entries before cudaFree.
             unsafe {
-                if let Ok(destroy) = self
+                if self.external_backing {
+                    if let Ok(destroy) = self
+                        .library
+                        .get::<DecDestroyFn>(b"cuteafd_qwen3_asr_decoder_destroy\0")
+                    {
+                        let _ = destroy(self.owner);
+                    }
+                } else if let Ok(destroy) = self
                     .library
                     .get::<DecDestroyBackingsFn>(b"cuteafd_qwen3_asr_decoder_destroy_backings\0")
                 {
