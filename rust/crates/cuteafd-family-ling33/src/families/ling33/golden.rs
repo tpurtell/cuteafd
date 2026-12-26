@@ -8,6 +8,7 @@
 //! launch with pushed weights is compared with a mounted one through `--report` and `--baseline`. The cases that continue
 //! from a snapshot are listed as waiting for the prefix cache (#1399). How good the model's answers are is not its business.
 use super::{
+    dump,
     engine::Engine,
     host::{Rows as TapRows, Taps},
     layers::Buf,
@@ -51,6 +52,8 @@ pub struct GoldenArgs {
     pub engine: EngineArgs,
     #[command(flatten)]
     pub run: RunArgs,
+    #[command(flatten)]
+    pub dump: dump::DumpArgs,
 }
 
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
@@ -296,6 +299,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blo
 
 fn run(mut args: GoldenArgs) -> Result<()> {
     args.engine.check()?;
+    if args.dump.dump_hidden.is_some() { return dump::run(&args.engine, &args.dump); }
     check_args(&args)?;
     let (baseline, tokens) = (args.run.baseline()?, args.run.tokens()?);
     let mut report = Report::new("ling33-golden");
