@@ -149,7 +149,9 @@ impl Case {
         let library = fixture.load()?;
         for gpu in 0..gpus { fixture.configure_memory(&library, gpu as i32, 8 << 30)?; }
         fixture.configure_device_identity(&library, sm.try_into()?, 12, 0, "")?;
-        fixture.register_programs(&library, manifest["programs"].as_array().context("the list has no programs")?)?;
+        let entries = manifest["programs"].as_array().context("the list has no programs")?;
+        fixture.register_programs(&library, entries)?;
+        fixture.record_program_loads(&library)?;
         let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
         let programs = match devices[0].run(|| library.programs()?.with_manifest_for_sms(&args.manifest, sm as usize)) {
             Ok(programs) => programs,
@@ -168,6 +170,7 @@ impl Case {
         for (gpu, &device) in devices.iter().enumerate() {
             let rank = Rank { gpus, gpu, kv: args.mla_kv_cache, state: state_dtype(args.kda_state) };
             let mut found = device.run(|| programs::refused(&programs, cfg, &schedule, decode_rows, rank))?;
+            println!("GPU {gpu} of {gpus}: binding {} programs of a step, {} of them refused", programs::names(cfg, &schedule, decode_rows, rank)?.len(), found.len());
             let binds = found.is_empty();
             for route in [decode, Route::Prefill] {
                 let own = schedule.ops.iter().enumerate().filter(|&(at, _)| schedule.runs_on(at, gpu));
@@ -188,6 +191,16 @@ impl Case {
             }
             out.extend(found.into_iter().map(|finding| format!("GPU {gpu} of {gpus}: {finding}")));
         }
+        // What binding loaded, against what the start loads before it measures the cards.
+        let bound = fixture.loaded_programs(&library, entries)?;
+        if let Some(launch) = launch {
+            let planned = launch.program_set().names.into_iter().collect::<BTreeSet<_>>();
+            println!("{gpus} GPU(s): {} programs bound, {} planned; bound and not planned: {:?}; planned and not bound: {:?}", bound.len(), planned.len(),
+                bound.difference(&planned).collect::<Vec<_>>(), planned.difference(&bound).collect::<Vec<_>>());
+        }
+        if let Some(file) = std::env::var_os("LING33_BOUND") {
+            std::fs::write(PathBuf::from(file).with_extension(format!("{gpus}.txt")), bound.into_iter().collect::<Vec<_>>().join("\n"))?;
+        }
         Ok(out)
     }
 
@@ -206,6 +219,8 @@ impl Case {
                 None => { exact.insert((k, n)); }
             }
         }
+        println!("GPU {gpu} of {}: binding {} kinds of encoded matrix, {} of BF16 matrix and {} of gate and up in one launch, each for the row buckets {buckets:?}",
+            shape.gpus, encoded.len(), exact.len(), stacks(cfg, schedule, gpu, card).into_values().collect::<BTreeSet<_>>().len());
         for ((k, n, side, width, book), record) in encoded {
             out.extend(bind_encoded(programs, "Ling-3.3", [k, n], side, width, book, rows, [launch.precision.prefill, launch.precision.decode], &buckets).err()
                 .map(|error| format!("{record} ({book}, {k} inputs, {n} outputs, side {side}): {error:#}")));
@@ -376,7 +391,9 @@ impl WidthMap {
             if group.contains(".experts.") { experts.insert(code); } else { dense.insert(group.clone(), code); }
         }
         ensure!(!experts.is_empty() && !dense.is_empty(), "{} names no codes", path.display());
-        Ok(Self { dense, experts: experts.into_iter().collect() })
+        // A layer's experts hold at most four codes, and the widest ones decide the class of the programs.
+        let experts = CODES.into_iter().filter(|code| experts.contains(code)).rev().take(4).collect();
+        Ok(Self { dense, experts })
     }
 }
 
@@ -385,7 +402,7 @@ fn mapped_code(name: &str) -> &'static str {
     WIDTHS.get().and_then(|map| map.dense.get(name.trim_end_matches(".weight"))).copied().unwrap_or("plain8")
 }
 
-/// Every code of the map's experts in turn: the programs depend on the set of codes, not on which expert has which.
+/// The widest codes of the map's experts in turn: the programs depend on the class of the codes, not on which expert has which.
 fn mapped_expert_code(expert: usize) -> &'static str {
     let codes = &WIDTHS.get().expect("the width map").experts;
     codes[expert % codes.len()]
@@ -412,13 +429,24 @@ fn a_build_has_every_program_of_the_first_start() -> Result<()> {
         }
         (None, None) => anyhow::bail!("LING33_WIDTH_MAP names the package's width map, or LING33_PACKAGE its snapshot"),
     };
+    // A list that is checked before its build is packed has no expert programs beside it yet.
+    let (programs, exported) = if programs.with_file_name("exl3").is_dir() { (programs, true) } else {
+        let stand_in = dir.path().join("programs");
+        std::fs::create_dir_all(&stand_in)?;
+        std::fs::copy(&programs, stand_in.join("PROGRAMS.json"))?;
+        let view = CheckpointView::select(&package, CoreView::Original)?;
+        testing::write_routed_packages(&stand_in, catalog::Catalog::open(&view)?.routed_programs(&view)?, &[1, 2], &[], true);
+        (stand_in.join("PROGRAMS.json"), false)
+    };
     let sm = var("LING33_SMS").map_or(Ok(188), |sms| sms.parse())?;
     let cards = var("LING33_CARDS").unwrap_or_else(|| "1,2".into());
-    let mut report = format!("Ling-3.3-flash, first start (every expert layer on the cards, INT8, {sm} SMs)\nprograms: {}\npackage: {source}\n", programs.display());
+    let mut report = format!("Ling-3.3-flash, first start (every expert layer on the cards, INT8, {sm} SMs)\nprograms: {}\npackage: {source}\n{}",
+        var("LING33_PROGRAMS").unwrap_or_default(),
+        if exported { "" } else { "expert programs: none beside this list, NOT CHECKED; the loader's stand-ins take their place\n" });
     let mut all = 0;
     for gpus in cards.split(',').map(|gpus| gpus.trim().parse::<usize>()) {
         let gpus = gpus?;
-        let found = Case::new(&package, &programs, gpus, sm, true)?.findings()?;
+        let found = Case::new(&package, &programs, gpus, sm, exported)?.findings()?;
         report += &format!("\n{gpus} GPU(s): {} finding(s)\n", found.len());
         for finding in &found { report += &format!("- {finding}\n"); }
         all += found.len();
