@@ -218,6 +218,57 @@ include("{EXL3_CMAKE}")
     }
 
 
+@pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6")])
+def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
+    registry = _load_module("ling33_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
+    release = _load_module("ling33_release", RELEASE_SCOPE)
+    tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["H"]]
+    entries = [f"{g}:exl3-k{tag}-fitq" for g in registry.LING33_EXPERTS]
+    contracts = release.fitq_slot_packages(ROOT, entries)
+    assert set(contracts) == set(entries)
+    for contract in contracts.values():
+        assert release.fitq_worlds(None, contract["geometry"]) == [1, 2, 4]
+        for programs in contract["programs"].values():
+            assert {name for name in programs if name.endswith("-a8-decode")} == {
+                "m1-a8-decode", "m16-a8-decode", "m64-a8-decode"}
+            assert "m128" in programs and "m2752-a8" in programs
+            assert not any(name.endswith("-c6") for name in programs)
+    (tmp_path / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(ling33_expert_union NONE)
+set(CUTEAFD_ENABLE_CUDA ON)
+set(CUTEAFD_CUDA_ARCHITECTURES {arch})
+set(CUTEAFD_EXPERT_FAMILIES "{';'.join(entries)}")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{counts}")
+set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
+set(Python3_EXECUTABLE "{sys.executable}")
+add_library(CUDA::cudart SHARED IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION /unused/libcudart.so)
+add_library(CUDA::cuda_driver SHARED IMPORTED)
+set_target_properties(CUDA::cuda_driver PROPERTIES IMPORTED_LOCATION /unused/libcuda.so)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+include("{EXL3_CMAKE}")
+""")
+    build = tmp_path / "build"
+    result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), "-G", "Ninja"],
+                            text=True, capture_output=True, timeout=60)
+    if counts == "6":
+        assert result.returncode and "1, 2 or 4 Sparks" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    commands = (build / "build.ninja").read_text().splitlines()
+    for geometry in registry.LING33_EXPERTS:
+        command = next(c for c in commands if f"--geometry {geometry} " in c)
+        assert "--fitq-a8-decode" in command and "--compact-companions" not in command
+        if arch == 120:
+            assert "--require-layout rtx-tp1,rtx-tp2" in command
+        else:
+            profiles = ["tp4-width640"] if counts else ["tp1-width1280", "tp2-width640", "tp4-width640"]
+            assert re.findall(r"--profile (\S+)", command) == profiles
+            assert "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in command
+
+
 def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
     """Published coordinator inventory check must fail closed when default FITQ 2.0 INT8 decode variants are missing."""
     release = _load_module("fitq_a8_defaults_release_scope", RELEASE_SCOPE)
