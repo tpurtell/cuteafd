@@ -720,8 +720,9 @@ mod tests {
     use crate::families::ling33::{
         admission,
         cache::{
-            index_page_for_kv_page, index_pages, owned_mla_layers, pool_index_pages, CacheLayout,
-            KdaState, StateLayout, CSA_REPLAY_ROW_BYTES, CSA_TAIL_BYTES, INDEX_PAGE_BYTES,
+            host_cache_geometry, index_page_for_kv_page, index_pages, owned_mla_layers,
+            pool_index_pages, CacheLayout, KdaState, MarkLayout, StateLayout, CSA_REPLAY_ROW_BYTES,
+            CSA_TAIL_BYTES, INDEX_PAGE_BYTES, INDEX_TOKENS_PER_PAGE,
         },
         catalog::{Catalog, Stored},
         dense::{DenseCard, DenseCore, DensePrecision},
@@ -1221,21 +1222,37 @@ mod tests {
         assert_eq!(index_pages(1), 1);
         assert_eq!(index_pages(4), 1);
         assert_eq!(index_pages(5), 2);
-        // 64 sequences of 300 tokens = 320 KV pages need 128 index pages; pool_index_pages reserves 144 >= 128 (#45725).
-        assert_eq!(pool_index_pages(320, 64), 144);
+        // 256-token cache units pair record pages 4u..=4u+3 with index page u, so history_pages.div_ceil(4) is exact (#45909).
+        assert_eq!(pool_index_pages(320, 64), 80);
         assert_eq!(index_page_for_kv_page(0), (0, 0));
         assert_eq!(index_page_for_kv_page(3), (0, 48));
         assert_eq!(index_page_for_kv_page(4), (1, 0));
         assert_eq!(owned_mla_layers(&cfg, 0, 2), vec![7, 23, 39, 55, 71]);
         assert_eq!(owned_mla_layers(&cfg, 1, 2), vec![15, 31, 47, 63]);
 
+        let c_single = CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
         let c0 = CacheLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
         let c1 = CacheLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, 8, 16).unwrap();
         assert_eq!((c0.banks, c1.banks), (5, 4));
-        assert_eq!(c0.index_history_pages, 2 + 16);
-        assert_eq!(c0.index_bytes().unwrap(), 5 * (18 + 1) * 8_448);
-        assert_eq!(c0.pool_logical_bytes().unwrap(), (18 + 1) * 4);
-        assert_eq!(c1.index_bytes().unwrap(), 4 * (18 + 1) * 8_448);
+        assert_eq!(c0.index_history_pages, 2);
+        assert_eq!(c0.index_bytes().unwrap(), 5 * (2 + 1) * 8_448);
+        assert_eq!(c0.pool_logical_bytes().unwrap(), (2 + 1) * 4);
+        assert_eq!(c1.index_bytes().unwrap(), 4 * (2 + 1) * 8_448);
+        // One 256-token unit = 4 record pages + 1 index page per owned MLA layer (plan.md §1, #45909).
+        assert_eq!(c_single.unit_bytes().unwrap(), 1_587_456);
+        assert_eq!(c0.unit_bytes().unwrap(), 881_920);
+        assert_eq!(c1.unit_bytes().unwrap(), 705_536);
+        assert_eq!(c0.unit_bytes().unwrap() + c1.unit_bytes().unwrap(), 1_587_456);
+        for gpus in [1usize, 2] {
+            let geom_f32 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::F32).unwrap();
+            assert_eq!(geom_f32.unit_rows, INDEX_TOKENS_PER_PAGE as u64);
+            assert_eq!(geom_f32.page_bytes, 1_587_456);
+            assert_eq!(geom_f32.mark_bytes, 273_546_000);
+            let geom_bf16 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::Bf16).unwrap();
+            assert_eq!(geom_bf16.unit_rows, 256);
+            assert_eq!(geom_bf16.page_bytes, 1_587_456);
+            assert_eq!(geom_bf16.mark_bytes, 141_425_424);
+        }
 
         // Exact KDA replay bytes match T2's measured receipts (9,453,568 B at m64, 18,907,136 B at m128).
         let s64 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
@@ -1246,6 +1263,51 @@ mod tests {
         assert_eq!(s64.index_replay_bytes().unwrap(), 9 * 64 * 640);
         let s_bf16 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::Bf16, 8, 2, 64).unwrap();
         assert_eq!(s64.kda_state_bytes().unwrap(), 2 * s_bf16.kda_state_bytes().unwrap());
+
+        // Explicit mark byte ranges in fixed order: KDA states, convolution tails, CSA tails, BMS rows (#45909).
+        let check_marks = |state: &StateLayout, exp_state: usize, exp_conv: usize, exp_tails: usize, exp_bms: usize| {
+            let ml = state.mark_layout().unwrap();
+            let stride = exp_state + exp_conv + exp_tails + exp_bms;
+            assert_eq!(ml.bytes().unwrap(), stride);
+            assert_eq!(state.mark_bytes().unwrap(), stride);
+            assert_eq!(state.marks_bytes().unwrap(), state.marks * stride);
+            for slot in 0..state.marks {
+                let base = slot * stride;
+                assert_eq!(state.mark(slot), base..base + stride);
+                let parts = state.mark_parts(slot);
+                assert_eq!(parts, ml.mark_parts(slot));
+                assert_eq!(parts.total, base..base + stride);
+                assert_eq!(parts.kda_state, base..base + exp_state);
+                assert_eq!(parts.kda_conv, parts.kda_state.end..parts.kda_state.end + exp_conv);
+                assert_eq!(parts.csa_tails, parts.kda_conv.end..parts.kda_conv.end + exp_tails);
+                assert_eq!(parts.bms_rows, parts.csa_tails.end..parts.csa_tails.end + exp_bms);
+                assert_eq!(parts.bms_rows.end, parts.total.end);
+                // Per-layer ranges tile each part contiguously.
+                assert_eq!(state.mark_kda_state(slot, 0).start, parts.kda_state.start);
+                assert_eq!(state.mark_kda_state(slot, 62).end, parts.kda_state.end);
+                assert_eq!(state.mark_kda_conv(slot, 0).start, parts.kda_conv.start);
+                assert_eq!(state.mark_kda_conv(slot, 62).end, parts.kda_conv.end);
+                assert_eq!(state.mark_csa_tail(slot, 0).start, parts.csa_tails.start);
+                assert_eq!(state.mark_csa_tail(slot, state.mla_layers - 1).end, parts.csa_tails.end);
+                assert_eq!(state.mark_bms_rows(slot, 0).start, parts.bms_rows.start);
+                assert_eq!(state.mark_bms_rows(slot, state.mla_layers - 1).end, parts.bms_rows.end);
+            }
+        };
+        check_marks(&s64, 264_241_152, 9_289_728, 15_120, 0);
+        check_marks(&s_bf16, 132_120_576, 9_289_728, 15_120, 0);
+        let s_tp2_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s_tp2_1 = StateLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        check_marks(&s_tp2_0, 132_120_576, 4_644_864, 8_400, 0);
+        check_marks(&s_tp2_1, 132_120_576, 4_644_864, 6_720, 0);
+        assert_eq!(s_tp2_0.mark_bytes().unwrap(), 136_773_840);
+        assert_eq!(s_tp2_1.mark_bytes().unwrap(), 136_772_160);
+        assert_eq!(s_tp2_0.mark_bytes().unwrap() + s_tp2_1.mark_bytes().unwrap(), 273_546_000);
+        assert_eq!(
+            MarkLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32).unwrap().parts().total,
+            0..136_773_840
+        );
+        let s_bms_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::I4m, KdaState::F32, 8, 2, 64).unwrap();
+        check_marks(&s_bms_0, 132_120_576, 4_644_864, 8_400, 5 * 64 * cuteafd_core::KV_BMS_MLA_CHANNELS * 2);
 
         // StepLayout matches step-buffers.md names & widths on 1 and 2 GPUs (both card 0 and card 1),
         // at both decode_rows=64 and decode_rows=128; `half` and `reduction` exist on 2 cards only (#45838).
@@ -2077,6 +2139,42 @@ mod tests {
             }
             assert_eq!(actual_roots, expected_roots, "card {gpu} exact ling33.* root owner ID mismatch");
         }
+
+        // #45909: TP2 mark slot count uses sum-over-cards mark bytes (273,546,000 B):
+        // 2 marks with host cache on, 7 marks (not 15) under the default 2,048 MiB budget with host cache off.
+        let gather_marks = |host_cache_bytes: Option<u64>| {
+            admission::gather(&admission::FactsRequest {
+                checkpoint: &cp,
+                launch: &launch_tp2,
+                cards: admission::Cards::Planned(vec![96 << 30; 2]),
+                sparks: vec![128 << 30; 4],
+                explicit_context: false,
+                pool_tokens: Some(32768),
+                target_pool_tokens: Some(32768),
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host: host.host_ram,
+                host_cache_bytes,
+                prefix_entries: 64,
+                prefix_mark_budget: 2 << 30,
+                prefix_slots: None,
+                replies: Default::default(),
+                decode_graphs: true,
+                expert_usage: false,
+                resident_weight_limit: None,
+            })
+            .unwrap()
+        };
+        let marks_host_on = gather_marks(None);
+        assert_eq!(marks_host_on.mark_slots, 2, "TP2 with host cache on keeps 2 marks in flight");
+        assert!(marks_host_on.host_prefix.quota_bytes > 0);
+        let marks_host_off = gather_marks(Some(0));
+        assert_eq!(
+            marks_host_off.mark_slots, 7,
+            "TP2 with host cache off and 2 GiB mark budget uses sum-over-cards (7 marks, not 15)"
+        );
+        assert_eq!(marks_host_off.host_prefix.quota_bytes, 0);
 
         // 2. Full-size launch: decode_rows=128, concurrency=64, context=1_048_576 on 2xRTX + 4 Sparks (#45838).
         let launch_1m = Launch::open(
