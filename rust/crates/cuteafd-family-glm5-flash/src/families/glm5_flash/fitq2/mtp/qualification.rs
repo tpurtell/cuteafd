@@ -9,7 +9,10 @@ use crate::shared::memory::TEST;
 use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
 #[cfg(test)]
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
-use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::checkpoint::CheckpointView};
+use cuteafd_loader_placement::{
+    formats::fitq2::ExpertTileOrder,
+    plan::{checkpoint::CheckpointView, fitq_decode::Decode, fitq_prefill::Policy},
+};
 #[cfg(test)]
 use std::{env, path::PathBuf};
 
@@ -55,9 +58,13 @@ fn nextn_cal_v5_plan() -> Result<()> {
     let view = CheckpointView::select(&path, CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
     for precision in ["fp8", "bf16"] {
-        let args = kit_args(&["--attention-precision", precision, "--exl3-decode", "exact"])?;
-        for sms in [170, 188] {
-            NextN::plan(&view, &cfg, &args, sms, Inputs::Replay)?;
+        for (asked, drafter) in [("exact", "exact"), ("auto", "exact"), ("core:int8", "exact"),
+            ("rtx:int8", "core:exact,rtx:int8"), ("int8", "core:exact,rtx:int8")] {
+            let args = kit_args(&["--attention-precision", precision, "--exl3-decode", asked])?;
+            for sms in [170, 188] {
+                let nextn = NextN::plan(&view, &cfg, &args, sms, Inputs::Replay).with_context(|| format!("target {asked}"))?;
+                assert_eq!(nextn.decode.to_string(), drafter, "{asked}");
+            }
         }
     }
     Ok(())
@@ -92,10 +99,10 @@ impl NextN {
         Ok(Self { bytes: owners(view, cfg, args, sms, decode)?, inputs, decode })
     }
 
-    /// `auto` keeps the drafter at 16 bits whatever the target runs, because the drafter's experts have a package of
-    /// their own that may lack the INT8 programs. INT8 asked for by name reaches it.
+    /// The drafter's dense core decodes at 16 bits whatever the target runs. `auto` keeps its experts at 16 bits too,
+    /// because they have a package of their own that may lack the INT8 programs. INT8 by name for the experts reaches them.
     fn decode(asked: Request) -> Request {
-        asked.opt_in().into()
+        Decode { core: Policy::Exact, routed: asked.opt_in().routed }.into()
     }
 }
 
@@ -175,7 +182,6 @@ fn expert_requests(
         exl3::execution::Exl3Prefill,
         rtx::exl3::{Exl3Tp2, fitq2},
     };
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     let package = kit.join("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp1");
     let owners = Exl3Tp2::allocation_layout_for_selection(
         &package,
@@ -333,10 +339,10 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
     Ok(())
 }
 
-/// The target decodes in INT8 under `auto`, and the drafter's package has no INT8 programs: the drafter stays at 16 bits
-/// and is charged as such. INT8 by name reaches the drafter and is refused.
+/// Beside an INT8 target, the drafter's dense core stays at 16 bits and so do its experts under `auto`. INT8 by name for
+/// the experts reaches the drafter's: they are charged with their own programs, and refused without them.
 #[test]
-fn nextn_stays_at_16_bits_beside_an_int8_target() -> Result<()> {
+fn nextn_takes_int8_by_name_for_its_experts_only() -> Result<()> {
     use super::super::{admission_tests::checkpoint, runtime::resolve_activations};
     use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_decode, write_rtx_package};
     use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
@@ -345,27 +351,36 @@ fn nextn_stays_at_16_bits_beside_an_int8_target() -> Result<()> {
     checkpoint(dir.path())?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let target = Exl3Codebook::FitqF32.package_name("glmf", &FITQ_FQ_TIERS);
-    for (name, tp, tiers) in [(target.as_str(), 2, FITQ_FQ_TIERS), ("exl3-glmf-k4q4k6-fitq", 1, [4, FITQ_Q4K6])] {
-        let package = kit.path().join("exl3").join(name).join(format!("rtx-tp{tp}"));
-        write_rtx_package(&package, geometry, tp, tiers, ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
-        if tp == 2 { write_rtx_decode(&package)?; }
+    let package = |name: &str, tp: usize| kit.path().join("exl3").join(name).join(format!("rtx-tp{tp}"));
+    let target = package(&Exl3Codebook::FitqF32.package_name("glmf", &FITQ_FQ_TIERS), 2);
+    let drafter = package("exl3-glmf-k4q4k6-fitq", 1);
+    for (package, tp, tiers) in [(&target, 2, FITQ_FQ_TIERS), (&drafter, 1, [4, FITQ_Q4K6])] {
+        write_rtx_package(package, geometry, tp, tiers, ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
     }
-    let experts = expert_requests(kit.path(), Request::EXACT)?.1;
-    for (asked, by_name) in [("auto", false), ("rtx:int8", true)] {
-        let mut args = draft_cli_tests::parse(&["--split-device", "1", "--exl3-decode", asked]);
-        args.native_lib = kit.path().join("libcuteafd_native.so");
-        let bytes = kv::MlaBytes { input: 1, records: 1, writer: 1, experts };
-        let nextn = NextN { bytes, inputs: Inputs::Serving, decode: NextN::decode(args.fitq_decode) };
-        assert_eq!(resolve_activations(&mut args, &view)?.decode.to_string(), "core:exact,rtx:int8", "{asked}");
-        let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-        let charged = charge(kit.path(), &mut process, &cfg, nextn);
-        if by_name {
-            let error = format!("{:#}", charged.expect_err("the drafter ran INT8 without its programs"));
-            assert!(error.contains("rtx-tp1") && error.contains("a8-decode"), "{error}");
-        } else {
-            charged?;
-            assert!(!process.allocations.is_empty());
+    write_rtx_decode(&target)?;
+    for installed in [false, true] {
+        if installed { write_rtx_decode(&drafter)?; }
+        for (asked, experts) in [("auto", "exact"), ("exact", "exact"), ("core:int8", "exact"),
+            ("rtx:int8", "core:exact,rtx:int8"), ("int8", "core:exact,rtx:int8")] {
+            let mut args = draft_cli_tests::parse(&["--split-device", "1", "--exl3-decode", asked]);
+            args.native_lib = kit.path().join("libcuteafd_native.so");
+            let decode = NextN::decode(args.fitq_decode);
+            assert_eq!(decode.to_string(), experts, "{asked}");
+            if ["auto", "rtx:int8"].contains(&asked) {
+                assert_eq!(resolve_activations(&mut args, &view)?.decode.to_string(), "core:exact,rtx:int8", "{asked}");
+            }
+            let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+            let charged = expert_requests(kit.path(), decode).and_then(|(_, experts)| {
+                let bytes = kv::MlaBytes { input: 1, records: 1, writer: 1, experts };
+                charge(kit.path(), &mut process, &cfg, NextN { bytes, inputs: Inputs::Serving, decode })
+            });
+            if experts != "exact" && !installed {
+                let error = format!("{:#}", charged.expect_err("the drafter ran INT8 without its programs"));
+                assert!(error.contains("rtx-tp1") && error.contains("a8-decode"), "{error}");
+            } else {
+                charged.with_context(|| asked.to_owned())?;
+                assert!(!process.allocations.is_empty());
+            }
         }
     }
     Ok(())
