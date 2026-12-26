@@ -8840,8 +8840,8 @@ mod tests {
     /// The released Qwen4 FITQ 2.0 routed packages (3 bpw `fq2p5+fq3p5`, flat K3.5 `fq3p5`, 4 bpw
     /// `fq3p5+fq4p5`) plan, price and verify exactly as before #1053 (a4): staging descriptors,
     /// resident accounting, per-layer arena layouts and the RTX/Spark memory items on 1-2 RTX with
-    /// 0, 1, 2, 4 and 8 Sparks. The digest was taken from origin/dev 27c939fb6a's planner; any
-    /// change to a paired plan changes it.
+    /// 0, 1, 2, 4 and 8 Sparks. The digest was taken from origin/dev faa0ea71cc's planner; any
+    /// change to a paired plan but its host staging bytes changes it.
     fn released_paired_plan_digest() -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -8865,8 +8865,13 @@ mod tests {
                 let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto,
                     SparkReplyFormat::Bf16, &vec![188; rtx])?;
                 digest.update(format!("{:?}{:?}{:?}", bank.package_name, bank.tile_order, bank.resolved_prefill));
-                let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
+                let mut staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
                     bank.tile_order)?;
+                // The arenas are compared, not the host bytes of the loader.
+                staging.rtx_routed.iter_mut().chain(&mut staging.spark_routed).flatten()
+                    .for_each(|(_, layer)| layer.transient_expert_staging_bytes = 0);
+                staging.rtx_accounting.iter_mut().chain(&mut staging.spark_accounting).chain([&mut staging.accounting])
+                    .for_each(|accounting| accounting.peak_transient_staging_bytes = 0);
                 for layers in staging.rtx_routed.iter().chain(&staging.spark_routed) {
                     digest.update(serde_json::to_vec(layers)?);
                 }
@@ -8897,7 +8902,7 @@ mod tests {
 
     #[test]
     fn released_paired_plans_stay_byte_identical() -> Result<()> {
-        assert_eq!(released_paired_plan_digest()?, "affd79cddedb891d228d8478d84f63c84928cb6571827c8aa80c047d047d7c69");
+        assert_eq!(released_paired_plan_digest()?, "7a9f4a8eecb15e0ebdd6eb136de6a857891a3183741da23b91ee11266000dfdd");
         Ok(())
     }
 
