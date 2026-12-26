@@ -268,9 +268,10 @@ fn two_cards_need_encoded_matrices_where_they_split_the_inputs() {
 
 fn package_record(name: &str) -> Record { package().fitq2().unwrap().records[name].clone() }
 
-/// Dense matrices have programs in two codes. The experts take every code of the slot programs.
+/// Dense matrices accept every FITQ 2.0 dense code (`fq0p5`..`fq6` and `plain8`) and fail closed on unknown markers.
+/// The experts take every code of the slot programs.
 #[test]
-fn dense_matrices_are_fq6_or_plain8() {
+fn dense_matrices_accept_every_fitq_code() {
     let layer = |operand| catalog::layer_tensor(&cfg(), 9, operand);
     let dense = [layer(Operand::QB), layer(Operand::Down), catalog::HEAD.to_owned()];
     let expert = catalog::expert_tensor(9, 17, Operand::Gate).unwrap();
@@ -283,14 +284,64 @@ fn dense_matrices_are_fq6_or_plain8() {
     for (_, code) in FITQ2_CODE_LADDER { assert_eq!(read(&expert, code).unwrap(), Stored::Fitq { code }); }
     for (code_name, code) in FITQ2_CODE_LADDER.into_iter().chain([("plain8", 8)]) {
         for name in &dense {
-            match read(name, code) {
-                Ok(stored) => assert!(matches!(code_name, "fq6" | "plain8") && stored == Stored::Fitq { code }, "{name} {code_name}"),
-                Err(error) => {
-                    let error = error.to_string();
-                    assert!(!matches!(code_name, "fq6" | "plain8"), "{error}");
-                    assert!(error.starts_with(name.as_str()) && error.contains(&format!("in {code_name}, only in fq6 and plain8")), "{error}");
-                }
-            }
+            assert_eq!(read(name, code).unwrap(), Stored::Fitq { code }, "{name} {code_name}");
+        }
+    }
+    for invalid in [0usize, 1, 2, 3, 5, 6, 7, 20025, 99999] {
+        for name in &dense {
+            let error = read(name, invalid).unwrap_err().to_string();
+            assert!(error.starts_with(name.as_str()) && error.contains("no GLM-5.4 program runs a dense matrix"), "{error}");
+        }
+    }
+}
+
+/// Stock `fitq v2.0.1` GLM-5.4 2.00 bpw mixes `fq1p5` (`q_b_proj`/`o_proj`), `fq0p5..fq1p75`, `fq2..fq6`, `plain8`,
+/// and BF16 exact projections; TP1 and TP2 slice and stage exact packed tile bytes.
+#[test]
+fn dense_slices_and_staging_charge_exact_sub2_tile_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let select = |name: &str| match name {
+        n if n.ends_with("layers.1.self_attn.q_b_proj.weight") => "fq1p5",
+        n if n.ends_with("layers.2.self_attn.o_proj.weight") => "fq1p5",
+        n if n.ends_with("layers.3.self_attn.q_b_proj.weight") => "fq0p5",
+        n if n.ends_with("layers.4.self_attn.q_b_proj.weight") => "fq0p75",
+        n if n.ends_with("layers.5.self_attn.q_b_proj.weight") => "fq1",
+        n if n.ends_with("layers.6.self_attn.q_b_proj.weight") => "fq1p25",
+        n if n.ends_with("layers.7.self_attn.q_b_proj.weight") => "fq1p75",
+        n if n.ends_with("layers.8.mlp.shared_experts.gate_proj.weight") => "fq2",
+        n if n.ends_with("layers.8.mlp.shared_experts.up_proj.weight") => "fq2",
+        n if n.ends_with("layers.8.mlp.shared_experts.down_proj.weight") => "fq3p5",
+        _ => "fq6",
+    };
+    write_coded(dir.path(), |name| name.ends_with("layers.0.self_attn.q_b_proj.weight"), select);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    let one = catalog.dense_slices(&view, 1, AttentionPlacement::Context).unwrap();
+    let two = catalog.dense_slices(&view, 2, AttentionPlacement::Context).unwrap();
+    for (stem, tile_bytes, tp1_shape, tp2_shape) in [
+        ("model.language_model.layers.1.self_attn.q_b_proj", 48u64, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.2.self_attn.o_proj", 48, [6144, 16384], [6144, 8192]),
+        ("model.language_model.layers.3.self_attn.q_b_proj", 16, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.4.self_attn.q_b_proj", 24, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.5.self_attn.q_b_proj", 32, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.6.self_attn.q_b_proj", 40, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.7.self_attn.q_b_proj", 56, [16384, 2048], [8192, 2048]),
+        ("model.language_model.layers.8.mlp.shared_experts.gate_proj", 64, [2048, 6144], [1024, 6144]),
+        ("model.language_model.layers.8.mlp.shared_experts.down_proj", 112, [6144, 2048], [6144, 1024]),
+    ] {
+        let s1 = &one[stem];
+        let s2 = &two[stem];
+        assert_eq!(s1.shape, tp1_shape, "{stem}");
+        assert_eq!(s2.shape, tp2_shape, "{stem}");
+        assert_eq!(s1.bytes.tiles, (tp1_shape[0] * tp1_shape[1] / 256) as u64 * tile_bytes, "{stem}");
+        assert_eq!(s2.bytes.tiles, (tp2_shape[0] * tp2_shape[1] / 256) as u64 * tile_bytes, "{stem}");
+        assert_eq!(s1.bytes.row_scales, tp1_shape[0] as u64 * 4, "{stem}");
+        assert_eq!(s2.bytes.row_scales, tp2_shape[0] as u64 * 4, "{stem}");
+    }
+    for rank in 0..2 {
+        let staged = catalog.dense_staging(&view, rank, 2, AttentionPlacement::Context).unwrap();
+        for part in &staged {
+            assert_eq!(part.matrix_bytes(), two[&part.stem].bytes, "{}", part.stem);
         }
     }
 }

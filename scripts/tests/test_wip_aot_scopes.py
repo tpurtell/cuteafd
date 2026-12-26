@@ -607,7 +607,7 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
     # A core code whose dense programs the build was not asked for is refused by name.
     key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
     for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash")):
-        for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+        for code in ("fq0p5", "fq1p5", "fq1p75", "fq4", "fq4p5", "fq5", "fq5p5"):
             snap = _write_fitq2_snapshot(tmp_path / f"core-{family}-{code}", family=family, routed_codes=("fq2",), core_code=code)
             card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
             for asked in (None, "fq6" if code == "fq4" else "fq4"):
@@ -684,12 +684,20 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
         snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
         with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*INT8 only"):
             scopes(snap)
-    # Naming a core code for the build adds no GLM-5.4 program.
-    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4;fq5")
-    for code in ("fq4", "fq5"):
+    # GLM-5.4 core codes outside fq6/plain8 require CUTEAFD_WIP_FITQ_DENSE_CODES to name them.
+    for code in ("fq0p5", "fq1p5", "fq1p75", "fq2", "fq4", "fq5"):
         snap = _glm54_snapshot(tmp_path / f"core-{code}", ("fq4",), core_code=code)
-        with pytest.raises(ValueError, match=f"GLM-5.4 core linear .* has code '{code}'.* fq6 and plain8 only"):
+        monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+        with pytest.raises(ValueError, match=f"GLM-5.4 core linear .* has code '{code}', which needs CUTEAFD_WIP_FITQ_DENSE_CODES"):
             scopes(snap)
+        monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", f"fq4;{code}")
+        assert scopes(snap)["CUTEAFD_WIP_GLM54_AOT"] == "ON"
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+    bad_core = _glm54_snapshot(tmp_path / "core-bad", ("fq4",), core_code="fq0p25")
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq0p25")
+    with pytest.raises(ValueError, match="unsupported FITQ 2.0 core linear code 'fq0p25'"):
+        scopes(bad_core)
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
     official = tmp_path / "official"
     official.mkdir()
     (official / "config.json").write_text(json.dumps({"model_type": "glm_loop", "text_config": {"hidden_size": 6144}}))

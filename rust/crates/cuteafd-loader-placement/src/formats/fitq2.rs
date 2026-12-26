@@ -191,7 +191,7 @@ pub enum ExpertTileOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenseTileTransform {
-    /// Planar `[C][F]` words unchanged (`fq4p5`, `fq5`, `fq5p5`).
+    /// Planar `[C][F]` words unchanged (`fq0p5`..`fq3p5`, `fq4p5`, `fq5`, `fq5p5`).
     Planar,
     /// Whole-word `FITQ2_FQ4_STAGED_ORDER` reorder (`fq4`, marker 4, `#1056`).
     Fq4StagedOrder,

@@ -931,7 +931,7 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
-    # `needs` leaves out the codes that a build has on request (fq4, fq4p5, fq5, fq5p5). The exporter makes such a code
+    # `needs` leaves out the codes that a build has on request (fq0p5 through fq5p5). The exporter makes such a code
     # for every fq6 matrix and stack of the family, or for none.
     need, fq6 = needs[prefix], [6, 'fitq_q4k6']
     codes = {(stack['bits'], stack['codebook']) for stack in stacks} | {(row.get('bits', 6), row['codebook']) for row in policies}
