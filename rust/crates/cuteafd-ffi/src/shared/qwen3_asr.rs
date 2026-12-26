@@ -728,7 +728,10 @@ impl NativeQwen3AsrAudio {
     ///
     /// # Safety
     /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
-    /// addresses on `self.device` for the lifetime of this owner.
+    /// addresses on `self.device` for the lifetime of this owner. Before calling
+    /// [`reinit_external`] or `encode_to_device`, the caller must physically back the VMM slabs
+    /// behind these VAs, keep them mapped through the bounded stream fence (and all subsequent
+    /// kernel launches), and guard launches and unmaps via the slot's `LaunchGate`.
     pub unsafe fn bind_external_va(
         &mut self,
         weights_va: *mut c_void,
@@ -757,8 +760,10 @@ impl NativeQwen3AsrAudio {
     ///
     /// # Safety
     /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
-    /// addresses on `device` for the lifetime of this owner, and must be physically backed
-    /// (with weights uploaded and `reinit_external()` completed) before calling `encode_to_device`.
+    /// addresses on `device` for the lifetime of this owner. Before calling [`reinit_external`],
+    /// the caller must physically back the VMM slabs behind these VAs and keep them mapped
+    /// through the bounded stream fence (and through every `encode_to_device` launch, guarded
+    /// by the slot's `LaunchGate` with weights uploaded and `reinit_external()` completed).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,
@@ -830,6 +835,11 @@ impl NativeQwen3AsrAudio {
         }
     }
 
+    /// Re-bind cuBLAS/cuFFT workspace and re-upload constant tables onto bound external VAs
+    /// after wake H2D staging. Relies on the `unsafe` external-VA contract from
+    /// [`bind_external_va`] / [`open_external`]: VMM slabs must already be physically backed,
+    /// remain mapped through the caller's bounded stream fence, and be serialized against
+    /// eviction via `LaunchGate`.
     pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
         validate_asr_external_reinit(self.external_backing, self.va_bound)?;
         // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
@@ -1217,7 +1227,10 @@ impl NativeQwen3AsrDecoder {
     ///
     /// # Safety
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `self.device`
-    /// for the lifetime of this owner.
+    /// for the lifetime of this owner. Before calling [`reinit_external`] or any inference
+    /// method, the caller must physically back the VMM slabs behind these VAs, keep them mapped
+    /// through the bounded stream fence (and all subsequent kernel launches), and guard launches
+    /// and unmaps via the slot's `LaunchGate`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn bind_external_va(
         &mut self,
@@ -1251,8 +1264,11 @@ impl NativeQwen3AsrDecoder {
     ///
     /// # Safety
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device` for
-    /// the lifetime of this owner, and must be physically backed (with weights uploaded and
-    /// `reinit_external()` completed) before calling `prefill`, `prefill_chunk`, or `decode_one`.
+    /// the lifetime of this owner. Before calling [`reinit_external`], the caller must
+    /// physically back the VMM slabs behind these VAs and keep them mapped through the bounded
+    /// stream fence (and through every `prefill`, `prefill_chunk`, and `decode_one` launch,
+    /// guarded by the slot's `LaunchGate` with weights uploaded and `reinit_external()`
+    /// completed).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,
@@ -1332,6 +1348,10 @@ impl NativeQwen3AsrDecoder {
         }
     }
 
+    /// Re-bind cuBLAS workspace and zero KV/workspace arenas on bound external VAs after wake
+    /// H2D staging. Relies on the `unsafe` external-VA contract from [`bind_external_va`] /
+    /// [`open_external`]: VMM slabs must already be physically backed, remain mapped through
+    /// the caller's bounded stream fence, and be serialized against eviction via `LaunchGate`.
     pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
         validate_asr_external_reinit(self.external_backing, self.va_bound)?;
         // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
