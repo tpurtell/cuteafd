@@ -29,7 +29,7 @@ use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, 
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_ling33::{families::ling33::{
     admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, cache::PAGE_ROWS, catalog::Catalog, launch::{self, Launch, LaunchRequest},
-    placement::{Admitted, Ling33Inputs}, programs::Purpose, routed}, plan::ID};
+    placement::{Admitted, Ling33Inputs}, programs::Purpose, routed, Ling33Config}, plan::ID};
 use cuteafd_loader_placement::{
     placement::reserve,
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
@@ -258,6 +258,15 @@ fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>,
     Ok((engine, experts::adopt_cards(devices, &planned.launch.view, &planned.launch.bank, checked, arenas)?))
 }
 
+/// Every refusal that needs no card, before the library is loaded and a card is touched. The Sparks that count are those
+/// that hold expert layers: peers of a launch with every layer on the cards are not started.
+fn check_on_host(args: &EngineArgs, view: &CheckpointView) -> Result<()> {
+    let cfg = Ling33Config::from_hf(&view.config()?)?;
+    let (_, sparks) = args.onboard(cfg.routed_layers().len());
+    routed::check_sparks(sparks)?;
+    all_on_cards(sparks)
+}
+
 /// Plans the launch, loads it by the snapshot's route and hands it to `run`.
 pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
     let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
@@ -268,6 +277,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     if let Err(other) = cuteafd_core::set_expert_geometry(routed::GEOMETRY) {
         ensure!(other == routed::GEOMETRY, "this process already runs experts of {other:?}");
     }
+    check_on_host(args, &view)?;
     let ids = args.devices();
     let host = mapped_preload::host_memory_before_process()?;
     // SAFETY: the build's own library. It is dropped after everything that was made with it.
@@ -278,7 +288,6 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         ensure!(probed_device(&library, first, Some(second))? == Some(second), "Ling-3.3 on two cards needs peer access between cards {first} and {second}");
     }
     let (launch, prefill) = open(args, &view, &sms)?;
-    all_on_cards(launch.bank.sparks)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
     let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {

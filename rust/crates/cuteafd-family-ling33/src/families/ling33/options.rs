@@ -130,7 +130,6 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        routed::check_sparks(self.peers.len())?;
         ensure!(!self.decode_graphs, "--decode-graphs: Ling-3.3-flash has no decode graphs yet (#1399); leave it out or set DECODE_GRAPHS=off");
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
@@ -236,7 +235,6 @@ mod tests {
             (&["--split-device", "0"], "--split-device"),
             (&["--split-device", "1", "--attention-placement", "context"], "cannot run attention placement context"),
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
-            (&["--peers", "192.0.2.1:1,192.0.2.2:1,192.0.2.3:1"], "not on 3"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
             (&["--decode-graphs", "true"], "no decode graphs yet (#1399)"),
         ] {

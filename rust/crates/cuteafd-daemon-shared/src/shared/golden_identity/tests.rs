@@ -433,7 +433,7 @@ fn more(fault: Fault) -> Result<(Report, usize)> {
     let (mut host, mut report) = (Host::new(fault), Report::new("test"));
     let cases = Cases { graphs: false, ..cases() };
     reuse(&mut host, &cases, 5, &mut report)?;
-    packed(&mut host, &cases, 300, &mut report)?;
+    packed(&mut host, &cases, 300, true, &mut report)?;
     proposals(&mut host, &cases, &mut report)?;
     Ok((report, host.open))
 }

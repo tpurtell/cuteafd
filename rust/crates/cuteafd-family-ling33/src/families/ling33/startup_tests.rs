@@ -159,3 +159,18 @@ fn a_launch_with_sparks_is_refused_by_name() -> Result<()> {
     assert!(error.contains("does not start 2 Sparks yet") && error.contains("#1398") && error.contains("RTX_EXPERT_LAYERS=all"), "{error}");
     Ok(())
 }
+
+/// Sparks that would hold layers are refused, and a number of them that no layout has, without the library: the path of
+/// these launches names none. Peers of a launch with every layer on the cards hold nothing and stop nothing.
+#[test]
+fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
+    let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
+    let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
+    assert!(refusal(&["--peers", SPARKS])?.contains("does not start 2 Sparks"));
+    assert!(refusal(&["--peers", three])?.contains("not on 3"));
+    for peers in [SPARKS, three] {
+        let error = refusal(&["--rtx-expert-layers", "all", "--peers", peers])?;
+        assert!(error.contains("/n.so") && !error.contains("Sparks"), "{error}");
+    }
+    Ok(())
+}
