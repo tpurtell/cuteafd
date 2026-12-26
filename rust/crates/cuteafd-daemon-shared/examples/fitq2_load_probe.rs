@@ -2,8 +2,7 @@
 //! replaced by the copy into an 8 MiB window that `copy_h2d` makes.
 use anyhow::{Context, Result, bail, ensure};
 use cuteafd_daemon_shared::shared::fitq2_staging::{
-    Fitq2ArenaSink, Fitq2PartReader, Fitq2SourceReader, stage_dense_projections_from, stage_exact_tensors_from,
-    stage_routed_layer_from,
+    Fitq2ArenaSink, Fitq2Stager,
 };
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, fitq2::Kind};
 use cuteafd_loader_placement::{
@@ -41,19 +40,6 @@ impl ProbeSink {
 impl Fitq2ArenaSink for ProbeSink {
     fn write_view(&mut self, view: &str, offset: usize, bytes: &[u8]) -> Result<()> { self.take(view, offset, bytes); Ok(()) }
     fn zero_view(&mut self, view: &str, offset: usize, len: usize) -> Result<()> { self.take(view, offset, &vec![0; len]); Ok(()) }
-}
-
-struct TimedReader { inner: Fitq2SourceReader, bytes: u64, calls: u64, reading: Duration }
-
-impl Fitq2PartReader for TimedReader {
-    fn read_exact_at(&mut self, part: &PhysicalPart, offset: u64, dst: &mut [u8]) -> Result<()> {
-        let started = Instant::now();
-        let result = self.inner.read_exact_at(part, offset, dst);
-        self.reading += started.elapsed();
-        self.bytes += dst.len() as u64;
-        self.calls += 1;
-        result
-    }
 }
 
 /// Resident and total pages of the parts a pass reads.
@@ -120,18 +106,20 @@ fn main() -> Result<()> {
     parts.extend(exact.iter().map(|t| &t.part));
     let (resident, total) = cached(&snapshot, &parts)?;
     let mut sink = ProbeSink { window: vec![0; WINDOW], bytes: 0, writes: 0, copying: Duration::ZERO, digest };
-    let mut reader = TimedReader { inner: Fitq2SourceReader::new(&snapshot), bytes: 0, calls: 0, reading: Duration::ZERO };
+    let mut stager = Fitq2Stager::new(&snapshot);
     let started = Instant::now();
     let mut peak = 0;
-    for layer in &routed { peak = peak.max(stage_routed_layer_from(&mut reader, layer, &mut sink)?.peak_transient_bytes); }
-    if !dense.is_empty() { peak = peak.max(stage_dense_projections_from(&mut reader, &dense, &mut sink)?.peak_transient_bytes); }
-    if !exact.is_empty() { peak = peak.max(stage_exact_tensors_from(&mut reader, &exact, &mut sink)?); }
+    for layer in &routed { peak = peak.max(stager.routed_layer(layer, &mut sink)?.peak_transient_bytes); }
+    if !dense.is_empty() { peak = peak.max(stager.dense_projections(&dense, &mut sink)?.peak_transient_bytes); }
+    if !exact.is_empty() { peak = peak.max(stager.exact_tensors(&exact, &mut sink)?.peak_transient_bytes); }
     let seconds = started.elapsed().as_secs_f64();
+    let times = stager.times();
     println!("{}", serde_json::json!({
-        "loader": "before", "layers": routed.len(), "dense": dense.len(), "exact": exact.len(), "world": world, "rank": rank,
+        "layers": routed.len(), "dense": dense.len(), "exact": exact.len(), "world": world, "rank": rank,
         "cached_before": format!("{resident}/{total} pages"), "staged_bytes": sink.bytes, "writes": sink.writes,
-        "read_bytes": reader.bytes, "read_calls": reader.calls, "seconds": seconds,
-        "gb_per_s": sink.bytes as f64 / seconds / 1e9, "read_seconds": reader.reading.as_secs_f64(),
+        "read_bytes": times.read_bytes, "seconds": seconds,
+        "gb_per_s": sink.bytes as f64 / seconds / 1e9, "lane_read_seconds": times.reading.as_secs_f64(),
+        "lane_convert_seconds": times.converting.as_secs_f64(), "wait_seconds": times.waiting.as_secs_f64(),
         "copy_seconds": sink.copying.as_secs_f64(), "peak_host_bytes": peak, "digest": sink.digest.map(|d| format!("{d:016x}")),
     }));
     Ok(())

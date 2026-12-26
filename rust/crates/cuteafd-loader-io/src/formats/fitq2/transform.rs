@@ -10,7 +10,7 @@ use crate::formats::{
         FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
     },
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 use thiserror::Error;
 
 /// Native 16-bit F16 `+1.0` bit pattern (`suh`/`svh` sign bit 0).
@@ -382,183 +382,6 @@ pub fn pack_signs_f16_into(
     Ok(())
 }
 
-/// Transient load-session cache for unpacked F16 input signs, keyed strictly by
-/// `sign_in` manifest record identity (never by value comparison).
-///
-/// Projections sharing a `sign_in` record (e.g., Q/K/V or gate/up) read and unpack
-/// its bitset once. Callers should evict each record via [`Self::evict`] immediately
-/// after its last planned use and drop the cache as soon as staging completes.
-#[derive(Debug, Default)]
-pub struct SignUnpackCache {
-    entries: BTreeMap<String, Vec<u8>>,
-    unique_unpacks: usize,
-    cache_hits: usize,
-    cached_bytes: usize,
-    live_capacity_bytes: usize,
-    peak_live_bytes: usize,
-}
-
-impl SignUnpackCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn insert_entry(
-        &mut self,
-        record_key: String,
-        unpacked: Vec<u8>,
-    ) -> Result<(), Fitq2TransformError> {
-        let new_len = unpacked.len();
-        let new_cap = unpacked.capacity();
-        let (prev_len, prev_cap) = self
-            .entries
-            .get(&record_key)
-            .map_or((0, 0), |v| (v.len(), v.capacity()));
-        let next_cached = (self.cached_bytes - prev_len)
-            .checked_add(new_len)
-            .ok_or(Fitq2TransformError::Overflow("cached sign bytes"))?;
-        let next_cap = (self.live_capacity_bytes - prev_cap)
-            .checked_add(new_cap)
-            .ok_or(Fitq2TransformError::Overflow("live sign capacity bytes"))?;
-        self.entries.insert(record_key, unpacked);
-        self.cached_bytes = next_cached;
-        self.live_capacity_bytes = next_cap;
-        self.peak_live_bytes = self.peak_live_bytes.max(self.live_capacity_bytes);
-        debug_assert!(self.cached_bytes <= self.live_capacity_bytes);
-        debug_assert!(self.peak_live_bytes >= self.live_capacity_bytes);
-        Ok(())
-    }
-
-    /// Whether `record_key` is currently retained in the cache.
-    pub fn contains(&self, record_key: &str) -> bool {
-        self.entries.contains_key(record_key)
-    }
-
-    /// Return the unpacked F16 bytes for `record_key`, invoking `load_bits` and
-    /// unpacking only on the first request for this record identity.
-    pub fn get_or_unpack<B: AsRef<[u8]>>(
-        &mut self,
-        record_key: &str,
-        n: usize,
-        load_bits: impl FnOnce() -> anyhow::Result<B>,
-    ) -> anyhow::Result<&[u8]> {
-        let expected_bytes = n
-            .checked_mul(2)
-            .ok_or(Fitq2TransformError::Overflow("cached F16 sign extent"))?;
-        if self.entries.contains_key(record_key) {
-            let existing = &self.entries[record_key];
-            anyhow::ensure!(
-                existing.len() == expected_bytes,
-                "sign record {record_key} length mismatch: cached {} bytes, requested {expected_bytes}",
-                existing.len()
-            );
-            self.cache_hits += 1;
-            return Ok(self.entries[record_key].as_slice());
-        }
-        let bits = load_bits()?;
-        let unpacked = unpack_signs_f16(bits.as_ref(), n)?;
-        self.insert_entry(record_key.to_owned(), unpacked)?;
-        self.unique_unpacks += 1;
-        Ok(self.entries[record_key].as_slice())
-    }
-
-    /// Return the unpacked F16 slice covering `range` of `record_key`.
-    pub fn get_or_unpack_range<B: AsRef<[u8]>>(
-        &mut self,
-        record_key: &str,
-        total_n: usize,
-        range: Range<usize>,
-        load_bits: impl FnOnce() -> anyhow::Result<B>,
-    ) -> anyhow::Result<&[u8]> {
-        if range.start > range.end || range.end > total_n {
-            return Err(Fitq2TransformError::RangeOutOfBounds {
-                start: range.start,
-                end: range.end,
-                total: total_n,
-            }
-            .into());
-        }
-        let full = self.get_or_unpack(record_key, total_n, load_bits)?;
-        Ok(&full[range.start * 2..range.end * 2])
-    }
-
-    /// Evict `record_key` immediately after its last planned use, freeing its unpacked vector.
-    pub fn evict(&mut self, record_key: &str) -> bool {
-        if let Some(removed) = self.entries.remove(record_key) {
-            self.cached_bytes -= removed.len();
-            self.live_capacity_bytes -= removed.capacity();
-            debug_assert!(self.cached_bytes <= self.live_capacity_bytes);
-            if self.entries.is_empty() {
-                debug_assert_eq!(self.cached_bytes, 0);
-                debug_assert_eq!(self.live_capacity_bytes, 0);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn unique_unpacks(&self) -> usize {
-        self.unique_unpacks
-    }
-
-    pub fn cache_hits(&self) -> usize {
-        self.cache_hits
-    }
-
-    pub fn cached_records(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Total logical F16 byte length across all currently live cached sign vectors (O(1)).
-    pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes
-    }
-
-    /// Total allocated heap capacity across all currently live cached sign vectors (O(1)).
-    pub fn live_capacity_bytes(&self) -> usize {
-        self.live_capacity_bytes
-    }
-
-    /// Alias for [`Self::live_capacity_bytes`]: real live transient bytes held by this cache (O(1)).
-    pub fn live_bytes(&self) -> usize {
-        self.live_capacity_bytes
-    }
-
-    /// Peak live heap byte capacity observed across this cache's lifetime.
-    pub fn peak_live_bytes(&self) -> usize {
-        self.peak_live_bytes
-    }
-
-    /// Explicitly release all transient unpacked sign vectors.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.cached_bytes = 0;
-        self.live_capacity_bytes = 0;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn insert_raw_for_test(
-        &mut self,
-        record_key: impl Into<String>,
-        unpacked: Vec<u8>,
-    ) -> Result<(), Fitq2TransformError> {
-        self.insert_entry(record_key.into(), unpacked)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn assert_running_counters_match_entries(&self) {
-        let sum_len: usize = self.entries.values().map(Vec::len).sum();
-        let sum_cap: usize = self.entries.values().map(Vec::capacity).sum();
-        assert_eq!(self.cached_bytes, sum_len);
-        assert_eq!(self.live_capacity_bytes, sum_cap);
-        assert_eq!(self.cached_bytes(), sum_len);
-        assert_eq!(self.live_capacity_bytes(), sum_cap);
-        assert_eq!(self.live_bytes(), sum_cap);
-        assert!(self.peak_live_bytes >= sum_cap);
-    }
-}
-
 /// Apply `FITQ2_FQ6_STAGED_ORDER` to one planar 192-byte (48-word) `fq6` tile.
 pub fn stage_fq6_tile_bytes(src: &[u8], dst: &mut [u8]) -> Result<(), Fitq2TransformError> {
     if src.len() != FITQ2_FQ6_TILE_BYTES {
@@ -831,8 +654,10 @@ pub fn retile_plain8_tile_from_rows(
     let n_end = n_start
         .checked_add(16)
         .ok_or(Fitq2TransformError::Overflow("plain8 tile n_end"))?;
-    let required_bytes = n_end
+    // The last row may end with the tile, as in the columns of one rank.
+    let required_bytes = (n_end - 1)
         .checked_mul(row_stride_k)
+        .and_then(|bytes| bytes.checked_add(k_end))
         .ok_or(Fitq2TransformError::Overflow("plain8 strip extent"))?;
     if rows.len() < required_bytes {
         return Err(Fitq2TransformError::ExtentMismatch {

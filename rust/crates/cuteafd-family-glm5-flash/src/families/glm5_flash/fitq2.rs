@@ -626,11 +626,9 @@ fn load_dense<'a>(
     })
 }
 
-// Each pass drops its staging buffers and sign cache before the next pass.
+// Each pass drops its staging buffers before the next pass.
 fn combined_stats(first: StagingStats, second: StagingStats) -> StagingStats {
     StagingStats {
-        unique_sign_unpacks: first.unique_sign_unpacks + second.unique_sign_unpacks,
-        sign_cache_hits: first.sign_cache_hits + second.sign_cache_hits,
         peak_transient_bytes: first.peak_transient_bytes.max(second.peak_transient_bytes),
     }
 }
@@ -827,14 +825,6 @@ mod tests {
                 .max(bank_stats.peak_transient_bytes);
             assert_eq!(weights.stats.peak_transient_bytes, peak);
             assert!(peak as u64 <= plan.peak_transient_bytes());
-            assert_eq!(
-                weights.stats.unique_sign_unpacks,
-                dense.unique_sign_unpacks + bank_stats.unique_sign_unpacks
-            );
-            assert_eq!(
-                weights.stats.sign_cache_hits,
-                dense.sign_cache_hits + bank_stats.sign_cache_hits
-            );
             // Exercise both orders so a larger second pass must raise the measured peak.
             assert_eq!(combined_stats(bank_stats, dense), weights.stats);
             // Reconstruct the arena base from an MLA view. The routed
@@ -1062,13 +1052,8 @@ mod tests {
                     .read_exact_at(&mut bytes, t.part.byte_offset)?;
                 assert_eq!(sink.view_bytes(&t.record_name)?, bytes);
             }
-            assert_eq!(
-                stats.peak_transient_bytes as u64,
-                plan.peak_transient_bytes()
-            );
+            assert!(stats.peak_transient_bytes as u64 <= plan.peak_transient_bytes());
             sink.verify_complete()?;
-            assert_eq!(stats.unique_sign_unpacks, 2);
-            assert_eq!(stats.sign_cache_hits + 2, plan.projections().len());
             let prepared = DenseRank::prepared(
                 &view,
                 rank,

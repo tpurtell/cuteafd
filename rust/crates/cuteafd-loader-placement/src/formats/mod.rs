@@ -1,5 +1,6 @@
 pub mod exl3_classify;
 pub mod fitq2;
+pub mod fitq2_jobs;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fitq2_writer_fixture;
 pub mod fp8_experts;

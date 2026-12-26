@@ -2542,8 +2542,9 @@ mod tests {
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
             tiny_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
         };
-        use cuteafd_loader_placement::formats::fitq2::{
-            dense_batch_peak_transient_bytes, dense_staging_arena_layout,
+        use cuteafd_loader_placement::formats::{
+            fitq2::{dense_batch_peak_transient_bytes, dense_staging_arena_layout},
+            fitq2_jobs::{STAGING_JOB_BYTES, STAGING_LANES},
         };
         use sha2::{Digest, Sha256};
 
@@ -2608,17 +2609,13 @@ mod tests {
                         stats.dense.peak_transient_bytes
                     );
                     assert!(
-                        stats.exact_peak_transient_bytes <= EXACT_STREAM_CHUNK_BYTES,
+                        stats.exact_peak_transient_bytes <= STAGING_LANES * STAGING_JOB_BYTES,
                         "{core_code} TP{ranks} r{rank}: exact transient exceeds chunk limit"
                     );
                     assert!(
                         stats.widened_peak_transient_bytes
                             <= EXACT_STREAM_CHUNK_BYTES + EXACT_STREAM_CHUNK_BYTES / 2,
                         "{core_code} TP{ranks} r{rank}: widened transient exceeds bounded chunk limit"
-                    );
-                    assert!(
-                        stats.dense.sign_cache_hits > 0,
-                        "{core_code} TP{ranks} r{rank}: expected shared sign_in deduplication hits"
                     );
 
                     // 2. Mount live `RankWeights::load` straight into `DeviceWeightArena` via `#1061`!
