@@ -21,6 +21,11 @@ pub(super) struct Fix {
 }
 
 impl Fix {
+    /// BF16 in the first half of a view, widened over the whole view.
+    pub(super) fn widen(start: usize, extent: usize) -> Self {
+        Self { start, raw: extent / 2, extent, widen: true }
+    }
+
     pub(super) fn check(&self, coverage: &ExpectedCoverage) -> Result<()> {
         ensure!(
             !coverage.overlaps(

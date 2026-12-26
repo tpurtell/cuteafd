@@ -9,17 +9,18 @@ pub struct Slice {
     pub columns: Range<usize>,
 }
 
-/// One destination, assembled in order. A local initializer can either
-/// transform delivered blocks in place or generate a table without a source.
+/// One destination, assembled in order. A local initializer can transform
+/// delivered blocks in place, widen them or generate a table without a source.
 pub struct Selection {
     pub sources: Vec<Slice>,
     pub initialize: Option<Initializer>,
 }
 
 type Fill = dyn Fn(usize, &[u8], &mut [u8]) -> Result<()> + Send + Sync;
-pub struct Initializer {
-    block: usize,
-    fill: Box<Fill>,
+pub enum Initializer {
+    Blocks { block: usize, fill: Box<Fill> },
+    /// The sources are BF16 and the view is FP32.
+    WidenBf16,
 }
 
 impl Initializer {
@@ -29,7 +30,7 @@ impl Initializer {
         block: usize,
         fill: impl Fn(usize, &[u8], &mut [u8]) -> Result<()> + Copy + Send + Sync + 'static,
     ) -> Self {
-        Self {
+        Self::Blocks {
             block,
             fill: Box::new(fill),
         }
@@ -40,7 +41,8 @@ pub(super) struct Local {
     start: usize,
     bytes: usize,
     generated: bool,
-    init: Initializer,
+    block: usize,
+    fill: Box<Fill>,
 }
 
 impl Recipe {
@@ -65,6 +67,8 @@ impl Recipe {
                 .remove(name)
                 .with_context(|| format!("missing FITQ exact selection {name}"))?;
             let generated = sources.is_empty();
+            let widen = matches!(initialize, Some(Initializer::WidenBf16));
+            let wire = target.bytes() / if widen { 2 } else { 1 };
             let mut written = 0usize;
             for Slice {
                 part,
@@ -97,33 +101,41 @@ impl Recipe {
                 written = written
                     .checked_add(rect.bytes())
                     .context("FITQ selection overflow")?;
-                ensure!(written <= target.bytes(), "excess FITQ data for {name}");
+                ensure!(written <= wire, "excess FITQ data for {name}");
                 self.exact.push((rect, at));
             }
             ensure!(
                 if generated {
-                    initialize.is_some()
+                    initialize.is_some() && !widen
                 } else {
-                    written == target.bytes()
+                    written == wire && (!widen || target.bytes() % 4 == 0)
                 },
                 "incomplete FITQ selection {name}"
             );
-            if let Some(init) = initialize {
-                ensure!(
-                    init.block > 0 && (generated || target.bytes() % init.block == 0),
-                    "invalid FITQ block for {name}"
-                );
-                let scratch = init
-                    .block
-                    .checked_mul(if generated { 1 } else { 2 })
-                    .context("FITQ scratch overflow")?;
-                self.pinned = self.pinned.max(scratch);
-                self.local.push(Local {
-                    start: target.offset(),
-                    bytes: target.bytes(),
-                    generated,
-                    init,
-                });
+            match initialize {
+                None => {}
+                Some(Initializer::WidenBf16) => {
+                    self.pinned = self.pinned.max(target.bytes());
+                    self.fixes
+                        .push(packed::Fix::widen(target.offset(), target.bytes()));
+                }
+                Some(Initializer::Blocks { block, fill }) => {
+                    ensure!(
+                        block > 0 && (generated || target.bytes() % block == 0),
+                        "invalid FITQ block for {name}"
+                    );
+                    let scratch = block
+                        .checked_mul(if generated { 1 } else { 2 })
+                        .context("FITQ scratch overflow")?;
+                    self.pinned = self.pinned.max(scratch);
+                    self.local.push(Local {
+                        start: target.offset(),
+                        bytes: target.bytes(),
+                        generated,
+                        block,
+                        fill,
+                    });
+                }
             }
         }
         ensure!(
@@ -140,7 +152,7 @@ impl Recipe {
             + self
                 .local
                 .iter()
-                .map(|l| std::mem::size_of_val(&*l.init.fill))
+                .map(|l| std::mem::size_of_val(&*l.fill))
                 .sum::<usize>()
     }
 }
@@ -162,7 +174,7 @@ impl Local {
         scratch: &mut [u8],
         upload: &impl Fn(usize, usize) -> Result<()>,
     ) -> Result<()> {
-        let block = self.init.block;
+        let block = self.block;
         for offset in (0..self.bytes).step_by(block) {
             let block = block.min(self.bytes - offset);
             let at = self.start + offset;
@@ -174,7 +186,7 @@ impl Local {
                     return Err(err);
                 }
             }
-            (self.init.fill)(offset, input, out)?;
+            (self.fill)(offset, input, out)?;
             upload(at, block)?;
         }
         Ok(())

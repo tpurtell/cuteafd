@@ -1009,8 +1009,7 @@ pub fn check_group_landing<const N: usize>(
 ) -> Result<()> {
     use super::push_fitq2::{RoutedPush, RtxSet};
     use crate::shared::{
-        experts::{exl3::fitq2, rtx::{exl3::fitq2::target_tag, push::{CoordinatorExperts, tests::receive_fitq2}}},
-        fitq2_staging::{HostArenaSink, stage_routed_layer},
+        experts::rtx::push::{CoordinatorExperts, tests::receive_fitq2},
     };
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -1027,32 +1026,60 @@ pub fn check_group_landing<const N: usize>(
     for (rank, (plan, receiver)) in plans.into_iter().zip(receivers).enumerate() {
         let device = devices[rank];
         let ready = receive_fitq2(device, &root, plan, receiver, &experts, N, rank)?;
-        let layer = &routed[rank];
+        compare_routed(device, view, std::slice::from_ref(&routed[rank]), ready)
+            .with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    for (rank, output) in outputs.into_iter().enumerate() {
+        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+        compare_dense(&arena, &mounted(rank)?).with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    Ok(())
+}
+
+/// Bind the pushed experts as an engine does and compare every region with mounted staging.
+#[cfg(feature = "test-support")]
+pub(crate) fn compare_routed<'d>(
+    device: Device<'d>,
+    view: &CheckpointView,
+    layers: &[cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    ready: ReadyArena<'d>,
+) -> Result<()> {
+    use crate::shared::{
+        experts::{exl3::fitq2, rtx::exl3::fitq2::target_tag},
+        fitq2_staging::{HostArenaSink, stage_routed_layer},
+    };
+    let plans = layers.iter().map(|layer| {
         let id = fitq2::parse_fitq2_layer_prefix(&layer.layer_prefix)?;
-        let residency = fitq2::residency_for_fitq2_layer(id, layer)?;
-        let weights = fitq2::load_fitq2_layers(
-            device, view, "fitq2", target_tag(), vec![(layer.clone(), residency)], 0,
-            ready.allocation_buffer().bytes, Some(ready),
-        )?;
+        Ok((layer.clone(), fitq2::residency_for_fitq2_layer(id, layer)?))
+    }).collect::<Result<Vec<_>>>()?;
+    let bytes = ready.allocation_buffer().bytes;
+    let weights = fitq2::load_fitq2_layers(device, view, "fitq2", target_tag(), plans, 0, bytes, Some(ready))?;
+    ensure!(weights.len() == layers.len(), "{} of {} routed layers", weights.len(), layers.len());
+    for (layer, weights) in layers.iter().zip(&weights) {
         let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
         stage_routed_layer(view.snapshot(), layer, &mut oracle)?;
         oracle.verify_complete()?;
         for (name, _) in &layer.arena_regions {
             let expected = oracle.view_bytes(name)?;
             let mut data = vec![0; expected.len()];
-            library.copy_d2h_quiescent(&mut data, weights[0].buffer(name)?)?;
-            ensure!(data == expected, "routed mismatch on rank {rank}/{N} in {name}");
+            device.library.copy_d2h_quiescent(&mut data, weights.buffer(name)?)?;
+            ensure!(data == expected, "routed mismatch in {} {name}", layer.layer_prefix);
         }
     }
-    for (rank, output) in outputs.into_iter().enumerate() {
-        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
-        let oracle = mounted(rank)?;
-        oracle.verify_complete()?;
-        for (name, target) in layouts[rank].views() {
-            let mut data = vec![0; target.bytes()];
-            library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
-            ensure!(data == oracle.view_bytes(name)?, "dense mismatch on rank {rank}/{N} in {name}");
-        }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn compare_dense(
+    arena: &super::weight_arena::DeviceWeightArena<'_>,
+    oracle: &crate::shared::fitq2_staging::HostArenaSink,
+) -> Result<()> {
+    oracle.verify_complete()?;
+    for (name, target) in oracle.layout().views() {
+        let view = arena.view(name, target.bytes())?;
+        let mut data = vec![0; target.bytes()];
+        view.device.library.copy_d2h_quiescent(&mut data, view.buffer)?;
+        ensure!(data == oracle.view_bytes(name)?, "dense mismatch in {name}");
     }
     Ok(())
 }

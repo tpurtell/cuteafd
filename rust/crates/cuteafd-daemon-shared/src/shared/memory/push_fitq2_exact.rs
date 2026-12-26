@@ -1,8 +1,9 @@
 //! Whole, unchanged FITQ coordinator weights. Every named view must be an
 //! active exact record. Never interpret encoded payloads as resident bytes.
 use super::weight_arena::{DeviceWeightArena, ReadyArena};
-use crate::shared::experts::rtx::dense::Rect;
+use crate::shared::experts::rtx::{dense::Rect, push::PushedExperts};
 use anyhow::{Context, Result, ensure};
+use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_loader_placement::{
     formats::fitq2::plan_exact_staging, plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
@@ -12,6 +13,33 @@ pub struct CoordinatorWeights<'d> {
     pub core: DeviceWeightArena<'d>,
     pub exact: Option<DeviceWeightArena<'d>>,
     pub routed: Vec<ReadyArena<'d>>,
+}
+
+impl<'d> CoordinatorWeights<'d> {
+    /// Every card's owners after its group has committed.
+    pub(crate) fn committed<const N: usize>(
+        core: [Option<ReadyArena<'d>>; N],
+        exact: [Option<ReadyArena<'d>>; N],
+        received: Vec<Vec<PushedExperts<'d>>>,
+    ) -> Result<Vec<Self>> {
+        ensure!(received.len() == N, "FITQ coordinator rank count changed");
+        let weights = |owner: ReadyArena<'d>| owner.into_weights(ArenaTag::weights("fitq2/coordinator"));
+        core.into_iter()
+            .zip(exact)
+            .zip(received)
+            .map(|((core, exact), sets)| {
+                let routed = sets.into_iter().map(|set| match set {
+                    PushedExperts::Fitq2(owner) => Ok(owner),
+                    _ => anyhow::bail!("non-FITQ owner in FITQ group"),
+                });
+                Ok(Self {
+                    core: weights(core.context("missing delivered FITQ core")?)?,
+                    exact: exact.map(weights).transpose()?,
+                    routed: routed.collect::<Result<_>>()?,
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

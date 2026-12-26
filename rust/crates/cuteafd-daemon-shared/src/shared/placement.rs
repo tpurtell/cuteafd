@@ -1050,9 +1050,8 @@ impl SparkAdmission {
         sets: Vec<[super::memory::push_fitq2::RtxSet; N]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
         -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy, PushedExperts};
+        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy};
         use super::memory::{push_fitq2_exact::CoordinatorWeights, push_fitq2_dense};
-        use cuteafd_core::memory_layout::ArenaTag;
         let sparks = self.assignments.len();
         ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
             && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
@@ -1091,18 +1090,8 @@ impl SparkAdmission {
             };
             received?.context("FITQ group did not commit")
         })?;
-        ensure!(received.len() == core.len(), "FITQ coordinator rank count changed");
-        core.into_iter().zip(exact).zip(received).map(|((ready, exact), sets)| {
-            ensure!(exact.is_some() == has_exact, "missing delivered FITQ exact arena");
-            let exact = exact.map(|owner| owner.into_weights(ArenaTag::weights("fitq2/coordinator"))).transpose()?;
-            let core = ready.context("missing delivered FITQ core")?
-                .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
-            let routed = sets.into_iter().map(|set| match set {
-                PushedExperts::Fitq2(owner) => Ok(owner),
-                _ => anyhow::bail!("non-FITQ owner in FITQ group"),
-            }).collect::<Result<_>>()?;
-            Ok(CoordinatorWeights { core, exact, routed })
-        }).collect()
+        ensure!(exact.iter().all(|owner| owner.is_some() == has_exact), "missing delivered FITQ exact arena");
+        CoordinatorWeights::committed(core, exact, received)
     }
 
     fn start_group(mut self, peers: &[SocketAddr],

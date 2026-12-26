@@ -47,6 +47,40 @@ pub fn load_alone_with_media<'a, T>(snapshot: &std::path::Path,
     Ok(owners)
 }
 
+/// The group of `SparkAdmission::load_fitq2_core_routed` for a layout without Sparks: the cards hold every expert.
+pub fn load_fitq2_alone<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    devices: [crate::shared::memory::device::Device<'d>; N],
+    layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+    sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>)
+    -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    load_fitq2_alone_at(view, devices, layouts, contract, dense_host_bytes, sets, None)
+}
+
+fn load_fitq2_alone_at<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    devices: [crate::shared::memory::device::Device<'d>; N],
+    layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+    sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>, socket: Option<String>)
+    -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    use crate::shared::memory::{push_fitq2_dense, push_fitq2_exact::CoordinatorWeights};
+    let policy = PushPolicy::for_snapshot(view.snapshot())?;
+    ensure!(policy == PushPolicy::Required, "a FITQ push without Sparks requires SparkNest");
+    ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d| d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
+        "FITQ needs one or two distinct coordinator devices in one library");
+    let mut core = std::array::from_fn(|_| None);
+    let planned = policy.plan(|| {
+        let dense = push_fitq2_dense::prepare(view, layouts, devices, Some(contract), dense_host_bytes, &mut core)?;
+        let push = CoordinatorPush::prepare_alone_group(view.snapshot(), None, N, CoordinatorExperts::fitq2_sets(sets), socket,
+            Some(view.clone()))?;
+        Ok((dense, push))
+    })?;
+    let (dense, push) = planned.context("required FITQ group was not planned")?;
+    let (received, ()) = push.receive_sets_with(devices.to_vec(), None, 0, Some(Ok(dense)), || ());
+    let received = policy.committed(received)?.context("required FITQ group did not commit")?;
+    CoordinatorWeights::committed(core, std::array::from_fn(|_| None), received)
+}
+
 /// A coordinator rank's logical space: its dense operands (a family-provided
 /// destination) in `[0, base)`, then the TP2 expert arena (device bytes, then
 /// its host validation tail) from `base`, then the dense destination's staged
