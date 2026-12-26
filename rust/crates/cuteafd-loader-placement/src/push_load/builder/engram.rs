@@ -1263,12 +1263,15 @@ fn read_runs_into_exact(
 ///
 /// Drops clean OS page cache behind every read slice (`POSIX_FADV_DONTNEED`) so unified-memory
 /// Sparks do not double-buffer 47+ GiB of file cache alongside the resident THP arena.
+///
+/// `wanted` is asked before every block; its error ends the load.
 pub fn load_rank_engram_from_opened_shards(
     arena: &mut [u8],
     column_map: &EngramColumnMap,
     layers: &[EngramLayerSource],
     opened: &OpenedRankEngramShards,
     threads: usize,
+    wanted: &(dyn Fn() -> anyhow::Result<()> + Sync),
 ) -> anyhow::Result<LocalEngramLoadStats> {
     let rank = opened.rank;
     let row_bytes = opened.row_bytes;
@@ -1389,7 +1392,7 @@ pub fn load_rank_engram_from_opened_shards(
                     let Some(task) = next else {
                         break;
                     };
-                    let step: anyhow::Result<()> = match &layers[task.layer] {
+                    let step: anyhow::Result<()> = wanted().and_then(|()| match &layers[task.layer] {
                         EngramLayerSource::SinglePlane { parts, .. } => {
                             let runs = build_read_runs(
                                 parts,
@@ -1450,7 +1453,7 @@ pub fn load_rank_engram_from_opened_shards(
                                 scale_bytes,
                             )
                         })(),
-                    };
+                    });
                     if let Err(err) = step {
                         abort.store(true, Ordering::Release);
                         let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
@@ -1487,7 +1490,7 @@ pub fn load_rank_engram_from_local_mount(
     threads: usize,
 ) -> anyhow::Result<LocalEngramLoadStats> {
     let opened = open_and_validate_rank_engram_shards(column_map, layers, rank)?;
-    load_rank_engram_from_opened_shards(arena, column_map, layers, &opened, threads)
+    load_rank_engram_from_opened_shards(arena, column_map, layers, &opened, threads, &|| Ok(()))
 }
 
 #[cfg(test)]

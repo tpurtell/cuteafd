@@ -269,10 +269,9 @@ impl Runtime<'_, '_> {
 
 /// Sends the admission to `peers`. A Spark that can't be reached ends the start here, before the cards load anything.
 fn start_sparks(admission: SparkAdmission, peers: &[SocketAddr]) -> Result<crate::shared::placement::PendingSparkAdmission> {
-    admission.start(peers).with_context(|| {
-        let others = if peers.len() > 1 { " A Spark that did take the request loads its layers and keeps them until its worker is restarted." } else { "" };
-        format!("Ling-3.3 could not start its Sparks {peers:?}. Nothing was loaded on the cards.{others}")
-    })
+    // Every Spark is connected before the first request goes out, and a worker whose coordinator goes stops loading.
+    admission.start(peers).with_context(|| format!("Ling-3.3 could not start its Sparks {peers:?}. Nothing was loaded on the cards, \
+        and no Spark goes on loading for this start"))
 }
 
 /// Loads the cards through the mount while the Sparks, if `admission` has any, read their layers through their own.
@@ -280,8 +279,8 @@ fn start_sparks(admission: SparkAdmission, peers: &[SocketAddr]) -> Result<crate
 fn mounted_with_sparks<T>(admission: Option<SparkAdmission>, peers: &[SocketAddr], load: impl FnOnce() -> Result<T>) -> Result<T> {
     let Some(admission) = admission else { return load() };
     let pending = start_sparks(admission, peers)?;
-    load_while_admitting(Some(pending), load).context("Ling-3.3 failed while its cards and Sparks were loading. The cards are released; \
-        the Sparks keep what they loaded until their workers are restarted")
+    load_while_admitting(Some(pending), load).context("Ling-3.3 failed while its cards and Sparks were loading. The cards are released. \
+        A Spark that was still loading stops and its worker ends; one that was ready keeps its layers until it is stopped (./stop.sh)")
 }
 
 /// The engine with pushed weights, and each card's experts out of the arena that arrived for them.

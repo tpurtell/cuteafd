@@ -653,7 +653,7 @@ fn partial_commit_failure(phase: &'static str) -> Result<()> {
                         Ok((installed, candidate))
                     };
                     let error = startup().err().context("entered serving with a cancelled push")?;
-                    assert!(error.to_string().contains("push coordinator disconnected before Ready"),
+                    assert!(error.to_string().contains("coordinator disconnected before Ready"),
                         "{error:#}");
                     true
                 }
@@ -695,7 +695,7 @@ fn push_ready_requires_an_open_driver_even_if_writes_still_succeed() -> Result<(
     driver.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(worker.peek(&mut [0u8])?, 0);
     let err = installed.acknowledge(&mut worker).expect_err("Ready accepted a closed push session");
-    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    assert!(err.to_string().contains("coordinator disconnected before Ready"), "{err:#}");
     drop(worker);
     assert_eq!(driver.peek(&mut [0u8])?, 0, "Ready bytes escaped after FIN");
 
@@ -755,9 +755,8 @@ fn engram_only_push_ready_rejects_fin_after_host_commit() -> Result<()> {
     driver.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(worker.peek(&mut [0u8])?, 0);
     let err = installed.acknowledge(&mut worker).expect_err("Engram Ready accepted a closed driver");
-    assert_eq!(err.downcast_ref::<std::io::Error>().map(|error| error.kind()),
-        Some(std::io::ErrorKind::BrokenPipe));
-    assert!(err.to_string().contains("push coordinator disconnected before Ready"), "{err:#}");
+    assert!(err.is::<super::super::CoordinatorGone>());
+    assert!(err.to_string().contains("coordinator disconnected before Ready"), "{err:#}");
     drop(worker);
     assert_eq!(driver.peek(&mut [0u8])?, 0);
     assert!(super::super::peer_selection_digest(peer)?.is_none());
@@ -773,12 +772,12 @@ fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
         let report = super::super::tests::admission_report(&selection);
         let installed = super::super::InstalledModelAdmission::new(0, selection.clone(), Some(report))?
             .with_session_id(73)?;
+        // Pushed or mounted: nobody waits behind a closed connection.
+        let (gone, mut worker) = pair()?;
+        gone.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(worker.peek(&mut [0u8])?, 0);
+        assert!(installed.acknowledge(&mut worker).unwrap_err().is::<super::super::CoordinatorGone>());
         let (driver, mut worker) = pair()?;
-        if !push_host_arena {
-            // A local mount has no Commit broadcast to invalidate.
-            driver.shutdown(std::net::Shutdown::Write)?;
-            assert_eq!(worker.peek(&mut [0u8])?, 0);
-        }
         installed.acknowledge(&mut worker)?;
         let ready: super::super::Ready = read(&driver)?;
         assert_eq!(ready.worker_session_id, Some(73));
@@ -787,15 +786,13 @@ fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
             message: "worker_selection_start".into(), rank: 0, digest: selection.digest()?,
             selection, admission_timeout_ms: 5000,
         })?;
-        if push_host_arena {
-            // A cancelled repeat stays benign and cannot retire the installed session.
-            let (lost, mut stale) = pair()?;
-            lost.shutdown(std::net::Shutdown::Write)?;
-            assert_eq!(stale.peek(&mut [0u8])?, 0);
-            installed.acknowledge_repeat(&mut stale, start.clone())?;
-            drop(stale);
-            assert_eq!(lost.peek(&mut [0u8])?, 0);
-        }
+        // A cancelled repeat stays benign and cannot retire the installed session.
+        let (lost, mut stale) = pair()?;
+        lost.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(stale.peek(&mut [0u8])?, 0);
+        installed.acknowledge_repeat(&mut stale, start.clone())?;
+        drop(stale);
+        assert_eq!(lost.peek(&mut [0u8])?, 0);
         let (retry, mut stream) = pair()?;
         installed.acknowledge_repeat(&mut stream, start)?;
         assert_eq!(read::<super::super::Ready>(&retry)?.worker_session_id, Some(73));

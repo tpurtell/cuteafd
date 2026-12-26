@@ -361,9 +361,9 @@ fn a_spark_that_cannot_be_reached_ends_the_start_before_the_card_loads() -> Resu
         let error = mounted_with_sparks(Some(admission), &workers.peers, || { ran.set(true); Ok(()) }).err().context("started without a Spark")?;
         let error = format!("{error:#}");
         assert!(!ran.get() && error.contains(&gone.to_string()) && error.contains("Nothing was loaded on the cards"), "{error}");
-        assert_eq!(error.contains("keeps them until its worker is restarted"), sparks == 2, "{error}");
-        // The Spark that was reached is not left with an open request.
-        if let Some(listener) = workers.listeners.first() { assert!(closed(&mut accept(listener)?) || sparks == 2); }
+        assert!(error.contains("no Spark goes on loading for this start"), "{error}");
+        // The Spark that was reached got no request, so it has nothing to load.
+        if let Some(listener) = workers.listeners.first() { assert!(closed(&mut accept(listener)?), "the first Spark got a request"); }
     }
     Ok(())
 }
@@ -433,7 +433,7 @@ fn a_worker_that_refuses_or_fails_while_loading_ends_the_start() -> Result<()> {
         Ok(())
     };
     let (error, first) = failed_start(&start, out_of_memory, &card, false)?;
-    assert!(error.contains("out of memory in layer 64") && error.contains("the Sparks keep what they loaded"), "{error}");
+    assert!(error.contains("out of memory in layer 64") && error.contains("one that was ready keeps its layers until it is stopped (./stop.sh)"), "{error}");
     assert!(first?, "the first Spark's request stayed open");
     Ok(())
 }
