@@ -1309,7 +1309,7 @@ pub(super) mod tests {
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
             test_fixture::{
-                add_int8_decode_programs, install_fitq2_program_bank, install_fitq2_slot_program_bank,
+                add_int8_decode_cores, add_int8_decode_programs, install_fitq2_program_bank, install_fitq2_slot_program_bank,
                 write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
             verify_program_bank, Fitq2DraftMemory, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR,
@@ -5275,11 +5275,23 @@ pub(super) mod tests {
             crate::shared::memory::push_exl3::Fitq2RankPlan::new(&refs, 2, rank, 256, usize::MAX)?;
         }
         prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+
+        // Without --exl3-decode the experts on the Sparks run INT8, with the workers' programs beside the
+        // coordinator's and without them.
+        add_int8_decode_cores(&manifest)?;
+        let auto = make_args(snap.path(), &manifest, &["--peers", &spark_peers(2)])?;
+        let gate = |args: &EngineArgs| -> Result<OpenedFitq2> {
+            let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+            prepare_fitq2_execution_gate(args, &cfg, view, MountMode::DirectMount, &[188])
+        };
+        let opened = gate(&auto)?;
+        assert_eq!((opened.topology.decode, opened.bank.spark_bank_verified_locally), (fitq_decode::Decode::INT8, true));
         for rank in 0..2 {
             std::fs::remove_dir_all(rtx.with_file_name(format!("tp2-rank{rank}")))?;
         }
-        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-        prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
+        let opened = gate(&auto)?;
+        assert_eq!((opened.topology.decode, opened.bank.spark_bank_verified_locally), (fitq_decode::Decode::INT8, false));
+        assert_eq!(gate(&args)?.topology.decode.routed, Policy::Int8);
         Ok(())
     }
 }
