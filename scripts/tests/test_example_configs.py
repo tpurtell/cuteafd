@@ -1686,9 +1686,9 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
 
 
 def test_glm54_configs_pin_the_published_packages() -> None:
-    """#1210: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
-    When one is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
-    published = {"K3": "97ce732c66a3cae471ae1bafd055af9a95547ac1"}
+    """#1210: the pins here and in release-scope.py are the same, and only layouts that have run say so."""
+    published = {"K3": "97ce732c66a3cae471ae1bafd055af9a95547ac1", "K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
+    tested = ("k3-min", "k4-1rtx-4spark")
     release_scope = (ROOT / "scripts/build/release-scope.py").read_text()
     layouts = {"k3-min": ("1", "0", 2), "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
@@ -1699,11 +1699,11 @@ def test_glm54_configs_pin_the_published_packages() -> None:
         name = f"glm54-fitq2-{size}.config"
         text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
         bits = size[:2].upper()
-        package, revision = f"wrldsuksgo2mars/GLM-5.4-FITQ2-{bits}", published.get(bits)
-        assert (f"('{package}', '{revision}')" if revision else f"('{package}', None)") in release_scope, name
+        package, revision = f"wrldsuksgo2mars/GLM-5.4-FITQ2-{bits}", published[bits]
+        assert f"('{package}', '{revision}')" in release_scope, name
         # Every other setting stays at its default: INT8 core and experts, BF16 replies, the KV format, the drafter.
         assert values == {
-            "MODEL_ID": package, **({"MODEL_REVISION": revision} if revision else {"FAMILY": "glm54"}), "SPECULATOR": "auto",
+            "MODEL_ID": package, "MODEL_REVISION": revision, "SPECULATOR": "auto",
             "VISION": "auto", "AUDIO": "off", "POOL_TOKENS": "auto", "HOST_CACHE_BYTES": "auto",
             "EXPERT_BACKEND": "spark", "RTX_GPUS": rtx, "COORDINATOR_GPUS": gpus, "SPARK_COUNT": str(sparks),
             **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
@@ -1711,10 +1711,8 @@ def test_glm54_configs_pin_the_published_packages() -> None:
             "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
             "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
         words = " ".join(text.replace("#", " ").split())
-        if revision:
-            assert "Tested with this layout" in words and revision in guide, name
-        else:
-            assert "not tested with real weights" in words and "not measured yet" in words, name
+        assert ("Tested with this layout" if size in tested else "not with this layout yet") in words, name
+        assert revision in guide, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         assert not [token for token in PRIVATE if token in text], name
 
