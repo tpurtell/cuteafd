@@ -1109,3 +1109,46 @@ def test_prepared_span_preserves_sealed_encoder_and_processor_ids():
     span["identity"]["encoder"] = "bad"
     with pytest.raises(ValueError, match="identity"):
         prepared_span(span)
+
+
+def test_glm54_fitq_generation_is_only_for_image_tower_comparison(tmp_path):
+    from families.glm54.tower_panel import reference_snapshot
+    from fidelity_windows import SET_SCHEMA, TOWER_SCHEMA, canonical, load_set, set_hash
+    from types import SimpleNamespace
+
+    reference = reference_snapshot()
+    arm = dict(checkpoint="org/package", snapshot_revision="1" * 40, config_sha256="2" * 64,
+               tokenizer_sha256=reference["tokenizer_sha256"], head="fq6", activations="family_native",
+               state="family_native", kv="family_native", prefix_cache=False, speculation=False)
+    with pytest.raises(ValueError, match="BF16 head"):
+        load_script("fidelity-set").arm_policy(arm, arm["checkpoint"])
+    server = dict(family="glm54", model=arm["checkpoint"], snapshot="/models--org--package/snapshots/" + arm["snapshot_revision"])
+    panel = dict(schema=TOWER_SCHEMA, family="glm54", checkpoint=server["model"], model=server["model"],
+                 tokenizer_sha256=arm["tokenizer_sha256"], generation_arm=arm, generation_server=server,
+                 reference_snapshot=reference, quick_windows=["vision00"],
+                 windows=[dict(id="vision00", tokens=[1, 9, 9, 9, 9, 2], score_from=5,
+                               roles=["ctx"] * 5 + ["gen"], bucket="0-2K", media=[span()])])
+    path = tmp_path / "windows.json"
+    def write(doc):
+        path.write_bytes(canonical(dict(doc, set_sha256=set_hash(doc))))
+    write(panel)
+    paired = load_script("media-paired-probe")
+    args = SimpleNamespace(family="glm54", windows=path, tower_only=True)
+    assert paired.load_panel(args)["reference_snapshot"] == reference
+    with pytest.raises(ValueError, match="schema"):
+        load_set(path, "glm54")
+    with pytest.raises(ValueError, match="schema"):
+        paired.load_panel(SimpleNamespace(family="glm54", windows=path))
+    for change in (dict(schema=SET_SCHEMA), dict(generation_server={}), dict(reference_snapshot={}),
+                   dict(reference_snapshot=dict(reference, snapshot_revision=arm["snapshot_revision"])),
+                   dict(generation_arm=dict(arm, snapshot_revision="")), dict(generation_arm=dict(arm, head="bf16")),
+                   dict(generation_arm=dict(arm, prefix_cache=True)), dict(generation_arm=dict(arm, speculation=True)),
+                   dict(windows=[dict(panel["windows"][0], media=[])])):
+        write(dict(panel, **change))
+        with pytest.raises(ValueError, match="tower-only"):
+            paired.load_panel(args)
+    with pytest.raises(ValueError, match="probe server"):
+        paired.check_tower_response(panel, {"server": dict(server, snapshot=reference["snapshot_revision"])}, "native")
+    with pytest.raises(ValueError, match="BF16 features"):
+        paired.check_tower_response(panel, {"server": server,
+            "probe": {"provenance": {"features": [{"tower_dtype": "fp32"}]}}}, "reference")

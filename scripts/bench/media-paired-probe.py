@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python/reference"))
 from fidelity_media import has_media_adapter, media_families, read_fixture
-from fidelity_windows import canonical, load_set, validate_reference
+from fidelity_windows import TOWER_SCHEMA, canonical, load_set, validate_reference
 
 CRITERION = ("the paired difference against the golden decides (\u22640.005 nat KL increase, "
              "\u22640.5 point top-1 loss, one-sided 95% window bootstrap). "
@@ -66,7 +66,20 @@ def load_panel(a):
     family = getattr(a, "family", "mimo_v2")
     if not has_media_adapter(family):
         raise ValueError("unsupported paired media family")
+    if getattr(a, "tower_only", False):
+        return load_set(a.windows, family, allow_tower=True)
     return load_set(a.windows, family)
+
+
+def check_tower_response(panel, response, mode):
+    if panel.get("schema") != TOWER_SCHEMA:
+        return
+    from families.glm54.tower_panel import check_server
+    check_server(response["server"], panel["generation_arm"])
+    provenance = response["probe"].get("provenance")
+    if mode == "reference" and provenance and any(
+            feature.get("tower_dtype") != "bf16" for feature in provenance["features"]):
+        raise ValueError("tower-only scoring requires official BF16 features")
 
 
 def digest_hex(value):
@@ -299,6 +312,7 @@ def capture(a):
         # Retain an invalid response too; it is evidence of a failed live gate.
         write_new(a.out / (leaf + ".json"), response)
         check_record(window, response, panel["checkpoint"], a.mode, a.features, panel["family"])
+        check_tower_response(panel, response, a.mode)
         for span in response["probe"].get("media", []):
             identity = span.get("identity")
             if identity is not None:
@@ -480,6 +494,7 @@ def compare_towers(a):
                 raise ValueError("capture response changed")
             response = json.loads(response_path.read_text())
             check_record(identity[window["id"]], response, panel["checkpoint"], mode, a.features, panel["family"])
+            check_tower_response(panel, response, mode)
             if response["server"] != capture["server"]:
                 raise ValueError("capture server differs from manifest")
             folder = Path(entry["path"])
@@ -709,6 +724,7 @@ def main():
     auth.add_argument("--bench-token")
     auth.add_argument("--bench-token-file", type=Path)
     capture_parser.add_argument("--timeout", type=float, default=240)
+    capture_parser.add_argument("--tower-only", action="store_true", help="allow a panel restricted to encoder swaps")
     capture_parser.add_argument("--quick", action="store_true")
     capture_parser.add_argument(
         "--verify-reconcile",

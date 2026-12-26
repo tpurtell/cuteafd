@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/lib'))
 from allocatable_memory import cuda_allocatable_memory_info
 
 SET_SCHEMA = "cuteafd.fidelity.set/1"
+TOWER_SCHEMA = "cuteafd.media.tower-only/1"
 MAX_TOKENS = 16384
 
 
@@ -365,6 +366,21 @@ def set_hash(manifest: dict) -> str:
 def validate_set(manifest: dict) -> dict:
     if manifest.get("schema") != SET_SCHEMA:
         raise ValueError("unsupported fidelity set schema")
+    if (manifest.get("family") == "glm54"
+            and manifest.get("generation_arm", {}).get("head") == "fq6"):
+        raise ValueError("GLM-5.4 FQ6-head generation is restricted to tower-only panels")
+    return _validate_windows(manifest)
+
+
+def validate_tower_panel(manifest: dict) -> dict:
+    from families.glm54.tower_panel import check_panel
+    if manifest.get("schema") != TOWER_SCHEMA:
+        raise ValueError("unsupported tower-only panel schema")
+    check_panel(_validate_windows(manifest))
+    return manifest
+
+
+def _validate_windows(manifest: dict) -> dict:
     if manifest.get("set_sha256") != set_hash(manifest):
         raise ValueError("fidelity set hash mismatch")
     seen = set()
@@ -392,8 +408,12 @@ def validate_set(manifest: dict) -> dict:
     return manifest
 
 
-def load_set(path: Path, family: str | None = None) -> dict:
-    manifest = validate_set(json.loads(path.read_text()))
+def load_set(path: Path, family: str | None = None, *, allow_tower=False) -> dict:
+    manifest = json.loads(path.read_text())
+    if allow_tower and manifest.get("schema") == TOWER_SCHEMA:
+        validate_tower_panel(manifest)
+    else:
+        validate_set(manifest)
     if family is not None and manifest["family"] != family:
         raise ValueError(f"set family {manifest['family']} does not match {family}")
     from fidelity_media import has_media_adapter

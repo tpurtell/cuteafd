@@ -23,7 +23,7 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python/reference"))
-from fidelity_windows import MAX_TOKENS, SET_SCHEMA, bucket, canonical, set_hash, validate_set
+from fidelity_windows import MAX_TOKENS, SET_SCHEMA, TOWER_SCHEMA, bucket, canonical, set_hash, validate_set, validate_tower_panel
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
@@ -925,10 +925,16 @@ def real_vision_fixtures(path, destination, snapshot):
 
 
 def build_real_vision_set(*, family, model, checkpoint, version, arm, probe, fixtures,
-                          tokenizer_sha256, vision_manifest, snapshot):
+                          tokenizer_sha256, vision_manifest, snapshot, tower_only=False):
     import base64
     from fidelity_media import validate_media, prepared_span
-    arm_policy(arm, checkpoint)
+    if tower_only:
+        from families.glm54 import tower_panel
+        if family != "glm54" or model != checkpoint:
+            raise ValueError("tower-only generation requires the GLM-5.4 package model")
+        tower_panel.check_snapshot(snapshot, checkpoint, arm, tokenizer_sha256)
+    else:
+        arm_policy(arm, checkpoint)
     records, contract = real_vision_fixtures(vision_manifest, fixtures, snapshot)
     audio_contract = None
     if any(item.get("kind") == "audio" for item in records):
@@ -960,6 +966,8 @@ def build_real_vision_set(*, family, model, checkpoint, version, arm, probe, fix
         record, server = chat["probe"], chat.get("server", {})
         if server.get("model") != checkpoint or server.get("family") != family:
             raise ValueError("media generation server identity differs from manifest")
+        if tower_only:
+            tower_panel.check_server(server, arm)
         spans, audio = record.get("media", []), record.get("audio", [])
         is_audio = item.get("kind") == "audio"
         expected = int("fixture" in item)
@@ -1001,19 +1009,23 @@ def build_real_vision_set(*, family, model, checkpoint, version, arm, probe, fix
     if audio_contract is not None:
         result["audio_processor"] = audio_contract
         result["recipe"]["prompt_roles"] = "image/audio/text ctx; actual assistant output gen"
+    if tower_only:
+        result.update(schema=TOWER_SCHEMA, reference_snapshot=tower_panel.reference_snapshot())
     result["set_sha256"] = set_hash(result)
-    return validate_set(result)
+    return validate_tower_panel(result) if tower_only else validate_set(result)
 
 
 def build_vision_set(*, family, model, checkpoint, version, arm, probe, fixtures, tokenizer_sha256,
-                     vision_manifest=None, snapshot=None):
+                     vision_manifest=None, snapshot=None, tower_only=False):
     """Independent media panel: never rewrite a frozen 64-window text publication."""
     if vision_manifest is not None:
         if snapshot is None:
             raise ValueError("--vision-manifest requires the checkpoint snapshot")
         return build_real_vision_set(family=family, model=model, checkpoint=checkpoint, version=version,
             arm=arm, probe=probe, fixtures=fixtures, tokenizer_sha256=tokenizer_sha256,
-            vision_manifest=vision_manifest, snapshot=snapshot)
+            vision_manifest=vision_manifest, snapshot=snapshot, tower_only=tower_only)
+    if tower_only:
+        raise ValueError("tower-only generation requires a real image manifest")
     import base64
     from fidelity_media import read_fixture, validate_media, prepared_span
     if family not in ("mimo_v2", "qwen4", "glm5_flash"):
@@ -1344,6 +1356,7 @@ def main(argv=None):
     p.add_argument("--legacy-source-revision", help="public source commit for PLAN.md")
     p.add_argument("--recording", action="append", type=pathlib.Path, default=[])
     p.add_argument("--media-fixtures", type=pathlib.Path, help="legacy fixture directory, or destination for --vision-manifest copies")
+    p.add_argument("--tower-only", action="store_true", help="GLM-5.4 FITQ encoder swap only, ineligible for text goldens")
     p.add_argument("--vision-manifest", type=pathlib.Path, help="SHA-pinned real images with optional FILE@GHxGW resize cases")
     p.add_argument("--file-list", type=pathlib.Path, help="JSON array of first-party repo-relative paths")
     p.add_argument("--base-url", default=None,
@@ -1463,6 +1476,9 @@ def main(argv=None):
             p.error("--file-list may contain only tracked first-party Rust, Python or CUDA files")
         if any(path.startswith("third_party/") for path in files):
             p.error("third-party sources are not part of the fidelity recipe")
+    if a.tower_only and (a.family != "glm54" or not a.vision_manifest or a.backend != "probe"
+                         or a.pinned_text or a.retokenize_text or legacy_path):
+        p.error("--tower-only requires GLM-5.4 probe generation with --vision-manifest and no text inputs")
     if a.vision_manifest and (not a.media_fixtures or not a.snapshot):
         p.error("--vision-manifest requires --media-fixtures destination and --snapshot")
     if not a.media_fixtures and not legacy_path and not a.pinned_text and not a.retokenize_text:
@@ -1524,7 +1540,7 @@ def main(argv=None):
         manifest = build_vision_set(family=a.family, model=a.model, checkpoint=a.checkpoint, version=a.version,
             arm=json.loads(a.arm_manifest.read_text()), probe=ProbeClient(a.base_url, a.bench_token, a.timeout),
             fixtures=a.media_fixtures, tokenizer_sha256=hashlib.sha256(a.tokenizer.read_bytes()).hexdigest(),
-            vision_manifest=a.vision_manifest, snapshot=a.snapshot)
+            vision_manifest=a.vision_manifest, snapshot=a.snapshot, tower_only=a.tower_only)
     else:
         arm = json.loads(a.arm_manifest.read_text())
         if a.family == "nemochonk":
