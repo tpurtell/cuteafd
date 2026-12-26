@@ -3728,11 +3728,6 @@ impl Opened {
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (mut admitted, admitted_host, mut fitq_pending) = admitted;
         let fitq2 = fitq_pending.is_some();
-        if let Some(manifest) = self.view.fitq2() {
-            cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
-                manifest, args.resolved_decode_rows().try_into()?, args.fitq_prefill, args.fitq_decode,
-            ).emit();
-        }
         if let Some(receipt) = admitted.mount_load.take() { loader.dense.admit_mount(receipt)?; }
         let (placement, admitted_graphs, working, admitted_native_load, admitted_plan) =
             (&admitted.placement, &admitted.graphs, &admitted.working, &admitted.native_load, &admitted.solved);

@@ -396,6 +396,11 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         anyhow::ensure!(preparer.is_none() || media.encoder().available(), "vision encoder unavailable before readiness");
         let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
         let spark = matches!(engine.experts(), Some(super::engine::Experts::Spark { .. }));
+        if let Some(manifest) = opened.view.fitq2().filter(|_| !spark && args.nextn.is_none()) {
+            cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
+                manifest, args.resolved_decode_rows().try_into()?, args.fitq_prefill, args.fitq_decode,
+            ).emit();
+        }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
             loop_abort, (args.prefix_marks, args.mark_arena), args.token_io.token_select, &mut media, preparer.as_deref(),
