@@ -288,6 +288,12 @@ pub(crate) enum Commands {
     /// Compare a GLM-5.4 launch with itself: one request and a batch, prefill units, decode steps, snapshots.
     #[command(name = "glm54-golden", hide = true)]
     Glm54Golden(crate::families::glm54::golden::GoldenArgs),
+    /// Serve Ling-3.3-flash (bailing_hybrid) through the OpenAI API.
+    #[command(name = "serve-ling33", hide = true)]
+    ServeLing33(crate::families::ling33::serve::ServeArgs),
+    /// Compare a Ling-3.3-flash launch with itself: one request and a batch, prefill units, decode steps, proposed rows, reused slots.
+    #[command(name = "ling33-golden", hide = true)]
+    Ling33Golden(crate::families::ling33::golden::GoldenArgs),
     /// Serve a GLM 5.x checkpoint (OpenAI-compatible API) over the glm_* programs and Spark experts.
     #[command(hide = true)]
     ServeGlm(crate::families::glm5::serve::ServeArgs),
