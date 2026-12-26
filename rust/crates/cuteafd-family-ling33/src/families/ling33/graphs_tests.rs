@@ -40,6 +40,26 @@ fn arm(rig: &mut Rig<'_>, trace: &mut Trace<'_, '_>, steps: &[(usize, bool)]) ->
     done
 }
 
+/// The steps of the start are no request's: the count of queued steps begins with the first request, with graphs and without.
+#[test]
+fn the_steps_of_the_start_are_not_counted() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    for graphs in [false, true] {
+        on_cards(setup(1, &[]), |mut rig| {
+            if graphs { record_graphs(&mut rig)?; }
+            rig.backend.engine.at_start(|| rig.backend.first_step())?;
+            ensure!(rig.backend.engine.take_issued() == (0, 0.0), "graphs {graphs}: the start is counted");
+            let mut request = rig.request(0, 8)?;
+            for _ in 0..2 { rig.step(&mut request, &text(4), false)?; }
+            rig.backend.engine.drain()?;
+            let (steps, seconds) = rig.backend.engine.take_issued();
+            ensure!(steps == 2 && seconds > 0.0 && rig.backend.engine.take_issued() == (0, 0.0), "graphs {graphs}: {steps} steps in {seconds} s");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// With graphs a step launches what it launches without: the same programs with the same operands in the same order, whichever
 /// step a graph was recorded in and however long the sequence is by then. A graph is recorded once for a bucket, and once more
 /// where its launches are told that rows may be rejected. One that forgets that is noticed.

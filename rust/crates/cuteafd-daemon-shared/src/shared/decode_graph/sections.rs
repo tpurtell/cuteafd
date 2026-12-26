@@ -140,17 +140,17 @@ impl<'a, K: Hash + Eq + Copy + Debug> SectionGraphs<'a, K> {
 }
 
 /// A cold graph can exceed the projected capacity before the cache measures its first allocations. Warms every shape of
-/// `plan`, then once more those that were deferred, under the same admission; returns the shapes that are still incomplete.
-pub fn warm_with_retry<S: Copy>(plan: Vec<S>, mut warm: impl FnMut(S) -> Result<bool>) -> Result<Vec<S>> {
+/// `plan`, then once more those that were deferred, under the same admission; `incomplete` hears at once of every shape
+/// that is still not whole, so that a later error hides none.
+pub fn warm_with_retry<S: Copy>(plan: Vec<S>, mut warm: impl FnMut(S) -> Result<bool>, mut incomplete: impl FnMut(S)) -> Result<()> {
     let mut deferred = Vec::new();
     for shape in plan {
         if !warm(shape)? { deferred.push(shape); }
     }
-    let mut incomplete = Vec::new();
     for shape in deferred {
-        if !warm(shape)? { incomplete.push(shape); }
+        if !warm(shape)? { incomplete(shape); }
     }
-    Ok(incomplete)
+    Ok(())
 }
 
 /// For the tests on the CPU fixture that compare what a step launches with graphs and without.

@@ -613,10 +613,23 @@ def test_decode_graph_buckets_defaults_to_auto_and_gates_qualification():
     qualified_families = launcher_list("DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES")
     wired_families = launcher_list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")
     assert qualified_families and wired_families and not set(qualified_families) & set(wired_families)
-    known = set(FAMILIES.values()) | {"qwen4_moe", "muse_glimmer", "ling33"}
-    assert set(qualified_families) | set(wired_families) <= known
+    # GLM-5.4 and Ling-3.3 record their graphs per row bucket and have no exact-row graphs to switch to.
+    only_families = launcher_list("DECODE_GRAPH_BUCKET_ONLY_FAMILIES")
+    assert only_families == ["glm54", "ling33"]
+    known = set(FAMILIES.values()) | {"qwen4_moe", "muse_glimmer"}
+    assert set(qualified_families) | set(wired_families) <= known and not set(only_families) & known
     unqualified_families = sorted(known - set(qualified_families) - set(wired_families))
     assert unqualified_families
+    for family in only_families:
+        assert run_bash(f"family_wires_decode_graph_buckets {family}").returncode != 0, family
+        for value in ("", "auto", "on"):
+            ok = run_bash(f'release_check_decode_graph_buckets {family} on "{value}"')
+            assert ok.returncode == 0, (family, value, ok.stderr)
+        refused = run_bash(f"release_check_decode_graph_buckets {family} on off")
+        assert refused.returncode == 2 and f"{family} records its decode graphs per row bucket" in refused.stderr
+        assert run_bash(f"release_check_decode_graph_buckets {family} off off").returncode == 0
+        assert run_bash(f"release_check_decode_graph_buckets {family} off on").returncode == 2
+    assert "GLM-5.4 and Ling-3.3 have nothing to choose" in DOC.read_text()
 
     # The matrix row shows each column family's status (legend above the table).
     status = {family: "✓" for family in qualified_families} | {family: "✓ (wired)" for family in wired_families}

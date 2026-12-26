@@ -67,10 +67,7 @@ fn select(layout: &Layout, ranks: usize, entries: Vec<Entry>) -> Vec<(usize, usi
 
 /// Warms `plan` with one retry of what was deferred ([`warm_with_retry`]).
 pub(super) fn record(plan: Vec<(usize, usize)>, mut warm: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
-    for (rows, columns) in warm_with_retry(plan, |(rows, columns)| warm(rows, columns))? {
-        tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry");
-    }
-    Ok(())
+    warm_with_retry(plan, |(rows, columns)| warm(rows, columns), |(rows, columns)| tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry"))
 }
 
 #[cfg(test)]
