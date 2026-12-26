@@ -21,6 +21,7 @@ use crate::shared::{
     memory_report,
     peer_split::probed_device,
     prefix::{budget::HostBudget, PrefixArgs},
+    qwen::scheduler::Backend as _,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
@@ -160,6 +161,21 @@ impl Planned {
         Ok((engine, experts))
     }
 
+    /// The loaded launch, ready for its first step. `experts`: by card what is on it.
+    fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, engine: Engine<'a>,
+        experts: Vec<Option<Exl3Tp2<'a>>>) -> Result<Backend<'a, TextOnly, Keep>> {
+        let (sizes, cfg) = (self.sizes()?, &self.launch.catalog.cfg);
+        let mut host = Host::new(programs, &engine, &self.launch.dense.cards[0], sizes.prefill.logit_rows, experts, None)?;
+        // Card 0 routes for both.
+        host.usage = self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry,
+            &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
+        memory_report::release_load_staging(library)?;
+        let table = engine.index_table()?;
+        let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
+        let memory = Memory { plan: self.admitted.solved.clone(), devices: args.devices() };
+        Ok(Backend::new(engine, host, table, media, Keep, sizes, memory, args.prefill_packing))
+    }
+
     /// Says what this launch runs, and records it for the server's reports.
     pub fn publish(&self, args: &EngineArgs) {
         let (shape, placement) = (&self.launch.shape, &self.admitted.placement);
@@ -240,6 +256,14 @@ impl Runtime<'_, '_> {
         check_memory(&self.backend, self.planned.on_cards().len())?;
         (self.check_usage)()
     }
+
+    /// As [`Self::check_ready`], for a run without the scheduler. That one has opened the prefix cache before it checks, and
+    /// the plan has the cache's marks on the cards.
+    pub fn check_ready_alone(&self, prefix: &PrefixArgs) -> Result<()> {
+        // The cache goes before the family it is over.
+        let (_family, _cache) = self.backend.prefix_cache(&self.planned.prefix(prefix), self.backend.sizes().slots)?;
+        self.check_ready()
+    }
 }
 
 /// Until the Sparks' side is wired into this server, every expert layer has to be on the cards.
@@ -316,15 +340,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)
         }
     };
-    let sizes = planned.sizes()?;
-    let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, experts, None)?;
-    // Card 0 routes for both.
-    host.usage = planned.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(&library, geometry,
-        &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
-    memory_report::release_load_staging(&library)?;
-    let (table, cfg) = (engine.index_table()?, &planned.launch.catalog.cfg);
-    let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
-    let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    let backend = planned.backend(args, &library, &programs, engine, experts)?;
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }

@@ -29,9 +29,6 @@ use cuteafd_loader_plan::{placement::{draft::{BRIDGE_SLOTS, BRIDGE_SLOT_BYTES}, 
 /// GLM-5.4 decodes on one lane.
 pub const LANES: u64 = 1;
 
-/// Bytes one route on the wire of the two-card check takes: an id and a weight.
-const ROUTE_BYTES: u64 = 8;
-
 /// The drafter and what loading it takes.
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -228,7 +225,7 @@ fn when(components: impl IntoIterator<Item = Component>, activation: &Activation
 
 /// The routes that `gpu` keeps for the check of one call of a layer's experts.
 pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
-    format!("glm54.routes.{gpu}.check.{slot}.{layer}.{call}")
+    serving::RouteCheckOwners::id("glm54", gpu, slot, layer, call)
 }
 
 pub fn spark_location(rank: usize) -> Location { Location { device: Device::Spark(rank as u8), domain: Domain::Managed } }
@@ -502,22 +499,6 @@ impl Glm54Inputs {
         Ok(out)
     }
 
-    /// What two cards keep of their routes for the check that both chose the same: an allocation for every unit in flight,
-    /// layer and call, of which a looped layer has two. `onboard` is the variable that says how many layers they hold.
-    fn route_checks(&self, onboard: usize, maximum: u64) -> Vec<Component> {
-        let bytes = (self.shape.most_rows() * self.cfg.topk) as u64 * ROUTE_BYTES;
-        let mut out = Vec::new();
-        for (n, &layer) in self.routed.iter().enumerate() {
-            let activation = Activation { clauses: (n + 1..=self.routed.len()).map(|option| vec![Choice { variable: onboard, option }]).collect() };
-            for (slot, call, gpu) in (0..self.shape.waves).flat_map(|slot| (0..super::routed::calls(&self.plan, layer))
-                .flat_map(move |call| (0..2).map(move |gpu| (slot, call, gpu)))) {
-                out.extend(when(buffer(route_check(gpu, slot, layer, call), Location::PINNED, bytes, Lifetime::TARGET, Category::Staging,
-                    "routes kept for the check of the two cards", maximum), &activation));
-            }
-        }
-        out
-    }
-
     fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let mut out = Vec::new();
         for (rank, charge) in self.spark_experts[held].iter().enumerate() {
@@ -605,7 +586,11 @@ impl Recipe for Glm54Inputs {
             if held > 0 { components.extend(when(self.held_on_cards(held, maximum)?, &activation)); }
             if self.sparks > 0 { components.extend(when(self.held_on_sparks(held, maximum)?, &activation)); }
         }
-        if self.gpus() == 2 { components.extend(self.route_checks(onboard, maximum)); }
+        if self.gpus() == 2 {
+            // A looped layer has two calls.
+            components.extend(serving::RouteCheckOwners { family: "glm54", rows: self.shape.most_rows(), topk: self.cfg.topk, waves: self.shape.waves }
+                .components(&self.routed, |layer| super::routed::calls(&self.plan, layer), onboard, maximum));
+        }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;
             vision.require_spark_worker(&variables, &mut requires);

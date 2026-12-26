@@ -2,6 +2,7 @@
 //! can compare plan and reality.
 use crate::shared::memory::{owners::Names, receipts::Inventory};
 use anyhow::Result;
+use cuteafd_loader_ling33::families::ling33::placement::route_check;
 use cuteafd_loader_placement::placement::planner::{Receipt, ResolvedPlan};
 
 pub use crate::shared::memory::owners::Owner;
@@ -16,7 +17,7 @@ const NAMES: Names = Names {
     family: "Ling-3.3",
     id: "ling33",
     external: &["selector.", "host.prefix.", "ling33/vision.", "ling33.spark.", "expert-usage.history"],
-    route_check: None,
+    route_check: Some(route_check),
 };
 
 /// The experts on the cards, which hold `layers` layers, from what `list` finds. The two packages of a card share their

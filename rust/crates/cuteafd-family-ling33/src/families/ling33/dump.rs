@@ -226,7 +226,7 @@ pub(super) fn run(args: &EngineArgs, dump: &DumpArgs) -> Result<()> {
     for (path, _) in &files { ensure!(!path.exists(), "{} is there already", path.display()); }
     with_runtime(args, |mut runtime| {
         // On the list that is served.
-        runtime.check_ready()?;
+        runtime.check_ready_alone(&args.prefix)?;
         let vocab = runtime.backend.engine().cfg.vocab;
         ensure!(tokens.iter().all(|&token| (token as usize) < vocab), "--dump-tokens has ids past the vocabulary of {vocab}");
         let facts = facts(runtime.planned, args)?;
