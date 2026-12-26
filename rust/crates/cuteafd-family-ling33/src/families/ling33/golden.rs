@@ -675,13 +675,40 @@ mod tests {
         Ok(())
     }
 
+    /// A launch with `--prefix-cache-entries 0`, whose plan has no marks and no main memory for snapshots, on one GPU and on
+    /// two: the self-test opens the cache that keeps nothing, runs every other case through it, and names the restores.
+    #[test]
+    fn a_launch_that_keeps_no_snapshots_runs_every_other_case() -> Result<()> {
+        for gpus in [1, 2] {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: 0 }, |rig| {
+                let sizes = rig.backend.sizes();
+                assert_eq!((sizes.marks, sizes.host_bytes), (0, 0));
+                let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
+                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
+                    prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 1300].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
+                    decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
+                let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
+                let mut report = Report::new("ling33-golden");
+                check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(0), &runs, true, None, &mut report)?;
+                assert!(report.failed().is_empty(), "{gpus} GPUs: {:?}", report.failed());
+                let why = "not run: the launch keeps no snapshots (--prefix-cache-entries 0, 0 marks on a card)";
+                let skipped = report.checks.iter().filter(|check| check.skipped).map(|check| (check.name.as_str(), check.detail.as_str())).collect::<Vec<_>>();
+                assert_eq!(skipped, [("restores from the device tier", why), ("restores from the host tier", why)], "{gpus} GPUs");
+                let run = report.checks.iter().filter(|check| !check.skipped).collect::<Vec<_>>();
+                assert!(run.len() > 20 && run.iter().all(|check| check.pass && !check.name.contains("restore")), "{gpus} GPUs: {} checks", run.len());
+                report.verdict()
+            })?;
+        }
+        Ok(())
+    }
+
     /// The restores of a launch with main memory for snapshots, on one GPU and on two: from the cards and from main memory,
     /// behind a prompt and behind an answer, alone and four at once, at every length. Only the requests that leave a
     /// snapshot inside it are not run, and say that this is the family's design.
     #[test]
     fn requests_go_on_from_snapshots_on_the_cards_and_in_main_memory() -> Result<()> {
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS }, |rig| {
                 let rig = rig.with_host(HOST);
                 let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
                 let mut mounted = Mounted::new(&rig.backend, &args, UNIT_ROWS)?;

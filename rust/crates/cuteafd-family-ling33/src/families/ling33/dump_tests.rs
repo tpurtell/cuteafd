@@ -4,7 +4,7 @@ use super::*;
 use crate::families::ling33::{
     golden::GoldenArgs,
     layers::{Kernel, Op, Schedule, Value as Field, Weight},
-    scheduler::fixture::{on_cards, Launched, Rig, Setup},
+    scheduler::fixture::{on_cards, Launched, Rig, Setup, MARKS},
 };
 use crate::shared::prefill_pipeline::prefill_units;
 use clap::Parser;
@@ -51,7 +51,7 @@ impl Taps for Painted<'_> {
 }
 
 fn with_gpus(gpus: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned }, run)
+    on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS }, run)
 }
 
 fn read(path: &Path) -> Result<(Value, Vec<u8>)> {

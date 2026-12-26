@@ -1,7 +1,7 @@
 //! The shared scheduler's loop over this family's backend and its prefix cache, on the CPU fixture. Requests come in through
 //! the channel that a server has. What the loop did with them is read where a server shows it: in the events of each
 //! request, in the statistics the loop publishes when it rests, and in the rows that the backend was asked to run.
-use super::{fixture::{on_cards_with, Rig, Setup}, *};
+use super::{fixture::{on_cards_with, Rig, Setup, MARKS}, *};
 use crate::families::ling33::{prefix::tests::{served, HOST}, tables::text_positions};
 use crate::shared::{
     loop_abort::LoopAbortConfig,
@@ -146,24 +146,35 @@ fn numbers<const N: usize>(cache: &Value, names: [&str; N]) -> [u64; N] { names.
 /// letter: those are the model's.
 fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 7 + salt * 3) % 26) as u8) as char).collect() }
 
-/// A small Ling-3.3-flash on one GPU of the fixture, with marks on the card and main memory for snapshots, under the shared
-/// scheduler with a cache of `entries` snapshots of each kind. `client` runs on a thread of its own, as the API does.
+/// A small Ling-3.3-flash on the fixture under the shared scheduler, with a cache of `entries` snapshots of each kind. `client` runs on a thread of its own, as the API does.
 /// Returns the calls of every request, in the order of admission.
 ///
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
 fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST }, entries, client)
+}
+
+/// What the plan of a launch has: the cards, the marks on each, and the main memory for snapshots.
+struct Planned {
+    gpus: usize,
+    marks: usize,
+    host: u64,
+}
+
+fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+    let Planned { gpus, marks, host } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
     let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
-    on_cards_with(Setup { gpus: 1, waves: 1, plan: |_, planned| planned }, watched, |rig: Rig<'_, Watched>| {
-        let rig = rig.with_host(HOST).with_selector()?;
+    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks }, watched, |rig: Rig<'_, Watched>| {
+        let rig = rig.with_host(host).with_selector()?;
         let (backend, sizes) = (&rig.backend, rig.backend.sizes());
         let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);
         let rows = (0..logits.bytes / (4 * vocab)).flat_map(|row| (0..vocab).map(move |token| if token == usize::from(b'A') + row % 26 { 1e4f32 } else { 0.0 }));
         backend.library().copy_h2d(logits, &rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>())?;
-        let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+        let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
         let (snapshot, stats) = (byte_tokenizer(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
@@ -275,5 +286,30 @@ fn a_snapshot_that_the_card_gave_up_comes_back_from_main_memory() -> Result<()> 
     })?;
     let cold = [vec![(0, 256), (256, 44)], steps(300, 4)].concat();
     assert_eq!(calls, [cold.clone(), cold, steps(300, 4)]);
+    Ok(())
+}
+
+/// A launch with `--prefix-cache-entries 0`, whose plan has no marks and no main memory for snapshots, on one GPU and on
+/// two: the loop serves every request cold, keeps nothing, and has every unit back when it rests.
+#[test]
+fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
+    for gpus in [1, 2] {
+        let prompt = text(300, 7);
+        let calls = serve_on(Planned { gpus, marks: 0, host: 0 }, 0, |client| {
+            for _ in 0..2 {
+                let reply = client.ask(&prompt, 4);
+                assert_eq!((reply.prompt, reply.hit, reply.source, reply.tokens), (300, 0, "miss", 4), "{gpus} GPUs");
+            }
+            let (one, other) = (client.send(&prompt, 8), client.send(&text(200, 8), 8));
+            let (one, other) = (one.reply(), other.reply());
+            assert_eq!((one.prompt, one.hit, one.tokens, other.prompt, other.hit, other.tokens), (300, 0, 8, 200, 0, 8), "{gpus} GPUs");
+            let cache = client.rest(4, 0);
+            eprintln!("{gpus} GPUs, no snapshots: {cache}");
+            assert_eq!(numbers(&cache, ["hits", "captures_prompt", "captures_turn", "entries_prompt", "entries_turn", "pages_retained", "mark_slots", "marks_on_host"]),
+                [0; 8], "{gpus} GPUs: {cache}");
+        })?;
+        let cold = |tokens| [vec![(0, 256), (256, 44)], steps(300, tokens)].concat();
+        assert_eq!(calls, [cold(4), cold(4), cold(8), [vec![(0, 200)], steps(200, 8)].concat()], "{gpus} GPUs");
+    }
     Ok(())
 }
