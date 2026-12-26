@@ -195,7 +195,7 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
     }
 }
 
-/// The expert programs' scratch is many allocations, and the driver rounds every one of them (#1202: 21 at 3 bits, 15 MiB).
+/// The expert programs' scratch is many allocations, and the driver rounds every one of them (#1202: 11 above 1 MiB at 3 bits, 11.8 MiB).
 #[test]
 fn the_card_pays_the_rounding_of_every_scratch_allocation() {
     let (inputs, Admitted { placement, solved }) = admitted(Case { code: "fq3", sparks: 2, ..CASE });
@@ -209,6 +209,18 @@ fn the_card_pays_the_rounding_of_every_scratch_allocation() {
     assert!(large.len() > 1, "{requests:?}");
     assert_eq!(tail.bytes().unwrap(), large.iter().map(|&bytes| lost(bytes)).sum::<u64>());
     assert!(tail.bytes().unwrap() > lost(inputs.card_experts.workspace[0]));
+}
+
+/// What the driver takes after the sample is charged on every card, beside the code and the stream slabs (#1202).
+#[test]
+fn every_card_pays_what_the_driver_takes_after_the_sample() {
+    for gpus in [1, 2] {
+        let (_, Admitted { placement, .. }) = admitted(Case { code: "fq3", gpus, sparks: 2, ..CASE });
+        for (gpu, items) in placement.items.iter().enumerate() {
+            let name = format!("glm54/driver-after-sample/gpu{gpu}");
+            assert_eq!(items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>(), 12 << 20, "{items:?}");
+        }
+    }
 }
 
 /// One card and two Sparks need the package with 3-bit experts. At 4 bits both Sparks lack the same, and the card is full.

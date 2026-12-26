@@ -192,6 +192,12 @@ fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifet
         ByteCurve::fixed(bytes, maximum), false, maximum))
 }
 
+/// What the driver holds at ready beyond the sample before the weights and beyond every named owner: CUDA's use less the
+/// tracked bytes, their rounding, the mapping of pinned memory, the stream slabs and, with the tower, the cuBLAS buffer
+/// of the code allowance. Measured on an RTX PRO 6000 on 2026-12-25 and 2026-12-26: 10 MiB in two starts without the
+/// tower, 12 MiB in one with it. It appears while the expert programs load.
+const LATE_DRIVER_BYTES: u64 = 12 << 20;
+
 fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
     buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
 }
@@ -442,6 +448,7 @@ impl Glm54Inputs {
         out.extend(allowance(location, self.graph_reserve[gpu].bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth },
             graph_reserve::source(&format!("glm54.graphs.{gpu}")), true, maximum));
         out.extend(physical_allowance(location, self.code[gpu], "GLM-5.4 program code".into(), true, maximum));
+        out.extend(physical_allowance(location, LATE_DRIVER_BYTES, format!("glm54/driver-after-sample/gpu{gpu}"), true, maximum));
         let streams = 2 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
         out.extend(physical_allowance(location, cuda_stream_slab_bytes(streams)?,
             format!("glm54/driver-stream-slabs/gpu{gpu} ({streams} streams)"), false, maximum));
