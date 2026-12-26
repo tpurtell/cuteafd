@@ -487,7 +487,8 @@ fn installed_pushed_operands_match_the_mount_golden() -> Result<()> {
                     Job::DequantBlockFp8 { .. } => panic!("GLM Flash records no GLM 5.3 FP8 dequantization"),
                     Job::ScaleCodes { .. } | Job::V41Scales { .. } => panic!("GLM Flash must not record V4.1 scale transforms"),
                     Job::TransposeWindow { .. } | Job::ErgoResidual { .. } | Job::InputMajorBf16 { .. } => panic!("GLM Flash records no Ergo transpose or residual jobs"),
-                    Job::BlockFp8Scales { .. } | Job::NarrowI64I32 { .. } => panic!("GLM Flash must not record V4 scale or router-ID jobs") };
+                    Job::BlockFp8Scales { .. } | Job::NarrowI64I32 { .. } => panic!("GLM Flash must not record V4 scale or router-ID jobs"),
+                    Job::FitqVision { .. } => panic!("GLM Flash records no Ling vision jobs") };
                 let largest = kinds.entry(kind).or_default();
                 *largest = (*largest).max(step.bytes());
             }
