@@ -1686,6 +1686,8 @@ fn run_piece_task_with_runner(
         }
 
         let mut turn_closed: Option<String> = None;
+        // Credit the piece with its first audio, even if a later tile fails or is cancelled.
+        let mut pending_text_tokens = piece_tokens as u64;
         let piece_res = run_piece(prompt, &sampling, &mut |pcm| {
             drop(turn.take());
             if !pcm.is_empty() {
@@ -1693,7 +1695,7 @@ fn run_piece_task_with_runner(
                 let chunk = SpeechChunk {
                     pcm_i16: pcm.to_vec(),
                     sample_rate: SPEECH_SAMPLE_RATE,
-                    text_tokens: 0, // credited once, on the final tile
+                    text_tokens: std::mem::take(&mut pending_text_tokens),
                     codec_frames: frames,
                     hit_max_frames: false,
                 };
@@ -1752,7 +1754,7 @@ fn run_piece_task_with_runner(
                 let chunk = SpeechChunk {
                     pcm_i16: pcm_piece,
                     sample_rate: SPEECH_SAMPLE_RATE,
-                    text_tokens: piece_tokens as u64,
+                    text_tokens: pending_text_tokens,
                     codec_frames: u64::from(frames),
                     hit_max_frames: hit_max,
                 };
@@ -2266,6 +2268,15 @@ mod tests {
 
     #[test]
     fn grouped_turn_cancellation_stops_after_partial_audio_without_fault() {
+        check_grouped_turn_delivery(true);
+    }
+
+    #[test]
+    fn grouped_turn_credits_text_only_on_first_audio_tile() {
+        check_grouped_turn_delivery(false);
+    }
+
+    fn check_grouped_turn_delivery(cancel_after_first: bool) {
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
         let turn = GpuTurn::new();
         let sched = turn.scheduler().unwrap();
@@ -2318,24 +2329,43 @@ mod tests {
                         assert!(checkpoint(&[]));
                         let tile = vec![7; 16 * cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME];
                         assert!(checkpoint(&tile));
-                        assert_eq!(rx_ref.try_recv().unwrap().unwrap().pcm_i16, tile);
-                        task_ref.cancelled.store(true, Ordering::Release);
-                        assert!(!checkpoint(&[]));
-                        Ok((vec![], 0, false))
+                        let first = rx_ref.try_recv().unwrap().unwrap();
+                        assert_eq!(first.pcm_i16, tile);
+                        assert_eq!(first.text_tokens, 1);
+                        if cancel_after_first {
+                            task_ref.cancelled.store(true, Ordering::Release);
+                            assert!(!checkpoint(&[]));
+                            return Ok((vec![], 0, false));
+                        }
+                        assert!(checkpoint(&tile));
+                        assert_eq!(rx_ref.try_recv().unwrap().unwrap().text_tokens, 0);
+                        Ok((vec![7; cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME], 1, false))
                     },
                 );
                 let _ = done_tx.send(ok);
             });
-            assert!(
+            assert_eq!(
                 rt.block_on(sched.idle(async { done_rx.await.unwrap() }))
-                    .unwrap()
+                    .unwrap(),
+                cancel_after_first
             );
         });
         drop(sched);
+        if !cancel_after_first {
+            let tail = rx.try_recv().unwrap().unwrap();
+            assert_eq!(tail.text_tokens, 0);
+            assert_eq!(tail.codec_frames, 1);
+        }
         assert!(rx.try_recv().is_err());
         assert!(health.is_healthy());
-        assert_eq!(frames.load(Ordering::Relaxed), 16);
-        assert_eq!(utterances.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            frames.load(Ordering::Relaxed),
+            if cancel_after_first { 16 } else { 33 }
+        );
+        assert_eq!(
+            utterances.load(Ordering::Relaxed),
+            u64::from(!cancel_after_first)
+        );
     }
 
     #[test]
