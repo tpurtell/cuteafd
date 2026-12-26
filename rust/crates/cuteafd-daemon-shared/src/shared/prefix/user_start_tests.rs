@@ -58,6 +58,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("moonshotai--Kimi-K3.1-Pro", KIMI_USER, kimi),
         ("Qwen--Qwen4-35B-A3B-FP8", CHATML_USER, qwen4_moe),
         ("meta-models--Muse-Spark-Open-816B-A42B", MUSE_USER, muse),
+        ("meta-models--Muse-Glimmer-1.5-30B", MUSE_USER, muse),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
