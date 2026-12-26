@@ -1573,8 +1573,10 @@ impl Qwen4Fitq2StagingPlan {
 
         // 3. Index routed records once and build per-rank `#1061` `RoutedLayerStaging` descriptors.
         let routed_index = index_routed_records(manifest, catalog.geometry.layers)?;
-        let rtx_a8 = resolved_prefill.rtx_routed == Policy::Int8;
-        let spark_a8 = resolved_prefill.spark_routed == Some(Policy::Int8);
+        // INT8 decode needs the same activation blocks as INT8 prefill.
+        let rtx_a8 = topology.routed_programs(catalog.routed, resolved_prefill.rtx_routed).staging_policy() == Policy::Int8;
+        let spark_a8 = resolved_prefill.spark_routed
+            .is_some_and(|prefill| topology.spark_programs(prefill).staging_policy() == Policy::Int8);
 
         let mut rtx_routed: Vec<Vec<(usize, RoutedLayerStaging)>> =
             vec![Vec::new(); topology.rtx_ranks];
@@ -9078,7 +9080,7 @@ mod tests {
             ("3 bpw", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::All, &[(1, 0), (2, 0)], None),
             ("4 bpw", pair(QWEN4_FITQ2_4BPW_PAIR), None, Programs::All, &[(1, 0), (2, 0)], None),
             ("flat 3.5", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5), None, Programs::All, &[(1, 0), (2, 0)], None),
-            ("Sparks", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::All, &[(1, 1), (1, 2)], Some("experts on Sparks")),
+            ("Sparks", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::All, &[(1, 2), (2, 8)], None),
             ("an older package", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::None, &[(1, 0), (2, 0)],
                 Some("no int8 decode program for")),
             ("no expert programs", pair(QWEN4_FITQ2_3BPW_PAIR), None, Programs::CoreOnly, &[(1, 0), (2, 0)],
@@ -9089,11 +9091,11 @@ mod tests {
                 Some("no stacked int8 decode program")),
             ("two sign records", Qwen4Fitq2FixtureSpec { own_sign: Some("model.language_model.layers.5.mlp.shared_expert.up_proj"),
                 ..pair(QWEN4_FITQ2_3BPW_PAIR) }, None, Programs::All, &[(1, 0), (2, 0)], Some("different sign_in records")),
-            ("fq5 experts", pair([4, FITQ_Q3K5]), None, Programs::CoreOnly, &[(1, 0), (2, 0)], Some("fq5")),
+            ("fq5 experts", pair([4, FITQ_Q3K5]), None, Programs::CoreOnly, &[(1, 0), (2, 0), (1, 2)], Some("fq5")),
             ("blocks of 64", blocks(Some(64)), None, Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
             ("whole-token blocks", blocks(None), None, Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
             ("a slot package", slots(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5]), Some(SlotClass::L), Programs::CoreOnly,
-                &[(1, 0), (2, 0)], None),
+                &[(1, 0), (2, 0), (1, 2)], None),
         ];
         for (label, spec, slot_class, programs, layouts, why) in &cases {
             let snap = tempfile::tempdir()?;
@@ -9147,7 +9149,13 @@ mod tests {
                 } else {
                     assert!(auto.fits && auto.executable(), "{at}: {:?}", auto.hints);
                     let decision = auto.exl3_decode.clone().context("auto reports its decode")?;
-                    assert_eq!(decision.decode.to_string(), if why.is_none() { "int8" } else { "exact" }, "{at}: {decision:?}");
+                    let runs = match *label {
+                        // Only the experts can't run INT8.
+                        "fq5 experts" => "core:int8,rtx:exact",
+                        _ if why.is_none() => "int8",
+                        _ => "exact",
+                    };
+                    assert_eq!(decision.decode.to_string(), runs, "{at}: {decision:?}");
                     match (why, &decision.why_exact) {
                         (None, None) => {}
                         (Some(why), Some(said)) => assert!(said.contains(why) && !said.contains("EXL3_DECODE"), "{at}: {said}"),
@@ -9161,13 +9169,13 @@ mod tests {
                             assert!(!int8.fits && !int8.placement_supported, "{at}: int8 by name is refused");
                             assert!(int8.hints.iter().any(|hint| hint.what.contains(why)
                                 && hint.what.contains("EXL3_DECODE asks for int8")), "{at}: {:?}", int8.hints);
-                            assert_eq!(auto.memory_layout, exact.memory_layout, "{at}: 16 bits by default is the 16-bit launch");
+                            assert_eq!(auto.memory_layout, plan(runs)?.memory_layout, "{at}: the launch of {runs} by name");
                         }
                     }
                 }
                 // One part by name: the other stays at 16 bits.
                 for (request, starts) in [
-                    ("core:int8", why.is_none() || matches!(*label, "Sparks" | "no expert programs" | "fq5 experts")),
+                    ("core:int8", why.is_none() || matches!(*label, "no expert programs" | "fq5 experts")),
                     ("rtx:int8", why.is_none() || matches!(*label, "no core programs" | "no stacked programs" | "two sign records")),
                 ] {
                     let part = plan(request)?;
@@ -9179,6 +9187,41 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// What a launch with every expert on the cards plans by default depends on nothing of the Sparks (#1377): not on
+    /// their programs, whole, partial or absent, and it never says why anything runs at 16 bits.
+    #[test]
+    fn auto_decode_on_cards_alone_ignores_the_sparks_programs() -> Result<()> {
+        use crate::families::qwen4::fitq2::{package_name, package_root_beside, test_fixture::add_int8_decode_programs};
+        let snap = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(snap.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let kit = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, true, 1, true)?;
+        add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
+        let package = package_root_beside(&manifest, &package_name(&QWEN4_FITQ2_3BPW_PAIR))?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        let plan = |rtx: usize| -> Result<_> {
+            let report = input.plan_spark_count(&PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(0),
+                layout: Some(make_layout_options(vec![96 << 30; rtx], 128 << 30, Some(manifest.clone()))),
+                inventory_host_memory: Some((256 << 30, 128 << 30)),
+                ..Default::default()
+            }, 0, Some(0))?;
+            assert!(report.fits && report.executable(), "{:?}", report.hints);
+            let decision = report.exl3_decode.context("decision")?;
+            assert_eq!((decision.decode, decision.why_exact), (fitq_decode::Decode::INT8, None));
+            Ok(report.memory_layout)
+        };
+        let whole = [plan(1)?, plan(2)?];
+        std::fs::remove_dir_all(package.join("tp2-rank1/m16-a8-decode"))?;
+        assert_eq!([plan(1)?, plan(2)?], whole, "a partial Spark layout");
+        for entry in std::fs::read_dir(&package)? {
+            let path = entry?.path();
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("tp")) { std::fs::remove_dir_all(path)?; }
+        }
+        assert_eq!([plan(1)?, plan(2)?], whole, "no Spark layout");
         Ok(())
     }
 

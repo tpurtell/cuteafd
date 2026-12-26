@@ -71,6 +71,7 @@ use cuteafd_loader_placement::{
         checkpoint::{CheckpointView, CoreView},
         fitq_decode::{self, RoutedPrograms},
         fitq_prefill::{self, CorePrecision, Mode, Policy, Request, ROUTED_DECODE_ROWS},
+        fitq_programs::Int8Programs,
     },
     serving_capacity::{
         exl3_rtx_output_bytes, exl3_workspace_bytes, Exl3Epilogue, Exl3WorkspaceAlign,
@@ -1117,7 +1118,7 @@ impl Qwen4Fitq2Topology {
     /// This topology running `decode`, refused where the launch or `catalog` has no int8 decode.
     pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, decode: fitq_decode::Decode) -> Result<Self> {
         if decode.int8() {
-            decode.check_shape(self.decode_rows, self.has_spark_layers())?;
+            decode.check_one_launch(self.decode_rows)?;
             // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
             let codes = catalog.routed_codes_present.iter().copied().collect::<Vec<_>>();
             decode.check_tiers(if catalog.routed.abi() == Fitq2RoutedAbi::Slots { &codes } else { catalog.routed.bits() })?;
@@ -1138,6 +1139,16 @@ impl Qwen4Fitq2Topology {
     /// The programs of the RTX ranks over a `routed` package, by row count, over a resolved prefill.
     pub fn routed_programs(&self, routed: Fitq2RoutedPrograms, prefill: Policy) -> RoutedPrograms {
         routed.rtx(prefill, self.decode.routed)
+    }
+
+    /// The programs of the Sparks, by row count. C6 has programs for the cards only.
+    pub fn spark_programs(&self, prefill: Policy) -> RoutedPrograms {
+        RoutedPrograms { prefill, decode: self.decode.routed, c6_decode: false }
+    }
+
+    /// The capacities the Sparks' executions are chosen from.
+    pub fn spark_exports(&self) -> Result<Vec<u32>> {
+        self.spark_programs(Policy::Exact).capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE), 4096)
     }
 
     /// Coordinator whole-layer ownership map (`0..total_layers` -> rank in `0..rtx_ranks`).
@@ -1834,21 +1845,44 @@ pub fn spark_census_workspace_bound(
                 fitq_decode::NoInt8(format!("Spark slot class {} has no INT8 decode program", slots.class.name()))),
         }
     }
-    fitq_bank::spark_program_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, programs, |caps| {
-        // The paired A16 census has m80, not m64. INT8 decode uses the packed
-        // buffer recipe at its own capacities, including the EP-local expert count.
-        let split = caps.partition_point(|&cap| programs.a8_decode(cap));
-        let recipe = match routed {
-            Fitq2RoutedPrograms::Paired(_) => OfflineRecipe::SparkPair,
-            Fitq2RoutedPrograms::Slots(_) => OfflineRecipe::Slots { spark: true },
+    fitq_bank::spark_program_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, programs,
+        |caps| spark_program_manifests(routed, part, caps, programs))
+}
+
+/// The manifests of what a Spark runs at `caps`, without an installed SM121 layout.
+fn spark_program_manifests(routed: Fitq2RoutedPrograms, part: &Qwen4Fitq2RankPartition, caps: &[u32],
+    programs: RoutedPrograms) -> Result<Vec<Value>> {
+    // The paired A16 census has m80, not m64. INT8 decode uses the packed
+    // buffer recipe at its own capacities, including the EP-local expert count.
+    let split = caps.partition_point(|&cap| programs.a8_decode(cap));
+    let recipe = match routed {
+        Fitq2RoutedPrograms::Paired(_) => OfflineRecipe::SparkPair,
+        Fitq2RoutedPrograms::Slots(_) => OfflineRecipe::Slots { spark: true },
+    };
+    let mut manifests: Vec<_> = caps[..split].iter().map(|&cap|
+        offline_capacity_manifest(recipe, part.width, part.expert_count, cap, false)).collect();
+    if split < caps.len() {
+        manifests.extend(spark_offline_manifests(routed, part, &caps[split..], programs.prefill)?);
+    }
+    Ok(manifests)
+}
+
+/// Check the INT8 decode programs of one rank layout, and count those it lacks.
+fn check_int8_decode(layout: &RoutedLayout, dir: &Path, int8: &mut Int8Programs, order: &mut TileOrder) -> Result<()> {
+    for cap in fitq_decode::ROUTED_CAPACITIES {
+        let path = dir.join(RoutedPrograms::int8_decode_export(cap)).join("v41_exl3.json");
+        let bytes = match fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                int8.missing(format!("this build has no routed int8 decode program {}", path.display()));
+                continue;
+            }
+            read => read.with_context(|| path.display().to_string())?,
         };
-        let mut manifests: Vec<_> = caps[..split].iter().map(|&cap|
-            offline_capacity_manifest(recipe, part.width, part.expert_count, cap, false)).collect();
-        if split < caps.len() {
-            manifests.extend(spark_offline_manifests(routed, part, &caps[split..], programs.prefill)?);
-        }
-        Ok(manifests)
-    })
+        let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
+        order.record(layout.check_manifest(&value, &path, cap, SlotKernel::A8Decode)?, &path)?;
+        int8.found();
+    }
+    Ok(())
 }
 
 /// Verification and memory sizing use the same installed programs. Offline
@@ -2038,12 +2072,10 @@ impl Qwen4Fitq2MemoryTable {
             let spark_prefill = resolved_prefill
                 .spark_routed
                 .context("Spark topology missing resolved prefill policy")?;
-            let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
-                Exl3RowPolicy::for_geometry(geometry),
-            );
+            let programs = topology.spark_programs(spark_prefill);
             let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
                 "qwen4_moe",
-                &backend.exports(),
+                &topology.spark_exports()?,
                 Some(u32::try_from(topology.decode_rows)?),
                 u64::try_from(bound_rows)?,
                 u64::try_from(topology.prefill_waves)?,
@@ -2102,12 +2134,11 @@ impl Qwen4Fitq2MemoryTable {
 
                 let mut exec_owners = Vec::new();
                 executions.workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
-                    let caps = Exl3RowPolicy::for_geometry(geometry)
-                        .capacities(extent.capacity as usize)?;
+                    let caps = programs.capacities(Exl3RowPolicy::for_geometry(geometry), extent.capacity as usize)?;
                     let manifests = if let Some(dir) = &installed_dir {
-                        load_installed_manifests(dir, &caps, spark_prefill)?
+                        load_installed_manifests(dir, &caps, programs)?
                     } else {
-                        spark_offline_manifests(catalog.routed, &part, &caps, spark_prefill)?
+                        spark_program_manifests(catalog.routed, &part, &caps, programs)?
                     };
                     let scratch = exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum)
                         .map_err(|e| anyhow::anyhow!("Spark workspace layout: {e}"))?;
@@ -2463,7 +2494,7 @@ pub fn verify_program_bank_with_draft(
     )?;
 
     // 3. Verify RTX routed program bank when any layers are onboarded.
-    let mut int8 = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
+    let mut int8 = Int8Programs::default();
     let mut resolved_tile_order = TileOrder::default();
     let layout = |part: &Qwen4Fitq2RankPartition, spark| RoutedLayout {
         geometry: ExpertGeometry::QWEN4_MOE,
@@ -2483,24 +2514,66 @@ pub fn verify_program_bank_with_draft(
         );
         rtx_layout.check_bank(&rtx_dir, &capacities, resolved_prefill.rtx_routed, &mut resolved_tile_order)?;
         if topology.decode.routed == Policy::Int8 {
-            for cap in fitq_decode::ROUTED_CAPACITIES {
-                let path = rtx_dir.join(programs.export(cap)).join("v41_exl3.json");
-                let bytes = match fs::read(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        int8.missing(format!("this build has no routed int8 decode program {}", path.display()));
-                        continue;
-                    }
-                    read => read.with_context(|| path.display().to_string())?,
-                };
-                let value: Value = serde_json::from_slice(&bytes).with_context(|| path.display().to_string())?;
-                let order = rtx_layout.check_manifest(&value, &path, cap, SlotKernel::A8Decode)?;
-                resolved_tile_order.record(order, &path)?;
-                int8.found();
+            check_int8_decode(&rtx_layout, &rtx_dir, &mut int8, &mut resolved_tile_order)?;
+        }
+    }
+
+    // 4. Verify Spark routed program bank for every rank in 1, 2, 4, or 8 Sparks.
+    // On combined/test banks (any `tp{spark_ranks}-rank*` present beside `PROGRAMS.json`),
+    // verify EVERY active Spark rank fail-closed. On separated SM120-only coordinator builds
+    // (no local `tp{spark_ranks}-rank*` beside coordinator `PROGRAMS.json`), verify the
+    // coordinator's SM120 Option-C package and SM121 census coverage here, leaving per-rank
+    // SM121 artifact verification to each Spark worker's own `cuteafd serve-experts` startup.
+    let mut spark_layouts = Vec::new();
+    let mut spark_bank_verified_locally = false;
+    if topology.has_spark_layers() {
+        let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root, topology.spark_ranks)?;
+        let spark_prefill = resolved_prefill
+            .spark_routed
+            .context("Spark topology missing resolved prefill policy")?;
+        if local_spark_bank {
+            for rank in 0..topology.spark_ranks {
+                let part = topology.spark_partition(&catalog.geometry, rank)?;
+                let dir = pkg_root.join(&part.layout_name);
+                ensure!(
+                    dir.is_dir(),
+                    "missing Qwen4 MoE FITQ 2.0 Spark program bank layout {}",
+                    dir.display()
+                );
+                let spark_layout = layout(&part, true);
+                spark_layout.check_bank(&dir, &capacities, spark_prefill, &mut resolved_tile_order)?;
+                if topology.decode.routed == Policy::Int8 {
+                    check_int8_decode(&spark_layout, &dir, &mut int8, &mut resolved_tile_order)?;
+                }
+                spark_layouts.push(part.layout_name);
+            }
+            spark_bank_verified_locally = true;
+        } else {
+            if topology.onboard_layers == 0 {
+                ensure!(
+                    rtx_dir.is_dir(),
+                    "missing Qwen4 MoE FITQ 2.0 coordinator RTX layout {} (and no local SM121 Spark layouts in {})",
+                    rtx_dir.display(),
+                    pkg_root.display()
+                );
+                rtx_layout.check_bank(&rtx_dir, &capacities, Policy::Exact, &mut resolved_tile_order)
+                    .context("coordinator RTX layout")?;
+            }
+            for rank in 0..topology.spark_ranks {
+                let part = topology.spark_partition(&catalog.geometry, rank)?;
+                let _ = spark_offline_manifests(catalog.routed, &part, &capacities, spark_prefill)
+                .with_context(|| {
+                    format!(
+                        "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) lacks SM121 census coverage",
+                        part.layout_name
+                    )
+                })?;
+                spark_layouts.push(part.layout_name);
             }
         }
     }
 
-    // 4. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
+    // 5. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
     let core_charges = {
         ensure!(
             !catalog.core_codes_present.is_empty()
@@ -2555,57 +2628,6 @@ pub fn verify_program_bank_with_draft(
             }
         }
         rtx_layouts.push(rtx_part0.layout_name);
-    }
-
-    // 5. Verify Spark routed program bank for every rank in 1, 2, 4, or 8 Sparks.
-    // On combined/test banks (any `tp{spark_ranks}-rank*` present beside `PROGRAMS.json`),
-    // verify EVERY active Spark rank fail-closed. On separated SM120-only coordinator builds
-    // (no local `tp{spark_ranks}-rank*` beside coordinator `PROGRAMS.json`), verify the
-    // coordinator's SM120 Option-C package and SM121 census coverage here, leaving per-rank
-    // SM121 artifact verification to each Spark worker's own `cuteafd serve-experts` startup.
-    let mut spark_layouts = Vec::new();
-    let mut spark_bank_verified_locally = false;
-    if topology.has_spark_layers() {
-        let local_spark_bank = pkg_root_has_spark_layouts(&pkg_root, topology.spark_ranks)?;
-        let spark_prefill = resolved_prefill
-            .spark_routed
-            .context("Spark topology missing resolved prefill policy")?;
-        if local_spark_bank {
-            for rank in 0..topology.spark_ranks {
-                let part = topology.spark_partition(&catalog.geometry, rank)?;
-                let dir = pkg_root.join(&part.layout_name);
-                ensure!(
-                    dir.is_dir(),
-                    "missing Qwen4 MoE FITQ 2.0 Spark program bank layout {}",
-                    dir.display()
-                );
-                layout(&part, true).check_bank(&dir, &capacities, spark_prefill, &mut resolved_tile_order)?;
-                spark_layouts.push(part.layout_name);
-            }
-            spark_bank_verified_locally = true;
-        } else {
-            if topology.onboard_layers == 0 {
-                ensure!(
-                    rtx_dir.is_dir(),
-                    "missing Qwen4 MoE FITQ 2.0 coordinator RTX layout {} (and no local SM121 Spark layouts in {})",
-                    rtx_dir.display(),
-                    pkg_root.display()
-                );
-                rtx_layout.check_bank(&rtx_dir, &capacities, Policy::Exact, &mut resolved_tile_order)
-                    .context("coordinator RTX layout")?;
-            }
-            for rank in 0..topology.spark_ranks {
-                let part = topology.spark_partition(&catalog.geometry, rank)?;
-                let _ = spark_offline_manifests(catalog.routed, &part, &capacities, spark_prefill)
-                .with_context(|| {
-                    format!(
-                        "Qwen4 MoE FITQ 2.0 Spark rank {rank} ({}) lacks SM121 census coverage",
-                        part.layout_name
-                    )
-                })?;
-                spark_layouts.push(part.layout_name);
-            }
-        }
     }
 
     let tile_order = resolved_tile_order.get().context(
@@ -3481,7 +3503,7 @@ pub mod test_fixture {
     /// Install a complete synthetic `fq6` program bank whose routed package holds the `#1053`
     /// slot-class binaries of `class` (`exl3-qwen4moe-k<class menu>-fitq/`) at every capacity of
     /// the ladder, across `rtx-tp1`, `rtx-tp2` and `1, 2, 4, 8` Sparks: a complete slot bank, with both
-    /// 16-bit decodes and the opt-in INT8 decode on the coordinator, and both prefills everywhere.
+    /// 16-bit decodes on the coordinator, and the INT8 decode and both prefills everywhere.
     pub fn install_fitq2_slot_program_bank(
         root: &Path,
         class: SlotClass,
@@ -3769,24 +3791,7 @@ pub mod test_fixture {
         }
 
         // Install Spark layouts (`1, 2, 4, 8` Sparks).
-        let spark_specs: Vec<(String, usize, usize)> = vec![
-            ("tp1-rank0".into(), 512, 256),
-            ("tp2-rank0".into(), 256, 256),
-            ("tp2-rank1".into(), 256, 256),
-            ("tp4-rank0".into(), 128, 256),
-            ("tp4-rank1".into(), 128, 256),
-            ("tp4-rank2".into(), 128, 256),
-            ("tp4-rank3".into(), 128, 256),
-            ("tp8-rank0".into(), 128, 128),
-            ("tp8-rank1".into(), 128, 128),
-            ("tp8-rank2".into(), 128, 128),
-            ("tp8-rank3".into(), 128, 128),
-            ("tp8-rank4".into(), 128, 128),
-            ("tp8-rank5".into(), 128, 128),
-            ("tp8-rank6".into(), 128, 128),
-            ("tp8-rank7".into(), 128, 128),
-        ];
-        for (layout, width, experts) in spark_specs {
+        for (layout, width, experts) in spark_layouts() {
             install_layout_manifests(
                 &pkg_root.join(layout),
                 &caps,
@@ -3805,8 +3810,15 @@ pub mod test_fixture {
         Ok(manifest_path)
     }
 
+    /// Every Spark layout with its width and experts.
+    fn spark_layouts() -> impl Iterator<Item = (String, usize, usize)> {
+        FITQ2_SPARK_WORLDS.iter().flat_map(|&world| (0..world).map(move |rank|
+            (format!("tp{world}-rank{rank}"), 512 / world.min(4), if world == 8 { 128 } else { 256 })))
+    }
+
     /// Add what an export with `--fitq-a8-decode` adds to an installed bank: the dense INT8 decode core of every
-    /// projection but the head, their input step per input width, and the routed `m<capacity>-a8-decode` siblings of both RTX layouts.
+    /// projection but the head, their input step per input width, and the routed `m<capacity>-a8-decode` siblings of
+    /// every RTX and Spark layout.
     pub fn add_int8_decode_programs(manifest_path: &Path, pair: [usize; 2]) -> Result<()> {
         add_int8_decode_cores(manifest_path)?;
         add_int8_decode_experts(manifest_path, pair)
@@ -3896,17 +3908,19 @@ pub mod test_fixture {
 
     pub fn add_int8_decode_experts(manifest_path: &Path, pair: [usize; 2]) -> Result<()> {
         let package = package_root_beside(manifest_path, &package_name(&pair))?;
-        for (layout, width) in [("rtx-tp1", 512usize), ("rtx-tp2", 256)] {
-            let staged = package.join(layout).join("staged");
-            install_layout_manifests(&staged, &fitq_decode::ROUTED_CAPACITIES, [12, 0], None, width, 256,
-                Fitq2RoutedPrograms::Paired(pair), "fp32", false, false,
+        let cards = [("rtx-tp1", 512usize), ("rtx-tp2", 256)].map(|(layout, width)| (layout.to_owned(), width, 256, false));
+        for (layout, width, experts, spark) in cards.into_iter()
+            .chain(spark_layouts().map(|(layout, width, experts)| (layout, width, experts, true))) {
+            let staged = package.join(&layout).join("staged");
+            install_layout_manifests(&staged, &fitq_decode::ROUTED_CAPACITIES, [12, u64::from(spark)], spark.then_some(48),
+                width, experts, Fitq2RoutedPrograms::Paired(pair), if spark { "bf16" } else { "fp32" }, false, spark,
                 cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor)?;
             for cap in fitq_decode::ROUTED_CAPACITIES {
                 let mut doc: Value = serde_json::from_slice(&fs::read(staged.join(format!("m{cap}/v41_exl3.json")))?)?;
                 doc["activations"] = json!("a8");
                 doc["a8_decode"] = json!(true);
                 doc.as_object_mut().context("export manifest")?.remove("route_block");
-                let path = package.join(layout).join(format!("m{cap}-a8-decode"));
+                let path = package.join(&layout).join(format!("m{cap}-a8-decode"));
                 fs::create_dir_all(&path)?;
                 fs::write(path.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
             }
@@ -3943,8 +3957,8 @@ pub mod test_fixture {
             if ship_a8 && prefill {
                 variants.push((format!("m{cap}-a8"), cap, slots.then_some(SlotKernel::A8Prefill)));
             }
-            if slots && !is_spark && !prefill {
-                if cap <= C6_MAX_ROWS { variants.push((format!("m{cap}-c6"), cap, Some(SlotKernel::C6Decode))); }
+            if slots && !prefill {
+                if cap <= C6_MAX_ROWS && !is_spark { variants.push((format!("m{cap}-c6"), cap, Some(SlotKernel::C6Decode))); }
                 let int8 = cap.min(fitq_decode::MAX_ROWS);
                 if fitq_decode::ROUTED_CAPACITIES.contains(&int8) {
                     variants.push((format!("m{int8}-a8-decode"), int8, Some(SlotKernel::A8Decode)));
@@ -5319,10 +5333,72 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         }
         fs::remove_dir_all(package.join("m64-a8-decode"))?;
         partial("rtx:auto", "m64-a8-decode")?;
-        // Sparks have no routed INT8 decode.
+        // Experts on Sparks alone need nothing of the cards' routed programs.
         let sparks = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
-        assert!(sparks.clone().with_decode(&catalog, request("int8")?).unwrap_err().to_string().contains("Sparks"));
-        sparks.with_decode(&catalog, request("core:int8")?)?;
+        verify(&sparks.with_decode(&catalog, request("int8")?)?)?;
+        Ok(())
+    }
+
+    /// INT8 decode of experts on Sparks (#1377). A Spark that lacks one of its programs is refused by name, whatever
+    /// the cards have. Without the Sparks' layouts the plan charges what the installed ones record, and an exact launch
+    /// reads nothing of the INT8 programs.
+    #[test]
+    fn spark_int8_decode_checks_and_prices_every_rank() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let catalog = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(bank_dir.path(), QWEN4_FITQ2_3BPW_PAIR, true, true, 1, true)?;
+        let package = package_root_beside(&manifest, &catalog.package_name())?;
+        let topology = |sparks, onboard| Qwen4Fitq2Topology::new(1, sparks, onboard, 40, 2752, 3, 64, MountMode::DirectMount);
+        let resolve = |topology: &Qwen4Fitq2Topology, asked: &str| resolve_decode(&catalog, topology, &manifest,
+            asked.parse().map_err(anyhow::Error::msg)?, Request::Auto, SparkReplyFormat::Bf16, &[188], None);
+        let price = |topology: &Qwen4Fitq2Topology| Ok::<_, anyhow::Error>(Qwen4Fitq2MemoryTable::build(&catalog, topology, None,
+            Request::Auto, Some(&manifest), SparkReplyFormat::Bf16)?.spark_ranks);
+        let exact = [1, 2, 4, 8].map(|sparks| topology(sparks, 0).and_then(|t| Ok((resolve(&t, "exact")?.1, price(&t)?))).unwrap());
+        // No INT8 decode program anywhere: `auto` runs 16 bits and says what is missing.
+        let (decode, _, why) = resolve(&topology(2, 0)?, "auto")?;
+        assert_eq!(decode.decode, fitq_decode::Decode::EXACT);
+        assert!(why.is_some_and(|why| why.contains("tp2-rank1") && why.contains("m64-a8-decode")));
+
+        add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
+        for (sparks, (bank, ranks)) in [1, 2, 4, 8].into_iter().zip(&exact) {
+            for onboard in [0, 10] {
+                let (int8, _, why) = resolve(&topology(sparks, onboard)?, "auto")?;
+                assert_eq!((int8.decode, why), (fitq_decode::Decode::INT8, None), "{sparks} Sparks, {onboard} layers on the card");
+            }
+            let same = resolve(&topology(sparks, 0)?, "exact")?;
+            assert_eq!((&same.1, &price(&same.0)?), (bank, ranks), "{sparks} Sparks at 16 bits");
+            let (int8, _, _) = resolve(&topology(sparks, 0)?, "int8")?;
+            let priced = price(&int8)?;
+            for (int8, exact) in priced.iter().zip(ranks) {
+                assert_eq!(int8.weight_arena, exact.weight_arena);
+                assert_ne!(int8.owners[0].scratch_bytes, exact.owners[0].scratch_bytes, "m64 replaces m80");
+            }
+            // One rank without one program.
+            let export = package.join(format!("tp{sparks}-rank{}/m16-a8-decode", sparks - 1));
+            fs::rename(&export, export.with_extension("away"))?;
+            for asked in ["auto", "int8", "rtx:int8"] {
+                let error = format!("{:#}", resolve(&topology(sparks, 0)?, asked).err().context("partial build started")?);
+                assert!(error.contains("only some of the INT8 decode programs")
+                    && error.contains(&format!("tp{sparks}-rank{}/m16-a8-decode", sparks - 1)), "{asked}: {error}");
+            }
+            resolve(&topology(sparks, 0)?, "core:int8")?;
+            assert_eq!(resolve(&topology(sparks, 0)?, "exact")?.0.decode, fitq_decode::Decode::EXACT);
+            fs::rename(export.with_extension("away"), &export)?;
+            // A coordinator's build has no Spark layouts.
+            for rank in 0..sparks { fs::remove_dir_all(package.join(format!("tp{sparks}-rank{rank}")))?; }
+            let (remote, bank, _) = resolve(&topology(sparks, 0)?, "auto")?;
+            assert!(!bank.spark_bank_verified_locally && remote.decode == fitq_decode::Decode::INT8);
+            // The fixture's buffer sizes are no real export's; `spark_int8_decode_census_..` counts those.
+            let offline = price(&remote)?;
+            assert_eq!(offline.len(), sparks);
+            for (offline, installed) in offline.iter().zip(&priced) {
+                assert_eq!(offline.owners[0].label, "decode");
+                assert_eq!(offline.owners[0].capacity, installed.owners[0].capacity);
+                assert_eq!(offline.owners[0].io_bytes, installed.owners[0].io_bytes);
+            }
+        }
         Ok(())
     }
 
