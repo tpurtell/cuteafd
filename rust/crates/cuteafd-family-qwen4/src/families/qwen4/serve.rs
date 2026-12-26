@@ -488,6 +488,10 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         if self.block() { return super::dflash::restore(self.engine, placement, frontier, draft); }
         super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
     }
+    // Flash Next keeps the point in front of the answer by default; adding this one needs its own hardware run.
+    fn user_header(&self) -> Option<(&str, &str)> {
+        (self.engine.cfg.architecture == Qwen4Architecture::Moe).then_some(crate::shared::prefix::CHATML_USER)
+    }
     // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
     fn open_draft_at_points(&self) -> bool { !self.block() }
     fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }

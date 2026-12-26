@@ -4864,6 +4864,9 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
 
 @pytest.mark.parametrize("launch", [
     pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + extra, physical_gpus=(0,)), id="qwen4_moe"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
