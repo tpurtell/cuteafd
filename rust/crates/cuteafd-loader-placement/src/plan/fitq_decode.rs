@@ -64,18 +64,27 @@ impl Request {
 
     /// The one decision of plan and engine: `launch` checks a decode against everything this launch has (its shape,
     /// the checkpoint's codes and the installed programs) and returns what it found. The `auto` parts run int8 if it
-    /// accepts that, and 16 bits if it refuses with [`NoInt8`], which is then the reason. Any other error, such as a
+    /// accepts that. If it refuses with [`NoInt8`], which is then the reason, the experts go back to 16 bits, and the
+    /// core only if it can't run int8 without them either. Any other error, such as a
     /// package that can't be read, is returned as it is. What is asked by name is refused where it can't run.
     pub fn resolve<T>(self, launch: impl Fn(Decode) -> Result<T>) -> Result<(T, Option<String>)> {
         let (int8, exact) = (self.with_auto(Policy::Int8), self.with_auto(Policy::Exact));
         if int8 == exact { return Ok((launch(exact)?, None)); }
-        match launch(int8) {
-            Ok(found) => Ok((found, None)),
-            Err(error) => match error.downcast::<NoInt8>() {
-                Ok(NoInt8(why)) => Ok((launch(exact)?, Some(why))),
-                Err(error) => Err(error),
-            },
+        let NoInt8(mut why) = match launch(int8) {
+            Ok(found) => return Ok((found, None)),
+            Err(error) => error.downcast::<NoInt8>()?,
+        };
+        let core = Decode { routed: exact.routed, ..int8 };
+        if core != int8 && core != exact {
+            match launch(core) {
+                Ok(found) => return Ok((found, Some(why))),
+                Err(error) => {
+                    let NoInt8(core) = error.downcast::<NoInt8>()?;
+                    if !why.contains(&core) { why = format!("{why}; and for the dense core, {core}"); }
+                }
+            }
         }
+        Ok((launch(exact)?, Some(why)))
     }
 
     /// Striped dense-core row cap check for opt-in families (`auto` resolves to `exact`; Muse-Glimmer, GLM Flash and NemoChonk).
@@ -141,12 +150,11 @@ impl Decode {
         Ok(())
     }
 
-    /// The check of a launch's shape: decode lanes of `decode_rows`, and experts on Sparks (`spark_layers`).
-    pub fn check_shape(self, decode_rows: usize, spark_layers: bool) -> Result<()> {
-        if !self.int8() { return Ok(()); }
-        ensure!((1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!("DECODE_ROWS is {decode_rows} and the \
-            int8 decode kernels stop at {MAX_ROWS}")));
-        self.check_spark_layers(spark_layers)
+    /// The check of a launch whose decode lanes run as one INT8 launch each.
+    pub fn check_one_launch(self, decode_rows: usize) -> Result<()> {
+        ensure!(!self.int8() || (1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!("DECODE_ROWS is \
+            {decode_rows} and the int8 decode kernels stop at {MAX_ROWS}")));
+        Ok(())
     }
 
     /// The check of a family whose experts decode in INT8 on the cards only.
@@ -542,8 +550,10 @@ mod tests {
         };
         for (asked, core, routed, runs, why) in [
             ("auto", true, true, "int8", None),
-            ("auto", true, false, "exact", Some("no routed program")), // one part alone is no int8 decode
-            ("auto", false, true, "exact", Some("no core program")),
+            ("auto", true, false, "core:int8,rtx:exact", Some("no routed program")),
+            ("auto", false, true, "exact", Some("no core program")), // the experts alone are no default
+            ("core:int8,rtx:auto", true, false, "core:int8,rtx:exact", Some("no routed program")),
+            ("core:exact,rtx:auto", true, false, "exact", Some("no routed program")),
             ("exact", true, true, "exact", None),
             ("exact", false, false, "exact", None),
             ("int8", true, true, "int8", None),
@@ -564,6 +574,13 @@ mod tests {
             let error = asked.parse::<Request>().unwrap().resolve(launch(core, routed)).unwrap_err();
             assert!(error.is::<NoInt8>() && error.to_string().contains("set EXL3_DECODE=exact"), "{asked}: {error}");
         }
+        // Both parts refused for reasons of their own: both are named.
+        let (decode, why) = Request::AUTO.resolve(|decode| {
+            ensure!(decode.routed == Policy::Exact, NoInt8("fq5 experts".into()));
+            ensure!(decode.core == Policy::Exact, NoInt8("two sign records".into()));
+            Ok(decode)
+        }).unwrap();
+        assert_eq!((decode, why.as_deref()), (Decode::EXACT, Some("fq5 experts; and for the dense core, two sign records")));
         // A launch that can't start at all fails with its own error, not with one about int8.
         let error = Request::AUTO.resolve(|decode| -> Result<()> {
             ensure!(!decode.int8(), NoInt8("no program".into()));
@@ -606,10 +623,10 @@ mod tests {
             }
         }
         for decode in [INT8, CORE, ROUTED].map(|request| request.with_auto(Policy::Exact)) {
-            decode.check_shape(64, false).unwrap();
-            assert!(decode.check_shape(128, false).unwrap_err().to_string().contains("DECODE_ROWS is 128 and the int8 decode \
+            decode.check_one_launch(64).unwrap();
+            assert!(decode.check_one_launch(128).unwrap_err().to_string().contains("DECODE_ROWS is 128 and the int8 decode \
                 kernels stop at 64"));
-            assert_eq!(decode.check_shape(64, true).is_err(), decode.routed == Policy::Int8, "Spark experts");
+            assert_eq!(decode.check_spark_layers(true).is_err(), decode.routed == Policy::Int8, "Spark experts");
             for rows in [1, 64, 65, 128] { decode.check_routed_rows(rows).unwrap(); }
             let wide = decode.check_routed_rows(129);
             assert_eq!(wide.is_err(), decode.routed == Policy::Int8);
@@ -624,7 +641,7 @@ mod tests {
             }
             decode.check_tiers(&[10235, 4]).unwrap();
         }
-        Decode::EXACT.check_shape(128, true).unwrap();
+        Decode::EXACT.check_one_launch(128).unwrap();
         Decode::EXACT.check_tiers(&[4, 1035]).unwrap();
     }
 

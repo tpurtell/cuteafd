@@ -3493,6 +3493,7 @@ mod fitq2_service_tests {
             layout.spark_rank_bytes = vec![128 << 30; 8];
             layout.workspace_manifest = Some(manifest);
             layout.fitq_prefill = Request::Auto;
+            layout.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
             layout.native_mtp_layers = 0;
             let report = PlanInput::open_with_families(snapshot.path(), &FAMILIES)?.plan_spark_count(
                 &PlanOptions {
@@ -4325,6 +4326,95 @@ mod fitq2_service_tests {
                     let experts = Experts::open(&test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?,
                         &view, "hy4_flash")?;
                     assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Qwen4 FITQ 2.0 (#1377): plan and Spark take the same programs, tile order, bytes and layers from the same files,
+    /// on 1, 2, 4 and 8 Sparks, for a paired and a slot package, decoding in 16 bits and in INT8.
+    #[test]
+    fn qwen4_fitq2_sparks_and_coordinator_agree() -> Result<()> {
+        use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, SparkReplyFormat};
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2}, fitq2::slots::SlotClass};
+        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder,
+            plan::{fitq_decode::Decode, fitq_prefill::Request}};
+        use cuteafd_loader_plan::plan::{fitq_bank::package_root_beside, spark_executions::admit_family};
+        use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode;
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+            test_fixture::{add_int8_decode_experts, install_fitq2_program_bank, install_fitq2_slot_program_bank,
+                write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
+            verify_program_bank, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
+            QWEN4_FITQ2_3BPW_PAIR};
+
+        let geometry = ExpertGeometry::QWEN4_MOE;
+        for slots in [false, true] {
+            let (dir, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
+            let manifest = if slots {
+                write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+                    routed_codes: vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], ..Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25) })?;
+                install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?
+            } else {
+                write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+                let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, true, 1, true)?;
+                add_int8_decode_experts(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
+                manifest
+            };
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let catalog = Qwen4Fitq2Catalog::open(&view)?;
+            let package = package_root_beside(&manifest, &catalog.package_name())?;
+            for (world, routed) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
+                let at = format!("slots {slots}, {world} Sparks, {routed} decode");
+                let topology = Qwen4Fitq2Topology::new(1, world, 38, 40, 2752, 3, 64, MountMode::DirectMount)?
+                    .with_decode(&catalog, Decode { core: Policy::Exact, routed })?;
+                let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])
+                    .with_context(|| at.clone())?;
+                let table = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, Some(&manifest),
+                    SparkReplyFormat::Bf16)?;
+                let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
+                    bank.tile_order)?;
+                let programs = topology.spark_programs(bank.resolved_prefill.spark_routed.context("Spark prefill")?);
+                assert_eq!((programs.prefill, programs.decode, programs.c6_decode), (Policy::Int8, routed, false), "{at}");
+                let executions = admit_family("qwen4_moe", &topology.spark_exports()?, Some(64), 2752, 3)?;
+                assert_eq!(executions.decode[0].compiled_capacity, if routed == Policy::Int8 { 64 } else { 80 }, "{at}");
+                let model = ModelAdmission::for_clients(geometry,
+                    SparkEndpoint { ring_depth: None, capacity: 2752, ingress: SparkIngress::Bf16, partial_reply_bytes: None },
+                    cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, executions)?;
+                for rank in 0..world {
+                    let mut config = test_service_config(dir.path().to_path_buf(), kit.path().join("libcuteafd_native.so"),
+                        None, world, rank)?;
+                    config.capacity = 2752;
+                    let experts = Experts::open(&config, &view, "qwen4_moe")?;
+                    let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+                    let identity = WorkerIdentity::from_view_programs(&view, geometry,
+                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    let selection = WorkerSelection::new(identity, &[38, 39])?.with_model(model.clone())?
+                        .with_fitq_programs(programs)?;
+                    experts.admit_selection(&mut config, &selection)?;
+                    let exports = config.exl3_exports(cuteafd_loader_io::Exl3Codebook::FitqF32)?;
+                    assert_eq!(exports.programs(), programs, "{at}, rank {rank}");
+                    let directory = source.package_directory(&config)?;
+                    assert_eq!(directory, package.join(&table.spark_ranks[rank].partition.layout_name));
+                    assert_eq!(source.validate_package_and_tile_order(&config, &directory)?, bank.tile_order);
+                    let (staged, _) = source.plan_rank_staging(&config, bank.tile_order)?;
+                    assert_eq!(staged, staging.spark_routed[rank], "{at}, rank {rank}");
+                    let part = &table.spark_ranks[rank].partition;
+                    let quoted = crate::shared::placement::SparkAdmission::fitq2_workspace(&model, geometry, part.tp_world,
+                        part.ep_world, rank, &directory, programs, bank.tile_order, &[])?;
+                    let owners = &table.spark_ranks[rank].owners;
+                    assert_eq!(quoted, SparkWorkspaceBytes {
+                        device_bytes: owners.iter().map(|owner| owner.scratch_bytes + owner.io_bytes).sum(),
+                        pinned_bytes: owners.iter().map(|owner| owner.route_staging_bytes).sum(),
+                    }, "{at}, rank {rank}");
+                    // A Spark whose own build lacks a decode program refuses by its name.
+                    if routed == Policy::Int8 && rank + 1 == world {
+                        let (export, away) = (directory.join("m16-a8-decode"), directory.join("away"));
+                        std::fs::rename(&export, &away)?;
+                        let error = format!("{:#}", source.validate_package_and_tile_order(&config, &directory).unwrap_err());
+                        assert!(error.contains("m16-a8-decode"), "{at}, rank {rank}: {error}");
+                        std::fs::rename(&away, &export)?;
+                    }
                 }
             }
         }

@@ -28,7 +28,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     memory_layout::Category,
     remote_arena::EngramPlacementMode,
-    Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
+    ExpertGeometry, SparkReplyFormat,
 };
 use cuteafd_loader_io::formats::{
     exl3_contract::mtp,
@@ -46,7 +46,7 @@ use cuteafd_loader_placement::{
     },
     plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode},
 };
-use cuteafd_loader_plan::plan::{fitq_bank::package_root_beside, spark_executions::SparkBackend};
+use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
 use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
@@ -502,13 +502,8 @@ pub fn plan_fitq2_spark_admissions(
         .resolved_prefill
         .spark_routed
         .context("Qwen4 FITQ 2.0 Spark topology missing resolved prefill policy")?;
-    // with_decode currently rules out routed INT8 with Spark layers. Pass the
-    // resolved modes together to both workspace paths and the worker seal.
-    let spark_programs = fitq_decode::RoutedPrograms {
-        prefill: spark_prefill,
-        decode: topology.decode.routed,
-        c6_decode: false,
-    };
+    // Both workspace paths and the worker seal take the same programs.
+    let spark_programs = topology.spark_programs(spark_prefill);
     let part0 = topology.spark_partition(&catalog.geometry, 0)?;
     let ep_world = part0.ep_world;
     let tp_world = part0.tp_world;
@@ -519,9 +514,8 @@ pub fn plan_fitq2_spark_admissions(
     );
 
     let geometry = ExpertGeometry::QWEN4_MOE;
-    let backend = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(geometry));
     let model = super::admission::moe_exl3_spark_model(
-        backend,
+        &topology.spark_exports()?,
         topology.bound_rows(),
         topology.prefill_waves as u64,
         topology.decode_rows,
@@ -1795,8 +1789,11 @@ pub(super) mod tests {
             (1, &one, Some("int8"), Some("int8")),
             (1, &two, Some("exact"), Some("exact")),
             (1, &one, Some("rtx:int8"), Some("core:exact,rtx:int8")),
-            (1, &sparks, None, Some("exact")),
-            (1, &sparks, Some("int8"), None),
+            (1, &sparks, None, Some("int8")),
+            (1, &sparks, Some("int8"), Some("int8")),
+            (1, &sparks, Some("exact"), Some("exact")),
+            (0, &sparks, None, Some("exact")),
+            (0, &sparks, Some("int8"), None),
             (0, &one, None, Some("exact")),
             (0, &two, Some("exact"), Some("exact")),
             (0, &one, Some("int8"), None),
@@ -2113,6 +2110,7 @@ pub(super) mod tests {
             (1, 40, 2048, "exact"), (1, 8, 2048, "exact"), (2, 40, 4096, "exact"), (2, 8, 4096, "exact"),
             (1, 0, 2752, "exact"), (2, 0, 2752, "exact"),
             (1, 40, 2048, "int8"), (1, 40, 4096, "int8"), (2, 40, 4096, "int8"), (1, 40, 2048, "rtx:int8"),
+            (1, 8, 2048, "int8"), (2, 0, 2752, "int8"),
         ] {
             let sparks = if layers == 40 { 0 } else { 2 };
             let topology = Qwen4Fitq2Topology::new(
@@ -5263,9 +5261,10 @@ pub(super) mod tests {
 
         // 1 RTX + 2 Sparks, all layers remote: the rank plans bind slot layers, and the Spark
         // admission checks every program. A separated coordinator prices the workers offline.
-        let args = make_args(snap.path(), &manifest, &["--peers", &spark_peers(2)])?;
+        let args = make_args(snap.path(), &manifest, &["--peers", &spark_peers(2), "--exl3-decode", "rtx:int8"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
+        let topology = topology.with_decode(&catalog, args.fitq_decode.opt_in())?;
         let bank = verify_program_bank(&catalog, &topology, &manifest, args.fitq_prefill, SparkReplyFormat::Bf16,
             &[188])?;
         assert!(bank.spark_bank_verified_locally);
