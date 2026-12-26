@@ -78,17 +78,15 @@ fn admits(schema: &Value, root: &Value, value: &Value) -> bool {
 /// as it is: a grammar without any token would break the turn.
 pub(crate) fn narrowed(schema: &Value) -> Option<Value> {
     let Some(object) = schema.as_object() else { return Some(schema.clone()) };
+    let mut narrow = object.clone();
     let constant = object.get("const").map(std::slice::from_ref);
     if let Some(values) = constant.or_else(|| object.get("enum")?.as_array().map(Vec::as_slice)) {
-        let Ok(validator) = compile_schema(schema) else { return Some(schema.clone()) };
-        let admitted: Vec<_> = values.iter().filter(|value| validator.is_valid(value)).collect();
-        return match admitted.len() {
-            0 => None,
-            all if all == values.len() => Some(schema.clone()),
-            _ => Some(json!({"enum": admitted})),
-        };
+        if let Ok(validator) = compile_schema(schema) {
+            let admitted: Vec<_> = values.iter().filter(|value| validator.is_valid(value)).collect();
+            if admitted.is_empty() { return None; }
+            if admitted.len() < values.len() { narrow.insert("enum".into(), json!(admitted)); }
+        }
     }
-    let mut narrow = object.clone();
     for key in ["anyOf", "oneOf"] {
         let Some(branches) = narrow.get_mut(key).and_then(Value::as_array_mut) else { continue };
         *branches = branches.iter().filter_map(narrowed).collect();
@@ -112,7 +110,8 @@ mod tests {
 
     #[test]
     fn a_value_is_read_where_the_schema_admits_it() {
-        let root = json!({"$defs": {"note": {"anyOf": [{"type": "string"}, {"type": "null"}]}}});
+        let root = json!({"$defs": {"note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "thread": {"anyOf": [{"type": "string"}, {"type": "null"}, {"$ref": "#/$defs/thread"}]}}});
         let read = |text: &str, schema: Value, python| mixed_value(text, &schema, &root, python);
         let (optional, count) = (json!({"$ref": "#/$defs/note"}), json!({"type": ["string", "integer"]}));
         for (text, schema, python, value) in [
@@ -127,6 +126,8 @@ mod tests {
             ("{\"a\": 1}", &json!({"type": ["string", "object"]}), false, json!({"a": 1})),
             ("{\"a\":1}", &json!({"type": ["string", "object"]}), false, json!("{\"a\":1}")),
             ("[1, 2]", &json!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}), false, json!("[1, 2]")),
+            // A reference that leads back to itself.
+            ("null", &json!({"$ref": "#/$defs/thread"}), false, Value::Null),
             // A reference that leads nowhere.
             ("null", &json!({"anyOf": [{"type": "string"}, {"type": "null"}, {"$ref": "#/nowhere", "type": "integer"}]}), false, Value::Null),
         ] {
@@ -143,7 +144,10 @@ mod tests {
             (odd.clone(), Some(plain.clone())),
             (json!({"type": "array", "items": odd}), Some(json!({"type": "array", "items": plain}))),
             (json!({"properties": {"k": odd}, "$defs": {"d": odd}}), Some(json!({"properties": {"k": plain}, "$defs": {"d": plain}}))),
-            (json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), Some(json!({"enum": ["a"]}))),
+            (json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), Some(json!({"type": "string", "enum": ["a"], "maxLength": 1}))),
+            // What stands beside the list stays: the kind of the root, and definitions, which others refer to.
+            (json!({"type": "object", "properties": {"k": {"maxLength": 1}}, "enum": [{"k": "a"}, {"k": "long"}], "$defs": {"d": odd}}),
+                Some(json!({"type": "object", "properties": {"k": {"maxLength": 1}}, "enum": [{"k": "a"}], "$defs": {"d": plain}}))),
             (json!({"type": "string", "enum": ["a", "b"], "description": "x"}), Some(json!({"type": "string", "enum": ["a", "b"], "description": "x"}))),
             (json!({"oneOf": [{"anyOf": [nothing]}]}), None),
             (json!({"properties": {"k": nothing}}), Some(json!({"properties": {"k": nothing}}))),

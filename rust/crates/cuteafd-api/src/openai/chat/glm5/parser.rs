@@ -27,7 +27,6 @@
 //! `dialect/glm.rs` (Hugh Madden, MIT); the code here follows glmrt's filter.
 use deepseek_recipe::stream::OutputChunk;
 use deepseek_recipe_core::tools::ToolDefinition;
-use serde_json::Value;
 
 use crate::openai::chat::stream_args::{ArgStream, held_prefix, json_string_contents, name_is_readable};
 use crate::openai::schemas::{mixed_value, Declared};

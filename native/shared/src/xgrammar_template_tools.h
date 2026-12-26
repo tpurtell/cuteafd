@@ -51,7 +51,9 @@ class TemplateToolCallingConverter : public XMLToolCallingConverter {
   // parser reads them as those values, and Python's template would then write
   // `None` for `null`.
   std::set<std::string> reserved_;
-  void Reserve(const SchemaSpecPtr& option);
+  void Reserve(const SchemaSpecPtr& option, std::set<std::string>& seen);
+  // The options' rules, without a text option that has no text left.
+  std::string Union(const std::vector<SchemaSpecPtr>& options, const std::string& name);
   // Whether a parameter, not JSON inside its value, is being written.
   bool Outer() const { return GetKeyPattern() != kBasicString; }
   // Whether the arguments themselves, not a parameter, are being written.
@@ -67,7 +69,7 @@ std::string CloseEmptyAlternative(std::string body, const std::string& empty);
 
 // A string parameter written raw: `text`, the rule for any text without the
 // closing `marker`, or what a pattern or else the length (-1: no limit) leaves of it.
-// `reserved` texts are left out, unless the limit is too long to count exactly.
+// `reserved` texts are left out.
 std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
     const std::string& marker, EBNFScriptCreator& script, const std::set<std::string>& reserved = {});
 // Longer limits on a raw string's length are counted without a state for each.

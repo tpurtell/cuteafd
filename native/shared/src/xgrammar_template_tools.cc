@@ -118,9 +118,14 @@ std::string ExcludeFromStrings(std::string grammar, const std::vector<std::strin
   return grammar.replace(at, line - at, rule("") + added);
 }
 
+namespace {
+// No text is left for a string parameter.
+struct NoText : std::invalid_argument { using std::invalid_argument::invalid_argument; };
+}  // namespace
+
 std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
     const std::string& marker, EBNFScriptCreator& script, const std::set<std::string>& reserved) {
-  std::string body;
+  std::string body, longer;
   if (pattern) {
     body = RegexToEBNF(*pattern, false);
   } else {
@@ -132,10 +137,19 @@ std::string RawText(const std::optional<std::string>& pattern, int shortest, int
       // Too many states to count beside the marker. A '<' and the character
       // after it count as two, so half the limit always holds for them.
       const auto characters = Characters(marker);
-      const auto plain = count("[^" + characters[0] + "]", shortest, longest);
-      if (shortest > longest / 2) return plain;
-      return plain + " | " + count("([^" + characters[0] + "] | " + Literal(characters[0]) + " [^" + characters[0] + characters[1] + "])",
-          shortest, longest / 2);
+      auto within = [&](int least) {
+        const auto plain = count("[^" + characters[0] + "]", least, longest);
+        if (least > longest / 2) return plain;
+        return plain + " | " + count("([^" + characters[0] + "] | " + Literal(characters[0]) + " [^" + characters[0] + characters[1] + "])",
+            least, longest / 2);
+      };
+      int word = 0;
+      for (const auto& text : reserved) word = std::max(word, static_cast<int>(text.size()));
+      if (shortest > word || reserved.empty()) return within(shortest);
+      // Text longer than the reserved words is none of them. Up to twice their
+      // length it is counted exactly, for a '<' in it that counts as two.
+      longer = " | " + within(word + 1);
+      longest = 2 * word + 1;
     }
     body = count("[^]", shortest, longest);
   }
@@ -146,8 +160,8 @@ std::string RawText(const std::optional<std::string>& pattern, int shortest, int
     for (const auto& word : reserved) words.push_back(Literal(word));
     safe = V41Subtract(safe, V41RegularFSM(Grammar::FromEBNF("root ::= " + EBNFScriptCreator::Or(words))));
   }
-  if (V41Empty(safe)) throw std::invalid_argument("a string schema admits only text that contains " + marker);
-  return V41EmitFSM(safe, script);
+  if (V41Empty(safe)) throw NoText("a string schema admits only text that contains " + marker + " or stands for another value");
+  return V41EmitFSM(safe, script) + longer;
 }
 
 // The upstream format only selects a wrapper; this class writes its own.
@@ -237,28 +251,44 @@ std::string TemplateToolCallingConverter::GenerateEnum(const EnumSpec& spec, con
   for (const auto& value : spec.json_values) alternatives.push_back("(" + GenerateConst({value}, name) + ")");
   return EBNFScriptCreator::Or(alternatives);
 }
-void TemplateToolCallingConverter::Reserve(const SchemaSpecPtr& option) {
-  if (std::holds_alternative<NullSpec>(option->spec)) reserved_.insert("null");
-  if (std::holds_alternative<BooleanSpec>(option->spec)) reserved_.insert({"true", "false"});
-  if (auto value = std::get_if<ConstSpec>(&option->spec); value && !Parse(value->json_value).is<std::string>()) reserved_.insert(value->json_value);
-  if (auto values = std::get_if<EnumSpec>(&option->spec))
-    for (const auto& value : values->json_values) if (!Parse(value).is<std::string>()) reserved_.insert(value);
-  if (auto any = std::get_if<AnyOfSpec>(&option->spec)) for (const auto& inner : any->options) Reserve(inner);
-  if (auto types = std::get_if<TypeArraySpec>(&option->spec)) for (const auto& type : types->type_schemas) Reserve(type);
+void TemplateToolCallingConverter::Reserve(const SchemaSpecPtr& option, std::set<std::string>& seen) {
+  auto reserve = [&](const std::string& json) {
+    if (json == "null" || json == "true" || json == "false") reserved_.insert(json);
+  };
+  if (std::holds_alternative<NullSpec>(option->spec)) reserve("null");
+  if (std::holds_alternative<BooleanSpec>(option->spec)) { reserve("true"); reserve("false"); }
+  if (auto value = std::get_if<ConstSpec>(&option->spec)) reserve(value->json_value);
+  if (auto values = std::get_if<EnumSpec>(&option->spec)) for (const auto& value : values->json_values) reserve(value);
+  if (auto any = std::get_if<AnyOfSpec>(&option->spec)) for (const auto& inner : any->options) Reserve(inner, seen);
+  if (auto types = std::get_if<TypeArraySpec>(&option->spec)) for (const auto& type : types->type_schemas) Reserve(type, seen);
+  if (auto all = std::get_if<AllOfSpec>(&option->spec); all && all->schemas.size() == 1) Reserve(all->schemas[0], seen);
+  // A reference may lead back to itself.
+  if (auto ref = std::get_if<RefSpec>(&option->spec); ref && seen.insert(ref->uri).second) Reserve(resolver_(ref->uri, "template_ref"), seen);
+}
+std::string TemplateToolCallingConverter::Union(const std::vector<SchemaSpecPtr>& options, const std::string& name) {
+  const auto outside = reserved_;
+  std::set<std::string> seen;
+  if (Outer() && form_.python) for (const auto& option : options) Reserve(option, seen);
+  std::vector<std::string> alternatives;
+  std::optional<NoText> empty;
+  for (const auto& option : options) {
+    try {
+      alternatives.push_back(CreateRule(option, name + "_case_" + std::to_string(alternatives.size())));
+    } catch (const NoText& error) {
+      // Only a parameter's own text may go, not a parameter inside the arguments.
+      if (root_) throw;
+      empty = error;
+    }
+  }
+  reserved_ = outside;
+  if (alternatives.empty() && empty) throw *empty;
+  return EBNFScriptCreator::Or(alternatives);
 }
 std::string TemplateToolCallingConverter::GenerateAnyOf(const AnyOfSpec& spec, const std::string& name) {
-  const auto outside = reserved_;
-  if (Outer() && form_.python) for (const auto& option : spec.options) Reserve(option);
-  auto value = XMLToolCallingConverter::GenerateAnyOf(spec, name);
-  reserved_ = outside;
-  return value;
+  return Union(spec.options, name);
 }
 std::string TemplateToolCallingConverter::GenerateTypeArray(const TypeArraySpec& spec, const std::string& name) {
-  const auto outside = reserved_;
-  if (Outer() && form_.python) for (const auto& type : spec.type_schemas) Reserve(type);
-  auto value = XMLToolCallingConverter::GenerateTypeArray(spec, name);
-  reserved_ = outside;
-  return value;
+  return Union(spec.type_schemas, name);
 }
 std::string TemplateToolCallingConverter::GenerateRef(const RefSpec& spec, const std::string&) {
   // A reference reads differently as a parameter and inside JSON.
@@ -267,8 +297,12 @@ std::string TemplateToolCallingConverter::GenerateRef(const RefSpec& spec, const
   if (auto found = refs_.find(key); found != refs_.end()) return found->second;
   auto name = ebnf_script_creator_.AllocateRuleName("template_ref");
   refs_[key] = name;
-  auto body = GenerateFromSpec(resolver_(spec.uri, name), name);
-  ebnf_script_creator_.AddRuleWithAllocatedName(name, body);
+  try {
+    ebnf_script_creator_.AddRuleWithAllocatedName(name, GenerateFromSpec(resolver_(spec.uri, name), name));
+  } catch (const NoText&) {
+    refs_.erase(key);
+    throw;
+  }
   return name;
 }
 // A declared name as the template writes it. Only Kimi's template escapes names.
