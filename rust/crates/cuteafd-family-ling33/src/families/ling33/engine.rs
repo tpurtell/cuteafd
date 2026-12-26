@@ -106,9 +106,10 @@ impl<'a> Cache<'a> {
 /// What one GPU keeps of every sequence between steps, and of a step whose rows may still be rejected.
 pub struct States<'a> {
     pub layout: StateLayout,
-    recurrent: Allocation<'a>,
-    conv: Allocation<'a>,
-    tails: Allocation<'a>,
+    /// These three are what a sequence goes on from, shared with the prefix cache.
+    recurrent: Rc<Allocation<'a>>,
+    conv: Rc<Allocation<'a>>,
+    tails: Rc<Allocation<'a>>,
     replay: Allocation<'a>,
     index_replay: Allocation<'a>,
 }
@@ -116,8 +117,9 @@ pub struct States<'a> {
 impl<'a> States<'a> {
     fn new(device: Device<'a>, layout: StateLayout) -> Result<Self> {
         let owner = |bytes: usize, name| Allocation::new(device, bytes.max(16), Tag::kv(name));
-        Ok(Self { recurrent: owner(layout.kda_state_bytes()?, "ling33/kda-state")?, conv: owner(layout.kda_conv_bytes()?, "ling33/kda-conv")?,
-            tails: owner(layout.tails_bytes()?, "ling33/open-blocks")?, replay: owner(layout.kda_replay_bytes()?, "ling33/kda-replay")?,
+        let shared = |bytes: usize, name| owner(bytes, name).map(Rc::new);
+        Ok(Self { recurrent: shared(layout.kda_state_bytes()?, "ling33/kda-state")?, conv: shared(layout.kda_conv_bytes()?, "ling33/kda-conv")?,
+            tails: shared(layout.tails_bytes()?, "ling33/open-blocks")?, replay: owner(layout.kda_replay_bytes()?, "ling33/kda-replay")?,
             index_replay: owner(layout.index_replay_bytes()?, "ling33/index-replay")?, layout })
     }
 
@@ -142,8 +144,11 @@ impl<'a> States<'a> {
             Self::part(&self.conv, self.layout.conv_slot(layer, slot))]).collect()
     }
 
+    /// Recurrent states, convolution tails and open blocks of all sequences, as [`StateLayout`] places them.
+    pub fn saved(&self) -> [Rc<Allocation<'a>>; 3] { [self.recurrent.clone(), self.conv.clone(), self.tails.clone()] }
+
     fn owners(&self, gpu: usize) -> Vec<Owner> {
-        [("kda.state", &self.recurrent), ("kda.conv", &self.conv), ("csa.tails", &self.tails), ("kda.replay", &self.replay),
+        [("kda.state", &*self.recurrent), ("kda.conv", &*self.conv), ("csa.tails", &*self.tails), ("kda.replay", &self.replay),
             ("csa.replay", &self.index_replay)].map(|(name, owner)| Owner::device(format!("ling33.r{gpu}.{name}"), owner.raw_buffer())).into()
     }
 }

@@ -39,6 +39,8 @@ const CONTEXT: usize = 4096;
 /// Record pages.
 const PAGES: usize = 128;
 const SCRATCH: usize = 1 << 20;
+/// Prefix marks that the states are laid out for.
+pub(in crate::families::ling33) const MARKS: usize = 3;
 const RANK: Rank = rank(1, 0);
 
 const fn rank(gpus: usize, gpu: usize) -> Rank { Rank { gpus, gpu, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 } }
@@ -174,7 +176,7 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
     let cfg = package.cfg.clone();
     let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS })
         .collect::<Vec<_>>();
-    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, 0, DECODE)).collect::<Result<Vec<_>>>()?;
+    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, MARKS, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
     for entry in entries.iter_mut() {

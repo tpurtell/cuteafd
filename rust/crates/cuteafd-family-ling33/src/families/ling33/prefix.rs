@@ -2,12 +2,17 @@
 //! behind is more than its units: recurrent states, convolution tails and open blocks. Until a snapshot holds all of them
 //! (#1399) none is taken, and every request is computed in full.
 use super::{engine::Engine, owners::Owner, pools::{IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
-use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
+use crate::shared::{
+    memory::{device::{Allocation, Stream}, Tag},
+    prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader},
+};
 use anyhow::{ensure, Result};
 use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
+use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use std::{cell::RefCell, rc::Rc};
+use cuteafd_loader_ling33::families::ling33::cache::StateLayout;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 const NO_SNAPSHOTS: &str = "Ling-3.3-flash keeps no prefix snapshots yet (#1399)";
 
@@ -17,6 +22,98 @@ pub fn resolve(args: &PrefixArgs) -> Result<PrefixArgs> {
     ensure!(matches!(args.prefix_cache_entries, 0 | AUTO_ENTRIES),
         "--prefix-cache-entries {}: {NO_SNAPSHOTS}; leave it out or set it to 0", args.prefix_cache_entries);
     Ok(PrefixArgs { prefix_cache_entries: 0, ..args.clone() })
+}
+
+/// One GPU's part of every mark, and the states of the sequences that a mark is a copy of.
+struct Card<'a> {
+    /// The planner's: where a mark lies in the arena, and its parts in the mark.
+    layout: StateLayout,
+    /// Recurrent states, convolution tails and open blocks of all slots.
+    live: [Rc<Allocation<'a>>; 3],
+    /// `ling33.r{gpu}.marks`.
+    arena: Rc<Allocation<'a>>,
+    /// The engine's, which the copies are ordered against.
+    _stream: Rc<Stream<'a>>,
+}
+
+impl Card<'_> {
+    /// Every part of mark `mark` with its place in slot `slot`, in the order of the mark.
+    fn parts(&self, mark: usize, slot: usize) -> Result<Vec<(Buffer, Buffer)>> {
+        let layout = &self.layout;
+        // The layout would panic.
+        ensure!(mark < layout.marks && slot < layout.slots, "Ling-3.3 has no prefix mark {mark} or no slot {slot} on GPU {}", layout.gpu);
+        let [recurrent, conv, tails] = self.live.each_ref().map(|owner| owner.buffer);
+        let pair = |saved: Range<usize>, owner: Buffer, live: Range<usize>| -> Result<(Buffer, Buffer)> {
+            Ok((view(self.arena.buffer, saved.start, saved.len())?, view(owner, live.start, live.len())?))
+        };
+        let states = (0..layout.kda.layers).map(|layer| pair(layout.mark_kda_state(mark, layer), recurrent, layout.slot(layer, slot)));
+        let convs = (0..layout.kda.layers).map(|layer| pair(layout.mark_kda_conv(mark, layer), conv, layout.conv_slot(layer, slot)));
+        // A GPU counts the MLA layers it has.
+        let blocks = (0..layout.mla_layers).map(|local| pair(layout.mark_csa_tail(mark, local), tails, layout.tail(local, slot)));
+        states.chain(convs).chain(blocks).collect()
+    }
+}
+
+/// The marks of the prefix cache: what a sequence goes on from besides its units. Every GPU keeps its own part, the
+/// recurrent states and convolution tails of its heads and the open blocks of its MLA layers, and copies it on a stream of
+/// its own.
+pub struct Marks<'a> {
+    /// First, because its end waits for the copies, which use what the cards hold.
+    copies: PrefixCopies<'a>,
+    cards: Vec<Card<'a>>,
+}
+
+impl<'a> Marks<'a> {
+    /// An arena of `marks` marks on every GPU of `engine`, whose states the plan has laid out for as many.
+    pub fn new(engine: &Engine<'a>, marks: usize) -> Result<Self> {
+        ensure!(marks > 0, "Ling-3.3's prefix cache needs marks on the cards");
+        let cards = engine.gpus.iter().map(|gpu| {
+            let layout = gpu.states.layout.clone();
+            ensure!(layout.marks == marks, "Ling-3.3's states are planned for {} prefix marks on GPU {}, not {marks}", layout.marks, layout.gpu);
+            ensure!(layout.bms_open_mark_bytes()? == 0, "Ling-3.3's prefix marks hold no rows of an open BMS page yet");
+            let arena = Allocation::new(gpu.stream.device, layout.marks_bytes()?, Tag::prefix("ling33/marks"))?;
+            Ok(Card { layout, live: gpu.states.saved(), arena: Rc::new(arena), _stream: gpu.stream.clone() })
+        }).collect::<Result<Vec<_>>>()?;
+        let readers = engine.gpus.iter().map(|gpu| vec![Reader { device: gpu.stream.device.id, stream: gpu.stream.raw }]).collect();
+        Ok(Self { copies: PrefixCopies::new(engine.lead().stream.device.library, readers)?, cards })
+    }
+
+    pub fn slots(&self) -> usize { self.cards[0].layout.marks }
+
+    /// Bytes of one mark on all GPUs.
+    pub fn bytes(&self) -> Result<usize> { self.cards.iter().map(|card| card.layout.mark_bytes()).sum() }
+
+    /// The arenas under the plan's names.
+    pub fn owners(&self) -> Vec<Owner> {
+        self.cards.iter().map(|card| Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.raw_buffer())).collect()
+    }
+
+    /// Slot `slot`'s states, convolution tails and open blocks go into `mark`, behind the steps already queued.
+    pub fn capture(&self, mark: MarkSlot, slot: usize) -> Result<()> { self.copy(mark, slot, true) }
+
+    /// `mark` replaces all that slot `slot` has of an earlier sequence, before the next step reads it.
+    pub fn restore(&self, mark: MarkSlot, slot: usize) -> Result<()> { self.copy(mark, slot, false) }
+
+    fn copy(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+        let mut copies = Vec::new();
+        for (gpu, card) in self.cards.iter().enumerate() {
+            copies.extend(card.parts(mark.0 as usize, slot)?.into_iter().map(|(saved, live)| if capture { (gpu, saved, live) } else { (gpu, live, saved) }));
+        }
+        // SAFETY: views of allocations that `cards` holds until `copies` has ended; a mark and a slot never overlap.
+        unsafe { self.copies.copy_d2d(&copies) }
+    }
+
+    /// Waits for the copies queued so far.
+    pub fn drain(&self) -> Result<()> { self.copies.drain() }
+
+    /// What the host copy of `mark` is made of: one piece a GPU.
+    pub fn segments(&self, mark: MarkSlot) -> Result<Vec<DeviceRange>> {
+        self.cards.iter().map(|card| {
+            ensure!((mark.0 as usize) < card.layout.marks, "Ling-3.3 has no prefix mark {}", mark.0);
+            let place = card.layout.mark(mark.0 as usize);
+            Ok(range(view(card.arena.buffer, place.start, place.len())?))
+        }).collect()
+    }
 }
 
 /// The units of the requests, and nothing of any earlier one.
