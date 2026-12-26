@@ -46,6 +46,7 @@ class GlmExl3PackageTest(unittest.TestCase):
         # use Situ; Ergo uses ReLU^2; NemoChonk uses clamped_relu2;
         # treating them as default SiLU would change numerics.
         expected = {"kimik3": "situ", "step5": "silu_post_clamp",
+                    "ling33_clamp10": "silu_post_clamp",
                     "inkling2": "situ", "ernie55f": "situ", "ergo": "relu2",
                     "nemochonk_nano": "clamped_relu2", "nemochonk_flash": "clamped_relu2"}
         self.assertLessEqual(set(expected), set(tool.GEOMETRIES))
