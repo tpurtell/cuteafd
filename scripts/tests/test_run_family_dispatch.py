@@ -4867,6 +4867,9 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
     pytest.param(lambda path, extra: _family_launch_result(
         path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
         QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + extra, physical_gpus=(0,)), id="qwen4_moe"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
+        "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""

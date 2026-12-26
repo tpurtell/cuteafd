@@ -468,6 +468,7 @@ impl<'r, 'a> Backend<'a> for MuseBackend<'r, 'a> {
     }
     /// Every Muse message opens with `<|start|>` (turn boundaries for prefix marks).
     fn message_starts(&self) -> &[&str] { &[cuteafd_api::openai::chat::muse::START] }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::MUSE_USER) }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
