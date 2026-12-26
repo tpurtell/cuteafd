@@ -136,7 +136,7 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
-            let tower = tower_host_bytes(tower()?)?;
+            let tower = tower_host_bytes(tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
             let engine = receivers.charges.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
                 .map(|owner| owner.bytes).sum::<u64>();
             if tower > engine {

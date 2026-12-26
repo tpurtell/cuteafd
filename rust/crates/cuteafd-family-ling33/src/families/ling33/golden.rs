@@ -27,7 +27,7 @@ use crate::shared::{
     qwen::scheduler::{Backend as _, PrefillSeq, Verified},
     token_io::DeviceLogits,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, RefPagePool, SnapshotKind};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_ling33::families::ling33::{cache::{kda_ordinal, mla_bank, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES, PAGE_ROWS}, launch::Launch};
