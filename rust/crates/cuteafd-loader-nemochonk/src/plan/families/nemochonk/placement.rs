@@ -402,37 +402,26 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
-    let active_mtp_tiers = if opts.fitq_decode.int8() {
-        let is_fitq2 = fitq2::is_fitq2_checkpoint(input.checkpoint());
-        let (is_slot_package, mtp_tiers) = if is_fitq2 {
-            let view = input.checkpoint().view.as_ref().context(
-                "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
-            )?;
-            let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
-            let mtp_fitq2_active = mtp && catalog.mtp_routed_is_fitq2;
-            (
-                !catalog.routed.abi().is_paired()
-                    || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired()),
-                mtp_fitq2_active
-                    .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec()),
-            )
-        } else {
-            (false, None)
-        };
-        recipe::check_fitq2_decode(
-            opts.fitq_decode,
-            &input.checkpoint().snapshot,
-            &inv.routed_backend,
-            is_fitq2,
-            is_slot_package,
-            mtp_tiers.as_deref(),
-            inv.a8_block,
-            usize::try_from(decode_rows)?,
-            sparks,
+    let (decode, active_mtp_tiers) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
+        let view = input.checkpoint().view.as_ref().context(
+            "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
         )?;
-        mtp_tiers
+        let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
+        let decision = catalog.resolve_decode(
+            cfg, input, opts.fitq_decode, super::decode_manifest(Some(opts)),
+            gpus, sparks, usize::try_from(decode_rows)?, mtp,
+        )?;
+        let tiers = (mtp && catalog.mtp_routed_is_fitq2)
+            .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec());
+        let decode = decision.decode;
+        report.exl3_decode = Some(decision);
+        (decode, tiers)
     } else {
-        None
+        let decode = recipe::check_fitq2_decode(
+            opts.fitq_decode, &input.checkpoint().snapshot, &inv.routed_backend,
+            false, false, None, inv.a8_block, usize::try_from(decode_rows)?, sparks,
+        )?;
+        (decode, None)
     };
     let kv = opts.nemochonk_kv;
 
@@ -511,7 +500,7 @@ fn solve(
             decode_rows,
             shape.rows,
             shape.waves,
-            opts.fitq_decode.opt_in().routed,
+            decode.routed,
         )?;
         if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
             let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
@@ -524,7 +513,7 @@ fn solve(
                 sparks,
                 &executions,
                 opts.fitq_prefill,
-                opts.fitq_decode.opt_in(),
+                decode,
                 active_mtp_tiers.as_deref(),
                 inv.a8_block,
                 opts.workspace_manifest.as_deref(),
@@ -567,7 +556,7 @@ fn solve(
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: opts.fitq_prefill,
-        fitq_decode: opts.fitq_decode.opt_in(),
+        fitq_decode: decode,
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -702,7 +691,7 @@ fn solve(
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
-        fitq_decode: opts.fitq_decode.opt_in(),
+        fitq_decode: decode,
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
