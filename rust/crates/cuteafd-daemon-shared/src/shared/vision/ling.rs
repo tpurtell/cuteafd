@@ -122,16 +122,16 @@ fn run_grids(
 
 impl EncoderService {
     /// Unpadded RGB8 THWC, original frame count and H/W in 16px patches.
-    pub fn submit_ling_clip(
+    pub(super) fn submit_ling_clip(
         &self,
         rgb: Arc<Vec<u8>>,
         frames_hw: [usize; 3],
         lut: [f32; 768],
         output: Vec<u16>,
     ) -> Result<EncoderTicket> {
-        if !(1..=32).contains(&frames_hw[0]) {
+        if !(1..=512).contains(&frames_hw[0]) {
             return Err(VisionError::Unsupported(
-                "Ling V1 requires 1..=32 frames".into(),
+                "Ling clip exceeds the 512-frame encoder limit".into(),
             ));
         }
         self.submit_job(EncoderJob::LingClip(ClipJob {
@@ -143,7 +143,7 @@ impl EncoderService {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl EncoderService {
     /// Keep the real bounded queue, but let CPU tests deliver saved projections
     /// deterministically and observe queued cancellation without racing a thread.

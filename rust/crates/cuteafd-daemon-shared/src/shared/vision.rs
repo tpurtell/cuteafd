@@ -17,6 +17,7 @@ pub use read_transform::ReadTransform;
 pub mod mistral;
 mod qwen;
 mod ling;
+pub mod ling_media;
 pub mod local;
 pub mod still;
 pub mod remote;

@@ -1,5 +1,5 @@
-//! Private V1 file video qualification for Ling e3042e5f.
-use super::{DecodedClip, VideoSampling};
+//! Bailing V1 file video sampling and resize.
+use super::{DecodedClip, VideoPolicy, VideoSampling};
 use anyhow::{Context, Result, ensure};
 use cuteafd_api::openai::media::{MediaLimits, video::VideoReader};
 use cuteafd_loader_io::media::resize_video_cubic;
@@ -8,22 +8,27 @@ use std::time::Instant;
 /// Owned unpadded frames for StillProcessor::submit_video.
 pub struct SampledClip {
     sample: VideoSampling,
+    policy: VideoPolicy,
     rgb: std::sync::Arc<Vec<u8>>,
     hw: [usize; 2],
 }
 
 // v1_fetch_video uses the total pixel budget per temporal pair. Its
 // floating-point maximum and minimum one-cell rounding differ from stills.
-fn canvas([width, height]: [u32; 2], frames: usize) -> Result<[u32; 2]> {
+fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Result<[u32; 2]> {
     let w = f64::from(width);
     let h = f64::from(height);
     ensure!(
         w.max(h) / w.min(h) <= 200.0,
         "invalid Ling video aspect ratio"
     );
-    let min = 43_008.0;
-    // The 32-frame ceiling keeps this above int(min_pixels * 1.05).
-    let max = 4_718_592.0 / frames as f64 * 2.0;
+    let (min, total): (f64, f64) = match policy {
+        VideoPolicy::Flash32 => (43_008., 4_718_592.),
+        VideoPolicy::Flash33 => (131_072., 33_554_432.),
+    };
+    // v1_fetch_video uses the temporal budget with a 5% floor. The
+    // checkpoint's VIDEO_MAX_PIXELS is not applied by this code path.
+    let max = (total / frames as f64 * 2.).max((min * 1.05).trunc());
     let rounded = [w, h].map(|n| (n / 32.).round_ties_even().max(1.) * 32.);
     let pixels = rounded[0] * rounded[1];
     let shape = if pixels > max {
@@ -43,13 +48,23 @@ impl SampledClip {
     /// Use the stream's measured average FPS. Don't substitute a playback
     /// default, since it would change both sample indices and timestamps.
     pub fn decode(bytes: Vec<u8>, limits: &MediaLimits, deadline: Instant) -> Result<Self> {
+        Self::decode_for(VideoPolicy::Flash32, bytes, limits, deadline)
+    }
+
+    pub fn decode_for(
+        policy: VideoPolicy,
+        bytes: Vec<u8>,
+        limits: &MediaLimits,
+        deadline: Instant,
+    ) -> Result<Self> {
         let reader = VideoReader::open(bytes, limits, deadline)?;
-        let sample = VideoSampling::new(
+        let sample = VideoSampling::sample(
+            policy,
             reader.frames(),
             reader.fps().context("Ling video requires a frame rate")?,
         )?;
         let frames = sample.indices().len();
-        let [w, h] = canvas(reader.dimensions(), frames)?;
+        let [w, h] = canvas(policy, reader.dimensions(), frames)?;
         let extent = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(frames * 3))
@@ -66,6 +81,7 @@ impl SampledClip {
         })?;
         Ok(Self {
             sample,
+            policy,
             rgb: rgb.into(),
             hw: [h as usize, w as usize],
         })
@@ -79,6 +95,10 @@ impl SampledClip {
         template: &[u32],
         context: usize,
     ) -> Result<super::PendingClip> {
+        ensure!(
+            self.policy == processor.policy,
+            "Ling clip sampled for a different checkpoint"
+        );
         let frames_hw = self.clip()?.frames_hw;
         processor.submit_video(
             service,
@@ -100,6 +120,18 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{path::Path, process::Command, time::Duration};
+
+    #[test]
+    fn ling33_sequence_and_temporal_budget() -> Result<()> {
+        let p = VideoPolicy::Flash33;
+        let sample = VideoSampling::sample(p, 9000, 30.)?;
+        assert_eq!(sample.indices().len(), 512);
+        assert_eq!(sample.indices()[511], 8999);
+        assert_eq!(canvas(p, [1920, 1080], 512)?, [480, 256]);
+        assert_eq!(canvas(p, [320, 180], 512)?, [512, 288]);
+        assert_eq!(VideoSampling::new(9000, 30.)?.indices().len(), 32);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "dev-tier: FFmpeg 6.1.1 and pinned Transformers COCO photos"]
