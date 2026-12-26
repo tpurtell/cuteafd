@@ -4878,6 +4878,12 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
         path, {"model_type": "step5_vl", "text_config": {
             "model_type": "step5", "num_hidden_layers": 92, "moe_layer_list": list(range(3, 91))}}, "test/step5",
         "RTX_GPUS=1\nSPECULATOR=off\n" + extra), id="step5"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/inkling2/fixtures/config.json").read_text()), "test/inkling2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}}, "thinkingmachines/Inkling-2-Mini",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2_mini"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
