@@ -44,6 +44,7 @@ Live RTX PRO 6000 qualification command:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -51,6 +52,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import struct
 import subprocess
 import sys
@@ -652,17 +654,60 @@ def wait_for_health(base_url: str, timeout_s: float = 300.0) -> None:
     raise RuntimeError(f"server at {base_url} did not become healthy within {timeout_s} s")
 
 
-def verify_server_stopped(base_url: str, *, timeout_s: float = 5.0) -> None:
-    """Confirm no lingering server continues serving `/health` after `stop.sh` completes."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+def _is_connection_refused(exc: Any) -> bool:
+    """Return True ONLY when `exc` confirms an active TCP refusal (`ECONNREFUSED`)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, OSError) and exc.errno == errno.ECONNREFUSED:
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return _is_connection_refused(exc.reason)
+    return False
+
+
+def verify_server_stopped(
+    base_url: str,
+    *,
+    timeout_s: float = 5.0,
+    probe_fn: Callable[[str], int] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> None:
+    """Confirm no lingering listener remains on `/health` after `stop.sh` completes.
+
+    Treats any HTTP response (including `urllib.error.HTTPError` such as HTTP 503)
+    as ALIVE and timeouts or non-refused transport errors as INCONCLUSIVE; succeeds
+    ONLY on confirmed listener absence (`ConnectionRefusedError` / `ECONNREFUSED`).
+    """
+    def _default_probe(url: str) -> int:
+        with urllib.request.urlopen(url, timeout=1.0) as resp:
+            return int(resp.status)
+
+    probe = probe_fn or _default_probe
+    url = f"{base_url}/health"
+    deadline = monotonic_fn() + max(0.0, timeout_s)
+    last_state = "no probe completed"
+    while True:
         try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
-                _ = resp.status
-        except (urllib.error.URLError, OSError):
-            return
-        time.sleep(0.25)
-    raise RuntimeError(f"lingering server at {base_url} still responding to /health after stop.sh")
+            status = probe(url)
+            last_state = f"HTTP {status} (alive)"
+        except urllib.error.HTTPError as exc:
+            last_state = f"HTTP {exc.code} (alive)"
+        except (TimeoutError, socket.timeout) as exc:
+            last_state = f"timeout ({exc}) (inconclusive)"
+        except (urllib.error.URLError, OSError) as exc:
+            if _is_connection_refused(exc):
+                return
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            last_state = f"{type(exc).__name__}({reason!r}) (inconclusive)"
+        if monotonic_fn() >= deadline:
+            raise RuntimeError(
+                f"server at {base_url} not confirmed stopped after {timeout_s:.2f} s "
+                f"(last probe: {last_state})"
+            )
+        sleep_fn(0.25)
 
 
 def wait_for_slots_cold(
@@ -1314,6 +1359,80 @@ def run_self_test() -> int:
         assert verify_tts_roundtrip_parity(
             ok_probe, wav_24k, cyc_asr, static_by_seed[seed_idx], context_label=f"cycle {seed_idx}"
         ) == []
+
+    # 9. `verify_server_stopped` must treat HTTPError (503) as ALIVE and TimeoutError /
+    # non-refused errors as INCONCLUSIVE, succeeding ONLY on confirmed ECONNREFUSED.
+    def _run_stop_probe(outcomes: list[Any], *, timeout_s: float = 0.5) -> int:
+        clock = [0.0]
+        calls = [0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(dt: float) -> None:
+            clock[0] += dt
+
+        def fake_probe(_url: str) -> int:
+            idx = min(calls[0], len(outcomes) - 1)
+            calls[0] += 1
+            item = outcomes[idx]
+            if isinstance(item, BaseException):
+                raise item
+            return int(item)
+
+        verify_server_stopped(
+            "http://127.0.0.1:8089",
+            timeout_s=timeout_s,
+            probe_fn=fake_probe,
+            sleep_fn=fake_sleep,
+            monotonic_fn=fake_monotonic,
+        )
+        return calls[0]
+
+    # 9a. Persistent HTTP 503 (`HTTPError` subclasses `URLError`!) must NOT pass as stopped.
+    http_503 = urllib.error.HTTPError(
+        "http://127.0.0.1:8089/health", 503, "Service Unavailable", {}, None
+    )
+    try:
+        _run_stop_probe([http_503], timeout_s=0.5)
+        raise AssertionError("verify_server_stopped falsely accepted HTTP 503 as stopped")
+    except RuntimeError as exc:
+        assert "HTTP 503 (alive)" in str(exc), str(exc)
+
+    # 9b. Persistent TimeoutError (subclasses `OSError`!) and URLError(TimeoutError) must fail.
+    for timeout_exc in (
+        TimeoutError("timed out"),
+        urllib.error.URLError(TimeoutError("timed out")),
+        ConnectionResetError(errno.ECONNRESET, "reset by peer"),
+    ):
+        try:
+            _run_stop_probe([timeout_exc], timeout_s=0.5)
+            raise AssertionError(
+                f"verify_server_stopped falsely accepted {timeout_exc!r} as stopped"
+            )
+        except RuntimeError as exc:
+            assert "inconclusive" in str(exc), str(exc)
+
+    # 9c. Direct ConnectionRefusedError / URLError(ECONNREFUSED) / OSError(ECONNREFUSED) succeed.
+    assert _run_stop_probe([ConnectionRefusedError(errno.ECONNREFUSED, "refused")]) == 1
+    assert _run_stop_probe([
+        urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+    ]) == 1
+    assert _run_stop_probe([OSError(errno.ECONNREFUSED, "refused")]) == 1
+
+    # 9d. Transient 200 -> 503 -> TimeoutError -> URLError(TimeoutError) -> ConnectionRefusedError
+    # retries cleanly and returns ONLY on the confirmed refusal.
+    retries = _run_stop_probe(
+        [
+            200,
+            http_503,
+            TimeoutError("slow shutdown"),
+            urllib.error.URLError(TimeoutError("slow shutdown")),
+            urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
+        ],
+        timeout_s=2.0,
+    )
+    assert retries == 5, f"expected 5 probes before confirmed refusal, got {retries}"
 
     print("qualify_elastic_vmm_qwen4_audio.py --self-test PASSED")
     return 0

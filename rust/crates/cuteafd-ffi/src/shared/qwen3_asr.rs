@@ -548,9 +548,53 @@ pub struct NativeQwen3AsrAudio {
     ledger_fn: AudioLedgerFn,
     backings: super::media_backings::MediaBackings,
     external_backing: bool,
+    va_bound: bool,
     device: i32,
     max_samples: usize,
     _thread: PhantomData<Rc<()>>,
+}
+
+fn validate_asr_external_bind(
+    external_backing: bool,
+    va_bound: bool,
+) -> Result<(), Qwen3AsrError> {
+    if !external_backing {
+        return Err(Qwen3AsrError::InvalidInput(
+            "bind_external_va is only valid on external-backed elastic ASR owners",
+        ));
+    }
+    if va_bound {
+        return Err(Qwen3AsrError::InvalidInput(
+            "bind_external_va cannot rebind an already-bound elastic ASR owner",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asr_external_reinit(
+    external_backing: bool,
+    va_bound: bool,
+) -> Result<(), Qwen3AsrError> {
+    if !external_backing {
+        return Err(Qwen3AsrError::InvalidInput(
+            "reinit_external is only valid on external-backed elastic ASR owners",
+        ));
+    }
+    if !va_bound {
+        return Err(Qwen3AsrError::InvalidInput(
+            "reinit_external requires bind_external_va before wake staging",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asr_external_invalidate(external_backing: bool) -> Result<(), Qwen3AsrError> {
+    if !external_backing {
+        return Err(Qwen3AsrError::InvalidInput(
+            "invalidate_external is only valid on external-backed elastic ASR owners",
+        ));
+    }
+    Ok(())
 }
 
 impl NativeQwen3AsrAudio {
@@ -613,6 +657,7 @@ impl NativeQwen3AsrAudio {
                 ledger_fn,
                 backings: Default::default(),
                 external_backing: false,
+                va_bound: true,
                 device,
                 max_samples: spec.max_samples as usize,
                 _thread: PhantomData,
@@ -636,14 +681,6 @@ impl NativeQwen3AsrAudio {
         }
     }
 
-    /// Track 5 Elastic VMM: bind AuT encoder onto pre-reserved invariant external VAs
-    /// (`weights_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
-    /// ZERO GPU dereferences while `Cold`.
-    ///
-    /// # Safety
-    /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
-    /// addresses on `device` for the lifetime of this owner, and must be physically backed
-    /// (with weights uploaded and `reinit_external()` completed) before calling `encode_to_device`.
     /// Track 5 Elastic VMM Phase 1: create a cold external AuT owner that precomputes CPU
     /// constants, creates the stream, and pre-warms cuBLAS + `cufftSetAutoAllocation(0)` cuFFT
     /// plan BEFORE primary baseline sampling (`0 B` sidecar weight/workspace arenas).
@@ -679,6 +716,7 @@ impl NativeQwen3AsrAudio {
             ledger_fn,
             backings: Default::default(),
             external_backing: true,
+            va_bound: false,
             device,
             max_samples: spec.max_samples as usize,
             _thread: PhantomData,
@@ -698,6 +736,7 @@ impl NativeQwen3AsrAudio {
         workspace_va: *mut c_void,
         workspace_bytes: u64,
     ) -> Result<(), Qwen3AsrError> {
+        validate_asr_external_bind(self.external_backing, self.va_bound)?;
         let bind_fn = *self
             .library
             .get::<AudioBindExternalVaFn>(b"cuteafd_qwen3_asr_audio_bind_external_va\0")?;
@@ -707,9 +746,19 @@ impl NativeQwen3AsrAudio {
             weights_bytes,
             workspace_va,
             workspace_bytes,
-        ))
+        ))?;
+        self.va_bound = true;
+        Ok(())
     }
 
+    /// Track 5 Elastic VMM: bind AuT encoder onto pre-reserved invariant external VAs
+    /// (`weights_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
+    /// ZERO GPU dereferences while `Cold`.
+    ///
+    /// # Safety
+    /// `weights_va` and `workspace_va` must remain valid, 256-byte aligned CUDA virtual
+    /// addresses on `device` for the lifetime of this owner, and must be physically backed
+    /// (with weights uploaded and `reinit_external()` completed) before calling `encode_to_device`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,
@@ -751,6 +800,7 @@ impl NativeQwen3AsrAudio {
             ledger_fn,
             backings: Default::default(),
             external_backing: true,
+            va_bound: true,
             device,
             max_samples: spec.max_samples as usize,
             _thread: PhantomData,
@@ -770,6 +820,7 @@ impl NativeQwen3AsrAudio {
     }
 
     pub fn invalidate_external(&mut self) -> Result<(), Qwen3AsrError> {
+        validate_asr_external_invalidate(self.external_backing)?;
         // SAFETY: live external-backed owner.
         unsafe {
             let f = *self
@@ -780,7 +831,8 @@ impl NativeQwen3AsrAudio {
     }
 
     pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
-        // SAFETY: live external-backed owner with mapped slabs under LaunchGate(Waking).
+        validate_asr_external_reinit(self.external_backing, self.va_bound)?;
+        // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
         unsafe {
             let f = *self
                 .library
@@ -979,6 +1031,7 @@ pub struct NativeQwen3AsrDecoder {
     ledger_fn: DecLedgerFn,
     backings: DecoderBackings,
     external_backing: bool,
+    va_bound: bool,
     device: i32,
     pool_tokens: usize,
     _thread: PhantomData<Rc<()>>,
@@ -1067,6 +1120,7 @@ impl NativeQwen3AsrDecoder {
                 ledger_fn,
                 backings: DecoderBackings::default(),
                 external_backing: false,
+                va_bound: true,
                 device,
                 pool_tokens: spec.pool_tokens as usize,
                 _thread: PhantomData,
@@ -1111,14 +1165,6 @@ impl NativeQwen3AsrDecoder {
         }
     }
 
-    /// Track 5 Elastic VMM: bind Qwen3-ASR decoder onto pre-reserved invariant external VAs
-    /// (`weights_va`, `kv_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
-    /// ZERO GPU dereferences while `Cold`.
-    ///
-    /// # Safety
-    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device` for
-    /// the lifetime of this owner, and must be physically backed (with weights uploaded and
-    /// `reinit_external()` completed) before calling `prefill`, `prefill_chunk`, or `decode_one`.
     /// Track 5 Elastic VMM Phase 1: create a cold external decoder owner that creates stream/event
     /// and pre-warms the thread-local cuBLAS handle BEFORE primary baseline sampling (`0 B`
     /// sidecar weight/KV/workspace arenas).
@@ -1159,6 +1205,7 @@ impl NativeQwen3AsrDecoder {
             ledger_fn,
             backings: DecoderBackings::default(),
             external_backing: true,
+            va_bound: false,
             device,
             pool_tokens: spec.pool_tokens as usize,
             _thread: PhantomData,
@@ -1181,6 +1228,7 @@ impl NativeQwen3AsrDecoder {
         workspace_va: *mut c_void,
         workspace_bytes: u64,
     ) -> Result<(), Qwen3AsrError> {
+        validate_asr_external_bind(self.external_backing, self.va_bound)?;
         let bind_fn = *self
             .library
             .get::<DecBindExternalVaFn>(b"cuteafd_qwen3_asr_decoder_bind_external_va\0")?;
@@ -1192,9 +1240,19 @@ impl NativeQwen3AsrDecoder {
             kv_bytes,
             workspace_va,
             workspace_bytes,
-        ))
+        ))?;
+        self.va_bound = true;
+        Ok(())
     }
 
+    /// Track 5 Elastic VMM: bind Qwen3-ASR decoder onto pre-reserved invariant external VAs
+    /// (`weights_va`, `kv_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU allocations and
+    /// ZERO GPU dereferences while `Cold`.
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device` for
+    /// the lifetime of this owner, and must be physically backed (with weights uploaded and
+    /// `reinit_external()` completed) before calling `prefill`, `prefill_chunk`, or `decode_one`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn open_external(
         path: &Path,
@@ -1244,6 +1302,7 @@ impl NativeQwen3AsrDecoder {
             ledger_fn,
             backings: DecoderBackings::default(),
             external_backing: true,
+            va_bound: true,
             device,
             pool_tokens: spec.pool_tokens as usize,
             _thread: PhantomData,
@@ -1263,6 +1322,7 @@ impl NativeQwen3AsrDecoder {
     }
 
     pub fn invalidate_external(&mut self) -> Result<(), Qwen3AsrError> {
+        validate_asr_external_invalidate(self.external_backing)?;
         // SAFETY: live external-backed owner.
         unsafe {
             let f = *self
@@ -1273,7 +1333,8 @@ impl NativeQwen3AsrDecoder {
     }
 
     pub fn reinit_external(&mut self) -> Result<(), Qwen3AsrError> {
-        // SAFETY: live external-backed owner with mapped slabs under LaunchGate(Waking).
+        validate_asr_external_reinit(self.external_backing, self.va_bound)?;
+        // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
         unsafe {
             let f = *self
                 .library
@@ -1591,6 +1652,195 @@ mod tests {
                 + audio_ledger.fft_workspace
         );
         assert_eq!(audio_ledger.workspace_total % 256, 0);
+    }
+
+    #[test]
+    fn external_and_cold_asr_owners_reject_pre_bind_reinit_double_bind_and_static_external_ops() {
+        assert!(matches!(
+            validate_asr_external_bind(false, true),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_asr_external_reinit(false, true),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_asr_external_invalidate(false),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+
+        assert!(validate_asr_external_bind(true, false).is_ok());
+        assert!(matches!(
+            validate_asr_external_reinit(true, false),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(validate_asr_external_invalidate(true).is_ok());
+
+        assert!(matches!(
+            validate_asr_external_bind(true, true),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(validate_asr_external_reinit(true, true).is_ok());
+
+        unsafe extern "C" fn stub_encode(
+            _: *mut c_void,
+            _: *const f32,
+            _: u32,
+            _: *mut u16,
+            _: u64,
+            _: Option<AudioObserver>,
+            _: *mut c_void,
+        ) -> i32 {
+            panic!("encode FFI must not run in lifecycle guard test");
+        }
+        unsafe extern "C" fn stub_output_ptr(
+            _: *mut c_void,
+            _: *mut *const u16,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            panic!("output_ptr FFI must not run in lifecycle guard test");
+        }
+        unsafe extern "C" fn stub_audio_ledger(
+            _: *mut c_void,
+            _: *mut Qwen3AsrAudioLedger,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn stub_prefill(
+            _: *mut c_void,
+            _: *const u32,
+            _: u32,
+            _: u32,
+            _: *const u16,
+            _: u32,
+            _: *mut c_void,
+            _: *const i32,
+            _: u32,
+            _: *mut u32,
+            _: *mut f32,
+        ) -> i32 {
+            panic!("prefill FFI must not run in lifecycle guard test");
+        }
+        unsafe extern "C" fn stub_prefill_chunk(
+            _: *mut c_void,
+            _: *const u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: *const u16,
+            _: u32,
+            _: u32,
+            _: *mut c_void,
+            _: *const i32,
+            _: u32,
+            _: u32,
+            _: *mut u32,
+            _: *mut f32,
+        ) -> i32 {
+            panic!("prefill_chunk FFI must not run in lifecycle guard test");
+        }
+        unsafe extern "C" fn stub_decode_batch(
+            _: *mut c_void,
+            _: *const u32,
+            _: *const i32,
+            _: *const i32,
+            _: u32,
+            _: u32,
+            _: *mut u32,
+            _: *mut f32,
+        ) -> i32 {
+            panic!("decode_batch FFI must not run in lifecycle guard test");
+        }
+        unsafe extern "C" fn stub_dec_ledger(
+            _: *mut c_void,
+            _: *mut Qwen3AsrDecoderLedger,
+        ) -> i32 {
+            0
+        }
+
+        let make_audio = |external_backing: bool, va_bound: bool| NativeQwen3AsrAudio {
+            library: Arc::new(libloading::os::unix::Library::this().into()),
+            owner: std::ptr::null_mut(),
+            encode_fn: stub_encode,
+            output_ptr_fn: stub_output_ptr,
+            ledger_fn: stub_audio_ledger,
+            backings: Default::default(),
+            external_backing,
+            va_bound,
+            device: 0,
+            max_samples: QWEN3_ASR_MAX_SAMPLES as usize,
+            _thread: PhantomData,
+        };
+        let make_dec = |external_backing: bool, va_bound: bool| NativeQwen3AsrDecoder {
+            library: Arc::new(libloading::os::unix::Library::this().into()),
+            owner: std::ptr::null_mut(),
+            prefill_fn: stub_prefill,
+            prefill_chunk_fn: stub_prefill_chunk,
+            decode_batch_fn: stub_decode_batch,
+            ledger_fn: stub_dec_ledger,
+            backings: DecoderBackings::default(),
+            external_backing,
+            va_bound,
+            device: 0,
+            pool_tokens: 8192,
+            _thread: PhantomData,
+        };
+
+        let mut cold_audio = make_audio(true, false);
+        assert!(matches!(
+            cold_audio.reinit_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        let mut bound_audio = make_audio(true, true);
+        assert!(matches!(
+            unsafe {
+                bound_audio.bind_external_va(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        let mut static_audio = make_audio(false, true);
+        assert!(matches!(
+            static_audio.reinit_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            static_audio.invalidate_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+
+        let mut cold_dec = make_dec(true, false);
+        assert!(matches!(
+            cold_dec.reinit_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        let mut bound_dec = make_dec(true, true);
+        assert!(matches!(
+            unsafe {
+                bound_dec.bind_external_va(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        let mut static_dec = make_dec(false, true);
+        assert!(matches!(
+            static_dec.reinit_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            static_dec.invalidate_external(),
+            Err(Qwen3AsrError::InvalidInput(_))
+        ));
     }
 
     #[test]
