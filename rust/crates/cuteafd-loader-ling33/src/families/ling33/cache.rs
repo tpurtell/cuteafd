@@ -141,12 +141,12 @@ pub const fn index_pages(history_pages: usize) -> usize {
     history_pages.div_ceil(INDEX_RATIO)
 }
 
-/// Number of pool-wide CSA index pages needed across `sequences` concurrent sequences sharing
-/// `history_pages` MLA KV pages. Each sequence can hold one partially filled trailing index page
-/// (e.g., 64 sequences of 300 tokens use 320 KV pages and 128 index pages), so reserving
-/// `history_pages.div_ceil(4) + sequences` guarantees every admitted sequence fits (`#45725`).
-pub const fn pool_index_pages(history_pages: usize, sequences: usize) -> usize {
-    history_pages.div_ceil(INDEX_RATIO) + sequences
+/// Number of pool-wide CSA index pages covering `history_pages` MLA KV pages.
+/// With 256-token cache units (`INDEX_TOKENS_PER_PAGE`), unit `u` pairs record pages
+/// `4u..=4u+3` with index page `u`, so `history_pages.div_ceil(4)` is exact (`#45909`).
+/// The `_sequences` parameter is retained for signature stability.
+pub const fn pool_index_pages(history_pages: usize, _sequences: usize) -> usize {
+    index_pages(history_pages)
 }
 
 /// Maps a logical MLA KV page id (`kv_page`) to `(logical_index_page, first_pool_in_index_page)`.
@@ -276,6 +276,16 @@ impl CacheLayout {
     /// CSA index bytes added across all owned index banks by one index page (64 pools = 256 tokens = 4 KV pages).
     pub const fn index_page_stride(&self) -> usize {
         self.index_banks * self.index_page_bytes
+    }
+
+    /// Bytes on this card for one 256-token cache unit: 4 MLA KV record pages (`4u..=4u+3`)
+    /// plus 1 CSA index page (`u`) across every owned MLA layer (`881,920 B` on TP2 GPU 0,
+    /// `705,536 B` on TP2 GPU 1, `1,587,456 B` on 1 GPU with FP8 records).
+    pub fn unit_bytes(&self) -> Result<usize> {
+        self.page_stride()
+            .checked_mul(INDEX_RATIO)
+            .and_then(|kv| kv.checked_add(self.index_page_stride()))
+            .context("Ling-3.3-flash 256-token cache unit overflow")
     }
 
     /// Exact MLA KV allocation size on this card (including 1 padding page per owned bank).
@@ -479,20 +489,78 @@ impl StateLayout {
         )
     }
 
+    /// Layout and byte ranges of one retained prefix mark on this card.
+    pub fn mark_layout(&self) -> Result<MarkLayout> {
+        let kda_state_layer_bytes = self.kda.recurrent_layer_slot_bytes()?;
+        let kda_conv_layer_bytes = self.kda.conv_layer_slot_bytes()?;
+        let kda_state_bytes = self.kda.recurrent_slot_bytes()?;
+        let kda_conv_bytes = self.kda.conv_slot_bytes()?;
+        let kda_bytes = kda_state_bytes
+            .checked_add(kda_conv_bytes)
+            .context("Ling-3.3-flash KDA mark bytes overflow")?;
+        let csa_tail_bytes = product("CSA mark tails", &[self.mla_layers, CSA_TAIL_BYTES])?;
+        let bms_open_bytes = self.bms_open_mark_bytes()?;
+        let layout = MarkLayout {
+            kda_layers: self.kda.layers,
+            mla_layers: self.mla_layers,
+            kda_state_layer_bytes,
+            kda_conv_layer_bytes,
+            kda_state_bytes,
+            kda_conv_bytes,
+            kda_bytes,
+            csa_tail_bytes,
+            bms_open_bytes,
+        };
+        let _ = layout.bytes()?;
+        Ok(layout)
+    }
+
     /// Bytes of one retained prefix mark on this card:
     /// one slot's KDA state + KDA conv + owned MLA CSA tails (+ BMS open pages when BMS).
     pub fn mark_bytes(&self) -> Result<usize> {
-        let tails = product("CSA mark tails", &[self.mla_layers, CSA_TAIL_BYTES])?;
-        self.kda
-            .slot_bytes()?
-            .checked_add(tails)
-            .and_then(|n| n.checked_add(self.bms_open_mark_bytes().ok()?))
-            .context("Ling-3.3-flash prefix mark overflow")
+        self.mark_layout()?.bytes()
     }
 
     /// Total device-resident retained prefix mark bytes on this card (`marks * mark_bytes()`).
     pub fn marks_bytes(&self) -> Result<usize> {
         product("prefix marks", &[self.marks, self.mark_bytes()?])
+    }
+
+    /// Byte range of retained prefix mark `mark` (`0..self.marks`) in `ling33.r{gpu}.marks`.
+    pub fn mark(&self, mark: usize) -> Range<usize> {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark(mark)
+    }
+
+    /// Byte ranges of retained prefix mark `mark` (`0..self.marks`) and its four contiguous parts
+    /// in fixed order (`kda_state`, `kda_conv`, `csa_tails`, `bms_rows`) inside `ling33.r{gpu}.marks`.
+    pub fn mark_parts(&self, mark: usize) -> MarkRanges {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark_parts(mark)
+    }
+
+    /// Byte range of KDA layer `kda_layer` (`0..63`) recurrent state inside retained mark `mark`.
+    pub fn mark_kda_state(&self, mark: usize, kda_layer: usize) -> Range<usize> {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark_kda_state(mark, kda_layer)
+    }
+
+    /// Byte range of KDA layer `kda_layer` (`0..63`) convolution tail inside retained mark `mark`.
+    pub fn mark_kda_conv(&self, mark: usize, kda_layer: usize) -> Range<usize> {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark_kda_conv(mark, kda_layer)
+    }
+
+    /// Byte range of local MLA layer `local_mla_layer` CSA open tail inside retained mark `mark`.
+    pub fn mark_csa_tail(&self, mark: usize, local_mla_layer: usize) -> Range<usize> {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark_csa_tail(mark, local_mla_layer)
+    }
+
+    /// Byte range of local MLA layer `local_mla_layer` BMS open-page rows inside retained mark `mark`.
+    pub fn mark_bms_rows(&self, mark: usize, local_mla_layer: usize) -> Range<usize> {
+        assert!(mark < self.marks, "prefix mark {mark} >= {}", self.marks);
+        self.mark_layout().expect("checked").mark_bms_rows(mark, local_mla_layer)
     }
 
     /// Byte range of KDA layer `kda_layer` (`0..63`) in the `kda_state` allocation (`[layers, slots, ...]`).
@@ -560,9 +628,29 @@ impl StateLayout {
     }
 }
 
-/// Snapshot size of one retained prefix mark on one card.
+/// Contiguous byte ranges of one retained prefix mark and its four parts in fixed order:
+/// KDA recurrent states, KDA short-conv tails, CSA open tails, and BMS open-page rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkRanges {
+    pub total: Range<usize>,
+    pub kda_state: Range<usize>,
+    pub kda_conv: Range<usize>,
+    pub csa_tails: Range<usize>,
+    pub bms_rows: Range<usize>,
+}
+
+/// Snapshot layout of one retained prefix mark on one card, with its four parts packed
+/// contiguously in fixed order: KDA recurrent states, KDA short-conv tails, CSA open tails,
+/// and BMS open-page rows (`#45909`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkLayout {
+    pub kda_layers: usize,
+    pub mla_layers: usize,
+    pub kda_state_layer_bytes: usize,
+    pub kda_conv_layer_bytes: usize,
+    pub kda_state_bytes: usize,
+    pub kda_conv_bytes: usize,
+    /// Combined KDA recurrent + conv bytes (`kda_state_bytes + kda_conv_bytes`).
     pub kda_bytes: usize,
     pub csa_tail_bytes: usize,
     pub bms_open_bytes: usize,
@@ -576,20 +664,109 @@ impl MarkLayout {
         kv_cache: MlaKvLayout,
         kda_state: KdaState,
     ) -> Result<Self> {
-        let state = StateLayout::new(cfg, gpus, gpu, kv_cache, kda_state, 1, 1, DECODE_ROWS)?;
-        Ok(Self {
-            kda_bytes: state.kda.slot_bytes()?,
-            csa_tail_bytes: state.mla_layers * CSA_TAIL_BYTES,
-            bms_open_bytes: state.bms_open_mark_bytes()?,
-        })
+        StateLayout::new(cfg, gpus, gpu, kv_cache, kda_state, 1, 1, DECODE_ROWS)?.mark_layout()
     }
 
     pub fn bytes(&self) -> Result<usize> {
-        self.kda_bytes
-            .checked_add(self.csa_tail_bytes)
+        self.kda_state_bytes
+            .checked_add(self.kda_conv_bytes)
+            .and_then(|n| n.checked_add(self.csa_tail_bytes))
             .and_then(|n| n.checked_add(self.bms_open_bytes))
             .context("Ling-3.3-flash mark layout overflow")
     }
+
+    /// Byte ranges of one mark's four parts relative to `base` in fixed order:
+    /// KDA recurrent states, KDA short-conv tails, CSA open tails, BMS open-page rows.
+    pub fn ranges_at(&self, base: usize) -> MarkRanges {
+        let state_end = base + self.kda_state_bytes;
+        let conv_end = state_end + self.kda_conv_bytes;
+        let tails_end = conv_end + self.csa_tail_bytes;
+        let bms_end = tails_end + self.bms_open_bytes;
+        MarkRanges {
+            total: base..bms_end,
+            kda_state: base..state_end,
+            kda_conv: state_end..conv_end,
+            csa_tails: conv_end..tails_end,
+            bms_rows: tails_end..bms_end,
+        }
+    }
+
+    /// Byte ranges of one mark's four parts relative to `0` (`0..bytes()`).
+    pub fn parts(&self) -> MarkRanges {
+        self.ranges_at(0)
+    }
+
+    /// Byte range of mark `slot` inside a contiguous marks buffer.
+    pub fn mark(&self, slot: usize) -> Range<usize> {
+        let stride = self.bytes().expect("checked");
+        slot * stride..(slot + 1) * stride
+    }
+
+    /// Byte ranges of mark `slot` and its four parts inside a contiguous marks buffer.
+    pub fn mark_parts(&self, slot: usize) -> MarkRanges {
+        let stride = self.bytes().expect("checked");
+        self.ranges_at(slot * stride)
+    }
+
+    /// Byte range of KDA layer `kda_layer` (`0..self.kda_layers`) recurrent state inside mark `slot`.
+    pub fn mark_kda_state(&self, slot: usize, kda_layer: usize) -> Range<usize> {
+        assert!(kda_layer < self.kda_layers, "no KDA layer ordinal {kda_layer}");
+        let start = self.mark_parts(slot).kda_state.start + kda_layer * self.kda_state_layer_bytes;
+        start..start + self.kda_state_layer_bytes
+    }
+
+    /// Byte range of KDA layer `kda_layer` (`0..self.kda_layers`) short-conv tail inside mark `slot`.
+    pub fn mark_kda_conv(&self, slot: usize, kda_layer: usize) -> Range<usize> {
+        assert!(kda_layer < self.kda_layers, "no KDA layer ordinal {kda_layer}");
+        let start = self.mark_parts(slot).kda_conv.start + kda_layer * self.kda_conv_layer_bytes;
+        start..start + self.kda_conv_layer_bytes
+    }
+
+    /// Byte range of local MLA layer `local_mla_layer` CSA open tail inside mark `slot`.
+    pub fn mark_csa_tail(&self, slot: usize, local_mla_layer: usize) -> Range<usize> {
+        assert!(local_mla_layer < self.mla_layers, "no local MLA layer {local_mla_layer}");
+        let start = self.mark_parts(slot).csa_tails.start + local_mla_layer * CSA_TAIL_BYTES;
+        start..start + CSA_TAIL_BYTES
+    }
+
+    /// Byte range of local MLA layer `local_mla_layer` BMS open-page rows inside mark `slot`.
+    pub fn mark_bms_rows(&self, slot: usize, local_mla_layer: usize) -> Range<usize> {
+        assert!(local_mla_layer < self.mla_layers, "no local MLA layer {local_mla_layer}");
+        let per_layer = if self.mla_layers == 0 { 0 } else { self.bms_open_bytes / self.mla_layers };
+        let start = self.mark_parts(slot).bms_rows.start + local_mla_layer * per_layer;
+        start..start + per_layer
+    }
+}
+
+/// Host prefix cache geometry shared by offline admission and live prefix retention (`T8b`):
+/// - `unit_rows = 256` (`INDEX_TOKENS_PER_PAGE`: 4 MLA record pages `4u..=4u+3` + 1 CSA index page `u`)
+/// - `page_bytes = sum_gpu CacheLayout::unit_bytes()` (`1,587,456 B` across all 9 MLA layers with FP8 records)
+/// - `mark_bytes = sum_gpu MarkLayout::bytes()` (`273,546,000 B` FP32 KDA / `141,425,424 B` BF16 KDA, non-BMS)
+pub fn host_cache_geometry(
+    cfg: &Ling33Config,
+    gpus: usize,
+    kv_cache: MlaKvLayout,
+    kda_state: KdaState,
+) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+    let mut unit_bytes = 0u64;
+    let mut mark_bytes = 0u64;
+    for gpu in 0..gpus {
+        let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, INDEX_RATIO, 1)?;
+        unit_bytes = unit_bytes
+            .checked_add(cache.unit_bytes()? as u64)
+            .context("Ling-3.3-flash host prefix unit bytes overflow")?;
+        let mark = MarkLayout::new(cfg, gpus, gpu, kv_cache, kda_state)?.bytes()? as u64;
+        mark_bytes = mark_bytes
+            .checked_add(mark)
+            .context("Ling-3.3-flash host prefix mark bytes overflow")?;
+    }
+    Ok(cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: INDEX_TOKENS_PER_PAGE as u64,
+        page_bytes: unit_bytes,
+        mark_bytes,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    })
 }
 
 /// Total per-rank cache geometry reported by `FamilyModel::cache_geometry`.

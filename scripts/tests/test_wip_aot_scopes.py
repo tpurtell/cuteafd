@@ -1737,10 +1737,12 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     base_names = [
         "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
         "ling33_index_expand", "ling33_index_expand_live",
-        "ling33_index_producer_c_m4096", "ling33_index_producer_c_m64_live",
-        "ling33_index_topk_decode_m64_live", "ling33_index_topk_prefill_m4096",
-        "ling33_kda_commit_c_m64", "ling33_kda_core_m4096", "ling33_kda_core_m64_live",
-        "ling332_kda_commit_c_m64", "ling332_kda_core_m4096", "ling332_kda_core_m64_live",
+        "ling33_index_producer_c_m4096", "ling33_index_producer_c_m64_live", "ling33_index_producer_c_m128_live",
+        "ling33_index_topk_decode_m64_live", "ling33_index_topk_decode_m128_live", "ling33_index_topk_prefill_m4096",
+        "ling33_kda_commit_c_m64", "ling33_kda_commit_c_m128", "ling33_kda_core_m4096",
+        "ling33_kda_core_m64_live", "ling33_kda_core_m128_live",
+        "ling332_kda_commit_c_m64", "ling332_kda_commit_c_m128", "ling332_kda_core_m4096",
+        "ling332_kda_core_m64_live", "ling332_kda_core_m128_live",
         "ling33_mla_gate_uv_bf16_h64_decode_live", "ling33_mla_gate_uv_bf16_h64_prefill",
         "ling33_mla_q_absorb_bf16_h64_decode_live", "ling33_mla_q_absorb_bf16_h64_prefill",
         "ling33_mla_rank_norm_pack_fp8", "ling33_mla_rank_norm_pack_fp8_live",
@@ -1757,14 +1759,15 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
         "ling32_swiglu_split_i640", "ling32_swiglu_split_i640_live",
     ]
     programs = [{"family": "ling33", "name": n} for n in base_names]
-    programs.append({
-        "family": "ling33",
-        "name": "ling33_sparse_mla_decode_h64_fp8_m64_live",
-        "card_plans": [
-            {"sm_count": 170, "label": "ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"},
-            {"sm_count": 188, "label": "ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"},
-        ],
-    })
+    for cap in (64, 128):
+        programs.append({
+            "family": "ling33",
+            "name": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live",
+            "card_plans": [
+                {"sm_count": 170, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm170"},
+                {"sm_count": 188, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm188"},
+            ],
+        })
     programs.append({
         "family": "dense_trellis_k6",
         "name": "dense_trellis_k6_trellis_k4096_n8192_a8_decode",
@@ -1777,51 +1780,34 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     path.write_text(json.dumps(manifest), encoding="utf-8")
     wip.check_programs("ling33", path)
 
+    # Sealing via check_programs refuses builds missing m128 KDA/CSA/Sparse-MLA programs (#4984).
+    for missing in (
+        "ling33_kda_core_m128_live",
+        "ling33_kda_commit_c_m128",
+        "ling332_kda_core_m128_live",
+        "ling33_sparse_mla_decode_h64_fp8_m128_live",
+    ):
+        trimmed = {"programs": [p for p in programs if p["name"] != missing]}
+        assert not wip.ling33_manifest_ok(trimmed), missing
+        path.write_text(json.dumps(trimmed), encoding="utf-8")
+        with pytest.raises(ValueError, match="cannot seal coordinator slot for ling33"):
+            wip.check_programs("ling33", path)
+
     # Explicit _sm170 + _sm188 entries also pass; dropping _sm188 fails closed.
-    explicit = [p for p in programs if p["name"] != "ling33_sparse_mla_decode_h64_fp8_m64_live"]
-    for sm in (170, 188):
-        explicit.append({
-            "family": "ling33",
-            "name": f"ling33_sparse_mla_decode_h64_fp8_m64_live_sm{sm}",
-            "base_program": "ling33_sparse_mla_decode_h64_fp8_m64_live",
-            "card_sm_count": sm,
-        })
+    explicit = [
+        p for p in programs
+        if p["name"] not in ("ling33_sparse_mla_decode_h64_fp8_m64_live", "ling33_sparse_mla_decode_h64_fp8_m128_live")
+    ]
+    for cap in (64, 128):
+        for sm in (170, 188):
+            explicit.append({
+                "family": "ling33",
+                "name": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm{sm}",
+                "base_program": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live",
+                "card_sm_count": sm,
+            })
     assert wip.ling33_manifest_ok({"programs": explicit})
     assert not wip.ling33_manifest_ok({"programs": [p for p in explicit if not p["name"].endswith("_sm188")]})
-
-    # decode_rows=128 requires m128 KDA/CSA/Sparse-MLA programs (without m128 INT8 dense decode).
-    assert not wip.ling33_manifest_ok(manifest, decode_rows=128)
-    m128_programs = [
-        *programs,
-        *[
-            {"family": "ling33", "name": n}
-            for n in (
-                "ling33_index_producer_c_m128_live",
-                "ling33_index_topk_decode_m128_live",
-                "ling33_kda_commit_c_m128",
-                "ling33_kda_core_m128_live",
-                "ling332_kda_commit_c_m128",
-                "ling332_kda_core_m128_live",
-            )
-        ],
-        {
-            "family": "ling33",
-            "name": "ling33_sparse_mla_decode_h64_fp8_m128_live",
-            "card_plans": [
-                {"sm_count": 170, "label": "ling33_sparse_mla_decode_h64_fp8_m128_live_sm170"},
-                {"sm_count": 188, "label": "ling33_sparse_mla_decode_h64_fp8_m128_live_sm188"},
-            ],
-        },
-    ]
-    assert wip.ling33_manifest_ok({"programs": m128_programs}, decode_rows=128)
-    assert not wip.ling33_manifest_ok(
-        {"programs": [p for p in m128_programs if p["name"] != "ling33_kda_core_m128_live"]},
-        decode_rows=128,
-    )
-    assert not wip.ling33_manifest_ok(
-        {"programs": [p for p in m128_programs if p["name"] != "ling33_kda_commit_c_m128"]},
-        decode_rows=128,
-    )
 
     # Forbidden m128 INT8 dense decode entry fails closed.
     bad_m128 = [*programs, {
