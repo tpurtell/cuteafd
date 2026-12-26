@@ -923,6 +923,7 @@ async fn idle_preserves_deadline_for_silence_and_drains_buffer() {
     let mut c = Connection {
         gateway,
         session,
+        session_id: "sess".into(),
         config,
         beta: false,
         transcription: false,
@@ -1106,6 +1107,7 @@ async fn session_update_rearms_changed_idle_timeout() {
     let mut c = Connection {
         gateway,
         session,
+        session_id: "sess".into(),
         config: protocol::defaults("served-model", false, false),
         beta: false,
         transcription: false,
@@ -4353,6 +4355,7 @@ async fn server_vad_drain_gates_implicit_response_and_rearms_idle_timer() {
     let mut conn = Connection {
         gateway,
         session,
+        session_id: "sess_idle_drain".into(),
         config: cfg,
         beta: false,
         transcription: false,
@@ -4406,6 +4409,7 @@ async fn server_vad_drain_gates_implicit_response_and_rearms_idle_timer() {
     let mut conn_defer = Connection {
         gateway: gw_defer,
         session: sess_defer,
+        session_id: "sess_defer_replay".into(),
         config: cfg_defer,
         beta: false,
         transcription: false,

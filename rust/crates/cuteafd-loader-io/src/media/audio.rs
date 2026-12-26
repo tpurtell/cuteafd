@@ -13,6 +13,9 @@ pub const MAX_CLIPS: usize = 4;
 pub const ASR_SAMPLE_RATE: u32 = 16_000;
 pub const ASR_MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * ASR_SAMPLE_RATE as usize;
 pub const ASR_MIN_CLIP_SAMPLES: usize = 160;
+/// Upstream `QwenLM/Qwen3-ASR` minimum input duration (0.5 s @ 16 kHz = 8,000 samples);
+/// valid clips shorter than this are right-padded with silence before feature extraction.
+pub const ASR_MIN_PADDED_SAMPLES: usize = ASR_SAMPLE_RATE as usize / 2;
 pub const ASR_MAX_ENCODED_BYTES: usize = 32 << 20;
 const FFT: usize = 960;
 const HOP: usize = 240;
@@ -320,6 +323,15 @@ pub fn decode_asr_16k(
     }
     float_range_normalize_in_place(&mut pcm);
     Ok(pcm)
+}
+
+/// Right-pad valid short 16 kHz ASR clips (`< 0.5 s` = `8,000` samples) with
+/// trailing zeros to [`ASR_MIN_PADDED_SAMPLES`], matching upstream `QwenLM/Qwen3-ASR`
+/// inference (`MIN_ASR_INPUT_SECONDS = 0.5`). Clips `>= 8,000` samples are unchanged.
+pub fn pad_asr_16k_min_duration(pcm: &mut Vec<f32>) {
+    if pcm.len() < ASR_MIN_PADDED_SAMPLES {
+        pcm.resize(ASR_MIN_PADDED_SAMPLES, 0.0);
+    }
 }
 
 /// Official Qwen3-ASR `float_range_normalize`: conservatively rescale only if
@@ -1059,5 +1071,25 @@ mod patch_geometry_tests {
             resample_mono_to_rate(&vec![0.0f32; ASR_MAX_CLIP_SAMPLES + 1], 16_000, 1, 16_000),
             Err(AudioError::TooLong)
         ));
+    }
+
+    #[test]
+    fn pad_asr_16k_min_duration_pads_short_clips_to_half_second() {
+        // 10 ms (160 samples) and 200 ms (3,200 samples) pad with trailing zeros to 8,000.
+        for orig_len in [ASR_MIN_CLIP_SAMPLES, 3_200usize, ASR_MIN_PADDED_SAMPLES - 1] {
+            let mut pcm: Vec<f32> = (0..orig_len).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let prefix = pcm.clone();
+            pad_asr_16k_min_duration(&mut pcm);
+            assert_eq!(pcm.len(), ASR_MIN_PADDED_SAMPLES, "orig_len={orig_len}");
+            assert_eq!(&pcm[..orig_len], prefix.as_slice());
+            assert!(pcm[orig_len..].iter().all(|&v| v == 0.0));
+        }
+        // >= 0.5 s clips stay untouched.
+        for orig_len in [ASR_MIN_PADDED_SAMPLES, 16_000usize] {
+            let mut pcm = vec![0.25f32; orig_len];
+            pad_asr_16k_min_duration(&mut pcm);
+            assert_eq!(pcm.len(), orig_len);
+            assert!(pcm.iter().all(|&v| v == 0.25));
+        }
     }
 }

@@ -46,7 +46,7 @@ use cuteafd_api::{
 use cuteafd_daemon_shared::shared::{
     api::{scope_engine_health, EngineHealth, SidecarArgs},
     console::{self, EngineTotals},
-    gpu_turn::GpuTurn,
+    gpu_turn::{acquire_sidecar_turn, GpuTurn},
     memory_report::reconcile::{
         record_sidecar_owners, sidecar_owners_snapshot, SidecarMemoryTelemetryGuard,
         SidecarOwnerAccounting,
@@ -1651,24 +1651,29 @@ fn run_piece_task_with_runner(
             utterance_seed: piece_seed,
         };
 
+        // On 2-card TP2, take the shared GpuTurn per piece via `acquire_sidecar_turn`
+        // so native TTS CUDA calls fail closed if no primary paired scheduler ever
+        // attached or once the primary turn closes, and never race with paired peer
+        // pushes while letting the primary scheduler interleave between pieces.
         // Only the worker owns this engine. Each checkpoint is synchronous and
         // drained, so the scheduler can run without disturbing piece-local state.
-        let mut turn = gpu_turn.map(GpuTurn::media);
-        if turn.as_ref().is_some_and(|t| t.closed) {
-            drop(turn);
-            if is_cancelled() {
-                tracing::debug!(
-                    piece_index = piece_idx,
-                    "aborting Qwen3-TTS piece after closed GpuTurn during cancel/shutdown"
-                );
-                cancelled = true;
+        let mut turn = match acquire_sidecar_turn(gpu_turn) {
+            Ok(turn) => turn,
+            Err(err) => {
+                if is_cancelled() && gpu_turn.is_some_and(GpuTurn::is_closed) {
+                    tracing::debug!(
+                        piece_index = piece_idx,
+                        "aborting Qwen3-TTS piece after closed GpuTurn during cancel/shutdown"
+                    );
+                    cancelled = true;
+                    break;
+                }
+                let reason = format!("{err:#}");
+                health.record_failure(reason.clone());
+                task_err = Some(SpeechError::Unavailable(reason));
                 break;
             }
-            let reason = "primary TP2 GPU turn closed; refusing new TTS CUDA work".to_owned();
-            health.record_failure(reason.clone());
-            task_err = Some(SpeechError::Unavailable(reason));
-            break;
-        }
+        };
         if is_cancelled() {
             drop(turn);
             tracing::debug!(
@@ -1680,7 +1685,7 @@ fn run_piece_task_with_runner(
             break;
         }
 
-        let mut turn_closed = false;
+        let mut turn_closed: Option<String> = None;
         let piece_res = run_piece(prompt, &sampling, &mut |pcm| {
             drop(turn.take());
             if !pcm.is_empty() {
@@ -1702,10 +1707,21 @@ fn run_piece_task_with_runner(
             if cancelled {
                 return false;
             }
-            turn = gpu_turn.map(GpuTurn::media);
+            match acquire_sidecar_turn(gpu_turn) {
+                Ok(next) => {
+                    turn = next;
+                }
+                Err(err) => {
+                    if is_cancelled() && gpu_turn.is_some_and(GpuTurn::is_closed) {
+                        cancelled = true;
+                    } else {
+                        turn_closed = Some(format!("{err:#}"));
+                    }
+                    return false;
+                }
+            }
             cancelled = is_cancelled();
-            turn_closed = turn.as_ref().is_some_and(|t| t.closed);
-            !cancelled && !turn_closed
+            !cancelled
         });
         // Release GpuTurn immediately before emitting PCM chunks over channels.
         drop(turn);
@@ -1713,8 +1729,7 @@ fn run_piece_task_with_runner(
         if cancelled {
             break;
         }
-        if turn_closed {
-            let reason = "primary TP2 GPU turn closed; refusing resumed TTS CUDA work".to_owned();
+        if let Some(reason) = turn_closed {
             health.record_failure(reason.clone());
             task_err = Some(SpeechError::Unavailable(reason));
             break;
@@ -2253,6 +2268,7 @@ mod tests {
     fn grouped_turn_cancellation_stops_after_partial_audio_without_fault() {
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
         let turn = GpuTurn::new();
+        let sched = turn.scheduler().unwrap();
         let health = EngineHealth::new();
         let frames = AtomicU64::new(0);
         let utterances = AtomicU64::new(0);
@@ -2273,19 +2289,49 @@ mod tests {
             count_utterance_on_complete: true,
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         };
-        assert!(run_piece_task_with_runner(
-            &cfg, &task, Some(&turn), &AtomicBool::new(false), || false,
-            &health, &EngineTotals::new(), &utterances, &frames, &AtomicU64::new(0),
-            |_, _, checkpoint| {
-                assert!(checkpoint(&[]));
-                let tile = vec![7; 16 * cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME];
-                assert!(checkpoint(&tile));
-                assert_eq!(rx.try_recv().unwrap().unwrap().pcm_i16, tile);
-                task.cancelled.store(true, Ordering::Release);
-                assert!(!checkpoint(&[]));
-                Ok((vec![], 0, false))
-            },
-        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (done_tx, done_rx) = oneshot::channel::<bool>();
+        std::thread::scope(|s| {
+            let turn_ref = &turn;
+            let cfg_ref = &cfg;
+            let task_ref = &task;
+            let health_ref = &health;
+            let utterances_ref = &utterances;
+            let frames_ref = &frames;
+            let rx_ref = &mut rx;
+            s.spawn(move || {
+                let ok = run_piece_task_with_runner(
+                    cfg_ref,
+                    task_ref,
+                    Some(turn_ref),
+                    &AtomicBool::new(false),
+                    || false,
+                    health_ref,
+                    &EngineTotals::new(),
+                    utterances_ref,
+                    frames_ref,
+                    &AtomicU64::new(0),
+                    |_, _, checkpoint| {
+                        assert!(checkpoint(&[]));
+                        let tile = vec![7; 16 * cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME];
+                        assert!(checkpoint(&tile));
+                        assert_eq!(rx_ref.try_recv().unwrap().unwrap().pcm_i16, tile);
+                        task_ref.cancelled.store(true, Ordering::Release);
+                        assert!(!checkpoint(&[]));
+                        Ok((vec![], 0, false))
+                    },
+                );
+                let _ = done_tx.send(ok);
+            });
+            assert!(
+                rt.block_on(sched.idle(async { done_rx.await.unwrap() }))
+                    .unwrap()
+            );
+        });
+        drop(sched);
         assert!(rx.try_recv().is_err());
         assert!(health.is_healthy());
         assert_eq!(frames.load(Ordering::Relaxed), 16);
@@ -2335,6 +2381,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SpeechError::Unavailable(_)));
+        assert!(!health.is_healthy());
+    }
+
+    #[test]
+    fn gpu_turn_unattached_refuses_cuda_work_and_marks_sidecar_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap();
+        let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
+
+        // Paired turn installed without any primary SchedulerTurn attached:
+        // acquire_sidecar_turn must fail closed immediately without touching CUDA.
+        let turn = Arc::new(GpuTurn::new());
+        assert!(!turn.is_scheduler_attached());
+        let req = ValidatedSpeechRequest {
+            model: "qwen3-tts".into(),
+            input: "Hello.".into(),
+            voice: Some("vivian".into()),
+            response_format: SpeechFormat::Wav,
+            language: Some("english".into()),
+        };
+        let health = EngineHealth::new();
+        let totals = EngineTotals::new();
+        let utterances = AtomicU64::new(0);
+        let frames = AtomicU64::new(0);
+        let truncs = AtomicU64::new(0);
+
+        let err = synthesize_utterance_with_runner(
+            &cfg,
+            &tok,
+            "vivian",
+            &req,
+            1,
+            512,
+            4096,
+            Some(&turn),
+            || false,
+            &health,
+            &totals,
+            &utterances,
+            &frames,
+            &truncs,
+            |_, _| panic!("native runner must not execute when TP2 GpuTurn is unattached"),
+        )
+        .unwrap_err();
+        match err {
+            SpeechError::Unavailable(msg) => {
+                assert!(msg.contains("never attached"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
         assert!(!health.is_healthy());
     }
 

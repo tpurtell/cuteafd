@@ -371,7 +371,8 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         Commands::ServeNemoChonk(args) => args.engine.split_device.is_some(),
         Commands::ServeErnie55f(args) => args.split_device.is_some(),
         Commands::ServeInkling2(args) => args.split_device.is_some(),
-        Commands::ServeInkling2Mini(_) | Commands::ServeLfm3(_) => false,
+        Commands::ServeInkling2Mini(_) => false,
+        Commands::ServeLfm3(args) => args.split_device.is_some(),
         Commands::ServeHy4f(args) => args.split_device.is_some(),
         Commands::ServeHy4(args) => args.split_device.is_some(),
         Commands::Gateway(_)
@@ -997,6 +998,7 @@ mod media_defaults_tests {
             "serve-inkling2",
             "serve-hy4f",
             "serve-hy4",
+            "serve-lfm3",
         ] {
             let single = super::cli::Cli::try_parse_from([
                 "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
@@ -1007,6 +1009,10 @@ mod media_defaults_tests {
             ])?.command;
             assert!(super::command_is_paired_rtx(&paired), "{sub} TP2 must enable GpuTurn");
         }
+        let mini_1gpu = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-inkling2-mini", "--snapshot", "/model", "--native-lib", "/native.so",
+        ])?.command;
+        assert!(!super::command_is_paired_rtx(&mini_1gpu));
 
         // Process-level CUDA_MODULE_LOADING=EAGER enforcement (Review #4739 Important 3 &
         // Review #4745): gated strictly on parsed serving commands with an enabled sidecar
@@ -1147,7 +1153,29 @@ mod media_defaults_tests {
                 src.contains("process_paired_turn") && src.contains("SchedulerMedia::new("),
                 "{rel} must wire process_paired_turn() via SchedulerMedia"
             );
+            // Review #4813 #4: GLM, GLM Flash, and MiMo must not skip attaching
+            // `process_paired_turn` on 1-card P2P fallback (`engine.ranks() == 1`).
+            assert!(
+                !src.contains("(engine.ranks() > 1)\n            .then(crate::shared::gpu_turn::process_paired_turn)"),
+                "{rel} must attach process_paired_turn even on 1-card P2P fallback"
+            );
+            // Review #4813 #1: top-of-loop offer() must be gated on idle / no active
+            // decode requests so active decode steps offer the turn once, not twice.
+            let code = src.split("\n#[cfg(test)]").next().unwrap_or(&src);
+            assert!(
+                !code.contains("loop {\n        offer()?;")
+                    && !code.contains("loop {\n        engine.require_live()?;\n        offer()?;")
+                    && !code.contains("engine.library().check_peer_wait_timeout()?;\n        offer()?;"),
+                "{rel} must gate top-of-loop offer() on idle/no-active to prevent double offers per decode step"
+            );
         }
+        // Review #4813 #3: TTS sidecar synthesis must use `acquire_sidecar_turn`
+        // so it inherits the `scheduler_attached` fail-closed guard.
+        let tts_src = std::fs::read_to_string(crates.join("cuteafd-sidecar-tts/src/serve.rs"))?;
+        assert!(
+            tts_src.contains("acquire_sidecar_turn(gpu_turn)"),
+            "cuteafd-sidecar-tts/src/serve.rs must acquire piece turns via acquire_sidecar_turn"
+        );
         let shared_delegates = [
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
             ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
@@ -1164,6 +1192,7 @@ mod media_defaults_tests {
             ("cuteafd-family-inkling2/src/families/inkling2/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-hy4/src/families/hy4/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-hy4/src/families/hy4_flash/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-lfm3/src/families/lfm3/serve.rs", "scheduler::schedule("),
         ];
         for (rel, needle) in shared_delegates {
             let src = std::fs::read_to_string(crates.join(rel))?;
@@ -1250,7 +1279,7 @@ mod media_defaults_tests {
     }
 
     #[test]
-    fn sidecar_asr_refuses_two_card_tp2_across_all_multi_rtx_serve_commands() -> anyhow::Result<()> {
+    fn sidecar_asr_allows_tp2_across_all_21_multi_rtx_commands_and_refuses_unsupported_topologies() -> anyhow::Result<()> {
         use clap::{FromArgMatches, Parser};
         let multi_rtx_cases: Vec<(&str, Vec<&str>)> = vec![
             ("serve-native", vec!["--rtx-gpus", "2"]),
@@ -1275,6 +1304,8 @@ mod media_defaults_tests {
             ("serve-hy4", vec!["--split-device", "1"]),
             ("serve-lfm3", vec!["--split-device", "1"]),
         ];
+        let no_env = |_: &str| None;
+        let lazy_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "LAZY".to_owned());
         for (sub, tp2_flags) in multi_rtx_cases {
             let mut argv = vec![
                 "cuteafd",
@@ -1289,17 +1320,30 @@ mod media_defaults_tests {
             argv.extend_from_slice(&tp2_flags);
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
             let cli = super::Cli::from_arg_matches(&matches)?;
-            let (api, _, _) = super::command_api_args(&cli.command).expect("serve command has api args");
-            let err = super::validate_sidecar_topology(&api.sidecar, &matches)
-                .expect_err(&format!("{sub} with {tp2_flags:?} must refuse --sidecar-asr-snapshot"));
-            let msg = format!("{err:#}");
+            let (api, family, host_placement) =
+                super::command_api_args(&cli.command).expect("serve command has api args");
+            assert!(api.sidecar.asr_enabled(), "{sub}");
             assert!(
-                msg.contains("single-GPU (1xRTX)") && msg.contains("#1572"),
-                "{sub}: unexpected refusal message: {msg}"
+                super::command_is_paired_rtx(&cli.command),
+                "{sub} with {tp2_flags:?} must enable shared TP2 GpuTurn for ASR"
+            );
+            api.validate_sidecar_cpu_for_family(family, host_placement)?;
+            super::validate_sidecar_topology(&api.sidecar, &matches)?;
+            super::validate_sidecar_asr_tp2_support(&cli.command)?;
+            super::validate_sidecar_paired_turn_contract(&cli.command, &matches)?;
+            // TP2 ASR enforces CUDA_MODULE_LOADING=EAGER and refuses explicit LAZY.
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&cli.command, no_env)?,
+                super::SidecarCudaLoadingAction::SetEager,
+                "{sub} TP2 ASR must default CUDA_MODULE_LOADING=EAGER"
+            );
+            assert!(
+                super::resolve_sidecar_cuda_module_loading(&cli.command, lazy_env).is_err(),
+                "{sub} TP2 ASR must refuse explicit CUDA_MODULE_LOADING=LAZY"
             );
         }
 
-        // Single-card launches (including serve-native --rtx-gpus 1 and serve-lfm3) succeed.
+        // Single-card launches (including serve-native --rtx-gpus 1, serve-lfm3, and serve-inkling2-mini) succeed.
         for argv in [
             vec![
                 "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
@@ -1314,6 +1358,10 @@ mod media_defaults_tests {
                 "--sidecar-asr-snapshot", "/asr",
             ],
             vec![
+                "cuteafd", "serve-inkling2-mini", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--sidecar-asr-snapshot", "/asr",
+            ],
+            vec![
                 "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--sidecar-tts-snapshot", "/tts",
             ],
@@ -1321,7 +1369,6 @@ mod media_defaults_tests {
                 "cuteafd", "serve-lfm3", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--sidecar-tts-snapshot", "/tts",
             ],
-            // LFM3-only on 2 cards is unaffected by ASR's 1-card restriction (handled in #1572).
             vec![
                 "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--split-device", "1", "--sidecar-lfm3-snapshot", "/lfm3",
@@ -1349,6 +1396,50 @@ mod media_defaults_tests {
             let cli = super::Cli::from_arg_matches(&matches)?;
             let (api, _, _) = super::command_api_args(&cli.command).expect("serve command has api args");
             super::validate_sidecar_topology(&api.sidecar, &matches)?;
+            super::validate_sidecar_asr_tp2_support(&cli.command)?;
+        }
+
+        // Unsupported >2 RTX topology fails closed both at CLI parsing and in validate_sidecar_asr_tp2_support.
+        assert!(
+            super::cli::Cli::try_parse_from([
+                "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--rtx-gpus", "3", "--sidecar-asr-snapshot", "/asr",
+            ])
+            .is_err(),
+            "--rtx-gpus 3 must be rejected at CLI parse"
+        );
+        let mut over_two = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--rtx-gpus", "2", "--sidecar-asr-snapshot", "/asr",
+        ])?
+        .command;
+        if let super::Commands::ServeNative(ref mut args) = over_two {
+            args.rtx_gpus = 3;
+        }
+        let err_gt2 = super::validate_sidecar_asr_tp2_support(&over_two)
+            .expect_err("rtx_gpus > 2 with ASR sidecar must fail closed");
+        assert!(
+            format!("{err_gt2:#}").contains("at most 2 coordinator RTX GPUs"),
+            "unexpected >2 RTX refusal: {err_gt2:#}"
+        );
+
+        // Non-primary commands reject --sidecar-asr-snapshot at CLI parse.
+        for bad_non_serve in [
+            vec!["cuteafd", "doctor", "--sidecar-asr-snapshot", "/asr"],
+            vec!["cuteafd", "plan", "/model", "--sidecar-asr-snapshot", "/asr"],
+            vec![
+                "cuteafd", "gateway", "--model", "m", "--upstream-url", "http://127.0.0.1:8000",
+                "--sidecar-asr-snapshot", "/asr",
+            ],
+            vec![
+                "cuteafd", "glmf-golden", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--golden", "/golden", "--sidecar-asr-snapshot", "/asr",
+            ],
+        ] {
+            assert!(
+                super::cli::Cli::try_parse_from(&bad_non_serve).is_err(),
+                "{bad_non_serve:?} must reject --sidecar-asr-snapshot"
+            );
         }
 
         // Coordinator with remote Spark ASR only does NOT require coordinator CUDA_MODULE_LOADING=EAGER,
@@ -2027,17 +2118,117 @@ fn validate_sidecar_topology(
     sidecar: &shared::api::SidecarArgs,
     matches: &clap::ArgMatches,
 ) -> Result<()> {
-    if sidecar.asr_in_process_enabled() && command_is_multi_rtx(matches) {
-        anyhow::bail!(
-            "in-process Qwen3-ASR sidecar (--sidecar-asr-snapshot) is currently restricted to single-GPU (1xRTX) primary launches; 2-card TP2 launches are refused until shared TP2 GpuTurn fairness and full-family scheduler coverage land (follow-up #1572)"
-        );
-    }
     if sidecar.elastic_vmm_enabled() && command_is_multi_rtx(matches) {
         anyhow::bail!(
             "--elastic-vmm on requires a single discrete RTX PRO 6000 GPU; 2-card TP2 launches (PageOwners::Parity) are refused"
         );
     }
     Ok(())
+}
+
+/// Fail closed if any parsed serving CLI invocation enables multi-RTX flags
+/// (`--split-device` or `--rtx-gpus > 1`) with an active in-process sidecar while
+/// `command_is_paired_rtx` returned `false` (protects against a new family entry
+/// accidentally defaulting `command_is_paired_rtx` to `false`).
+fn validate_sidecar_paired_turn_contract(
+    command: &Commands,
+    matches: &clap::ArgMatches,
+) -> Result<()> {
+    let Some((api, _, _)) = command_api_args(command) else {
+        return Ok(());
+    };
+    if !api.sidecar.enabled() {
+        return Ok(());
+    }
+    let cli_multi_rtx = command_is_multi_rtx(matches);
+    anyhow::ensure!(
+        !cli_multi_rtx || command_is_paired_rtx(command),
+        "multi-RTX serving command does not enable shared TP2 GpuTurn in command_is_paired_rtx; \
+         refusing unprotected in-process sidecar"
+    );
+    Ok(())
+}
+
+/// Validate topology support when `--sidecar-asr-snapshot` is enabled.
+///
+/// Matches `Commands` exhaustively (no wildcard `_` arm) so every future serve
+/// command must explicitly declare whether its multi-RTX scheduler coordinates
+/// via `PROCESS_PAIRED_TURN` (`GpuTurn`). All 21 multi-RTX serving families wire
+/// `process_paired_turn()` / `primary_process_gpu_turn(paired)` via `SchedulerMedia`
+/// and support 1-card or 2-card TP2 ASR; >2 coordinator RTX GPUs fail closed.
+fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
+    let Some((api, _, _)) = command_api_args(command) else {
+        return Ok(());
+    };
+    if !api.sidecar.asr_in_process_enabled() {
+        return Ok(());
+    }
+    match command {
+        Commands::ServeNative(args) => {
+            anyhow::ensure!(
+                (1..=2).contains(&args.rtx_gpus),
+                "in-process Qwen3-ASR sidecar (--sidecar-asr-snapshot) supports at most 2 coordinator RTX GPUs via shared TP2 GpuTurn (got --rtx-gpus {})",
+                args.rtx_gpus
+            );
+            Ok(())
+        }
+        Commands::ServeDsv4(_)
+        | Commands::ServeGlm(_)
+        | Commands::ServeGlmf(_)
+        | Commands::ServeGlm54(_)
+        | Commands::ServeMimo(_)
+        | Commands::ServeQwen4(_)
+        | Commands::ServeQwen35(_)
+        | Commands::ServeKimi(_)
+        | Commands::ServeStep5(_)
+        | Commands::ServeMinimax(_)
+        | Commands::ServeMuseGlimmer(_)
+        | Commands::ServeMuse(_)
+        | Commands::ServeErgo(_)
+        | Commands::ServeLing3(_)
+        | Commands::ServeNemoChonk(_)
+        | Commands::ServeErnie55f(_)
+        | Commands::ServeInkling2(_)
+        | Commands::ServeInkling2Mini(_)
+        | Commands::ServeHy4f(_)
+        | Commands::ServeHy4(_)
+        | Commands::ServeLfm3(_) => Ok(()),
+        Commands::Gateway(_)
+        | Commands::Usage(_)
+        | Commands::Doctor(_)
+        | Commands::Plan(_)
+        | Commands::Fabric(_)
+        | Commands::ProgramsCheck(_)
+        | Commands::Serve(_)
+        | Commands::Golden(_)
+        | Commands::V41Golden(_)
+        | Commands::Dsv4Golden(_)
+        | Commands::GlmGolden(_)
+        | Commands::Lfm3Golden(_)
+        | Commands::MimoGolden(_)
+        | Commands::GlmfGolden(_)
+        | Commands::Glm54Golden(_)
+        | Commands::Qwen4Golden(_)
+        | Commands::Qwen35Golden(_)
+        | Commands::Step5Golden(_)
+        | Commands::KimiGolden(_)
+        | Commands::MinimaxGolden(_)
+        | Commands::Inkling2Golden(_)
+        | Commands::Inkling2MiniGolden(_)
+        | Commands::Hy4fGolden(_)
+        | Commands::Hy4Golden(_)
+        | Commands::ErgoGolden(_)
+        | Commands::Ling3Golden(_)
+        | Commands::NemoChonkGolden(_)
+        | Commands::MuseGlimmerGolden(_)
+        | Commands::MuseGolden(_)
+        | Commands::Expertd(_)
+        | Commands::Bench(_)
+        | Commands::BenchRdma(_)
+        | Commands::BenchRdmaRing(_)
+        | Commands::BenchRemoteArena(_)
+        | Commands::TransportCapabilities(_) => Ok(()),
+    }
 }
 
 fn main() -> Result<()> {
@@ -2069,6 +2260,8 @@ fn main() -> Result<()> {
     if let Some((api, family, host_placement)) = command_api_args(&parsed.command) {
         api.validate_sidecar_cpu_for_family(family, host_placement)?;
         validate_sidecar_topology(&api.sidecar, &parsed.matches)?;
+        validate_sidecar_asr_tp2_support(&parsed.command)?;
+        validate_sidecar_paired_turn_contract(&parsed.command, &parsed.matches)?;
         validate_sidecar_tts_tp2_support(&parsed.command)?;
     }
     if let Some(note) = configure_sidecar_cuda_module_loading(&parsed.command)? {
@@ -2261,6 +2454,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         if sidecar.enabled() || sidecar.elastic_vmm_enabled() {
             api.validate_sidecar_cpu_for_family(family, host_placement)?;
             validate_sidecar_topology(sidecar, &matches)?;
+            validate_sidecar_asr_tp2_support(&command)?;
+            validate_sidecar_paired_turn_contract(&command, &matches)?;
             validate_sidecar_tts_tp2_support(&command)?;
             if sidecar.in_process_enabled() || sidecar.elastic_vmm_enabled() {
                 let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
@@ -2322,7 +2517,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                     sidecar,
                     native_lib.clone(),
                     default_device,
-                )?;
+                )?
+                .with_gpu_turn(gpu_turn.clone());
                 let running = shared::qwen3_asr::spawn_in_process_asr_sidecar(spec).await?;
                 entries.push(running.entry());
                 _sidecar_asr_runtime = Some(running);

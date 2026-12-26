@@ -49,8 +49,8 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader_io::{
     media::audio::{
-        decode_asr_16k, AudioDecodeLimits, AudioError, AudioFormat, ASR_MAX_CLIP_SAMPLES,
-        ASR_MIN_CLIP_SAMPLES, ASR_SAMPLE_RATE,
+        decode_asr_16k, pad_asr_16k_min_duration, AudioDecodeLimits, AudioError, AudioFormat,
+        ASR_MAX_CLIP_SAMPLES, ASR_MIN_CLIP_SAMPLES, ASR_MIN_PADDED_SAMPLES, ASR_SAMPLE_RATE,
     },
     LoadedTokenizer,
 };
@@ -85,6 +85,12 @@ pub const DEFAULT_POOL_TOKENS: u32 = 8_192;
 pub const DEFAULT_MAX_NEW_TOKENS: usize = 4_096;
 pub const MAX_ALLOWED_NEW_TOKENS: usize = 4_096;
 pub const MAX_AUDIO_TOKENS_300S: usize = 3_900;
+/// Conservative near-silence guard thresholds evaluated on unpadded 16 kHz PCM
+/// (RMS < 5e-4 ≈ -66 dBFS AND peak < 2e-3 ≈ -54 dBFS) so forced-language digital
+/// silence never hallucinates while quiet real speech (or a short word inside long
+/// silence) always passes through to the encoder/decoder.
+pub const SILENCE_RMS_THRESHOLD: f32 = 5e-4;
+pub const SILENCE_PEAK_THRESHOLD: f32 = 2e-3;
 
 pub const TOKEN_ENDOFTEXT: u32 = 151_643;
 pub const TOKEN_IM_START: u32 = 151_644;
@@ -1068,6 +1074,155 @@ fn sample_logits_temperature(logits: &[f32], temperature: f32, rng_state: &mut u
     last_valid
 }
 
+/// True when unpadded 16 kHz mono float32 PCM is digitally silent or strictly
+/// below the conservative noise-floor gate (`rms < 5e-4` and `peak < 2e-3`).
+/// Requiring BOTH RMS and peak below threshold ensures a brief quiet spoken word
+/// inside a long silent clip is never skipped.
+pub fn is_near_silent_pcm(pcm: &[f32]) -> bool {
+    if pcm.is_empty() {
+        return true;
+    }
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    for &s in pcm {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += f64::from(s) * f64::from(s);
+    }
+    let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
+    rms < SILENCE_RMS_THRESHOLD && peak < SILENCE_PEAK_THRESHOLD
+}
+
+/// Retire the in-process Qwen3-ASR native GPU runtime after the worker loop exits.
+///
+/// Any fatal CUDA/engine fault or panic quarantines BOTH the GPU runtime (leaving
+/// weights/KV/workspace/cuBLAS/cuFFT handles leaked in `ManuallyDrop`) AND the
+/// sidecar's [`NativeLibrary`] so destructors never invoke `cudaFree`,
+/// `cublasDestroy`, `cufftDestroy`, or `dlclose` while the primary model continues
+/// serving on the shared CUDA context. Only a clean shutdown drops the runtime,
+/// taking `GpuTurn::media()` first on 2-GPU TP2 primaries.
+fn retire_asr_runtime<T>(
+    mut runtime: std::mem::ManuallyDrop<T>,
+    library: Option<&NativeLibrary>,
+    faulted: bool,
+    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+) -> bool {
+    if faulted {
+        if let Some(lib) = library {
+            lib.quarantine_module_after_failed_drain();
+        }
+        tracing::error!(
+            "quarantining Qwen3-ASR sidecar GPU storage and native library after fault to protect shared CUDA context"
+        );
+        return false;
+    }
+    let _teardown_turn = gpu_turn.map(crate::shared::gpu_turn::GpuTurn::media);
+    // SAFETY: worker exited cleanly without a GPU/engine fault; drop once.
+    unsafe { std::mem::ManuallyDrop::drop(&mut runtime) };
+    true
+}
+
+fn run_asr_worker_loop<R>(
+    mut rx: tokio::sync::mpsc::Receiver<AsrJob>,
+    mut runtime: std::mem::ManuallyDrop<R>,
+    library: Option<&NativeLibrary>,
+    worker_health: &EngineHealth,
+    worker_counters: &AsrStatsCounters,
+    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+    mut run_job: impl FnMut(&mut R, &TranscriptionRequest, &dyn Fn() -> bool) -> std::result::Result<TranscriptionOutput, AsrRunError>,
+) -> bool {
+    let mut faulted = false;
+    while let Some(job) = rx.blocking_recv() {
+        if job.reply.is_closed() {
+            continue;
+        }
+        let is_cancelled = || job.reply.is_closed();
+        let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_job(&mut *runtime, &job.req, &is_cancelled)
+        }));
+        let res = match run_outcome {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unexpected panic in ASR worker");
+                Err(AsrRunError::Recoverable(format!(
+                    "isolated ASR worker panic (sidecar healthy): {msg}"
+                )))
+            }
+        };
+        match res {
+            Ok(out) => {
+                worker_counters.requests.fetch_add(1, Ordering::Relaxed);
+                if out.truncated {
+                    worker_counters
+                        .truncated_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                worker_counters
+                    .prompt_tokens
+                    .fetch_add(out.prompt_tokens, Ordering::Relaxed);
+                worker_counters
+                    .output_tokens
+                    .fetch_add(out.output_tokens, Ordering::Relaxed);
+                worker_counters
+                    .audio_ms
+                    .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
+                let _ = job.reply.send(Ok(out));
+            }
+            Err(AsrRunError::Cancelled(_)) => {
+                if !job.reply.is_closed() {
+                    let _ = job.reply.send(Err(GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "ASR transcription cancelled",
+                    )));
+                }
+                continue;
+            }
+            Err(AsrRunError::Client(err)) => {
+                let _ = job.reply.send(Err(err));
+            }
+            Err(AsrRunError::Recoverable(reason)) => {
+                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
+                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                let _ = job.reply.send(Err(reply_err));
+            }
+            Err(AsrRunError::StickyCudaFault { code, detail }) => {
+                faulted = true;
+                let reason = format!(
+                    "fatal sticky CUDA fault in sidecar/qwen3-asr: code {code}: {detail}"
+                );
+                tracing::error!(
+                    %reason,
+                    "Qwen3-ASR sidecar faulted; marking sidecar 503 and quarantining native GPU owners"
+                );
+                worker_health.record_failure(reason.clone());
+                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason.clone());
+                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                let _ = job.reply.send(Err(reply_err));
+                // Keep `runtime` alive while failing closed any queued/future jobs
+                // with 503 until process shutdown drops `tx`.
+                while let Some(pending) = rx.blocking_recv() {
+                    let mut e = GatewayError::new(ErrorKind::Overloaded, reason.clone());
+                    e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                    let _ = pending.reply.send(Err(e));
+                }
+                break;
+            }
+        }
+    }
+    retire_asr_runtime(
+        runtime,
+        library,
+        faulted || !worker_health.is_healthy(),
+        gpu_turn,
+    )
+}
+
 /// Live RAII handle for a running in-process Qwen3-ASR sidecar.
 pub struct RunningAsrSidecar {
     entry: SidecarEntry,
@@ -1107,7 +1262,7 @@ pub async fn spawn_in_process_asr_sidecar(
     let counters = Arc::new(AsrStatsCounters::default());
     let tied_flag = Arc::new(Mutex::new(false));
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<AsrJob>(MAX_INFLIGHT_ASR_REQUESTS);
+    let (tx, rx) = tokio::sync::mpsc::channel::<AsrJob>(MAX_INFLIGHT_ASR_REQUESTS);
     let (ready_tx, ready_rx) =
         tokio::sync::oneshot::channel::<Result<SidecarMemoryTelemetryGuard>>();
 
@@ -1253,15 +1408,18 @@ pub async fn spawn_in_process_asr_sidecar(
             let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
             let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
             let never_cancelled = AtomicBool::new(false);
-
-            while let Some(job) = rx.blocking_recv() {
-                if job.reply.is_closed() {
-                    continue;
-                }
-                let run_outcome = catch_unwind(AssertUnwindSafe(|| {
+            let gpu_runtime = std::mem::ManuallyDrop::new((audio_rt, dec_rt));
+            let retired = run_asr_worker_loop(
+                rx,
+                gpu_runtime,
+                Some(&library),
+                &worker_health,
+                &worker_counters,
+                boot.gpu_turn.as_deref(),
+                |(audio_rt, dec_rt), req, is_cancelled| {
                     run_single_transcription(
-                        &mut audio_rt,
-                        &mut dec_rt,
+                        audio_rt,
+                        dec_rt,
                         &worker_tok,
                         &cfg,
                         &page_table,
@@ -1270,86 +1428,19 @@ pub async fn spawn_in_process_asr_sidecar(
                         boot.pool_tokens as usize,
                         boot.max_new_tokens,
                         boot.gpu_turn.as_deref(),
-                        &job.req,
+                        req,
                         &never_cancelled,
-                        || job.reply.is_closed(),
+                        is_cancelled,
                         false,
                     )
-                }));
-                let res = match run_outcome {
-                    Ok(res) => res,
-                    Err(payload) => {
-                        let msg = payload
-                            .downcast_ref::<&str>()
-                            .copied()
-                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                            .unwrap_or("unexpected panic in ASR worker");
-                        Err(AsrRunError::Recoverable(format!(
-                            "isolated ASR worker panic (sidecar healthy): {msg}"
-                        )))
-                    }
-                };
-                match res {
-                    Ok(out) => {
-                        worker_counters.requests.fetch_add(1, Ordering::Relaxed);
-                        if out.truncated {
-                            worker_counters
-                                .truncated_requests
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        worker_counters
-                            .prompt_tokens
-                            .fetch_add(out.prompt_tokens, Ordering::Relaxed);
-                        worker_counters
-                            .output_tokens
-                            .fetch_add(out.output_tokens, Ordering::Relaxed);
-                        worker_counters
-                            .audio_ms
-                            .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
-                        let _ = job.reply.send(Ok(out));
-                    }
-                    Err(AsrRunError::Cancelled(_)) => {
-                        if !job.reply.is_closed() {
-                            let _ = job.reply.send(Err(GatewayError::new(
-                                ErrorKind::Overloaded,
-                                "ASR transcription cancelled",
-                            )));
-                        }
-                        continue;
-                    }
-                    Err(AsrRunError::Client(err)) => {
-                        let _ = job.reply.send(Err(err));
-                    }
-                    Err(AsrRunError::Recoverable(reason)) => {
-                        let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
-                        reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                        let _ = job.reply.send(Err(reply_err));
-                    }
-                    Err(AsrRunError::StickyCudaFault { code, detail }) => {
-                        let reason = format!(
-                            "fatal sticky CUDA fault in sidecar/qwen3-asr on rtx:{}: code {code}: {detail}",
-                            boot.device
-                        );
-                        tracing::error!(
-                            %reason,
-                            "Qwen3-ASR sidecar faulted; marking sidecar 503 and keeping native GPU owners alive until process shutdown"
-                        );
-                        worker_health.record_failure(reason.clone());
-                        let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason.clone());
-                        reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                        let _ = job.reply.send(Err(reply_err));
-                        // Keep `audio_rt` and `dec_rt` alive in scope so `cudaFree` /
-                        // `cublasDestroy` / `cufftDestroy` never run mid-serving while the
-                        // primary model is active. Fail-close any queued/future jobs with 503
-                        // until process shutdown drops `tx`.
-                        while let Some(pending) = rx.blocking_recv() {
-                            let mut e = GatewayError::new(ErrorKind::Overloaded, reason.clone());
-                            e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                            let _ = pending.reply.send(Err(e));
-                        }
-                        return Ok(());
-                    }
-                }
+                },
+            );
+            if retired {
+                let _library_turn = boot
+                    .gpu_turn
+                    .as_deref()
+                    .map(crate::shared::gpu_turn::GpuTurn::media);
+                drop(library);
             }
             Ok(())
         })();
@@ -1461,6 +1552,24 @@ pub trait AsrDecoderOps<A: AsrAudioOps> {
         page_table: &[i32],
         logits_out: Option<&mut [f32]>,
     ) -> Result<u32, Qwen3AsrError>;
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        _start_pos: usize,
+        encoded: &A::Encoded<'_>,
+        _audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        if finalize {
+            self.prefill(token_ids, encoded, page_table, logits_out)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
     fn decode_one(
         &mut self,
         token_id: u32,
@@ -1500,6 +1609,29 @@ impl AsrDecoderOps<NativeQwen3AsrAudio> for NativeQwen3AsrDecoder {
         )
     }
 
+    fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        encoded: &cuteafd_ffi::qwen3_asr::EncodedAudio<'_>,
+        audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        NativeQwen3AsrDecoder::prefill_chunk(
+            self,
+            token_ids,
+            start_pos,
+            TOKEN_AUDIO_PAD,
+            Some(encoded),
+            audio_offset,
+            page_table,
+            finalize,
+            logits_out,
+        )
+    }
+
     fn decode_one(
         &mut self,
         token_id: u32,
@@ -1523,18 +1655,128 @@ fn acquire_gpu_turn<'a>(
     gpu_turn: Option<&'a crate::shared::gpu_turn::GpuTurn>,
     wait: &mut Duration,
 ) -> std::result::Result<Option<crate::shared::gpu_turn::MediaTurn<'a>>, AsrRunError> {
-    let Some(turn) = gpu_turn else {
-        return Ok(None);
-    };
     let start = Instant::now();
-    let guard = turn.media();
-    *wait += start.elapsed();
-    if guard.closed {
-        return Err(AsrRunError::Recoverable(
-            "primary TP2 GpuTurn closed or stalled".into(),
-        ));
+    let guard = crate::shared::gpu_turn::acquire_sidecar_turn(gpu_turn)
+        .map_err(|err| AsrRunError::Recoverable(format!("{err:#}")))?;
+    if guard.is_some() {
+        *wait += start.elapsed();
     }
-    Ok(Some(guard))
+    Ok(guard)
+}
+
+enum PreparedAsrUtterance {
+    /// Near-silent clip: validated cleanly, short-circuited to empty text without GPU work.
+    Silent(TranscriptionOutput),
+    /// Valid speech clip (padded to >= 0.5 s = 8,000 samples @ 16 kHz) ready for AuT + decoder.
+    Ready {
+        pcm_16k: Vec<f32>,
+        duration_seconds: f64,
+        forced_lang: Option<String>,
+        plan: AsrPromptPlan,
+    },
+}
+
+fn prepare_asr_pcm_utterance(
+    tokenizer: &LoadedTokenizer,
+    pool_tokens: usize,
+    configured_max_new_tokens: usize,
+    pcm_in: &[f32],
+    language: Option<&str>,
+    prompt: Option<&str>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<PreparedAsrUtterance, AsrRunError> {
+    if is_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+    }
+    let forced_lang = match language {
+        Some(lang) => Some(resolve_language(lang).map_err(AsrRunError::Client)?),
+        None => None,
+    };
+    if let Some(ctx) = prompt {
+        let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
+        if ctx.len() > max_prompt_bytes {
+            return Err(AsrRunError::Client(GatewayError::invalid(format!(
+                "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
+                ctx.len()
+            ))));
+        }
+    }
+    if pcm_in.len() < ASR_MIN_CLIP_SAMPLES || pcm_in.len() > ASR_MAX_CLIP_SAMPLES {
+        return Err(AsrRunError::Client(GatewayError::invalid(format!(
+            "canonical 16 kHz PCM length {} out of {ASR_MIN_CLIP_SAMPLES}..={ASR_MAX_CLIP_SAMPLES} range",
+            pcm_in.len()
+        ))));
+    }
+
+    // Measure true unpadded duration and check near-silence BEFORE 0.5 s zero-padding
+    // so short quiet speech clips are never diluted by trailing zeros.
+    let duration_seconds = pcm_in.len() as f64 / f64::from(ASR_SAMPLE_RATE);
+    let near_silent = is_near_silent_pcm(pcm_in);
+    let mut pcm_16k = pcm_in.to_vec();
+    pad_asr_16k_min_duration(&mut pcm_16k);
+    debug_assert!(pcm_16k.len() >= ASR_MIN_PADDED_SAMPLES);
+
+    let mel_frames = mel_frames_for_samples(pcm_16k.len());
+    let expected_audio_tokens = output_tokens_for_mel_frames(mel_frames);
+
+    let plan = build_asr_prompt_and_reserve_kv(
+        tokenizer,
+        expected_audio_tokens,
+        prompt,
+        forced_lang.as_deref(),
+        pool_tokens,
+        configured_max_new_tokens,
+    )
+    .map_err(AsrRunError::Client)?;
+
+    if is_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+    }
+
+    if near_silent {
+        return Ok(PreparedAsrUtterance::Silent(TranscriptionOutput {
+            text: String::new(),
+            language: forced_lang,
+            duration_seconds,
+            prompt_tokens: 0,
+            output_tokens: 0,
+            truncated: false,
+            finish_reason: "stop".into(),
+            compute_start_ms: None,
+            compute_end_ms: None,
+        }));
+    }
+
+    Ok(PreparedAsrUtterance::Ready {
+        pcm_16k,
+        duration_seconds,
+        forced_lang,
+        plan,
+    })
+}
+
+#[cfg(test)]
+fn prepare_asr_utterance(
+    tokenizer: &LoadedTokenizer,
+    pool_tokens: usize,
+    configured_max_new_tokens: usize,
+    req: &TranscriptionRequest,
+    is_cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<PreparedAsrUtterance, AsrRunError> {
+    if is_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+    }
+    let pcm_16k =
+        decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
+    prepare_asr_pcm_utterance(
+        tokenizer,
+        pool_tokens,
+        configured_max_new_tokens,
+        &pcm_16k,
+        req.language.as_deref(),
+        req.prompt.as_deref(),
+        is_cancelled,
+    )
 }
 
 fn current_epoch_ms() -> u64 {
@@ -1604,7 +1846,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
     pool_tokens: usize,
     configured_max_new_tokens: usize,
     gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
-    pcm_16k: &[f32],
+    pcm_in: &[f32],
     language: Option<&str>,
     prompt: Option<&str>,
     temperature: f32,
@@ -1623,45 +1865,32 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         ));
     }
 
-    let forced_lang = match language {
-        Some(lang) => Some(resolve_language(lang).map_err(AsrRunError::Client)?),
-        None => None,
-    };
-    if let Some(ctx) = prompt {
-        let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
-        if ctx.len() > max_prompt_bytes {
-            return Err(AsrRunError::Client(GatewayError::invalid(format!(
-                "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
-                ctx.len()
-            ))));
-        }
-    }
-
-    if pcm_16k.len() < ASR_MIN_CLIP_SAMPLES || pcm_16k.len() > ASR_MAX_CLIP_SAMPLES {
-        return Err(AsrRunError::Client(GatewayError::invalid(format!(
-            "canonical 16 kHz PCM length {} out of {ASR_MIN_CLIP_SAMPLES}..={ASR_MAX_CLIP_SAMPLES} range",
-            pcm_16k.len()
-        ))));
-    }
-
-    let duration_seconds = pcm_16k.len() as f64 / f64::from(ASR_SAMPLE_RATE);
-    let mel_frames = mel_frames_for_samples(pcm_16k.len());
-    let expected_audio_tokens = output_tokens_for_mel_frames(mel_frames);
-
-    let plan = build_asr_prompt_and_reserve_kv(
+    let (pcm_16k, duration_seconds, forced_lang, plan) = match prepare_asr_pcm_utterance(
         tokenizer,
-        expected_audio_tokens,
-        prompt,
-        forced_lang.as_deref(),
         pool_tokens,
         configured_max_new_tokens,
-    )
-    .map_err(AsrRunError::Client)?;
-
-    // Check cancellation right before launching AuT encode.
-    if is_cancelled() {
-        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
-    }
+        pcm_in,
+        language,
+        prompt,
+        &is_cancelled,
+    )? {
+        PreparedAsrUtterance::Silent(out) => {
+            return Ok((
+                out,
+                TranscriptionTimings {
+                    encode_ms: 0.0,
+                    prefill_ms: 0.0,
+                    decode_ms: 0.0,
+                },
+            ));
+        }
+        PreparedAsrUtterance::Ready {
+            pcm_16k,
+            duration_seconds,
+            forced_lang,
+            plan,
+        } => (pcm_16k, duration_seconds, forced_lang, plan),
+    };
 
     let run_result = catch_unwind(AssertUnwindSafe(|| {
         let mut turn_wait = Duration::ZERO;
@@ -1673,7 +1902,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             let compute_start_ms = current_epoch_ms();
             let t_enc = Instant::now();
             let encoded = audio
-                .encode_audio(pcm_16k)
+                .encode_audio(&pcm_16k)
                 .map_err(|e| classify_native_error("AuT encode", e))?;
             (encoded, compute_start_ms, t_enc.elapsed())
         };
@@ -1692,22 +1921,88 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         }
 
         let sample_temp = temperature > 0.0;
-        let (first_tok, prefill) = {
-            let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
-            if is_cancelled() {
-                return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-            }
-            let t_pre = Instant::now();
-            let tok = decoder
-                .prefill(
-                    &plan.token_ids,
-                    &encoded,
-                    page_table,
-                    sample_temp.then_some(logits_buf),
-                )
-                .map_err(|e| classify_native_error("decoder prefill", e))?;
-            (tok, t_pre.elapsed())
-        };
+        // On 2-GPU TP2 (`gpu_turn.is_some()`), split long prompt prefills into bounded
+        // 256-token chunks, releasing/re-acquiring `GpuTurn` and checking cancellation
+        // between chunks (pure ready-worker handover, zero throttling). Measured on
+        // 2x RTX PRO 6000:
+        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs): 300 s audio (3,918 prompt
+        //   tokens) drops from 387.4 ms single-turn prefill to 16 chunks (48.7 ms max),
+        //   raising during-300s-audio primary throughput from 5.88 to 18.59 tok/s
+        //   (whole-run 21.68 -> 33.03 tok/s); 60 s (798 tokens) drops from 29.8 ms to
+        //   4 chunks (10.0 ms max).
+        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent
+        //   requests + 60 s real speech): 4 chunks (13.07 ms max, 37.25 ms total).
+        // On 1-GPU / Spark (`gpu_turn.is_none()`), run `prefill()` in one call with zero extra turns.
+        const PREFILL_TURN_CHUNK_TOKENS: usize = 256;
+        let mut prefill_chunks = 0usize;
+        let mut prefill_chunk_max = Duration::ZERO;
+        let mut prefill = Duration::ZERO;
+        let first_tok =
+            if gpu_turn.is_some() && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS {
+                let mut audio_offset = 0usize;
+                let mut last_tok = 0u32;
+                let total_len = plan.token_ids.len();
+                let mut start_pos = 0usize;
+                while start_pos < total_len {
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let end_pos = (start_pos + PREFILL_TURN_CHUNK_TOKENS).min(total_len);
+                    let chunk = &plan.token_ids[start_pos..end_pos];
+                    let finalize = end_pos == total_len;
+                    let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let t_chunk = Instant::now();
+                    let maybe_tok = decoder
+                        .prefill_chunk(
+                            chunk,
+                            start_pos,
+                            &encoded,
+                            audio_offset,
+                            page_table,
+                            finalize,
+                            (finalize && sample_temp).then_some(&mut *logits_buf),
+                        )
+                        .map_err(|e| {
+                            classify_native_error(
+                                &format!("decoder prefill chunk @{start_pos}..{end_pos}"),
+                                e,
+                            )
+                        })?;
+                    let chunk_dur = t_chunk.elapsed();
+                    prefill_chunks += 1;
+                    prefill += chunk_dur;
+                    prefill_chunk_max = prefill_chunk_max.max(chunk_dur);
+                    audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                    if let Some(tok) = maybe_tok {
+                        last_tok = tok;
+                    }
+                    start_pos = end_pos;
+                }
+                debug_assert_eq!(audio_offset, plan.audio_tokens);
+                last_tok
+            } else {
+                let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                if is_cancelled() {
+                    return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                }
+                let t_pre = Instant::now();
+                let tok = decoder
+                    .prefill(
+                        &plan.token_ids,
+                        &encoded,
+                        page_table,
+                        sample_temp.then_some(logits_buf),
+                    )
+                    .map_err(|e| classify_native_error("decoder prefill", e))?;
+                let dur = t_pre.elapsed();
+                prefill_chunks = 1;
+                prefill = dur;
+                prefill_chunk_max = dur;
+                tok
+            };
         drop(encoded);
         let prefill_ms = prefill.as_secs_f64() * 1000.0;
 
@@ -1727,11 +2022,21 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         let mut pos = plan.token_ids.len() as i32;
         let t_dec = Instant::now();
         let prior_wait = turn_wait;
+        let mut decode_bursts = 0usize;
+        let mut decode_burst_max = Duration::ZERO;
 
-        // On 2-GPU TP2, take GpuTurn in bounded short bursts (8 tokens ~15-20 ms) so
-        // the primary scheduler interleaves cleanly while still checking cancellation
-        // before every autoregressive decode step.
+        // On 2-GPU TP2 (`gpu_turn.is_some()`), cap each decode turn to at most 8 tokens
+        // AND hand back `GpuTurn` once a burst reaches 25 ms wall time (pure ready-worker
+        // handover, zero throttling). Measured on 2x RTX PRO 6000:
+        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs):
+        //   * 15 s (~214 prompt tokens): 8-token burst = 23.2 ms max (21.1 ms mean)
+        //   * 60 s (~798 prompt tokens): 31.1 ms max burst (27.1 ms mean), primary max gap 63.6 ms (vs 112.2 ms uncapped)
+        //   * 300 s (~3,918 prompt tokens): 50.0 ms max burst (30.6 ms mean), during-audio primary tok/s 18.59 vs 5.88 uncapped (whole-run 33.03 vs 21.68)
+        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent requests + 60 s):
+        //   * 42 decode bursts (31.29 ms max, 27.37 ms mean), 1:1 turn alternation (47 ASR turns / 48 primary steps),
+        //     primary during-ASR p50 41.0 ms (14.0 ms primary + 27.4 ms burst), max gap 90.2 ms, byte-identical output on both requests.
         const DECODE_TURN_BURST: usize = 8;
+        const DECODE_TURN_TARGET_MS: f64 = 25.0;
         while generated.len() < plan.effective_max_new_tokens {
             // Phase 4 cancel check: BEFORE EVERY autoregressive decode step!
             if is_cancelled() {
@@ -1746,6 +2051,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                 break;
             }
             let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+            let burst_started = Instant::now();
             let mut burst_steps = 0usize;
             loop {
                 if is_cancelled() {
@@ -1765,7 +2071,10 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                     hit_eos = true;
                     break;
                 }
-                if gpu_turn.is_none() || burst_steps >= DECODE_TURN_BURST {
+                if gpu_turn.is_none()
+                    || burst_steps >= DECODE_TURN_BURST
+                    || burst_started.elapsed().as_secs_f64() * 1000.0 >= DECODE_TURN_TARGET_MS
+                {
                     break;
                 }
                 generated.push(next_tok);
@@ -1773,6 +2082,8 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                     break;
                 }
             }
+            decode_bursts += 1;
+            decode_burst_max = decode_burst_max.max(burst_started.elapsed());
             if hit_eos || generated.len() >= plan.effective_max_new_tokens {
                 break;
             }
@@ -1797,10 +2108,15 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             output_tokens = generated.len(),
             decode_steps = pos as usize - plan.token_ids.len(),
             truncated,
+            tp2_gpu_turn = gpu_turn.is_some(),
             audio_prep_us = prep.as_micros() as u64,
             encoder_us = encoder.as_micros() as u64,
             decoder_prefill_us = prefill.as_micros() as u64,
+            prefill_chunks,
+            prefill_chunk_max_us = prefill_chunk_max.as_micros() as u64,
             decoder_loop_us = decode.as_micros() as u64,
+            decode_bursts,
+            decode_burst_max_us = decode_burst_max.as_micros() as u64,
             gpu_turn_wait_us = turn_wait.as_micros() as u64,
             "Qwen3-ASR transcription stage wall times"
         );
@@ -3227,6 +3543,477 @@ mod tests {
         Ok(())
     }
 
+    fn make_mono_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        cuteafd_api::audio_transcriptions::pcm16_to_wav_bytes(&raw, sample_rate).unwrap()
+    }
+
+    fn make_sine_pcm16_dbfs(sample_rate: u32, duration_ms: usize, dbfs: f64) -> Vec<i16> {
+        let rms = 10f64.powf(dbfs / 20.0);
+        let peak = (rms * std::f64::consts::SQRT_2 * 32768.0).min(32767.0);
+        let n = (sample_rate as usize * duration_ms) / 1000;
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / f64::from(sample_rate);
+                (peak * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).round() as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn near_silence_guard_skips_forced_language_silence_and_preserves_quiet_speech() {
+        let tok = test_qwen2_tokenizer();
+        let mk_req = |wav: Vec<u8>, lang: Option<&str>, prompt: Option<&str>| TranscriptionRequest {
+            audio_bytes: wav,
+            format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            filename: Some("clip.wav".into()),
+            model: "qwen3-asr".into(),
+            language: lang.map(str::to_owned),
+            prompt: prompt.map(str::to_owned),
+            temperature: 0.0,
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+
+        // 1. 3s digital silence with forced English returns empty immediately (zero GPU tokens).
+        let silence_wav = make_mono_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
+        let forced_res = prepare_asr_utterance(
+            &tok,
+            8192,
+            4096,
+            &mk_req(silence_wav.clone(), Some("en"), None),
+            &|| false,
+        )
+        .unwrap();
+        match forced_res {
+            PreparedAsrUtterance::Silent(out) => {
+                assert_eq!(out.text, "");
+                assert_eq!(out.language.as_deref(), Some("English"));
+                assert_eq!(out.prompt_tokens, 0);
+                assert_eq!(out.output_tokens, 0);
+                assert!(!out.truncated);
+                assert_eq!(out.finish_reason, "stop");
+                assert!((out.duration_seconds - 3.0).abs() < 1e-6);
+            }
+            PreparedAsrUtterance::Ready { .. } => {
+                panic!("forced-language digital silence must short-circuit before GPU work");
+            }
+        }
+
+        // 2. Auto-language near-silence (+-1 LSB dither) also short-circuits cleanly.
+        let dither_wav = make_mono_pcm16_wav(
+            16_000,
+            &(0..16_000).map(|i| if i % 2 == 0 { 1i16 } else { -1i16 }).collect::<Vec<_>>(),
+        );
+        let auto_res =
+            prepare_asr_utterance(&tok, 8192, 4096, &mk_req(dither_wav, None, None), &|| false)
+                .unwrap();
+        assert!(matches!(auto_res, PreparedAsrUtterance::Silent(ref out) if out.text.is_empty() && out.language.is_none()));
+
+        // 3. Invalid language / oversized prompt on silence STILL returns Client 400.
+        assert!(matches!(
+            prepare_asr_utterance(
+                &tok,
+                8192,
+                4096,
+                &mk_req(silence_wav.clone(), Some("klingon"), None),
+                &|| false
+            ),
+            Err(AsrRunError::Client(err)) if err.kind == ErrorKind::InvalidRequest
+        ));
+        let huge_prompt = "x".repeat(MAX_PROMPT_BYTES + 1);
+        assert!(matches!(
+            prepare_asr_utterance(
+                &tok,
+                8192,
+                4096,
+                &mk_req(silence_wav, Some("en"), Some(&huge_prompt)),
+                &|| false
+            ),
+            Err(AsrRunError::Client(err)) if err.kind == ErrorKind::InvalidRequest
+        ));
+
+        // 4. Positive test: quiet real speech (-50 dBFS) WITH forced English MUST pass through!
+        let quiet_speech = make_sine_pcm16_dbfs(16_000, 1000, -50.0);
+        let quiet_wav = make_mono_pcm16_wav(16_000, &quiet_speech);
+        let quiet_res =
+            prepare_asr_utterance(&tok, 8192, 4096, &mk_req(quiet_wav, Some("en"), None), &|| false)
+                .unwrap();
+        assert!(
+            matches!(quiet_res, PreparedAsrUtterance::Ready { .. }),
+            "quiet speech at -50 dBFS must NOT be skipped by the silence guard"
+        );
+
+        // 5. Positive test: brief 100 ms quiet speech (-40 dBFS) embedded in 10 s of silence passes through!
+        let mut sparse = vec![0i16; 16_000 * 10];
+        let burst = make_sine_pcm16_dbfs(16_000, 100, -40.0);
+        sparse[16_000 * 5..16_000 * 5 + burst.len()].copy_from_slice(&burst);
+        let sparse_wav = make_mono_pcm16_wav(16_000, &sparse);
+        let sparse_res = prepare_asr_utterance(
+            &tok,
+            8192,
+            4096,
+            &mk_req(sparse_wav, Some("en"), None),
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            matches!(sparse_res, PreparedAsrUtterance::Ready { .. }),
+            "short quiet speech inside a long silent clip must NOT be skipped"
+        );
+    }
+
+    #[test]
+    fn short_clips_under_half_second_pad_to_8000_samples_with_true_duration() {
+        let tok = test_qwen2_tokenizer();
+        // 200 ms speech @ 16 kHz (3,200 samples) -> padded to 8,000 samples (50 mel frames, 7 tokens)
+        let short_samples = make_sine_pcm16_dbfs(16_000, 200, -26.0);
+        assert_eq!(short_samples.len(), 3_200);
+        let short_wav = make_mono_pcm16_wav(16_000, &short_samples);
+        let req = TranscriptionRequest {
+            audio_bytes: short_wav,
+            format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            filename: Some("short.wav".into()),
+            model: "qwen3-asr".into(),
+            language: Some("en".into()),
+            prompt: None,
+            temperature: 0.0,
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+        let prepared = prepare_asr_utterance(&tok, 8192, 4096, &req, &|| false).unwrap();
+        match prepared {
+            PreparedAsrUtterance::Ready {
+                pcm_16k,
+                duration_seconds,
+                plan,
+                ..
+            } => {
+                assert_eq!(pcm_16k.len(), ASR_MIN_PADDED_SAMPLES);
+                assert!((duration_seconds - 0.2).abs() < 1e-6);
+                assert!(pcm_16k[3_200..].iter().all(|&v| v == 0.0));
+                assert!(pcm_16k[..3_200].iter().any(|&v| v.abs() > 0.01));
+                assert_eq!(plan.audio_tokens, output_tokens_for_mel_frames(mel_frames_for_samples(8_000)));
+            }
+            PreparedAsrUtterance::Silent(_) => panic!("short speech clip must not be marked silent"),
+        }
+
+        // < 10 ms (100 samples @ 16 kHz) still fails closed with HTTP 400.
+        let too_short_wav = make_mono_pcm16_wav(16_000, &vec![1000i16; 100]);
+        let too_short_req = TranscriptionRequest {
+            audio_bytes: too_short_wav,
+            ..req
+        };
+        assert!(matches!(
+            prepare_asr_utterance(&tok, 8192, 4096, &too_short_req, &|| false),
+            Err(AsrRunError::Client(err)) if err.kind == ErrorKind::InvalidRequest
+        ));
+    }
+
+    #[test]
+    fn asr_spec_gpu_turn_and_retire_quarantine_or_take_teardown_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. InProcessAsrSidecarSpec preserves shared Arc<GpuTurn> intact across clones.
+        let args = SidecarArgs {
+            asr_snapshot: Some(PathBuf::from("/fixture/qwen3-asr")),
+            ..Default::default()
+        };
+        let base_spec =
+            InProcessAsrSidecarSpec::from_args(&args, PathBuf::from("/lib.so"), 0).unwrap();
+        assert!(base_spec.gpu_turn.is_none());
+        let shared_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let tp2_spec = base_spec.with_gpu_turn(Some(Arc::clone(&shared_turn)));
+        assert!(Arc::ptr_eq(tp2_spec.gpu_turn.as_ref().unwrap(), &shared_turn));
+        let cloned = tp2_spec.clone();
+        assert!(Arc::ptr_eq(cloned.gpu_turn.as_ref().unwrap(), &shared_turn));
+
+        // 2. acquire_gpu_turn delegates to acquire_sidecar_turn:
+        //    - None (1-card) -> Ok(None)
+        //    - Unattached paired GpuTurn (primary scheduler never attached) -> fails closed!
+        //    - Closed paired GpuTurn -> fails closed!
+        let mut wait = Duration::ZERO;
+        assert!(acquire_gpu_turn(None, &mut wait).unwrap().is_none());
+        let unattached_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        match acquire_gpu_turn(Some(&unattached_turn), &mut wait) {
+            Err(AsrRunError::Recoverable(err)) => {
+                assert!(
+                    err.contains("never attached"),
+                    "unexpected unattached error: {err}"
+                );
+            }
+            other => panic!(
+                "expected Recoverable on unattached paired GpuTurn, got {:?}",
+                other.is_ok()
+            ),
+        }
+        let closed_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        {
+            let _sched = closed_turn.scheduler().unwrap();
+        }
+        assert!(matches!(
+            acquire_gpu_turn(Some(&closed_turn), &mut wait),
+            Err(AsrRunError::Recoverable(_))
+        ));
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 3. Faulted retirement quarantines storage AND NativeLibrary (no cudaFree/dlclose).
+        let fault_fixture =
+            cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let fault_lib = fault_fixture.load().unwrap();
+        let fault_drops = Arc::new(AtomicUsize::new(0));
+        assert!(!retire_asr_runtime(
+            std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&fault_drops))),
+            Some(&fault_lib),
+            true,
+            None,
+        ));
+        assert_eq!(fault_drops.load(Ordering::SeqCst), 0);
+        assert!(fault_lib.is_quarantined_after_failed_drain());
+        drop(fault_lib);
+        assert!(
+            fault_fixture.resident().unwrap(),
+            "quarantined ASR NativeLibrary must not dlclose"
+        );
+
+        // 4. Clean TP2 teardown waits for primary SchedulerTurn::offer() (10s deadline) before dropping!
+        let clean_fixture =
+            cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let clean_lib = clean_fixture.load().unwrap();
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let scheduler = turn.scheduler().unwrap();
+        let clean_drops = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let scheduler = scheduler;
+            let handle = scope.spawn(|| {
+                assert!(retire_asr_runtime(
+                    std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&clean_drops))),
+                    Some(&clean_lib),
+                    false,
+                    Some(&turn),
+                ));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !turn.has_waiters() {
+                assert!(
+                    !handle.is_finished() && std::time::Instant::now() < deadline,
+                    "retire_asr_runtime exited or timed out before requesting its teardown turn"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                clean_drops.load(Ordering::SeqCst),
+                0,
+                "clean ASR teardown must wait for paired primary SchedulerTurn::offer()"
+            );
+            scheduler.offer().unwrap();
+            handle.join().unwrap();
+        });
+        assert_eq!(clean_drops.load(Ordering::SeqCst), 1);
+        assert!(!clean_lib.is_quarantined_after_failed_drain());
+        drop(clean_lib);
+        assert!(!clean_fixture.resident().unwrap());
+    }
+
+    #[test]
+    fn shutdown_during_in_flight_transcription_quiesces_and_retires_cleanly_under_gpu_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let make_req = || TranscriptionRequest {
+            audio_bytes: make_mono_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, -24.0)),
+            format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            filename: Some("speech.wav".into()),
+            model: "qwen3-asr".into(),
+            language: None,
+            prompt: None,
+            temperature: 0.0,
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+
+        // Case A: Abrupt shutdown while in-flight transcription is blocked waiting on TP2 GpuTurn.
+        // Client disconnects + channel closes -> skips CUDA step after GpuTurn release, skips queued
+        // jobs, keeps EngineHealth healthy, and retires runtime cleanly under GpuTurn::media().
+        let turn_a = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let sched_a = turn_a.scheduler().unwrap();
+        let health_a = EngineHealth::new();
+        let counters_a = Arc::new(AsrStatsCounters::default());
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        let cuda_runs_a = Arc::new(AtomicUsize::new(0));
+        let (tx_a, rx_a) = tokio::sync::mpsc::channel::<AsrJob>(4);
+
+        let (reply1_tx, reply1_rx) = tokio::sync::oneshot::channel();
+        let (reply2_tx, reply2_rx) = tokio::sync::oneshot::channel();
+        tx_a.try_send(AsrJob { req: make_req(), reply: reply1_tx }).unwrap();
+        tx_a.try_send(AsrJob { req: make_req(), reply: reply2_tx }).unwrap();
+
+        let worker_a = {
+            let turn = Arc::clone(&turn_a);
+            let health = health_a.clone();
+            let counters = Arc::clone(&counters_a);
+            let drops = Arc::clone(&drops_a);
+            let cuda_runs = Arc::clone(&cuda_runs_a);
+            std::thread::spawn(move || {
+                run_asr_worker_loop(
+                    rx_a,
+                    std::mem::ManuallyDrop::new(DropCounter(drops)),
+                    None,
+                    &health,
+                    &counters,
+                    Some(&turn),
+                    |_rt, _req, is_cancelled| {
+                        let mut wait = Duration::ZERO;
+                        let _guard = acquire_gpu_turn(Some(&turn), &mut wait)?;
+                        if is_cancelled() {
+                            return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+                        }
+                        cuda_runs.fetch_add(1, Ordering::SeqCst);
+                        Ok(TranscriptionOutput {
+                            text: "should-not-run".into(),
+                            language: None,
+                            duration_seconds: 0.5,
+                            prompt_tokens: 10,
+                            output_tokens: 2,
+                            truncated: false,
+                            finish_reason: "stop".into(),
+                            compute_start_ms: None,
+                            compute_end_ms: None,
+                        })
+                    },
+                )
+            })
+        };
+
+        // Wait until worker is blocked inside acquire_gpu_turn (GpuTurn::media()).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !turn_a.has_waiters() {
+            assert!(std::time::Instant::now() < deadline, "worker did not queue on GpuTurn");
+            std::thread::yield_now();
+        }
+        // Trigger shutdown while job 1 is in flight and job 2 is queued!
+        drop(reply1_rx);
+        drop(reply2_rx);
+        drop(tx_a);
+        // Offer once for job 1's blocked turn (it observes cancellation and exits to teardown),
+        // then drop SchedulerTurn (simulating primary shutdown) so teardown finishes cleanly.
+        sched_a.offer().unwrap();
+        drop(sched_a);
+        let retired_a = worker_a.join().unwrap();
+        assert!(retired_a, "abrupt cancellation + shutdown must retire cleanly without quarantine");
+        assert_eq!(cuda_runs_a.load(Ordering::SeqCst), 0, "cancelled job must skip CUDA work");
+        assert_eq!(drops_a.load(Ordering::SeqCst), 1, "runtime must be dropped exactly once");
+        assert!(health_a.is_healthy(), "clean shutdown cancellation must not poison EngineHealth");
+        assert_eq!(counters_a.requests.load(Ordering::Relaxed), 0);
+
+        // Case B: Graceful shutdown (`tx` dropped while client still awaits in-flight reply).
+        // Worker completes the in-flight transcription, updates stats, and retires cleanly.
+        let turn_b = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let sched_b = turn_b.scheduler().unwrap();
+        let health_b = EngineHealth::new();
+        let counters_b = Arc::new(AsrStatsCounters::default());
+        let drops_b = Arc::new(AtomicUsize::new(0));
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel::<AsrJob>(4);
+        let (reply_b_tx, reply_b_rx) = tokio::sync::oneshot::channel();
+        tx_b.try_send(AsrJob { req: make_req(), reply: reply_b_tx }).unwrap();
+        // Close sender immediately (graceful drain: no further jobs accepted).
+        drop(tx_b);
+
+        let worker_b = {
+            let turn = Arc::clone(&turn_b);
+            let health = health_b.clone();
+            let counters = Arc::clone(&counters_b);
+            let drops = Arc::clone(&drops_b);
+            std::thread::spawn(move || {
+                run_asr_worker_loop(
+                    rx_b,
+                    std::mem::ManuallyDrop::new(DropCounter(drops)),
+                    None,
+                    &health,
+                    &counters,
+                    Some(&turn),
+                    |_rt, _req, is_cancelled| {
+                        let mut wait = Duration::ZERO;
+                        let _guard = acquire_gpu_turn(Some(&turn), &mut wait)?;
+                        if is_cancelled() {
+                            return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+                        }
+                        Ok(TranscriptionOutput {
+                            text: "graceful transcript".into(),
+                            language: Some("English".into()),
+                            duration_seconds: 0.5,
+                            prompt_tokens: 18,
+                            output_tokens: 3,
+                            truncated: false,
+                            finish_reason: "stop".into(),
+                            compute_start_ms: None,
+                            compute_end_ms: None,
+                        })
+                    },
+                )
+            })
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !turn_b.has_waiters() {
+            assert!(std::time::Instant::now() < deadline, "worker_b did not queue on GpuTurn");
+            std::thread::yield_now();
+        }
+        // First offer lets the in-flight job finish; drop primary scheduler so teardown completes.
+        sched_b.offer().unwrap();
+        let out_b = reply_b_rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(out_b.text, "graceful transcript");
+        drop(sched_b);
+        assert!(worker_b.join().unwrap());
+        assert_eq!(drops_b.load(Ordering::SeqCst), 1);
+        assert!(health_b.is_healthy());
+        assert_eq!(counters_b.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(counters_b.output_tokens.load(Ordering::Relaxed), 3);
+
+        // Case C: Fatal CUDA error fails pending queued jobs with 503 and quarantines runtime!
+        let health_c = EngineHealth::new();
+        let counters_c = Arc::new(AsrStatsCounters::default());
+        let drops_c = Arc::new(AtomicUsize::new(0));
+        let (tx_c, rx_c) = tokio::sync::mpsc::channel::<AsrJob>(4);
+        let (r1_tx, r1_rx) = tokio::sync::oneshot::channel();
+        let (r2_tx, r2_rx) = tokio::sync::oneshot::channel();
+        tx_c.try_send(AsrJob { req: make_req(), reply: r1_tx }).unwrap();
+        tx_c.try_send(AsrJob { req: make_req(), reply: r2_tx }).unwrap();
+        drop(tx_c);
+
+        let retired_c = run_asr_worker_loop(
+            rx_c,
+            std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&drops_c))),
+            None,
+            &health_c,
+            &counters_c,
+            None,
+            |_rt, _req, _| {
+                Err(AsrRunError::StickyCudaFault {
+                    code: 700,
+                    detail: "simulated cuda fault".into(),
+                })
+            },
+        );
+        assert!(!retired_c, "fatal fault must quarantine runtime instead of dropping");
+        assert_eq!(drops_c.load(Ordering::SeqCst), 0);
+        assert!(!health_c.is_healthy());
+        assert_eq!(r1_rx.blocking_recv().unwrap().unwrap_err().kind, ErrorKind::Overloaded);
+        assert_eq!(r2_rx.blocking_recv().unwrap().unwrap_err().kind, ErrorKind::Overloaded);
+    }
+
     #[tokio::test]
     #[ignore = "requires CUDA GPU, libcuteafd_native.so, Qwen3-ASR snapshot, and WAV fixtures"]
     async fn qwen3_asr_real_rust_pipeline_matches_oracle_en_and_zh() {
@@ -3248,6 +4035,29 @@ mod tests {
             .unwrap_or(0);
         let allow_spark_sm121 = std::env::var("QWEN3_ASR_ALLOW_SM121").as_deref() == Ok("1");
 
+        let use_gpu_turn = std::env::var("QWEN3_ASR_TEST_GPU_TURN")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let shared_turn = use_gpu_turn.then(|| Arc::new(crate::shared::gpu_turn::GpuTurn::new()));
+        let stop_primary = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let primary_thread = shared_turn.as_ref().map(|turn| {
+            let turn = Arc::clone(turn);
+            let stop = Arc::clone(&stop_primary);
+            std::thread::spawn(move || -> usize {
+                let scheduler = turn.scheduler().expect("attach primary SchedulerTurn");
+                let mut offers = 0usize;
+                while !stop.load(Ordering::Acquire) {
+                    if turn.has_waiters() {
+                        scheduler.offer().expect("primary SchedulerTurn::offer failed");
+                        offers += 1;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                offers
+            })
+        });
+
         let sidecar = spawn_in_process_asr_sidecar(InProcessAsrSidecarSpec {
             snapshot,
             native_lib,
@@ -3256,7 +4066,7 @@ mod tests {
             aliases: vec!["qwen3-asr".into(), "whisper-1".into()],
             pool_tokens: DEFAULT_POOL_TOKENS,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
-            gpu_turn: None,
+            gpu_turn: shared_turn.clone(),
             allow_spark_sm121,
         })
         .await
@@ -3296,7 +4106,7 @@ mod tests {
         assert_eq!(en_resp.headers().get("x-cuteafd-finish-reason").unwrap(), "stop");
         let en_body = axum::body::to_bytes(en_resp.into_body(), 1 << 20).await.unwrap();
         let en_json: Value = serde_json::from_slice(&en_body).unwrap();
-        let en_text = en_json["text"].as_str().unwrap();
+        let en_text = en_json["text"].as_str().unwrap().to_owned();
         eprintln!("[RUST E2E EN] {en_text:?}");
         assert!(
             en_text.to_ascii_lowercase().contains("mister quilter")
@@ -3359,7 +4169,7 @@ mod tests {
 
         // 4. Subsequent forced-English transcription still succeeds cleanly!
         let forced_req = TranscriptionRequest {
-            audio_bytes: en_bytes,
+            audio_bytes: en_bytes.clone(),
             format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
             filename: Some("qwen_asr_en.wav".into()),
             model: "qwen3-asr".into(),
@@ -3380,10 +4190,124 @@ mod tests {
         let forced_json: Value = serde_json::from_slice(&forced_body).unwrap();
         assert_eq!(forced_json["text"].as_str().unwrap(), en_text);
 
+        // 5. Audit #4774 #2: 3 s digital silence with forced English returns empty text (zero hallucination).
+        let silence_wav = make_mono_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
+        let sil_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: silence_wav,
+                format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+                filename: Some("silence.wav".into()),
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(sil_resp.status(), axum::http::StatusCode::OK);
+        let sil_body = axum::body::to_bytes(sil_resp.into_body(), 1 << 20).await.unwrap();
+        let sil_json: Value = serde_json::from_slice(&sil_body).unwrap();
+        assert_eq!(sil_json["text"].as_str().unwrap(), "");
+
+        // 6. Audit #4774 #3: short < 0.5 s speech clip (0.3 s) pads to 8,000 samples and runs cleanly on GPU.
+        let en_16k = decode_asr_16k(
+            &en_bytes,
+            cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            AudioDecodeLimits::default(),
+        )
+        .unwrap();
+        let short_slice: Vec<i16> = en_16k[..4_800]
+            .iter()
+            .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0).round() as i16)
+            .collect();
+        let short_wav = make_mono_pcm16_wav(16_000, &short_slice);
+        let short_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: short_wav,
+                format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+                filename: Some("short_300ms.wav".into()),
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(short_resp.status(), axum::http::StatusCode::OK);
+
+        // 7. In-process /v1/realtime Transcriber path (24 kHz PCM16 -> SidecarTranscriber -> Qwen3-ASR, zero HTTP hop).
+        let en_24k = cuteafd_loader_io::media::audio::decode_at_rate(
+            &en_bytes,
+            cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            AudioDecodeLimits::default(),
+            24_000,
+        )
+        .unwrap();
+        let mut en_24k_pcm16 = Vec::with_capacity(en_24k.len() * 2);
+        for s in en_24k {
+            let q = (s * 32767.0).clamp(-32768.0, 32767.0).round() as i16;
+            en_24k_pcm16.extend_from_slice(&q.to_le_bytes());
+        }
+        let sidecar_router =
+            Arc::new(cuteafd_api::sidecar::SidecarRouter::new(vec![entry.clone()]).unwrap());
+        let transcriber = sidecar_router
+            .realtime_transcriber(None, true)
+            .expect("SidecarRouter must expose realtime Transcriber");
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut rt_stream = transcriber
+            .transcribe_stream(cuteafd_api::gateway::TranscriptionRequest {
+                item_id: "item_live_en".into(),
+                format: "pcm16".into(),
+                audio: en_24k_pcm16,
+                model: Some("whisper-1".into()),
+                language: Some("en".into()),
+                prompt: None,
+                cancel: cancel_rx,
+                usage: None,
+            })
+            .await
+            .expect("in-process realtime transcribe_stream failed");
+        let rt_ev = cuteafd_api::gateway::realtime::audio::next_transcript_event(&mut rt_stream)
+            .await
+            .expect("missing Completed event")
+            .expect("realtime transcription error");
+        match rt_ev {
+            cuteafd_api::gateway::TranscriptEvent::Completed { text, language, truncated } => {
+                eprintln!("[RUST LIVE REALTIME 24K->16K] lang={language:?} truncated={truncated} text={text:?}");
+                assert!(!truncated);
+                assert_eq!(language.as_deref(), Some("English"));
+                assert!(
+                    text.to_ascii_lowercase().contains("quilter") || text.len() > 20,
+                    "unexpected realtime transcript: {text:?}"
+                );
+            }
+            other => panic!("unexpected realtime transcript event: {other:?}"),
+        }
+
         let stats_after = entry.stats.as_ref().unwrap()();
-        assert_eq!(stats_after["requests"], 3);
+        assert_eq!(stats_after["requests"], 6);
         assert_eq!(stats_after["truncated_requests"], 0);
         assert_eq!(stats_after["memory"]["other_bytes"], 0);
+
+        drop(transcriber);
+        drop(sidecar_router);
+        drop(backend);
+        drop(entry);
+        drop(sidecar);
+        stop_primary.store(true, Ordering::Release);
+        if let Some(handle) = primary_thread {
+            let offers = handle.join().expect("primary SchedulerTurn thread panicked");
+            eprintln!("[RUST LIVE GPU_TURN] primary completed {offers} clean SchedulerTurn::offer() handoffs");
+            assert!(offers >= 4, "expected multiple GpuTurn handoffs across real encode/prefill/decode bursts (got {offers})");
+        }
     }
 
     #[tokio::test]
@@ -3719,7 +4643,7 @@ mod tests {
         let page_table: Vec<i32> = (0..128).collect();
         let mut logits = vec![0.0f32; 16];
         let mut rng = 1u64;
-        let pcm = vec![0.0f32; 16_000];
+        let pcm = vec![0.1f32; 16_000];
 
         // 1. Pre-encode (queued) cancel -> 0 GPU work launched.
         {
@@ -3787,7 +4711,7 @@ mod tests {
         let page_table: Vec<i32> = (0..128).collect();
         let mut logits = vec![0.0f32; 16];
         let mut rng = 1u64;
-        let pcm = vec![0.0f32; 16_000];
+        let pcm = vec![0.1f32; 16_000];
         let cancelled = AtomicBool::new(false);
 
         // 1. Pre-launch allocation failure injection -> Recoverable (503), zero GPU calls.
@@ -4468,5 +5392,445 @@ mod tests {
         .to_string();
         assert!(err_b.contains("hosting mode mismatch"), "{err_b}");
         Ok(())
+    }
+
+    /// Review #4813 Small #5: compare 256-token `prefill_chunk` against single-shot
+    /// `prefill` for sequence lengths 255, 256, 257 (both text-tail and audio-tail at
+    /// pos 256), and 512 (audio spanning the 256-token chunk border), checking BOTH
+    /// last-token FP32 logits AND every written BF16 KV cache element across all
+    /// 28 layers × (K, V) × seq_len × 8 KV heads × 128 head_dim.
+    #[test]
+    #[ignore = "requires CUDA GPU, CUTEAFD_NATIVE_LIB, QWEN3_ASR_SNAPSHOT, and QWEN3_ASR_EN_WAV"]
+    fn qwen3_asr_prefill_chunk_256_matches_single_shot_logits_and_kv() {
+        use cuteafd_ffi::qwen3_asr::{
+            QWEN3_ASR_DEC_HEAD_DIM, QWEN3_ASR_DEC_KV_HEADS, QWEN3_ASR_DEC_LAYERS,
+            QWEN3_ASR_DEC_PAGE_SIZE, QWEN3_ASR_DEC_VOCAB,
+        };
+
+        let native_lib_path = PathBuf::from(
+            std::env::var("CUTEAFD_NATIVE_LIB").expect("set CUTEAFD_NATIVE_LIB"),
+        );
+        let snapshot = PathBuf::from(
+            std::env::var("QWEN3_ASR_SNAPSHOT").expect("set QWEN3_ASR_SNAPSHOT"),
+        );
+        let en_wav = PathBuf::from(
+            std::env::var("QWEN3_ASR_EN_WAV").expect("set QWEN3_ASR_EN_WAV"),
+        );
+        let device: i32 = std::env::var("QWEN3_ASR_DEVICE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        const POOL_TOKENS: u32 = 1024;
+        const MAX_PAGES: usize = (POOL_TOKENS as usize) / QWEN3_ASR_DEC_PAGE_SIZE; // 16
+        const CHUNK_SIZE: usize = 256;
+
+        let en_bytes = std::fs::read(&en_wav).expect("reading QWEN3_ASR_EN_WAV");
+        let base_pcm = cuteafd_loader_io::media::audio::decode_at_rate(
+            &en_bytes,
+            cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            AudioDecodeLimits::default(),
+            16_000,
+        )
+        .expect("decoding QWEN3_ASR_EN_WAV at 16 kHz");
+        assert!(base_pcm.len() >= 16_000, "fixture audio too short");
+        // Tile real speech up to 40 s (640,000 samples) so 512-token prompts inject real audio across the 256 boundary.
+        let mut speech_40s = Vec::with_capacity(640_000);
+        while speech_40s.len() < 640_000 {
+            let take = (640_000 - speech_40s.len()).min(base_pcm.len());
+            speech_40s.extend_from_slice(&base_pcm[..take]);
+        }
+
+        let cfg = load_checkpoint_config(&snapshot).expect("load_checkpoint_config failed");
+        let packed = load_and_pack_weights(&snapshot, &cfg, POOL_TOKENS)
+            .expect("load_and_pack_weights failed");
+        // SAFETY: native_lib stays alive for the duration of the test.
+        let native_lib =
+            unsafe { NativeLibrary::load(&native_lib_path) }.expect("NativeLibrary::load");
+        native_lib.cuda_set_device(device).expect("cuda_set_device");
+        let audio_ledger =
+            NativeQwen3AsrAudio::required(&native_lib_path, &packed.audio_spec).unwrap();
+        let dec_ledger =
+            NativeQwen3AsrDecoder::required(&native_lib_path, &packed.decoder_spec).unwrap();
+        let mut audio_rt = NativeQwen3AsrAudio::load(
+            &native_lib_path,
+            &packed.audio_spec,
+            device,
+            audio_ledger.total_bytes().unwrap(),
+            &packed.audio_weights,
+            MediaTags::new("sidecar/qwen3-asr"),
+        )
+        .expect("NativeQwen3AsrAudio::load failed");
+        let mut dec_rt = NativeQwen3AsrDecoder::load(
+            &native_lib_path,
+            &packed.decoder_spec,
+            device,
+            dec_ledger.total_bytes().unwrap(),
+            &packed.decoder_weights,
+        )
+        .expect("NativeQwen3AsrDecoder::load failed");
+
+        let tokenizer =
+            LoadedTokenizer::from_snapshot(&snapshot).expect("LoadedTokenizer::from_snapshot");
+        let prefix_ids = tokenizer
+            .encode_ids("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>")
+            .expect("encode prefix");
+        let suffix_ids = tokenizer
+            .encode_ids("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")
+            .expect("encode suffix");
+        let pad_text_id = tokenizer.encode_ids(" speech").expect("encode pad")[0];
+
+        let bf16_to_f32 = |bits: u16| f32::from_bits((bits as u32) << 16);
+        let bf16_ordered = |bits: u16| -> u16 {
+            if bits & 0x8000 != 0 {
+                0x8000u16.wrapping_sub(bits)
+            } else {
+                bits | 0x8000
+            }
+        };
+
+        // Two disjoint 8-page ranges inside the 16-page KV cache:
+        // single-shot prefill writes pages 0..8, 256-token prefill_chunk writes pages 8..16.
+        let single_pages: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let chunked_pages: [i32; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+        // (label, seq_len, pcm_samples, extra_prefix_pad)
+        // - 272_000 samples = 17.0 s -> 1700 mel frames -> 221 audio tokens
+        // - 560_000 samples = 35.0 s -> 3500 mel frames -> 455 audio tokens
+        let cases: &[(&str, usize, usize, usize)] = &[
+            ("len255", 255, 272_000, 0),
+            ("len256", 256, 272_000, 0),
+            ("len257_text_tail", 257, 272_000, 0),
+            ("len257_audio_at_256", 257, 272_000, 257 - 221 - prefix_ids.len()),
+            ("len512_audio_cross_256", 512, 560_000, 0),
+        ];
+
+        let kv_buf = dec_rt.kv_device_buffer().expect("kv_device_buffer");
+        let mut kv_bytes = vec![0u8; kv_buf.bytes];
+        let mut single_logits = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+        let mut chunked_logits = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+
+        for &(label, seq_len, pcm_samples, extra_prefix) in cases {
+            let encoded = audio_rt
+                .encode_to_device(&speech_40s[..pcm_samples])
+                .expect("encode_to_device");
+            let audio_tokens = encoded.token_count();
+            let mut token_ids = Vec::with_capacity(seq_len);
+            token_ids.extend_from_slice(&prefix_ids);
+            token_ids.extend(std::iter::repeat_n(pad_text_id, extra_prefix));
+            token_ids.extend(std::iter::repeat_n(TOKEN_AUDIO_PAD, audio_tokens));
+            if token_ids.len() < seq_len {
+                let rem = seq_len - token_ids.len();
+                let take_suf = rem.min(suffix_ids.len());
+                token_ids.extend_from_slice(&suffix_ids[..take_suf]);
+                while token_ids.len() < seq_len {
+                    token_ids.push(pad_text_id);
+                }
+            }
+            assert_eq!(token_ids.len(), seq_len, "{label}: prompt length mismatch");
+            assert_eq!(
+                token_ids.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count(),
+                audio_tokens,
+                "{label}: audio token count mismatch"
+            );
+
+            let single_tok = dec_rt
+                .prefill(
+                    &token_ids,
+                    TOKEN_AUDIO_PAD,
+                    Some(&encoded),
+                    &single_pages,
+                    Some(&mut single_logits),
+                )
+                .expect("single-shot prefill failed");
+
+            let mut audio_offset = 0usize;
+            let mut chunked_tok = None;
+            let mut start_pos = 0usize;
+            while start_pos < seq_len {
+                let end_pos = (start_pos + CHUNK_SIZE).min(seq_len);
+                let chunk = &token_ids[start_pos..end_pos];
+                let finalize = end_pos == seq_len;
+                let maybe_tok = dec_rt
+                    .prefill_chunk(
+                        chunk,
+                        start_pos,
+                        TOKEN_AUDIO_PAD,
+                        Some(&encoded),
+                        audio_offset,
+                        &chunked_pages,
+                        finalize,
+                        finalize.then_some(&mut chunked_logits[..]),
+                    )
+                    .expect("prefill_chunk failed");
+                audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                if finalize {
+                    chunked_tok = maybe_tok;
+                }
+                start_pos = end_pos;
+            }
+            assert_eq!(audio_offset, audio_tokens, "{label}: chunk audio_offset drift");
+            let chunked_tok = chunked_tok.expect("finalize chunk must return next token");
+
+            // 1. Compare last-token FP32 logits.
+            let mut max_logit_diff = 0.0f32;
+            let mut sum_logit_diff = 0.0f64;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b) in single_logits.iter().zip(&chunked_logits) {
+                assert!(a.is_finite() && b.is_finite(), "{label}: non-finite logits");
+                let d = (a - b).abs();
+                if d > max_logit_diff {
+                    max_logit_diff = d;
+                }
+                sum_logit_diff += d as f64;
+                dot += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+            }
+            let logit_cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            let mean_logit_diff = sum_logit_diff / (QWEN3_ASR_DEC_VOCAB as f64);
+
+            // 2. Copy KV cache D2H and compare every written BF16 element across all
+            //    28 layers × 2 planes (K/V) × seq_len positions × 8 KV heads × 128 head_dim.
+            native_lib
+                .copy_d2h_quiescent(&mut kv_bytes, kv_buf)
+                .expect("copy_d2h_quiescent on KV backing failed");
+            let kv_u16: Vec<u16> = kv_bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let page_stride =
+                QWEN3_ASR_DEC_KV_HEADS * QWEN3_ASR_DEC_PAGE_SIZE * QWEN3_ASR_DEC_HEAD_DIM;
+            let elems_per_plane = MAX_PAGES * page_stride;
+
+            let mut kv_total = 0u64;
+            let mut kv_mismatches = 0u64;
+            let mut max_kv_abs_diff = 0.0f32;
+            let mut sum_kv_abs_diff = 0.0f64;
+            let mut max_kv_ulp_diff = 0u16;
+            let mut kv_dot = 0.0f64;
+            let mut kv_na = 0.0f64;
+            let mut kv_nb = 0.0f64;
+
+            let mut l0_total = 0u64;
+            let mut l0_mismatches = 0u64;
+            let mut l0_max_ulp = 0u16;
+            let mut l0_max_abs = 0.0f32;
+            let mut l0_max_abs_pair = (0.0f32, 0.0f32, 0u16);
+            let mut l0_sum_abs = 0.0f64;
+            let mut l0_dot = 0.0f64;
+            let mut l0_na = 0.0f64;
+            let mut l0_nb = 0.0f64;
+
+            for layer in 0..QWEN3_ASR_DEC_LAYERS {
+                for plane_kind in 0..2 {
+                    let plane_base = (layer * 2 + plane_kind) * elems_per_plane;
+                    for pos in 0..seq_len {
+                        let logical_page = pos / QWEN3_ASR_DEC_PAGE_SIZE;
+                        let slot = pos % QWEN3_ASR_DEC_PAGE_SIZE;
+                        let p_single = single_pages[logical_page] as usize;
+                        let p_chunked = chunked_pages[logical_page] as usize;
+                        for head in 0..QWEN3_ASR_DEC_KV_HEADS {
+                            let in_page = (head * QWEN3_ASR_DEC_PAGE_SIZE + slot)
+                                * QWEN3_ASR_DEC_HEAD_DIM;
+                            let idx_s = plane_base + p_single * page_stride + in_page;
+                            let idx_c = plane_base + p_chunked * page_stride + in_page;
+                            for d in 0..QWEN3_ASR_DEC_HEAD_DIM {
+                                let a = kv_u16[idx_s + d];
+                                let b = kv_u16[idx_c + d];
+                                kv_total += 1;
+                                let ulp = if a != b {
+                                    kv_mismatches += 1;
+                                    let u = bf16_ordered(a).abs_diff(bf16_ordered(b));
+                                    if u > max_kv_ulp_diff {
+                                        max_kv_ulp_diff = u;
+                                    }
+                                    u
+                                } else {
+                                    0
+                                };
+                                let fa = bf16_to_f32(a);
+                                let fb = bf16_to_f32(b);
+                                let diff = (fa - fb).abs();
+                                if diff > max_kv_abs_diff {
+                                    max_kv_abs_diff = diff;
+                                }
+                                sum_kv_abs_diff += diff as f64;
+                                kv_dot += (fa as f64) * (fb as f64);
+                                kv_na += (fa as f64) * (fa as f64);
+                                kv_nb += (fb as f64) * (fb as f64);
+                                if layer == 0 {
+                                    l0_total += 1;
+                                    if a != b {
+                                        l0_mismatches += 1;
+                                        if ulp > l0_max_ulp {
+                                            l0_max_ulp = ulp;
+                                        }
+                                    }
+                                    if diff > l0_max_abs {
+                                        l0_max_abs = diff;
+                                        l0_max_abs_pair = (fa, fb, ulp);
+                                    }
+                                    l0_sum_abs += diff as f64;
+                                    l0_dot += (fa as f64) * (fb as f64);
+                                    l0_na += (fa as f64) * (fa as f64);
+                                    l0_nb += (fb as f64) * (fb as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let kv_cos = kv_dot / (kv_na.sqrt() * kv_nb.sqrt()).max(1e-30);
+            let kv_mean_abs = sum_kv_abs_diff / (kv_total as f64);
+            let kv_exact_pct = 100.0 * (kv_total - kv_mismatches) as f64 / kv_total as f64;
+            let l0_cos = l0_dot / (l0_na.sqrt() * l0_nb.sqrt()).max(1e-30);
+            let l0_mean_abs = l0_sum_abs / (l0_total as f64);
+            let l0_exact_pct = 100.0 * (l0_total - l0_mismatches) as f64 / l0_total as f64;
+            eprintln!(
+                "[PREFILL_EQUIV {label}] seq_len={seq_len} tok={single_tok}=={chunked_tok} \
+                 logits(max_diff={max_logit_diff:.6}, mean_diff={mean_logit_diff:.6}, cos={logit_cos:.8}) \
+                 l0_kv(exact={l0_exact_pct:.4}%, mean_abs={l0_mean_abs:.6}, max_abs={l0_max_abs:.6} [a={} b={} ulp={}], cos={l0_cos:.10}) \
+                 all_kv(elems={kv_total}, exact={kv_exact_pct:.4}%, mean_abs={kv_mean_abs:.6}, max_abs={max_kv_abs_diff:.6}, cos={kv_cos:.8})",
+                l0_max_abs_pair.0, l0_max_abs_pair.1, l0_max_abs_pair.2
+            );
+
+            assert_eq!(
+                single_tok, chunked_tok,
+                "{label}: greedy argmax mismatch (single={single_tok}, chunked={chunked_tok})"
+            );
+            if seq_len <= CHUNK_SIZE {
+                assert_eq!(
+                    max_logit_diff, 0.0,
+                    "{label}: single-chunk prefill_chunk must be bitwise identical to prefill on logits"
+                );
+                assert_eq!(
+                    kv_mismatches, 0,
+                    "{label}: single-chunk prefill_chunk must be bitwise identical to prefill on KV cache"
+                );
+            } else {
+                // Multi-chunk 256-tok prefill differs from single-shot (257/512) only by
+                // cuBLAS GEMM tile / <=4-row GEMV BF16 reduction order: Layer 0 KV matches
+                // to >99.9% exact BF16 bits (1-ULP on high-magnitude channels, cos >= 0.9999999),
+                // and 28-layer propagated logits & full KV cache stay tightly aligned (cos >= 0.9998)
+                // with identical greedy argmax.
+                assert!(
+                    l0_cos >= 0.9999999 && l0_exact_pct >= 99.9 && l0_mean_abs < 1e-3 && l0_max_abs_pair.2 <= 2,
+                    "{label}: layer-0 KV cache drift too large (cos={l0_cos}, exact={l0_exact_pct}%, mean_abs={l0_mean_abs}, max_abs={l0_max_abs} pair={l0_max_abs_pair:?})"
+                );
+                assert!(
+                    logit_cos >= 0.9998 && mean_logit_diff < 0.25 && max_logit_diff < 1.0,
+                    "{label}: logit drift too large (cos={logit_cos}, mean_diff={mean_logit_diff}, max_diff={max_logit_diff})"
+                );
+                assert!(
+                    kv_cos >= 0.9998 && kv_mean_abs < 0.05,
+                    "{label}: KV cache drift too large (cos={kv_cos}, mean_abs={kv_mean_abs}, max_abs={max_kv_abs_diff})"
+                );
+            }
+        }
+
+        // Optional 300 s full-decode diagnostic (when QWEN3_ASR_300S_WAV is set):
+        // compare single-shot prefill() vs 256-token prefill_chunk() end-to-end
+        // greedy transcript on the exact 300 s fixture to verify repeat coverage.
+        if let Ok(wav300) = std::env::var("QWEN3_ASR_300S_WAV") {
+            drop(dec_rt);
+            let packed8k = load_and_pack_weights(&snapshot, &cfg, DEFAULT_POOL_TOKENS)
+                .expect("load_and_pack_weights 8192");
+            let dec8k_ledger =
+                NativeQwen3AsrDecoder::required(&native_lib_path, &packed8k.decoder_spec).unwrap();
+            let mut dec8k = NativeQwen3AsrDecoder::load(
+                &native_lib_path,
+                &packed8k.decoder_spec,
+                device,
+                dec8k_ledger.total_bytes().unwrap(),
+                &packed8k.decoder_weights,
+            )
+            .expect("NativeQwen3AsrDecoder::load 8192");
+            let wav300_bytes = std::fs::read(&wav300).expect("reading QWEN3_ASR_300S_WAV");
+            let pcm300 = cuteafd_loader_io::media::audio::decode_at_rate(
+                &wav300_bytes,
+                cuteafd_loader_io::media::audio::AudioFormat::Wav,
+                AudioDecodeLimits::default(),
+                16_000,
+            )
+            .expect("decode 300s wav");
+            let encoded300 = audio_rt.encode_to_device(&pcm300).expect("encode 300s");
+            let plan300 = build_asr_prompt_and_reserve_kv(
+                &tokenizer,
+                encoded300.token_count(),
+                Some("English"),
+                None,
+                DEFAULT_POOL_TOKENS as usize,
+                DEFAULT_MAX_NEW_TOKENS,
+            )
+            .expect("plan 300s");
+            let pages8k: Vec<i32> =
+                (0..(DEFAULT_POOL_TOKENS as i32 / QWEN3_ASR_DEC_PAGE_SIZE as i32)).collect();
+            for chunked in [false, true] {
+                let first_tok = if chunked {
+                    let mut audio_off = 0usize;
+                    let mut start = 0usize;
+                    let mut last = 0u32;
+                    while start < plan300.token_ids.len() {
+                        let end = (start + CHUNK_SIZE).min(plan300.token_ids.len());
+                        let ch = &plan300.token_ids[start..end];
+                        let fin = end == plan300.token_ids.len();
+                        let t = dec8k
+                            .prefill_chunk(
+                                ch,
+                                start,
+                                TOKEN_AUDIO_PAD,
+                                Some(&encoded300),
+                                audio_off,
+                                &pages8k,
+                                fin,
+                                None,
+                            )
+                            .expect("300s prefill_chunk");
+                        audio_off += ch.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                        if let Some(tok) = t {
+                            last = tok;
+                        }
+                        start = end;
+                    }
+                    last
+                } else {
+                    dec8k
+                        .prefill(
+                            &plan300.token_ids,
+                            TOKEN_AUDIO_PAD,
+                            Some(&encoded300),
+                            &pages8k,
+                            None,
+                        )
+                        .expect("300s prefill")
+                };
+                let mut gen = Vec::new();
+                let mut next = first_tok;
+                let mut pos = plan300.token_ids.len() as i32;
+                while gen.len() < plan300.effective_max_new_tokens {
+                    if cfg.eos_token_ids.contains(&next) {
+                        break;
+                    }
+                    gen.push(next);
+                    next = dec8k
+                        .decode_one(next, pos, &pages8k, None)
+                        .expect("300s decode_one");
+                    pos += 1;
+                }
+                let raw = tokenizer.decode_ids(&gen, false).unwrap().text;
+                let (_, txt) = parse_asr_output(&raw, Some("English"));
+                let repeats = txt.matches("solo music").count();
+                eprintln!(
+                    "[300S_AUDIT chunked={chunked}] output_tokens={} chars={} repeats_solo_music={} tail={:?}",
+                    gen.len(),
+                    txt.len(),
+                    repeats,
+                    &txt[txt.len().saturating_sub(240)..]
+                );
+            }
+        }
     }
 }

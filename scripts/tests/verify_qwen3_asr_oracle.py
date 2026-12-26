@@ -2103,6 +2103,10 @@ def run_http_wer_and_hallucination_gate(
         assert hdrs.get("x-cuteafd-truncated") == "false", (
             f"Forced-English runaway on {label}: finish={hdrs.get('x-cuteafd-finish-reason')!r} text={forced_payload['text']!r}"
         )
+        if label == "silence":
+            assert forced_payload["text"] == "", (
+                f"Forced-English digital silence must return empty transcript: {forced_payload['text']!r}"
+            )
 
 
 def main() -> int:

@@ -16,6 +16,10 @@ use tokio::sync::Notify;
 struct State {
     scheduler: bool,
     scheduler_owner: bool,
+    /// Set once a primary paired scheduler attaches via [`GpuTurn::scheduler`].
+    /// Never cleared on drop so `is_closed()` stays distinct from an unattached
+    /// paired turn where a primary scheduler forgot to register.
+    scheduler_attached: bool,
     scheduler_waiting: bool,
     /// Set when a `MediaTurn` finishes while the primary scheduler is waiting
     /// (and no `joining()` drain is active) so back-to-back `media()` bursts
@@ -42,6 +46,7 @@ impl std::fmt::Debug for GpuTurn {
         f.debug_struct("GpuTurn")
             .field("stall", &self.stall)
             .field("scheduler", &state.scheduler)
+            .field("scheduler_attached", &state.scheduler_attached)
             .field("media_waiting", &state.media_waiting)
             .field("joining", &state.joining)
             .field("stalled", &state.stalled)
@@ -86,6 +91,13 @@ impl GpuTurn {
         state.closed || state.stalled
     }
 
+    /// True once a primary paired scheduler has attached via [`Self::scheduler`].
+    /// Used by [`acquire_sidecar_turn`] to fail closed if a multi-RTX primary
+    /// scheduler forgot to attach to the shared TP2 turn.
+    pub fn is_scheduler_attached(&self) -> bool {
+        self.lock().scheduler_attached
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -112,6 +124,7 @@ impl GpuTurn {
                 "at most one primary SchedulerTurn may attach to a GpuTurn; co-resident sidecars must use GpuTurn::media()"
             );
             state.scheduler_owner = true;
+            state.scheduler_attached = true;
         }
         if let Err(err) = self.take() {
             self.lock().scheduler_owner = false;
@@ -429,12 +442,17 @@ pub fn primary_process_gpu_turn(paired: bool) -> Option<Arc<GpuTurn>> {
 
 /// Acquire a bounded co-resident GPU turn for an in-process sidecar step when
 /// sharing a 2-GPU paired primary process; returns `Ok(None)` with zero
-/// overhead on 1-GPU launches, and fails closed once the paired primary turn
-/// has closed or stalled.
+/// overhead on 1-GPU launches, and fails closed if no primary paired scheduler
+/// ever attached to the turn or once the paired primary turn has closed or stalled.
 pub fn acquire_sidecar_turn(turn: Option<&GpuTurn>) -> anyhow::Result<Option<MediaTurn<'_>>> {
     let Some(turn) = turn else {
         return Ok(None);
     };
+    if !turn.is_scheduler_attached() {
+        anyhow::bail!(
+            "paired primary scheduler never attached to shared TP2 GpuTurn; refusing unprotected sidecar CUDA work"
+        );
+    }
     let guard = turn.media();
     if guard.closed {
         anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
@@ -617,7 +635,18 @@ mod tests {
             assert!(Arc::ptr_eq(&primary, &shared));
             assert!(primary_process_gpu_turn(false).is_none());
 
+            // Fail closed before a primary SchedulerTurn attaches (unattached TP2 guard).
+            assert!(!shared.is_scheduler_attached());
+            let unattached_err = acquire_sidecar_turn(Some(&shared))
+                .err()
+                .expect("unattached paired GpuTurn must refuse sidecar CUDA work");
+            assert!(
+                format!("{unattached_err:#}").contains("never attached"),
+                "{unattached_err:#}"
+            );
+
             let scheduler = shared.scheduler().unwrap();
+            assert!(shared.is_scheduler_attached());
             assert!(!shared.has_waiters());
             let (entered, seen) = mpsc::channel();
             let sidecar = {
@@ -653,12 +682,17 @@ mod tests {
         let _duplicate = turn.scheduler();
     }
 
-    /// Review #4739 Important 2: 60-burst back-to-back sidecar/media simulation.
-    /// Previously, immediate `media()` re-acquisition starved the waiting primary
-    /// scheduler to ~1 round across 60 × 16 ms (~1 s) of bursts. With fairness,
-    /// every released `MediaTurn` yields to a waiting scheduler so primary and
-    /// media alternate ~1:1, while an idle scheduler leaves back-to-back bursts
-    /// completely unthrottled.
+    /// Review #4739 Important 2 + Review #4813 Important 1: 60-burst back-to-back
+    /// sidecar/media simulation.
+    /// - With fairness, every released `MediaTurn` yields to a waiting scheduler so
+    ///   primary and media alternate ~1:1 when the scheduler offers once per active
+    ///   step (top-of-loop offer gated on `!active`, plus the pre-decode offer).
+    /// - When `!active` (stalled/admitting), the top-of-loop offer still yields to
+    ///   media cleanly.
+    /// - Double-offering twice unconditionally per active step lets a waiting sidecar
+    ///   claim TWO bursts per primary step (~BURSTS/2 primary rounds), proving why
+    ///   active scheduler loops must gate their top-of-loop offer on idle/no-active.
+    /// - When the primary scheduler is idle, back-to-back bursts run unthrottled.
     #[test]
     fn back_to_back_media_bursts_do_not_starve_waiting_scheduler_and_run_unthrottled_when_idle() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -684,8 +718,15 @@ mod tests {
         };
 
         until_waiting(&turn);
+        // Model both offer sites of the scheduler loops: top-of-loop (only when
+        // nothing is active) and right before decode. With active=true, only the
+        // pre-decode offer executes per step so primary and media alternate ~1:1.
+        let active = true;
         let mut primary_rounds = 0usize;
         while !done.load(Ordering::Acquire) {
+            if !active {
+                primary.offer().unwrap();
+            }
             primary.offer().unwrap();
             primary_rounds += 1;
             // Short simulated primary decode step.
@@ -697,6 +738,58 @@ mod tests {
             primary_rounds >= BURSTS - 2,
             "primary scheduler was starved during {BURSTS} back-to-back 16ms media bursts: got only {primary_rounds} rounds"
         );
+
+        // Regression proof (Review #4813 #1): making BOTH offers unconditionally on
+        // every active step lets a waiting back-to-back sidecar take TWO bursts per
+        // primary round (halving primary rounds to ~BURSTS/2).
+        const DOUBLE_BURSTS: usize = 20;
+        let done_double = Arc::new(AtomicBool::new(false));
+        let media_runs_double = Arc::new(AtomicUsize::new(0));
+        let double_sidecar = {
+            let turn = Arc::clone(&turn);
+            let done_double = Arc::clone(&done_double);
+            let media_runs_double = Arc::clone(&media_runs_double);
+            thread::spawn(move || {
+                for _ in 0..DOUBLE_BURSTS {
+                    let _guard = turn.media();
+                    media_runs_double.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(8));
+                }
+                done_double.store(true, Ordering::Release);
+            })
+        };
+        until_waiting(&turn);
+        let mut double_offer_rounds = 0usize;
+        while !done_double.load(Ordering::Acquire) {
+            primary.offer().unwrap();
+            primary.offer().unwrap();
+            double_offer_rounds += 1;
+            thread::sleep(Duration::from_millis(1));
+        }
+        double_sidecar.join().unwrap();
+        assert_eq!(media_runs_double.load(Ordering::Relaxed), DOUBLE_BURSTS);
+        assert!(
+            double_offer_rounds <= DOUBLE_BURSTS / 2 + 2,
+            "unconditional double-offer should hand two bursts per round (got {double_offer_rounds} rounds for {DOUBLE_BURSTS} bursts)"
+        );
+
+        // When active=false (e.g. stalled/media-pending), the top-of-loop offer
+        // alone still yields cleanly to a waiting sidecar.
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let stalled_sidecar = {
+            let turn = Arc::clone(&turn);
+            thread::spawn(move || {
+                let _guard = turn.media();
+                stalled_tx.send(()).unwrap();
+            })
+        };
+        until_waiting(&turn);
+        let active_stalled = false;
+        if !active_stalled {
+            primary.offer().unwrap();
+        }
+        stalled_rx.recv_timeout(TEST_WAIT).unwrap();
+        stalled_sidecar.join().unwrap();
 
         // When the primary scheduler is idle, 60 back-to-back media bursts complete
         // unthrottled without needing any offer().

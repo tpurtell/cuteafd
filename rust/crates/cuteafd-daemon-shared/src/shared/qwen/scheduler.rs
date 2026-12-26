@@ -1903,7 +1903,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         // A timed-out peer wait skipped itself: every paired engine of this
         // process is terminal, whether or not its backend checks the record.
         engine.library().check_peer_wait_timeout()?;
-        offer()?;
+        if active.is_empty() {
+            offer()?;
+        }
         // Poll elastic VMM wake/completion/idle-evict events between complete step submissions.
         engine.poll_elastic_vmm(cache, family)?;
         engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
@@ -6142,6 +6144,139 @@ mod probed_decode_tests {
             Box::new(|_, _, _| {}),
         )?;
 
+        Ok(())
+    }
+
+    /// Review #4813 Important 1: while primary decode requests are active, the
+    /// scheduler loop must offer the paired `GpuTurn` ONCE per decode step (not
+    /// twice via both an unconditional top-of-loop offer and the pre-decode offer).
+    /// With a back-to-back sidecar constantly waiting on `GpuTurn::media()`, each
+    /// primary decode step may grant at most 1 sidecar burst (never 2).
+    #[test]
+    fn primary_active_decode_offers_gpu_turn_once_per_step_not_twice() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/fair-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let (tx, mut rx) = mpsc::channel(4);
+        const DECODE_TOKENS: usize = 24;
+        let (req, mut ev) = make_native_request("a", DECODE_TOKENS);
+        tx.blocking_send(req)?;
+        drop(tx);
+
+        let decode_steps = Arc::new(AtomicUsize::new(0));
+        let prefill_done = Arc::new(AtomicBool::new(false));
+        let decode_bursts = Arc::new(AtomicUsize::new(0));
+        let stop_sidecar = Arc::new(AtomicBool::new(false));
+
+        let prefill_done_hook = Arc::clone(&prefill_done);
+        let decode_steps_hook = Arc::clone(&decode_steps);
+        let family_drops = Arc::new(AtomicUsize::new(0));
+        let backend = SidecarFixtureBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops,
+            on_prefill: Box::new(move || {
+                prefill_done_hook.store(true, Ordering::Release);
+                Ok(())
+            }),
+            on_decode: Box::new(move || {
+                decode_steps_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            on_poll_idle: None,
+            stop_signal: None,
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+
+        std::thread::scope(|scope| -> Result<()> {
+            let turn_sidecar = Arc::clone(&turn);
+            let prefill_done_s = Arc::clone(&prefill_done);
+            let decode_bursts_s = Arc::clone(&decode_bursts);
+            let stop_s = Arc::clone(&stop_sidecar);
+            let sidecar = scope.spawn(move || {
+                // Wait until primary has attached its SchedulerTurn and entered
+                // active decoding before counting back-to-back bursts.
+                while !turn_sidecar.is_scheduler_attached() && !stop_s.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                while !stop_s.load(Ordering::Acquire) {
+                    let guard = turn_sidecar.media();
+                    if guard.closed {
+                        break;
+                    }
+                    if prefill_done_s.load(Ordering::Acquire) {
+                        decode_bursts_s.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Hold each burst briefly so any second back-to-back offer()
+                    // inside the same primary loop iteration would deterministically
+                    // grant a second burst before the next decode step.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::clone(&turn)),
+                || Ok(()),
+            );
+            stop_sidecar.store(true, Ordering::Release);
+            sidecar.join().unwrap();
+            res
+        })?;
+
+        let mut emitted = 0usize;
+        while let Ok(item) = ev.try_recv() {
+            match item? {
+                InferenceChunk::Token { .. } => emitted += 1,
+                InferenceChunk::Text { content_tokens, .. } => emitted += content_tokens,
+                _ => {}
+            }
+        }
+        assert_eq!(emitted, DECODE_TOKENS);
+        let steps = decode_steps.load(Ordering::SeqCst);
+        let bursts = decode_bursts.load(Ordering::SeqCst);
+        assert_eq!(steps, DECODE_TOKENS - 1, "expected 1 prefill token + {} decode steps", DECODE_TOKENS - 1);
+        // With 1 offer per active decode step (+ at most 1 final top-of-loop offer
+        // after active empties before shutdown), bursts cannot exceed steps + 2.
+        // A double-offer regression grants ~2 * steps bursts and fails immediately!
+        assert!(
+            bursts <= steps + 2,
+            "double-offer regression: sidecar took {bursts} bursts during {steps} active decode steps (expected <= {})",
+            steps + 2
+        );
+        assert!(
+            bursts >= steps / 2,
+            "fairness regression: sidecar took only {bursts} bursts during {steps} active decode steps"
+        );
         Ok(())
     }
 }

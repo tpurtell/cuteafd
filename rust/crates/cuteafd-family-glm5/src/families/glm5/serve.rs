@@ -739,11 +739,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
         let devices = engine.census_physical_devices()?;
         opened.startup_probe(&devices, "glm/ready", Some(&census), true)?;
     }
-    let gpu_turn = media.encoder().gpu_turn().or_else(|| {
-        (engine.ranks() > 1)
-            .then(crate::shared::gpu_turn::process_paired_turn)
-            .flatten()
-    });
+    let gpu_turn = resolve_scheduler_gpu_turn(media.encoder().gpu_turn());
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
     // The first sample exists before readiness, so the stats never lack host_cache.
@@ -752,7 +748,9 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     crate::shared::api::run_scheduler(|| {
     loop {
         engine.require_live()?;
-        offer()?;
+        if active.is_empty() {
+            offer()?;
+        }
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
@@ -1626,6 +1624,16 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
     Ok(Some(finished))
 }
 
+/// Always attach to an installed process-wide paired `GpuTurn` even if a
+/// `--split-device` launch fell back to 1 card after P2P probing, because
+/// co-resident sidecars already hold the process turn and require an attached
+/// primary scheduler.
+fn resolve_scheduler_gpu_turn(
+    media_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>> {
+    media_turn.or_else(crate::shared::gpu_turn::process_paired_turn)
+}
+
 #[cfg(test)]
 mod media_tests {
     #[test]
@@ -2098,5 +2106,24 @@ mod constrained_spec_tests {
             assert_eq!(on[1].1, InferenceFinishReason::Length);
             assert!(!on[1].2);
         }
+    }
+
+    #[test]
+    fn p2p_fallback_one_card_still_attaches_process_paired_gpu_turn() {
+        use crate::shared::gpu_turn::{
+            acquire_sidecar_turn, install_process_paired_turn, GpuTurn, SchedulerMedia,
+        };
+        let turn = std::sync::Arc::new(GpuTurn::new());
+        let _guard = install_process_paired_turn(std::sync::Arc::clone(&turn));
+        // Simulates P2P probe fallback to 1 card with vision off (`media_turn = None`):
+        // the scheduler must still attach to the process-wide paired GpuTurn so
+        // co-resident sidecars do not fail closed with "never attached".
+        let resolved = super::resolve_scheduler_gpu_turn(None)
+            .expect("1-card P2P fallback must still resolve process_paired_turn");
+        assert!(std::sync::Arc::ptr_eq(&resolved, &turn));
+        let _media = SchedulerMedia::new(Some(resolved.as_ref())).unwrap();
+        assert!(turn.is_scheduler_attached());
+        drop(_media);
+        assert!(acquire_sidecar_turn(Some(&turn)).is_err());
     }
 }

@@ -694,7 +694,12 @@ pub(crate) fn router_for_model_with_sessions(
             gateway.sessions = sessions;
         }
         if let Some(search) = &mount.search { gateway = gateway.with_search(search.clone()); }
-        if let Some(transcriber) = &mount.transcriber { gateway = gateway.with_transcriber(transcriber.clone()); }
+        let transcriber = mount.transcriber.clone().or_else(|| {
+            sidecars
+                .as_ref()
+                .and_then(|s| s.realtime_transcriber(mount.gate.clone(), mount.models.accept_any))
+        });
+        if let Some(transcriber) = transcriber { gateway = gateway.with_transcriber(transcriber); }
         let synthesizer = mount
             .synthesizer
             .clone()

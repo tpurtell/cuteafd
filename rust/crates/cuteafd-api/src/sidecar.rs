@@ -45,9 +45,13 @@ use tower::{Layer as _, ServiceExt};
 
 use crate::{
     audio_transcriptions::{
-        self, TranscriptionBackend, MAX_INFLIGHT_ASR_REQUESTS, MAX_MULTIPART_BODY_BYTES,
+        self, TranscriptionBackend, TranscriptionResponseFormat, MAX_INFLIGHT_ASR_REQUESTS,
+        MAX_MULTIPART_BODY_BYTES, MAX_PROMPT_BYTES,
     },
-    gateway::{ErrorKind, GatewayError, ModelMap, SessionStore, TurnGate},
+    gateway::{
+        ErrorKind, GatewayError, ModelMap, SessionStore, Transcriber, TranscriptEvent,
+        TranscriptStream, TranscriptionRequest as RealtimeTranscriptionRequest, TurnGate,
+    },
     openai::{
         health::HealthWitness, model_record_for, router_for_model_with_sessions, ConsoleHub,
         GatewayMount, ModelProfile, NativeLimits, NativeRequest, SharedStats,
@@ -530,6 +534,24 @@ impl SidecarRouter {
             .find_map(|e| e.tts_synthesizer.clone())
     }
 
+    /// Build an in-process `/v1/realtime` [`Transcriber`] backed directly by the
+    /// registered [`SidecarRole::SidecarAsr`] engine (zero HTTP loopback hop).
+    /// Returns `None` when no ASR sidecar is registered.
+    pub fn realtime_transcriber(
+        self: &Arc<Self>,
+        gate: Option<TurnGate>,
+        accept_any_model: bool,
+    ) -> Option<Arc<dyn Transcriber>> {
+        if !self.has_asr() {
+            return None;
+        }
+        Some(Arc::new(SidecarTranscriber::new(
+            Arc::clone(self),
+            gate,
+            accept_any_model,
+        )))
+    }
+
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
     /// (always true for a single LLM sidecar alongside any ASR/TTS sidecars), allowing
     /// the primary gateway to bind the exact same store so Responses IDs resolve
@@ -648,6 +670,376 @@ fn validate_model_token(token: &str, kind: &str, allow_trailing_star: bool) -> R
         );
     }
     Ok(())
+}
+
+/// Default wall-clock cap for a single `/v1/realtime` in-process ASR utterance.
+pub const DEFAULT_REALTIME_TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// In-process `/v1/realtime` [`Transcriber`] backed directly by a registered
+/// [`SidecarRole::SidecarAsr`] entry on [`SidecarRouter`] (zero HTTP loopback).
+#[derive(Clone)]
+pub struct SidecarTranscriber {
+    router: Arc<SidecarRouter>,
+    gate: Option<TurnGate>,
+    accept_any_model: bool,
+    timeout: Duration,
+}
+
+impl SidecarTranscriber {
+    pub fn new(
+        router: Arc<SidecarRouter>,
+        gate: Option<TurnGate>,
+        accept_any_model: bool,
+    ) -> Self {
+        Self {
+            router,
+            gate,
+            accept_any_model,
+            timeout: DEFAULT_REALTIME_TRANSCRIPTION_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn resolve_asr_entry(&self, requested: Option<&str>) -> Result<&SidecarEntry, GatewayError> {
+        let default_asr = || {
+            self.router
+                .entries()
+                .iter()
+                .find(|entry| entry.role == SidecarRole::SidecarAsr)
+        };
+        let requested = requested.map(str::trim).filter(|m| !m.is_empty());
+        match requested {
+            None => default_asr().ok_or_else(|| {
+                GatewayError::new(ErrorKind::Overloaded, "no ASR sidecar configured")
+                    .with_code("sidecar_unavailable")
+            }),
+            Some(name) => {
+                if let Some(entry) = self.router.resolve(name) {
+                    if entry.role != SidecarRole::SidecarAsr {
+                        return Err(GatewayError::invalid(format!(
+                            "model '{}' has role '{}' and does not support audio transcription",
+                            entry.model_id,
+                            entry.role.as_str()
+                        ))
+                        .with_param("input_audio_transcription.model"));
+                    }
+                    return Ok(entry);
+                }
+                if self.accept_any_model {
+                    if let Some(entry) = default_asr() {
+                        tracing::debug!(
+                            requested_model = name,
+                            served_asr_model = %entry.model_id,
+                            "mapping realtime transcription model to in-process ASR sidecar"
+                        );
+                        return Ok(entry);
+                    }
+                }
+                Err(GatewayError::invalid(format!(
+                    "unknown ASR transcription model '{name}'; check GET /v1/models for sidecar_asr models"
+                ))
+                .with_param("input_audio_transcription.model"))
+            }
+        }
+    }
+}
+
+async fn wait_realtime_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+fn record_realtime_asr_usage_error(
+    usage: Option<UsageHandle>,
+    model_requested: Option<String>,
+    model_served: Option<String>,
+    err: &GatewayError,
+) {
+    if let Some(usage) = usage {
+        usage.details(Details {
+            model_requested,
+            model_served,
+            stream: false,
+            n_audio: Some(1),
+            ..Default::default()
+        });
+        if err.kind == ErrorKind::Overloaded {
+            usage.engine_error(err.code.as_deref().unwrap_or("sidecar_unavailable"));
+        }
+        usage.finished(err.status());
+    }
+}
+
+fn record_realtime_asr_usage_cancelled(
+    usage: Option<UsageHandle>,
+    model_requested: Option<String>,
+    model_served: Option<String>,
+) {
+    if let Some(usage) = usage {
+        usage.details(Details {
+            model_requested,
+            model_served,
+            stream: false,
+            n_audio: Some(1),
+            ..Default::default()
+        });
+        usage.stop("cancelled");
+    }
+}
+
+impl Transcriber for SidecarTranscriber {
+    fn transcribe_stream(
+        &self,
+        req: RealtimeTranscriptionRequest,
+    ) -> futures::future::BoxFuture<'static, Result<TranscriptStream, GatewayError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let mut cancel = req.cancel;
+            let mut usage = req.usage;
+            let requested_model = req
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            if *cancel.borrow() {
+                record_realtime_asr_usage_cancelled(usage.take(), requested_model, None);
+                return Ok(Box::pin(futures::stream::empty()) as TranscriptStream);
+            }
+            let entry = match this.resolve_asr_entry(requested_model.as_deref()) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    record_realtime_asr_usage_error(usage.take(), requested_model, None, &err);
+                    return Err(err);
+                }
+            };
+            let served_model = entry.model_id.clone();
+            let model_requested_eff = requested_model.unwrap_or_else(|| served_model.clone());
+            if let Some(retry) = this.gate.as_ref().and_then(|gate| gate()) {
+                let err = GatewayError::new(
+                    ErrorKind::Overloaded,
+                    format!("a benchmark is running on this server; retry in about {retry} s"),
+                )
+                .with_code("benchmark_active");
+                record_realtime_asr_usage_error(
+                    usage.take(),
+                    Some(model_requested_eff),
+                    Some(served_model),
+                    &err,
+                );
+                return Err(err);
+            }
+            if let Some(reason) = entry.health.reason() {
+                let err = GatewayError::new(
+                    ErrorKind::Overloaded,
+                    format!("sidecar model '{}' is unavailable: {reason}", entry.model_id),
+                )
+                .with_code("sidecar_unavailable");
+                record_realtime_asr_usage_error(
+                    usage.take(),
+                    Some(model_requested_eff),
+                    Some(served_model),
+                    &err,
+                );
+                return Err(err);
+            }
+            let Some(backend) = entry.asr_backend.clone() else {
+                let err = GatewayError::new(
+                    ErrorKind::Overloaded,
+                    format!(
+                        "sidecar model '{}' ASR backend not initialized",
+                        entry.model_id
+                    ),
+                )
+                .with_code("sidecar_unavailable");
+                record_realtime_asr_usage_error(
+                    usage.take(),
+                    Some(model_requested_eff),
+                    Some(served_model),
+                    &err,
+                );
+                return Err(err);
+            };
+            let prompt = match req.prompt {
+                Some(p) if !p.is_empty() => {
+                    if p.len() > MAX_PROMPT_BYTES {
+                        let err = GatewayError::invalid(format!(
+                            "prompt field exceeds {MAX_PROMPT_BYTES} byte limit"
+                        ))
+                        .with_param("input_audio_transcription.prompt");
+                        record_realtime_asr_usage_error(
+                            usage.take(),
+                            Some(model_requested_eff),
+                            Some(served_model),
+                            &err,
+                        );
+                        return Err(err);
+                    }
+                    Some(p)
+                }
+                _ => None,
+            };
+            let language = req.language.and_then(|lang| {
+                let trimmed = lang.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            // Empty or sub-minimum (< 10 ms) realtime clips (for example a muted client
+            // hitting `idle_timeout_ms` via `drain_idle`) complete cleanly with an empty
+            // transcript rather than failing the realtime turn repeatedly.
+            match audio_transcriptions::realtime_audio_is_below_min_duration(&req.audio, &req.format) {
+                Ok(true) => {
+                    if let Some(usage) = usage.take() {
+                        usage.details(Details {
+                            model_requested: Some(model_requested_eff),
+                            model_served: Some(served_model),
+                            stream: false,
+                            n_audio: Some(1),
+                            stop_reason: Some("stop".into()),
+                            ..Default::default()
+                        });
+                        usage.tokens(0, 0, 0, 0);
+                        usage.finished(200);
+                    }
+                    let stream = futures::stream::once(async move {
+                        Ok(TranscriptEvent::Completed {
+                            text: String::new(),
+                            language,
+                            truncated: false,
+                        })
+                    });
+                    return Ok(Box::pin(stream) as TranscriptStream);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    record_realtime_asr_usage_error(
+                        usage.take(),
+                        Some(model_requested_eff),
+                        Some(served_model),
+                        &err,
+                    );
+                    return Err(err);
+                }
+            }
+            let wav_bytes = match audio_transcriptions::realtime_audio_to_wav(&req.audio, &req.format) {
+                Ok(wav) => wav,
+                Err(err) => {
+                    record_realtime_asr_usage_error(
+                        usage.take(),
+                        Some(model_requested_eff),
+                        Some(served_model),
+                        &err,
+                    );
+                    return Err(err);
+                }
+            };
+            let asr_req = audio_transcriptions::TranscriptionRequest {
+                audio_bytes: wav_bytes,
+                format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
+                filename: Some(format!("{}.wav", req.item_id)),
+                model: served_model.clone(),
+                language,
+                prompt,
+                temperature: 0.0,
+                response_format: TranscriptionResponseFormat::Json,
+            };
+            let health = entry.health.clone();
+            let timeout = this.timeout;
+            let stream = async_stream::try_stream! {
+                if *cancel.borrow() {
+                    record_realtime_asr_usage_cancelled(
+                        usage.take(),
+                        Some(model_requested_eff),
+                        Some(served_model),
+                    );
+                    return;
+                }
+                let outcome = {
+                    let fut = backend.transcribe(asr_req);
+                    tokio::pin!(fut);
+                    let sleep = tokio::time::sleep(timeout);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        biased;
+                        _ = wait_realtime_cancel(&mut cancel) => {
+                            record_realtime_asr_usage_cancelled(
+                                usage.take(),
+                                Some(model_requested_eff),
+                                Some(served_model),
+                            );
+                            return;
+                        }
+                        _ = &mut sleep => {
+                            Err(GatewayError::new(
+                                ErrorKind::Overloaded,
+                                format!(
+                                    "in-process ASR transcription timed out after {:.1}s",
+                                    timeout.as_secs_f64()
+                                ),
+                            )
+                            .with_code("transcription_timeout"))
+                        }
+                        res = &mut fut => res,
+                    }
+                };
+                match outcome {
+                    Ok(out) => {
+                        if *cancel.borrow() {
+                            record_realtime_asr_usage_cancelled(
+                                usage.take(),
+                                Some(model_requested_eff),
+                                Some(served_model),
+                            );
+                            return;
+                        }
+                        if let Some(usage) = usage.take() {
+                            usage.details(Details {
+                                model_requested: Some(model_requested_eff),
+                                model_served: Some(served_model),
+                                stream: false,
+                                n_audio: Some(1),
+                                stop_reason: Some(out.finish_reason.clone()),
+                                ..Default::default()
+                            });
+                            usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0);
+                            usage.finished(200);
+                        }
+                        yield TranscriptEvent::Completed {
+                            text: out.text,
+                            language: out.language,
+                            truncated: out.truncated,
+                        };
+                    }
+                    Err(mut err) => {
+                        if err.kind == ErrorKind::Overloaded
+                            && err.code.is_none()
+                            && health.reason().is_some()
+                        {
+                            err.code = Some("sidecar_unavailable".into());
+                        }
+                        record_realtime_asr_usage_error(
+                            usage.take(),
+                            Some(model_requested_eff),
+                            Some(served_model),
+                            &err,
+                        );
+                        Err(err)?;
+                    }
+                }
+            };
+            Ok(Box::pin(stream) as TranscriptStream)
+        })
+    }
 }
 
 /// State attached to the pre-endpoint sidecar middleware layer.
@@ -4340,5 +4732,974 @@ mod tests {
                 && tail.contains("evicted mid-decode"),
             "post-commit preemption must emit Anthropic SSE error event, got: {tail:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn sidecar_transcriber_direct_options_cancellation_timeout_and_fault_isolation() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const ASR_ID: &str = "Qwen/Qwen3-ASR-0.6B";
+
+        struct RecordingAsrBackend {
+            seen: Arc<Mutex<Vec<audio_transcriptions::TranscriptionRequest>>>,
+            block_until: Option<Arc<tokio::sync::Notify>>,
+            dropped: Arc<AtomicUsize>,
+            fail_overloaded: Arc<AtomicBool>,
+        }
+
+        struct DropWatch(Arc<AtomicUsize>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl TranscriptionBackend for RecordingAsrBackend {
+            fn transcribe(
+                &self,
+                req: audio_transcriptions::TranscriptionRequest,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<audio_transcriptions::TranscriptionOutput, GatewayError>,
+            > {
+                let seen = Arc::clone(&self.seen);
+                let block = self.block_until.clone();
+                let dropped = Arc::clone(&self.dropped);
+                let fail_overloaded = self.fail_overloaded.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    let _drop = DropWatch(dropped);
+                    seen.lock().unwrap().push(req.clone());
+                    if let Some(notify) = block {
+                        notify.notified().await;
+                    }
+                    if fail_overloaded {
+                        return Err(GatewayError::new(
+                            ErrorKind::Overloaded,
+                            "worker crashed",
+                        ));
+                    }
+                    // Verify WAV header parses cleanly through the real 16 kHz resampler!
+                    let pcm_16k = cuteafd_loader_io::media::audio::decode_asr_16k(
+                        &req.audio_bytes,
+                        req.format,
+                        cuteafd_loader_io::media::audio::AudioDecodeLimits::default(),
+                    )
+                    .map_err(|e| GatewayError::invalid(e.to_string()))?;
+                    Ok(audio_transcriptions::TranscriptionOutput {
+                        text: format!(
+                            "samples={}:lang={}:prompt={}",
+                            pcm_16k.len(),
+                            req.language.as_deref().unwrap_or("auto"),
+                            req.prompt.as_deref().unwrap_or("")
+                        ),
+                        language: req.language,
+                        duration_seconds: pcm_16k.len() as f64 / 16_000.0,
+                        prompt_tokens: 20,
+                        output_tokens: 4,
+                        truncated: false,
+                        finish_reason: "stop".into(),
+                        compute_start_ms: None,
+                        compute_end_ms: None,
+                    })
+                })
+            }
+        }
+
+        let fault = Arc::new(Mutex::new(None::<String>));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let fail_overloaded = Arc::new(AtomicBool::new(false));
+        let f = fault.clone();
+
+        let (s_tx, mut s_rx) = mpsc::channel(4);
+        tokio::spawn(async move { while s_rx.recv().await.is_some() {} });
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let asr_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(move || f.lock().unwrap().clone())),
+            None,
+            Arc::new(RecordingAsrBackend {
+                seen: seen.clone(),
+                block_until: None,
+                dropped: dropped.clone(),
+                fail_overloaded: fail_overloaded.clone(),
+            }),
+        );
+
+        // Router with NO ASR sidecar returns None for realtime_transcriber.
+        let llm_only = Arc::new(SidecarRouter::new(vec![lfm3_entry.clone()]).unwrap());
+        assert!(llm_only.realtime_transcriber(None, true).is_none());
+
+        let router = Arc::new(SidecarRouter::new(vec![lfm3_entry, asr_entry]).unwrap());
+        let transcriber = router
+            .realtime_transcriber(None, true)
+            .expect("ASR sidecar must build realtime Transcriber");
+
+        // 1. 24 kHz PCM16 (0.25 s = 6,000 samples -> 4,000 samples @ 16 kHz) with whisper-1 fallback + language/prompt + usage token preservation.
+        let usage_sink = Arc::new(crate::usage::tests::Sink::default());
+        let usage_parent = UsageHandle::new(
+            crate::usage::Record {
+                rid: "ws_conn_1".into(),
+                ts_ms: 0,
+                protocol: "realtime_session".into(),
+                ..Default::default()
+            },
+            usage_sink.clone(),
+        );
+        let usage_child = usage_parent.child("audio_transcriptions");
+        usage_child.session("sess_direct_1".into(), "explicit");
+        let pcm_24k = vec![0x10u8, 0x04].repeat(6_000);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut stream = transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_24k".into(),
+                format: "pcm16".into(),
+                audio: pcm_24k,
+                model: Some("whisper-1".into()),
+                language: Some("en".into()),
+                prompt: Some("CuteAFD".into()),
+                cancel: cancel_rx,
+                usage: Some(usage_child),
+            })
+            .await
+            .unwrap();
+        let ev = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            ev,
+            TranscriptEvent::Completed {
+                text: "samples=4000:lang=en:prompt=CuteAFD".into(),
+                language: Some("en".into()),
+                truncated: false,
+            }
+        );
+        assert!(stream.next().await.is_none());
+        {
+            let rows = usage_sink.0.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].protocol, "audio_transcriptions");
+            assert_eq!(rows[0].model_requested.as_deref(), Some("whisper-1"));
+            assert_eq!(rows[0].model_served.as_deref(), Some(ASR_ID));
+            assert_eq!(rows[0].tokens_in, Some(20));
+            assert_eq!(rows[0].tokens_out, Some(4));
+            assert_eq!(rows[0].n_audio, Some(1));
+            assert_eq!(rows[0].session_id.as_deref(), Some("sess_direct_1"));
+            assert_eq!(rows[0].stop_reason.as_deref(), Some("stop"));
+            assert_eq!(rows[0].outcome, "ok");
+        }
+
+        // 1b. Empty and sub-minimum (<10 ms) clips complete cleanly with "" without invoking the GPU backend.
+        let calls_before_empty = seen.lock().unwrap().len();
+        for (item_id, fmt, audio) in [
+            ("item_empty_24k", "pcm16", vec![]),
+            ("item_short_24k", "pcm16", vec![0u8; 200 * 2]),
+            ("item_empty_ulaw", "g711_ulaw", vec![]),
+            ("item_short_ulaw", "g711_ulaw", vec![0x80u8; 40]),
+        ] {
+            let (_ce, cancel_empty) = tokio::sync::watch::channel(false);
+            let u_empty = usage_parent.child("audio_transcriptions");
+            let mut s_empty = transcriber
+                .transcribe_stream(RealtimeTranscriptionRequest {
+                    item_id: item_id.into(),
+                    format: fmt.into(),
+                    audio,
+                    model: Some("qwen3-asr".into()),
+                    language: Some("en".into()),
+                    prompt: None,
+                    cancel: cancel_empty,
+                    usage: Some(u_empty),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                s_empty.next().await.unwrap().unwrap(),
+                TranscriptEvent::Completed {
+                    text: String::new(),
+                    language: Some("en".into()),
+                    truncated: false,
+                },
+                "empty/short clip {item_id} must return empty transcript cleanly"
+            );
+            assert!(s_empty.next().await.is_none());
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            calls_before_empty,
+            "empty/sub-minimum clips must short-circuit without calling the ASR backend"
+        );
+        // Odd-byte PCM16 still fails closed with InvalidRequest.
+        let (_co, cancel_odd) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            transcriber
+                .transcribe_stream(RealtimeTranscriptionRequest {
+                    item_id: "item_odd".into(),
+                    format: "pcm16".into(),
+                    audio: vec![1, 2, 3],
+                    model: Some("qwen3-asr".into()),
+                    language: None,
+                    prompt: None,
+                    cancel: cancel_odd,
+                    usage: None,
+                })
+                .await
+                .err()
+                .expect("odd-byte PCM16 must still fail closed")
+                .kind,
+            ErrorKind::InvalidRequest
+        );
+
+        // 2. 16 kHz PCM16 (0.25 s = 4,000 samples -> identity 4,000 samples @ 16 kHz) with model=None.
+        let pcm_16k = vec![0x20u8, 0x02].repeat(4_000);
+        let (_c2, cancel_rx2) = tokio::sync::watch::channel(false);
+        let mut stream_16k = transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_16k".into(),
+                format: "pcm16_16k".into(),
+                audio: pcm_16k,
+                model: None,
+                language: None,
+                prompt: None,
+                cancel: cancel_rx2,
+                usage: None,
+            })
+            .await
+            .unwrap();
+        let ev16 = stream_16k.next().await.unwrap().unwrap();
+        assert_eq!(
+            ev16,
+            TranscriptEvent::Completed {
+                text: "samples=4000:lang=auto:prompt=".into(),
+                language: None,
+                truncated: false,
+            }
+        );
+
+        // 3. Passing a non-ASR sidecar model ("lfm3") fails closed with InvalidRequest.
+        let (_c3, cancel_rx3) = tokio::sync::watch::channel(false);
+        let err_wrong_role = transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_bad_role".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: Some("lfm3".into()),
+                language: None,
+                prompt: None,
+                cancel: cancel_rx3,
+                usage: None,
+            })
+            .await
+            .err()
+            .expect("non-ASR sidecar must be rejected");
+        assert_eq!(err_wrong_role.kind, ErrorKind::InvalidRequest);
+
+        // 4. With accept_any_model=false, unregistered model names fail closed.
+        let strict = SidecarTranscriber::new(Arc::clone(&router), None, false);
+        let (_c4, cancel_rx4) = tokio::sync::watch::channel(false);
+        let err_unknown = strict
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_unknown".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: Some("whisper-1".into()),
+                language: None,
+                prompt: None,
+                cancel: cancel_rx4,
+                usage: None,
+            })
+            .await
+            .err()
+            .expect("unknown model must fail when accept_any_model=false");
+        assert_eq!(err_unknown.kind, ErrorKind::InvalidRequest);
+
+        // 5. Benchmark TurnGate blocks transcription cleanly with Overloaded + benchmark_active.
+        let gated = SidecarTranscriber::new(
+            Arc::clone(&router),
+            Some(Arc::new(|| Some(15))),
+            true,
+        );
+        let (_c5, cancel_rx5) = tokio::sync::watch::channel(false);
+        let err_gate = gated
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_gate".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: Some("qwen3-asr".into()),
+                language: None,
+                prompt: None,
+                cancel: cancel_rx5,
+                usage: None,
+            })
+            .await
+            .err()
+            .expect("active benchmark gate must refuse transcription");
+        assert_eq!(err_gate.kind, ErrorKind::Overloaded);
+        assert_eq!(err_gate.code.as_deref(), Some("benchmark_active"));
+
+        // 6. Faulted ASR sidecar returns Overloaded + sidecar_unavailable.
+        *fault.lock().unwrap() = Some("asr cuda fault".into());
+        let (_c6, cancel_rx6) = tokio::sync::watch::channel(false);
+        let err_fault = transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_fault".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: Some("qwen3-asr".into()),
+                language: None,
+                prompt: None,
+                cancel: cancel_rx6,
+                usage: None,
+            })
+            .await
+            .err()
+            .expect("faulted ASR must fail closed");
+        assert_eq!(err_fault.kind, ErrorKind::Overloaded);
+        assert_eq!(err_fault.code.as_deref(), Some("sidecar_unavailable"));
+        *fault.lock().unwrap() = None;
+
+        // 7. Cancellation and timeout drop the underlying backend future immediately!
+        let gate_notify = Arc::new(tokio::sync::Notify::new());
+        let cancel_drops = Arc::new(AtomicUsize::new(0));
+        let blocking_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(|| None)),
+            None,
+            Arc::new(RecordingAsrBackend {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                block_until: Some(gate_notify.clone()),
+                dropped: cancel_drops.clone(),
+                fail_overloaded: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let blocking_router = Arc::new(SidecarRouter::new(vec![blocking_entry]).unwrap());
+        let blocking_transcriber =
+            SidecarTranscriber::new(blocking_router, None, true).with_timeout(Duration::from_millis(40));
+
+        // 7a. Explicit cancel flips -> future drops immediately, stream closes cleanly.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut cancel_stream = blocking_transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_cancel".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: None,
+                language: None,
+                prompt: None,
+                cancel: cancel_rx,
+                usage: None,
+            })
+            .await
+            .unwrap();
+        let next_handle = tokio::spawn(async move { cancel_stream.next().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel_tx.send(true).unwrap();
+        assert!(next_handle.await.unwrap().is_none());
+        assert_eq!(cancel_drops.load(Ordering::SeqCst), 1);
+
+        // 7b. Timeout fires -> future drops immediately, stream returns transcription_timeout.
+        let (_keep_tx, timeout_rx) = tokio::sync::watch::channel(false);
+        let mut timeout_stream = blocking_transcriber
+            .transcribe_stream(RealtimeTranscriptionRequest {
+                item_id: "item_timeout".into(),
+                format: "pcm16".into(),
+                audio: vec![0u8; 960],
+                model: None,
+                language: None,
+                prompt: None,
+                cancel: timeout_rx,
+                usage: None,
+            })
+            .await
+            .unwrap();
+        let timeout_err = timeout_stream
+            .next()
+            .await
+            .unwrap()
+            .expect_err("expected timeout error");
+        assert_eq!(timeout_err.kind, ErrorKind::Overloaded);
+        assert_eq!(timeout_err.code.as_deref(), Some("transcription_timeout"));
+        assert_eq!(cancel_drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn realtime_websocket_uses_in_process_asr_sidecar_with_zero_http_loopback() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+        const ASR_ID: &str = "Qwen/Qwen3-ASR-0.6B";
+
+        struct RealtimeFakeAsr {
+            calls: Arc<AtomicUsize>,
+        }
+        impl TranscriptionBackend for RealtimeFakeAsr {
+            fn transcribe(
+                &self,
+                req: audio_transcriptions::TranscriptionRequest,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<audio_transcriptions::TranscriptionOutput, GatewayError>,
+            > {
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let pcm_16k = cuteafd_loader_io::media::audio::decode_asr_16k(
+                        &req.audio_bytes,
+                        req.format,
+                        cuteafd_loader_io::media::audio::AudioDecodeLimits::default(),
+                    )
+                    .map_err(|e| GatewayError::invalid(e.to_string()))?;
+                    Ok(audio_transcriptions::TranscriptionOutput {
+                        text: format!(
+                            "heard {} samples ({})",
+                            pcm_16k.len(),
+                            req.language.as_deref().unwrap_or("auto")
+                        ),
+                        language: req.language,
+                        duration_seconds: pcm_16k.len() as f64 / 16_000.0,
+                        prompt_tokens: 16,
+                        output_tokens: 4,
+                        truncated: false,
+                        finish_reason: "stop".into(),
+                        compute_start_ms: None,
+                        compute_end_ms: None,
+                    })
+                })
+            }
+        }
+
+        // Primary mock engine echoing back the transcribed user message text!
+        let (p_tx, mut p_rx) = mpsc::channel::<NativeRequest>(8);
+        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_prompts);
+        tokio::spawn(async move {
+            while let Some(req) = p_rx.recv().await {
+                seen_clone.lock().unwrap().push(req.prompt.clone());
+                let _ = req.events.send(Ok(InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage {
+                        prompt_tokens: 10,
+                        prompt_cache_hit_tokens: 0,
+                    },
+                }));
+                let _ = req.events.send(Ok(InferenceChunk::Text {
+                    content: "ack".into(),
+                    content_tokens: 1,
+                }));
+                let _ = req.events.send(Ok(InferenceChunk::Finish {
+                    finish_reason: InferenceFinishReason::Stop,
+                }));
+            }
+        });
+
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let asr_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(|| None)),
+            Some(Arc::new(|| json!({"memory": {"other_bytes": 0}}))),
+            Arc::new(RealtimeFakeAsr {
+                calls: Arc::clone(&asr_calls),
+            }),
+        );
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![asr_entry]).unwrap());
+
+        let mut profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: sidecar_router.realtime_transcriber(None, true),
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        profile = profile.with_sidecars(sidecar_router);
+
+        let usage_sink = Arc::new(crate::usage::tests::Sink::default());
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            profile,
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            crate::usage::Middleware::new(usage_sink.clone()),
+            crate::usage::track,
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/v1/realtime?model={PRIMARY_ID}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        async fn recv_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> Value {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    return serde_json::from_str::<Value>(&t).unwrap();
+                }
+            }
+            panic!("websocket closed unexpectedly");
+        }
+
+        // 1. session.created
+        let created = recv_json(&mut ws).await;
+        assert_eq!(created["type"], "session.created");
+
+        // 2. Configure manual commit + explicit transcription (GA schema, 24 kHz pcm16).
+        ws.send(Message::Text(
+            json!({
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                            "turn_detection": null,
+                            "transcription": {
+                                "model": "qwen3-asr",
+                                "language": "en",
+                                "prompt": "CuteAFD"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(recv_json(&mut ws).await["type"], "session.updated");
+
+        // 3. Append 200 ms of 24 kHz mono PCM16 (4,800 samples = 9,600 bytes -> 3,200 @ 16 kHz) and commit.
+        let pcm_24k = vec![0x00u8, 0x10].repeat(4_800);
+        ws.send(Message::Text(
+            json!({
+                "type": "input_audio_buffer.append",
+                "audio": STANDARD.encode(&pcm_24k)
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type": "input_audio_buffer.commit"}).to_string(),
+        ))
+        .await
+        .unwrap();
+
+        // Collect events until conversation.item.input_audio_transcription.completed arrives!
+        let mut completed_transcript = None;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), recv_json(&mut ws))
+                .await
+                .expect("timed out waiting for realtime transcription event");
+            if ev["type"] == "conversation.item.input_audio_transcription.completed" {
+                completed_transcript = Some(ev["transcript"].as_str().unwrap().to_owned());
+                break;
+            }
+        }
+        assert_eq!(
+            completed_transcript.as_deref(),
+            Some("heard 3200 samples (en)")
+        );
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Trigger response.create -> primary LLM receives the exact in-process transcript!
+        ws.send(Message::Text(json!({"type": "response.create"}).to_string()))
+            .await
+            .unwrap();
+        let mut response_done = false;
+        for _ in 0..16 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), recv_json(&mut ws))
+                .await
+                .expect("timed out waiting for realtime response.done");
+            if ev["type"] == "response.done" {
+                assert_eq!(ev["response"]["status"], "completed");
+                response_done = true;
+                break;
+            }
+        }
+        assert!(response_done, "expected response.done after audio turn");
+        {
+            let prompts = seen_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(
+                prompts[0].contains("heard 3200 samples (en)"),
+                "primary prompt must contain in-process ASR transcript: {:?}",
+                prompts[0]
+            );
+        }
+
+        // 5. Switch to 8 kHz G.711 u-law (200 ms = 1,600 bytes -> 3,200 @ 16 kHz) and transcribe cleanly.
+        ws.send(Message::Text(
+            json!({
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcmu"},
+                            "turn_detection": null,
+                            "transcription": {
+                                "model": "whisper-1",
+                                "language": "zh"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(recv_json(&mut ws).await["type"], "session.updated");
+        ws.send(Message::Text(
+            json!({
+                "type": "input_audio_buffer.append",
+                "audio": STANDARD.encode(vec![0x80u8; 1_600])
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type": "input_audio_buffer.commit"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut g711_transcript = None;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), recv_json(&mut ws))
+                .await
+                .expect("timed out waiting for G.711 realtime transcription");
+            if ev["type"] == "conversation.item.input_audio_transcription.completed" {
+                g711_transcript = Some(ev["transcript"].as_str().unwrap().to_owned());
+                break;
+            }
+        }
+        assert_eq!(
+            g711_transcript.as_deref(),
+            Some("heard 3200 samples (zh)")
+        );
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 2);
+
+        // 5b. Verify UsageSink recorded independent `audio_transcriptions` rows preserving
+        // exact ASR prompt_tokens (16) and output_tokens (4) for both realtime turns!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = usage_sink
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.protocol == "audio_transcriptions")
+                    .count();
+                if count >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected 2 audio_transcriptions usage rows from /v1/realtime");
+        {
+            let rows = usage_sink.0.lock().unwrap();
+            let asr_rows: Vec<_> = rows
+                .iter()
+                .filter(|r| r.protocol == "audio_transcriptions")
+                .collect();
+            assert_eq!(asr_rows.len(), 2);
+            assert_eq!(asr_rows[0].model_requested.as_deref(), Some("qwen3-asr"));
+            assert_eq!(asr_rows[0].model_served.as_deref(), Some(ASR_ID));
+            assert_eq!(asr_rows[0].tokens_in, Some(16));
+            assert_eq!(asr_rows[0].tokens_out, Some(4));
+            assert_eq!(asr_rows[0].n_audio, Some(1));
+            assert_eq!(asr_rows[0].session_source.as_deref(), Some("explicit"));
+            assert_eq!(asr_rows[0].outcome, "ok");
+            assert_eq!(asr_rows[1].model_requested.as_deref(), Some("whisper-1"));
+            assert_eq!(asr_rows[1].model_served.as_deref(), Some(ASR_ID));
+            assert_eq!(asr_rows[1].tokens_in, Some(16));
+            assert_eq!(asr_rows[1].tokens_out, Some(4));
+            assert_eq!(asr_rows[1].outcome, "ok");
+        }
+
+        ws.close(None).await.unwrap();
+        server_task.abort();
+
+        // 6. Without an ASR sidecar, GatewayMount.transcriber stays None and /v1/realtime
+        // emits transcription_not_configured when transcription is requested.
+        let (p_tx_off, mut p_rx_off) = mpsc::channel::<NativeRequest>(4);
+        tokio::spawn(async move { while p_rx_off.recv().await.is_some() {} });
+        let mut off_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        off_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        let off_app = router_for_model(
+            p_tx_off,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            off_profile,
+        );
+        let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = off_listener.local_addr().unwrap();
+        let off_task = tokio::spawn(async move {
+            axum::serve(off_listener, off_app).await.unwrap();
+        });
+        let (mut off_ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{off_addr}/v1/realtime?model={PRIMARY_ID}"))
+                .await
+                .unwrap();
+        assert_eq!(recv_json(&mut off_ws).await["type"], "session.created");
+        off_ws
+            .send(Message::Text(
+                json!({
+                    "type": "session.update",
+                    "session": {
+                        "audio": {
+                            "input": {
+                                "turn_detection": null,
+                                "transcription": {"model": "whisper-1"}
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(recv_json(&mut off_ws).await["type"], "session.updated");
+        off_ws
+            .send(Message::Text(
+                json!({
+                    "type": "input_audio_buffer.append",
+                    "audio": STANDARD.encode(vec![0x00u8, 0x10].repeat(2_400))
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        off_ws
+            .send(Message::Text(
+                json!({"type": "input_audio_buffer.commit"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        let mut saw_not_configured = false;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), recv_json(&mut off_ws))
+                .await
+                .expect("timed out waiting for transcription_not_configured");
+            if ev["type"] == "conversation.item.input_audio_transcription.failed" {
+                assert_eq!(ev["error"]["code"], "transcription_not_configured");
+                saw_not_configured = true;
+                break;
+            }
+        }
+        assert!(saw_not_configured, "expected transcription_not_configured when ASR sidecar is off");
+        off_ws.close(None).await.unwrap();
+        off_task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn realtime_muted_idle_timeout_commit_returns_empty_transcript_cleanly() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+        const ASR_ID: &str = "Qwen/Qwen3-ASR-0.6B";
+
+        tokio::time::resume();
+
+        struct CountingAsr(Arc<AtomicUsize>);
+        impl TranscriptionBackend for CountingAsr {
+            fn transcribe(
+                &self,
+                _req: audio_transcriptions::TranscriptionRequest,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<audio_transcriptions::TranscriptionOutput, GatewayError>,
+            > {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    panic!("muted idle_timeout_ms empty commit must short-circuit without calling ASR backend")
+                })
+            }
+        }
+
+        let (p_tx, mut p_rx) = mpsc::channel::<NativeRequest>(8);
+        tokio::spawn(async move {
+            while let Some(req) = p_rx.recv().await {
+                let _ = req.events.send(Ok(InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage {
+                        prompt_tokens: 4,
+                        prompt_cache_hit_tokens: 0,
+                    },
+                }));
+                let _ = req.events.send(Ok(InferenceChunk::Text {
+                    content: "still here".into(),
+                    content_tokens: 2,
+                }));
+                let _ = req.events.send(Ok(InferenceChunk::Finish {
+                    finish_reason: InferenceFinishReason::Stop,
+                }));
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asr_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(|| None)),
+            None,
+            Arc::new(CountingAsr(Arc::clone(&calls))),
+        );
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![asr_entry]).unwrap());
+        let mut profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: sidecar_router.realtime_transcriber(None, true),
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        profile = profile.with_sidecars(sidecar_router);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            profile,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/v1/realtime?model={PRIMARY_ID}"
+        ))
+        .await
+        .unwrap();
+
+        async fn recv_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> Value {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(t) = msg {
+                    return serde_json::from_str::<Value>(&t).unwrap();
+                }
+            }
+            panic!("websocket closed unexpectedly");
+        }
+
+        assert_eq!(recv_json(&mut ws).await["type"], "session.created");
+        // Muted client configures server_vad with idle_timeout_ms=6000 + create_response=true
+        // and sends NO audio bytes before the idle timer fires.
+        ws.send(Message::Text(
+            json!({
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "idle_timeout_ms": 6000,
+                                "create_response": true
+                            },
+                            "transcription": {
+                                "model": "qwen3-asr",
+                                "language": "en"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(recv_json(&mut ws).await["type"], "session.updated");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(6200)).await;
+        tokio::time::resume();
+
+        let mut saw_timeout = false;
+        let mut saw_empty_transcript = false;
+        let mut saw_response_done = false;
+        for _ in 0..24 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), recv_json(&mut ws))
+                .await
+                .expect("timed out waiting for muted idle_timeout_ms events");
+            match ev["type"].as_str().unwrap_or("") {
+                "input_audio_buffer.timeout_triggered" => saw_timeout = true,
+                "conversation.item.input_audio_transcription.failed" => {
+                    panic!("muted idle_timeout_ms commit must NOT fail transcription: {ev}");
+                }
+                "conversation.item.input_audio_transcription.completed" => {
+                    assert_eq!(ev["transcript"], "");
+                    saw_empty_transcript = true;
+                }
+                "response.done" => {
+                    assert_eq!(ev["response"]["status"], "completed");
+                    saw_response_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_timeout, "expected input_audio_buffer.timeout_triggered");
+        assert!(
+            saw_empty_transcript,
+            "expected empty completed transcript on muted idle_timeout_ms"
+        );
+        assert!(
+            saw_response_done,
+            "expected response.done to complete cleanly after muted idle_timeout_ms"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        ws.close(None).await.unwrap();
+        server_task.abort();
     }
 }

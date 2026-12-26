@@ -820,6 +820,11 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         raise SelectionError(
             f"ELASTIC_VMM=on requires a single RTX PRO 6000 GPU (got {len(selected)} GPUs; TP2 PageOwners::Parity is refused)"
         )
+    if kind == "asr" and len(selected) > 2:
+        raise SelectionError(
+            f"SIDECAR_ASR supports single-GPU (1xRTX) and 2-card TP2 (2xRTX) primary launches only "
+            f"(selected {len(selected)} coordinator RTX GPUs)"
+        )
     if pinned_rtx_rank is not None and pinned_rtx_rank >= len(selected):
         raise SelectionError(
             f"{gpu_key}={placement} requests logical GPU {pinned_rtx_rank}, "

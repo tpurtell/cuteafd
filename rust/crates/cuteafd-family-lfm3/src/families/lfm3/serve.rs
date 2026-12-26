@@ -39,7 +39,7 @@ pub struct Args {
     #[arg(long, default_value_t = 0)]
     device: i32,
     #[arg(long)]
-    split_device: Option<i32>,
+    pub split_device: Option<i32>,
     #[arg(
         long,
         env = "CUTEAFD_ATTENTION_PLACEMENT",

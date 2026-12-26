@@ -150,6 +150,7 @@ struct PendingVadCommit {
 struct Connection {
     gateway: Arc<Gateway>,
     session: Arc<Mutex<Session>>,
+    session_id: String,
     config: Value,
     beta: bool,
     transcription: bool,
@@ -266,6 +267,7 @@ async fn serve(
     let mut c = Connection {
         gateway,
         session,
+        session_id: session_id.0.clone(),
         config,
         beta,
         transcription,
@@ -875,6 +877,11 @@ impl Connection {
             let (tx, rx) = tokio::sync::mpsc::channel(TRANSCRIPTION_CHANNEL_CAP);
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
             let mut task_cancel = cancel_rx.clone();
+            let usage = self.usage.as_ref().map(|u| {
+                let child = u.child("audio_transcriptions");
+                child.session(self.session_id.clone(), "explicit");
+                child
+            });
             let req = audio::TranscriptionRequest {
                 item_id: item_id.to_owned(),
                 format,
@@ -892,6 +899,7 @@ impl Connection {
                     .as_ref()
                     .and_then(|c| c.prompt.clone()),
                 cancel: cancel_rx,
+                usage,
             };
             let task = tokio::spawn(async move {
                 let stream = tokio::select! {

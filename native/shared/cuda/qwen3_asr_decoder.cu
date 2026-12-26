@@ -1251,6 +1251,146 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill(
   return drain(o, e);
 }
 
+extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill_chunk(
+    void* opaque,
+    const uint32_t* host_token_ids,
+    uint32_t start_pos,
+    uint32_t chunk_len,
+    uint32_t audio_pad_token_id,
+    const uint16_t* device_audio_embeds,
+    uint32_t audio_offset,
+    uint32_t audio_total_tokens,
+    void* audio_stream,
+    const int32_t* host_page_table,
+    uint32_t page_count,
+    uint32_t finalize,
+    uint32_t* out_next_token_opt,
+    float* host_logits_opt) {
+  if (!opaque || !host_token_ids || !host_page_table) {
+    return cudaErrorInvalidValue;
+  }
+  if (finalize != 0 && !out_next_token_opt) {
+    return cudaErrorInvalidValue;
+  }
+  auto* o = static_cast<DecoderOwner*>(opaque);
+  if (!o->uploaded || chunk_len == 0 || chunk_len > kMaxPrefillRows) {
+    return cudaErrorInvalidValue;
+  }
+  const uint64_t end_pos = static_cast<uint64_t>(start_pos) + static_cast<uint64_t>(chunk_len);
+  if (end_pos > static_cast<uint64_t>(o->spec.pool_tokens)) {
+    return cudaErrorInvalidValue;
+  }
+  const uint32_t needed_pages = static_cast<uint32_t>((end_pos + kPageSize - 1) / kPageSize);
+  if (page_count < needed_pages || page_count > static_cast<uint32_t>(o->max_pages)) {
+    return cudaErrorInvalidValue;
+  }
+  for (uint32_t i = 0; i < needed_pages; ++i) {
+    if (host_page_table[i] < 0 || host_page_table[i] >= o->max_pages) {
+      return cudaErrorInvalidValue;
+    }
+  }
+
+  std::vector<int32_t> h_pos(chunk_len);
+  std::vector<int32_t> h_kvl(chunk_len);
+  std::vector<uint32_t> h_inj;
+  for (uint32_t r = 0; r < chunk_len; ++r) {
+    const int32_t pos = static_cast<int32_t>(start_pos + r);
+    h_pos[r] = pos;
+    h_kvl[r] = pos + 1;
+    if (host_token_ids[r] == audio_pad_token_id) {
+      h_inj.push_back(r);
+    }
+  }
+  const uint64_t inj_count = static_cast<uint64_t>(h_inj.size());
+  if (inj_count > 0) {
+    if (device_audio_embeds == nullptr ||
+        static_cast<uint64_t>(audio_offset) + inj_count > static_cast<uint64_t>(audio_total_tokens)) {
+      return cudaErrorInvalidValue;
+    }
+  }
+
+  int device = -1;
+  int e = static_cast<int>(cudaGetDevice(&device));
+  if (e) return e;
+  if (device != o->device) return cudaErrorInvalidDevice;
+
+  if (inj_count > 0 && audio_stream != nullptr &&
+      reinterpret_cast<cudaStream_t>(audio_stream) != o->stream) {
+    e = static_cast<int>(cudaEventRecord(o->sync_event, reinterpret_cast<cudaStream_t>(audio_stream)));
+    if (e) return drain(o, e);
+    e = static_cast<int>(cudaStreamWaitEvent(o->stream, o->sync_event, 0));
+    if (e) return drain(o, e);
+  }
+
+  e = static_cast<int>(cudaMemcpyAsync(
+      o->page_table, host_page_table, size_t(needed_pages) * sizeof(int32_t),
+      cudaMemcpyHostToDevice, o->stream));
+  if (!e) {
+    e = static_cast<int>(cudaMemcpyAsync(
+        o->token_ids, host_token_ids, size_t(chunk_len) * sizeof(uint32_t),
+        cudaMemcpyHostToDevice, o->stream));
+  }
+  if (!e) {
+    e = static_cast<int>(cudaMemcpyAsync(
+        o->positions, h_pos.data(), size_t(chunk_len) * sizeof(int32_t),
+        cudaMemcpyHostToDevice, o->stream));
+  }
+  if (!e) {
+    e = static_cast<int>(cudaMemcpyAsync(
+        o->kv_lens, h_kvl.data(), size_t(chunk_len) * sizeof(int32_t),
+        cudaMemcpyHostToDevice, o->stream));
+  }
+  if (e) return drain(o, e);
+
+  constexpr int kThreads = 256;
+  const int rows = static_cast<int>(chunk_len);
+  const int64_t emb_elems = static_cast<int64_t>(rows) * kHidden;
+  embed_lookup_bf16_kernel<<<static_cast<int>((emb_elems + kThreads - 1) / kThreads), kThreads, 0, o->stream>>>(
+      dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden);
+  e = static_cast<int>(cudaGetLastError());
+  if (e) return drain(o, e);
+
+  if (inj_count > 0) {
+    e = static_cast<int>(cudaMemcpyAsync(
+        o->audio_inject_indices, h_inj.data(), static_cast<size_t>(inj_count) * sizeof(uint32_t),
+        cudaMemcpyHostToDevice, o->stream));
+    if (e) return drain(o, e);
+    embed_inject_rows_bf16_kernel<<<static_cast<int>(inj_count), kThreads, 0, o->stream>>>(
+        device_audio_embeds + static_cast<int64_t>(audio_offset) * kHidden,
+        o->audio_inject_indices, o->hidden, static_cast<int32_t>(inj_count), rows, kHidden);
+    e = static_cast<int>(cudaGetLastError());
+    if (e) return drain(o, e);
+  }
+
+  e = run_transformer_layers(o, rows, 0);
+  if (e) return drain(o, e);
+
+  if (finalize != 0) {
+    const uint16_t* last_hidden = o->hidden + static_cast<int64_t>(rows - 1) * kHidden;
+    rmsnorm_qwen3_bf16_kernel<<<1, kThreads, 0, o->stream>>>(
+        last_hidden, dw(o, o->spec.final_norm_w), o->norm, 1, kHidden, o->spec.rms_eps);
+    e = static_cast<int>(cudaGetLastError());
+    if (e) return drain(o, e);
+
+    e = linear_lm_head_f32(o, o->norm, 1, o->logits_f32);
+    if (e) return drain(o, e);
+
+    if (cuteafd_cuda_qwen3_argmax_f32_async(
+            o->logits_f32, o->argmax_out, 1, kVocab, static_cast<void*>(o->stream)) != CUTEAFD_STATUS_OK) {
+      return drain(o, cudaErrorLaunchFailure);
+    }
+
+    e = static_cast<int>(cudaMemcpyAsync(
+        out_next_token_opt, o->argmax_out, sizeof(uint32_t), cudaMemcpyDeviceToHost, o->stream));
+    if (!e && host_logits_opt != nullptr) {
+      e = static_cast<int>(cudaMemcpyAsync(
+          host_logits_opt, o->logits_f32, size_t(kVocab) * sizeof(float),
+          cudaMemcpyDeviceToHost, o->stream));
+    }
+  }
+  return drain(o, e);
+}
+
 extern "C" int32_t cuteafd_qwen3_asr_decoder_decode_batch(
     void* opaque,
     const uint32_t* host_token_ids,
