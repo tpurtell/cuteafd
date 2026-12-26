@@ -2073,10 +2073,13 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     programs at 16 bits only; INT8 experts run with bucketed graphs. A build with only some of a part's programs is
     refused, with the names of the missing ones. At 64 rows the INT8 core takes 6 MB more scratch per card than at 16
     bits, or 9 to 11 MB with whole MLA layers on one card. The bundled NextN drafter (developer builds) stays at 16 bits
-    under `auto`; `rtx:int8` by name reaches its experts too. The INT8 core has not been measured on cards yet. On two
-    RTX PRO 6000
-    (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter, 2026-12-25), INT8 experts gave a mean KL of 0.0253 on 7,500 generated
-    positions (0.0246 at 16 bits) and 95.1% first choice (95.6%), and a decode step was 10 to 11% shorter.
+    under `auto`; `rtx:int8` by name reaches its experts too. Measured on two RTX PRO 6000
+    (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter), INT8 in core and experts against 16 bits on 1,895 generated positions
+    of the quick fidelity tier (2026-12-27): KL 0.0172 against 0.0171, and first choice 97.20% against 97.31%. That is
+    -0.11 points, with a 95% interval of -0.63 to +0.43, so this run does not rule out a loss slightly above 0.5 points. A
+    decode step took 10.7% less time at one row and 13.5% less at 9 to 16. INT8 in the experts alone lost 0.47 points on
+    7,500 positions of an earlier build (2026-12-25): 95.15% against 95.61%, with a KL of 0.0253 against 0.0246. With the
+    bundled drafter, the text is the same with drafts on and off in both modes (10 of 10).
   - **Hy4-flash:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without Sparks. `auto` decides on the dense core and
     on the experts separately. A part runs in 16 bits where the launch or the whole build has no INT8 decode for it, and
     the plan and the server log name the part and the reason. A build with only some of a part's programs is refused.

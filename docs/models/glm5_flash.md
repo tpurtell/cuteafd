@@ -105,11 +105,17 @@ stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`;
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
 runtime, `EXL3_DECODE=auto` decodes the dense core and the experts in INT8. If the build has none of a part's INT8
 programs, or they lack one of the experts' codes, that part runs at 16 bits and the log says why. A build with only
-some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core,
-whose INT8 decode has not been measured on cards yet. On two RTX PRO 6000
-(`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter, 2026-12-25), INT8 experts gave a mean KL of 0.0253 on 7,500 generated
-positions against 0.0246 at 16 bits, 95.1% against 95.6% first choice, and decode steps of 9.4 against 10.7 ms with one
-sequence and 22.5 against 24.9 ms with 16 (synchronized steps). See
+some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core.
+Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter):
+
+| INT8 against 16 bits | Generated positions | KL | First choice | Decode step |
+| --- | --- | --- | --- | --- |
+| Core and experts, 2026-12-27 | 1,895 (quick tier) | 0.0172 / 0.0171 | 97.20% / 97.31%, -0.11 points | 9.46 / 10.60 ms at 1 row, 23.58 / 27.27 ms at 9 to 16 |
+| Experts only, 2026-12-25, earlier build | 7,500 (Standard-v2) | 0.0253 / 0.0246 | 95.15% / 95.61%, -0.47 points | 9.44 / 10.67 ms at 1 row, 22.46 / 24.94 ms at 16 (synchronized steps) |
+
+The 95% interval of the first row's -0.11 points is -0.63 to +0.43, so that run does not rule out a loss slightly above
+0.5 points. One request ran at 102 instead of 91 tokens per second, 16 requests at 581 instead of 510. With the bundled
+drafter (developer builds), the text is the same with drafts on and off in both modes (10 of 10). See
 [FITQ INT8 decode](../options.md#fitq-int8-decode) for row and topology limits.
 Core, head and drafter matrices may also be `fq4`, `fq4p5`, `fq5` or `fq5p5`, each in its own code, on a build with
 [`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes).
