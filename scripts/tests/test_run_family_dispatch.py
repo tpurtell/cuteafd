@@ -4328,7 +4328,7 @@ def test_ling33_advanced_launch(tmp_path, sparks):
         "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
         f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
         "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
-        "DECODE_GRAPH_BUCKETS=on\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
+        "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
         "EXL3_DECODE=auto\nEXL3_PREFILL=int8\n",
         extra_args=("--wip", "ling33-test"), extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8"},
         encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
@@ -4346,9 +4346,11 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert _kv_flag(serve, "--vision") == "spark:0"
     assert len(_kv_flag(serve, "--vision-peers").split(",")) == sparks
     for flag, value in {"--vision-replicas": str(sparks), "--media-cache-bytes": "512MiB",
-                        "--prefill-span-rows": "4096", "--decode-graph-buckets": "on",
-                        "--decode-rows": "128"}.items():
+                        "--prefill-span-rows": "4096", "--decode-rows": "128"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    # Forward --decode-graph-buckets "on" once serve-ling33 declares it (#1398).
+    assert _kv_flag(plan, "--decode-graph-buckets") == "auto"
+    assert _kv_flag(serve, "--decode-graph-buckets") is None
     assert _kv_flag(serve, "--draft-policy") == "clamped"
     assert _kv_flag(plan, "--exl3-prefill") == "int8"
     assert "EXL3_DECODE=auto -> int8" in result.stderr

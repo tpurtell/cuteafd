@@ -2883,6 +2883,25 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     } = parsed;
     let reply_transform = |matches: &clap::ArgMatches| matches
         .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
+    let weight_budget_gib = family_weight_budget.or(initial_weight_budget);
+    if let Commands::Plan(args) = &mut command {
+        args.coordinator_weight_budget_gib = weight_budget_gib;
+    } else if let Some(gib) = weight_budget_gib {
+        let bytes = cuteafd_loader_plan::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
+        shared::memory::budget::set_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(bytes))?;
+    }
+    // After generic family resolution and weight-budget validation, before global
+    // one-shot setup, reading snapshot config.json, monitors, sidecars, device setup
+    // or Spark push. Clap supplies the default too, whether String or SocketAddr.
+    let listener = if command_api_args(&command).is_some() {
+        let address = matches.subcommand()
+            .and_then(|(_, args)| args.get_raw("listen")?.next()?.to_str())
+            .context("missing serve listen address")?;
+        Some(shared::api::LoadingListener::bind(address).await?)
+    } else {
+        None
+    };
+    let loading = || listener.context("serve command missing its bound listener");
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
     let donor_always = initial_graph_policy.1 || family_graph_policy.1;
@@ -2958,13 +2977,6 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     cuteafd_api::openai::media::set_preparation_policy(
         family_image_cap.or(initial_image_cap).map(|cap| cap as usize),
         family_fetch.or(initial_fetch).unwrap_or(cuteafd_api::openai::media::ImageUrlFetch::Public))?;
-    let weight_budget_gib = family_weight_budget.or(initial_weight_budget);
-    if let Commands::Plan(args) = &mut command {
-        args.coordinator_weight_budget_gib = weight_budget_gib;
-    } else if let Some(gib) = weight_budget_gib {
-        let bytes = cuteafd_loader_plan::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
-        shared::memory::budget::set_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(bytes))?;
-    }
     let memory = family_budget.or(initial_budget);
     let policy = memory.policy();
     policy.validate()?;
@@ -2994,18 +3006,6 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     shared::memory_report::register_inputs(&matches, &policy, weight_budget_gib);
     // A serve command's resolved options, for the server's benchmark reports.
     commands::bench::capture(&matches, memory, graph_floor.as_deref())?;
-    // After generic family resolution and synchronous CLI validation, before monitors,
-    // sidecars, device setup or Spark push. Clap supplies the default too, whether the
-    // family parses String or SocketAddr.
-    let listener = if command_api_args(&command).is_some() {
-        let address = matches.subcommand()
-            .and_then(|(_, args)| args.get_raw("listen")?.next()?.to_str())
-            .context("missing serve listen address")?;
-        Some(shared::api::LoadingListener::bind(address).await?)
-    } else {
-        None
-    };
-    let loading = || listener.context("serve command missing its bound listener");
     // Memory ledger reports for the long-running roles (device use by category).
     match &command {
         Commands::Expertd(_) => {
