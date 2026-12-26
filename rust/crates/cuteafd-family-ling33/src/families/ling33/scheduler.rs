@@ -1,7 +1,8 @@
 //! Ling-3.3-flash under the shared scheduler, which owns admission, batching, token selection and acceptance.
 use super::{
     engine::{Engine, Frame},
-    host::{Call, Host, Job, Rows},
+    host::{Call, Host, Job, Rows, Taps},
+    layers::Schedule,
     owners::Owner,
     pools::{self, IndexTable, UNIT_ROWS},
     prefill::{self, Runner},
@@ -307,6 +308,21 @@ impl<'a, M, X> Backend<'a, M, X> {
         Ok(())
     }
 
+    /// From now on every step hands `taps` the stream after each layer. For the self-test's dump, which owns the backend: a
+    /// server's list has no taps without a drafter, and the launches of the list stay as they are.
+    pub(super) fn tap_every_layer(&mut self, taps: Box<dyn Taps + 'a>) {
+        let engine = &mut self.engine;
+        engine.list = Schedule::new(&engine.cfg, engine.gpus.len(), &(1..=engine.cfg.layers).collect::<Vec<_>>());
+        self.host.borrow_mut().taps = Some(taps);
+    }
+
+    /// Prefills `tokens` with the logits of the last `logit_rows` rows, and hands over `taps` of them.
+    pub(super) fn prefill_tapped(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool)
+        -> Result<DeviceLogits> {
+        self.prefill(&mut [(placement, tokens)], logit_rows, taps, pool)?;
+        self.logits(logit_rows)
+    }
+
     /// Runs one row through all layers, before any request does. Afterwards everything that steps allocate is there, and
     /// [`Self::owners`] complete.
     pub fn first_step(&self) -> Result<()> {
@@ -366,6 +382,18 @@ impl<'a, M: Media, X: Snapshots<'a>> Backend<'a, M, X> {
         }
         Ok(())
     }
+
+    /// As [`scheduler::Backend::prefix_cache`], without the plan's main memory: every snapshot stays on the cards, as in a
+    /// launch with `--host-cache-bytes 0`. For the check that a request goes on from the cards' own copy.
+    pub fn prefix_cache_on_cards(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        self.open_cache(&Sizes { host_bytes: 0, ..self.sizes }, args, lanes)
+    }
+
+    fn open_cache(&self, sizes: &Sizes, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), sizes, args, lanes)?;
+        self.marks.replace(marks);
+        Ok((family, cache))
+    }
 }
 
 impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X> {
@@ -391,9 +419,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), &self.sizes, args, lanes)?;
-        self.marks.replace(marks);
-        Ok((family, cache))
+        self.open_cache(&self.sizes, args, lanes)
     }
 
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
@@ -498,3 +524,7 @@ mod tests;
 #[cfg(test)]
 #[path = "fixture_tests.rs"]
 pub(super) mod fixture;
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod schedule;

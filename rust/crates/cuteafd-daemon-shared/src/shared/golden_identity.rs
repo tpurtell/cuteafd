@@ -22,6 +22,10 @@ pub enum Route { Served, Eager }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier { Device, Host }
 
+impl Tier {
+    pub fn name(self) -> &'static str { if self == Tier::Device { "device" } else { "host" } }
+}
+
 /// One named piece of a sequence's cache state: its sha256 (hex).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part { pub name: String, pub sha256: String }
@@ -47,6 +51,9 @@ pub trait Runner {
     fn retain_on(&mut self, tier: Tier) -> Result<()>;
     /// Keep `s`, which holds exactly `tokens`, in the prefix cache with the row that follows it.
     fn retain(&mut self, s: &Self::Sequence, tokens: &[u32], last: &[f32]) -> Result<()>;
+    /// As [`Runner::retain`], for a sequence whose last rows were decoded: the snapshot at the end of an answer. A launch
+    /// that keeps those apart from the prompts' overrides it.
+    fn retain_turn(&mut self, s: &Self::Sequence, tokens: &[u32], last: &[f32]) -> Result<()> { self.retain(s, tokens, last) }
     /// Resume `tokens` in `slot` at the deepest retained prefix of the current tier: the
     /// sequence, its committed rows and, when nothing follows the prefix, its last row.
     fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize)
@@ -76,6 +83,9 @@ pub struct Check {
     /// The ticket whose work the case needs before it can run. Such a case has proved nothing and fails nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<u32>,
+    /// The launch does not run the case, and `detail` says why. Such a case has proved nothing and fails nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
 }
 
 /// What every family's check is told beside the options of its engine.
@@ -153,7 +163,7 @@ impl Report {
 
     /// A case with its verdict: it passes without `differences`. Only a `gated` one can fail the run.
     pub fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
-        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None,
+        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None, skipped: false,
             detail: if differences.is_empty() { "ok".into() } else { differences.join("; ") } };
         println!("{} {} {}{}: {}", self.command, if check.pass { "PASS" } else { "FAIL" }, check.name,
             if gated { "" } else { " (reported, not gated)" }, check.detail);
@@ -162,8 +172,17 @@ impl Report {
 
     /// A case that cannot run before the work of `ticket` is there. It is listed, so that nobody reads its absence as a pass.
     pub fn waiting(&mut self, name: impl Into<String>, ticket: u32) {
-        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: waits for #{ticket}"), waits_for: Some(ticket) };
+        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: waits for #{ticket}"), waits_for: Some(ticket),
+            skipped: false };
         println!("{} WAIT {}: {}", self.command, check.name, check.detail);
+        self.checks.push(check);
+    }
+
+    /// A case that this launch does not run, and why: a tier it has no memory for, or what its family refuses by design.
+    /// It is listed, so that nobody reads its absence as a pass.
+    pub fn skipped(&mut self, name: impl Into<String>, why: impl std::fmt::Display) {
+        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: {why}"), waits_for: None, skipped: true };
+        println!("{} SKIP {}: {}", self.command, check.name, check.detail);
         self.checks.push(check);
     }
 
@@ -192,14 +211,22 @@ impl Report {
         self.checks.iter().filter(|check| check.gated && !check.pass).map(|check| check.name.as_str()).collect()
     }
 
-    /// An error that names the failed checks, or the line that says how many ran and how many still wait.
+    /// An error that names the failed checks, or the line that says how many ran, how many still wait and how many this
+    /// launch does not run.
     pub fn verdict(&self) -> Result<()> {
         let (failed, command) = (self.failed(), self.command);
         ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.checks.len(), failed.join("; "));
-        let waiting = self.checks.iter().filter(|check| check.waits_for.is_some()).count();
-        let run = self.checks.len() - waiting;
-        if waiting == 0 { println!("{command} PASS: {run} checks"); } else { println!("{command} PASS: {run} checks; {waiting} not run, waiting for their tickets"); }
+        println!("{}", self.summary());
         Ok(())
+    }
+
+    fn summary(&self) -> String {
+        let waiting = self.checks.iter().filter(|check| check.waits_for.is_some()).count();
+        let skipped = self.checks.iter().filter(|check| check.skipped).count();
+        let mut line = format!("{} PASS: {} checks", self.command, self.checks.len() - waiting - skipped);
+        if waiting > 0 { line += &format!("; {waiting} not run, waiting for their tickets"); }
+        if skipped > 0 { line += &format!("; {skipped} not run in this launch"); }
+        line
     }
 }
 
@@ -271,7 +298,8 @@ const RESUME_DECODE: usize = 16;
 const GRAPH_RUNS: usize = 4;
 
 impl Cases {
-    fn name(&self, check: impl std::fmt::Display) -> String { format!("{}{check}", self.title) }
+    /// The name of a check of this run.
+    pub fn name(&self, check: impl std::fmt::Display) -> String { format!("{}{check}", self.title) }
 
     pub fn prefilled(&self, prompt: usize) -> usize { self.prefill.saturating_sub(17 * prompt) }
 
@@ -290,12 +318,14 @@ impl Cases {
         Ok(())
     }
 
+    /// Tokens of the first prompt that the restores at `at` read. Each case starts one token later in the prompt.
+    pub fn restore_rows(&self, at: usize) -> usize { self.resume_at.len() * self.tiers.len() + at + RESUME_PREFILL + RESUME_DECODE }
+
     /// What [`restores`] needs.
     fn validate_restores(&self) -> Result<()> {
         ensure!(!self.prompts.is_empty() && self.waves > 0, "the restore checks need a prompt and waves");
         for &at in &self.resume_at {
-            // Each restore starts one token later in the prompt.
-            let rows = self.resume_at.len() * self.tiers.len() + at + RESUME_PREFILL + RESUME_DECODE;
+            let rows = self.restore_rows(at);
             ensure!(at > 0 && rows <= self.prompts[0].len(), "a restore at {at} reads {rows} of {} prompt tokens",
                 self.prompts[0].len());
         }
@@ -565,7 +595,21 @@ pub fn proposals<R: Proposer>(runner: &mut R, cases: &Cases, report: &mut Report
 /// snapshot, so each case reads its own tokens: no earlier prefix matches them.
 pub fn restores<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::MlaKvLayout,
     report: &mut Report) -> Result<()> {
+    restores_behind(runner, cases, record, 0, report)
+}
+
+/// As [`restores`], with snapshots where an answer ends: the last [`RESUME_DECODE`] rows before each `resume_at` are decoded
+/// one by one, so the states are the decode steps' and the snapshot is a turn's.
+pub fn restores_after_decode<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::MlaKvLayout,
+    report: &mut Report) -> Result<()> {
+    restores_behind(runner, cases, record, RESUME_DECODE, report)
+}
+
+/// The cases of [`restores`], behind a prefill whose last `decoded` rows are decode steps.
+fn restores_behind<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::MlaKvLayout, decoded: usize,
+    report: &mut Report) -> Result<()> {
     cases.validate_restores()?;
+    ensure!(cases.resume_at.iter().all(|&at| at > decoded), "a snapshot behind {decoded} decoded rows needs a prompt before them");
     // Compare the rows on both sides of every BMS seal in the continuation.
     let prefill_rows = if record.is_bms() { RESUME_PREFILL } else { 1 };
     let mut shift = 0;
@@ -574,11 +618,17 @@ pub fn restores<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::
         for &at in &cases.resume_at {
             let prompt = &cases.prompts[0][shift..];
             shift += 1;
-            let name = format!("restore at row {at} from the {} tier", if tier == Tier::Device { "device" } else { "host" });
+            let behind = if decoded == 0 { String::new() } else { format!(", the end of {decoded} decoded rows,") };
+            let name = format!("restore at row {at}{behind} from the {} tier", tier.name());
             let name = cases.name(if record.is_bms() { format!("{} {name}", record.label()) } else { name });
             let capacity = at + RESUME_PREFILL + RESUME_DECODE;
-            let (mut source, retained) = prefill(runner, &prompt[..at], 0, cases.waves, 1, capacity)?;
-            runner.retain(&source, &prompt[..at], retained.rows.first().context("retained prefix has no last row")?)?;
+            let (mut source, mut retained) = prefill(runner, &prompt[..at - decoded], 0, cases.waves, 1, capacity)?;
+            if decoded > 0 {
+                let rows = decode(runner, &mut source, &prompt[at - decoded..at], 1, Route::Served)?;
+                retained = Outcome { rows: rows.into_iter().last().into_iter().collect(), state: runner.state(&source)? };
+            }
+            let last = retained.rows.first().context("retained prefix has no last row")?;
+            if decoded == 0 { runner.retain(&source, &prompt[..at], last)?; } else { runner.retain_turn(&source, &prompt[..at], last)?; }
             let restore = |runner: &mut R, slot: usize, tokens: usize| -> Result<(R::Sequence, Vec<String>)> {
                 let (s, rows, last) = runner.restore(slot, &prompt[..tokens], capacity)
                     .with_context(|| name.clone())?;
@@ -608,6 +658,60 @@ pub fn restores<R: Runner>(runner: &mut R, cases: &Cases, record: cuteafd_core::
             let (again, differs) = restore(runner, 2, capacity)?;
             runner.close(again)?;
             report.push(format!("{name}, again after both continued"), true, differs);
+        }
+    }
+    Ok(())
+}
+
+/// Every prompt's request goes on from one snapshot of the first prompt's prefix, each with rows of its own behind it, and
+/// all of them are restored before any computes a row. Each must end as it does restored alone: a restore takes nothing
+/// from the others and leaves nothing in them or in the snapshot. A request runs its rows in calls of its own on both
+/// sides, so the same rows run in the same units and the bits must be equal on every launch.
+pub fn restores_at_once<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
+    cases.validate_restores()?;
+    let (count, rest) = (cases.prompts.len(), RESUME_PREFILL + RESUME_DECODE);
+    ensure!(count > 1, "restores at once need several prompts");
+    let mut shift = 0;
+    for &tier in &cases.tiers {
+        runner.retain_on(tier)?;
+        for &at in &cases.resume_at {
+            let prompt = &cases.prompts[0][shift..];
+            shift += 1;
+            let (name, capacity) = (cases.name(format!("{count} restores at once at row {at} from the {} tier", tier.name())), at + rest);
+            ensure!(cases.prompts.iter().all(|other| other.len() >= capacity), "{name}: every prompt needs {capacity} tokens");
+            // Request `i` leaves the prefix with the text of prompt `i`.
+            let request = |i: usize| [&prompt[..at], &cases.prompts[i][at..capacity]].concat();
+            let (source, retained) = prefill(runner, &prompt[..at], 0, cases.waves, 1, capacity)?;
+            runner.retain(&source, &prompt[..at], retained.rows.first().context("retained prefix has no last row")?)?;
+            runner.close(source)?;
+            let restore = |runner: &mut R, slot: usize, i: usize| -> Result<R::Sequence> {
+                let (s, rows, _) = runner.restore(slot, &request(i), capacity).with_context(|| name.clone())?;
+                ensure!(rows == at, "{name}: request {i} resumed at row {rows}");
+                Ok(s)
+            };
+            let go_on = |runner: &mut R, s: &mut R::Sequence, i: usize| -> Result<Outcome> {
+                let tokens = request(i);
+                let mut rows = runner.prefill(s, &tokens[at..at + RESUME_PREFILL], cases.waves, 1)?;
+                rows.extend(decode(runner, s, &tokens[at + RESUME_PREFILL..], 1, Route::Served)?);
+                Ok(Outcome { rows, state: runner.state(s)? })
+            };
+            let mut alone = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut s = restore(runner, 0, i)?;
+                alone.push(go_on(runner, &mut s, i)?);
+                runner.close(s)?;
+            }
+            // Reversed slots: request 0, alone in slot 0 above, goes into the last one.
+            let together = (0..count).map(|i| restore(runner, count - 1 - i, i)).collect::<Result<Vec<_>>>()?;
+            // Before any of them goes on, each has the state of the snapshot.
+            let kept = Outcome { rows: Vec::new(), state: retained.state };
+            let mut differs = Vec::with_capacity(count);
+            for s in &together { differs.push(differences(&Outcome { rows: Vec::new(), state: runner.state(s)? }, &kept)); }
+            for (i, (mut s, mut differs)) in together.into_iter().zip(differs).enumerate() {
+                differs.extend(differences(&go_on(runner, &mut s, i)?, &alone[i]));
+                runner.close(s)?;
+                report.push(format!("{name}: request {i} equals it restored alone"), true, differs);
+            }
         }
     }
     Ok(())

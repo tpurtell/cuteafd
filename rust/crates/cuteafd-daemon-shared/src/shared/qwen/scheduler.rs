@@ -3407,13 +3407,14 @@ mod request_neural_tests {
     }
 }
 
-#[cfg(test)]
-mod loop_abort_tests {
+/// What a test of [`schedule`] needs around its backend: here for this file's tests and for the families'.
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use super::*;
 
     /// A reversible byte tokenizer (ids 0..=255), so `emit` can detokenise
     /// synthetic id streams without a model snapshot.
-    pub(super) fn byte_tokenizer() -> tempfile::TempDir {
+    pub fn byte_tokenizer() -> tempfile::TempDir {
         let mut extra = 256u32;
         let mut vocab = serde_json::Map::new();
         for byte in 0..=255u32 {
@@ -3434,6 +3435,40 @@ mod loop_abort_tests {
         std::fs::write(dir.path().join("tokenizer.json"), value.to_string()).unwrap();
         dir
     }
+
+    /// A request for `max_tokens` tokens behind `prompt`, and where its events arrive.
+    pub fn native_request(prompt: &str, max_tokens: usize)
+        -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let req = NativeRequest {
+            ignore_eos: false,
+            min_tokens: 0,
+            prefill_timing: None,
+            image_groups: Vec::new(),
+            prefix_cache_source: Default::default(),
+            finish_detail: Default::default(),
+            literal_spans: Vec::new(),
+            prompt: prompt.to_owned(),
+            constraint: None,
+            images: Vec::new(),
+            media: Vec::new(),
+            audio: Vec::new(),
+            max_tokens,
+            sampling: Default::default(),
+            stop_token_ids: Vec::new(),
+            events,
+            usage: None,
+            probe: None,
+        };
+        (req, rx)
+    }
+}
+
+#[cfg(test)]
+mod loop_abort_tests {
+    use super::*;
+
+    pub(super) use super::testing::byte_tokenizer;
 
     #[derive(Clone, Default)]
     struct TestPlacement { len: usize, spans: Vec<cuteafd_core::MediaSpan> }
@@ -5278,31 +5313,7 @@ mod probed_decode_tests {
         }
     }
 
-    fn make_native_request(prompt: &str, max_tokens: usize)
-        -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) {
-        let (events, rx) = mpsc::unbounded_channel();
-        let req = NativeRequest {
-            ignore_eos: false,
-            min_tokens: 0,
-            prefill_timing: None,
-            image_groups: Vec::new(),
-            prefix_cache_source: Default::default(),
-            finish_detail: Default::default(),
-            literal_spans: Vec::new(),
-            prompt: prompt.to_owned(),
-            constraint: None,
-            images: Vec::new(),
-            media: Vec::new(),
-            audio: Vec::new(),
-            max_tokens,
-            sampling: Default::default(),
-            stop_token_ids: Vec::new(),
-            events,
-            usage: None,
-            probe: None,
-        };
-        (req, rx)
-    }
+    use super::testing::native_request as make_native_request;
 
     /// Finding 3: when the paired primary `GpuTurn` closes mid-flight, every
     /// in-flight sidecar request (already active decoding AND newly arriving at
