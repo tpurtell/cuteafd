@@ -328,6 +328,13 @@ pub fn manifest_shard_inventory_sha256(
             }
             Kind::Int8Row => hasher.update([4u8]),
             Kind::Unused => hasher.update([5u8]),
+            Kind::Decoded { marker, rot_in, rot_out, sign_in } => {
+                hasher.update([6u8]);
+                hasher.update(marker.to_le_bytes());
+                hash_usize(&mut hasher, *rot_in);
+                hash_usize(&mut hasher, *rot_out);
+                hash_str(&mut hasher, sign_in);
+            }
         }
         hasher.update(rec.layer.to_le_bytes());
         hash_str(&mut hasher, &rec.role);

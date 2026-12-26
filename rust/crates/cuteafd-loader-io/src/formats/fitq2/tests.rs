@@ -1140,3 +1140,91 @@ fn head_decoder_and_dense_program_coverage() {
     }
     assert!(rows::decodes(8));
 }
+
+const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
+const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
+/// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
+const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, unused: None, decoded: &[
+    "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
+
+/// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
+fn decoded_package(forms: Forms, edit: impl Fn(&mut Value)) -> Result<Manifest> {
+    let dir = tempfile::tempdir().unwrap();
+    write_package(dir.path(), json!({}), vec![
+        ("L7.in", 7, signs_record(256, 128, 11)),
+        ("model.layers.7.attention.q_a_proj.weight", 7, linear_record("fq6", [128, 256], [128, 128], "L7.in", 12)),
+        (KV_A, 7, linear_record("plain8", [192, 256], [128, 64], "L7.in", 13)),
+        ("VISION.in", -1, signs_record(144, 16, 14)),
+        (FC2, -1, linear_record("fq6", [48, 144], [16, 1], "VISION.in", 15)),
+        (EXACT_FC2, -1, (json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[48,144]}),
+            vec![PartSpec("data", "BF16", vec![48, 144], Vec::new())])),
+    ], edit);
+    open_package(dir.path(), forms)
+}
+
+#[test]
+fn a_family_names_the_matrices_it_decodes() {
+    let manifest = decoded_package(NAMED, |_| {}).unwrap();
+    assert_eq!(manifest.records[KV_A].kind,
+        Kind::Decoded { marker: 8, rot_in: 128, rot_out: 64, sign_in: "L7.in".into() });
+    assert_eq!(manifest.records[FC2].kind,
+        Kind::Decoded { marker: 1046, rot_in: 16, rot_out: 1, sign_in: "VISION.in".into() });
+    assert_eq!((&manifest.records[EXACT_FC2].kind, manifest.records[EXACT_FC2].kind.encoding()), (&Kind::Exact, None));
+    // The encoded matrix beside them is what it was, and so are its signs.
+    assert_eq!(manifest.records["model.layers.7.attention.q_a_proj.weight"].kind,
+        Kind::Linear { marker: 1046, sign_in: "L7.in".into() });
+    assert_eq!(manifest.records["L7.in"].kind, Kind::Signs);
+
+    // A name is taken whole: `*` is one number.
+    for name in ["model.layers.7.attention.kv_a_proj_with_mqa.weight.x", "model.layers.7x.attention.kv_a_proj_with_mqa.weight",
+        "model.layers..attention.kv_a_proj_with_mqa.weight", "x.model.layers.7.attention.kv_a_proj_with_mqa.weight",
+        "model.layers.7.attention.kv_a_proj_with_mqa", "model.layers.7.attention.q_a_proj.weight"] {
+        assert!(!NAMED.decoded(name), "{name}");
+    }
+    assert!(NAMED.decoded("model.layers.71.attention.kv_a_proj_with_mqa.weight"));
+}
+
+#[test]
+fn decoded_matrices_are_refused_by_name() {
+    let refused = |forms: Forms, edit: &dyn Fn(&mut Value), name: &str, reason: &str| {
+        let error = format!("{:#}", decoded_package(forms, edit).unwrap_err());
+        assert!(error.contains(name) && error.contains(reason), "{name}, {reason}: {error}");
+    };
+    // Not named by the family: as strict as for every encoded matrix.
+    let only = |decoded| Forms { decoded, ..Forms::default() };
+    refused(only(&NAMED.decoded[1..]), &|_| {}, KV_A, "N = 192 must be a positive multiple of 128");
+    // Which record of the vision matrix is checked first is open.
+    let error = format!("{:#}", decoded_package(only(&NAMED.decoded[..1]), |_| {}).unwrap_err());
+    assert!(error.contains("VISION.in: invalid signs block") || error.contains(FC2), "{error}");
+    let set = |name: &'static str, field: &'static str, value: Value| {
+        move |root: &mut Value| root["tensors"][name][field] = value.clone()
+    };
+    for (name, field, value, reason) in [
+        // Blocks that do not divide the side, are no power of two, or that FITQ does not write for these matrices.
+        (KV_A, "rot_out", json!(128), "invalid rot_out for 192 values"),
+        (KV_A, "rot_out", json!(48), "invalid rot_out for 192 values"),
+        (KV_A, "rot_out", json!(8), "no decoder for rot_in=128 rot_out=8"),
+        (KV_A, "rot_in", json!(256), "no decoder for rot_in=256 rot_out=64"),
+        (KV_A, "rot_out", Value::Null, "invalid rot_out"),
+        // Signs of another block size, or none.
+        (KV_A, "rot_in", json!(16), "invalid sign_in L7.in"),
+        (KV_A, "rot_in", json!(64), "no decoder for rot_in=64 rot_out=64"),
+        (KV_A, "sign_in", Value::Null, "missing sign_in"),
+        (KV_A, "rot_in", json!(1), "no decoder for rot_in=1 rot_out=64"),
+        (KV_A, "rot_out", json!(1), "invalid parts"),
+        (FC2, "rot_out", json!(16), "no decoder for rot_in=16 rot_out=16"),
+        ("VISION.in", "block", json!(32), "invalid block for 144 values"),
+        // A matrix that runs encoded still needs both blocks of 128.
+        ("model.layers.7.attention.q_a_proj.weight", "rot_out", json!(64), "rot_in=128 rot_out=64"),
+        ("model.layers.7.attention.q_a_proj.weight", "sign_in", json!("VISION.in"), "invalid sign_in VISION.in"),
+    ] {
+        refused(NAMED, &set(name, field, value), name, reason);
+    }
+    refused(NAMED, &|root| { root["tensors"][KV_A]["parts"].as_object_mut().unwrap().remove("out_signs"); }, KV_A, "invalid parts");
+    // Codes below 4 bits have no decoder on the host.
+    refused(NAMED, &|root| {
+        root["tensors"][FC2]["code"] = "fq3".into();
+        root["tensors"][FC2]["unit"] = f64::from(f32::from_bits(0x3e18a01c)).into();
+    }, FC2, "no decoder for code \"fq3\"");
+}

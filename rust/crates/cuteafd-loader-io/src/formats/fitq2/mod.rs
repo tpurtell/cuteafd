@@ -91,11 +91,37 @@ pub enum Kind {
     Linear { marker: u32, sign_in: String },
     /// A head without output rotation (`rot_out` 1). No program runs it: [`Bf16Rows`] decodes it.
     InputRotated { marker: u32, sign_in: String },
+    /// A matrix that the family names in [`Forms::decoded`], with input blocks of 16 or 128 and output blocks of 64, or
+    /// of 1 for no output rotation. No program runs it: [`Bf16Rows`] decodes it.
+    Decoded { marker: u32, rot_in: usize, rot_out: usize, sign_in: String },
     /// An embedding of 8 bits per value and one scale per row. [`Bf16Rows`] decodes it.
     Int8Row,
     /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
     /// the input signs that only such matrices use.
     Unused,
+}
+
+/// How an encoded matrix is stored that is decoded to BF16 while loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoding<'a> {
+    pub marker: u32,
+    pub rot_in: usize,
+    pub rot_out: usize,
+    /// The record of the input signs.
+    pub sign_in: &'a str,
+}
+
+impl Kind {
+    /// The encoding of a matrix that [`Bf16Rows`] and [`RotatedRows`] decode.
+    pub fn encoding(&self) -> Option<Encoding<'_>> {
+        match self {
+            Self::InputRotated { marker, sign_in } =>
+                Some(Encoding { marker: *marker, rot_in: 128, rot_out: 1, sign_in }),
+            Self::Decoded { marker, rot_in, rot_out, sign_in } =>
+                Some(Encoding { marker: *marker, rot_in: *rot_in, rot_out: *rot_out, sign_in }),
+            _ => None,
+        }
+    }
 }
 
 /// The forms an engine takes beyond [`Kind::Exact`] and [`Kind::Linear`]. A package that holds any other is
@@ -108,11 +134,25 @@ pub struct Forms {
     pub input_rotated_head: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     pub unused: Option<&'static str>,
+    /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
+    /// two dots stands for a number: `model.layers.*.attention.kv_a_proj_with_mqa.weight`. They may have rotations that
+    /// no program runs. FITQ stores one it could not encode well enough as it is: such a matrix stays [`Kind::Exact`], so
+    /// ask each record for its [`Kind::encoding`]. This is an exception to running matrices as they are stored, which the operator allowed for
+    /// `kv_a` and the vision tower of Ling-3.3-flash (Ask #425), until #1405 brings programs for them. Name no others.
+    pub decoded: &'static [&'static str],
 }
 
 impl Forms {
     fn unused(self, name: &str) -> bool {
         self.unused.is_some_and(|prefix| name.starts_with(prefix))
+    }
+
+    fn decoded(self, name: &str) -> bool {
+        self.decoded.iter().any(|pattern| {
+            pattern.split('.').count() == name.split('.').count()
+                && pattern.split('.').zip(name.split('.')).all(|(want, part)| want == part
+                    || want == "*" && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
     }
 }
 
@@ -124,20 +164,23 @@ struct Package<'a> {
     forms: Forms,
     /// Input signs that only unused matrices link to.
     unused_signs: BTreeSet<&'a str>,
+    /// Input signs that a decoded matrix links to. An encoded one that shares them still asks for blocks of 128.
+    decoded_signs: BTreeSet<&'a str>,
 }
 
 impl<'a> Package<'a> {
     fn new(root: &'a Value, forms: Forms) -> Self {
         let tensors = &root["tensors"];
-        let (mut unused_signs, mut used) = (BTreeSet::new(), BTreeSet::new());
+        let (mut unused_signs, mut used, mut decoded_signs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (name, record) in tensors.as_object().into_iter().flatten() {
             if let Some(link) = record["sign_in"].as_str() {
                 if forms.unused(name) { &mut unused_signs } else { &mut used }.insert(link);
+                if forms.decoded(name) { decoded_signs.insert(link); }
             }
         }
         let name = |key: &str| root["meta"]["names"][key].as_str().unwrap_or_default();
         unused_signs.retain(|link| !used.contains(link));
-        Self { tensors, embedding: name("embedding"), head: name("head"), forms, unused_signs }
+        Self { tensors, embedding: name("embedding"), head: name("head"), forms, unused_signs, decoded_signs }
     }
 }
 #[derive(Debug, Clone)]
@@ -213,6 +256,7 @@ type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
 fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
     let kind = r["kind"].as_str().context("missing kind")?;
     let unused = package.forms.unused(name);
+    let decoded = !unused && package.forms.decoded(name);
     let fields = r.as_object().context("expected tensor record")?;
     let (extra, kind, parts): (&[&str], _, _) = match kind {
         "exact" => (
@@ -230,7 +274,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             };
             let unused = package.unused_signs.contains(name);
             ensure!(*n > 0 && r["n"] == *n, "invalid signs length");
-            if unused {
+            if unused || package.decoded_signs.contains(name) {
                 rotation(r, "block", *n)?;
             } else {
                 ensure!(n % 128 == 0 && r["block"] == 128, "invalid signs block or length");
@@ -245,9 +289,12 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
-            let (rot_in, rot_out) = if unused {
+            let (rot_in, rot_out) = if unused || decoded {
                 ensure!(*n > 0 && *k > 0 && n % 16 == 0 && k % 16 == 0, "invalid linear shape {shape:?}");
-                (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?)
+                let blocks = (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?);
+                ensure!(unused || rows::rotates([blocks.0, blocks.1]),
+                    "no decoder for rot_in={} rot_out={}", blocks.0, blocks.1);
+                blocks
             } else {
                 check_slice(*n, *k)?;
                 let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
@@ -303,6 +350,9 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let sign_in = link.to_owned();
             let kind = if unused {
                 Kind::Unused
+            } else if decoded {
+                ensure!(rows::decodes(marker), "no decoder for code {}", r["code"]);
+                Kind::Decoded { marker, rot_in, rot_out, sign_in }
             } else if rot_out == 1 {
                 ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", r["code"]);
                 Kind::InputRotated { marker, sign_in }
