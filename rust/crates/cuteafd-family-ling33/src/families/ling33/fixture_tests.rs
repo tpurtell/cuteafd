@@ -716,3 +716,6 @@ mod cards;
 
 #[path = "remote_tests.rs"]
 mod remote;
+
+#[path = "graphs_tests.rs"]
+mod graphs;

@@ -428,6 +428,12 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::LING_USER) }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+    /// With a request's `verify_s` beside it: the part of its decode steps that the cards wait for the host.
+    fn log_table_stats(&self, phase: &str) {
+        if phase != "decode" { return; }
+        let (steps, issue_s) = self.engine.take_issued();
+        if steps > 0 { tracing::info!(steps, issue_s, issue_us_per_step = 1e6 * issue_s / steps as f64, "Ling-3.3 decode steps queued"); }
+    }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
         self.open_cache(&self.sizes, args, lanes)
