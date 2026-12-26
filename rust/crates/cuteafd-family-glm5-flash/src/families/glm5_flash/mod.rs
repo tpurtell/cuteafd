@@ -290,7 +290,8 @@ pub struct EngineArgs {
     /// prefills at 16 bits, and `int8` refuses every other checkpoint. Decode and verify stay exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// Opt-in routed INT8 decode for FITQ 2.0 checkpoints on RTX with `rtx:int8`; `auto` (default) decodes at 16 bits.
+    /// INT8 decode of FITQ 2.0 checkpoints on RTX: `auto` (default) decodes the experts in INT8, and at 16 bits if
+    /// the build has none of the programs or they lack one of the experts' codes. `core:int8`, `rtx:int8` and `int8` (both) run or are refused.
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
@@ -1815,7 +1816,7 @@ mod prefill_plan_tests {
                 manifest.weights_sha256));
             for decode in [fitq_decode::Request::AUTO, fitq_decode::Request::EXACT] {
                 args.fitq_decode = decode;
-                assert_eq!(super::serve::fitq2_serving_warning(&args, manifest)?, planned);
+                assert_eq!(super::serve::fitq2_serving_warning(&args, &view)?, planned);
             }
         }
         Ok(())
@@ -2998,14 +2999,14 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     let mut resolved = args.clone();
     let fitq2 = view.fitq2().is_some();
-    if let Some(manifest) = view.fitq2() {
+    if fitq2 {
         ensure!(allow_fitq2, "GLM Flash FITQ requires a full local TP2 target without Spark workers");
         ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
             "GLM Flash FITQ requires a GPU embedding");
-        fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
+        fitq2::runtime::resolve_activations(&mut resolved, &view)?;
         use crate::shared::experts::rtx::push::PushPolicy;
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
             "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
@@ -3477,9 +3478,9 @@ impl Opened {
         let probe_devices: Vec<_> = std::iter::once(args.device).chain(args.split_device).collect();
         let probe = |stage| crate::shared::inventory::startup_probe(&self.library, &probe_devices, stage, Default::default());
         let mut resolved = args.clone();
-        if let Some(manifest) = self.view.fitq2() {
+        if self.view.fitq2().is_some() {
             // Normalize before cloning any placement candidate or pricing the core.
-            fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
+            fitq2::runtime::resolve_activations(&mut resolved, &self.view)?.log(args.fitq_decode);
         }
         probe("contexts-before-peer")?;
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
@@ -3883,7 +3884,9 @@ impl Opened {
         };
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
         check_decode(args.fitq_decode, args.resolved_decode_rows(), !spark_layers.is_empty())?;
-        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &args.fitq_decode.opt_in().to_string(), "exact");
+        let (decode, decode_default) = if fitq2 { fitq2::runtime::reported_decode(args, &self.view) }
+            else { (args.fitq_decode.opt_in().to_string(), "exact".into()) };
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode, &decode_default);
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
             .map(|id| crate::shared::memory::device::Device { library: &self.library, id }).collect();
         let layouts = if fitq2 { Vec::new() } else if let Some(native) = &native_admission {

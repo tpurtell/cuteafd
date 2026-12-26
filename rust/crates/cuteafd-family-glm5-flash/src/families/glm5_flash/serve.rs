@@ -275,13 +275,13 @@ pub(super) fn open_serving(args: &super::EngineArgs, remote_vision: bool) -> Res
     super::open_selected(args, local_target)
 }
 
-pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, manifest: &cuteafd_loader_io::formats::fitq2::Manifest)
+pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)
     -> Result<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     // The engine normalizes a private copy. Use the same activation contract for this launch's identity.
     let mut resolved = args.clone();
-    super::fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
+    let decode = super::fitq2::runtime::resolve_activations(&mut resolved, view)?.decode;
     Ok(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
-        manifest, resolved.resolved_decode_rows().try_into()?, resolved.fitq_prefill, resolved.fitq_decode.opt_in(),
+        view.fitq2().context("missing FITQ manifest")?, resolved.resolved_decode_rows().try_into()?, resolved.fitq_prefill, decode,
     ))
 }
 
@@ -324,6 +324,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
                 && args.device == 0 && args.split_device == Some(1)
                 && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off,
                 "NextN qualification requires standalone TP2 C1 with decode graph buckets off");
+            // The drafter's owners are sized for what its experts decode with.
+            super::fitq2::runtime::resolve_activations(&mut args, &opened.view)?;
             let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
             args.nextn = Some((owners(&opened.view, &opened.cfg, &args, sms.try_into()?)?, Inputs::Serving));
         }
@@ -406,8 +408,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         anyhow::ensure!(preparer.is_none() || media.encoder().available(), "vision encoder unavailable before readiness");
         let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
         let spark = matches!(engine.experts(), Some(super::engine::Experts::Spark { .. }));
-        if let Some(manifest) = opened.view.fitq2().filter(|_| !spark && args.nextn.is_none()) {
-            fitq2_serving_warning(&args, manifest)?.emit();
+        if opened.view.fitq2().is_some() && !spark && args.nextn.is_none() {
+            fitq2_serving_warning(&args, &opened.view)?.emit();
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
