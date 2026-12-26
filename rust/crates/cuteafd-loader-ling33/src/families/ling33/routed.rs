@@ -229,8 +229,11 @@ impl RoutedBank {
         let Fitq2RoutedPrograms::Slots(slots) = routed else {
             bail!("Ling-3.3-flash routed experts require FITQ 2.0 slot programs");
         };
+        let mut all_codes: Vec<usize> = codes.values().flatten().copied().collect();
+        all_codes.sort_unstable();
+        all_codes.dedup();
         if programs.decode == Policy::Int8 {
-            check_int8_codes(slots.class, codes.values().flatten().copied())?;
+            check_int8_codes(slots.class, all_codes.iter().copied())?;
         }
 
         let capacities = programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
@@ -252,6 +255,7 @@ impl RoutedBank {
                 &card_dir,
                 &capacities,
                 programs,
+                &all_codes,
                 &mut order,
             )?;
             let has_sparks = pkg_root_has_spark_layouts(&pkg_root, sparks)?;
@@ -263,6 +267,7 @@ impl RoutedBank {
                         &pkg_root.join(spark_layout(sparks, rank)),
                         &capacities,
                         programs,
+                        &all_codes,
                         &mut order,
                     )?;
                 }
@@ -440,26 +445,40 @@ fn check_layout_with_int8_fallback(
     dir: &Path,
     capacities: &[u32],
     programs: RoutedPrograms,
+    codes: &[usize],
     order: &mut TileOrder,
 ) -> Result<()> {
     for &capacity in capacities {
         let export = programs.export(capacity);
         let kernel = programs.slot_kernel(capacity);
-        if kernel == SlotKernel::A8Decode && !dir.join(&export).join("v41_exl3.json").is_file() {
+        let manifest_path = dir.join(&export).join("v41_exl3.json");
+        if kernel == SlotKernel::A8Decode && !manifest_path.is_file() {
             return Err(NoInt8(format!(
                 "missing routed INT8 decode export {}",
-                dir.join(&export).join("v41_exl3.json").display()
+                manifest_path.display()
             ))
             .into());
         }
         layout.check_installed(dir, &export, capacity, kernel, order)?;
+        if kernel == SlotKernel::A8Decode {
+            let meta: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&manifest_path)
+                    .with_context(|| format!("read {}", manifest_path.display()))?,
+            )
+            .with_context(|| format!("parse {}", manifest_path.display()))?;
+            if let Err(err) = programs.check_codes(capacity, &meta, codes.iter().copied()) {
+                return Err(NoInt8(format!("{err:#}")).into());
+            }
+        }
     }
     // Also verify no forbidden row-addressed segments program exists.
     layout.check_programs(dir, &[], programs, order)
 }
 
 fn check_int8_codes(class: SlotClass, codes: impl IntoIterator<Item = usize>) -> Result<()> {
-    let menu = SlotKernel::A8Decode.menu(class);
+    // Class H packages carry class X's INT8 decode (covering fq5) on families with class X (`SlotClass::holds`).
+    let effective = if class == SlotClass::H { SlotClass::X } else { class };
+    let menu = SlotKernel::A8Decode.menu(effective);
     let mut refused = codes
         .into_iter()
         .filter(|code| !menu.contains(code))

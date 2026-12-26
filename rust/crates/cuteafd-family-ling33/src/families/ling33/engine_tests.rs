@@ -65,7 +65,7 @@ fn every_gpu_finds_the_states_of_its_own_layers() {
     for gpus in [1, 2] {
         let schedule = Schedule::new(&cfg, gpus, &[]);
         for gpu in 0..gpus {
-            let cache = CacheLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, 64).unwrap();
+            let cache = CacheLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, 64, 4).unwrap();
             let states = StateLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, KdaState::F32, 4, 0, 64).unwrap();
             let mla = cfg.mla_layers();
             for buf in operands(&schedule, gpu) {

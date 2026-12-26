@@ -267,22 +267,37 @@ impl Launch {
         routed::onboard_order(&self.catalog)
     }
 
-    pub fn card_experts(&self) -> Result<CardExperts> {
+    /// Compute both [`CardExperts`] and mounted host staging bytes in a single staging pass per card.
+    pub(crate) fn card_experts_and_staging(&self) -> Result<(CardExperts, u64)> {
         let order = self.order();
-        let arenas = (0..self.bank.cards)
-            .map(|gpu| {
-                let staged = self.bank.card_layers(&self.view, gpu, &order)?;
-                (1..=staged.len())
-                    .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
-                    .collect()
-            })
-            .collect::<Result<_>>()?;
+        let mut arenas = Vec::with_capacity(self.bank.cards);
+        let mut mount_bytes = 0u64;
+        for gpu in 0..self.bank.cards {
+            let staged = self.bank.card_layers(&self.view, gpu, &order)?;
+            let lanes = resident_accounting(&[], &self.dense.cards[gpu].staging, &rising(&staged))?
+                .peak_transient_staging_bytes;
+            mount_bytes = mount_bytes
+                .max(lanes)
+                .max(self.dense.cards[gpu].exact_mount_host_bytes)
+                .max(self.dense.cards[gpu].decoded_host_bytes as u64);
+            let card_arenas = (1..=staged.len())
+                .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
+                .collect::<Result<Vec<_>>>()?;
+            arenas.push(card_arenas);
+        }
         let [scratch, output] = self.bank.card_workspace()?;
-        Ok(CardExperts {
-            arenas,
-            workspace: [scratch as u64, output as u64],
-            scratch: self.bank.card_scratch()?,
-        })
+        Ok((
+            CardExperts {
+                arenas,
+                workspace: [scratch as u64, output as u64],
+                scratch: self.bank.card_scratch()?,
+            },
+            mount_bytes,
+        ))
+    }
+
+    pub fn card_experts(&self) -> Result<CardExperts> {
+        Ok(self.card_experts_and_staging()?.0)
     }
 
     /// `[held][rank]`: what each Spark rank allocates when cards hold the first `held` layers of [`Self::order`].
@@ -354,8 +369,8 @@ impl Launch {
             .collect()
     }
 
-    /// Peak host staging bytes to load any card from a mounted package (max of FITQ2 lane staging and
-    /// `Bf16Rows::host_bytes` across the card's decoded matrices, per T7 §1.5).
+    /// Peak host staging bytes to load any card from a mounted package (max of FITQ2 lane staging,
+    /// exact-tensor staging + T7 widen/transpose buffer, and `Bf16Rows::host_bytes`, per T7 §1.5 / `#45714`).
     pub fn card_staging_bytes(&self) -> Result<u64> {
         let order = self.order();
         self.dense
@@ -366,7 +381,10 @@ impl Launch {
                 let staged = self.bank.card_layers(&self.view, rank, &order)?;
                 let lanes = resident_accounting(&[], &card.staging, &rising(&staged))?
                     .peak_transient_staging_bytes;
-                Ok(most.max(lanes).max(card.decoded_host_bytes as u64))
+                Ok(most
+                    .max(lanes)
+                    .max(card.exact_mount_host_bytes)
+                    .max(card.decoded_host_bytes as u64))
             })
     }
 

@@ -52,14 +52,14 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM54', glm5_flas
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ergo='ERGO',
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ling33='LING33', ergo='ERGO',
                         nemochonk='NEMOCHONK')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
 VISION_ATTENTION_FAMILIES = {'qwen4', 'qwen4_moe', 'glm5_flash', 'glm54', 'muse_spark', 'muse_glimmer', 'mistral_large4',
                              'minimax_m3', 'kimi_k3', 'inkling2', 'inkling2_mini', 'step5', 'hy4_flash', 'hy4',
-                             'nemochonk'}
+                             'ling33', 'nemochonk'}
 NATIVE_FAMILY_TOKENS = {'deepseek', 'glm', 'glmf', 'mimo', 'mimof', 'mimop', 'qwen', 'qwen4', 'step', 'step5'}
 NATIVE_FP8_SLUGS = {
     'deepseek-v4-flash', 'deepseek-v4-flash-0731', 'deepseek-v4-pro',
@@ -623,16 +623,26 @@ def kimi_pmul_scope(values):
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
-_FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash'})
+_FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
 # Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
 _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
                           'hy4_flash': 'hy4f'}
 # The families whose loader binds slot packages only, also for one or two codes.
-_FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash'})
+_FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash', 'ling33'})
+# Full FITQ 2.0 dense core packed code ladder (fq2..fq6; plain8 has kind='plain8').
+_FITQ2_DENSE_LADDER_CODES = frozenset({'fq2', 'fq2p5', 'fq3', 'fq3p5', 'fq4', 'fq4p5', 'fq5', 'fq5p5', 'fq6'})
+# Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
+# 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
+_LING33_KVA_RE = re.compile(r'^model\.layers\.\d+\.attention\.kv_a_proj_with_mqa\.weight\Z')
+_LING33_VISION_DECODED_RE = re.compile(
+    r'^(?:model\.visual\.pos_embed\.weight'
+    r'|model\.visual\.blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.linear_fc[12])\.weight'
+    r'|linear_proj\.[02]\.weight)\Z'
+)
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
-_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash'}
+_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash', 'ling33': 'Ling-3.3-flash'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -874,7 +884,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     """Return independent target and optional RTX draft package suffixes."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
-            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk and Hy4-flash only, not {family}'
+            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
         )
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(
@@ -955,8 +965,47 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
         routed = is_routed_tensor(name)
-        # Both loaders decode input-only rotated heads to BF16 at load time.
-        plain_output = (family in ('hy4_flash', 'glm5_flash') and name == names['head']
+        # Stock fitq v2.0.1 Forms::decoded tensors for Ling-3.3-flash (#1404):
+        # kv_a (plain8 rot_in=128 rot_out=64) and all 111 vision matrices (fq6 rot_in in {16,128} rot_out=1).
+        if family == 'ling33' and not routed and kind in ('packed', 'plain8'):
+            if _LING33_KVA_RE.match(name):
+                shape = record.get('shape')
+                if (kind != 'plain8' or record.get('rot_in') != _FITQ2_ROTATION or record.get('rot_out') != 64
+                        or not isinstance(shape, list) or len(shape) != 2
+                        or any(type(d) is not int or d <= 0 for d in shape)
+                        or shape[0] % 64 != 0 or shape[1] % _FITQ2_ROTATION != 0):
+                    raise ValueError(
+                        f'Ling-3.3-flash decoded kv_a {name} in {manifest_path} requires plain8 '
+                        f'rot_in={_FITQ2_ROTATION} rot_out=64 with [64*, 128*] shape, got {record!r}'
+                    )
+                parts = record.get('parts')
+                if (not isinstance(parts, dict)
+                        or any(not isinstance(parts.get(k), str) or not parts[k] for k in ('u8', 's_row', 'out_signs'))):
+                    raise ValueError(f'Ling-3.3-flash decoded kv_a {name} in {manifest_path} is missing required parts')
+                continue
+            if _LING33_VISION_DECODED_RE.match(name):
+                shape = record.get('shape')
+                rot_in = record.get('rot_in')
+                expected_rot_in = 16 if name.endswith('mlp.linear_fc2.weight') else _FITQ2_ROTATION
+                if (rot_in != expected_rot_in or record.get('rot_out') != 1
+                        or not isinstance(shape, list) or len(shape) != 2
+                        or any(type(d) is not int or d <= 0 for d in shape)
+                        or shape[0] % 16 != 0 or shape[1] % rot_in != 0):
+                    raise ValueError(
+                        f'Ling-3.3-flash decoded vision matrix {name} in {manifest_path} requires '
+                        f'rot_in={expected_rot_in} rot_out=1, got ({rot_in!r}, {record.get("rot_out")!r}) shape={shape!r}'
+                    )
+                parts = record.get('parts')
+                req = ('streams' if kind == 'packed' else 'u8', 's_row')
+                if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
+                    raise ValueError(f'Ling-3.3-flash decoded vision matrix {name} in {manifest_path} is missing required parts {req}')
+                if kind == 'packed' and record.get('tile_order') != _FITQ2_TILE_ORDER:
+                    raise ValueError(
+                        f'Ling-3.3-flash decoded vision matrix {name} in {manifest_path} requires tile_order={_FITQ2_TILE_ORDER!r}'
+                    )
+                continue
+        # These loaders decode input-only rotated heads to BF16 at load time.
+        plain_output = (family in ('hy4_flash', 'glm5_flash', 'ling33') and name == names['head']
                         and record.get('rot_out') == 1)
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
@@ -989,6 +1038,9 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 code = record.get('code')
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
+                if family == 'ling33' and not routed and code not in _FITQ2_DENSE_LADDER_CODES:
+                    raise ValueError(f'Ling-3.3-flash core linear {name} in {manifest_path} has unsupported dense code {code!r} '
+                                     '(supported: fq2..fq6 and plain8)')
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed and code not in dense_codes:
                     raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
                                      f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
@@ -1033,9 +1085,14 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
         crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)
         if crowded:
             raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
-        # Class H also serves fq5, at 16 bits only.
+        # Class H also serves fq5, at 16 bits and via class X INT8 decode on X-capable families.
         fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-        menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
+        slot_classes = (
+            registry.FITQ_SLOT_CLASSES
+            if family == 'ling33'
+            else registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family))
+        )
+        menu = next((menu for name, menu in slot_classes.items()
                      if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
         if menu is None:
             raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
@@ -1099,6 +1156,16 @@ def exl3_spark_layouts(scope, tp):
     if not 1 <= tp <= 8:
         raise ValueError(f'invalid Spark TP {tp}')
     family, _ = scope.split(':', 1)
+    if family in ('ling33_unclamped', 'ling33_clamp10'):
+        if tp == 6:
+            raise ValueError(
+                'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
+                '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
+            )
+        if tp not in (1, 2, 4):
+            raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {tp}')
+        # EP1xTP1 (I=1280), EP1xTP2 (I=640), EP2xTP2 (E=256, I=640): all even 128-col blocks (no -compact).
+        return [f'tp{tp}-rank{rank}/m1' for rank in range(tp)]
     try:
         intermediate = spark_packages.package_entry(family, 'exl3')['intermediate']
     except KeyError:
@@ -1133,7 +1200,7 @@ def family_scopes(cards, config_reader):
         )
         if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only, '
+                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only, '
                 f'not {family}'
             )
         if family == 'qwen3_5':
@@ -1262,6 +1329,23 @@ def family_scopes(cards, config_reader):
                 if count not in (2, 4):
                     raise ValueError(f'GLM-5.4 Spark experts need 2 or 4 Sparks, not {count}')
                 counts.add(f'glm:fitq={count}')
+        if family == 'ling33':
+            # Coordinator T2 CSA/KDA/MLA programs + shared Ling FFN/router + dual-activation FITQ 2.0 slot packages
+            # (`ling33_unclamped` for L4..63 silu, `ling33_clamp10` for L64..71 silu_post_clamp(10.0)).
+            env['CUTEAFD_WIP_LING33_AOT'] = 'ON'
+            if not is_fitq2_card:
+                raise ValueError('Ling-3.3-flash WIP AOT currently supports FITQ 2.0 checkpoints only')
+            native, _ = fitq2_native_scopes(family, values)
+            scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
+            if count:
+                if count == 6:
+                    raise ValueError(
+                        'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
+                        '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
+                    )
+                if count not in (1, 2, 4):
+                    raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 0, 1, 2 or 4 Sparks, not {count}')
+                counts.update((f'ling33_unclamped:fitq={count}', f'ling33_clamp10:fitq={count}'))
         if family == 'hy4':
             env['CUTEAFD_WIP_HY4_AOT'] = 'ON'
             suffix = exl3_codebook_suffix(family, values)
@@ -1489,6 +1573,15 @@ def read_config(path):
     return values
 
 
+def _is_ling33_config(config: dict) -> bool:
+    if not isinstance(config, dict):
+        return False
+    text = config.get('text_config') if isinstance(config.get('text_config'), dict) else config
+    if config.get('model_type') != 'bailing_moe_v3_vl' and text.get('model_type') != 'bailing_hybrid':
+        return False
+    return bool(text.get('index_topk') or text.get('index_n_heads'))
+
+
 def config_family(values):
     declared = values.get('FAMILY', '')
     if declared:
@@ -1496,10 +1589,11 @@ def config_family(values):
     model = values.get('MODEL_ID', DEFAULT_MODEL_ID)
     config = checkpoint_config(values)
     if config is not None:
-        # Match ERNIE and Muse-Glimmer directly by model_type so offline WIP
+        # Match ERNIE, Muse-Glimmer and Ling-3.3-flash directly so offline WIP
         # build-scope derivation works even on minimal metadata-only configs.
         detected = ('ernie55_flash' if config.get('model_type') == 'ernie5_5_moe'
                     else 'muse_glimmer' if config.get('model_type') == 'muse_glimmer'
+                    else 'ling33' if _is_ling33_config(config)
                     else checkpoint_family.describe(config)[0])
         require_mapping(detected)
         if declared and declared != detected:
@@ -1877,6 +1971,101 @@ def muse_glimmer_manifest_ok(manifest):
     return True
 
 
+def ling33_manifest_ok(manifest):
+    """Seal the SM120 Ling-3.3-flash coordinator program inventory (T2 e8b8acac + shared Ling FFN/router).
+
+    Requires:
+    - Core KDA, CSA index producer/top-k/expand, pre-absorbed MLA Q-absorb & Gate-UV, Rank-Norm-Pack,
+      fused Add+RMSNorm (H=4096), Sparse MLA prefill, and shared Ling FFN/router programs (`ling3_*` and `ling32_*`).
+    - Explicit SM120 `_sm170` AND `_sm188` card plans on every non-BMS `ling33_sparse_mla_decode_*` program
+      (either via `card_plans` or explicit `<base>_sm170` + `<base>_sm188` entries).
+    - Zero `m128` FITQ INT8 dense decode programs (INT8 decode caps at `FITQ_A8_DECODE_MAX_ROWS = 64`).
+    """
+    programs = [p for p in manifest.get('programs', []) if isinstance(p, dict)]
+    if not programs:
+        return False
+    by_name = {p.get('name'): p for p in programs if isinstance(p.get('name'), str)}
+
+    # Reject any m128 INT8 dense decode program (65..=128 runs as two 64-row launches).
+    for p in programs:
+        name = str(p.get('name') or '')
+        if p.get('family') == 'dense_trellis_k6' and 'a8_decode' in name:
+            cap = p.get('capacity_rows')
+            max_rows = (p.get('params') or {}).get('max_rows')
+            if (isinstance(cap, int) and cap > 64) or (isinstance(max_rows, int) and max_rows > 64):
+                return False
+
+    # Required base program names (for at least fp8 KV + FP32 KDA state at m64 on TP1 & TP2).
+    required_exact = {
+        'ling33_add_rmsnorm_h4096',
+        'ling33_add_rmsnorm_h4096_live',
+        'ling33_index_expand',
+        'ling33_index_expand_live',
+        'ling33_index_producer_c_m4096',
+        'ling33_index_producer_c_m64_live',
+        'ling33_index_topk_decode_m64_live',
+        'ling33_index_topk_prefill_m4096',
+        'ling33_kda_commit_c_m64',
+        'ling33_kda_core_m4096',
+        'ling33_kda_core_m64_live',
+        'ling332_kda_commit_c_m64',
+        'ling332_kda_core_m4096',
+        'ling332_kda_core_m64_live',
+        'ling33_mla_gate_uv_bf16_h64_decode_live',
+        'ling33_mla_gate_uv_bf16_h64_prefill',
+        'ling33_mla_q_absorb_bf16_h64_decode_live',
+        'ling33_mla_q_absorb_bf16_h64_prefill',
+        'ling33_mla_rank_norm_pack_fp8',
+        'ling33_mla_rank_norm_pack_fp8_live',
+        'ling33_sparse_mla_prefill_h64_fp8_m4096',
+        'ling3_bf16_projection_k4096_n512_f32_comp',
+        'ling3_bf16_projection_k4096_n512_f32_comp_live',
+        'ling3_expert_input_quant',
+        'ling3_post_silu_split_w1280_c10',
+        'ling3_post_silu_split_w1280_c10_live',
+        'ling3_swiglu_split_i10240',
+        'ling3_swiglu_split_i10240_live',
+        'ling3_swiglu_split_i1280',
+        'ling3_swiglu_split_i1280_live',
+        'ling32_bf16_projection_k4096_n512_f32_comp',
+        'ling32_bf16_projection_k4096_n512_f32_comp_live',
+        'ling32_expert_input_quant',
+        'ling32_post_silu_split_w640_c10',
+        'ling32_post_silu_split_w640_c10_live',
+        'ling32_swiglu_split_i5120',
+        'ling32_swiglu_split_i5120_live',
+        'ling32_swiglu_split_i640',
+        'ling32_swiglu_split_i640_live',
+    }
+    if not required_exact <= set(by_name):
+        return False
+
+    # Every non-BMS ling33_sparse_mla_decode_* base program must ship BOTH SM120 card plans (170 and 188).
+    card_planned: dict[str, set[int]] = {}
+    for p in programs:
+        name = str(p.get('name') or '')
+        base = str(p.get('base_program') or '')
+        if name.startswith('ling33_sparse_mla_decode_') and '_i4m' not in name:
+            plans = p.get('card_plans')
+            if isinstance(plans, list):
+                sms = {plan.get('sm_count') for plan in plans if isinstance(plan, dict)}
+                card_planned.setdefault(name, set()).update(s for s in sms if isinstance(s, int))
+                continue
+            for suffix, sm in (('_sm170', 170), ('_sm188', 188)):
+                if name.endswith(suffix):
+                    logical = base or name[:-len(suffix)]
+                    card_planned.setdefault(logical, set()).add(sm)
+                    break
+            else:
+                # Non-BMS sparse MLA decode without SM120 card plans is invalid on One-SM120-Build.
+                return False
+
+    required_decode = 'ling33_sparse_mla_decode_h64_fp8_m64_live'
+    if required_decode not in card_planned:
+        return False
+    return all({170, 188} <= sms for sms in card_planned.values())
+
+
 def check_programs(family, path, role='coordinator', *,
                    require_spark: bool = False,
                    native_lib: Path | None = None,
@@ -1924,6 +2113,12 @@ def check_programs(family, path, role='coordinator', *,
             f'cannot seal coordinator slot for {family}: {path} lacks the SM120 Muse-Glimmer Stage B '
             f'attention/BMS programs (glimmer/glimmer2); enable CUTEAFD_WIP_MUSE_GLIMMER_AOT=ON and rebuild'
         )
+    if family == 'ling33' and slot_label == 'coordinator' and not ling33_manifest_ok(manifest):
+        raise ValueError(
+            f'cannot seal coordinator slot for {family}: {path} lacks the SM120 Ling-3.3-flash '
+            f'T2/shared programs, SM120 _sm170/_sm188 sparse MLA decode card plans, or carries '
+            f'unsupported m128 INT8 decode programs; enable CUTEAFD_WIP_LING33_AOT=ON and rebuild'
+        )
     if family == 'ling3':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ling3', 'ling32'} - present
@@ -1963,7 +2158,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
-    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk', 'muse_glimmer'}) or None
+    family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk', 'muse_glimmer', 'ling33'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
     parser.add_argument('--check-programs', type=Path)

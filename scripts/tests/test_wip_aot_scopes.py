@@ -1276,7 +1276,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
 
     # 7. Unsupported families fail closed for FITQ 2.0 (never silently degrade to fp8/mxfp8/exl3).
     for bad_family in ("glm5", "deepseek_v41", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
-        with pytest.raises(ValueError, match="GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Muse-Glimmer only"):
+        with pytest.raises(ValueError, match="GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only"):
             wip.family_scopes(
                 [{"family": bad_family, "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
                 None,
@@ -1551,3 +1551,252 @@ include("{shared / 'dsv4_programs.cmake'}")
         """,
     ], cwd=ROOT, capture_output=True, text=True, check=True)
     assert "file libcuteafd_kernels.so" in res.stdout.splitlines()
+
+
+def _ling33_fitq2_snapshot(
+    root: Path,
+    routed_codes: tuple[str, ...],
+    *,
+    core_codes: tuple[str, ...] = ("fq6",),
+    kv_a_rot_out: int = 64,
+    fc2_rot_in: int = 16,
+) -> Path:
+    """Minimal stock fitq v2.0.1 Ling-3.3-flash snapshot matching verified T4/T9 contracts."""
+    root.mkdir(parents=True, exist_ok=True)
+    config = {
+        "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+        "model_type": "bailing_moe_v3_vl",
+        "quantization_config": {
+            "quant_method": "fitq",
+            "version": "2.0.1",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        },
+        "text_config": {
+            "model_type": "bailing_hybrid",
+            "hidden_size": 4096,
+            "num_hidden_layers": 72,
+            "first_k_dense_replace": 4,
+            "num_experts": 512,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 1280,
+            "index_topk": 2048,
+            "index_n_heads": 32,
+        },
+    }
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    tensors: dict[str, dict] = {
+        "L0.in": {"kind": "signs", "length": 4096, "block": 128, "shard": 0, "parts": {"bits": "L0.in"}},
+        "vis.in.128": {"kind": "signs", "length": 1152, "block": 128, "shard": 0, "parts": {"bits": "vis.in.128"}},
+        "vis.in.16": {"kind": "signs", "length": 4304, "block": 16, "shard": 0, "parts": {"bits": "vis.in.16"}},
+        "model.word_embeddings.weight": {
+            "kind": "int8row", "layer": -1, "role": "embedding", "shape": [157184, 4096], "shard": 0,
+            "parts": {"u8": "emb.u8", "scale": "emb.scale"},
+        },
+        "lm_head.weight": {
+            "kind": "plain8", "layer": -1, "role": "head", "shape": [157184, 4096], "shard": 0,
+            "rot_in": 128, "rot_out": 1, "in_signs": "L0.in",
+            "parts": {"u8": "head.u8", "s_row": "head.s_row"},
+        },
+        "model.layers.7.attention.kv_a_proj_with_mqa.weight": {
+            "kind": "plain8", "layer": 7, "role": "core", "shape": [576, 4096], "shard": 0,
+            "rot_in": 128, "rot_out": kv_a_rot_out, "in_signs": "L0.in",
+            "parts": {"u8": "kva.u8", "s_row": "kva.s_row", "out_signs": "kva.out"},
+        },
+        "model.layers.0.attention.f_proj.weight": {
+            "kind": "exact", "dtype": "BF16", "layer": 0, "role": "exact", "shape": [8192, 4096], "shard": 0,
+            "parts": {"data": "f.data"},
+        },
+        # Decoded stock fq6 vision matrices (including rot_in=16 linear_fc2).
+        "model.visual.pos_embed.weight": {
+            "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
+            "shape": [2304, 1152], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "parts": {"streams": "vp.s", "s_row": "vp.r"},
+        },
+        "model.visual.blocks.0.attn.qkv.weight": {
+            "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
+            "shape": [3456, 1152], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "parts": {"streams": "vq.s", "s_row": "vq.r"},
+        },
+        "model.visual.blocks.0.mlp.linear_fc2.weight": {
+            "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
+            "shape": [1152, 4304], "shard": 0, "rot_in": fc2_rot_in, "rot_out": 1, "in_signs": "vis.in.16",
+            "parts": {"streams": "vfc2.s", "s_row": "vfc2.r"},
+        },
+        "linear_proj.0.weight": {
+            "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
+            "shape": [4608, 4608], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "parts": {"streams": "lp0.s", "s_row": "lp0.r"},
+        },
+        "linear_proj.2.weight": {
+            "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
+            "shape": [4096, 4608], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "parts": {"streams": "lp2.s", "s_row": "lp2.r"},
+        },
+    }
+    for idx, code in enumerate(core_codes):
+        name = f"model.layers.{idx}.attention.q_proj.weight"
+        tensors[name] = {
+            "kind": "packed", "code": code, "tile_order": "input_major", "layer": idx, "role": "core",
+            "shape": [8192, 4096], "shard": 0, "rot_in": 128, "rot_out": 128, "in_signs": "L0.in",
+            "parts": {"streams": f"q{idx}.s", "s_row": f"q{idx}.r", "out_signs": f"q{idx}.o"},
+        }
+    for layer in (4, 64):
+        for exp, code in enumerate(routed_codes):
+            for leaf, shape in (("gate_proj", [1280, 4096]), ("up_proj", [1280, 4096]), ("down_proj", [4096, 1280])):
+                name = f"model.layers.{layer}.mlp.experts.{exp}.{leaf}.weight"
+                tensors[name] = {
+                    "kind": "packed", "code": code, "tile_order": "input_major", "layer": layer, "role": "experts",
+                    "shape": shape, "shard": 0, "rot_in": 128, "rot_out": 128, "in_signs": "L0.in",
+                    "parts": {"streams": f"{layer}.{exp}.{leaf}.s", "s_row": f"{layer}.{exp}.{leaf}.r", "out_signs": f"{layer}.{exp}.{leaf}.o"},
+                }
+    manifest = {
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": {
+            "snapshot": "test-ling33",
+            "partial": None,
+            "a8_block_size": 128,
+            "names": {
+                "embedding": "model.word_embeddings.weight",
+                "head": "lm_head.weight",
+                "layers": "model.layers.",
+                "experts": "mlp.experts",
+            },
+        },
+        "tensors": tensors,
+    }
+    (root / "fitq_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_path: Path, monkeypatch) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_ling33", SCRIPT)
+    fitq_aot = _load_module("fitq_aot_registry_ling33", ROOT / "python/tools/lib/_fitq_aot.py")
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+
+    def scopes(snap: Path, sparks: int = 0, **values):
+        resolved = {"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": str(sparks), **values}
+        return wip.config_scopes(resolved)
+
+    for i, (codes, slot_class) in enumerate((
+        (("fq1p5", "fq2"), "L"),
+        (("fq2", "fq3"), "M"),
+        (("fq3p5", "fq4"), "H"),
+        (("fq4", "fq5"), "H"),
+        (("fq4", "fq5p5"), "X"),
+    )):
+        snap = _ling33_fitq2_snapshot(tmp_path / f"case-{i}", codes)
+        tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]
+        expected_pkgs = f"ling33_clamp10:exl3-k{tag}-fitq;ling33_unclamped:exl3-k{tag}-fitq"
+        for sparks in (0, 1, 2, 4):
+            family, env = scopes(snap, sparks)
+            assert family == "ling33"
+            assert env["CUTEAFD_WIP_LING33_AOT"] == "ON"
+            assert env["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+            assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkgs
+            assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (expected_pkgs if sparks else "")
+            assert env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (
+                f"ling33_clamp10:fitq={sparks};ling33_unclamped:fitq={sparks}" if sparks else ""
+            )
+        # EP1xTP1, EP1xTP2, EP2xTP2 all have even 128-col blocks (no -compact).
+        for tp in (1, 2, 4):
+            assert wip.exl3_spark_layouts(f"ling33_unclamped:exl3-k{tag}-fitq", tp) == [
+                f"tp{tp}-rank{r}/m1" for r in range(tp)
+            ]
+        # 6 Sparks refuses fail-closed citing 1280 % 6 != 0 && 512 % 6 != 0.
+        with pytest.raises(ValueError, match=r"1280 % 6 != 0 && 512 % 6 != 0.*2 or 4 Sparks"):
+            scopes(snap, sparks=6)
+        with pytest.raises(ValueError, match=r"1280 % 6 != 0 && 512 % 6 != 0.*2 or 4 Sparks"):
+            wip.exl3_spark_layouts(f"ling33_clamp10:exl3-k{tag}-fitq", 6)
+
+    # Non-fq6 dense core codes (e.g. 2 bpw ladder fq2..fq5p5) require CUTEAFD_WIP_FITQ_DENSE_CODES.
+    ladder = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
+    ladder_snap = _ling33_fitq2_snapshot(tmp_path / "dense-ladder", ("fq2",), core_codes=ladder)
+    with pytest.raises(ValueError, match=r"Ling-3\.3-flash core linear .* has code 'fq2', which needs CUTEAFD_WIP_FITQ_DENSE_CODES"):
+        scopes(ladder_snap)
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", ";".join(c for c in ladder if c != "fq6"))
+    assert scopes(ladder_snap)[0] == "ling33"
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+
+    # Negative checks: bad kv_a rot_out, bad linear_fc2 rot_in, unsupported dense core code fq1p5.
+    bad_kva = _ling33_fitq2_snapshot(tmp_path / "bad-kva", ("fq4",), kv_a_rot_out=1)
+    with pytest.raises(ValueError, match="decoded kv_a"):
+        scopes(bad_kva)
+    bad_fc2 = _ling33_fitq2_snapshot(tmp_path / "bad-fc2", ("fq4",), fc2_rot_in=128)
+    with pytest.raises(ValueError, match="decoded vision matrix"):
+        scopes(bad_fc2)
+    bad_core = _ling33_fitq2_snapshot(tmp_path / "bad-core", ("fq4",), core_codes=("fq1p5",))
+    with pytest.raises(ValueError, match="unsupported dense code 'fq1p5'"):
+        scopes(bad_core)
+
+
+def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_ling33_manifest", SCRIPT)
+    base_names = [
+        "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
+        "ling33_index_expand", "ling33_index_expand_live",
+        "ling33_index_producer_c_m4096", "ling33_index_producer_c_m64_live",
+        "ling33_index_topk_decode_m64_live", "ling33_index_topk_prefill_m4096",
+        "ling33_kda_commit_c_m64", "ling33_kda_core_m4096", "ling33_kda_core_m64_live",
+        "ling332_kda_commit_c_m64", "ling332_kda_core_m4096", "ling332_kda_core_m64_live",
+        "ling33_mla_gate_uv_bf16_h64_decode_live", "ling33_mla_gate_uv_bf16_h64_prefill",
+        "ling33_mla_q_absorb_bf16_h64_decode_live", "ling33_mla_q_absorb_bf16_h64_prefill",
+        "ling33_mla_rank_norm_pack_fp8", "ling33_mla_rank_norm_pack_fp8_live",
+        "ling33_sparse_mla_prefill_h64_fp8_m4096",
+        "ling3_bf16_projection_k4096_n512_f32_comp", "ling3_bf16_projection_k4096_n512_f32_comp_live",
+        "ling3_expert_input_quant",
+        "ling3_post_silu_split_w1280_c10", "ling3_post_silu_split_w1280_c10_live",
+        "ling3_swiglu_split_i10240", "ling3_swiglu_split_i10240_live",
+        "ling3_swiglu_split_i1280", "ling3_swiglu_split_i1280_live",
+        "ling32_bf16_projection_k4096_n512_f32_comp", "ling32_bf16_projection_k4096_n512_f32_comp_live",
+        "ling32_expert_input_quant",
+        "ling32_post_silu_split_w640_c10", "ling32_post_silu_split_w640_c10_live",
+        "ling32_swiglu_split_i5120", "ling32_swiglu_split_i5120_live",
+        "ling32_swiglu_split_i640", "ling32_swiglu_split_i640_live",
+    ]
+    programs = [{"family": "ling33", "name": n} for n in base_names]
+    programs.append({
+        "family": "ling33",
+        "name": "ling33_sparse_mla_decode_h64_fp8_m64_live",
+        "card_plans": [
+            {"sm_count": 170, "label": "ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"},
+            {"sm_count": 188, "label": "ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"},
+        ],
+    })
+    programs.append({
+        "family": "dense_trellis_k6",
+        "name": "dense_trellis_k6_trellis_k4096_n8192_a8_decode",
+        "capacity_rows": 64,
+        "params": {"max_rows": 64},
+    })
+    manifest = {"programs": programs}
+    assert wip.ling33_manifest_ok(manifest)
+    path = tmp_path / "PROGRAMS.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    wip.check_programs("ling33", path)
+
+    # Explicit _sm170 + _sm188 entries also pass; dropping _sm188 fails closed.
+    explicit = [p for p in programs if p["name"] != "ling33_sparse_mla_decode_h64_fp8_m64_live"]
+    for sm in (170, 188):
+        explicit.append({
+            "family": "ling33",
+            "name": f"ling33_sparse_mla_decode_h64_fp8_m64_live_sm{sm}",
+            "base_program": "ling33_sparse_mla_decode_h64_fp8_m64_live",
+            "card_sm_count": sm,
+        })
+    assert wip.ling33_manifest_ok({"programs": explicit})
+    assert not wip.ling33_manifest_ok({"programs": [p for p in explicit if not p["name"].endswith("_sm188")]})
+
+    # Forbidden m128 INT8 dense decode entry fails closed.
+    bad_m128 = [*programs, {
+        "family": "dense_trellis_k6",
+        "name": "dense_trellis_k6_trellis_k4096_n8192_a8_decode_m128",
+        "capacity_rows": 128,
+        "params": {"max_rows": 128},
+    }]
+    assert not wip.ling33_manifest_ok({"programs": bad_m128})
+    path.write_text(json.dumps({"programs": bad_m128}), encoding="utf-8")
+    with pytest.raises(ValueError, match="m128 INT8 decode"):
+        wip.check_programs("ling33", path)

@@ -169,7 +169,7 @@ pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> Fn
         stacks: BTreeMap::new(), joined_bytes: 0, decoded_host_bytes: 0 };
     let step_programs = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
     let part = Part { device, weights, card: &dense, step: step_layout(&cfg, &shape)?,
-        cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES)?, states };
+        cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES, SLOTS)?, states };
     let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
         kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, context: CONTEXT };
     let engine = Engine::new(&programs, cfg, vec![part], plan, &[])?;

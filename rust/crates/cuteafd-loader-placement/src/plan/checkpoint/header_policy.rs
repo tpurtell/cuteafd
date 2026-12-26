@@ -748,4 +748,61 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ling33_fitq2_forms_cover_kva_and_111_vision_matrices_only() {
+        let ling33 = json!({
+            "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+            "model_type": "bailing_moe_v3_vl",
+            "text_config": {
+                "model_type": "bailing_hybrid",
+                "index_compress_ratio": 4,
+                "index_topk": 2048,
+                "index_n_heads": 32,
+            }
+        });
+        let forms = fitq2_forms(&ling33);
+        assert!(forms.int8row_embedding && forms.input_rotated_head && forms.unused.is_none());
+        assert_eq!(forms.decoded, &[
+            "model.layers.*.attention.kv_a_proj_with_mqa.weight",
+            "model.visual.pos_embed.weight",
+            "model.visual.blocks.*.attn.qkv.weight",
+            "model.visual.blocks.*.attn.proj.weight",
+            "model.visual.blocks.*.mlp.linear_fc1.weight",
+            "model.visual.blocks.*.mlp.linear_fc2.weight",
+            "linear_proj.0.weight",
+            "linear_proj.2.weight",
+        ]);
+        let matches = |name: &str| {
+            forms.decoded.iter().any(|pattern| {
+                pattern.split('.').count() == name.split('.').count()
+                    && pattern.split('.').zip(name.split('.')).all(|(want, part)| {
+                        want == part || want == "*" && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        };
+        for layer in [7usize, 15, 23, 31, 39, 47, 55, 63, 71] {
+            assert!(matches(&format!("model.layers.{layer}.attention.kv_a_proj_with_mqa.weight")));
+        }
+        assert!(matches("model.visual.pos_embed.weight"));
+        assert!(matches("linear_proj.0.weight"));
+        assert!(matches("linear_proj.2.weight"));
+        let mut vision_matches = 3usize;
+        for block in 0..27 {
+            for leaf in ["attn.qkv.weight", "attn.proj.weight", "mlp.linear_fc1.weight", "mlp.linear_fc2.weight"] {
+                assert!(matches(&format!("model.visual.blocks.{block}.{leaf}")));
+                vision_matches += 1;
+            }
+        }
+        assert_eq!(vision_matches, 111);
+        for unlisted in [
+            "model.layers.0.attention.q_proj.weight",
+            "model.layers.7.attention.q_a_proj.weight",
+            "model.layers.4.mlp.experts.0.gate_proj.weight",
+            "linear_proj.1.weight",
+            "model.visual.patch_embed.proj.weight",
+        ] {
+            assert!(!matches(unlisted), "{unlisted} must not be Forms::decoded");
+        }
+    }
 }
