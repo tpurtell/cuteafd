@@ -808,7 +808,9 @@ GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 V41_FLASH_1214_EXL3_MIN = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
 V41_FLASH_1214_EXL3_MAX = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000"
+HY4_FLASH_RETIRED = {p.stem for p in (ROOT / "examples/configs").glob("hy4-flash-exl3-k4-mc-*.config")}
 V9_RETIREMENTS = {
+    *HY4_FLASH_RETIRED,
     "kimi-k3-max",
     "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
     "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
@@ -819,6 +821,7 @@ V9_RETIREMENTS = {
     "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
 }
 V9_RETIRED_CELLS = {
+    ("hy4_flash", HY4_MC),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
     ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
@@ -889,7 +892,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         ("hy4", HY4_FULL_MC, 1, 4),
         ("hy4", HY4_FULL_MC, 2, 6),
     }
-    primary = {(f, m, g) for f, m, g, n in cards if (m != HY4_MC or n == 0) and (f, m) not in V9_RETIRED_CELLS}
+    primary = {(f, m, g) for f, m, g, n in cards if (f, m) not in V9_RETIRED_CELLS}
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
@@ -901,8 +904,10 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark",
     ):
         assert (ROOT / report / "report.json").is_file(), report
-    hy4, = [row for row in published["cells"] if row["checkpoint"] == HY4_MC]
-    assert hy4["1rtx"]["status"] == hy4["2rtx"]["status"] == "current"
+    assert not any(row["checkpoint"] == HY4_MC for row in published["cells"])
+    assert {f"examples/configs/{name}.config" for name in HY4_FLASH_RETIRED} <= {
+        entry["config"] for entry in published["retired"]
+    }
     hy4_full, = [row for row in published["cells"] if row["checkpoint"] == HY4_FULL_MC]
     assert hy4_full["1rtx"]["status"] == hy4_full["2rtx"]["status"] == "current"
     # #2675 / #2782: the K8-compact v7 smoke cards are published, each on its own report.
@@ -2061,15 +2066,15 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 23
+    assert len(published["cells"]) == 22
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 23 rows, 38 active main cards after the Kimi K3.1 EXLR8 retirement (#1351).
+    # 22 rows, 36 active main cards after retiring Kimi K3.1 EXLR8 (#1351) and Hy4-flash EXL3 (#1347).
     # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
     # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 38
+    assert active_main == 36
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]
