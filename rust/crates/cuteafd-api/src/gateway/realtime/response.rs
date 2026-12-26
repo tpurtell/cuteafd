@@ -498,4 +498,16 @@ impl Response {
         events.push(json!({"type":"response.done","response":self.object(status,details)}));
         events
     }
+
+    /// Finalize an active voice response whose elastic TTS sidecar was
+    /// preempted for urgent primary KV reclamation (`reason: "evicted"`).
+    pub fn finish_turn_evicted(&mut self) -> Vec<Value> {
+        let mut events = vec![];
+        for i in 0..self.output.len() {
+            events.extend(self.finish(i, false));
+        }
+        let details = json!({"type":"cancelled","reason":"evicted"});
+        events.push(json!({"type":"response.done","response":self.object("cancelled", details)}));
+        events
+    }
 }

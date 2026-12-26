@@ -203,6 +203,17 @@ impl Model {
             routed: RoutedWeights::from_checkpoint(checkpoint)?,
             coordinator: Residency::default(), frontends: [0; 2], mla,
             core: crate::families::kimi_k3::core::CoreInventory::default() };
+        // A missing projection can make a whole runtime group look mixed.
+        // Diagnose its indexed shard before validating the remaining headers.
+        if !checkpoint.missing_shards.is_empty() {
+            for stem in model.tensors.keys().filter_map(|name| name.strip_suffix(".weight")) {
+                if crate::families::kimi_k3::core::split(stem).is_some() {
+                    if let Some(reason) = checkpoint.unavailable_tensor(&format!("{stem}.trellis")) {
+                        anyhow::bail!("Kimi K3 checkpoint: {reason}");
+                    }
+                }
+            }
+        }
         model.core = crate::families::kimi_k3::core::CoreInventory::from_checkpoint(&model.cfg, checkpoint,
             &model.tensors.iter().map(|(name, tensor)| (name.clone(), tensor.shape.clone())).collect())?;
         let mut headers = BTreeMap::new();

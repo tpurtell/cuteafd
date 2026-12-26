@@ -476,6 +476,7 @@ struct DecoderOwner {
   void* blas_workspace = nullptr;
 
   bool uploaded = false;
+  bool external_backing = false;
 };
 
 int bs(cublasStatus_t s) { return cuteafd::raw_cuda_status(s); }
@@ -711,28 +712,40 @@ int release_decoder(DecoderOwner* o, uint32_t* released) {
     o->sync_event = nullptr;
   }
   if (o->weights) {
-    int e = static_cast<int>(cudaFree(o->weights));
-    if (!e) {
-      *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_WEIGHTS;
+    if (o->external_backing) {
       o->weights = nullptr;
+    } else {
+      int e = static_cast<int>(cudaFree(o->weights));
+      if (!e) {
+        *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_WEIGHTS;
+        o->weights = nullptr;
+      }
+      if (!first) first = e;
     }
-    if (!first) first = e;
   }
   if (o->kv) {
-    int e = static_cast<int>(cudaFree(o->kv));
-    if (!e) {
-      *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_KV;
+    if (o->external_backing) {
       o->kv = nullptr;
+    } else {
+      int e = static_cast<int>(cudaFree(o->kv));
+      if (!e) {
+        *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_KV;
+        o->kv = nullptr;
+      }
+      if (!first) first = e;
     }
-    if (!first) first = e;
   }
   if (o->workspace) {
-    int e = static_cast<int>(cudaFree(o->workspace));
-    if (!e) {
-      *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_WORKSPACE;
+    if (o->external_backing) {
       o->workspace = nullptr;
+    } else {
+      int e = static_cast<int>(cudaFree(o->workspace));
+      if (!e) {
+        *released |= CUTEAFD_QWEN3_ASR_DEC_RELEASED_WORKSPACE;
+        o->workspace = nullptr;
+      }
+      if (!first) first = e;
     }
-    if (!first) first = e;
   }
   if (o->stream) {
     int e = static_cast<int>(cudaStreamDestroy(o->stream));
@@ -924,10 +937,153 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_create(
   return 0;
 }
 
+extern "C" int32_t cuteafd_qwen3_asr_decoder_create_external_cold(
+    const cuteafd_qwen3_asr_decoder_spec* spec,
+    int32_t device,
+    void** out_owner) {
+  if (!out_owner) return cudaErrorInvalidValue;
+  *out_owner = nullptr;
+  cuteafd_qwen3_asr_decoder_ledger ledger{};
+  int e = cuteafd_qwen3_asr_decoder_required(spec, &ledger);
+  if (e) return e;
+  e = static_cast<int>(cudaSetDevice(device));
+  if (e) return e;
+
+  auto* o = new (std::nothrow) DecoderOwner;
+  if (!o) return cudaErrorMemoryAllocation;
+  o->spec = *spec;
+  o->device = device;
+  o->ledger = ledger;
+  o->ledger.device_allocations = 0;
+  o->external_backing = true;
+
+  auto fail = [&](int rc) -> int32_t {
+    uint32_t released = 0;
+    release_decoder(o, &released);
+    delete o;
+    return rc;
+  };
+
+  int low = 0, high = 0;
+  e = static_cast<int>(cudaDeviceGetStreamPriorityRange(&low, &high));
+  if (e) return fail(e);
+  e = static_cast<int>(cudaStreamCreateWithPriority(&o->stream, cudaStreamNonBlocking, low));
+  if (e) return fail(e);
+  e = static_cast<int>(cudaEventCreateWithFlags(&o->sync_event, cudaEventDisableTiming));
+  if (e) return fail(e);
+
+  // Pre-warm thread-local cuBLAS handle at boot (shares the ASR worker thread's BlasOwner
+  // with AudioOwner -> 0 B extra VRAM and 0 ms first-wake init) with ZERO sidecar arenas.
+  e = bs(cuteafd::borrow_blas(false, o->blas_owner, "sidecar/qwen3-asr/workspace"));
+  if (e) return fail(e);
+  o->blas = o->blas_owner->gemm;
+
+  *out_owner = o;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_decoder_bind_external_va(
+    void* opaque,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* kv_va,
+    uint64_t kv_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes) {
+  if (!opaque || !weights_va || !kv_va || !workspace_va) return cudaErrorInvalidValue;
+  if ((reinterpret_cast<uintptr_t>(weights_va) % 256ULL) != 0 ||
+      (reinterpret_cast<uintptr_t>(kv_va) % 256ULL) != 0 ||
+      (reinterpret_cast<uintptr_t>(workspace_va) % 256ULL) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  auto* o = static_cast<DecoderOwner*>(opaque);
+  if (!o->external_backing || o->uploaded || o->weights != nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (weights_bytes < o->ledger.weights || kv_bytes < o->ledger.kv ||
+      workspace_bytes < o->ledger.workspace_total) {
+    return cudaErrorMemoryAllocation;
+  }
+  o->weights = static_cast<unsigned char*>(weights_va);
+  o->kv = static_cast<unsigned char*>(kv_va);
+  o->workspace = static_cast<unsigned char*>(workspace_va);
+  // Pure pointer arithmetic across invariant external VAs (zero GPU dereferences while Cold).
+  layout_decoder(o);
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_decoder_create_external(
+    const cuteafd_qwen3_asr_decoder_spec* spec,
+    int32_t device,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* kv_va,
+    uint64_t kv_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes,
+    void** out_owner) {
+  if (!out_owner || !weights_va || !kv_va || !workspace_va) return cudaErrorInvalidValue;
+  *out_owner = nullptr;
+  void* owner = nullptr;
+  int e = cuteafd_qwen3_asr_decoder_create_external_cold(spec, device, &owner);
+  if (e) return e;
+  e = cuteafd_qwen3_asr_decoder_bind_external_va(
+      owner, weights_va, weights_bytes, kv_va, kv_bytes, workspace_va, workspace_bytes);
+  if (e) {
+    (void)cuteafd_qwen3_asr_decoder_destroy(owner);
+    return e;
+  }
+  *out_owner = owner;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_decoder_stream(void* opaque, void** out_stream) {
+  if (!opaque || !out_stream) return cudaErrorInvalidValue;
+  *out_stream = static_cast<void*>(static_cast<DecoderOwner*>(opaque)->stream);
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_decoder_invalidate_external(void* opaque) {
+  if (!opaque) return cudaErrorInvalidValue;
+  auto* o = static_cast<DecoderOwner*>(opaque);
+  if (!o->external_backing) return cudaErrorInvalidValue;
+  o->uploaded = false;
+  return 0;
+}
+
+extern "C" int32_t cuteafd_qwen3_asr_decoder_reinit_external(void* opaque) {
+  if (!opaque) return cudaErrorInvalidValue;
+  auto* o = static_cast<DecoderOwner*>(opaque);
+  if (!o->external_backing || !o->weights || !o->kv || !o->workspace) return cudaErrorInvalidValue;
+  int device = -1;
+  int e = static_cast<int>(cudaGetDevice(&device));
+  if (e) return e;
+  if (device != o->device) {
+    e = static_cast<int>(cudaSetDevice(o->device));
+    if (e) return e;
+  }
+
+  if (!o->blas_owner) {
+    e = bs(cuteafd::borrow_blas(false, o->blas_owner, "sidecar/qwen3-asr/workspace"));
+    if (e) return e;
+    o->blas = o->blas_owner->gemm;
+  }
+  e = bind_decoder_blas(o);
+  if (e) return e;
+
+  // Zero KV cache and workspace asynchronously on o->stream; caller fences bounded before Resident.
+  e = static_cast<int>(cudaMemsetAsync(o->kv, 0, o->ledger.kv, o->stream));
+  if (e) return e;
+  e = static_cast<int>(cudaMemsetAsync(o->workspace, 0, o->ledger.workspace_total, o->stream));
+  if (e) return e;
+  o->uploaded = true;
+  return 0;
+}
+
 extern "C" int32_t cuteafd_qwen3_asr_decoder_weight_arena(void* opaque, void** out_arena) {
   if (!opaque || !out_arena) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded) return cudaErrorInvalidValue;
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -941,7 +1097,9 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_upload_weights(
     void* opaque, const void* host_weights, uint64_t bytes) {
   if (!opaque || !host_weights) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded || bytes != o->spec.weight_bytes) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || o->uploaded || bytes != o->spec.weight_bytes) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -955,7 +1113,9 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_upload_weights(
 extern "C" int32_t cuteafd_qwen3_asr_decoder_commit_weights(void* opaque) {
   if (!opaque) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
-  if (o->uploaded) return cudaErrorInvalidValue;
+  if (o->external_backing || !o->weights || !o->kv || !o->workspace || o->uploaded) {
+    return cudaErrorInvalidValue;
+  }
   int device = -1;
   int e = static_cast<int>(cudaGetDevice(&device));
   if (e) return e;
@@ -1366,6 +1526,10 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_get_backings(
     void* opaque, cuteafd_qwen3_asr_decoder_backings* out) {
   if (!opaque || !out) return cudaErrorInvalidValue;
   auto* o = static_cast<DecoderOwner*>(opaque);
+  if (o->external_backing) {
+    *out = {nullptr, 0, nullptr, 0, nullptr, 0};
+    return 0;
+  }
   *out = {
       o->weights, o->weights ? o->ledger.weights : 0,
       o->kv, o->kv ? o->ledger.kv : 0,

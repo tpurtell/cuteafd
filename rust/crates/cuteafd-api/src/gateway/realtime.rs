@@ -474,13 +474,17 @@ async fn serve(
             }
             Next::TtsInit(Err(err)) => {
                 let err = normalize_tts_error(err);
-                if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
-                    tts.abort();
+                if err.code.as_deref() == Some("evicted_for_primary_kv") {
+                    c.finish_evicted().await
+                } else {
+                    if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
+                        tts.abort();
+                    }
+                    c.bump_generation();
+                    let mut events = vec![protocol::error(err.clone(), None, err.code.as_deref())];
+                    events.extend(c.finish(None, Some(err)).await);
+                    events
                 }
-                c.bump_generation();
-                let mut events = vec![protocol::error(err.clone(), None, err.code.as_deref())];
-                events.extend(c.finish(None, Some(err)).await);
-                events
             }
             Next::TtsPermit(res) => {
                 if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
@@ -511,13 +515,17 @@ async fn serve(
             }
             Next::Audio(Some(Err(err))) => {
                 let err = normalize_tts_error(err);
-                if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
-                    tts.abort();
+                if err.code.as_deref() == Some("evicted_for_primary_kv") {
+                    c.finish_evicted().await
+                } else {
+                    if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
+                        tts.abort();
+                    }
+                    c.bump_generation();
+                    let mut events = vec![protocol::error(err.clone(), None, err.code.as_deref())];
+                    events.extend(c.finish(None, Some(err)).await);
+                    events
                 }
-                c.bump_generation();
-                let mut events = vec![protocol::error(err.clone(), None, err.code.as_deref())];
-                events.extend(c.finish(None, Some(err)).await);
-                events
             }
             Next::Audio(None) => {
                 let ready_stop = if let Some(active) = c.active.as_mut() {
@@ -2161,6 +2169,50 @@ impl Connection {
         if bumped {
             self.bump_generation();
         }
+        let mut session = self.session.lock().await;
+        session.running = None;
+        drop(session);
+        self.arm_idle();
+        events
+    }
+
+    async fn finish_evicted(&mut self) -> Vec<Value> {
+        self.cancel = None;
+        let Some(active) = self.active.as_mut() else {
+            return vec![];
+        };
+        if let Some(tts) = active.tts.as_mut() {
+            tts.abort();
+        }
+        let response_id = active.id.clone();
+        let evicted_generation_id = active.generation_id;
+        let usage = self.turn_usage.take();
+        if let Some(usage) = &usage {
+            usage.tokens(
+                active.usage.input_tokens.into(),
+                active.usage.cached_input_tokens.into(),
+                active.usage.output_tokens.into(),
+                active.usage.reasoning_tokens.into(),
+            );
+            usage.stop("evicted");
+            usage.engine_error("evicted_for_primary_kv");
+            usage.finished(503);
+        }
+        let mut events = vec![json!({
+            "type": "response.cancelled",
+            "response_id": response_id,
+            "response_generation_id": evicted_generation_id,
+            "reason": "evicted",
+        })];
+        events.extend(active.finish_turn_evicted());
+        if let Some(usage) = usage {
+            if let Some(done) = events.iter().rev().find(|e| e["type"] == "response.done") {
+                usage.log_response(|| done["response"].clone());
+            }
+        }
+        self.sync_output().await;
+        self.active.take();
+        self.bump_generation();
         let mut session = self.session.lock().await;
         session.running = None;
         drop(session);

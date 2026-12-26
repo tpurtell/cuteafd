@@ -176,7 +176,29 @@ fn kib_field(text: &str, key: &str) -> Result<u64> {
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
-struct Maps { rss: u64, pss: u64, private: u64, cuda_pss: u64, anon_pss: u64, file_pss: u64 }
+struct Maps {
+    rss: u64, pss: u64, private: u64, cuda_pss: u64, anon_pss: u64, file_pss: u64,
+    // Subsets of file_pss, never additional charges.
+    cublas_pss: u64, cublas_lt_pss: u64, driver_pss: u64, dev_zero_pss: u64,
+}
+
+// Sample outside the admission interval. These overlapping process and system
+// witnesses are diagnostic only. Retain no addresses, paths or command lines.
+pub(super) fn sidecar_memory_bytes() -> String {
+    let maps = std::fs::read_to_string("/proc/self/smaps").ok()
+        .and_then(|text| parse_smaps(&text).ok());
+    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mut snapshot = format!("process={maps:?}");
+    for field in ["MemAvailable:", "MemFree:", "Cached:", "AnonPages:", "Shmem:",
+                  "SReclaimable:", "SUnreclaim:", "PageTables:", "KernelStack:"] {
+        match kib_field(&meminfo, field) {
+            Ok(bytes) => snapshot.push_str(&format!(" {field}{bytes}")),
+            Err(_) => snapshot.push_str(&format!(" {field}unavailable")),
+        }
+    }
+    snapshot
+}
+
 fn parse_smaps(text: &str) -> Result<Maps> {
     let mut maps = Maps::default();
     let mut block = String::new();
@@ -192,6 +214,18 @@ fn parse_smaps(text: &str) -> Result<Maps> {
             &mut maps.cuda_pss
         } else if path.starts_with('/') { &mut maps.file_pss } else { &mut maps.anon_pss };
         *target = target.checked_add(pss).context("mapping PSS overflow")?;
+        if path.starts_with('/') {
+            let module = match path.rsplit('/').next().unwrap_or_default() {
+                name if name.starts_with("libcublas.so") => Some(&mut maps.cublas_pss),
+                name if name.starts_with("libcublasLt.so") => Some(&mut maps.cublas_lt_pss),
+                name if name.starts_with("libcuda.so") => Some(&mut maps.driver_pss),
+                _ if matches!(path.as_str(), "/dev/zero" | "/dev/zero (deleted)") => Some(&mut maps.dev_zero_pss),
+                _ => None,
+            };
+            if let Some(bytes) = module {
+                *bytes = bytes.checked_add(pss).context("module PSS overflow")?;
+            }
+        }
         maps.rss = maps.rss.checked_add(rss).context("RSS overflow")?;
         maps.pss = maps.pss.checked_add(pss).context("PSS overflow")?;
         maps.private = maps.private.checked_add(private).context("private memory overflow")?;
@@ -445,6 +479,19 @@ mod tests {
         let maps = parse_smaps(&format!("1000-2000 rw-p 0 00:00 0\n{fields}2000-3000 r-xp 0 00:00 1 /lib/code.so\n{fields}3000-4000 rw-s 0 00:00 0 /dev/nvmap\n{fields}")).unwrap();
         assert_eq!(maps.pss, maps.cuda_pss + maps.anon_pss + maps.file_pss);
         assert_eq!((maps.cuda_pss, maps.anon_pss, maps.file_pss), (8192,8192,8192));
+    }
+    #[test]
+    fn sidecar_mappings_are_subsets_of_file_pss() {
+        let mut text = String::new();
+        for (index, path) in ["/lib/libcublas.so.13", "/lib/libcublasLt.so.13", "/lib/libcuda.so.1",
+                              "/dev/zero (deleted)", "/lib/libcublas.so.13", "/lib/libcudart.so"].iter().enumerate() {
+            text.push_str(&format!("1000-2000 rw-s 0 00:00 0 {path}\nRss: 10 kB\nPss: {} kB\nPrivate_Clean: 0 kB\nPrivate_Dirty: 0 kB\n", index + 1));
+        }
+        let maps = parse_smaps(&text).unwrap();
+        assert_eq!((maps.cublas_pss, maps.cublas_lt_pss, maps.driver_pss, maps.dev_zero_pss),
+            (6 * 1024, 2 * 1024, 3 * 1024, 4 * 1024));
+        assert_eq!(maps.pss, 21 * 1024);
+        assert_eq!(maps.pss, maps.file_pss);
     }
     #[test]
     fn retained_scope_details_are_not_context_qualification() {

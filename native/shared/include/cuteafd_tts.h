@@ -198,6 +198,30 @@ int32_t cuteafd_tts_required(const cuteafd_tts_spec* spec, cuteafd_tts_ledger* o
 int32_t cuteafd_tts_create(const cuteafd_tts_spec* spec, int32_t device,
                            uint64_t admitted_bytes, void** out_owner);
 
+/* Track 5 Elastic VMM two-phase boot:
+ * 1. `create_external_cold` initializes the worker thread's stream and thread-local
+ *    cuBLAS handle BEFORE primary baseline sampling (0 B sidecar weights/KV/workspace
+ *    arenas), eliminating ~600-900 ms first-wake lazy cuBLAS module/handle init and
+ *    keeping `memory_reconciliation` exact.
+ * 2. `bind_external_va` attaches the invariant `sidecar_va` arena slices after
+ *    `NativeElasticVmmPool` is created (pure pointer arithmetic, 0 B GPU allocations).
+ * `create_external` combines both phases in one call. */
+int32_t cuteafd_tts_create_external_cold(const cuteafd_tts_spec* spec, int32_t device,
+                                         void** out_owner);
+int32_t cuteafd_tts_bind_external_va(void* owner,
+                                     void* weights_va, uint64_t weights_bytes,
+                                     void* kv_va, uint64_t kv_bytes,
+                                     void* workspace_va, uint64_t workspace_bytes);
+int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int32_t device,
+                                    void* weights_va, uint64_t weights_bytes,
+                                    void* kv_va, uint64_t kv_bytes,
+                                    void* workspace_va, uint64_t workspace_bytes,
+                                    void** out_owner);
+
+int32_t cuteafd_tts_stream(void* owner, void** out_stream);
+int32_t cuteafd_tts_invalidate_external(void* owner);
+int32_t cuteafd_tts_reinit_external(void* owner);
+
 /* Upload a contiguous chunk into the static weight arena (sequential or
  * random 256B-aligned offset within [0, weight_bytes]). */
 int32_t cuteafd_tts_upload(void* owner, uint64_t offset, const void* data, uint64_t bytes);

@@ -294,6 +294,8 @@ pub enum TtsError {
     Failure(anyhow::Error),
     InvalidInput(&'static str),
     Library(libloading::Error),
+    /// Elastic VMM slot was evicted under urgent primary KV pressure (cleanly retryable, not a CUDA fault).
+    Evicted(String),
 }
 
 impl TtsError {
@@ -304,7 +306,7 @@ impl TtsError {
             Self::Failure(error) => error
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<Self>().and_then(Self::native_status_code)),
-            Self::InvalidInput(_) | Self::Library(_) => None,
+            Self::InvalidInput(_) | Self::Library(_) | Self::Evicted(_) => None,
         }
     }
 
@@ -323,6 +325,7 @@ impl fmt::Display for TtsError {
             Self::Failure(error) => fmt::Display::fmt(error, f),
             Self::InvalidInput(msg) => f.write_str(msg),
             Self::Library(err) => write!(f, "qwen3-tts native library: {err}"),
+            Self::Evicted(msg) => write!(f, "qwen3-tts evicted for primary KV: {msg}"),
         }
     }
 }
@@ -355,6 +358,29 @@ fn check(code: i32) -> Result<(), TtsError> {
 
 type RequiredFn = unsafe extern "C" fn(*const TtsSpec, *mut TtsLedger) -> i32;
 type CreateFn = unsafe extern "C" fn(*const TtsSpec, i32, u64, *mut *mut c_void) -> i32;
+type CreateExternalColdFn = unsafe extern "C" fn(*const TtsSpec, i32, *mut *mut c_void) -> i32;
+type BindExternalVaFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+) -> i32;
+type CreateExternalFn = unsafe extern "C" fn(
+    *const TtsSpec,
+    i32,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut *mut c_void,
+) -> i32;
+type StreamFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type ExternalOpFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type UploadFn = unsafe extern "C" fn(*mut c_void, u64, *const u8, u64) -> i32;
 type CommitFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type LedgerFn = unsafe extern "C" fn(*mut c_void, *mut TtsLedger) -> i32;
@@ -363,6 +389,58 @@ struct Checkpoint<'a> {
     emit: &'a mut dyn FnMut(&[i16]) -> bool,
     sent: usize,
     panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+struct CheckpointWithGate<'a, G> {
+    emit: &'a mut dyn FnMut(&[i16]) -> bool,
+    acquire_gate: &'a mut dyn FnMut() -> std::result::Result<G, String>,
+    guard: Option<G>,
+    evicted: Option<String>,
+    sent: usize,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+unsafe extern "C" fn checkpoint_with_gate<G>(
+    ctx: *mut c_void,
+    pcm: *const i16,
+    frames: u32,
+) -> i32 {
+    // SAFETY: native invokes this synchronously on the calling thread after draining `o->stream`.
+    let state = unsafe { &mut *ctx.cast::<CheckpointWithGate<'_, G>>() };
+    // Release the LaunchGate guard BEFORE invoking `emit` or re-acquiring so any waiting
+    // coordinator `LaunchGate::close_and_drain(15 ms)` observes `active == 0` immediately.
+    state.guard = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let samples = frames as usize * TTS_SAMPLES_PER_FRAME;
+        let tile = if samples == 0 {
+            &[][..]
+        } else {
+            // SAFETY: tile drained before callback and lives in caller's output Vec.
+            unsafe { std::slice::from_raw_parts(pcm, samples) }
+        };
+        state.sent += samples;
+        if !(state.emit)(tile) {
+            return false;
+        }
+        match (state.acquire_gate)() {
+            Ok(guard) => {
+                state.guard = Some(guard);
+                true
+            }
+            Err(reason) => {
+                state.evicted = Some(reason);
+                false
+            }
+        }
+    }));
+    match result {
+        Ok(resume) => i32::from(resume),
+        Err(payload) => {
+            state.guard = None;
+            state.panic = Some(payload);
+            0
+        }
+    }
 }
 
 unsafe extern "C" fn checkpoint(ctx: *mut c_void, pcm: *const i16, frames: u32) -> i32 {
@@ -515,11 +593,13 @@ pub fn required_cpu(spec: &TtsSpec) -> Result<TtsLedger, TtsError> {
 
 /// Resident in-process Qwen3-TTS CUDA owner (pinned to its creating worker thread).
 pub struct NativeTts {
-    _library: Arc<Library>,
+    library: Arc<Library>,
     owner: *mut c_void,
     max_decode_frames: u32,
     max_prefill_tokens: u32,
     max_talker_positions: u32,
+    external_backing: bool,
+    va_bound: bool,
     upload: UploadFn,
     commit: CommitFn,
     ledger_fn: LedgerFn,
@@ -527,6 +607,60 @@ pub struct NativeTts {
     synth_piece: SynthPieceFn,
     decode_codes: DecodeCodesFn,
     _thread: PhantomData<Rc<()>>,
+}
+
+/// Fail-closed guard rejecting static `upload`/`commit_weights` on external-backed
+/// (cold or bound) elastic VMM owners before any native pointer arithmetic runs.
+fn validate_static_weight_op(external_backing: bool, va_bound: bool) -> Result<(), TtsError> {
+    if external_backing {
+        return Err(TtsError::InvalidInput(
+            "static weight upload/commit is rejected on external-backed elastic TTS owners",
+        ));
+    }
+    if !va_bound {
+        return Err(TtsError::InvalidInput("TTS weight arena is not bound"));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard for [`NativeTts::bind_external_va`].
+fn validate_external_bind_op(external_backing: bool, va_bound: bool) -> Result<(), TtsError> {
+    if !external_backing {
+        return Err(TtsError::InvalidInput(
+            "bind_external_va is only valid on external-backed elastic TTS owners",
+        ));
+    }
+    if va_bound {
+        return Err(TtsError::InvalidInput(
+            "bind_external_va cannot rebind an already-bound elastic TTS owner",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard for [`NativeTts::reinit_external`].
+fn validate_external_reinit_op(external_backing: bool, va_bound: bool) -> Result<(), TtsError> {
+    if !external_backing {
+        return Err(TtsError::InvalidInput(
+            "reinit_external is only valid on external-backed elastic TTS owners",
+        ));
+    }
+    if !va_bound {
+        return Err(TtsError::InvalidInput(
+            "reinit_external requires bind_external_va before wake staging",
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard for [`NativeTts::invalidate_external`].
+fn validate_external_invalidate_op(external_backing: bool) -> Result<(), TtsError> {
+    if !external_backing {
+        return Err(TtsError::InvalidInput(
+            "invalidate_external is only valid on external-backed elastic TTS owners",
+        ));
+    }
+    Ok(())
 }
 
 /// Pure-CPU pre-allocation validation for [`NativeTts::synthesize_piece`].
@@ -646,11 +780,13 @@ impl NativeTts {
                 return Err(TtsError::InvalidInput("cuteafd_tts_create returned null owner"));
             }
             Ok(Self {
-                _library: library,
+                library,
                 owner,
                 max_decode_frames: spec.max_decode_frames,
                 max_prefill_tokens: spec.max_prefill_tokens,
                 max_talker_positions: spec.max_talker_positions,
+                external_backing: false,
+                va_bound: true,
                 upload,
                 commit,
                 ledger_fn,
@@ -662,16 +798,206 @@ impl NativeTts {
         }
     }
 
+    /// Track 5 Elastic VMM Phase 1: create a cold external owner that initializes the
+    /// worker thread's stream and thread-local cuBLAS handle BEFORE primary baseline sampling
+    /// (allocating ZERO sidecar weights/KV/workspace arenas). Call [`bind_external_va`] once
+    /// `sidecar_va` is reserved.
+    ///
+    /// # Safety
+    /// Must be called on the dedicated TTS worker OS thread that will later invoke
+    /// `bind_external_va`, `reinit_external`, and synthesis.
+    pub unsafe fn create_external_cold(
+        path: &Path,
+        spec: &TtsSpec,
+        device: i32,
+    ) -> Result<Self, TtsError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_cold =
+            *library.get::<CreateExternalColdFn>(b"cuteafd_tts_create_external_cold")?;
+        let upload = *library.get::<UploadFn>(b"cuteafd_tts_upload")?;
+        let commit = *library.get::<CommitFn>(b"cuteafd_tts_commit_weights")?;
+        let ledger_fn = *library.get::<LedgerFn>(b"cuteafd_tts_get_ledger")?;
+        let destroy = *library.get::<DestroyFn>(b"cuteafd_tts_destroy")?;
+        let synth_piece = *library.get::<SynthPieceFn>(b"cuteafd_tts_synthesize_grouped")?;
+        let decode_codes = *library.get::<DecodeCodesFn>(b"cuteafd_tts_decode_codes")?;
+
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        check(create_cold(spec, device, &mut owner))?;
+        if owner.is_null() {
+            return Err(TtsError::InvalidInput(
+                "cuteafd_tts_create_external_cold returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            max_decode_frames: spec.max_decode_frames,
+            max_prefill_tokens: spec.max_prefill_tokens,
+            max_talker_positions: spec.max_talker_positions,
+            external_backing: true,
+            va_bound: false,
+            upload,
+            commit,
+            ledger_fn,
+            destroy,
+            synth_piece,
+            decode_codes,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Track 5 Elastic VMM Phase 2: bind invariant external VA arena slices onto an
+    /// already-prewarmed cold owner (`0 B` GPU allocations, zero GPU dereferences while Cold).
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on this owner's
+    /// device for the lifetime of this owner. Before calling [`reinit_external`] or any
+    /// inference method, the caller must physically back the VMM slabs behind these VAs, keep
+    /// them mapped through the bounded stream fence (and all subsequent kernel launches), and
+    /// guard launches and unmaps via the slot's `LaunchGate`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn bind_external_va(
+        &mut self,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        kv_va: *mut c_void,
+        kv_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<(), TtsError> {
+        validate_external_bind_op(self.external_backing, self.va_bound)?;
+        let bind_fn = *self
+            .library
+            .get::<BindExternalVaFn>(b"cuteafd_tts_bind_external_va")?;
+        check(bind_fn(
+            self.owner,
+            weights_va,
+            weights_bytes,
+            kv_va,
+            kv_bytes,
+            workspace_va,
+            workspace_bytes,
+        ))?;
+        self.va_bound = true;
+        Ok(())
+    }
+
+    /// Track 5 Elastic VMM: bind Qwen3-TTS onto pre-reserved invariant external VAs
+    /// (`weights_va`, `kv_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU
+    /// allocations and ZERO GPU dereferences while `Cold`.
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device`
+    /// for the lifetime of this owner. Before calling [`reinit_external`], the caller must
+    /// physically back the VMM slabs behind these VAs and keep them mapped through the bounded
+    /// stream fence (and through every synthesis/decode launch, guarded by the slot's
+    /// `LaunchGate` with weights uploaded and `reinit_external()` completed).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn create_external(
+        path: &Path,
+        spec: &TtsSpec,
+        device: i32,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        kv_va: *mut c_void,
+        kv_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<Self, TtsError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_ext = *library.get::<CreateExternalFn>(b"cuteafd_tts_create_external")?;
+        let upload = *library.get::<UploadFn>(b"cuteafd_tts_upload")?;
+        let commit = *library.get::<CommitFn>(b"cuteafd_tts_commit_weights")?;
+        let ledger_fn = *library.get::<LedgerFn>(b"cuteafd_tts_get_ledger")?;
+        let destroy = *library.get::<DestroyFn>(b"cuteafd_tts_destroy")?;
+        let synth_piece = *library.get::<SynthPieceFn>(b"cuteafd_tts_synthesize_grouped")?;
+        let decode_codes = *library.get::<DecodeCodesFn>(b"cuteafd_tts_decode_codes")?;
+
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        check(create_ext(
+            spec,
+            device,
+            weights_va,
+            weights_bytes,
+            kv_va,
+            kv_bytes,
+            workspace_va,
+            workspace_bytes,
+            &mut owner,
+        ))?;
+        if owner.is_null() {
+            return Err(TtsError::InvalidInput(
+                "cuteafd_tts_create_external returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            max_decode_frames: spec.max_decode_frames,
+            max_prefill_tokens: spec.max_prefill_tokens,
+            max_talker_positions: spec.max_talker_positions,
+            external_backing: true,
+            va_bound: true,
+            upload,
+            commit,
+            ledger_fn,
+            destroy,
+            synth_piece,
+            decode_codes,
+            _thread: PhantomData,
+        })
+    }
+
+    pub fn stream(&self) -> Result<*mut c_void, TtsError> {
+        // SAFETY: live thread-confined owner.
+        unsafe {
+            let f = *self.library.get::<StreamFn>(b"cuteafd_tts_stream")?;
+            let mut stream = std::ptr::null_mut();
+            check(f(self.owner, &mut stream))?;
+            Ok(stream)
+        }
+    }
+
+    pub fn invalidate_external(&mut self) -> Result<(), TtsError> {
+        validate_external_invalidate_op(self.external_backing)?;
+        // SAFETY: live external-backed owner.
+        unsafe {
+            let f = *self
+                .library
+                .get::<ExternalOpFn>(b"cuteafd_tts_invalidate_external")?;
+            check(f(self.owner))
+        }
+    }
+
+    /// Re-initialize transient KV/workspace arenas on the bound external VAs after wake H2D
+    /// staging. Relies on the `unsafe` external-VA contract from [`bind_external_va`] /
+    /// [`create_external`]: VMM slabs must already be physically backed, remain mapped through
+    /// the caller's bounded stream fence, and be serialized against eviction via `LaunchGate`.
+    pub fn reinit_external(&mut self) -> Result<(), TtsError> {
+        validate_external_reinit_op(self.external_backing, self.va_bound)?;
+        // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
+        unsafe {
+            let f = *self
+                .library
+                .get::<ExternalOpFn>(b"cuteafd_tts_reinit_external")?;
+            check(f(self.owner))
+        }
+    }
+
     pub fn upload(&mut self, offset: u64, data: &[u8]) -> Result<(), TtsError> {
+        validate_static_weight_op(self.external_backing, self.va_bound)?;
         if data.is_empty() {
             return Ok(());
         }
-        // SAFETY: `self.owner` is live and `data` is valid for `data.len()` bytes; upload drains before return.
+        // SAFETY: `self.owner` is live, static-backed, and `data` is valid for `data.len()` bytes; upload drains before return.
         unsafe { check((self.upload)(self.owner, offset, data.as_ptr(), data.len() as u64)) }
     }
 
     pub fn commit_weights(&mut self) -> Result<(), TtsError> {
-        // SAFETY: `self.owner` is live.
+        validate_static_weight_op(self.external_backing, self.va_bound)?;
+        // SAFETY: `self.owner` is live and static-backed.
         unsafe { check((self.commit)(self.owner)) }
     }
 
@@ -758,6 +1084,99 @@ impl NativeTts {
         let actual_samples = (raw_out.out_num_frames as usize) * TTS_SAMPLES_PER_FRAME;
         pcm.truncate(actual_samples);
         // On cancellation native reports zero frames even after partial delivery.
+        let tail = pcm.split_off(state.sent.min(actual_samples));
+        let frames = (tail.len() / TTS_SAMPLES_PER_FRAME) as u32;
+        Ok((tail, frames, raw_out.out_hit_max_frames != 0))
+    }
+
+    /// Synthesize one piece while releasing & re-acquiring a generation-bound elastic
+    /// `LaunchGate` guard (`G`) at every Talker frame (~7.3 ms) and every 16-frame waveform
+    /// tile (~3.8 ms). If `acquire_gate` rejects re-entry due to urgent primary KV eviction,
+    /// stops cleanly with ZERO further CUDA calls and returns `Err(TtsError::Evicted(...))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_piece_with_gate<G>(
+        &mut self,
+        role_ids: [i32; 3],
+        meta_codec_ids: &[i32],
+        text_ids: &[i32],
+        tts_bos_id: i32,
+        tts_eos_id: i32,
+        tts_pad_id: i32,
+        codec_pad_id: i32,
+        codec_bos_id: i32,
+        codec_eos_id: i32,
+        sampling: &TtsSamplingParams,
+        emit: &mut dyn FnMut(&[i16]) -> bool,
+        acquire_gate: &mut dyn FnMut() -> std::result::Result<G, String>,
+    ) -> Result<(Vec<i16>, u32, bool), TtsError> {
+        let max_samples = validate_synthesize_piece_limits(
+            self.max_decode_frames,
+            self.max_prefill_tokens,
+            self.max_talker_positions,
+            meta_codec_ids.len(),
+            text_ids.len(),
+            sampling.max_frames,
+        )?;
+        let initial_guard = acquire_gate().map_err(TtsError::Evicted)?;
+        let mut meta_buf = [0i32; 8];
+        meta_buf[..meta_codec_ids.len()].copy_from_slice(meta_codec_ids);
+
+        let mut pcm = vec![0i16; max_samples];
+        let raw_in = TtsPieceInputRaw {
+            role_ids,
+            meta_codec_ids: meta_buf,
+            meta_codec_len: meta_codec_ids.len() as u32,
+            text_ids: if text_ids.is_empty() {
+                std::ptr::null()
+            } else {
+                text_ids.as_ptr()
+            },
+            text_len: text_ids.len() as u32,
+            tts_bos_id,
+            tts_eos_id,
+            tts_pad_id,
+            codec_pad_id,
+            codec_bos_id,
+            codec_eos_id,
+        };
+        let mut raw_out = TtsPieceOutputRaw {
+            out_pcm_i16: pcm.as_mut_ptr(),
+            out_pcm_f32: std::ptr::null_mut(),
+            max_samples: max_samples as u64,
+            out_codes: std::ptr::null_mut(),
+            out_num_frames: 0,
+            out_hit_max_frames: 0,
+        };
+        let mut state = CheckpointWithGate {
+            emit,
+            acquire_gate,
+            guard: Some(initial_guard),
+            evicted: None,
+            sent: 0,
+            panic: None,
+        };
+        // SAFETY: inputs, output and callback context outlive this synchronous call;
+        // `state.guard` stays held across every CUDA launch and is released at every drained checkpoint.
+        let status = unsafe {
+            (self.synth_piece)(
+                self.owner,
+                &raw_in,
+                sampling,
+                &mut raw_out,
+                checkpoint_with_gate::<G>,
+                (&mut state as *mut CheckpointWithGate<'_, G>).cast(),
+            )
+        };
+        state.guard = None;
+        if let Some(payload) = state.panic {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(reason) = state.evicted {
+            return Err(TtsError::Evicted(reason));
+        }
+        check(status)?;
+        let actual_samples = (raw_out.out_num_frames as usize) * TTS_SAMPLES_PER_FRAME;
+        pcm.truncate(actual_samples);
         let tail = pcm.split_off(state.sent.min(actual_samples));
         let frames = (tail.len() / TTS_SAMPLES_PER_FRAME) as u32;
         Ok((tail, frames, raw_out.out_hit_max_frames != 0))
@@ -877,5 +1296,150 @@ mod tests {
                 Err(TtsError::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn external_and_cold_tts_owners_reject_static_upload_commit_and_pre_bind_reinit() {
+        // Static owner allows static upload/commit, rejects external-only ops.
+        assert!(validate_static_weight_op(false, true).is_ok());
+        assert!(matches!(
+            validate_external_bind_op(false, true),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_external_reinit_op(false, true),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_external_invalidate_op(false),
+            Err(TtsError::InvalidInput(_))
+        ));
+
+        // Cold (unbound) external owner rejects upload, commit, and reinit; allows bind & invalidate.
+        assert!(matches!(
+            validate_static_weight_op(true, false),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_external_reinit_op(true, false),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(validate_external_bind_op(true, false).is_ok());
+        assert!(validate_external_invalidate_op(true).is_ok());
+
+        // Bound external owner still rejects static upload/commit and double-bind, allows reinit.
+        assert!(matches!(
+            validate_static_weight_op(true, true),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_external_bind_op(true, true),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(validate_external_reinit_op(true, true).is_ok());
+
+        // Exercise real `NativeTts` methods with panicking FFI stubs to prove the guards fire
+        // BEFORE any native call (including empty-slice `upload`!).
+        unsafe extern "C" fn stub_upload(_: *mut c_void, _: u64, _: *const u8, _: u64) -> i32 {
+            panic!("upload FFI must never be called on external-backed NativeTts");
+        }
+        unsafe extern "C" fn stub_commit(_: *mut c_void) -> i32 {
+            panic!("commit_weights FFI must never be called on external-backed NativeTts");
+        }
+        unsafe extern "C" fn stub_ledger(_: *mut c_void, _: *mut TtsLedger) -> i32 {
+            0
+        }
+        unsafe extern "C" fn stub_destroy(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn stub_synth(
+            _: *mut c_void,
+            _: *const TtsPieceInputRaw,
+            _: *const TtsSamplingParams,
+            _: *mut TtsPieceOutputRaw,
+            _: unsafe extern "C" fn(*mut c_void, *const i16, u32) -> i32,
+            _: *mut c_void,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn stub_decode(
+            _: *mut c_void,
+            _: *const i32,
+            _: u32,
+            _: *mut f32,
+            _: *mut i16,
+            _: u64,
+        ) -> i32 {
+            0
+        }
+
+        let make_stub = |external_backing: bool, va_bound: bool| NativeTts {
+            library: Arc::new(libloading::os::unix::Library::this().into()),
+            owner: std::ptr::null_mut(),
+            max_decode_frames: 512,
+            max_prefill_tokens: 512,
+            max_talker_positions: 4096,
+            external_backing,
+            va_bound,
+            upload: stub_upload,
+            commit: stub_commit,
+            ledger_fn: stub_ledger,
+            destroy: stub_destroy,
+            synth_piece: stub_synth,
+            decode_codes: stub_decode,
+            _thread: PhantomData,
+        };
+
+        let mut cold_tts = make_stub(true, false);
+        assert!(matches!(
+            cold_tts.upload(0, &[1, 2, 3, 4]),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cold_tts.upload(0, &[]),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cold_tts.commit_weights(),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            cold_tts.reinit_external(),
+            Err(TtsError::InvalidInput(_))
+        ));
+
+        let mut bound_tts = make_stub(true, true);
+        assert!(matches!(
+            bound_tts.upload(0, &[1, 2, 3, 4]),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bound_tts.commit_weights(),
+            Err(TtsError::InvalidInput(_))
+        ));
+        // Double-bind rejected before reaching FFI.
+        assert!(matches!(
+            unsafe {
+                bound_tts.bind_external_va(
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            Err(TtsError::InvalidInput(_))
+        ));
+
+        let mut static_tts = make_stub(false, true);
+        assert!(matches!(
+            static_tts.reinit_external(),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            static_tts.invalidate_external(),
+            Err(TtsError::InvalidInput(_))
+        ));
     }
 }

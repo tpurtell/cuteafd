@@ -408,7 +408,64 @@ where
                         }
                         continue;
                     }
-                    Ok(false) => break Err(SidecarWakeError::InsufficientRoom { slot_id }),
+                    Ok(false) => {
+                        // Primary cold prefixes hit SIDECAR_PREFIX_FLOOR (or none remain):
+                        // arbitrate co-resident sidecar slabs by RFC §3 priority
+                        // (`VoiceRealtime` ASR/TTS > `ActiveLlm` LFM3 > `Resident` warm LRU).
+                        let mut victim_res = None;
+                        with_pool(ctx, &mut |pool| {
+                            victim_res = Some(coord.evict_one_sidecar_for_wake(slot_id, pool, now));
+                        });
+                        match victim_res.expect("with_pool must invoke callback") {
+                            Ok(Some((victim_id, was_active, EvictOutcome::Reclaimed { .. }))) => {
+                                counters.evicts_total += 1;
+                                if was_active {
+                                    counters.preempts_total += 1;
+                                }
+                                tracing::info!(
+                                    requester_slot_id = slot_id,
+                                    victim_slot_id = victim_id,
+                                    was_active,
+                                    "reclaimed co-resident elastic sidecar slabs for higher-priority/LRU wake"
+                                );
+                                continue;
+                            }
+                            Ok(Some((
+                                victim_id,
+                                was_active,
+                                EvictOutcome::FaultedAndQuarantined { reason, .. },
+                            ))) => {
+                                counters.faults_total += 1;
+                                if was_active {
+                                    counters.preempts_total += 1;
+                                }
+                                tracing::error!(
+                                    requester_slot_id = slot_id,
+                                    victim_slot_id = victim_id,
+                                    %reason,
+                                    "co-resident sidecar eviction faulted during wake arbitration; slabs quarantined"
+                                );
+                                continue;
+                            }
+                            Ok(Some(_)) => continue,
+                            Ok(None) => break Err(SidecarWakeError::InsufficientRoom { slot_id }),
+                            Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                                counters.faults_total += 1;
+                                let _ = reply.send(Err(SidecarWakeError::Faulted {
+                                    slot_id,
+                                    reason: msg.clone(),
+                                }));
+                                bail!("FATAL elastic VMM primary fail-stop: {msg}");
+                            }
+                            Err(err) => {
+                                counters.faults_total += 1;
+                                break Err(SidecarWakeError::Faulted {
+                                    slot_id,
+                                    reason: err.to_string(),
+                                });
+                            }
+                        }
+                    }
                     Err(err) => {
                         break Err(SidecarWakeError::Faulted {
                             slot_id,
@@ -645,6 +702,12 @@ impl<'a> Qwen4ElasticVmmState<'a> {
             let (launch_gate, sidecar_va) = coord.register_sidecar_with_va(plan.spec)?;
             let active_requests = Arc::new(AtomicUsize::new(0));
             let activity_seq = Arc::new(AtomicU64::new(0));
+            let admission_lock = Arc::new(std::sync::Mutex::new(()));
+            coord.attach_live_activity(
+                slot_id,
+                Arc::clone(&active_requests),
+                Arc::clone(&admission_lock),
+            )?;
             let handle = (plan.spawn)(ElasticSidecarBinding {
                 slot_id,
                 sidecar_va,
@@ -653,6 +716,7 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                 config: self.config,
                 active_requests: Arc::clone(&active_requests),
                 activity_seq: Arc::clone(&activity_seq),
+                admission_lock: Arc::clone(&admission_lock),
                 stream_registry: self.stream_registry.clone(),
             })?;
             let accounting = coord.sidecar_accounting(slot_id)?;
@@ -1095,10 +1159,16 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                 Some(SidecarSlotState::Resident { active_requests, .. }) => *active_requests,
                 _ => 0,
             };
+            let priority_label = match coord.sidecar_spec(slot_id).map(|s| s.priority) {
+                Some(crate::shared::elastic_vmm::SidecarPriority::VoiceRealtime) => "voice_realtime",
+                Some(crate::shared::elastic_vmm::SidecarPriority::ActiveLlm) => "active_llm",
+                None => "unknown",
+            };
             let accounting = coord.sidecar_accounting(slot_id).ok();
             slots.push(json!({
                 "slot_id": slot_id,
                 "sidecar_id": coord.sidecar_spec(slot_id).map(|s| s.sidecar_id.as_str()).unwrap_or("unknown"),
+                "priority": priority_label,
                 "state": state_label,
                 "generation": coord.residency_generation(slot_id).unwrap_or(0),
                 "active_requests": active_requests,

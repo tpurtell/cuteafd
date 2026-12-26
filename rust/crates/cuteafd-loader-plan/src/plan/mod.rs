@@ -1745,12 +1745,20 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     let model = match input.family_model() {
         Ok(model) => model,
         Err(error) => {
-            report.hints.push(Hint {
-                what: format!("{} configuration is not servable: {error}", family.id()),
-                how: format!("The {} runtime parses config.json with the same reader \
-                    (cuteafd-loader/src/families/{}/config.rs); extend it and the engine together.",
-                    family.id(), family.id()),
-            });
+            let hint = if checkpoint.missing_shards.iter().any(|shard| error.0.contains(shard)) {
+                Hint {
+                    what: error.to_string(),
+                    how: "Check the unavailable checkpoint shards and retry with a readable snapshot.".into(),
+                }
+            } else {
+                Hint {
+                    what: format!("{} configuration is not servable: {error}", family.id()),
+                    how: format!("The {} runtime parses config.json with the same reader \
+                        (cuteafd-loader/src/families/{}/config.rs); extend it and the engine together.",
+                        family.id(), family.id()),
+                }
+            };
+            report.hints.push(hint);
             report.fits = false;
             report.config_error.get_or_insert_with(|| error.0.clone());
             return Ok(report);
@@ -1796,8 +1804,8 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             needed.extend(shards.iter().cloned());
             let unavailable = tensors.iter().filter(|(name, _)|
                 checkpoint.tensors.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name.as_str())).is_err())
-                .map(|(tensor, shard)| Rejection { tensor: tensor.clone(), reason:
-                    format!("role {role} lacks header for shard {shard} at snapshot {}", checkpoint.snapshot.display()) }).collect();
+                .map(|(tensor, shard)| Rejection { tensor: tensor.clone(), reason: checkpoint.unavailable_tensor(tensor)
+                    .unwrap_or_else(|| format!("role {role} lacks header for shard {shard} at snapshot {}", checkpoint.snapshot.display())) }).collect();
             report.role_readiness.push(RoleReadiness { role, required_shards: shards.into_iter().collect(), unavailable });
         }
         report.unneeded_missing_shards = checkpoint.missing_shards.iter()

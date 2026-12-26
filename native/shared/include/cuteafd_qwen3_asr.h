@@ -69,6 +69,38 @@ int32_t cuteafd_qwen3_asr_audio_create(
     const cuteafd_media_tags* tags,
     void** out_owner);
 
+/* Track 5 Elastic VMM two-phase boot:
+ * 1. `create_external_cold` precomputes CPU constants, creates the worker stream, and
+ *    pre-warms the thread-local cuBLAS handle + `cufftSetAutoAllocation(0)` cuFFT plan
+ *    BEFORE primary baseline sampling (0 B sidecar weight/workspace arenas).
+ * 2. `bind_external_va` attaches invariant `weights_va`/`workspace_va` slices after
+ *    `NativeElasticVmmPool` is created (pure pointer arithmetic, 0 B GPU allocations).
+ * `create_external` combines both phases in one call. */
+int32_t cuteafd_qwen3_asr_audio_create_external_cold(
+    const cuteafd_qwen3_asr_audio_spec* spec,
+    int32_t device,
+    void** out_owner);
+
+int32_t cuteafd_qwen3_asr_audio_bind_external_va(
+    void* owner,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes);
+
+int32_t cuteafd_qwen3_asr_audio_create_external(
+    const cuteafd_qwen3_asr_audio_spec* spec,
+    int32_t device,
+    void* weights_va,
+    uint64_t weights_bytes,
+    void* workspace_va,
+    uint64_t workspace_bytes,
+    void** out_owner);
+
+int32_t cuteafd_qwen3_asr_audio_stream(void* owner, void** out_stream);
+int32_t cuteafd_qwen3_asr_audio_invalidate_external(void* owner);
+int32_t cuteafd_qwen3_asr_audio_reinit_external(void* owner);
+
 int32_t cuteafd_qwen3_asr_audio_weight_arena(void* owner, void** out_arena);
 int32_t cuteafd_qwen3_asr_audio_upload_weights(void* owner, const void* host_weights, uint64_t bytes);
 int32_t cuteafd_qwen3_asr_audio_commit_weights(void* owner);

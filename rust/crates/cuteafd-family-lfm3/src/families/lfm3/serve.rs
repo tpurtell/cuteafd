@@ -1461,6 +1461,7 @@ pub fn prepare_elastic_sidecar_plan(
         let binding_config = binding.config;
         let binding_active_requests = Arc::clone(&binding.active_requests);
         let binding_activity_seq = Arc::clone(&binding.activity_seq);
+        let binding_admission_lock = Arc::clone(&binding.admission_lock);
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let boot = spec.clone();
@@ -1571,6 +1572,7 @@ pub fn prepare_elastic_sidecar_plan(
                         binding_config,
                         binding_active_requests,
                         binding_activity_seq,
+                        binding_admission_lock,
                         mirror,
                         weights_va,
                         h2d_stream,
@@ -1700,6 +1702,7 @@ pub fn prepare_elastic_sidecar_plan(
         device,
         spec: slot_spec,
         host_mirror,
+        pre_primary_cublas_initialized: false,
         spawn,
     })
 }

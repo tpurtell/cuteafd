@@ -1451,6 +1451,35 @@ mod media_defaults_tests {
         assert!(qapi.sidecar.elastic_vmm_enabled());
         qapi.sidecar
             .validate_cpu_for_family(qfam, qhost, "Linux version 6.14.0-generic")?;
+        assert_eq!(qapi.sidecar.elastic_vmm_config().stage_timeout_ms, 2000);
+        assert_eq!(qapi.sidecar.elastic_vmm_config().voice_stage_timeout_ms, 500);
+
+        // ELASTIC_VMM=on also admits Qwen4 with ASR + TTS (alone or with LFM3) and honors explicit timeout overrides.
+        let qwen_audio = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-qwen4",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-asr-snapshot",
+            "/asr",
+            "--sidecar-tts-snapshot",
+            "/tts",
+            "--elastic-vmm",
+            "on",
+            "--sidecar-stage-timeout-ms",
+            "750",
+        ])?
+        .command;
+        let (aapi, afam, ahost) = super::command_api_args(&qwen_audio).unwrap();
+        assert!(aapi.sidecar.elastic_vmm_enabled());
+        assert!(aapi.sidecar.asr_in_process_enabled());
+        assert!(aapi.sidecar.tts_in_process_enabled());
+        aapi.sidecar
+            .validate_cpu_for_family(afam, ahost, "Linux version 6.14.0-generic")?;
+        assert_eq!(aapi.sidecar.elastic_vmm_config().stage_timeout_ms, 750);
+        assert_eq!(aapi.sidecar.elastic_vmm_config().voice_stage_timeout_ms, 750);
 
         for refused_sub in ["serve-mimo", "serve-glm", "serve-glmf", "serve-hy4f", "serve-native", "serve-dsv4", "serve-lfm3"] {
             let cmd = super::cli::Cli::try_parse_from([
@@ -3015,6 +3044,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 .as_ref()
                 .map(|turn| shared::gpu_turn::install_process_paired_turn(std::sync::Arc::clone(turn)));
             let mut entries = Vec::new();
+            let mut elastic_plans = Vec::new();
+            let elastic_cfg = sidecar.elastic_vmm_config();
             if sidecar.lfm3_enabled() {
                 let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
                     sidecar,
@@ -3023,12 +3054,10 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                     default_device,
                 )?;
                 if sidecar.elastic_vmm_enabled() {
-                    let plan = families::lfm3::serve::prepare_elastic_sidecar_plan(
+                    elastic_plans.push(families::lfm3::serve::prepare_elastic_sidecar_plan(
                         spec,
-                        sidecar.elastic_vmm_config(),
-                    )?;
-                    _elastic_plan_guard =
-                        Some(shared::elastic_vmm::install_elastic_sidecar_plans(vec![plan]));
+                        elastic_cfg,
+                    )?);
                 } else {
                     let running = families::lfm3::serve::spawn_in_process_sidecar(
                         spec.with_gpu_turn(gpu_turn.clone()),
@@ -3050,11 +3079,20 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                     sidecar,
                     native_lib.clone(),
                     default_device,
-                )?
-                .with_gpu_turn(gpu_turn.clone());
-                let running = shared::qwen3_asr::spawn_in_process_asr_sidecar(spec).await?;
-                entries.push(running.entry());
-                _sidecar_asr_runtime = Some(running);
+                )?;
+                if sidecar.elastic_vmm_enabled() {
+                    elastic_plans.push(shared::qwen3_asr::prepare_elastic_asr_sidecar_plan(
+                        spec,
+                        elastic_cfg,
+                    )?);
+                } else {
+                    let running = shared::qwen3_asr::spawn_in_process_asr_sidecar(
+                        spec.with_gpu_turn(gpu_turn.clone()),
+                    )
+                    .await?;
+                    entries.push(running.entry());
+                    _sidecar_asr_runtime = Some(running);
+                }
             }
             if sidecar.tts_remote_enabled() {
                 let spec = cuteafd_sidecar_tts::spark::RemoteSparkTtsSpec::from_args(sidecar)?;
@@ -3070,11 +3108,24 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                     sidecar,
                     native_lib,
                     default_device,
-                )?
-                .with_gpu_turn(gpu_turn);
-                let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(spec).await?;
-                entries.push(running.entry());
-                sidecar_tts_runtime = Some(running);
+                )?;
+                if sidecar.elastic_vmm_enabled() {
+                    elastic_plans.push(cuteafd_sidecar_tts::serve::prepare_elastic_tts_sidecar_plan(
+                        spec,
+                        elastic_cfg,
+                    )?);
+                } else {
+                    let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(
+                        spec.with_gpu_turn(gpu_turn),
+                    )
+                    .await?;
+                    entries.push(running.entry());
+                    sidecar_tts_runtime = Some(running);
+                }
+            }
+            if !elastic_plans.is_empty() {
+                _elastic_plan_guard =
+                    Some(shared::elastic_vmm::install_elastic_sidecar_plans(elastic_plans));
             }
             {
                 let mut remote_connected = Vec::new();

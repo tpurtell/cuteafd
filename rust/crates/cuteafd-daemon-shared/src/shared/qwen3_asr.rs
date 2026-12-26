@@ -28,8 +28,8 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::{
     audio_transcriptions::{
-        TranscriptionBackend, TranscriptionOutput, TranscriptionRequest, MAX_INFLIGHT_ASR_REQUESTS,
-        MAX_PROMPT_BYTES,
+        TranscriptionBackend, TranscriptionOutput, TranscriptionRequest, TranscriptionSegment,
+        MAX_INFLIGHT_ASR_REQUESTS, MAX_PROMPT_BYTES,
     },
     gateway::{ErrorKind, GatewayError},
     openai::health::HealthWitness,
@@ -597,40 +597,45 @@ pub struct PackedQwen3AsrWeights {
     pub tied_lm_head: bool,
 }
 
-/// Load & pack all Qwen3-ASR-0.6B BF16 weights from a standard HF checkpoint.
-/// Performs full load-time byte-for-byte comparison of `embed_tokens` vs `lm_head`:
-/// keeps 1 resident copy when identical (saving 296.75 MiB), else 2 copies.
-pub fn load_and_pack_weights(
+/// Detect whether `thinker.lm_head.weight` is tied (byte-identical or omitted) to
+/// `thinker.model.embed_tokens.weight`, dropping temporary host buffers immediately.
+pub fn detect_tied_lm_head(
     snapshot: &Path,
     cfg: &Qwen3AsrCheckpointConfig,
-    pool_tokens: u32,
-) -> Result<PackedQwen3AsrWeights> {
+) -> Result<bool> {
     let src = Checkpoint::open(snapshot).context("opening Qwen3-ASR checkpoint")?;
-
-    // 1. Verify tie_word_embeddings with a full byte-compare on load.
+    if !src.weight_map.contains_key("thinker.lm_head.weight") {
+        ensure!(
+            cfg.tie_word_embeddings,
+            "checkpoint sets tie_word_embeddings=false but lacks thinker.lm_head.weight"
+        );
+        return Ok(true);
+    }
+    if !cfg.tie_word_embeddings {
+        return Ok(false);
+    }
     let emb_bytes = QWEN3_ASR_DEC_VOCAB * 1024 * 2;
-    let mut embed_buf = vec![0; emb_bytes];
+    let mut embed_buf = vec![0u8; emb_bytes];
     read_bf16_into(&src, "thinker.model.embed_tokens.weight", &mut embed_buf)?;
-    let (tied_lm_head, lm_head_buf) = if src.weight_map.contains_key("thinker.lm_head.weight") {
-        let mut lm_buf = vec![0; emb_bytes];
-        read_bf16_into(&src, "thinker.lm_head.weight", &mut lm_buf)?;
-        if cfg.tie_word_embeddings && embed_buf == lm_buf {
-            (true, None)
-        } else {
-            (false, Some(lm_buf))
-        }
-    } else if cfg.tie_word_embeddings {
-        (true, None)
-    } else {
-        bail!("checkpoint sets tie_word_embeddings=false but lacks thinker.lm_head.weight");
-    };
+    let mut lm_buf = vec![0u8; emb_bytes];
+    read_bf16_into(&src, "thinker.lm_head.weight", &mut lm_buf)?;
+    Ok(embed_buf == lm_buf)
+}
 
-    // 2. Pack AuT audio encoder weights into 256 B-aligned BF16 arena.
-    let audio_spec = build_audio_spec(QWEN3_ASR_MAX_SAMPLES);
-    let mut audio_weights = vec![0u8; audio_spec.weight_bytes as usize];
+fn pack_audio_weights_into(
+    src: &Checkpoint,
+    audio_spec: &Qwen3AsrAudioSpec,
+    audio_weights: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        audio_weights.len() == audio_spec.weight_bytes as usize,
+        "audio weight destination length {} != expected {}",
+        audio_weights.len(),
+        audio_spec.weight_bytes
+    );
     let mut put_a = |name: &str, off: u64, bytes: usize| -> Result<()> {
         let start = off as usize;
-        read_bf16_into(&src, name, &mut audio_weights[start..start + bytes])
+        read_bf16_into(src, name, &mut audio_weights[start..start + bytes])
     };
     put_a("thinker.audio_tower.conv2d1.weight", audio_spec.conv2d1_w, 480 * 9 * 2)?;
     put_a("thinker.audio_tower.conv2d1.bias", audio_spec.conv2d1_b, 480 * 2)?;
@@ -664,6 +669,105 @@ pub fn load_and_pack_weights(
     put_a("thinker.audio_tower.proj1.bias", audio_spec.proj1_b, 896 * 2)?;
     put_a("thinker.audio_tower.proj2.weight", audio_spec.proj2_w, 1024 * 896 * 2)?;
     put_a("thinker.audio_tower.proj2.bias", audio_spec.proj2_b, 1024 * 2)?;
+    Ok(())
+}
+
+fn pack_decoder_weights_into(
+    src: &Checkpoint,
+    decoder_spec: &Qwen3AsrDecoderSpec,
+    tied_lm_head: bool,
+    decoder_weights: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        decoder_weights.len() == decoder_spec.weight_bytes as usize,
+        "decoder weight destination length {} != expected {}",
+        decoder_weights.len(),
+        decoder_spec.weight_bytes
+    );
+    let emb_bytes = QWEN3_ASR_DEC_VOCAB * 1024 * 2;
+    let mut put_d = |name: &str, off: u64, bytes: usize| -> Result<()> {
+        let start = off as usize;
+        read_bf16_into(src, name, &mut decoder_weights[start..start + bytes])
+    };
+    put_d("thinker.model.embed_tokens.weight", decoder_spec.embed_tokens_w, emb_bytes)?;
+    if !tied_lm_head {
+        put_d("thinker.lm_head.weight", decoder_spec.lm_head_w, emb_bytes)?;
+    }
+    put_d("thinker.model.norm.weight", decoder_spec.final_norm_w, 1024 * 2)?;
+    for (i, layer) in decoder_spec.layers.iter().enumerate() {
+        let p = format!("thinker.model.layers.{i}");
+        put_d(&format!("{p}.input_layernorm.weight"), layer.input_ln_w, 1024 * 2)?;
+        put_d(&format!("{p}.post_attention_layernorm.weight"), layer.post_ln_w, 1024 * 2)?;
+        put_d(&format!("{p}.self_attn.q_norm.weight"), layer.q_norm_w, 128 * 2)?;
+        put_d(&format!("{p}.self_attn.k_norm.weight"), layer.k_norm_w, 128 * 2)?;
+        put_d(&format!("{p}.self_attn.q_proj.weight"), layer.q_w, 2048 * 1024 * 2)?;
+        put_d(&format!("{p}.self_attn.k_proj.weight"), layer.k_w, 1024 * 1024 * 2)?;
+        put_d(&format!("{p}.self_attn.v_proj.weight"), layer.v_w, 1024 * 1024 * 2)?;
+        put_d(&format!("{p}.self_attn.o_proj.weight"), layer.o_w, 1024 * 2048 * 2)?;
+        put_d(&format!("{p}.mlp.gate_proj.weight"), layer.gate_w, 3072 * 1024 * 2)?;
+        put_d(&format!("{p}.mlp.up_proj.weight"), layer.up_w, 3072 * 1024 * 2)?;
+        put_d(&format!("{p}.mlp.down_proj.weight"), layer.down_w, 1024 * 3072 * 2)?;
+    }
+    Ok(())
+}
+
+/// Pack both AuT audio encoder and Qwen3-0.6B decoder weights directly into one
+/// contiguous pinned host mirror slice (`[0..audio_weight_bytes]` + `[audio_weight_bytes..total]`),
+/// avoiding an extra 1.56 GiB heap copy on elastic VMM boot.
+pub fn pack_weights_into_contiguous_slice(
+    snapshot: &Path,
+    audio_spec: &Qwen3AsrAudioSpec,
+    decoder_spec: &Qwen3AsrDecoderSpec,
+    tied_lm_head: bool,
+    dst: &mut [u8],
+) -> Result<()> {
+    let audio_len = audio_spec.weight_bytes as usize;
+    let dec_len = decoder_spec.weight_bytes as usize;
+    ensure!(
+        dst.len() == audio_len.saturating_add(dec_len),
+        "ASR host mirror slice len {} != expected {}",
+        dst.len(),
+        audio_len.saturating_add(dec_len)
+    );
+    let src = Checkpoint::open(snapshot).context("opening Qwen3-ASR checkpoint")?;
+    let (audio_dst, dec_dst) = dst.split_at_mut(audio_len);
+    pack_audio_weights_into(&src, audio_spec, audio_dst)?;
+    pack_decoder_weights_into(&src, decoder_spec, tied_lm_head, dec_dst)?;
+    Ok(())
+}
+
+/// Load & pack all Qwen3-ASR-0.6B BF16 weights from a standard HF checkpoint.
+/// Performs full load-time byte-for-byte comparison of `embed_tokens` vs `lm_head`:
+/// keeps 1 resident copy when identical (saving 296.75 MiB), else 2 copies.
+pub fn load_and_pack_weights(
+    snapshot: &Path,
+    cfg: &Qwen3AsrCheckpointConfig,
+    pool_tokens: u32,
+) -> Result<PackedQwen3AsrWeights> {
+    let src = Checkpoint::open(snapshot).context("opening Qwen3-ASR checkpoint")?;
+
+    // 1. Verify tie_word_embeddings with a full byte-compare on load.
+    let emb_bytes = QWEN3_ASR_DEC_VOCAB * 1024 * 2;
+    let mut embed_buf = vec![0; emb_bytes];
+    read_bf16_into(&src, "thinker.model.embed_tokens.weight", &mut embed_buf)?;
+    let (tied_lm_head, lm_head_buf) = if src.weight_map.contains_key("thinker.lm_head.weight") {
+        let mut lm_buf = vec![0; emb_bytes];
+        read_bf16_into(&src, "thinker.lm_head.weight", &mut lm_buf)?;
+        if cfg.tie_word_embeddings && embed_buf == lm_buf {
+            (true, None)
+        } else {
+            (false, Some(lm_buf))
+        }
+    } else if cfg.tie_word_embeddings {
+        (true, None)
+    } else {
+        bail!("checkpoint sets tie_word_embeddings=false but lacks thinker.lm_head.weight");
+    };
+
+    // 2. Pack AuT audio encoder weights into 256 B-aligned BF16 arena.
+    let audio_spec = build_audio_spec(QWEN3_ASR_MAX_SAMPLES);
+    let mut audio_weights = vec![0u8; audio_spec.weight_bytes as usize];
+    pack_audio_weights_into(&src, &audio_spec, &mut audio_weights)?;
 
     // 3. Pack Qwen3-0.6B text decoder weights into 256 B-aligned BF16 arena.
     let decoder_spec = build_decoder_spec(pool_tokens, tied_lm_head, cfg.rms_eps, cfg.rope_theta);
@@ -859,6 +963,7 @@ fn merge_asr_chunks(mut outputs: Vec<TranscriptionOutput>, samples: usize) -> Tr
     out.language = out.language.filter(|l| !l.is_empty());
     for next in outputs {
         out.text.push_str(&next.text);
+        out.segments.extend(next.segments);
         if let Some(lang) = next.language.filter(|l| !l.is_empty()) {
             let langs = out.language.get_or_insert_with(String::new);
             if langs.rsplit(',').next() != Some(lang.as_str()) {
@@ -1147,13 +1252,29 @@ impl AsrUsage {
 // Preserve completed work on a later chunk error, cancellation or dropped RPC
 // future. Only a complete transcript contributes to successful request totals.
 struct PendingTranscript<'a> {
+    samples: usize,
     outputs: Vec<TranscriptionOutput>,
     partial: &'a AsrUsage,
 }
 
 impl PendingTranscript<'_> {
-    fn finish(mut self, samples: usize) -> TranscriptionOutput {
-        merge_asr_chunks(std::mem::take(&mut self.outputs), samples)
+    // Measure the unpadded coordinator input, including silent chunks. Neither
+    // model padding nor a remote worker's reported duration can move a cue.
+    fn push(&mut self, samples: usize, mut out: TranscriptionOutput) {
+        let start = self.samples;
+        self.samples += samples;
+        if !out.text.is_empty() {
+            out.segments.push(TranscriptionSegment {
+                start: start as f64 / f64::from(ASR_SAMPLE_RATE),
+                end: self.samples as f64 / f64::from(ASR_SAMPLE_RATE),
+                text: out.text.clone(),
+            });
+        }
+        self.outputs.push(out);
+    }
+
+    fn finish(mut self) -> TranscriptionOutput {
+        merge_asr_chunks(std::mem::take(&mut self.outputs), self.samples)
     }
 }
 
@@ -1304,6 +1425,18 @@ fn run_asr_worker_loop<R>(
             }
             Err(AsrRunError::Client(err)) => {
                 let _ = job.reply.send(Err(err));
+            }
+            Err(AsrRunError::Busy(reason)) => {
+                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason)
+                    .with_code("sidecar_busy");
+                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                let _ = job.reply.send(Err(reply_err));
+            }
+            Err(AsrRunError::Evicted(reason)) => {
+                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason)
+                    .with_code("evicted_for_primary_kv");
+                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                let _ = job.reply.send(Err(reply_err));
             }
             Err(AsrRunError::Recoverable(reason)) => {
                 let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
@@ -1625,6 +1758,1294 @@ pub async fn spawn_in_process_asr_sidecar(
     })
 }
 
+/// Exact invariant-VA byte layout of `Qwen/Qwen3-ASR-0.6B` inside `sidecar_va["asr"]`.
+///
+/// Layout (all sub-arenas 256 B aligned, contiguous weights at offset 0 for one
+/// single chunked H2D pass from `PinnedHostWeightMirror`):
+/// `[audio_weights | decoder_weights | decoder_kv | audio_workspace | decoder_workspace | slab_slack]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrElasticArenaSlices {
+    pub audio_weights: std::ops::Range<usize>,
+    pub decoder_weights: std::ops::Range<usize>,
+    pub weights: std::ops::Range<usize>,
+    pub decoder_kv: std::ops::Range<usize>,
+    pub audio_workspace: std::ops::Range<usize>,
+    pub decoder_workspace: std::ops::Range<usize>,
+    pub active_weights_bytes: u64,
+    pub active_kv_bytes: u64,
+    pub active_workspace_bytes: u64,
+    pub slot_bytes: usize,
+    pub slab_rounding_slack_bytes: u64,
+}
+
+impl AsrElasticArenaSlices {
+    pub fn compute(
+        audio_ledger: &Qwen3AsrAudioLedger,
+        decoder_ledger: &Qwen3AsrDecoderLedger,
+        slab_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            slab_bytes > 0 && slab_bytes % 256 == 0,
+            "ASR elastic slab_bytes ({slab_bytes}) must be a positive multiple of 256 B"
+        );
+        let aw = usize::try_from(audio_ledger.weights).context("audio_ledger.weights overflow")?;
+        let dw =
+            usize::try_from(decoder_ledger.weights).context("decoder_ledger.weights overflow")?;
+        let kv = usize::try_from(decoder_ledger.kv).context("decoder_ledger.kv overflow")?;
+        let aws = usize::try_from(audio_ledger.workspace_total)
+            .context("audio_ledger.workspace_total overflow")?;
+        let dws = usize::try_from(decoder_ledger.workspace_total)
+            .context("decoder_ledger.workspace_total overflow")?;
+        for (label, len) in [
+            ("audio_weights", aw),
+            ("decoder_weights", dw),
+            ("decoder_kv", kv),
+            ("audio_workspace", aws),
+            ("decoder_workspace", dws),
+        ] {
+            ensure!(
+                len > 0 && len % 256 == 0,
+                "ASR elastic slice {label} ({len} B) must be a positive multiple of 256 B"
+            );
+        }
+
+        let mut cursor = 0usize;
+        let take = |cur: &mut usize, len: usize| -> Result<std::ops::Range<usize>> {
+            let start = *cur;
+            let end = start.checked_add(len).context("ASR elastic VA overflow")?;
+            *cur = end;
+            Ok(start..end)
+        };
+        let audio_weights = take(&mut cursor, aw)?;
+        let decoder_weights = take(&mut cursor, dw)?;
+        let weights = audio_weights.start..decoder_weights.end;
+        let decoder_kv = take(&mut cursor, kv)?;
+        let audio_workspace = take(&mut cursor, aws)?;
+        let decoder_workspace = take(&mut cursor, dws)?;
+
+        let total_used = cursor;
+        let slot_bytes = total_used
+            .checked_add(slab_bytes - 1)
+            .context("ASR elastic slot_bytes alignment overflow")?
+            / slab_bytes
+            * slab_bytes;
+        let slab_rounding_slack_bytes = (slot_bytes - total_used) as u64;
+        let active_weights_bytes = (weights.len()) as u64;
+        let active_kv_bytes = kv as u64;
+        let active_workspace_bytes = (aws + dws) as u64;
+        debug_assert_eq!(
+            active_weights_bytes + active_kv_bytes + active_workspace_bytes + slab_rounding_slack_bytes,
+            slot_bytes as u64
+        );
+
+        Ok(Self {
+            audio_weights,
+            decoder_weights,
+            weights,
+            decoder_kv,
+            audio_workspace,
+            decoder_workspace,
+            active_weights_bytes,
+            active_kv_bytes,
+            active_workspace_bytes,
+            slot_bytes,
+            slab_rounding_slack_bytes,
+        })
+    }
+
+    pub fn slice_va(
+        base: cuteafd_ffi::CuteafdDeviceBuffer,
+        range: &std::ops::Range<usize>,
+    ) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        ensure!(
+            !base.ptr.is_null() && range.end <= base.bytes,
+            "ASR elastic VA slice {:?} exceeds sidecar_va extent {}",
+            range,
+            base.bytes
+        );
+        Ok(cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: (base.ptr as usize + range.start) as *mut std::ffi::c_void,
+            bytes: range.len(),
+            ..base
+        })
+    }
+}
+
+struct AsrElasticQueueState {
+    items: std::collections::VecDeque<AsrJob>,
+    closed: bool,
+}
+
+/// Shutdown-aware bounded FIFO queue for elastic ASR so `BoundedSidecarThread`'s
+/// `stop_fn()` wakes an idle worker immediately even while `SidecarRouter` still
+/// retains `Arc<ElasticChannelAsrBackend>`.
+struct AsrElasticQueue {
+    cap: usize,
+    state: Mutex<AsrElasticQueueState>,
+    cv: Condvar,
+}
+
+impl AsrElasticQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: Mutex::new(AsrElasticQueueState {
+                items: std::collections::VecDeque::with_capacity(cap.max(1)),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn try_push(&self, job: AsrJob) -> std::result::Result<(), (bool, AsrJob)> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err((true, job));
+        }
+        if guard.items.len() >= self.cap {
+            return Err((false, job));
+        }
+        guard.items.push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn pop_blocking(&self, stop_flag: &AtomicBool) -> Option<AsrJob> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.closed || stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(job) = guard.items.pop_front() {
+                return Some(job);
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close_and_drain(&self, reason: &str) {
+        let drained: Vec<AsrJob> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.items.drain(..).collect()
+        };
+        self.cv.notify_all();
+        for job in drained {
+            let mut err = GatewayError::new(ErrorKind::Overloaded, reason)
+                .with_code("sidecar_unavailable");
+            err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+            let _ = job.reply.send(Err(err));
+        }
+    }
+}
+
+struct ElasticChannelAsrBackend {
+    queue: Arc<AsrElasticQueue>,
+    health: EngineHealth,
+}
+
+impl TranscriptionBackend for ElasticChannelAsrBackend {
+    fn transcribe(
+        &self,
+        req: TranscriptionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TranscriptionOutput, GatewayError>> + Send + 'static>> {
+        let queue = Arc::clone(&self.queue);
+        let health = self.health.clone();
+        Box::pin(async move {
+            if let Some(reason) = health.reason() {
+                let mut err = GatewayError::new(
+                    ErrorKind::Overloaded,
+                    format!("ASR sidecar unavailable: {reason}"),
+                )
+                .with_code("sidecar_unavailable");
+                err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                return Err(err);
+            }
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            match queue.try_push(AsrJob {
+                req,
+                reply: reply_tx,
+            }) {
+                Ok(()) => {}
+                Err((false, _)) => {
+                    let mut err = GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "ASR transcription queue is full; retry shortly",
+                    )
+                    .with_code("sidecar_busy");
+                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                    return Err(err);
+                }
+                Err((true, _)) => {
+                    let mut err = GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "ASR sidecar worker stopped",
+                    )
+                    .with_code("sidecar_unavailable");
+                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                    return Err(err);
+                }
+            }
+            reply_rx.await.map_err(|_| {
+                let reason = health
+                    .reason()
+                    .unwrap_or_else(|| "ASR sidecar worker terminated".into());
+                let mut err = GatewayError::new(ErrorKind::Overloaded, reason)
+                    .with_code("sidecar_unavailable");
+                err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                err
+            })?
+        })
+    }
+}
+
+/// Generation-gated `AsrAudioOps` wrapper for elastic VMM execution.
+///
+/// Acquires `LaunchGate(pinned_gen, Inference)` around async kernel enqueue, drops the
+/// guard immediately after `encode_audio` returns, and awaits GPU completion via `post_wait`
+/// outside `LaunchGate` so long 300 s clips never block `LaunchGate::close_and_drain(15 ms)`.
+struct ElasticAsrAudioOps<'a, A: AsrAudioOps> {
+    inner: &'a mut A,
+    gate: &'a Arc<crate::shared::elastic_vmm::LaunchGate>,
+    pinned_gen: u64,
+    last_err: &'a std::cell::RefCell<Option<crate::shared::elastic_vmm::ElasticStageError>>,
+    post_wait: Option<&'a dyn Fn() -> std::result::Result<(), Qwen3AsrError>>,
+}
+
+impl<'a, A: AsrAudioOps> ElasticAsrAudioOps<'a, A> {
+    fn enter_gate(&self) -> std::result::Result<crate::shared::elastic_vmm::LaunchGuard, Qwen3AsrError> {
+        use crate::shared::elastic_vmm::{
+            ElasticStageError, GatePhase, LaunchGateRejected, LaunchKind,
+        };
+        self.gate
+            .try_enter(self.pinned_gen, LaunchKind::Inference)
+            .map_err(|err| {
+                let stage_err = match err {
+                    LaunchGateRejected::StateMismatch {
+                        phase: GatePhase::Faulted,
+                        ..
+                    } => ElasticStageError::Faulted(
+                        "asr elastic sidecar is permanently faulted".into(),
+                    ),
+                    other => ElasticStageError::Evicted(format!(
+                        "asr elastic sidecar evicted for primary KV ({other})"
+                    )),
+                };
+                *self.last_err.borrow_mut() = Some(stage_err);
+                Qwen3AsrError::InvalidInput("asr elastic launch gate rejected")
+            })
+    }
+}
+
+impl<'a, A: AsrAudioOps> AsrAudioOps for ElasticAsrAudioOps<'a, A> {
+    type Encoded<'b>
+        = A::Encoded<'b>
+    where
+        Self: 'b;
+
+    fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<Self::Encoded<'_>, Qwen3AsrError> {
+        let guard = self.enter_gate()?;
+        let encoded = self.inner.encode_audio(pcm_16k)?;
+        // Drop LaunchGuard BEFORE waiting on the audio stream so urgent primary KV
+        // reclaim drains LaunchGate immediately and synchronizes via RealSidecarStreamFence.
+        drop(guard);
+        if let Some(wait) = self.post_wait {
+            wait()?;
+        }
+        Ok(encoded)
+    }
+
+    fn encoded_token_count<'b>(encoded: &Self::Encoded<'b>) -> usize
+    where
+        Self: 'b,
+    {
+        A::encoded_token_count(encoded)
+    }
+}
+
+/// Generation-gated `AsrDecoderOps` wrapper for elastic VMM execution.
+///
+/// Forces 256-token `prefill_chunk` splitting and acquires/drops a fresh
+/// `LaunchGate(pinned_gen, Inference)` guard on every chunk and decode step (< 15 ms).
+struct ElasticAsrDecoderOps<'a, D> {
+    inner: &'a mut D,
+    gate: &'a Arc<crate::shared::elastic_vmm::LaunchGate>,
+    pinned_gen: u64,
+    last_err: &'a std::cell::RefCell<Option<crate::shared::elastic_vmm::ElasticStageError>>,
+}
+
+impl<'a, D> ElasticAsrDecoderOps<'a, D> {
+    fn enter_gate(&self) -> std::result::Result<crate::shared::elastic_vmm::LaunchGuard, Qwen3AsrError> {
+        use crate::shared::elastic_vmm::{
+            ElasticStageError, GatePhase, LaunchGateRejected, LaunchKind,
+        };
+        self.gate
+            .try_enter(self.pinned_gen, LaunchKind::Inference)
+            .map_err(|err| {
+                let stage_err = match err {
+                    LaunchGateRejected::StateMismatch {
+                        phase: GatePhase::Faulted,
+                        ..
+                    } => ElasticStageError::Faulted(
+                        "asr elastic sidecar is permanently faulted".into(),
+                    ),
+                    other => ElasticStageError::Evicted(format!(
+                        "asr elastic sidecar evicted for primary KV ({other})"
+                    )),
+                };
+                *self.last_err.borrow_mut() = Some(stage_err);
+                Qwen3AsrError::InvalidInput("asr elastic launch gate rejected")
+            })
+    }
+}
+
+impl<'a, A: AsrAudioOps, D: AsrDecoderOps<A>> AsrDecoderOps<ElasticAsrAudioOps<'a, A>>
+    for ElasticAsrDecoderOps<'a, D>
+{
+    fn prefer_chunked_prefill(&self) -> bool {
+        true
+    }
+
+    fn prefill(
+        &mut self,
+        token_ids: &[u32],
+        encoded: &A::Encoded<'_>,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError> {
+        let _guard = self.enter_gate()?;
+        self.inner.prefill(token_ids, encoded, page_table, logits_out)
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        encoded: &A::Encoded<'_>,
+        audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        let _guard = self.enter_gate()?;
+        self.inner.prefill_chunk(
+            token_ids,
+            start_pos,
+            encoded,
+            audio_offset,
+            page_table,
+            finalize,
+            logits_out,
+        )
+    }
+
+    fn decode_one(
+        &mut self,
+        token_id: u32,
+        pos: i32,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError> {
+        let _guard = self.enter_gate()?;
+        self.inner.decode_one(token_id, pos, page_table, logits_out)
+    }
+}
+
+fn map_elastic_stage_err_to_asr_run(
+    err: crate::shared::elastic_vmm::ElasticStageError,
+) -> AsrRunError {
+    use crate::shared::elastic_vmm::ElasticStageError;
+    match err {
+        ElasticStageError::BusyTimeout(msg) => AsrRunError::Busy(msg),
+        ElasticStageError::Evicted(msg) => AsrRunError::Evicted(msg),
+        ElasticStageError::Faulted(msg) => AsrRunError::StickyCudaFault {
+            code: 700,
+            detail: msg,
+        },
+        ElasticStageError::ShuttingDown(msg) | ElasticStageError::StagingFailed(msg) => {
+            AsrRunError::Recoverable(msg)
+        }
+    }
+}
+
+fn asr_run_error_to_gateway(err: AsrRunError) -> GatewayError {
+    match err {
+        AsrRunError::Client(e) => e,
+        AsrRunError::Cancelled(_) => GatewayError::new(
+            ErrorKind::Overloaded,
+            "ASR transcription cancelled",
+        ),
+        AsrRunError::Busy(reason) => {
+            let mut e = GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_busy");
+            e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+            e
+        }
+        AsrRunError::Evicted(reason) => {
+            let mut e = GatewayError::new(ErrorKind::Overloaded, reason)
+                .with_code("evicted_for_primary_kv");
+            e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+            e
+        }
+        AsrRunError::Recoverable(reason) => {
+            let mut e = GatewayError::new(ErrorKind::Overloaded, reason)
+                .with_code("sidecar_unavailable");
+            e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+            e
+        }
+        AsrRunError::StickyCudaFault { code, detail } => {
+            let mut e = GatewayError::new(
+                ErrorKind::Overloaded,
+                format!("fatal sticky CUDA fault in sidecar/asr: code {code}: {detail}"),
+            )
+            .with_code("sidecar_unavailable");
+            e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+            e
+        }
+    }
+}
+
+/// Prepare an elastic VMM in-process `Qwen/Qwen3-ASR-0.6B` sidecar plan purely on CPU
+/// (`0 B` physical GPU VRAM allocated while `Cold`!). Computes exact `sidecar_va["asr"]`
+/// slices, pinned host mirror bytes (`sidecar/asr/host-weights`), and `SidecarSlotSpec`,
+/// returning an [`ElasticSidecarPlan`] bound by `serve-qwen4` to `NativeElasticVmmPool`.
+pub fn prepare_elastic_asr_sidecar_plan(
+    spec: InProcessAsrSidecarSpec,
+    elastic_cfg: crate::shared::elastic_vmm::ElasticVmmConfig,
+) -> Result<crate::shared::elastic_vmm::ElasticSidecarPlan> {
+    use crate::shared::elastic_vmm::{
+        drain_streams_bounded, wait_stream_bounded, BoundedSidecarThread, ElasticSidecarBinding,
+        ElasticSidecarHandle, ElasticSidecarPlan, ElasticStageError, ElasticVoiceWakeController,
+        LaunchKind, PinnedHostWeightMirror, SidecarHostMirror, SidecarPriority, SidecarSlotSpec,
+        ELASTIC_H2D_CHUNK_BYTES, ELASTIC_RETIRE_DRAIN_TIMEOUT, ELASTIC_SLOT_ASR,
+    };
+
+    elastic_cfg.validate()?;
+    ensure!(
+        (4_096..=65_536).contains(&spec.pool_tokens) && spec.pool_tokens % 64 == 0,
+        "SIDECAR_ASR_POOL_TOKENS must be a multiple of 64 in 4096..=65536 (got {})",
+        spec.pool_tokens
+    );
+    let cfg = load_checkpoint_config(&spec.snapshot)?;
+    let tokenizer = Arc::new(
+        LoadedTokenizer::from_snapshot(&spec.snapshot).with_context(|| {
+            format!(
+                "loading Qwen3-ASR tokenizer from {}",
+                spec.snapshot.display()
+            )
+        })?,
+    );
+    let tied_lm_head = detect_tied_lm_head(&spec.snapshot, &cfg)?;
+    let audio_spec = build_audio_spec(QWEN3_ASR_MAX_SAMPLES);
+    let decoder_spec =
+        build_decoder_spec(spec.pool_tokens, tied_lm_head, cfg.rms_eps, cfg.rope_theta);
+    let audio_ledger = NativeQwen3AsrAudio::required(&spec.native_lib, &audio_spec)
+        .context("querying Qwen3-ASR audio arena requirements on CPU")?;
+    let decoder_ledger = NativeQwen3AsrDecoder::required(&spec.native_lib, &decoder_spec)
+        .context("querying Qwen3-ASR decoder arena requirements on CPU")?;
+    let slices =
+        AsrElasticArenaSlices::compute(&audio_ledger, &decoder_ledger, elastic_cfg.slab_bytes())?;
+    let host_mirror_bytes = slices.active_weights_bytes;
+
+    let slot_spec = SidecarSlotSpec {
+        slot_id: ELASTIC_SLOT_ASR,
+        sidecar_id: "asr".into(),
+        priority: SidecarPriority::VoiceRealtime,
+        slot_bytes: slices.slot_bytes,
+        active_weights_bytes: slices.active_weights_bytes,
+        active_kv_bytes: slices.active_kv_bytes,
+        active_workspace_bytes: slices.active_workspace_bytes,
+        static_graph_and_const_bytes: 0,
+        graphs_bytes: 0,
+        graphs_resident_bytes: Some((0, 0)),
+        graph_namespace: None,
+        pool_tokens: u64::from(spec.pool_tokens),
+        served_context: spec.pool_tokens as usize,
+        host_weights_mirror_bytes: host_mirror_bytes,
+    };
+    let device = spec.device;
+    let host_mirror_spec = SidecarHostMirror {
+        sidecar_id: "asr".into(),
+        bytes: host_mirror_bytes,
+    };
+
+    // Two-phase elastic boot (fixes #37232 first-wake cuBLAS/cuFFT EAGER timeout while keeping
+    // Cold sidecar arenas at 0 B and `memory_reconciliation` exact to the byte):
+    // - Phase 1 (HERE, before `serve-qwen4` samples `"sampled baseline"`): spawn the persistent
+    //   ASR worker OS thread, pack the pinned host weight mirror (`sidecar/asr/host-weights`),
+    //   and call `open_external_cold` on both AuT + decoder to pre-warm their shared thread-local
+    //   cuBLAS handle and `cufftSetAutoAllocation(0)` cuFFT plan BEFORE primary baseline sampling.
+    // - Phase 2 (inside `plan.spawn(binding)` after `NativeElasticVmmPool` reserves `sidecar_va`):
+    //   hand `BoundAsrSlot` to the parked worker thread, which runs `bind_external_va` (pure
+    //   pointer arithmetic, 0 B GPU allocations) and starts serving.
+    struct BoundAsrSlot {
+        slot_id: u32,
+        sidecar_va_addr: usize,
+        sidecar_va_bytes: usize,
+        sidecar_va_device_id: i32,
+        sidecar_va_flags: u64,
+        launch_gate: Arc<crate::shared::elastic_vmm::LaunchGate>,
+        wake_tx: crate::shared::elastic_vmm::SidecarWakeSender,
+        stage_timeout_ms: u64,
+        active_requests: Arc<std::sync::atomic::AtomicUsize>,
+        activity_seq: Arc<AtomicU64>,
+        admission_lock: Arc<Mutex<()>>,
+        stream_registry: crate::shared::elastic_vmm::SidecarStreamRegistry,
+    }
+    struct PrewarmedAsrWorkerGuard {
+        bind_tx: Option<std::sync::mpsc::SyncSender<BoundAsrSlot>>,
+        thread: Option<BoundedSidecarThread>,
+    }
+    impl Drop for PrewarmedAsrWorkerGuard {
+        fn drop(&mut self) {
+            self.bind_tx.take();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.stop_and_join(Duration::from_secs(5));
+            }
+        }
+    }
+
+    let health = EngineHealth::new();
+    let counters = Arc::new(AsrStatsCounters::default());
+    let queue = Arc::new(AsrElasticQueue::new(MAX_INFLIGHT_ASR_REQUESTS));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(tokio::sync::Notify::new());
+
+    let (prewarm_tx, prewarm_rx) = std::sync::mpsc::channel::<Result<()>>();
+    let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<BoundAsrSlot>(1);
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    let worker_health = health.clone();
+    let worker_counters = Arc::clone(&counters);
+    let worker_queue = Arc::clone(&queue);
+    let worker_stop_flag = Arc::clone(&stop_flag);
+    let worker_stop_notify = Arc::clone(&stop_notify);
+    let worker_tok = Arc::clone(&tokenizer);
+    let worker_totals = Arc::new(console::EngineTotals::new());
+    let boot = spec.clone();
+    let slices_worker = slices.clone();
+
+    let stop_flag_for_stop = Arc::clone(&stop_flag);
+    let stop_notify_for_stop = Arc::clone(&stop_notify);
+    let queue_for_stop = Arc::clone(&queue);
+    let prewarm_t0 = Instant::now();
+    let thread = BoundedSidecarThread::spawn(
+        ELASTIC_SLOT_ASR,
+        move || {
+            stop_flag_for_stop.store(true, Ordering::Release);
+            stop_notify_for_stop.notify_waiters();
+            queue_for_stop.close_and_drain("elastic Qwen3-ASR sidecar shutting down");
+        },
+        move || {
+            let _console_guard = console::scope_sidecar(worker_totals);
+            let _health_guard = api::scope_engine_health(worker_health.clone());
+            let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/asr");
+
+            // Phase 1: Pre-baseline GPU check, pinned host weight packing, and cold external
+            // owner creation (pre-warms shared thread-local cuBLAS + cuFFT plan, 0 B arenas!).
+            let phase1_res = (|| -> Result<_> {
+                // SAFETY: NativeLibrary stays alive until all streams retire cleanly
+                // (or is quarantined in ManuallyDrop on fault/timeout).
+                let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
+                library.cuda_set_device(boot.device)?;
+                let gpu = library.cuda_device_info(boot.device)?;
+                validate_asr_cuda_device(
+                    gpu.cuda_available,
+                    gpu.integrated,
+                    gpu.compute_capability_major,
+                    gpu.compute_capability_minor,
+                    false,
+                    boot.device,
+                )?;
+                ensure!(
+                    gpu.integrated == 0
+                        && (gpu.compute_capability_major, gpu.compute_capability_minor) == (12, 0),
+                    "ELASTIC_VMM=on Qwen3-ASR requires a discrete SM120 RTX GPU (got sm={}.{}, integrated={})",
+                    gpu.compute_capability_major,
+                    gpu.compute_capability_minor,
+                    gpu.integrated
+                );
+
+                // 1. Allocate pinned host mirror (`sidecar/asr/host-weights`) and pack
+                //    AuT + decoder weights directly into pinned host RAM (0 B VRAM!).
+                let mut host_mirror = PinnedHostWeightMirror::alloc_zeroed(
+                    &library,
+                    slices_worker.weights.len(),
+                    "sidecar/asr/host-weights",
+                )?;
+                pack_weights_into_contiguous_slice(
+                    &boot.snapshot,
+                    &audio_spec,
+                    &decoder_spec,
+                    tied_lm_head,
+                    host_mirror.bytes_mut(),
+                )?;
+
+                // 2. Create cold external AuT + decoder owners on this worker thread (pre-warms
+                //    shared thread-local cuBLAS handle & `cufftSetAutoAllocation(0)` cuFFT plan
+                //    before primary baseline, with 0 B sidecar weight/KV/workspace arenas!).
+                // SAFETY: runs on this dedicated worker OS thread which will later bind VAs
+                // and run reinit/inference.
+                let audio_rt = unsafe {
+                    NativeQwen3AsrAudio::open_external_cold(
+                        &boot.native_lib,
+                        &audio_spec,
+                        boot.device,
+                    )?
+                };
+                let dec_rt = unsafe {
+                    NativeQwen3AsrDecoder::open_external_cold(
+                        &boot.native_lib,
+                        &decoder_spec,
+                        boot.device,
+                    )?
+                };
+
+                let audio_stream = audio_rt.stream()?;
+                let dec_stream = dec_rt.stream()?;
+                let h2d_stream = library.cuda_stream_create_named("sidecar/asr/h2d")?;
+
+                Ok((
+                    library,
+                    std::mem::ManuallyDrop::new(host_mirror),
+                    std::mem::ManuallyDrop::new((audio_rt, dec_rt)),
+                    audio_stream,
+                    dec_stream,
+                    h2d_stream,
+                ))
+            })();
+
+            let (library, mut host_mirror, mut gpu_runtime, audio_stream, dec_stream, h2d_stream) =
+                match phase1_res {
+                    Ok(state) => state,
+                    Err(err) => {
+                        let reason = format!("elastic Qwen3-ASR Phase-1 prewarm failed: {err:#}");
+                        worker_health.record_failure(reason);
+                        let _ = prewarm_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+            if prewarm_tx.send(Ok(())).is_err() {
+                unsafe {
+                    std::mem::ManuallyDrop::drop(&mut gpu_runtime);
+                    let _ = library.cuda_stream_destroy(h2d_stream);
+                    std::mem::ManuallyDrop::drop(&mut host_mirror);
+                }
+                drop(library);
+                return;
+            }
+
+            // Park until `elastic.spawn_sidecars()` hands us the reserved invariant `sidecar_va`.
+            let bound = match bind_rx.recv() {
+                Ok(b) => b,
+                Err(_) => {
+                    // Primary failed or shut down before binding sidecars; release Phase-1 handles.
+                    unsafe {
+                        std::mem::ManuallyDrop::drop(&mut gpu_runtime);
+                        let _ = library.cuda_stream_destroy(h2d_stream);
+                        std::mem::ManuallyDrop::drop(&mut host_mirror);
+                    }
+                    drop(library);
+                    return;
+                }
+            };
+
+            let slot_id = bound.slot_id;
+            let stream_registry = bound.stream_registry.clone();
+            let phase2_res = (|| -> Result<_> {
+                let sidecar_va = cuteafd_ffi::CuteafdDeviceBuffer {
+                    ptr: bound.sidecar_va_addr as *mut std::ffi::c_void,
+                    bytes: bound.sidecar_va_bytes,
+                    device_id: bound.sidecar_va_device_id,
+                    flags: bound.sidecar_va_flags,
+                };
+                let audio_w_va =
+                    AsrElasticArenaSlices::slice_va(sidecar_va, &slices_worker.audio_weights)?;
+                let dec_w_va = AsrElasticArenaSlices::slice_va(
+                    sidecar_va,
+                    &slices_worker.decoder_weights,
+                )?;
+                let weights_va =
+                    AsrElasticArenaSlices::slice_va(sidecar_va, &slices_worker.weights)?;
+                let dec_kv_va =
+                    AsrElasticArenaSlices::slice_va(sidecar_va, &slices_worker.decoder_kv)?;
+                let audio_ws_va = AsrElasticArenaSlices::slice_va(
+                    sidecar_va,
+                    &slices_worker.audio_workspace,
+                )?;
+                let dec_ws_va = AsrElasticArenaSlices::slice_va(
+                    sidecar_va,
+                    &slices_worker.decoder_workspace,
+                )?;
+
+                // SAFETY: all slices are verified disjoint 256 B-aligned ranges inside
+                // permanently reserved `sidecar_va["asr"]` (0 B GPU allocations, zero GPU
+                // dereferences while Cold).
+                let (audio_rt, dec_rt) = &mut *gpu_runtime;
+                unsafe {
+                    audio_rt.bind_external_va(
+                        audio_w_va.ptr,
+                        audio_w_va.bytes as u64,
+                        audio_ws_va.ptr,
+                        audio_ws_va.bytes as u64,
+                    )?;
+                    dec_rt.bind_external_va(
+                        dec_w_va.ptr,
+                        dec_w_va.bytes as u64,
+                        dec_kv_va.ptr,
+                        dec_kv_va.bytes as u64,
+                        dec_ws_va.ptr,
+                        dec_ws_va.bytes as u64,
+                    )?;
+                }
+
+                stream_registry
+                    .register_streams(slot_id, &[audio_stream, dec_stream, h2d_stream]);
+                let controller = ElasticVoiceWakeController::new(
+                    slot_id,
+                    "asr",
+                    Arc::clone(&bound.launch_gate),
+                    bound.wake_tx.clone(),
+                    bound.stage_timeout_ms,
+                    Arc::clone(&bound.active_requests),
+                    Arc::clone(&bound.activity_seq),
+                    Arc::clone(&bound.admission_lock),
+                    Arc::clone(&worker_stop_flag),
+                    Arc::clone(&worker_stop_notify),
+                )?;
+                Ok((weights_va, controller))
+            })();
+
+            let (weights_va, controller) = match phase2_res {
+                Ok(state) => state,
+                Err(err) => {
+                    let reason = format!("elastic Qwen3-ASR Phase-2 VA bind failed: {err:#}");
+                    worker_health.record_failure(reason.clone());
+                    stream_registry.mark_faulted(slot_id, reason);
+                    let _ = bound_tx.send(Err(err));
+                    unsafe {
+                        std::mem::ManuallyDrop::drop(&mut gpu_runtime);
+                        let _ = library.cuda_stream_destroy(h2d_stream);
+                        std::mem::ManuallyDrop::drop(&mut host_mirror);
+                    }
+                    drop(library);
+                    return;
+                }
+            };
+
+            if bound_tx.send(Ok(())).is_err() {
+                let _ = stream_registry.retire_drained(slot_id, || {
+                    drain_streams_bounded(
+                        &library,
+                        boot.device,
+                        &[audio_stream, dec_stream, h2d_stream],
+                        ELASTIC_RETIRE_DRAIN_TIMEOUT,
+                        "qwen3-asr-elastic-abort",
+                    )
+                });
+                unsafe {
+                    std::mem::ManuallyDrop::drop(&mut gpu_runtime);
+                    let _ = library.cuda_stream_destroy(h2d_stream);
+                    std::mem::ManuallyDrop::drop(&mut host_mirror);
+                }
+                drop(library);
+                return;
+            }
+
+            tracing::info!(
+                sidecar = "asr",
+                elastic_vmm = true,
+                placement = "rtx",
+                rank_or_device = %format!("rtx:{}", boot.device),
+                model = %boot.model_id,
+                device = boot.device,
+                tied_weights = tied_lm_head,
+                pool_tokens = boot.pool_tokens,
+                slot_mib = slices_worker.slot_bytes / (1 << 20),
+                host_mirror_mib = slices_worker.active_weights_bytes / (1 << 20),
+                "elastic VMM Qwen3-ASR sidecar ready (Cold, 0 B physical VRAM, cuBLAS+cuFFT pre-warmed)"
+            );
+
+            let num_pages = (boot.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
+            let page_table: Vec<i32> = (0..num_pages as i32).collect();
+            let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+            let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
+            let never_cancelled = AtomicBool::new(false);
+            let mut faulted = false;
+
+            while let Some(job) = worker_queue.pop_blocking(&worker_stop_flag) {
+                if job.reply.is_closed() {
+                    continue;
+                }
+                let is_cancelled = || {
+                    job.reply.is_closed() || worker_stop_flag.load(Ordering::Acquire)
+                };
+                let run_res = catch_unwind(AssertUnwindSafe(
+                    || -> std::result::Result<TranscriptionOutput, AsrRunError> {
+                        if is_cancelled() {
+                            return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+                        }
+                        if let Some(prompt) = job.req.prompt.as_deref() {
+                            let max_prompt_bytes =
+                                MAX_PROMPT_BYTES.min((boot.pool_tokens as usize).saturating_mul(8));
+                            if prompt.len() > max_prompt_bytes {
+                                return Err(AsrRunError::Client(GatewayError::invalid(format!(
+                                    "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
+                                    prompt.len()
+                                ))));
+                            }
+                        }
+                        let prep_start = Instant::now();
+                        let pcm_16k =
+                            decode_audio_to_16k_mono(&job.req.audio_bytes, job.req.format)
+                                .map_err(AsrRunError::Client)?;
+                        let prep = prep_start.elapsed();
+                        let chunks: Vec<&[f32]> = asr_chunks(&pcm_16k).collect();
+
+                        // Pure CPU near-silence check so silent audio never wakes the GPU.
+                        if !chunks.is_empty() && chunks.iter().all(|c| is_near_silent_pcm(c)) {
+                            let mut pending = PendingTranscript {
+                                samples: 0,
+                                outputs: Vec::new(),
+                                partial: &worker_counters.partial,
+                            };
+                            for c in chunks {
+                                match prepare_asr_pcm_utterance(
+                                    &worker_tok,
+                                    boot.pool_tokens as usize,
+                                    boot.max_new_tokens,
+                                    c,
+                                    job.req.language.as_deref(),
+                                    job.req.prompt.as_deref(),
+                                    &is_cancelled,
+                                )? {
+                                    PreparedAsrUtterance::Silent(out) => {
+                                        pending.push(c.len(), out);
+                                    }
+                                    PreparedAsrUtterance::Ready { .. } => {
+                                        unreachable!("all chunks verified near-silent");
+                                    }
+                                }
+                            }
+                            return Ok(pending.finish());
+                        }
+
+                        let _active_guard = controller.begin_request();
+                        let mut pending = PendingTranscript {
+                            samples: 0,
+                            outputs: Vec::new(),
+                            partial: &worker_counters.partial,
+                        };
+
+                        for (index, chunk) in chunks.into_iter().enumerate() {
+                            if is_cancelled() {
+                                return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+                            }
+                            let (audio_rt, dec_rt) = &mut *gpu_runtime;
+                            let pinned_gen = controller
+                                .ensure_resident_with(|wake_gen, deadline| {
+                                    let t_stage = Instant::now();
+                                    audio_rt
+                                        .invalidate_external()
+                                        .context("invalidating external ASR audio state")?;
+                                    dec_rt
+                                        .invalidate_external()
+                                        .context("invalidating external ASR decoder state")?;
+                                    let t_h2d = Instant::now();
+                                    host_mirror.upload_chunked_under_gate(
+                                        &library,
+                                        boot.device,
+                                        weights_va,
+                                        h2d_stream,
+                                        controller.launch_gate(),
+                                        wake_gen,
+                                        ELASTIC_H2D_CHUNK_BYTES,
+                                        deadline,
+                                        controller.stop_flag(),
+                                    )?;
+                                    let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
+                                    let t_h2d_fence = Instant::now();
+                                    wait_stream_bounded(
+                                        &library,
+                                        boot.device,
+                                        h2d_stream,
+                                        deadline,
+                                        controller.stop_flag(),
+                                        "asr-h2d-weights",
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "asr-h2d-weights failed (h2d_ms={h2d_ms:.1}, total_ms={:.1})",
+                                            t_stage.elapsed().as_secs_f64() * 1000.0
+                                        )
+                                    })?;
+                                    let h2d_fence_ms = t_h2d_fence.elapsed().as_secs_f64() * 1000.0;
+                                    let t_reinit = Instant::now();
+                                    {
+                                        let _g = controller
+                                            .launch_gate()
+                                            .try_enter(wake_gen, LaunchKind::Waking)
+                                            .map_err(|e| {
+                                                anyhow::anyhow!(
+                                                    "asr audio reinit preempted by LaunchGate: {e}"
+                                                )
+                                            })?;
+                                        audio_rt
+                                            .reinit_external()
+                                            .context("reinitializing external ASR audio runtime")?;
+                                    }
+                                    {
+                                        let _g = controller
+                                            .launch_gate()
+                                            .try_enter(wake_gen, LaunchKind::Waking)
+                                            .map_err(|e| {
+                                                anyhow::anyhow!(
+                                                    "asr decoder reinit preempted by LaunchGate: {e}"
+                                                )
+                                            })?;
+                                        dec_rt
+                                            .reinit_external()
+                                            .context("reinitializing external ASR decoder runtime")?;
+                                    }
+                                    let reinit_ms = t_reinit.elapsed().as_secs_f64() * 1000.0;
+                                    let t_reinit_fence = Instant::now();
+                                    wait_stream_bounded(
+                                        &library,
+                                        boot.device,
+                                        audio_stream,
+                                        deadline,
+                                        controller.stop_flag(),
+                                        "asr-audio-reinit",
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "asr-audio-reinit failed (h2d_ms={h2d_ms:.1}, h2d_fence_ms={h2d_fence_ms:.1}, reinit_ms={reinit_ms:.1}, total_ms={:.1})",
+                                            t_stage.elapsed().as_secs_f64() * 1000.0
+                                        )
+                                    })?;
+                                    wait_stream_bounded(
+                                        &library,
+                                        boot.device,
+                                        dec_stream,
+                                        deadline,
+                                        controller.stop_flag(),
+                                        "asr-decoder-reinit",
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "asr-decoder-reinit failed (h2d_ms={h2d_ms:.1}, h2d_fence_ms={h2d_fence_ms:.1}, reinit_ms={reinit_ms:.1}, total_ms={:.1})",
+                                            t_stage.elapsed().as_secs_f64() * 1000.0
+                                        )
+                                    })?;
+                                    let reinit_fence_ms =
+                                        t_reinit_fence.elapsed().as_secs_f64() * 1000.0;
+                                    let total_stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
+                                    tracing::info!(
+                                        sidecar = "asr",
+                                        wake_gen,
+                                        h2d_ms = format_args!("{h2d_ms:.2}"),
+                                        h2d_fence_ms = format_args!("{h2d_fence_ms:.2}"),
+                                        reinit_ms = format_args!("{reinit_ms:.2}"),
+                                        reinit_fence_ms = format_args!("{reinit_fence_ms:.2}"),
+                                        total_stage_ms = format_args!("{total_stage_ms:.2}"),
+                                        "elastic Qwen3-ASR wake staging complete"
+                                    );
+                                    Ok(())
+                                })
+                                .map_err(map_elastic_stage_err_to_asr_run)?;
+
+                            let last_elastic_err: std::cell::RefCell<
+                                Option<ElasticStageError>,
+                            > = std::cell::RefCell::new(None);
+                            let post_wait = || -> std::result::Result<(), Qwen3AsrError> {
+                                wait_stream_bounded(
+                                    &library,
+                                    boot.device,
+                                    audio_stream,
+                                    Instant::now() + Duration::from_secs(30),
+                                    controller.stop_flag(),
+                                    "asr-audio-encode-wait",
+                                )
+                                .map_err(|e| {
+                                    let msg = format!("{e:#}");
+                                    if controller.stop_flag().load(Ordering::Acquire) {
+                                        *last_elastic_err.borrow_mut() =
+                                            Some(ElasticStageError::ShuttingDown(msg));
+                                        Qwen3AsrError::InvalidInput("asr encode wait aborted by shutdown")
+                                    } else {
+                                        Qwen3AsrError::Native(700)
+                                    }
+                                })
+                            };
+                            let mut gated_audio = ElasticAsrAudioOps {
+                                inner: audio_rt,
+                                gate: controller.launch_gate(),
+                                pinned_gen,
+                                last_err: &last_elastic_err,
+                                post_wait: Some(&post_wait),
+                            };
+                            let mut gated_dec = ElasticAsrDecoderOps {
+                                inner: dec_rt,
+                                gate: controller.launch_gate(),
+                                pinned_gen,
+                                last_err: &last_elastic_err,
+                            };
+                            let chunk_res = run_single_transcription_pcm_with_prep(
+                                &mut gated_audio,
+                                &mut gated_dec,
+                                &worker_tok,
+                                &cfg,
+                                &page_table,
+                                &mut logits_buf,
+                                &mut rng_state,
+                                boot.pool_tokens as usize,
+                                boot.max_new_tokens,
+                                None,
+                                chunk,
+                                job.req.language.as_deref(),
+                                job.req.prompt.as_deref(),
+                                job.req.temperature,
+                                &never_cancelled,
+                                &is_cancelled,
+                                false,
+                                if index == 0 { prep } else { Duration::ZERO },
+                            );
+                            match chunk_res {
+                                Ok((out, _timings)) => pending.push(chunk.len(), out),
+                                Err(err) => {
+                                    if let Some(stage_err) = last_elastic_err.borrow_mut().take()
+                                    {
+                                        return Err(map_elastic_stage_err_to_asr_run(stage_err));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Ok(pending.finish())
+                    },
+                ));
+
+                let res = match run_res {
+                    Ok(r) => r,
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unexpected panic in elastic ASR worker");
+                        Err(AsrRunError::Recoverable(format!(
+                            "isolated elastic ASR worker panic (sidecar healthy): {msg}"
+                        )))
+                    }
+                };
+
+                match res {
+                    Ok(out) => {
+                        worker_counters.completed.record(std::slice::from_ref(&out));
+                        let _ = job.reply.send(Ok(out));
+                    }
+                    Err(AsrRunError::StickyCudaFault { code, detail }) => {
+                        faulted = true;
+                        let reason = format!(
+                            "fatal sticky CUDA fault in elastic sidecar/asr: code {code}: {detail}"
+                        );
+                        tracing::error!(%reason);
+                        worker_health.record_failure(reason.clone());
+                        stream_registry.mark_faulted(slot_id, reason.clone());
+                        let _ = job.reply.send(Err(asr_run_error_to_gateway(
+                            AsrRunError::StickyCudaFault { code, detail },
+                        )));
+                        worker_queue.close_and_drain(&reason);
+                        break;
+                    }
+                    Err(other) => {
+                        let _ = job.reply.send(Err(asr_run_error_to_gateway(other)));
+                    }
+                }
+            }
+
+            // Bounded retirement: fence all registered ASR streams BEFORE destroying
+            // CUDA streams / external wrappers / pinned host mirror.
+            if !faulted && worker_health.is_healthy() {
+                if let Err(err) = stream_registry.retire_drained(slot_id, || {
+                    drain_streams_bounded(
+                        &library,
+                        boot.device,
+                        &[audio_stream, dec_stream, h2d_stream],
+                        ELASTIC_RETIRE_DRAIN_TIMEOUT,
+                        "qwen3-asr-elastic-retire",
+                    )
+                }) {
+                    faulted = true;
+                    tracing::error!(
+                        %err,
+                        "elastic Qwen3-ASR stream retirement drain failed; quarantining storage"
+                    );
+                }
+            } else {
+                let reason = worker_health
+                    .reason()
+                    .unwrap_or_else(|| "elastic Qwen3-ASR faulted".into());
+                stream_registry.mark_faulted(slot_id, reason);
+            }
+
+            if faulted || !worker_health.is_healthy() {
+                library.quarantine_module_after_failed_drain();
+                tracing::error!(
+                    "quarantining elastic Qwen3-ASR GPU storage and native library after fault"
+                );
+            } else {
+                // SAFETY: all registered streams drained cleanly and no further GPU use exists.
+                unsafe {
+                    std::mem::ManuallyDrop::drop(&mut gpu_runtime);
+                    let _ = library.cuda_stream_destroy(h2d_stream);
+                    std::mem::ManuallyDrop::drop(&mut host_mirror);
+                }
+                drop(library);
+            }
+        },
+    );
+
+    match prewarm_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            drop(bind_tx);
+            let _ = thread.stop_and_join(Duration::from_secs(5));
+            return Err(err).context("pre-warming elastic Qwen3-ASR sidecar");
+        }
+        Err(_) => {
+            drop(bind_tx);
+            let _ = thread.stop_and_join(Duration::from_secs(5));
+            bail!("elastic Qwen3-ASR sidecar worker exited during Phase-1 prewarm");
+        }
+    }
+    tracing::info!(
+        sidecar = "asr",
+        device,
+        prewarm_ms = format_args!("{:.1}", prewarm_t0.elapsed().as_secs_f64() * 1000.0),
+        host_mirror_mib = host_mirror_bytes / (1 << 20),
+        "elastic Qwen3-ASR Phase-1 prewarm complete before primary baseline (0 B sidecar arenas)"
+    );
+
+    let mut worker_guard = PrewarmedAsrWorkerGuard {
+        bind_tx: Some(bind_tx),
+        thread: Some(thread),
+    };
+
+    let spawn = Box::new(move |binding: ElasticSidecarBinding| -> Result<ElasticSidecarHandle> {
+        ensure!(
+            binding.slot_id == ELASTIC_SLOT_ASR,
+            "unexpected elastic slot_id {} for Qwen3-ASR sidecar",
+            binding.slot_id
+        );
+        ensure!(
+            !binding.sidecar_va.ptr.is_null() && binding.sidecar_va.bytes >= slices.slot_bytes,
+            "elastic sidecar_va too small for Qwen3-ASR ({} < {})",
+            binding.sidecar_va.bytes,
+            slices.slot_bytes
+        );
+
+        let slot_id = binding.slot_id;
+        let active_requests_handle = Arc::clone(&binding.active_requests);
+        let activity_seq_handle = Arc::clone(&binding.activity_seq);
+        let tx = worker_guard
+            .bind_tx
+            .take()
+            .context("elastic Qwen3-ASR worker bind channel already consumed")?;
+        let thread = worker_guard
+            .thread
+            .take()
+            .context("elastic Qwen3-ASR worker thread already consumed")?;
+
+        tx.send(BoundAsrSlot {
+            slot_id,
+            sidecar_va_addr: binding.sidecar_va.ptr as usize,
+            sidecar_va_bytes: binding.sidecar_va.bytes,
+            sidecar_va_device_id: binding.sidecar_va.device_id,
+            sidecar_va_flags: binding.sidecar_va.flags,
+            launch_gate: Arc::clone(&binding.launch_gate),
+            wake_tx: binding.wake_tx.clone(),
+            stage_timeout_ms: binding.config.voice_stage_timeout_ms,
+            active_requests: Arc::clone(&binding.active_requests),
+            activity_seq: Arc::clone(&binding.activity_seq),
+            admission_lock: Arc::clone(&binding.admission_lock),
+            stream_registry: binding.stream_registry.clone(),
+        })
+        .map_err(|_| anyhow::anyhow!("elastic Qwen3-ASR worker exited before VA binding"))?;
+
+        match bound_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = thread.stop_and_join(Duration::from_secs(2));
+                return Err(err).context("binding elastic Qwen3-ASR sidecar VAs");
+            }
+            Err(_) => {
+                let _ = thread.stop_and_join(Duration::from_secs(2));
+                bail!("elastic Qwen3-ASR sidecar worker exited during VA bind");
+            }
+        }
+
+        let stats_counters = Arc::clone(&counters);
+        let stats_device = spec.device;
+        let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+            let mem = reconcile::sidecar_owners_snapshot("asr");
+            let total_bytes = mem.get("total_bytes").and_then(Value::as_u64).unwrap_or(0);
+            json!({
+                "sidecar": "asr",
+                "elastic_vmm": true,
+                "placement": "rtx",
+                "rank_or_device": format!("rtx:{stats_device}"),
+                "reason": "in-process elastic VMM RTX sidecar",
+                "bytes": total_bytes,
+                "primary_kv_delta_bytes": 0,
+                "partial_usage": stats_counters.partial.snapshot(),
+                "requests": stats_counters.completed.requests.load(Ordering::Relaxed),
+                "truncated_requests": stats_counters.completed.truncated_requests.load(Ordering::Relaxed),
+                "prompt_tokens": stats_counters.completed.prompt_tokens.load(Ordering::Relaxed),
+                "output_tokens": stats_counters.completed.output_tokens.load(Ordering::Relaxed),
+                "audio_seconds": (stats_counters.completed.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+                "tied_weights": tied_lm_head,
+                "memory": mem,
+            })
+        });
+
+        let backend: Arc<dyn TranscriptionBackend> = Arc::new(ElasticChannelAsrBackend {
+            queue,
+            health: health.clone(),
+        });
+        let entry = SidecarEntry::from_asr_backend(
+            spec.model_id,
+            spec.aliases,
+            spec.pool_tokens as usize,
+            spec.max_new_tokens,
+            health.witness(),
+            Some(stats_provider),
+            backend,
+        );
+
+        Ok(ElasticSidecarHandle {
+            slot_id,
+            sidecar_id: "asr".into(),
+            entry,
+            health,
+            active_requests: active_requests_handle,
+            activity_seq: activity_seq_handle,
+            thread,
+        })
+    });
+
+    Ok(ElasticSidecarPlan {
+        slot_id: ELASTIC_SLOT_ASR,
+        sidecar_id: "asr".into(),
+        priority: SidecarPriority::VoiceRealtime,
+        device,
+        spec: slot_spec,
+        host_mirror: host_mirror_spec,
+        pre_primary_cublas_initialized: true,
+        spawn,
+    })
+}
+
 /// Split execution error classification for Qwen3-ASR (RFC §5.1).
 #[derive(Debug)]
 pub enum AsrRunError {
@@ -1632,6 +3053,12 @@ pub enum AsrRunError {
     Client(GatewayError),
     /// Request cancelled cleanly at an explicit phase boundary.
     Cancelled(CancelPhase),
+    /// Elastic VMM cold wake timed out or primary KV had insufficient room (`503 sidecar_busy`,
+    /// `Retry-After: 1`) — does NOT poison worker health.
+    Busy(String),
+    /// Elastic VMM sidecar was evicted for urgent primary KV reclamation
+    /// (`503 evicted_for_primary_kv`, `Retry-After: 1`) — does NOT poison worker health.
+    Evicted(String),
     /// Recoverable error (HTTP 503): pre-launch allocation failure, caught panic,
     /// or non-sticky native error — does NOT poison the worker or shared CUDA context.
     Recoverable(String),
@@ -1661,11 +3088,19 @@ pub trait AsrAudioOps {
         Self: 'a;
 
     fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<Self::Encoded<'_>, Qwen3AsrError>;
-    fn encoded_token_count(encoded: &Self::Encoded<'_>) -> usize;
+    fn encoded_token_count<'a>(encoded: &Self::Encoded<'a>) -> usize
+    where
+        Self: 'a;
 }
 
 /// Lifetime-safe decoder abstraction paired with [`AsrAudioOps`].
 pub trait AsrDecoderOps<A: AsrAudioOps> {
+    /// When `true`, forces 256-token `prefill_chunk` splitting even without a TP2 `GpuTurn`
+    /// so elastic VMM `LaunchGate` acquires/drops every bounded chunk (< 15 ms).
+    fn prefer_chunked_prefill(&self) -> bool {
+        false
+    }
+
     fn prefill(
         &mut self,
         token_ids: &[u32],
@@ -1707,7 +3142,10 @@ impl AsrAudioOps for NativeQwen3AsrAudio {
         self.encode_to_device(pcm_16k)
     }
 
-    fn encoded_token_count(encoded: &Self::Encoded<'_>) -> usize {
+    fn encoded_token_count<'a>(encoded: &Self::Encoded<'a>) -> usize
+    where
+        Self: 'a,
+    {
         encoded.token_count()
     }
 }
@@ -1856,6 +3294,7 @@ fn prepare_asr_pcm_utterance(
 
     if near_silent {
         return Ok(PreparedAsrUtterance::Silent(TranscriptionOutput {
+            segments: Vec::new(),
             text: String::new(),
             language: forced_lang,
             duration_seconds,
@@ -2058,8 +3497,9 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         let mut prefill_chunks = 0usize;
         let mut prefill_chunk_max = Duration::ZERO;
         let mut prefill = Duration::ZERO;
-        let first_tok =
-            if gpu_turn.is_some() && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS {
+        let first_tok = if (gpu_turn.is_some() || decoder.prefer_chunked_prefill())
+            && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS
+        {
                 let mut audio_offset = 0usize;
                 let mut last_tok = 0u32;
                 let total_len = plan.token_ids.len();
@@ -2244,6 +3684,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
 
         Ok((
             TranscriptionOutput {
+                segments: Vec::new(),
                 text,
                 language: detected_lang,
                 duration_seconds,
@@ -2311,7 +3752,7 @@ fn run_single_transcription(
     let pcm_16k =
         decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
     let prep = prep_start.elapsed();
-    let mut pending = PendingTranscript { outputs: Vec::new(), partial };
+    let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial };
     for (index, chunk) in asr_chunks(&pcm_16k).enumerate() {
         let (out, _timings) = run_single_transcription_pcm_with_prep(
             audio_rt,
@@ -2334,9 +3775,9 @@ fn run_single_transcription(
             if index == 0 { prep } else { Duration::ZERO },
         )?;
         req.stream.publish_chunk(&out.text);
-        pending.outputs.push(out);
+        pending.push(chunk.len(), out);
     }
-    Ok(pending.finish(pcm_16k.len()))
+    Ok(pending.finish())
 }
 
 // ============================================================================
@@ -2834,7 +4275,9 @@ pub fn start_spark_sidecars(
                                 .reply
                                 .send(Err(SidecarAsrExecutionError::Cancelled(phase)));
                         }
-                        Err(AsrRunError::Recoverable(msg)) => {
+                        Err(AsrRunError::Busy(msg)
+                            | AsrRunError::Evicted(msg)
+                            | AsrRunError::Recoverable(msg)) => {
                             let _ = item
                                 .reply
                                 .send(Err(SidecarAsrExecutionError::Recoverable(msg)));
@@ -3202,7 +4645,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         )
                     })??;
 
-            let mut pending = PendingTranscript { outputs: Vec::new(), partial: &counters.partial };
+            let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &counters.partial };
             for chunk in asr_chunks(&pcm_16k) {
                 let meta = SidecarAsrRequestMeta {
                     language: req.language.clone(),
@@ -3251,7 +4694,8 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     }
                 }?;
                 req.stream.publish_chunk(&resp.text);
-                pending.outputs.push(TranscriptionOutput {
+                pending.push(chunk.len(), TranscriptionOutput {
+                    segments: Vec::new(),
                     text: resp.text,
                     language: resp.language,
                     duration_seconds: resp.duration_seconds,
@@ -3263,7 +4707,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     compute_end_ms: resp.compute_end_epoch_ms,
                 });
             }
-            let out = pending.finish(pcm_16k.len());
+            let out = pending.finish();
             counters.completed.record(std::slice::from_ref(&out));
             Ok(out)
         })
@@ -4218,6 +5662,7 @@ mod tests {
                         }
                         cuda_runs.fetch_add(1, Ordering::SeqCst);
                         Ok(TranscriptionOutput {
+                            segments: Vec::new(),
                             text: "should-not-run".into(),
                             language: None,
                             duration_seconds: 0.5,
@@ -4287,6 +5732,7 @@ mod tests {
                             return Err(AsrRunError::Cancelled(CancelPhase::Queued));
                         }
                         Ok(TranscriptionOutput {
+                            segments: Vec::new(),
                             text: "graceful transcript".into(),
                             language: Some("English".into()),
                             duration_seconds: 0.5,
@@ -4933,7 +6379,10 @@ mod tests {
             Ok(output_tokens_for_mel_frames(mel))
         }
 
-        fn encoded_token_count(encoded: &usize) -> usize {
+        fn encoded_token_count<'a>(encoded: &Self::Encoded<'a>) -> usize
+        where
+            Self: 'a,
+        {
             *encoded
         }
     }
@@ -5287,6 +6736,7 @@ mod tests {
     #[test]
     fn asr_merge_preserves_internal_truncation_and_language_changes() {
         let part = |text: &str, language: &str, time: u64, truncated: bool| TranscriptionOutput {
+            segments: Vec::new(),
             text: text.into(),
             language: Some(language.into()),
             duration_seconds: 1.0,
@@ -5297,12 +6747,29 @@ mod tests {
             compute_start_ms: Some(time),
             compute_end_ms: Some(time + 1),
         };
-        let out = merge_asr_chunks(vec![
+        let partial = AsrUsage::default();
+        let mut gap = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &partial };
+        gap.push(16_000, part("", "", 1, false));
+        gap.push(160, part("short", "English", 2, false));
+        let after_silence = gap.finish();
+        assert_eq!(after_silence.segments.len(), 1);
+        assert_eq!(after_silence.segments[0].start, 1.0);
+        assert_eq!(after_silence.segments[0].end, 1.01);
+
+        let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &partial };
+        for (samples, chunk) in [16_001, 15_999, 16_000, 16_000].into_iter().zip([
             part("Hello", "English", 1, false),
             part("!", "English", 3, true),
             part("你好", "Chinese", 5, false),
             part("Bye", "English", 7, false),
-        ], 64_000);
+        ]) {
+            pending.push(samples, chunk);
+        }
+        let out = pending.finish();
+        assert_eq!(out.segments[0].end, 16_001.0 / 16_000.0);
+        assert_eq!(out.segments[1].start, out.segments[0].end);
+        assert_eq!(out.segments[3].end, 4.0);
+        assert_eq!(out.segments.iter().map(|s| s.text.as_str()).collect::<String>(), out.text);
         assert_eq!(out.text, "Hello!你好Bye");
         assert_eq!(out.language.as_deref(), Some("English,Chinese,English"));
         assert_eq!(out.duration_seconds, 4.0);
@@ -5316,6 +6783,7 @@ mod tests {
     fn pending_transcript_accounts_only_unfinished_work_and_omits_empty_languages() {
         let partial = AsrUsage::default();
         let chunk = TranscriptionOutput {
+            segments: Vec::new(),
             text: "part".into(),
             language: Some(String::new()),
             duration_seconds: 1.5,
@@ -5327,10 +6795,11 @@ mod tests {
             compute_end_ms: None,
         };
         let pending = || PendingTranscript {
+            samples: 48_000,
             outputs: vec![chunk.clone(), chunk.clone()],
             partial: &partial,
         };
-        let complete = pending().finish(48_000);
+        let complete = pending().finish();
         assert_eq!(complete.language, None);
         assert_eq!(complete.text, "partpart");
         assert_eq!(partial.requests.load(Ordering::Relaxed), 0);
@@ -5428,6 +6897,13 @@ mod tests {
         let first = chunks.try_recv().unwrap();
         let last = chunks.try_recv().unwrap();
         assert_eq!(format!("{first}{last}"), long.text);
+        assert_eq!(long.segments.len(), 2);
+        assert_eq!(long.segments[0].text, first);
+        assert_eq!(long.segments[1].text, last);
+        assert_eq!(long.segments[0].start, 0.0);
+        assert_eq!(long.segments[0].end, (frames - tail) as f64 / 16_000.0);
+        assert_eq!(long.segments[1].start, long.segments[0].end);
+        assert_eq!(long.segments[1].end, long.duration_seconds);
         assert!(chunks.try_recv().is_err());
         assert_eq!(long.duration_seconds, frames as f64 / 16_000.0);
         assert_eq!((long.prompt_tokens, long.output_tokens), (80, 10));
@@ -6392,5 +7868,311 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn elastic_asr_arena_slices_conserve_exact_bytes_and_slack() {
+        let audio_spec = build_audio_spec(QWEN3_ASR_MAX_SAMPLES);
+        let dec_spec = build_decoder_spec(8192, true, 1e-6, 1e6);
+        let audio_ledger = expected_audio_ledger(&audio_spec, 256);
+        let dec_ledger = expected_decoder_ledger(&dec_spec);
+        let slab = 16usize << 20;
+
+        let slices = AsrElasticArenaSlices::compute(&audio_ledger, &dec_ledger, slab).unwrap();
+        assert_eq!(slices.audio_weights.start, 0);
+        assert_eq!(slices.audio_weights.end, slices.decoder_weights.start);
+        assert_eq!(slices.weights.start, 0);
+        assert_eq!(slices.weights.len() as u64, slices.active_weights_bytes);
+        assert_eq!(slices.active_kv_bytes, 896 << 20);
+        assert_eq!(
+            slices.active_weights_bytes
+                + slices.active_kv_bytes
+                + slices.active_workspace_bytes
+                + slices.slab_rounding_slack_bytes,
+            slices.slot_bytes as u64
+        );
+        assert_eq!(slices.slot_bytes % slab, 0);
+        assert_eq!(slices.slot_bytes, 156 * slab);
+    }
+
+    #[test]
+    fn elastic_asr_ops_mid_prefill_and_mid_decode_eviction_return_evicted_without_faulting() {
+        use crate::shared::elastic_vmm::{ElasticStageError, LaunchGate};
+        use std::cell::RefCell;
+
+        struct FakeAudio;
+        impl AsrAudioOps for FakeAudio {
+            type Encoded<'a> = usize;
+            fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<Self::Encoded<'_>, Qwen3AsrError> {
+                Ok(output_tokens_for_mel_frames(mel_frames_for_samples(pcm_16k.len())))
+            }
+            fn encoded_token_count<'a>(encoded: &Self::Encoded<'a>) -> usize
+            where
+                Self: 'a,
+            {
+                *encoded
+            }
+        }
+
+        fn trigger_async_evict(gate: &Arc<LaunchGate>) -> std::thread::JoinHandle<u64> {
+            let g = Arc::clone(gate);
+            let h = std::thread::spawn(move || {
+                g.close_and_drain(Duration::from_secs(1))
+                    .expect("eviction drain must complete once current guard drops")
+            });
+            while gate.phase() != crate::shared::elastic_vmm::GatePhase::Closing
+                && gate.phase() != crate::shared::elastic_vmm::GatePhase::Closed
+            {
+                std::thread::yield_now();
+            }
+            h
+        }
+
+        struct EvictingDecoder {
+            gate: Arc<LaunchGate>,
+            evict_on_chunk: Option<usize>,
+            evict_on_decode: Option<usize>,
+            chunks_seen: usize,
+            decodes_seen: usize,
+            evict_join: Option<std::thread::JoinHandle<u64>>,
+            tokens: Vec<u32>,
+        }
+        impl AsrDecoderOps<FakeAudio> for EvictingDecoder {
+            fn prefill(
+                &mut self,
+                _token_ids: &[u32],
+                _encoded: &usize,
+                _page_table: &[i32],
+                _logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, Qwen3AsrError> {
+                Ok(self.tokens[0])
+            }
+            fn prefill_chunk(
+                &mut self,
+                _token_ids: &[u32],
+                _start_pos: usize,
+                _encoded: &usize,
+                _audio_offset: usize,
+                _page_table: &[i32],
+                finalize: bool,
+                _logits_out: Option<&mut [f32]>,
+            ) -> Result<Option<u32>, Qwen3AsrError> {
+                let idx = self.chunks_seen;
+                self.chunks_seen += 1;
+                if self.evict_on_chunk == Some(idx) {
+                    self.evict_join = Some(trigger_async_evict(&self.gate));
+                }
+                Ok(finalize.then_some(self.tokens[0]))
+            }
+            fn decode_one(
+                &mut self,
+                _token_id: u32,
+                _pos: i32,
+                _page_table: &[i32],
+                _logits_out: Option<&mut [f32]>,
+            ) -> Result<u32, Qwen3AsrError> {
+                let idx = self.decodes_seen;
+                self.decodes_seen += 1;
+                if self.evict_on_decode == Some(idx) {
+                    self.evict_join = Some(trigger_async_evict(&self.gate));
+                }
+                Ok(*self.tokens.get(idx + 1).unwrap_or(&TOKEN_IM_END))
+            }
+        }
+
+        let tok = test_qwen2_tokenizer();
+        let cfg = Qwen3AsrCheckpointConfig {
+            rms_eps: 1e-6,
+            rope_theta: 1e6,
+            eos_token_ids: vec![TOKEN_ENDOFTEXT, TOKEN_IM_END],
+            tie_word_embeddings: true,
+        };
+        let page_table: Vec<i32> = (0..128).collect();
+        let mut logits = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+        let mut rng = 1u64;
+        let cancelled = AtomicBool::new(false);
+        // 30 s tone -> 390 audio tokens -> forces >= 2 256-token prefill chunks!
+        let pcm_30s: Vec<f32> = (0..(30 * ASR_SAMPLE_RATE as usize))
+            .map(|i| 0.25 * ((i as f32) * 0.05).sin())
+            .collect();
+
+        // Case 1: Eviction triggered after chunk 0 -> chunk 1 rejected cleanly as Evicted!
+        let gate1 = Arc::new(LaunchGate::new());
+        let gen1 = 1u64;
+        gate1.open_for_waking(gen1).unwrap();
+        gate1.promote_to_resident(gen1).unwrap();
+        let err1: RefCell<Option<ElasticStageError>> = RefCell::new(None);
+        let mut a1 = FakeAudio;
+        let mut d1 = EvictingDecoder {
+            gate: Arc::clone(&gate1),
+            evict_on_chunk: Some(0),
+            evict_on_decode: None,
+            chunks_seen: 0,
+            decodes_seen: 0,
+            evict_join: None,
+            tokens: vec![10, 11, TOKEN_IM_END],
+        };
+        let res1 = {
+            let mut ga = ElasticAsrAudioOps {
+                inner: &mut a1,
+                gate: &gate1,
+                pinned_gen: gen1,
+                last_err: &err1,
+                post_wait: None,
+            };
+            let mut gd = ElasticAsrDecoderOps {
+                inner: &mut d1,
+                gate: &gate1,
+                pinned_gen: gen1,
+                last_err: &err1,
+            };
+            run_single_transcription_pcm_with_prep(
+                &mut ga,
+                &mut gd,
+                &tok,
+                &cfg,
+                &page_table,
+                &mut logits,
+                &mut rng,
+                8192,
+                64,
+                None,
+                &pcm_30s,
+                Some("English"),
+                None,
+                0.0,
+                &cancelled,
+                || false,
+                false,
+                Duration::ZERO,
+            )
+        };
+        assert!(res1.is_err());
+        let evicted_gen1 = d1.evict_join.take().unwrap().join().unwrap();
+        assert!(evicted_gen1 > gen1);
+        let mapped1 = map_elastic_stage_err_to_asr_run(err1.into_inner().expect("elastic err"));
+        assert!(matches!(mapped1, AsrRunError::Evicted(_)), "{mapped1:?}");
+        let gw1 = asr_run_error_to_gateway(mapped1);
+        assert_eq!(gw1.status(), 503);
+        assert_eq!(gw1.code.as_deref(), Some("evicted_for_primary_kv"));
+        assert_eq!(gw1.retry_after.as_ref().and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(d1.chunks_seen, 1, "chunk 1 must never execute after eviction");
+
+        // Case 2: Eviction mid-decode -> next decode_one rejected cleanly as Evicted!
+        let gate2 = Arc::new(LaunchGate::new());
+        let gen2 = 1u64;
+        gate2.open_for_waking(gen2).unwrap();
+        gate2.promote_to_resident(gen2).unwrap();
+        let err2: RefCell<Option<ElasticStageError>> = RefCell::new(None);
+        let mut a2 = FakeAudio;
+        let mut d2 = EvictingDecoder {
+            gate: Arc::clone(&gate2),
+            evict_on_chunk: None,
+            evict_on_decode: Some(0),
+            chunks_seen: 0,
+            decodes_seen: 0,
+            evict_join: None,
+            tokens: vec![10, 11, 12, TOKEN_IM_END],
+        };
+        let pcm_1s: Vec<f32> = (0..(ASR_SAMPLE_RATE as usize))
+            .map(|i| 0.25 * ((i as f32) * 0.05).sin())
+            .collect();
+        let res2 = {
+            let mut ga = ElasticAsrAudioOps {
+                inner: &mut a2,
+                gate: &gate2,
+                pinned_gen: gen2,
+                last_err: &err2,
+                post_wait: None,
+            };
+            let mut gd = ElasticAsrDecoderOps {
+                inner: &mut d2,
+                gate: &gate2,
+                pinned_gen: gen2,
+                last_err: &err2,
+            };
+            run_single_transcription_pcm_with_prep(
+                &mut ga,
+                &mut gd,
+                &tok,
+                &cfg,
+                &page_table,
+                &mut logits,
+                &mut rng,
+                8192,
+                64,
+                None,
+                &pcm_1s,
+                Some("English"),
+                None,
+                0.0,
+                &cancelled,
+                || false,
+                false,
+                Duration::ZERO,
+            )
+        };
+        assert!(res2.is_err());
+        let evicted_gen2 = d2.evict_join.take().unwrap().join().unwrap();
+        assert!(evicted_gen2 > gen2);
+        let mapped2 = map_elastic_stage_err_to_asr_run(err2.into_inner().expect("elastic err"));
+        assert!(matches!(mapped2, AsrRunError::Evicted(_)), "{mapped2:?}");
+        assert_eq!(d2.decodes_seen, 1, "decode step 1 must never execute after eviction");
+
+        // Case 3: Reload on next generation succeeds cleanly!
+        let gen3 = evicted_gen2 + 1;
+        gate2.open_for_waking(gen3).unwrap();
+        gate2.promote_to_resident(gen3).unwrap();
+        let err3: RefCell<Option<ElasticStageError>> = RefCell::new(None);
+        d2.evict_on_decode = None;
+        d2.decodes_seen = 0;
+        let res3 = {
+            let mut ga = ElasticAsrAudioOps {
+                inner: &mut a2,
+                gate: &gate2,
+                pinned_gen: gen3,
+                last_err: &err3,
+                post_wait: None,
+            };
+            let mut gd = ElasticAsrDecoderOps {
+                inner: &mut d2,
+                gate: &gate2,
+                pinned_gen: gen3,
+                last_err: &err3,
+            };
+            run_single_transcription_pcm_with_prep(
+                &mut ga,
+                &mut gd,
+                &tok,
+                &cfg,
+                &page_table,
+                &mut logits,
+                &mut rng,
+                8192,
+                64,
+                None,
+                &pcm_1s,
+                Some("English"),
+                None,
+                0.0,
+                &cancelled,
+                || false,
+                false,
+                Duration::ZERO,
+            )
+        };
+        assert!(res3.is_ok(), "reloaded generation must succeed: {res3:?}");
+        assert!(err3.into_inner().is_none());
+
+        // Case 4: BusyTimeout maps to 503 sidecar_busy + Retry-After: 1.
+        let busy_gw = asr_run_error_to_gateway(map_elastic_stage_err_to_asr_run(
+            ElasticStageError::BusyTimeout("asr stage timeout (500 ms)".into()),
+        ));
+        assert_eq!(busy_gw.status(), 503);
+        assert_eq!(busy_gw.code.as_deref(), Some("sidecar_busy"));
+        assert_eq!(
+            busy_gw.retry_after.as_ref().and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

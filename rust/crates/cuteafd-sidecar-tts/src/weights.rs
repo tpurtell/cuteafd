@@ -495,6 +495,62 @@ pub fn upload_weights(tts: &mut NativeTts, plan: &Qwen3TtsWeightPlan) -> Result<
     Ok(())
 }
 
+/// Stream every planned native tensor from disk directly into a pre-zeroed host
+/// buffer slice (e.g. `PinnedHostWeightMirror::bytes_mut()` tagged
+/// `"sidecar/tts/host-weights"`), preserving exact 256 B arena offsets with zero
+/// extra 2.16 GiB heap staging copy.
+pub fn pack_weights_into_slice(plan: &Qwen3TtsWeightPlan, dst: &mut [u8]) -> Result<()> {
+    let expected = usize::try_from(plan.spec.weight_bytes)
+        .context("Qwen3-TTS weight_bytes exceeds usize")?;
+    ensure!(
+        dst.len() == expected,
+        "Qwen3-TTS host mirror slice len {} != planned weight_bytes {expected}",
+        dst.len()
+    );
+    let mut open_path: Option<PathBuf> = None;
+    let mut file: Option<File> = None;
+
+    for entry in &plan.uploads {
+        if open_path.as_ref() != Some(&entry.file) {
+            file = Some(
+                File::open(&entry.file)
+                    .with_context(|| format!("opening {}", entry.file.display()))?,
+            );
+            open_path = Some(entry.file.clone());
+        }
+        let f = file.as_mut().expect("opened file");
+        f.seek(SeekFrom::Start(entry.file_data_offset))
+            .with_context(|| {
+                format!(
+                    "seeking {} for {}",
+                    entry.file.display(),
+                    entry.tensor_name
+                )
+            })?;
+        let start = usize::try_from(entry.arena_offset)
+            .context("Qwen3-TTS tensor arena_offset overflow")?;
+        let len = usize::try_from(entry.byte_len)
+            .context("Qwen3-TTS tensor byte_len overflow")?;
+        let end = start
+            .checked_add(len)
+            .context("Qwen3-TTS tensor arena end overflow")?;
+        ensure!(
+            end <= dst.len(),
+            "Qwen3-TTS tensor {} range [{start}, {end}) exceeds host mirror len {}",
+            entry.tensor_name,
+            dst.len()
+        );
+        f.read_exact(&mut dst[start..end]).with_context(|| {
+            format!(
+                "reading tensor {} from {}",
+                entry.tensor_name,
+                entry.file.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

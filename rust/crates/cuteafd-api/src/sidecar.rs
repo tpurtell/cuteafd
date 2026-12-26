@@ -260,8 +260,9 @@ impl SidecarEntry {
                 "max_tokens": max_new_tokens,
                 "capabilities": {
                     "audio_transcription": true,
-                    "streaming_transcription": false,
-                    "timestamps": false,
+                    "streaming_transcription": true,
+                    "timestamps": true,
+                    "timestamp_granularities": ["segment"],
                     "max_audio_seconds": cuteafd_loader_io::media::audio::ASR_MAX_UPLOAD_SECONDS
                 },
                 "lifecycle": "active",
@@ -2829,6 +2830,10 @@ mod tests {
                 }
                 let lang = req.language.clone().unwrap_or_else(|| "English".into());
                 Ok(audio_transcriptions::TranscriptionOutput {
+                    segments: vec![audio_transcriptions::TranscriptionSegment {
+                        start: 0.0, end: 1.5,
+                        text: format!("transcribed:{lang}:{}", req.prompt.as_deref().unwrap_or_default()),
+                    }],
                     text: format!("transcribed:{lang}:{}", req.prompt.unwrap_or_default()),
                     language: Some(lang),
                     duration_seconds: 1.5,
@@ -3047,6 +3052,48 @@ mod tests {
             }
             assert_eq!(json_body(resp).await, expected);
         }
+        let response = app.clone().oneshot(post_multipart(
+            "/v1/audio/transcriptions",
+            "B1",
+            &[
+                ("model", None, None, b"qwen3-asr"),
+                ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ("timestamp_granularities[]", None, None, b"segment"),
+                ("response_format", None, None, b"verbose_json"),
+            ],
+        )).await.unwrap();
+        assert_eq!(json_body(response).await["segments"], json!([
+            {"id": 0, "start": 0.0, "end": 1.5, "text": "transcribed:English:"}
+        ]));
+        asr_truncate.store(true, Ordering::SeqCst);
+        for (format, mime, expected) in [
+            ("srt", "application/x-subrip; charset=utf-8",
+             "1\n00:00:00,000 --> 00:00:01,500\ntranscribed:English:R&D a < b  -->\n\n"),
+            ("vtt", "text/vtt; charset=utf-8",
+             "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\ntranscribed:English:R&amp;D a &lt; b  --&gt;\n\n"),
+        ] {
+            for stream in [true, false] {
+                let response = app.clone().oneshot(post_multipart(
+                    "/v1/audio/transcriptions",
+                    "B1",
+                    &[
+                        ("model", None, None, b"qwen3-asr"),
+                        ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                        ("response_format", None, None, format.as_bytes()),
+                        ("prompt", None, None, b"R&D a < b\n\n-->"),
+                        ("stream", None, None, if stream { b"true" } else { b"false" }),
+                    ],
+                )).await.unwrap();
+                if stream {
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    continue;
+                }
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+                assert_eq!(response.headers()["x-cuteafd-truncated"], "true");
+                assert_eq!(to_bytes(response.into_body(), 8192).await.unwrap(), expected);
+            }
+        }
         // A backend without partial results must emit just the authoritative final.
         for fail in [false, true] {
             asr_truncate.store(true, Ordering::SeqCst);
@@ -3182,6 +3229,7 @@ mod tests {
                     started.notify_one();
                     release.notified().await;
                     Ok(audio_transcriptions::TranscriptionOutput {
+                        segments: Vec::new(),
                         text: "ok".into(),
                         language: Some("English".into()),
                         duration_seconds: 1.0,
@@ -3542,8 +3590,8 @@ mod tests {
         // 3. Strict 400 validation across unsupported formats, speed, empty, >4096, instructions, sse.
         for bad in [
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "wma"}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 0.24}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 4.01}),
             json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "x".repeat(4097), "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "instructions": "whisper"}),
@@ -4879,6 +4927,7 @@ mod tests {
                     )
                     .map_err(|e| GatewayError::invalid(e.to_string()))?;
                     Ok(audio_transcriptions::TranscriptionOutput {
+                        segments: Vec::new(),
                         text: format!(
                             "samples={}:lang={}:prompt={}",
                             pcm_16k.len(),
@@ -5256,6 +5305,7 @@ mod tests {
                     )
                     .map_err(|e| GatewayError::invalid(e.to_string()))?;
                     Ok(audio_transcriptions::TranscriptionOutput {
+                        segments: Vec::new(),
                         text: format!(
                             "heard {} samples ({})",
                             pcm_16k.len(),

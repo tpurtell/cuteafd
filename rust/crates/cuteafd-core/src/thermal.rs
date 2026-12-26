@@ -139,24 +139,97 @@ pub fn push(t: f64, source: Source, readings: &[Reading]) {
     }
 }
 
+/// Append readings aligned by slot with [`install`], skipping `None` slots for absent GPUs
+/// so missing devices neither shift later GPUs' slots nor record bogus empty samples.
+pub fn push_slots(t: f64, source: Source, readings: &[Option<Reading>]) {
+    let Ok(mut state) = state().lock() else { return };
+    state.push_slots(t, source, readings);
+}
+
+/// Whether a governor note comes from a read-only monitor daemon (`gpu-powerd-monitor`)
+/// or explicitly reports inactive power capping.
+fn is_monitor_note(note: &Value) -> bool {
+    note["mode"].as_str() == Some("monitor") || note["cap_active"].as_bool() == Some(false)
+}
+
+impl State {
+    fn push_slots(&mut self, t: f64, source: Source, readings: &[Option<Reading>]) {
+        for (gpu, reading) in self.gpus.iter_mut().zip(readings) {
+            let Some(reading) = reading else { continue };
+            if gpu.samples.len() == KEEP { gpu.samples.pop_front(); }
+            gpu.samples.push_back(Sample { t, reading: *reading, source });
+            if reading.tlimit_margin_c.is_some() { gpu.slow = *reading; }
+        }
+    }
+    fn set_note(&mut self, t: f64, note: Option<Value>) {
+        if let Some(entries) = note.as_ref().filter(|n| !is_monitor_note(n)).and_then(|n| n["gpus"].as_array()) {
+            for (position, gpu) in self.gpus.iter_mut().enumerate() {
+                let entry = entries.iter().find(|e| e["index"].as_u64() == Some(u64::from(gpu.info.index)))
+                    .or_else(|| entries.get(position));
+                if let Some(bound) = entry.and_then(|e| e["plan"]["bound"].as_str()) {
+                    if gpu.bounds.len() == KEEP { gpu.bounds.pop_front(); }
+                    gpu.bounds.push_back((t, bound.to_string()));
+                }
+            }
+        }
+        self.note = note;
+    }
+
+    fn current(&self, queried_s: f64) -> Value {
+        if self.gpus.is_empty() { return Value::Null; }
+        let gpus: Vec<Value> = self.gpus.iter().map(|gpu| {
+            let sample = gpu.samples.back();
+            let last = sample.map(|s| s.reading).unwrap_or_default();
+            json!({
+                "index": gpu.info.index, "uuid": gpu.info.uuid, "pci_bus_id": gpu.info.pci_bus_id, "name": gpu.info.name,
+                "sampled_s": sample.map(|s| s.t), "source": sample.map(|s| s.source.name()),
+                "temperature_c": last.temperature_c,
+                "tlimit_margin_c": gpu.slow.tlimit_margin_c,
+                "mem_clock_mhz": last.mem_clock_mhz, "fan_pct": last.fan_pct,
+                "power_w": watts(last.power_mw), "power_limit_w": watts(last.power_limit_mw),
+                "sm_clock_mhz": last.sm_clock_mhz, "utilization_pct": last.utilization_pct,
+                "throttling": last.reasons.map(active_reasons),
+                "slowdown_tlimit_c": gpu.info.slowdown_tlimit_c, "shutdown_tlimit_c": gpu.info.shutdown_tlimit_c,
+            })
+        }).collect();
+        let mut value = json!({"queried_s": queried_s, "gpus": gpus});
+        if let Some(note) = &self.note {
+            value["governor"] = note.clone();
+            if is_monitor_note(note) {
+                value["governor_mode"] = json!("monitor");
+                value["governor_name"] = json!("gpu-powerd-monitor");
+            }
+        }
+        value
+    }
+
+    fn window(&self, from: f64, to: f64) -> Value {
+        if self.gpus.is_empty() { return Value::Null; }
+        let gpus: Vec<Value> = self.gpus.iter().map(|gpu| summarize_gpu(gpu, from, to)).collect();
+        let mut value = json!({"from_s": round3(Some(from)), "to_s": round3(Some(to)),
+            "seconds": round3(Some((to - from).max(0.0))), "gpus": gpus});
+        if let Some(note) = &self.note {
+            value["governor"] = note.clone();
+            value["source"] = json!(self.gpus.iter().find_map(|g| g.samples.back()).map(|s| s.source.name()));
+            if is_monitor_note(note) {
+                value["governor_mode"] = json!("monitor");
+                value["governor_name"] = json!("gpu-powerd-monitor");
+            } else {
+                value["governor_name"] = json!("gpu-powerd");
+                value["governor_budget_w"] = note["budget_w"].clone();
+            }
+        }
+        value
+    }
+}
+
 /// Attach a note (e.g. the host power governor's current limit and reason) to every report.
 ///
 /// Also records each GPU's `plan.bound` from the note (`gpus[]`, matched by `index`, else by
 /// position) so a window can report the dominant bound.
 pub fn set_note(note: Option<Value>) {
     let Ok(mut state) = state().lock() else { return };
-    let t = now_s();
-    if let Some(entries) = note.as_ref().and_then(|n| n["gpus"].as_array()) {
-        for (position, gpu) in state.gpus.iter_mut().enumerate() {
-            let entry = entries.iter().find(|e| e["index"].as_u64() == Some(u64::from(gpu.info.index)))
-                .or_else(|| entries.get(position));
-            if let Some(bound) = entry.and_then(|e| e["plan"]["bound"].as_str()) {
-                if gpu.bounds.len() == KEEP { gpu.bounds.pop_front(); }
-                gpu.bounds.push_back((t, bound.to_string()));
-            }
-        }
-    }
-    state.note = note;
+    state.set_note(now_s(), note);
 }
 
 /// Mean of `(t, value)` points weighted by the time each value held (until the next point,
@@ -193,25 +266,7 @@ fn active_reasons(bits: u64) -> Vec<&'static str> {
 /// with it. A repeated reading keeps `sampled_s` while `queried_s` moves.
 pub fn current() -> Value {
     let Ok(state) = state().lock() else { return Value::Null };
-    if state.gpus.is_empty() { return Value::Null; }
-    let gpus: Vec<Value> = state.gpus.iter().map(|gpu| {
-        let sample = gpu.samples.back();
-        let last = sample.map(|s| s.reading).unwrap_or_default();
-        json!({
-            "index": gpu.info.index, "uuid": gpu.info.uuid, "pci_bus_id": gpu.info.pci_bus_id, "name": gpu.info.name,
-            "sampled_s": sample.map(|s| s.t), "source": sample.map(|s| s.source.name()),
-            "temperature_c": last.temperature_c,
-            "tlimit_margin_c": gpu.slow.tlimit_margin_c,
-            "mem_clock_mhz": last.mem_clock_mhz, "fan_pct": last.fan_pct,
-            "power_w": watts(last.power_mw), "power_limit_w": watts(last.power_limit_mw),
-            "sm_clock_mhz": last.sm_clock_mhz, "utilization_pct": last.utilization_pct,
-            "throttling": last.reasons.map(active_reasons),
-            "slowdown_tlimit_c": gpu.info.slowdown_tlimit_c, "shutdown_tlimit_c": gpu.info.shutdown_tlimit_c,
-        })
-    }).collect();
-    let mut value = json!({"queried_s": now_s(), "gpus": gpus});
-    if let Some(note) = &state.note { value["governor"] = note.clone(); }
-    value
+    state.current(now_s())
 }
 
 #[derive(Default)]
@@ -381,17 +436,7 @@ fn summarize_gpu(gpu: &Gpu, from: f64, to: f64) -> Value {
 /// Summary of every GPU over `[from, to]` on the [`now_s`] clock; `Value::Null` without a sampler.
 pub fn window(from: f64, to: f64) -> Value {
     let Ok(state) = state().lock() else { return Value::Null };
-    if state.gpus.is_empty() { return Value::Null; }
-    let gpus: Vec<Value> = state.gpus.iter().map(|gpu| summarize_gpu(gpu, from, to)).collect();
-    let mut value = json!({"from_s": round3(Some(from)), "to_s": round3(Some(to)),
-        "seconds": round3(Some((to - from).max(0.0))), "gpus": gpus});
-    if let Some(note) = &state.note {
-        value["governor"] = note.clone();
-        value["governor_name"] = json!("gpu-powerd");
-        value["source"] = json!(state.gpus.iter().find_map(|g| g.samples.back()).map(|s| s.source.name()));
-        value["governor_budget_w"] = note["budget_w"].clone();
-    }
-    value
+    state.window(from, to)
 }
 
 /// One line per GPU for a log or summary table.
@@ -601,7 +646,177 @@ mod tests {
     /// `install`/`push` share process state; one test keeps the cases from racing.
     struct Reset;
     impl Drop for Reset {
-        fn drop(&mut self) { install(Vec::new()); }
+        fn drop(&mut self) {
+            install(Vec::new());
+            set_note(None);
+        }
+    }
+
+    fn state_with_stream_sample() -> State {
+        State {
+            gpus: vec![Gpu {
+                info: GpuInfo { index: 0, uuid: "GPU-gb10".into(), name: "NVIDIA GB10".into(), ..GpuInfo::default() },
+                samples: VecDeque::from([Sample {
+                    t: 1.0,
+                    reading: Reading {
+                        temperature_c: Some(50),
+                        tlimit_margin_c: Some(46),
+                        power_mw: Some(5_050),
+                        sm_clock_mhz: Some(208),
+                        utilization_pct: Some(0),
+                        reasons: Some(0),
+                        ..Reading::default()
+                    },
+                    source: Source::GpuPowerd,
+                }]),
+                slow: Reading { tlimit_margin_c: Some(46), ..Reading::default() },
+                bounds: VecDeque::new(),
+            }],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn monitor_mode_note_emits_monitor_governor_without_implying_power_cap() {
+        let mut s = state_with_stream_sample();
+        // Exact #1366 gpu-powerd-monitor wire payload shape.
+        s.set_note(1.0, Some(json!({
+            "version": 1,
+            "running": true,
+            "mode": "monitor",
+            "reason": "monitor",
+            "cap_active": false,
+            "budget_w": null,
+            "gpus": [{"index": 0, "cap_active": false, "limit_w": null, "plan": null}]
+        })));
+        let w = s.window(0.0, 2.0);
+        assert_eq!(w["governor_mode"], "monitor");
+        assert_eq!(w["governor_name"], "gpu-powerd-monitor");
+        assert_eq!(w["source"], "gpu-powerd");
+        assert!(w.get("governor_budget_w").is_none());
+        assert!(w["gpus"][0]["governor_bound"].is_null());
+        let c = s.current(2.0);
+        assert_eq!(c["governor_mode"], "monitor");
+        assert_eq!(c["governor_name"], "gpu-powerd-monitor");
+
+        // `mode: "monitor"` alone also classifies as monitor-only.
+        let mut mode_only = state_with_stream_sample();
+        mode_only.set_note(1.0, Some(json!({"mode": "monitor"})));
+        let w = mode_only.window(0.0, 2.0);
+        assert_eq!(w["governor_mode"], "monitor");
+        assert_eq!(w["governor_name"], "gpu-powerd-monitor");
+        assert!(w.get("governor_budget_w").is_none());
+
+        // `cap_active: false` alone suppresses active power-capping fields even if budget/bound appear.
+        let mut cap_false = state_with_stream_sample();
+        cap_false.set_note(1.0, Some(json!({
+            "cap_active": false,
+            "budget_w": 900.0,
+            "gpus": [{"index": 0, "plan": {"bound": "budget"}}]
+        })));
+        let w = cap_false.window(0.0, 2.0);
+        assert_eq!(w["governor_mode"], "monitor");
+        assert_eq!(w["governor_name"], "gpu-powerd-monitor");
+        assert!(w.get("governor_budget_w").is_none());
+        assert!(w["gpus"][0]["governor_bound"].is_null());
+    }
+
+    #[test]
+    fn legacy_control_mode_note_preserves_gpu_powerd_output() {
+        let mut s = state_with_stream_sample();
+        s.set_note(1.0, Some(json!({
+            "version": 1,
+            "running": true,
+            "budget_w": 900.0,
+            "reason": "at max",
+            "gpus": [{"index": 0, "limit_w": 450, "plan": {"bound": "budget"}}]
+        })));
+        let w = s.window(0.0, 2.0);
+        assert_eq!(w["governor_name"], "gpu-powerd");
+        assert!(w.get("governor_mode").is_none());
+        assert_eq!(w["governor_budget_w"], 900.0);
+        assert_eq!(w["source"], "gpu-powerd");
+        assert_eq!(w["gpus"][0]["governor_bound"], "budget");
+        let c = s.current(2.0);
+        assert!(c.get("governor_mode").is_none());
+        assert!(c.get("governor_name").is_none());
+        assert_eq!(c["governor"]["budget_w"], 900.0);
+    }
+
+    #[test]
+    fn active_control_mode_note_preserves_gpu_powerd_output() {
+        for note in [
+            json!({
+                "version": 1,
+                "running": true,
+                "cap_active": true,
+                "budget_w": 850.0,
+                "gpus": [{"index": 0, "limit_w": 425, "plan": {"bound": "model"}}]
+            }),
+            json!({
+                "version": 1,
+                "running": true,
+                "mode": "control",
+                "cap_active": true,
+                "budget_w": 850.0,
+                "gpus": [{"index": 0, "limit_w": 425, "plan": {"bound": "model"}}]
+            }),
+        ] {
+            let mut s = state_with_stream_sample();
+            s.set_note(1.0, Some(note));
+            let w = s.window(0.0, 2.0);
+            assert_eq!(w["governor_name"], "gpu-powerd");
+            assert!(w.get("governor_mode").is_none());
+            assert_eq!(w["governor_budget_w"], 850.0);
+            assert_eq!(w["gpus"][0]["governor_bound"], "model");
+            let c = s.current(2.0);
+            assert!(c.get("governor_mode").is_none());
+            assert!(c.get("governor_name").is_none());
+        }
+    }
+
+    #[test]
+    fn push_slots_preserves_uuid_slots_and_skips_absent_devices() {
+        let mut s = State {
+            gpus: vec![
+                Gpu { info: GpuInfo { index: 0, uuid: "GPU-A".into(), name: "A".into(), ..GpuInfo::default() },
+                    samples: VecDeque::new(), slow: Reading::default(), bounds: VecDeque::new() },
+                Gpu { info: GpuInfo { index: 1, uuid: "GPU-B".into(), name: "B".into(), ..GpuInfo::default() },
+                    samples: VecDeque::new(), slow: Reading::default(), bounds: VecDeque::new() },
+            ],
+            note: None,
+        };
+
+        // Missing slot 0 (GPU-A), present slot 1 (GPU-B): must never shift B into A or record a blank sample for A.
+        s.push_slots(1.0, Source::Nvml, &[None, Some(fast(68, 2100, 80, 250, 0))]);
+        let c = s.current(2.0);
+        assert!(c["gpus"][0]["sampled_s"].is_null());
+        assert!(c["gpus"][0]["source"].is_null());
+        assert!(c["gpus"][0]["temperature_c"].is_null());
+        assert_eq!(c["gpus"][1]["sampled_s"].as_f64(), Some(1.0));
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 68);
+        let w = s.window(0.0, 2.0);
+        assert_eq!(w["gpus"][0]["samples"], 0);
+        assert_eq!(w["gpus"][0]["interval"]["covered_s"], 0.0);
+        assert_eq!(w["gpus"][1]["samples"], 1);
+        assert_eq!(w["gpus"][1]["temperature_c"]["max"], 68.0);
+
+        // Both present, then slot 0 absent again: slot 0 keeps its last real reading and timestamp untouched.
+        s.push_slots(2.0, Source::GpuPowerd, &[Some(fast(70, 2400, 90, 300, 0)), Some(fast(65, 2200, 85, 260, 0))]);
+        s.push_slots(3.0, Source::Nvml, &[None, Some(fast(69, 2000, 75, 240, 0))]);
+        let c = s.current(4.0);
+        assert_eq!(c["gpus"][0]["sampled_s"].as_f64(), Some(2.0));
+        assert_eq!(c["gpus"][0]["source"], "gpu-powerd");
+        assert_eq!(c["gpus"][0]["temperature_c"], 70);
+        assert_eq!(c["gpus"][1]["sampled_s"].as_f64(), Some(3.0));
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 69);
+        let w = s.window(0.0, 4.0);
+        assert_eq!(w["gpus"][0]["samples"], 1);
+        assert_eq!(w["gpus"][0]["temperature_c"]["max"], 70.0);
+        assert_eq!(w["gpus"][1]["samples"], 3);
+        assert_eq!(w["gpus"][1]["temperature_c"]["max"], 69.0);
     }
 
     #[test]

@@ -12,7 +12,6 @@ use tokio::{
 // requesting synthesis so a stalled queue cannot monopolize these slots.
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(600);
 static SLOTS: Semaphore = Semaphore::const_new(4);
-const MAX_SAMPLES: usize = 600 * SPEECH_SAMPLE_RATE as usize;
 const MAX_BYTES: usize = 32 << 20;
 const MAX_DIAGNOSTIC: usize = 4096;
 
@@ -39,14 +38,18 @@ pub(super) async fn synthesize(
     backend: &dyn SpeechBackend,
     request: ValidatedSpeechRequest,
     codec: Compression,
+    speed: f64,
     usage: &mut StreamUsageGuard,
 ) -> Result<Vec<u8>, SpeechError> {
     let _permit = SLOTS
         .try_acquire()
         .map_err(|_| SpeechError::Unavailable("speech encoders busy".into()))?;
-    let pcm = tokio::time::timeout(SYNTHESIS_TIMEOUT, collect_pcm(backend, request, usage))
-        .await
-        .map_err(|_| SpeechError::Unavailable("speech synthesis timed out".into()))??;
+    let pcm = tokio::time::timeout(
+        SYNTHESIS_TIMEOUT,
+        collect_pcm(backend, request, speed, usage),
+    )
+    .await
+    .map_err(|_| SpeechError::Unavailable("speech synthesis timed out".into()))??;
     tokio::time::timeout(Duration::from_secs(30), encode(codec, &pcm))
         .await
         .map_err(|_| SpeechError::Unavailable("speech encoding timed out".into()))?
@@ -54,31 +57,6 @@ pub(super) async fn synthesize(
             tracing::warn!(?codec, %error, "speech encoder failed");
             SpeechError::Unavailable("speech encoding failed; check FFmpeg codec support".into())
         })
-}
-
-async fn collect_pcm(
-    backend: &dyn SpeechBackend,
-    request: ValidatedSpeechRequest,
-    usage: &mut StreamUsageGuard,
-) -> Result<Vec<i16>, SpeechError> {
-    let mut rx = backend.synthesize_stream(request).await?;
-    let mut pcm = Vec::new();
-    while let Some(chunk) = rx.recv().await {
-        let chunk = chunk?;
-        usage.record_chunk(&chunk);
-        let chunk = chunk.check_native_rate()?;
-        if chunk.pcm_i16.len() > MAX_SAMPLES - pcm.len() {
-            return Err(SpeechError::BadRequest {
-                param: "input",
-                message: "compressed speech exceeds 10 minutes".into(),
-            });
-        }
-        pcm.extend(chunk.pcm_i16);
-    }
-    if pcm.is_empty() {
-        return Err(SpeechError::Internal("empty speech output".into()));
-    }
-    Ok(pcm)
 }
 
 async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>> {
@@ -210,12 +188,21 @@ mod tests {
     }
 
     async fn request(backend: Arc<dyn SpeechBackend>, format: &str) -> Response {
+        request_at_speed(backend, format, 1.0).await
+    }
+
+    async fn request_at_speed(
+        backend: Arc<dyn SpeechBackend>,
+        format: &str,
+        speed: f64,
+    ) -> Response {
         let state = SpeechState {
             model_id: "tts".into(),
             backend,
             health: HealthWitness(Arc::new(|| None)),
         };
-        let body = json!({"model":"tts", "input":"Hello.", "response_format":format});
+        let body =
+            json!({"model":"tts", "input":"Hello.", "response_format":format, "speed":speed});
         handle_speech(
             State(state),
             HeaderMap::new(),
@@ -225,8 +212,37 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn tempo_changes_encoder_input_without_changing_usage() {
+        struct Audio;
+        impl SpeechBackend for Audio {
+            fn synthesize(&self, _: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(async {
+                    Ok(SpeechOutput {
+                        pcm_i16: (0..2400).collect(),
+                        sample_rate: SPEECH_SAMPLE_RATE,
+                        text_tokens: 3,
+                        codec_frames: 2,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+        }
+        let request = validate_speech_request(
+            serde_json::from_value(json!({
+                "model": "tts", "input": "Hello.", "response_format": "flac", "speed": 0.5
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut usage = StreamUsageGuard::new(None);
+        let pcm = collect_pcm(&Audio, request, 0.5, &mut usage).await.unwrap();
+        assert_eq!(pcm.len(), 4800);
+        assert_eq!((usage.text_tokens, usage.codec_frames), (3, 2));
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn disconnect_releases_encoder_slot_and_closes_producer() {
+    async fn disconnect_and_capacity_errors_release_slots_and_close_producers() {
         struct Pending(std::sync::Mutex<Option<SpeechChunkReceiver>>);
         impl SpeechBackend for Pending {
             fn synthesize(&self, _: ValidatedSpeechRequest) -> SpeechFuture {
@@ -237,6 +253,37 @@ mod tests {
                 Box::pin(async move { Ok(rx) })
             }
         }
+        // Keep the producer open. Both buffered formats must reject on the
+        // first excess chunk without waiting for EOF or starting an encoder.
+        for format in ["wav", "flac"] {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let backend = Arc::new(Pending(std::sync::Mutex::new(Some(rx))));
+            for len in [MAX_BUFFERED_SAMPLES / 4, 1] {
+                tx.try_send(Ok(SpeechChunk {
+                    pcm_i16: vec![1; len],
+                    sample_rate: SPEECH_SAMPLE_RATE,
+                    text_tokens: 1,
+                    codec_frames: 1,
+                    hit_max_frames: false,
+                }))
+                .unwrap();
+            }
+            let response = tokio::time::timeout(
+                Duration::from_secs(1),
+                request_at_speed(backend, format, 0.25),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error"]["code"], "sidecar_unavailable");
+            assert_ne!(error["error"]["param"], "speed");
+            assert!(tx.is_closed());
+        }
+
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let backend = Arc::new(Pending(std::sync::Mutex::new(Some(rx))));
         let mut pending = Box::pin(request(backend.clone(), "flac"));

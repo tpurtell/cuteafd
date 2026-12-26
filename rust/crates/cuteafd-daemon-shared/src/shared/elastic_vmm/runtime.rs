@@ -14,7 +14,7 @@ use crate::shared::prefix::budget::SidecarHostMirror;
 use cuteafd_engine::elastic::LaunchGate;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -370,6 +370,10 @@ pub struct ElasticSidecarBinding {
     pub config: ElasticVmmConfig,
     pub active_requests: Arc<AtomicUsize>,
     pub activity_seq: Arc<AtomicU64>,
+    /// Per-slot admission mutex serializing worker request entry (`active_requests` 0 -> 1)
+    /// against coordinator idle-victim selection + `LaunchGate::close_and_drain` so an
+    /// equal-priority wake or idle eviction can never cancel a racing newly-entered request.
+    pub admission_lock: Arc<Mutex<()>>,
     pub stream_registry: SidecarStreamRegistry,
 }
 
@@ -393,6 +397,10 @@ pub struct ElasticSidecarPlan {
     pub device: i32,
     pub spec: SidecarSlotSpec,
     pub host_mirror: SidecarHostMirror,
+    /// True when this elastic sidecar pre-warmed cuBLAS (and any cuFFT modules) on its
+    /// worker thread BEFORE primary baseline sampling, so `sampled baseline` already captures
+    /// the process-wide `CUDA_MODULE_LOADING=EAGER` cuBLAS module residency.
+    pub pre_primary_cublas_initialized: bool,
     pub spawn: Box<dyn FnOnce(ElasticSidecarBinding) -> anyhow::Result<ElasticSidecarHandle> + Send>,
 }
 
@@ -400,6 +408,7 @@ static PENDING_PLANS: OnceLock<Mutex<Vec<ElasticSidecarPlan>>> = OnceLock::new()
 static REGISTERED_MIRRORS: OnceLock<Mutex<Vec<SidecarHostMirror>>> = OnceLock::new();
 static REGISTERED_LARGEST_SLOT_BYTES: OnceLock<Mutex<u64>> = OnceLock::new();
 static REGISTERED_STATIC_RESERVE_BYTES: OnceLock<Mutex<u64>> = OnceLock::new();
+static REGISTERED_PRE_PRIMARY_CUBLAS_DEVICES: OnceLock<Mutex<BTreeSet<i32>>> = OnceLock::new();
 static ELASTIC_STATS: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 
 /// RAII guard clearing process-registered elastic sidecar plans & stats on drop.
@@ -419,6 +428,9 @@ impl Drop for ElasticSidecarPlanGuard {
         if let Some(cell) = REGISTERED_STATIC_RESERVE_BYTES.get() {
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         }
+        if let Some(cell) = REGISTERED_PRE_PRIMARY_CUBLAS_DEVICES.get() {
+            cell.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         publish_elastic_vmm_stats(None);
     }
 }
@@ -435,6 +447,11 @@ pub fn install_elastic_sidecar_plans(plans: Vec<ElasticSidecarPlan>) -> ElasticS
         .iter()
         .map(|p| p.spec.static_graph_and_const_bytes)
         .fold(0u64, u64::saturating_add);
+    let pre_primary_cublas_devices: BTreeSet<i32> = plans
+        .iter()
+        .filter(|p| p.pre_primary_cublas_initialized)
+        .map(|p| p.device)
+        .collect();
     *REGISTERED_MIRRORS
         .get_or_init(Default::default)
         .lock()
@@ -447,11 +464,24 @@ pub fn install_elastic_sidecar_plans(plans: Vec<ElasticSidecarPlan>) -> ElasticS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = static_reserve;
+    *REGISTERED_PRE_PRIMARY_CUBLAS_DEVICES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = pre_primary_cublas_devices;
     *PENDING_PLANS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = plans;
     ElasticSidecarPlanGuard
+}
+
+/// True when at least one registered elastic sidecar already initialized cuBLAS on `device_id`
+/// BEFORE primary baseline sampling (so `sampled baseline` already captures SM120 EAGER cuBLAS
+/// module residency and primary does not need a duplicate `EAGER_BLAS_INIT_RESERVE_NAME`).
+pub fn device_has_pre_primary_cublas(device_id: i32) -> bool {
+    REGISTERED_PRE_PRIMARY_CUBLAS_DEVICES
+        .get()
+        .is_some_and(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).contains(&device_id))
 }
 
 /// Inspect registered sidecar pinned host weight mirrors for startup admission & host RAM budget.
