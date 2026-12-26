@@ -17,6 +17,19 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows, MediaMode};
 use std::{net::SocketAddr, path::PathBuf};
 
+/// `MLA_KV_CACHE` as the server and `cuteafd plan` both read it. BMS pages have open-page seals and tails of their own,
+/// which no part of this engine keeps yet, so they are refused here and not at the first sealed page.
+pub fn mla_kv_cache(layout: MlaKvLayout) -> Result<MlaKvLayout, String> {
+    if layout.is_bms() {
+        return Err(format!("Ling-3.3-flash has no BMS pages yet (#1399): MLA_KV_CACHE={layout} is refused; use fp8, bf16, i8, i8:i8, i4 or i4:i8"));
+    }
+    Ok(layout)
+}
+
+fn parse_mla_kv_cache(raw: &str) -> Result<MlaKvLayout, String> {
+    mla_kv_cache(MlaKvLayout::parse_with_bms(raw).map_err(|error| error.to_string())?)
+}
+
 fn parse_kda_state(raw: &str) -> Result<KdaState, String> {
     match raw {
         "f32" | "fp32" => Ok(KdaState::F32),
@@ -55,7 +68,7 @@ pub struct EngineArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `MLA_KV_CACHE`: how the KV records of the MLA layers are stored.
-    #[arg(long, default_value = "fp8", value_parser = MlaKvLayout::parse_with_bms)]
+    #[arg(long, default_value = "fp8", value_parser = parse_mla_kv_cache)]
     pub mla_kv_cache: MlaKvLayout,
     /// `KDA_STATE`: the recurrent state of the KDA layers, `f32` or `bf16`.
     #[arg(long, default_value = "f32", value_parser = parse_kda_state)]
@@ -222,11 +235,23 @@ mod tests {
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
             (&["--peers", "192.0.2.1:1,192.0.2.2:1,192.0.2.3:1"], "not on 3"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
-            (&["--mla-kv-cache", "i4m", "--decode-graphs", "true"], "DECODE_GRAPHS=off"),
         ] {
             let error = checked(flags).err().unwrap_or_else(|| panic!("{flags:?} was accepted"));
             assert!(format!("{error:#}").contains(message), "{flags:?}: {error:#}");
         }
+    }
+
+    /// Every record without BMS pages is taken; the two with them name the ticket they wait for.
+    #[test]
+    fn bms_pages_are_refused_by_name() -> Result<()> {
+        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] {
+            assert_eq!(parsed(&["--mla-kv-cache", value])?.mla_kv_cache.label(), value);
+        }
+        for value in ["i4m", "i4m:i8"] {
+            let error = parsed(&["--mla-kv-cache", value]).err().unwrap_or_else(|| panic!("{value} was accepted")).to_string();
+            assert!(error.contains(&format!("MLA_KV_CACHE={value} is refused")) && error.contains("#1399"), "{error}");
+        }
+        Ok(())
     }
 
     #[test]
