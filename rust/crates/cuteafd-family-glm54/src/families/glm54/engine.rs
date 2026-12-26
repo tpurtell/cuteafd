@@ -531,8 +531,8 @@ impl<'a> Engine<'a> {
             }
             Op::ProjectPair { layer, matrices, input, outputs } => {
                 // SAFETY: as above.
-                unsafe { gpu.projections.launch_pair(&gpu.weights, shape_of(layer, matrices[0]), layer, matrices, live, rows, buffer(input)?,
-                    [buffer(outputs[0])?, buffer(outputs[1])?], stream) }
+                unsafe { gpu.projections.launch_stack(&gpu.weights, shape_of(layer, matrices[0]), layer, &matrices, live, rows, buffer(input)?,
+                    &[buffer(outputs[0])?, buffer(outputs[1])?], stream) }
             }
             Op::ProjectHalf { layer, matrix, input, output } => {
                 let sum = sum()?.context("a half on one GPU")?;
