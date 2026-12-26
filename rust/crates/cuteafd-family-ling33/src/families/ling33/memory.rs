@@ -1,5 +1,8 @@
 //! Sizes of the buffers a step works on, from the model's own numbers.
-use super::layers::{Buf, Shape};
+use super::{layers::{Buf, Shape}, tables};
+use anyhow::{ensure, Context, Result};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use cuteafd_ffi::ling33::{ATTENDED_RECORDS, SELECTED_BLOCKS};
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
 
@@ -58,14 +61,17 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::RouteIds => "route_ids",
         Buf::RouteWeights => "route_weights",
         Buf::Wire => "wire",
-        Buf::KdaDecay => "decay",
-        Buf::KdaGate => "gate",
-        Buf::KdaBeta => "beta",
+        Buf::KdaQ => "kda_q",
+        Buf::KdaK => "kda_k",
+        Buf::KdaV => "kda_v",
+        Buf::KdaDecay => "kda_decay",
+        Buf::KdaGate => "kda_gate",
+        Buf::KdaBeta => "kda_beta",
         Buf::KdaOut => "kda_out",
         Buf::QA => "q_a",
         Buf::KvA => "kv_a",
-        Buf::QueryResidual => "q_resid",
-        Buf::QueryRaw => "q_raw",
+        Buf::QueryResidual => "query_residual",
+        Buf::QueryRaw => "query_raw",
         Buf::Query => "query",
         Buf::IndexFp8 => "index_fp8",
         Buf::IndexWeights => "index_weights",
@@ -73,25 +79,17 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::Indices => "indices",
         Buf::Lengths => "lengths",
         Buf::Attention => "attention",
-        Buf::GateLogits => "g_logits",
+        Buf::GateLogits => "gate_logits",
         Buf::Values => "values",
-        Buf::Gate => "ffn_gate",
-        Buf::Up => "ffn_up",
+        Buf::Gate => "gate",
+        Buf::Up => "up",
         Buf::Activated => "activated",
         Buf::RouterLogits => "router_logits",
         Buf::Half => "half",
-        Buf::KdaQ | Buf::KdaK | Buf::KdaV | Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
+        Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
             | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
             | Buf::Weight(_) => return None,
     })
-}
-
-/// The three planes in front of a KDA layer's convolutions lie one behind the other in the plan's `kda_qkv`, each for all rows.
-pub const KDA_INPUTS: &str = "kda_qkv";
-
-/// Which third of [`KDA_INPUTS`] `buf` is.
-pub fn kda_input(buf: Buf) -> Option<usize> {
-    match buf { Buf::KdaQ => Some(0), Buf::KdaK => Some(1), Buf::KdaV => Some(2), _ => None }
 }
 
 /// The arena that holds a row plane or table.
@@ -110,20 +108,99 @@ pub const UPLOADED: [Buf; 9] = [Buf::Positions3d, Buf::SeqPositions, Buf::KvSlot
 /// The arena of a buffer and its name in there. None for weights, states, records, index keys and scratch, which are found by
 /// layer or program.
 pub fn place(buf: Buf) -> Option<(Arena, &'static str)> {
-    let name = match buf {
-        Buf::WireScales => field(Buf::Wire)?,
-        _ if kda_input(buf).is_some() => KDA_INPUTS,
-        _ => field(buf)?,
-    };
+    // The exponents lie in the rows of the values.
+    let name = field(if buf == Buf::WireScales { Buf::Wire } else { buf })?;
     Some((if buf.outlives_part() || UPLOADED.contains(&buf) { Arena::Wave } else { Arena::Step }, name))
 }
 
-/// Where `buf` starts in the place it shares with others, whose planes hold `rows` rows each.
-pub fn inner(cfg: &Ling33Config, buf: Buf, gpus: usize, rows: usize) -> usize {
-    kda_input(buf).map_or(0, |third| third * rows * row_bytes(cfg, buf, gpus).expect("a row plane"))
+/// What sizes the step buffers of a deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extent {
+    pub decode_rows: usize,
+    pub prefill_rows: usize,
+    /// Rows whose logits a step or unit keeps.
+    pub logit_rows: usize,
+    pub sequences: usize,
+    /// Tokens a sequence may have.
+    pub context: usize,
 }
 
-/// The first byte of `buf` for a launch over `shape`, from [`inner`] on. A program numbers its rows from 0, so a launch
+/// One of a GPU's arenas: the shared one, the decode step's, or that of a prefill unit in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Space { Step, Decode, Unit }
+
+/// Every buffer the engine uses in `space` on GPU `gpu`, with exactly the bytes its rows and tables take. `bufs`: the
+/// operands of the launches on that GPU.
+pub fn wanted(cfg: &Ling33Config, bufs: &BTreeSet<Buf>, gpus: usize, gpu: usize, extent: &Extent, space: Space)
+    -> Result<BTreeMap<&'static str, usize>> {
+    // A decode step has a table per row, a prefill unit one per sequence.
+    let (rows, tables) = match space {
+        Space::Step => (extent.decode_rows.max(extent.prefill_rows), 0),
+        Space::Decode => (extent.decode_rows, extent.decode_rows),
+        Space::Unit => (extent.prefill_rows, extent.sequences),
+    };
+    let widest = tables::widest(extent.context);
+    let mut out = BTreeMap::new();
+    let mut add = |name: &'static str, bytes: usize| {
+        // Two operands under one name would write over each other.
+        ensure!(out.insert(name, bytes).is_none(), "two buffers of a Ling-3.3 step are called {name}");
+        Ok(())
+    };
+    for &buf in bufs.iter().filter(|&&buf| buf != Buf::WireScales) {
+        let Some((arena, name)) = place(buf) else { continue };
+        if (arena == Arena::Step) != (space == Space::Step) { continue; }
+        add(name, match buf {
+            Buf::PageTable => tables * widest.0 * 4,
+            // A sequence without a complete block still has a column.
+            Buf::PoolTable => tables * widest.1.max(1) * 4,
+            _ => rows * row_bytes(cfg, buf, gpus).with_context(|| format!("{buf:?} has no rows"))?,
+        })?;
+    }
+    // What the engine finds by name and not as an operand.
+    match space {
+        Space::Step => {
+            if gpus == 2 { add("reduction", rows * cfg.hidden * 4)?; }
+            if gpu == 0 { add("logits", extent.logit_rows * cfg.vocab * 4)?; }
+        }
+        Space::Decode | Space::Unit => {
+            if gpu == 0 {
+                add("ids", rows * 4)?;
+                add("select", rows * 8)?;
+            }
+            if space == Space::Decode {
+                add("step_header", 256)?;
+                add("tables", 3 * extent.sequences * 4)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What the plan has and the engine leaves alone (#1394): each goes from here when the loader drops it.
+pub fn spare(name: &str, gpus: usize, gpu: usize, space: Space) -> bool {
+    match name {
+        "half" => gpus == 1,
+        "step_header" => space == Space::Unit,
+        "ids" | "select" => gpu > 0,
+        _ => false,
+    }
+}
+
+/// Refuses a planned arena that is not exactly what the engine uses: a buffer of another size under the right name would
+/// be bound without a word, and so would one whose name means something else to the plan.
+pub fn check(planned: &WeightArenaLayout, wanted: &BTreeMap<&'static str, usize>, spare: impl Fn(&str) -> bool) -> Result<()> {
+    let id = planned.id();
+    for (name, &bytes) in wanted {
+        let found = planned.view(name).with_context(|| format!("{id} has no buffer {name}"))?.bytes();
+        ensure!(found == bytes, "{id}: {name} has {found} bytes in the plan, Ling-3.3's rows take {bytes}");
+    }
+    for (name, _) in planned.views() {
+        ensure!(wanted.contains_key(name.as_str()) || spare(name), "{id}: nothing of Ling-3.3 uses the planned {name}");
+    }
+    Ok(())
+}
+
+/// The first byte of `buf` for a launch over `shape`. A program numbers its rows from 0, so a launch
 /// for the second sequence of a prefill unit starts at that sequence's rows, and at its tables.
 pub fn offset(cfg: &Ling33Config, buf: Buf, shape: &Shape, gpus: usize) -> usize {
     match buf {
@@ -159,12 +236,11 @@ mod tests {
     }
 
     #[test]
-    fn the_inputs_of_a_kda_layer_share_one_place() {
-        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
-        for buf in [Buf::KdaQ, Buf::KdaK, Buf::KdaV] { assert_eq!(place(buf), Some((Arena::Step, KDA_INPUTS))); }
-        assert_eq!([Buf::KdaQ, Buf::KdaK, Buf::KdaV].map(|buf| inner(&cfg, buf, 1, 4096)), [0, 4096 * 16384, 2 * 4096 * 16384]);
-        assert_eq!(inner(&cfg, Buf::KdaV, 2, 128), 2 * 128 * 8192);
+    fn every_buffer_has_a_place_of_its_own() {
+        assert_eq!([Buf::KdaQ, Buf::KdaK, Buf::KdaV].map(place), ["kda_q", "kda_k", "kda_v"].map(|name| Some((Arena::Step, name))));
         assert_eq!((place(Buf::Hidden), place(Buf::WireScales), place(Buf::PoolTable), place(Buf::Scratch)),
             (Some((Arena::Wave, "hidden")), Some((Arena::Wave, "wire")), Some((Arena::Wave, "pool_table")), None));
+        // The KDA layer's gate and the MLP's are two buffers of different sizes.
+        assert_eq!((place(Buf::KdaGate), place(Buf::Gate)), (Some((Arena::Step, "kda_gate")), Some((Arena::Step, "gate"))));
     }
 }
