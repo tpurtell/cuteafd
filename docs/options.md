@@ -2244,8 +2244,8 @@ activate that drafter.
   64. A matrix with 3072 inputs and 16384 outputs differs by less at 16 rows (42 and 35 us). `fq0p5` through `fq3p5`,
   `fq4p5`, `fq5`, prefill and INT8 decode were not timed.
 - **Check a build before a package uses it:** the ignored test `fitq2_dense_programs_match_the_host_decoder` in
-  `cuteafd-daemon-shared` compares every program of the codes in `CUTEAFD_DENSE_CODES` (`fq4` through `fq6` and `plain8`,
-  which have host BF16 decoders) with a decoder on the host, at the shapes the build has, INT8 decode included.
+  `cuteafd-daemon-shared` compares every program of the codes in `CUTEAFD_DENSE_CODES` (`fq0p5` through `fq1p75`, `fq4`
+  through `fq6` and `plain8`) with a decoder on the host, at the shapes the build has, INT8 decode included.
   `fitq2_stacked_int8_decode_has_the_bits_of_single_launches` checks the shared INT8 launches against single launches
   for every dense code in `CUTEAFD_DENSE_CODES` (`fq0p5` through `fq6` and `plain8`). Both need one RTX.
 
