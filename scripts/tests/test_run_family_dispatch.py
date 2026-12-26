@@ -1218,6 +1218,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           native_fixture: Path | None = None,
                           addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
+                          stage_ling33_dspark: bool = False,
+                          spark_inventory: int | None = None,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
@@ -1286,7 +1288,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         shutil.copytree(checkpoint_source, staged, dirs_exist_ok=True, copy_function=os.link)
     if family_config.get("model_type") == "glm_moe_dsa" and not (hf / "hub/models--incoai--GLM-5.3-DFlash2").exists():
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
-    if model == "inclusionAI/Ling-3.3-flash":
+    if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
                   "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
     if family_config.get("model_type") == "glm_loop":
@@ -1944,7 +1946,7 @@ if family == "inkling2_mini" and decode_rows > 128:
     sys.exit("inkling2_mini supports DECODE_ROWS up to 128 (missing inkling2_mini_*_m256)")
 if family == "qwen4" and decode_rows > 128:
     sys.exit("qwen4 supports DECODE_ROWS up to 128 (missing qwen4_*_m256)")
-if family in ("muse_spark", "muse_glimmer") and decode_rows > 128:
+if family in ("muse_spark", "muse_glimmer", "ling33") and decode_rows > 128:
     sys.exit(f"{family} supports DECODE_ROWS up to 128 (missing wider decode admission)")
 if family == "hy4_flash" and decode_rows > 128:
     sys.exit("hy4_flash supports DECODE_ROWS up to 128 (missing hy4f_*_m256)")
@@ -1956,7 +1958,7 @@ if family == "ergo" and decode_rows > 128:
     sys.exit("ergo supports DECODE_ROWS up to 128 (missing ergo_*_m256)")
 if family == "nemochonk" and decode_rows > 128:
     sys.exit("nemochonk supports DECODE_ROWS up to 128 (missing nemochonk_*_m256)")
-if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "muse_glimmer", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk") and decode_rows > 64:
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "muse_glimmer", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk", "ling33") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -2071,8 +2073,10 @@ print(json.dumps(deployment))
 """)
     config = repo / "f.config"
     initial_count = 0 if "EXPERT_BACKEND=local" in keys else 1
-    config.write_text(f"MODEL_ID={model}\nSPARK_COUNT={initial_count}\n" + "".join(
-        f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in range(8)) + keys)
+    count_line = f"SPARK_COUNT={initial_count}\n" if spark_inventory is None else ""
+    hosts = range(8 if spark_inventory is None else spark_inventory)
+    config.write_text(f"MODEL_ID={model}\n{count_line}" + "".join(
+        f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in hosts) + keys)
     env = _launch_environment(tmp_path, {"HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
            "STUB_PROGRAMS": str(tmp_path / "PROGRAMS.json"), "STUB_SPARK_COUNT": str(exact_count),
            "STUB_DEPLOYMENT": str(deployment_stub), "STUB_CHECKPOINT": json.dumps(family_config), "STUB_MODEL_ID": model,
@@ -4256,6 +4260,7 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
         f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
         "PREFILL_ROWS=2752\nMLA_KV_CACHE=i8\nVISION=off\n", extra_args=("--wip", "ling33-test"),
+        stage_ling33_dspark=not spec,
     )
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
@@ -4263,6 +4268,7 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
     assert "--mtp" not in serve and "--native-mtp-layers" not in plan
     assert "--prefill-packing exact" in serve
     assert ("--split-device 1" in serve) == (rtx == 2)
@@ -4273,6 +4279,105 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
         assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
+
+
+def _ling33_launch(tmp_path, keys, **kwargs):
+    return _family_launch_result(
+        tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash", keys,
+        extra_args=("--wip", "ling33-test"), **kwargs,
+    )
+
+
+@pytest.mark.parametrize("rtx,selected", [(1, 4), (2, 0)])
+def test_ling33_implicit_inventory_can_step_down(tmp_path, rtx, selected):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS={rtx}\nSPECULATOR=off\nVISION=off\n",
+                            spark_inventory=6, preferred_ranks=selected)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--available-sparks") == "6"
+    assert "--spark-ranks" not in plan
+    assert sum("cuteafd expertd-native" in line for line in lines) == selected
+
+
+def test_ling33_drafter_as_primary_refused(tmp_path):
+    result = _family_launch_result(tmp_path, _ling33_config("-dspark"), "inclusionAI/Ling-3.3-flash-dspark", "")
+    assert result.returncode != 0 and "the drafter of Ling-3.3-flash" in result.stderr, result.stderr
+    assert "cuteafd plan" not in result.stderr and "serve-ling33 --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("override,model,revision", [
+    ("", "inclusionAI/Ling-3.3-flash-dspark", "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"),
+    ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
+])
+def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
+    assert result.returncode != 0, result.stderr
+    assert f"hf download {model} --revision {revision}" in result.stderr
+    assert "serve-ling33 --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("sparks", [1, 2])
+def test_ling33_advanced_launch(tmp_path, sparks):
+    # Exercise the launcher with the stock FITQ 2.0 writer's format declaration.
+    config = _ling33_config()
+    writer = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code/config.json"
+    config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
+    result = _family_launch_result(
+        tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
+        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
+        "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
+        "DECODE_GRAPH_BUCKETS=on\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
+        "EXL3_DECODE=auto\nEXL3_PREFILL=int8\n",
+        extra_args=("--wip", "ling33-test"), extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8"},
+        encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+                      "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": list(range(1, sparks))}},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
+    assert _kv_flag(plan, "--attention-placement") == "layers"
+    assert _kv_flag(plan, "--vision") == "auto"
+    draft = _kv_flag(plan, "--drafter-snapshot")
+    assert draft == _kv_flag(serve, "--draft") and draft.endswith("models--test--draft/snapshots/abc")
+    assert _kv_flag(serve, "--vision") == "spark:0"
+    assert len(_kv_flag(serve, "--vision-peers").split(",")) == sparks
+    for flag, value in {"--vision-replicas": str(sparks), "--media-cache-bytes": "512MiB",
+                        "--prefill-span-rows": "4096", "--decode-graph-buckets": "on",
+                        "--decode-rows": "128"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert _kv_flag(serve, "--draft-policy") == "clamped"
+    assert _kv_flag(plan, "--exl3-prefill") == "int8"
+    assert "EXL3_DECODE=auto -> int8" in result.stderr
+    assert "CUTEAFD_EXL3_DECODE=int8" in shlex.split(serve)
+    assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
+
+
+@pytest.mark.parametrize("setting,message", [
+    ("SPECULATOR=mtp", "SPECULATOR=mtp does not apply to ling33"),
+    ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to ling33"),
+    ("ATTENTION_PRECISION=fp8", "Ling-3.3 attention requires ATTENTION_PRECISION=bf16"),
+    ("AUDIO=rtx", "ling33 has no bundled audio"),
+    ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
+    ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),
+    ("ATTENTION_PLACEMENT=context", "context is not implemented"),
+    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers", "ATTENTION_PLACEMENT=layers requires two RTX"),
+    ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
+    ("MLA_KV_CACHE=i4m", "is not a ling33 KV cache format"),
+    ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
+    ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
+    ("DECODE_LANES=2", "Ling supports one decode lane"),
+    ("EMBEDDING=host", "ling33 serves GPU token embeddings only"),
+    ("CORE_VIEW=k8-compact", "CORE_VIEW=k8-compact is unsupported for ling33"),
+    ("SPECULATOR_DEPTH=3", "unused configuration key: SPECULATOR_DEPTH"),
+])
+def test_ling33_refuses_unsupported_settings(tmp_path, setting, message):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=4\n{setting}\n", stage_ling33_dspark=True)
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-ling33 --snapshot" not in result.stderr
 
 
 LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"

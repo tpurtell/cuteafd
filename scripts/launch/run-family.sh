@@ -3275,7 +3275,7 @@ if [[ "$family" == nemochonk ]]; then
   attention_precision_args=()
 fi
 # Routed coordinators with exact restores, up to three prefill waves and
-# explicit Spark counts. Keep their KV and drafter choices independent.
+# 0–8 Spark ranks. Keep their KV and drafter choices independent.
 case "$family" in
   ergo) exact_routed_name=Ergo ;;
   ling3) exact_routed_name=Ling ;;
@@ -3380,7 +3380,8 @@ if [[ "$family" == lfm3 ]]; then
 fi
 if [[ -n "$exact_routed_name" ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "$exact_routed_name supports 0–8 Spark ranks"
-  count_explicit=1
+  # Ling-3.3 FITQ must let the planner try smaller worlds for an implicit inventory.
+  [[ "$family" == ling33 ]] || count_explicit=1
 fi
 if [[ "$family" == qwen4_moe ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Qwen4 MoE supports 0–8 Spark ranks"
@@ -3621,8 +3622,9 @@ if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto 
 fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
-if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
+# Ling-3.3 defaults to its separate, pinned dSpark checkpoint.
+if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=dflash2

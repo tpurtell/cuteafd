@@ -1087,7 +1087,7 @@ def test_every_family_accepts_the_shared_draft_policy_key():
         assert removed not in MATRIX and removed not in launcher
     assert all(MATRIX["DRAFT_POLICY"].values())
     for family in ("deepseek_v4", "glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "step5",
-                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "lfm3", "ling3"):
+                   "muse_spark", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "lfm3", "ling3", "ling33"):
         assert "DRAFT_POLICY" in family_keys(family), family
 
 

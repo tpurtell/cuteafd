@@ -15,7 +15,9 @@ Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
 `SPECULATOR=off`. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
-layers on two RTX cards. `MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
+layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the
+planner try smaller Spark counts when the full inventory cannot serve the model.
+`MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
 `i8:i8`, `i4`, and `i4:i8`. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
 `PREFILL_WAVES` (1–3) and `PREFILL_PACKING` (`exact` or `unrestricted`).
 `DECODE_GRAPH_BUCKETS=on` opts into buckets. `PREFIX_PARTIAL=off` is required.
