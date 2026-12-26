@@ -13,14 +13,12 @@ use super::{
     layers::Buf,
     options::EngineArgs,
     pools::{self, UNIT_ROWS},
-    prefill::MIN_ROWS,
     prefix::{Keep, Kept},
     scheduler::{Backend, DraftState, Placement, Sizes, TextOnly},
     startup::with_runtime,
 };
 use crate::shared::{
     golden_identity::{hex, packed, proposals, reuse, run_tokens, shapes, Cases, Packed, Part, Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
-    prefill_pipeline::prefill_units,
     prefix::{view, HostCopyEngine, PrefixArgs},
     qwen::scheduler::{Backend as _, PrefillSeq, Verified},
     token_io::DeviceLogits,
@@ -149,14 +147,6 @@ fn packed_rows(unit: usize) -> Result<usize> {
     Ok(rows)
 }
 
-/// The longest call of whole pages that runs as one unit, with nothing else in flight, in a launch of `waves` units.
-fn alone_rows(unit: usize, waves: usize) -> Result<usize> {
-    for rows in (PAGE_ROWS..=unit).rev().step_by(PAGE_ROWS) {
-        if prefill_units(rows, unit, waves, MIN_ROWS)?.len() == 1 { return Ok(rows); }
-    }
-    bail!("no call of whole pages is a single unit of {unit} rows")
-}
-
 /// Stands where a drafter would, so that a step's rows may be rejected. It reads nothing.
 struct NoDrafter;
 
@@ -171,8 +161,6 @@ struct Mounted<'r, 'a> {
     backend: &'r Served<'a>,
     family: Kept<'a>,
     cache: PrefixCache<HostCopyEngine<'a>, ()>,
-    /// Rows of a prefill call that is one unit.
-    alone: usize,
 }
 
 fn rows_of(backend: &Served<'_>, logits: DeviceLogits) -> Result<Rows> {
@@ -203,13 +191,16 @@ impl Runner for Mounted<'_, '_> {
     }
 
     /// The last rows are calls of their own in every run, so that equal prompts end in equal units. The rows before them
-    /// run as the scheduler runs them, or with one unit in flight in calls that are no longer than one unit.
+    /// run as the scheduler runs them, or one unit after the other.
     fn prefill(&mut self, s: &mut Placement, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
         let (backend, limits) = (self.backend, self.backend.sizes().prefill);
         ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
         let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED.max(rows)));
-        let call = if waves == 1 { self.alone } else { limits.rows * limits.waves };
-        for tokens in before.chunks(call) { backend.prefill_device(s, tokens, 0, self.cache.pool())?; }
+        if waves == 1 {
+            backend.prefill_alone(s, before, self.cache.pool())?;
+        } else {
+            for tokens in before.chunks(limits.rows * limits.waves) { backend.prefill_device(s, tokens, 0, self.cache.pool())?; }
+        }
         let mut out = Rows::new();
         backend.prefill_scored(s, scored, self.cache.pool(), |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
         ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
@@ -279,7 +270,7 @@ impl Proposer for Mounted<'_, '_> {
 pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
     let sizes = backend.sizes();
     let (family, cache) = backend.prefix_cache(args, 1)?;
-    let mut mounted = Mounted { backend, family, cache, alone: alone_rows(sizes.prefill.rows, sizes.prefill.waves)? };
+    let mut mounted = Mounted { backend, family, cache };
     // First, while nothing has run in the last slot.
     reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
     for cases in runs { shapes(&mut mounted, cases, report)?; }
@@ -365,20 +356,14 @@ mod tests {
         }
     }
 
-    /// The packed prompts fit one unit, and the reference prefill runs calls that are one unit each.
+    /// The packed prompts fit one unit.
     #[test]
-    fn the_packs_and_the_single_units_fit_the_launch() -> Result<()> {
+    fn the_packs_fit_the_launch() -> Result<()> {
         for (unit, rows) in [(2752, 300), (1152, 300), (256, 89)] {
             assert_eq!(packed_rows(unit)?, rows);
             assert!((0..BATCH).map(|n| rows - 17 * n).sum::<usize>() <= unit);
         }
         assert!(packed_rows(64).is_err());
-        for (unit, waves) in [(2752, 3), (2752, 1), (256, 2), (1024, 4)] {
-            let alone = alone_rows(unit, waves)?;
-            assert!(alone % PAGE_ROWS == 0 && alone <= unit && prefill_units(alone, unit, waves, MIN_ROWS)?.len() == 1, "{unit} x {waves}: {alone}");
-            assert!(alone == unit || prefill_units(alone + PAGE_ROWS, unit, waves, MIN_ROWS)?.len() > 1, "{unit} x {waves}: {alone} is not the longest");
-        }
-        assert_eq!(alone_rows(2752, 1)?, 2752);
         Ok(())
     }
 

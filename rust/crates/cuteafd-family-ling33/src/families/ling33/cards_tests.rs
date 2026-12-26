@@ -5,7 +5,7 @@ use crate::families::ling33::layers::Join;
 use crate::shared::peer_split::order::{self, Step, MAIN_STREAM};
 use std::collections::VecDeque;
 
-const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned };
+const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned, sparks: &[] };
 
 /// The GPU whose memory holds `address`.
 fn home(rig: &Rig<'_>, address: usize) -> Result<Option<usize>> {
@@ -137,7 +137,7 @@ fn the_engine_refuses_a_plan_with_other_buffers() {
         }
         planned
     };
-    let error = on_cards(Setup { gpus: 2, waves: 1, plan: swapped }, |_| Ok(())).expect_err("the MLP's gate as the KDA layer's").to_string();
+    let error = on_cards(Setup { plan: swapped, ..TWO }, |_| Ok(())).expect_err("the MLP's gate as the KDA layer's").to_string();
     assert!(error.contains("ling33.step.1: gate has ") || error.contains("ling33.step.1: kda_gate has "), "{error}");
 }
 

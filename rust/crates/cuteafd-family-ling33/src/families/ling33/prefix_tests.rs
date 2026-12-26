@@ -12,7 +12,7 @@ pub(in crate::families::ling33) fn served() -> PrefixArgs {
     <Line as clap::Parser>::try_parse_from(["ling33"]).unwrap().prefix
 }
 
-fn cards(gpus: usize) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned } }
+fn cards(gpus: usize) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, sparks: &[] } }
 
 /// Test 1 of the plan: a unit and a mark have the bytes the plan charges, the marks in arenas under the plan's names, no two
 /// of them overlap, and a capture writes every byte of a mark. Planted mistake: a mark without the open blocks.

@@ -53,6 +53,8 @@ pub(in crate::families::ling33) struct Setup {
     pub waves: usize,
     /// Changes the planned step buffers of a GPU before the engine sees them.
     pub plan: fn(usize, StepLayout) -> StepLayout,
+    /// Layers whose experts are with Sparks that are not there ([`Host::on_fixture`]).
+    pub sparks: &'static [usize],
 }
 
 /// What `DenseCore::resolve` gives for one card, for matrices that run in 16 bits in both passes: the scratch of the encoded
@@ -162,13 +164,13 @@ pub(in crate::families::ling33) struct Rig<'a> {
 /// Builds the small model on one GPU of the fixture, with `waves` prefill units in flight, and hands it to `run`. Every matrix
 /// of its core is in BF16, as FITQ may keep them.
 pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    on_cards(Setup { gpus: 1, waves, plan: |_, planned| planned }, run)
+    on_cards(Setup { gpus: 1, waves, plan: |_, planned| planned, sparks: &[] }, run)
 }
 
 /// As [`on_fixture`]. On two GPUs the core is the 2 bpw package's: encoded, with the matrices that two GPUs share by their
 /// inputs in halves.
 pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    let Setup { gpus, waves, plan: alter } = setup;
+    let Setup { gpus, waves, plan: alter, sparks } = setup;
     // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
     // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
     let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 { 384 } else { 256 }, ..config() };
@@ -215,7 +217,7 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
     let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
         kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: CONTEXT };
     let engine = Engine::new(&programs, cfg, parts, plan, &[])?;
-    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves)?;
+    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves, sparks)?;
     rig.mounted = planned.iter().map(|planned| mounted(&planned.card(&package))).collect::<Result<_>>()?;
     // The rig goes before what it borrows.
     let done = run(rig);
@@ -224,8 +226,8 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
 
 impl<'a> Rig<'a> {
     fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
-        waves: usize) -> Result<Self> {
-        let host = Host::on_fixture(programs, &engine, dense, DECODE)?;
+        waves: usize, sparks: &[usize]) -> Result<Self> {
+        let host = Host::on_fixture(programs, &engine, dense, DECODE, sparks)?;
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
@@ -686,3 +688,6 @@ fn the_backend_opens_the_cache_and_owns_its_marks() -> Result<()> {
 
 #[path = "cards_tests.rs"]
 mod cards;
+
+#[path = "remote_tests.rs"]
+mod remote;
