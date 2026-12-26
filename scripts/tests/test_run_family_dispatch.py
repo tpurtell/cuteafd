@@ -4870,6 +4870,9 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
         "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text()), "meta-models/Muse-Glimmer-1.5-30B",
+        "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra), id="muse_glimmer"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""

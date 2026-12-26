@@ -528,6 +528,9 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     fn message_starts(&self) -> &[&str] {
         &[cuteafd_api::openai::chat::muse::START]
     }
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::MUSE_USER)
+    }
     fn library(&self) -> &'a NativeLibrary {
         self.engine.borrow().ranks()[0].stream.device.library
     }
