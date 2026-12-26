@@ -174,7 +174,9 @@ every next turn reused the prompt before it, and nothing leaked. All 60 cache hi
 
 Compared with a server without a cache, all 12 turns and all 9 random requests that were compared gave another text. The
 first turns were the same request on both servers; the later ones carry the differing answers along. The tool only
-reports this. The cause is not known yet (#1416), and which of the two texts is better was not measured.
+reports this. The cache cuts a prompt into other units, and units of another size run other programs
+([what a cut changes](#what-a-cut-changes)); these replies were not traced to their cuts one by one. Neither kind of
+unit is closer to the original.
 Not run with this tool: the 4-bit package, two RTX cards, and other KV formats than FP8.
 
 ## Drafter
@@ -214,11 +216,55 @@ second. It needs no reference; how good the answers are is the fidelity bench's 
 on 1 RTX + 2 Sparks (2026-12-26) all 36 checks that decide passed. A prompt of 8,296 tokens prefilled in two calls instead
 of one differed in all 40 rows that were compared, the last ones: by up to 0.80 in a logit when cut at row 4,096, and by up to
 0.98 when cut at row 4,127. A prompt of 96 tokens cut at row 31 gave the same bits. The check reports such cuts and doesn't fail
-on them. The cause is not known yet (#1416).
+on them. Each call runs its last 40 rows as a unit of their own, so in the two-call runs the 40 rows before the cut are in
+a small unit and in the one-call run in a large one.
 
-**With the prefix cache on, an answer can differ from the one without it**, also the first answer to a new prompt;
-[its test](#kv-and-prefix-cache) shows how often. The cache cuts prompts, too: where it takes a snapshot,
-and where a stored conversation ends. Whether the cuts explain the different answers is part of #1416.
+### What a cut changes
+
+Measured with the 3-bit package on 1 RTX + 2 Sparks, FP8 KV, INT8 in the core and the experts (2026-12-27).
+
+**A cut doesn't change what a row attends to.** A prompt of 3,226 tokens cut every 64 rows, every 37 rows, or at row 31
+and then every 64 gave the same bits in all 65 logits rows that were compared, and the index lists passed their
+[hard checks](#which-tokens-the-index-selects) for every cut. The same request on a second launch with the same placement
+gave the same rows, too.
+
+**The size of a unit chooses the programs**, and they round differently:
+
+- The experts run the INT8 decode programs in units of up to 64 rows and the INT8 prefill programs in larger ones. Both
+  use one scale per row and 128 columns, but they don't give a row the same INT8 values: the decode programs rotate the
+  input in FP32 and divide exactly, the prefill programs rotate in FP16 and multiply by an FP16 reciprocal, and on the
+  Sparks they keep the result of `gate_proj` in 10 bits.
+- The dense core adds up the same products in another order in a small unit.
+
+**Both are equally close to the original.** On the same 10,287 generated rows of 30 texts of the
+standard quality test, with the text before them prefilled in units of 2,752 rows either way:
+
+| The 512 scored rows run | KL to the original | Same token as the original |
+| --- | --- | --- |
+| in steps of 64 rows (decode programs) | 0.0351 | 94.60% |
+| as one unit (prefill programs) | 0.0361 | 94.55% |
+
+The decode programs are closer by 0.0011 in KL; over the texts the 95% interval runs from 0.0026 closer to 0.0004
+farther. That is inside the 0.005 that the standard test allows an option to cost.
+
+**The wording can differ.** Between the two, on 5,431 generated rows of 12 of these texts, the mean KL is 0.0086, about a
+quarter of the distance to the original. Half of the rows differ by less than 0.0002, one in twenty by more than 0.046,
+and 2.8% choose another token. At temperature 0 a reply can therefore part from the other one within its first tokens:
+with the prompt above in one large unit instead of 64-row units it did so at its fourth token, in two large units at its
+second.
+
+**The same request can get another reply**
+
+- on a server with the prefix cache and on one without, because the cache cuts a prompt where it takes snapshots and where
+  a stored conversation ends ([its test](#kv-and-prefix-cache) shows how often);
+- after a hit in the prefix cache, when only the rest of the prompt is prefilled, in a small unit;
+- with another `PREFILL_ROWS`, or when it is packed beside other short prompts.
+
+A request and its continuation from a snapshot give the same bits as a cold run in the same units.
+
+Not measured: many texts whose whole prompt is prefilled in 64-row units against 2,752-row units, prefill programs
+of different capacity against each other (by the kernels' source they give the same bits from 1,024 rows on), the 4-bit
+package, and two cards.
 
 ## Which tokens the index selects
 
