@@ -38,6 +38,7 @@ constexpr int kVocab = CUTEAFD_QWEN3_ASR_DEC_VOCAB;
 constexpr int kPageSize = CUTEAFD_QWEN3_ASR_DEC_PAGE_SIZE;
 constexpr int kMaxPrefillRows = CUTEAFD_QWEN3_ASR_DEC_MAX_PREFILL_ROWS;
 constexpr int kMaxDecodeRows = CUTEAFD_QWEN3_ASR_DEC_MAX_DECODE_ROWS;
+constexpr uint32_t kMaxPoolTokens = 65536;
 
 inline uint64_t align256(uint64_t n) { return (n + 255ULL) & ~255ULL; }
 
@@ -142,11 +143,72 @@ __global__ void qwen3_qknorm_neox_rope_kv_store_bf16_kernel(
 }
 
 // --- Shared Reusable Kernel 2: Causal Paged BF16 GQA -------------------------
+// Keep the original warp reduction tree in both paths. Splitting the online
+// softmax across CTAs instead would change rounding in the value recurrence.
+__device__ __forceinline__ float gqa_dot(float q0, float q1, float q2, float q3,
+                                         const uint16_t* k_vec, int lane) {
+  float dot = q0 * bf16_to_f32(k_vec[lane]);
+  dot = fmaf(q1, bf16_to_f32(k_vec[lane + 32]), dot);
+  dot = fmaf(q2, bf16_to_f32(k_vec[lane + 64]), dot);
+  dot = fmaf(q3, bf16_to_f32(k_vec[lane + 96]), dot);
+
+  // Deterministic full-warp reduction (every lane gets identical score).
+  dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+  dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+  dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+  dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+  dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+
+  return dot;
+}
+
+// The MLP gate is dead until after attention and its output projection.
+// Reserve the same region per row even for C1. No dynamic workspace or sizing
+// decisions based on batch width, and no change to the admission ledger.
+constexpr uint64_t kGateBytes = uint64_t(kMaxPrefillRows) * kIntermediate * sizeof(uint16_t);
+constexpr int kScoreStride = kGateBytes / (kMaxDecodeRows * kQHeads * sizeof(float));
+static_assert(kHeadDim == 128 && kScoreStride == 12288);
+
+__host__ __device__ __forceinline__ bool stage_scores(int length) {
+  return length >= 1024 && length <= kScoreStride;
+}
+
+__global__ void asr_page_scores(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+    const int32_t* __restrict__ pages, const int32_t* __restrict__ lengths,
+    float* __restrict__ scores, int stride, float scale) {
+  const int row = blockIdx.y;
+  const int len = lengths[row];
+  if (!stage_scores(len)) return;
+  const int head = blockIdx.x;
+  const int kv_head = head / (kQHeads / kKvHeads);
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int index = row * kQHeads + head;
+  const auto* query = q + index * kHeadDim + lane;
+  const float q0 = bf16_to_f32(query[0]) * scale;
+  const float q1 = bf16_to_f32(query[32]) * scale;
+  const float q2 = bf16_to_f32(query[64]) * scale;
+  const float q3 = bf16_to_f32(query[96]) * scale;
+  for (int lp = blockIdx.z; lp < stride && lp * kPageSize < len; lp += gridDim.z) {
+    const int64_t pid = pages[row * stride + lp];
+    if (pid < 0) continue;
+    const auto* page = k + (pid * kKvHeads + kv_head) * kPageSize * kHeadDim;
+    for (int slot = warp; slot < kPageSize; slot += 8) {
+      const int t = lp * kPageSize + slot;
+      if (t >= len) break;
+      const float dot = gqa_dot(q0, q1, q2, q3, page + slot * kHeadDim, lane);
+      if (lane == 0) scores[index * kScoreStride + t] = dot;
+    }
+  }
+}
+
 // Fast path for head_dim == 128:
 // Grid: (num_q_heads, rows), Block: 128 (4 warps of 32 threads).
 // Each warp holds all 128 Q floats (4 per lane), processes tokens t = warp, warp+4, ...
 // with ZERO __syncthreads() in the KV loop, then performs one 4-warp FP32 merge at the end.
 // Depends ONLY on kv_lens[row] and page_table[row], guaranteeing bitwise batch invariance.
+template <bool Staged>
 __global__ void gqa_bf16_paged_hd128_kernel(
     const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ k_cache,
@@ -160,7 +222,7 @@ __global__ void gqa_bf16_paged_hd128_kernel(
     int32_t page_size,
     int32_t max_pages,
     int32_t page_table_stride,
-    float scale) {
+    float scale, const float* __restrict__ scores) {
   constexpr int kWarps = 4;
   __shared__ float s_m[kWarps];
   __shared__ float s_l[kWarps];
@@ -207,22 +269,18 @@ __global__ void gqa_bf16_paged_hd128_kernel(
         static_cast<int64_t>(kv_head) * static_cast<int64_t>(page_size) * 128LL;
     const int32_t page_tokens = min(page_size, kv_len - lp * page_size);
 
+#pragma unroll (Staged ? 4 : 1)
     for (int32_t slot = warp; slot < page_tokens; slot += kWarps) {
       const int64_t tok_base = page_kv_head_base + static_cast<int64_t>(slot) * 128LL;
       const uint16_t* k_vec = k_cache + tok_base;
       const uint16_t* v_vec = v_cache + tok_base;
 
-      float dot = q0 * bf16_to_f32(k_vec[lane]);
-      dot = fmaf(q1, bf16_to_f32(k_vec[lane + 32]), dot);
-      dot = fmaf(q2, bf16_to_f32(k_vec[lane + 64]), dot);
-      dot = fmaf(q3, bf16_to_f32(k_vec[lane + 96]), dot);
-
-      // Deterministic full-warp reduction (every lane gets identical score).
-      dot += __shfl_xor_sync(0xffffffffu, dot, 16);
-      dot += __shfl_xor_sync(0xffffffffu, dot, 8);
-      dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-      dot += __shfl_xor_sync(0xffffffffu, dot, 2);
-      dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+      float dot;
+      if (Staged && stage_scores(kv_len)) {
+        dot = scores[(row * kQHeads + q_head) * kScoreStride + lp * kPageSize + slot];
+      } else {
+        dot = gqa_dot(q0, q1, q2, q3, k_vec, lane);
+      }
 
       const float new_m = fmaxf(m_w, dot);
       const float alpha = (l_w > 0.0f) ? expf(m_w - new_m) : 0.0f;
@@ -492,7 +550,7 @@ bool extent_ok(const cuteafd_qwen3_asr_decoder_spec& s, uint64_t offset, uint64_
 
 bool validate_decoder_spec(const cuteafd_qwen3_asr_decoder_spec& s) {
   if (s.abi_version != CUTEAFD_QWEN3_ASR_DECODER_ABI) return false;
-  if (s.pool_tokens < kPageSize || (s.pool_tokens % kPageSize) != 0 || s.pool_tokens > 65536u)
+  if (s.pool_tokens < kPageSize || (s.pool_tokens % kPageSize) != 0 || s.pool_tokens > kMaxPoolTokens)
     return false;
   if (s.tied_lm_head > 1u) return false;
   if (!std::isfinite(s.rms_eps) || s.rms_eps <= 0.0f) return false;
@@ -546,7 +604,7 @@ void layout_decoder(DecoderOwner* o) {
   take(o->v, uint64_t(kMaxPrefillRows) * kKvDim * sizeof(uint16_t));
   take(o->attn_out, uint64_t(kMaxPrefillRows) * kQDim * sizeof(uint16_t));
   take(o->proj_out, uint64_t(kMaxPrefillRows) * kHidden * sizeof(uint16_t));
-  take(o->gate, uint64_t(kMaxPrefillRows) * kIntermediate * sizeof(uint16_t));
+  take(o->gate, kGateBytes);
   take(o->up, uint64_t(kMaxPrefillRows) * kIntermediate * sizeof(uint16_t));
   take(o->mlp_mid, uint64_t(kMaxPrefillRows) * kIntermediate * sizeof(uint16_t));
   take(o->logits_f32, uint64_t(kMaxDecodeRows) * kVocab * sizeof(float));
@@ -621,10 +679,60 @@ int linear_lm_head_f32(
   return static_cast<int>(cudaGetLastError());
 }
 
+}  // namespace
+
+// Eager decode already has the validated lengths on the host. Coalesce
+// adjacent rows of the same route, never choosing one route for a mixed batch.
+// During capture always record the fixed pair: replay can cross either cutoff
+// and both kernels consult device lengths. No host readback or graph variants.
+extern "C" int32_t cuteafd_qwen3_asr_decode_gqa_bf16_async(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v,
+    const int32_t* pages, const int32_t* lengths, uint16_t* out,
+    float* scores, uint64_t score_bytes, const int32_t* host_lengths,
+    int32_t rows, int32_t stride, float scale, void* cuda_stream) {
+  auto stream = static_cast<cudaStream_t>(cuda_stream);
+  if (!q || !k || !v || !pages || !lengths || !out || !scores || !host_lengths ||
+      rows < 1 || rows > kMaxDecodeRows || stride <= 0 || stride > int(kMaxPoolTokens / kPageSize) ||
+      score_bytes < kGateBytes || !std::isfinite(scale) || scale <= 0.0f) {
+    return cudaErrorInvalidValue;
+  }
+  cudaStreamCaptureStatus capture;
+  if (auto err = cudaStreamIsCapturing(stream, &capture)) return err;
+  const bool fixed = capture != cudaStreamCaptureStatusNone;
+  for (int first = 0; first < rows;) {
+    const bool staged = fixed || stage_scores(host_lengths[first]);
+    int end = first + 1;
+    while (end < rows && (fixed || stage_scores(host_lengths[end]) == staged)) ++end;
+    const int count = end - first;
+    const auto* queries = q + first * kQDim;
+    const auto* table = pages + static_cast<int64_t>(first) * stride;
+    auto* result = out + first * kQDim;
+    if (staged) {
+      auto* scratch = scores + first * kQHeads * kScoreStride;
+      asr_page_scores<<<dim3(kQHeads, count, 32), 256, 0, stream>>>(
+          queries, k, table, lengths + first, scratch, stride, scale);
+      if (auto err = cudaGetLastError()) return err;
+      gqa_bf16_paged_hd128_kernel<true><<<dim3(kQHeads, count), 128, 0, stream>>>(
+          queries, k, v, table, lengths + first, result, count, kQHeads, kKvHeads,
+          kPageSize, stride, stride, scale, scratch);
+    } else {
+      gqa_bf16_paged_hd128_kernel<false><<<dim3(kQHeads, count), 128, 0, stream>>>(
+          queries, k, v, table, lengths + first, result, count, kQHeads, kKvHeads,
+          kPageSize, stride, stride, scale, nullptr);
+    }
+    if (auto err = cudaGetLastError()) return err;
+    first = end;
+  }
+  return cudaSuccess;
+}
+
+namespace {
+
 int run_transformer_layers(
     DecoderOwner* o,
     int rows,
-    int page_table_stride) {
+    int page_table_stride,
+    const int32_t* host_lengths = nullptr) {
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const int64_t hidden_elems = static_cast<int64_t>(rows) * kHidden;
 
@@ -656,7 +764,15 @@ int run_transformer_layers(
       return cudaErrorLaunchFailure;
     }
 
-    if (cuteafd_cuda_gqa_bf16_paged_async(
+    // Only decode_batch supplies per-row page tables. Prefill uses stride 0.
+    if (page_table_stride != 0) {
+      // The stream consumes all scores before the gate projection can overwrite them.
+      e = cuteafd_qwen3_asr_decode_gqa_bf16_async(
+          o->q, kc, vc, o->page_table, o->kv_lens, o->attn_out,
+          reinterpret_cast<float*>(o->gate), kGateBytes, host_lengths, rows, page_table_stride,
+          attn_scale, o->stream);
+      if (e) return e;
+    } else if (cuteafd_cuda_gqa_bf16_paged_async(
             o->q, kc, vc, o->page_table, o->kv_lens, o->attn_out,
             rows, kQHeads, kKvHeads, kHeadDim, kPageSize, o->max_pages,
             page_table_stride, attn_scale,
@@ -829,9 +945,9 @@ extern "C" cuteafd_status_t cuteafd_cuda_gqa_bf16_paged_async(
   dim3 grid(static_cast<unsigned int>(num_q_heads), static_cast<unsigned int>(rows), 1);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
   if (head_dim == 128) {
-    gqa_bf16_paged_hd128_kernel<<<grid, 128, 0, stream>>>(
+    gqa_bf16_paged_hd128_kernel<false><<<grid, 128, 0, stream>>>(
         q, k_cache, v_cache, page_table, kv_lens, out,
-        rows, num_q_heads, num_kv_heads, page_size, max_pages, page_table_stride, scale);
+        rows, num_q_heads, num_kv_heads, page_size, max_pages, page_table_stride, scale, nullptr);
   } else {
     gqa_bf16_paged_generic_kernel<<<grid, static_cast<unsigned int>(head_dim), 0, stream>>>(
         q, k_cache, v_cache, page_table, kv_lens, out,
@@ -1487,7 +1603,7 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_decode_batch(
     return drain(o, cudaErrorLaunchFailure);
   }
 
-  e = run_transformer_layers(o, rows, static_cast<int>(page_table_stride));
+  e = run_transformer_layers(o, rows, static_cast<int>(page_table_stride), h_kvl);
   if (e) return drain(o, e);
 
   if (cuteafd_cuda_rmsnorm_bf16_async(

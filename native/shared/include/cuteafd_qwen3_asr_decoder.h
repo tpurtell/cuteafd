@@ -72,6 +72,19 @@ cuteafd_status_t cuteafd_cuda_gqa_bf16_paged_async(
     float scale,
     void* cuda_stream);
 
+/* Qwen3-ASR decode GQA, fixed dimensions above. Returns cudaError_t as int32_t.
+ * Device buffers use the paged GQA layout above, with one table per row.
+ * The caller validates lengths (1..stride * PAGE_SIZE) and physical page IDs
+ * before dispatch. Eager host_lengths must match device lengths. Replay uses
+ * device lengths only and may cross the score staging thresholds.
+ * scores is non-overlapping FP32 scratch of at least MAX_PREFILL_ROWS *
+ * INTERMEDIATE * sizeof(uint16_t) bytes, live until stream completion. */
+int32_t cuteafd_qwen3_asr_decode_gqa_bf16_async(
+    const uint16_t* q, const uint16_t* k_cache, const uint16_t* v_cache,
+    const int32_t* page_table, const int32_t* kv_lens, uint16_t* out,
+    float* scores, uint64_t score_bytes, const int32_t* host_lengths,
+    int32_t rows, int32_t page_table_stride, float scale, void* cuda_stream);
+
 /* Standalone helper: SwiGLU elementwise silu(gate) * up -> out for split BF16 buffers. */
 cuteafd_status_t cuteafd_cuda_qwen3_silu_mul_split_bf16_async(
     const uint16_t* gate,

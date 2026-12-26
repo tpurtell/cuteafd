@@ -10,7 +10,9 @@ Modes:
                       attention), across T=1,99,100,101,799,800,801,3000,6000,30000,
                       multi-chunk 60 s & 300 s decoder prefill/rollout, page-table bounds
                       checks, and all-4-row bitwise decode_batch_1 == decode_batch_4.
-  --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page checks for all 4 exported
+  --mode stage-qk     Compare eager and captured decode against direct GQA and
+                      time eager C1 (no checkpoint needed).
+  --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page checks for the four shared
                       standalone ASR CUDA kernels (qknorm_neox_rope_kv_store_bf16,
                       gqa_bf16_paged, silu_mul_split_bf16, argmax_f32) across odd/tail
                       shapes + big-pid (> 2^31 / page_stride) 64-bit KV addressing test.
@@ -20,7 +22,8 @@ Modes:
   --mode wer          Multi-rate (8, 24, 44.1, 48 kHz) LibriSpeech/FLEURS WER gate
                       (<= +0.1 WER pts vs official QwenLM/Qwen3-ASR) + silence/noise/music
                       hallucination & truncation checks (auto + forced English).
-  --mode all          Runs guard-pages, oracle, and (if --audio-manifest is provided) wer.
+  --mode all          Runs guard-pages, untimed stage-qk parity, oracle, and
+                      (if --audio-manifest is provided) wer.
 """
 from __future__ import annotations
 
@@ -722,8 +725,129 @@ class VmmGuardedBuffer:
             self.va_base.value = 0
 
 
+def run_stage_qk(native_lib: Path, device: int, *, timing: bool) -> None:
+    """#1321, one warm batch then one matched event pair per traced C1 length.
+
+    GQA ceiling 24.488 ms per 28 layers on the long trace. Stop on any byte
+    difference. Require >=10% lower long C1 GQA time at both ends of the trace
+    and <=5% short regression for the focused timing gate.
+    """
+    import torch
+
+    torch.cuda.set_device(device)
+    torch.manual_seed(1321)
+    stream = torch.cuda.current_stream().cuda_stream
+    lib = ctypes.CDLL(str(native_lib.resolve()))
+    _bind_native_lib(lib)
+    baseline = lib.cuteafd_cuda_gqa_bf16_paged_async
+    staged = lib.cuteafd_qwen3_asr_decode_gqa_bf16_async
+    staged.argtypes = [ctypes.c_void_p] * 7 + [
+        ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_float, ctypes.c_void_p,
+    ]
+    staged.restype = ctypes.c_int32
+    h, kv, d, page = DEC_Q_HEADS, DEC_KV_HEADS, DEC_HEAD_DIM, DEC_PAGE_SIZE
+    scale = 1.0 / math.sqrt(d)
+    gate_bytes = 512 * DEC_INTERMEDIATE * 2
+    capacity = gate_bytes // (4 * h * 4)
+    stride = capacity // page + 1
+    opts = dict(device=f"cuda:{device}", dtype=torch.bfloat16)
+    # Same BF16 inputs as the guard-page suite, with non-contiguous physical pages.
+    q = torch.randn(4, h, d, **opts)
+    k, v = torch.randn(2, 4 * stride, kv, page, d, **opts)
+    pages = torch.randperm(4 * stride, device=q.device, dtype=torch.int32).view(4, stride)
+    scratch = torch.empty(gate_bytes // 4, device=q.device, dtype=torch.float32)
+
+    def launches(first: int, sizes: list[int]):
+        rows = len(sizes)
+        host_lengths = (ctypes.c_int32 * rows)(*sizes)
+        lengths = torch.tensor(sizes, device=q.device, dtype=torch.int32)
+        scratch.fill_(float("nan"))
+        expected, actual = torch.empty_like(q[:rows]), torch.empty_like(q[:rows])
+        actual.fill_(float("nan"))
+        inputs = (q[first].data_ptr(), k.data_ptr(), v.data_ptr(), pages[first].data_ptr())
+
+        if rows == 4:
+            rc = staged(*inputs, lengths.data_ptr(), actual.data_ptr(), scratch.data_ptr(),
+                        gate_bytes - 1, host_lengths, rows, stride, scale, stream)
+            if rc == 0:
+                raise AssertionError("decode GQA accepted undersized score scratch")
+
+        def run(candidate: bool):
+            if candidate:
+                rc = staged(*inputs, lengths.data_ptr(), actual.data_ptr(), scratch.data_ptr(),
+                            gate_bytes, host_lengths, rows, stride, scale, stream)
+            else:
+                rc = baseline(*inputs, lengths.data_ptr(), expected.data_ptr(), rows, h, kv, d,
+                              page, stride, stride, scale, stream)
+            if rc:
+                raise RuntimeError(f"GQA launch failed {rc=} {candidate=} {sizes=}")
+
+        run(False)
+        run(True)
+        if not torch.isfinite(expected).all() or not torch.equal(expected.view(torch.int16), actual.view(torch.int16)):
+            raise AssertionError(f"GQA bit mismatch {sizes=} {first=}")
+        return run, actual, lengths, expected
+
+    for sizes in (
+        [1, 64, 65, 213],
+        [1023, 1024, 1025, 3919],
+        [4754, capacity - 1, capacity, capacity + 1],
+        [214, 3919, 1023, 4754],
+    ):
+        for width in (2, 3, 4):
+            _, batch, _, _ = launches(0, sizes[:width])
+            for row, length in enumerate(sizes[:width]):
+                _, single, _, _ = launches(row, [length])
+                if not torch.equal(single.view(torch.int16), batch[row:row + 1].view(torch.int16)):
+                    raise AssertionError(f"GQA batch bit mismatch {sizes=} {width=} {row=}")
+    print("[PASS] direct vs decode GQA and C1 vs C2/C3/C4 bitwise")
+
+    # Capture a mixed launch and change every row's route on replay. Poison
+    # scores each time to catch a missing producer or a stale scratch offset.
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        stream = side.cuda_stream
+        run, actual, lengths, expected = launches(0, [214, 3919, 1023, 4754])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=side):
+            run(True)
+        for replay in ([1024, 213, capacity, capacity + 1], [214, 3919, 1023, 4754]):
+            lengths.copy_(torch.tensor(replay, device=q.device, dtype=torch.int32))
+            scratch.fill_(float("nan"))
+            actual.fill_(float("nan"))
+            run(False)
+            graph.replay()
+            if not torch.equal(expected.view(torch.int16), actual.view(torch.int16)):
+                raise AssertionError(f"GQA graph replay bit mismatch {replay=}")
+    torch.cuda.current_stream().wait_stream(side)
+    stream = torch.cuda.current_stream().cuda_stream
+    print("[PASS] single captured GQA graph replay across both cutoffs")
+    if not timing:
+        return
+
+    passed = True
+    for length in (214, 3919, 4754):
+        run, _, _, _ = launches(0, [length])
+        times = []
+        for candidate in (False, True):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(100):
+                run(candidate)
+            end.record()
+            end.synchronize()
+            times.append(start.elapsed_time(end) * 10)  # ms per 100 -> us per layer
+        ratio = times[1] / times[0]
+        print(json.dumps(dict(length=length, baseline_us=times[0], staged_us=times[1], ratio=ratio)))
+        passed &= ratio <= (1.05 if length == 214 else 0.9)
+    if not passed:
+        raise RuntimeError("stage-qk missed the C1 timing bar")
+
+
 def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
-    """Exercise all 4 exported standalone ASR CUDA kernels (`qknorm_neox_rope_kv_store_bf16`,
+    """Exercise the four shared standalone ASR CUDA kernels (`qknorm_neox_rope_kv_store_bf16`,
     `gqa_bf16_paged`, `silu_mul_split_bf16`, `argmax_f32`) against right-aligned VMM PROT_NONE
     guard pages AND a big-pid (> 2^31 / page_stride) virtual KV pool so any 32-bit offset
     overflow or 1-element tail overrun traps immediately. Owner-internal kernels (audio STFT/
@@ -916,7 +1040,7 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
         assert rc == 0, f"big-pid gqa failed: {rc}"
         torch.cuda.synchronize()
         assert torch.isfinite(out).all() and out.abs().sum().item() > 0.0
-        print(f"[PASS] VMM PROT_NONE guard pages (all 4 standalone kernels) + big-pid={big_pid} (>2^31 elements) 64-bit addressing clean")
+        print(f"[PASS] VMM PROT_NONE guard pages (four shared kernels) + big-pid={big_pid} (>2^31 elements) 64-bit addressing clean")
     finally:
         if h_k.value:
             cuda.cuMemUnmap(ctypes.c_uint64(va_k.value + map_start), map_len)
@@ -2122,7 +2246,7 @@ def run_http_wer_and_hallucination_gate(
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Qwen3-ASR-0.6B GPU Oracle, Memcheck & WER Gate")
-    p.add_argument("--mode", choices=("guard-pages", "oracle", "wer", "all"), required=True)
+    p.add_argument("--mode", choices=("stage-qk", "guard-pages", "oracle", "wer", "all"), required=True)
     p.add_argument("--native-lib", type=Path, help="Path to libcuteafd_native.so")
     p.add_argument("--snapshot", type=Path, help="Path to Qwen/Qwen3-ASR-0.6B HF snapshot")
     p.add_argument("--speech-wav", type=Path, help="Path to real speech WAV clip for oracle verification")
@@ -2136,6 +2260,9 @@ def main() -> int:
     if args.mode in ("guard-pages", "all"):
         assert args.native_lib, "--native-lib is required for guard-pages"
         run_guard_page_and_big_pid_checks(args.native_lib, args.device)
+    if args.mode in ("stage-qk", "all"):
+        assert args.native_lib, "--native-lib is required for stage-qk"
+        run_stage_qk(args.native_lib, args.device, timing=args.mode == "stage-qk")
     if args.mode in ("oracle", "all"):
         assert args.native_lib and args.snapshot and args.speech_wav, (
             "--native-lib, --snapshot, and --speech-wav are required for oracle"
