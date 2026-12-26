@@ -197,6 +197,23 @@ fn archived_container_xml_keeps_reasoning_and_terminal_deltas_separate() {
     check_container_splits(case, reason, &call, &expected, r#"\</arg_val"#);
 }
 
+#[test]
+fn mixed_xml_distinguishes_literal_text_from_json_at_every_split() {
+    let array = json!({"type":"array","items":{"type":"string"}});
+    for (text, raw, expected, cut) in [
+        (json!({"const":"x"}), r#"["</arg_value>"]"#, json!(["</arg_value>"]), "</arg_val"),
+        (json!({"const":"x"}), "x", json!("x"), "<arg_value>x"),
+        (json!({"type":"string"}), r#"["unfinished"#, json!(r#"["unfinished"#), "unfinished"),
+        (json!({"type":"string"}), r#"{"unfinished"#, json!(r#"{"unfinished"#), "unfinished"),
+        (json!({"enum":["x", " [\""]}), " [\"", json!(" [\""), "<arg_value> ["),
+    ] {
+        let schema = json!({"anyOf":[text, array]});
+        let case = json!({"tools":[{"function":{"parameters":{"type":"object","properties":{"tags":schema}}}}]});
+        let call = format!("<tool_call>lookup\n<arg_key>tags</arg_key>\n<arg_value>{raw}</arg_value>\n</tool_call>");
+        check_container_splits(&case, "Lookup.", &call, &json!({"tags":expected}), cut);
+    }
+}
+
 fn check_container_splits(case: &Value, reason: &str, call: &str, expected: &Value, nested_cut: &str) {
     let tool = ToolDefinition { name: "lookup".into(), description: None, strict: None,
         parameters: case["tools"][0]["function"]["parameters"].clone() };

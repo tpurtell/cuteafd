@@ -93,6 +93,21 @@ impl JsonString {
     }
 }
 
+// Ling writes strings unquoted. Only use JSON framing for a mixed value
+// when every text alternative rules out a leading bracket or brace.
+fn text_can_start_container(schema: &serde_json::Value, root: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let starts = |value: &Value| value.as_str().is_some_and(|text| text.trim_start().starts_with(['[', '{']));
+    if let Some(value) = schema.get("const") { return starts(value); }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values.iter().any(starts);
+    }
+    if let Some(branches) = schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(Value::as_array) {
+        return branches.iter().any(|branch| text_can_start_container(branch, root));
+    }
+    crate::openai::tools::schema_kinds(schema, root, 0).is_none_or(|kinds| kinds.contains("string"))
+}
+
 /// A call being read; nothing of it goes out before its closing tag.
 #[derive(Debug, Default)]
 struct Call {
@@ -104,8 +119,8 @@ struct Call {
     /// The pieces of the argument being read.
     value: Vec<String>,
     string_open: bool,
-    /// The value is text or another one: it ends at the first closing tag.
-    mixed: bool,
+    /// A mixed parameter may contain raw text starting like a JSON container.
+    ambiguous_container: bool,
     /// Cursor into the buffered Ling JSON container, reset for each key.
     container: Option<(usize, JsonString)>,
     /// The current value repeats a key already read: it is consumed but not
@@ -455,7 +470,8 @@ impl GlmOutputParser {
                     call.skip_value = true;
                 }
                 let declared = Declared::parameter(self.options.tools.as_deref().unwrap_or_default(), &call.name, key);
-                call.mixed = matches!(declared, Some(Declared::Mixed(..)));
+                call.ambiguous_container = self.ling_roles && matches!(declared,
+                    Some(Declared::Mixed(schema, root)) if text_can_start_container(schema, root));
                 if matches!(declared, Some(Declared::Text)) {
                     let label = format!("{}:\"", serde_json::to_string(key).expect("string key"));
                     call.value.push(label.clone());
@@ -483,7 +499,7 @@ impl GlmOutputParser {
     // first closing tag even when their contents look like JSON.
     fn value_end(&mut self) -> Option<usize> {
         let call = self.call.as_mut().expect("a call is open");
-        if !self.ling_roles || call.string_open || call.mixed
+        if !self.ling_roles || call.string_open || call.ambiguous_container
             || (call.container.is_none() && !self.pending.trim_start().starts_with(['[', '{']))
         {
             return self.pending.find(ARG_VALUE_END);
