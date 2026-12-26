@@ -10,7 +10,15 @@ impl TowerSpec {
     /// Keep out of from_snapshot until Ling positions and serving are qualified.
     pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
-        let mut tensors = tower_catalog_matching(snapshot, is_vision_tensor)?;
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
+        let (source, mut tensors) = if ling_model(&cfg) == Some(LingModel::Flash33)
+            && cuteafd_loader_io::formats::fitq2::detected(&cfg) {
+            let (source, tensors) = ling_fitq::Sources::open(snapshot)
+                .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+            (Some(Arc::new(source)), tensors)
+        } else {
+            (None, tower_catalog_matching(snapshot, is_vision_tensor)?)
+        };
         let plan = LingVisionPlan::from_headers(&cfg, tensors.values().map(|(_, m)| m), max_tokens)
             .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
         let native = plan
@@ -55,7 +63,9 @@ impl TowerSpec {
             "f32 reciprocal pow(theta=10000,index/18)",
             "Ling still vision rotary inverse frequencies",
         );
-        Self::from_parts_with_constants(native, reads, vec![table])
+        let mut spec=Self::from_parts_with_constants(native, reads, vec![table])?;
+        spec.ling_fitq=source;
+        Ok(spec)
     }
 }
 

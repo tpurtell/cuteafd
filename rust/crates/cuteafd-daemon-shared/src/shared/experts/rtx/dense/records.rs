@@ -224,6 +224,10 @@ impl ScaleRepeat {
 /// One GPU transform of a step's staged bytes (byte offsets are into the staging).
 #[derive(Clone)]
 pub enum Job {
+    /// Stock Ling FITQ vision. Each window receives scales, input signs and
+    /// the corresponding input-major bands. No output rotation on the tower.
+    FitqVision { decoder: std::sync::Arc<cuteafd_loader_io::formats::fitq2::RotatedRows>,
+        rows: Range<usize>, sign_bytes: usize, dst: CuteafdDeviceBuffer },
     /// Initialize only this admitted destination slice; no source/staging owner.
     Zero { dst: CuteafdDeviceBuffer },
     /// Staged bytes `at..at + bytes` copied unchanged to `dst`.
@@ -693,6 +697,15 @@ impl Step {
                         }
                     }
                     ensure!(status.bytes() == [0; 4], "checkpoint I64 router ID exceeds I32 range");
+                }
+                Job::FitqVision { ref decoder, ref rows, sign_bytes, dst } => {
+                    ensure!(dst.device_id == self.device && self.rects.len()==3 && self.bytes()<=staged.len(),
+                        "invalid vision push window");
+                    let (scales,rest)=staged[..self.bytes()].split_at_checked(4*rows.len()).context("vision scales")?;
+                    let (signs,tiles)=rest.split_at_checked(sign_bytes).context("vision signs")?;
+                    let mut bf16=vec![0u8;dst.bytes];
+                    decoder.decode(&self.rects[2].name, rows.clone(), scales, [signs,&[]], tiles, &mut bf16)?;
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst,&bf16))?;
                 }
                 Job::NarrowF32Bf16 { at, bytes, dst } => {
                     ensure!(at + bytes <= staged.len() && bytes % 4 == 0 && dst.bytes >= bytes / 2,

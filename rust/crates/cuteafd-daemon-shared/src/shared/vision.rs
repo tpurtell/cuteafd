@@ -17,6 +17,7 @@ pub use read_transform::ReadTransform;
 pub mod mistral;
 mod qwen;
 mod ling;
+mod ling_fitq;
 pub mod ling_media;
 pub mod local;
 pub mod still;
@@ -157,6 +158,7 @@ pub struct TowerSpec {
     reads: Vec<TensorRead>,
     constants: Vec<ConstantRegion>,
     family: Option<cuteafd_loader_io::media::ImageFamily>,
+    ling_fitq: Option<Arc<ling_fitq::Sources>>,
 }
 impl TowerSpec {
     pub fn with_family(mut self, family: cuteafd_loader_io::media::ImageFamily) -> Self {
@@ -189,7 +191,7 @@ impl TowerSpec {
         constants::validate_regions(&constants, native.weight_bytes,
             ranges.iter().map(|&(start,end)| (start as u64,(end-start) as u64)))
             .map_err(VisionError::Unsupported)?;
-        Ok(Self { native, reads, constants, family: None })
+        Ok(Self { native, reads, constants, ling_fitq: None, family: None })
     }
     pub fn constant_regions(&self) -> &[ConstantRegion] { &self.constants }
     fn validate_constants(&self) -> Result<()> {
@@ -206,7 +208,13 @@ impl TowerSpec {
     /// BF16 vectors widen in the same windows `push::Contribution` records.
     pub fn staged_rects(&self) -> Vec<crate::shared::experts::rtx::dense::Rect> {
         self.reads.iter().filter(|read| read.transform!=ReadTransform::Direct)
-            .flat_map(|read| push::transform_windows(&read.path, &read.metadata,read.transform)).collect()
+            .flat_map(|read| push::transform_windows(&read.path, &read.metadata,read.transform))
+            .chain(self.ling_fitq.iter().flat_map(|source|source.rects())).collect()
+    }
+    /// Peak additional decoder workspace. The ordinary vision upload and push
+    /// staging buffers are accounted for by their respective owners.
+    pub fn decoded_host_bytes(&self, push: bool) -> usize {
+        self.ling_fitq.as_ref().map_or(0,|s|if push {s.push_bytes} else {s.mount_bytes})
     }
 }
 fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
@@ -523,6 +531,24 @@ impl TowerSpec {
                     m.name, read.destination
                 )));
             }
+            if let Some(source) = self.ling_fitq.as_ref() {
+                if let Some(matrix) = source.rows(&m.name).map_err(|e|VisionError::Unsupported(format!("{e:#}")))? {
+                    let [rows, cols] = matrix.shape();
+                    let stride = cols * 2;
+                    let block = (max_chunk_bytes / stride).min(cuteafd_loader_io::formats::fitq2::DECODE_ROWS)
+                        / matrix.row_step() * matrix.row_step();
+                    if block == 0 || rows * stride != resident {
+                        return Err(VisionError::Unsupported(format!("invalid Ling upload extent for {}", m.name)));
+                    }
+                    for start in (0..rows).step_by(block) {
+                        let end = (start + block).min(rows);
+                        raw.resize((end-start)*stride, 0);
+                        matrix.read_into(start..end, &mut raw).map_err(|e|VisionError::Unsupported(format!("{e:#}")))?;
+                        upload((read.destination+start*stride) as u64,&raw)?;
+                    }
+                    continue;
+                }
+            }
             let file = match &mut open_file {
                 Some((path, file)) if *path == read.path => file,
                 _ => {
@@ -593,6 +619,14 @@ impl TowerSpec {
         let mut weights = vec![0u8; self.native.weight_bytes as usize];
         for read in &self.reads {
             let m = &read.metadata;
+            if let Some(source)=self.ling_fitq.as_ref() {
+                if let Some(matrix)=source.rows(&m.name).map_err(|e|VisionError::Unsupported(format!("{e:#}")))? {
+                    let [rows, cols]=matrix.shape();
+                    matrix.read_into(0..rows, &mut weights[read.destination..read.destination+rows*cols*2])
+                        .map_err(|e|VisionError::Unsupported(format!("{e:#}")))?;
+                    continue;
+                }
+            }
             let mut file = File::open(&read.path)?;
             file.seek(SeekFrom::Start(m.byte_offset))?;
             let start = read.destination;
@@ -1407,7 +1441,7 @@ mod tests {
                 transform: ReadTransform::Bf16ToF32,
             }],
             constants:vec![ConstantRegion::fp32("rotary.inv_freq",128,[1.0],"one float","fixture")],
-            family: None,
+            ling_fitq: None, family: None,
         };
         let arena = spec.load_weights().unwrap();
         assert_eq!(&arena[0..4], &1.0f32.to_le_bytes());
@@ -1486,7 +1520,7 @@ mod tests {
                 "three floats",
                 "fixture",
             )],
-            family: None,
+            ling_fitq: None, family: None,
         };
         let expected = spec.load_weights().unwrap();
         let mut streamed = vec![0u8; spec.native.weight_bytes as usize];
