@@ -6,6 +6,7 @@
 //! itself, and the row that completes the block for good writes it again.
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_ling33::families::ling33::cache::{INDEX_POOLS_PER_PAGE, INDEX_RATIO};
+use std::cell::Cell;
 
 /// Complete blocks of a sequence of `tokens` tokens.
 pub const fn blocks(tokens: usize) -> usize { tokens / INDEX_RATIO }
@@ -30,7 +31,7 @@ pub struct IndexPool {
     /// For every page the place it has in its sequence, as `ling33_index_expand` reads it. Free pages keep their last one.
     logical: Vec<i32>,
     /// Whether `logical` has changed since [`Self::uploaded`].
-    stale: bool,
+    stale: Cell<bool>,
 }
 
 impl IndexPool {
@@ -40,7 +41,7 @@ impl IndexPool {
         // A launch addresses keys in 32 bits.
         ensure!(pages < i32::MAX as usize / INDEX_POOLS_PER_PAGE, "Ling-3.3 index page {pages} is past the 32-bit key slots");
         // Handed out from the back, so in ascending order at first.
-        Ok(Self { free: (0..end).rev().collect(), sequences: vec![Sequence::default(); slots], logical: vec![0; pages + 1], stale: true })
+        Ok(Self { free: (0..end).rev().collect(), sequences: vec![Sequence::default(); slots], logical: vec![0; pages + 1], stale: Cell::new(true) })
     }
 
     fn sequence(&self, slot: usize) -> Result<&Sequence> {
@@ -60,7 +61,7 @@ impl IndexPool {
             self.logical[page as usize] = sequence.pages.len() as i32;
             sequence.pages.push(page);
         }
-        self.stale |= wanted > 0;
+        if wanted > 0 { self.stale.set(true); }
         (sequence.floor, sequence.end) = (start, start + rows);
         Ok(())
     }
@@ -104,10 +105,10 @@ impl IndexPool {
     pub fn free(&self) -> usize { self.free.len() }
 
     /// The table of all pages if a GPU's copy is out of date.
-    pub fn changed(&self) -> Option<&[i32]> { self.stale.then_some(&self.logical) }
+    pub fn changed(&self) -> Option<&[i32]> { self.stale.get().then_some(&self.logical) }
 
     /// Every GPU has the table as it is now.
-    pub fn uploaded(&mut self) { self.stale = false; }
+    pub fn uploaded(&self) { self.stale.set(false); }
 
     /// Entries of the table on a GPU.
     pub fn table_entries(&self) -> usize { self.logical.len() }

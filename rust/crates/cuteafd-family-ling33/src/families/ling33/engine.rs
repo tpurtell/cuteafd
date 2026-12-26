@@ -1,1 +1,668 @@
-//! The engine. Not built yet (#1398).
+//! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
+use super::{
+    layers::{Buf, Join, Op, Schedule, Shape},
+    memory::{inner, offset, place, Arena, UPLOADED},
+    owners::Owner,
+    pools::IndexPool,
+    programs::{Bound, Commit, CommitGrid, Rank, Route},
+    projections::{matrix_shape, Live, Projections},
+    tables::{self, Kept, Layout, Span, StepTables},
+    weights::Weights,
+};
+use crate::shared::{
+    launch_grid::Fp8QuantizeGrid,
+    memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag},
+    peer_split::{terminal_sequence, PeerExchange, RankDevice, TerminalOwner, DIRECT},
+    prefix::view,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::memory_layout::{arena_class, ArenaTag};
+use cuteafd_ffi::{programs::Programs, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer, DecodeStepHeader, DecodeStepHeaderDeviceRef};
+use cuteafd_loader_ling33::families::ling33::{
+    cache::{CacheLayout, KdaState, StateLayout, CSA_TAIL_BYTES},
+    dense::{DenseCard, DensePrecision},
+    launch::Launch,
+    programs::StepPrograms,
+    step::{pinned_tables, StepLayout},
+    Ling33Config,
+};
+use cuteafd_loader_placement::{placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES,
+    serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
+use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
+
+/// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpertCall {
+    /// The GPU it is on. Two GPUs both make every call, with the same rows and routes.
+    pub gpu: usize,
+    /// The arena of the step or unit, 0 for decode.
+    pub wave: usize,
+    pub layer: usize,
+    pub rows: usize,
+    pub input: Buffer,
+    pub route_ids: Buffer,
+    pub route_weights: Buffer,
+    /// The router's rows, which nobody needs any more.
+    pub scratch: Buffer,
+    /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
+    pub shared: Buffer,
+    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
+    pub out: Buffer,
+}
+
+/// The parts of a step outside the launch list. All work is ordered on `stream`, that of the GPU.
+pub trait StepHost {
+    /// Fills `rows` BF16 rows of `hidden`: tokens, and image rows in their places. `wave` is the step's arena.
+    fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()>;
+    fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
+    fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
+    /// `hidden` is the complete stream before layer `boundary`. After the last layer `normed` has its rows after the
+    /// final norm as well, whose logits the head makes next.
+    fn tap(&mut self, boundary: usize, hidden: Buffer, normed: Option<Buffer>, rows: usize, stream: *mut c_void) -> Result<()>;
+    /// `input` are the rows after the final norm.
+    fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()>;
+}
+
+/// Records and index keys of the MLA layers that one GPU has, shared with the prefix cache.
+#[derive(Clone)]
+pub struct Cache<'a> {
+    pub layout: CacheLayout,
+    records: Rc<Allocation<'a>>,
+    keys: Rc<Allocation<'a>>,
+    /// For every index page its place in its sequence ([`IndexPool`]).
+    logical: Rc<Allocation<'a>>,
+}
+
+impl<'a> Cache<'a> {
+    pub fn new(device: Device<'a>, layout: CacheLayout) -> Result<Self> {
+        // Whole units of the driver, which the plan counts.
+        let rounded = |bytes: usize| bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+        let logical = (layout.index_history_pages + 1) * 4;
+        Ok(Self { records: Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("ling33/records"))?),
+            keys: Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("ling33/index-keys"))?),
+            logical: Rc::new(Allocation::new(device, logical, Tag::kv("ling33/index-pages"))?), layout })
+    }
+
+    pub fn records(&self) -> Buffer { self.records.buffer }
+    pub fn keys(&self) -> Buffer { self.keys.buffer }
+    pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> { vec![self.records.clone(), self.keys.clone()] }
+
+    fn local(&self, n: usize) -> Result<usize> {
+        self.layout.local_bank(n).with_context(|| format!("GPU {} has no records of Ling-3.3's MLA layer {n}", self.layout.gpu))
+    }
+
+    /// The records of the `n`-th MLA layer: history pages and the padding page.
+    pub fn bank(&self, n: usize) -> Result<Buffer> {
+        let range = self.layout.bank(self.local(n)?);
+        view(self.records.buffer, range.start, range.len())
+    }
+
+    pub fn index_bank(&self, n: usize) -> Result<Buffer> {
+        let range = self.layout.index_bank(self.local(n)?);
+        view(self.keys.buffer, range.start, range.len())
+    }
+}
+
+/// What one GPU keeps of every sequence between steps, and of a step whose rows may still be rejected.
+pub struct States<'a> {
+    pub layout: StateLayout,
+    recurrent: Allocation<'a>,
+    conv: Allocation<'a>,
+    tails: Allocation<'a>,
+    replay: Allocation<'a>,
+    index_replay: Allocation<'a>,
+}
+
+impl<'a> States<'a> {
+    fn new(device: Device<'a>, layout: StateLayout) -> Result<Self> {
+        let owner = |bytes: usize, name| Allocation::new(device, bytes.max(16), Tag::kv(name));
+        Ok(Self { recurrent: owner(layout.kda_state_bytes()?, "ling33/kda-state")?, conv: owner(layout.kda_conv_bytes()?, "ling33/kda-conv")?,
+            tails: owner(layout.tails_bytes()?, "ling33/open-blocks")?, replay: owner(layout.kda_replay_bytes()?, "ling33/kda-replay")?,
+            index_replay: owner(layout.index_replay_bytes()?, "ling33/index-replay")?, layout })
+    }
+
+    /// The `n`-th of all MLA layers among those of this GPU.
+    fn local(&self, cfg: &Ling33Config, n: usize) -> Result<usize> {
+        let layer = *cfg.mla_layers().get(n).with_context(|| format!("Ling-3.3 has no MLA layer {n}"))?;
+        self.layout.owned_mla_layers.iter().position(|&owned| owned == layer)
+            .with_context(|| format!("GPU {} has no open blocks of Ling-3.3's layer {layer}", self.layout.gpu))
+    }
+
+    fn part(owner: &Allocation<'a>, range: Range<usize>) -> Result<Buffer> { view(owner.buffer, range.start, range.len()) }
+
+    /// The open blocks of all sequences in one MLA layer.
+    fn tails_of(&self, local: usize) -> Result<Buffer> {
+        let slots = self.layout.slots;
+        Self::part(&self.tails, self.layout.tail(local, 0).start..self.layout.tail(local, slots - 1).end)
+    }
+
+    /// The recurrent and the convolution state of one sequence in every KDA layer.
+    fn slot(&self, slot: usize) -> Result<Vec<Buffer>> {
+        (0..self.layout.kda.layers).flat_map(|layer| [Self::part(&self.recurrent, self.layout.slot(layer, slot)),
+            Self::part(&self.conv, self.layout.conv_slot(layer, slot))]).collect()
+    }
+
+    fn owners(&self, gpu: usize) -> Vec<Owner> {
+        [("kda.state", &self.recurrent), ("kda.conv", &self.conv), ("csa.tails", &self.tails), ("kda.replay", &self.replay),
+            ("csa.replay", &self.index_replay)].map(|(name, owner)| Owner::device(format!("ling33.r{gpu}.{name}"), owner.raw_buffer())).into()
+    }
+}
+
+/// A decode step (wave 0) or a prefill unit (wave 1 + its slot), with its tables uploaded. Both GPUs have the same ones.
+pub struct Frame {
+    wave: usize,
+    route: Route,
+    pub tables: StepTables,
+}
+
+impl Frame {
+    pub fn wave(&self) -> usize { self.wave }
+}
+
+/// Which receive buffer a join uses. Units overlap, so it is not the layer that decides: between two uses of a buffer lies
+/// the join in the other one, which the peer sends only after it has read this one.
+#[derive(Debug, Default)]
+struct Turns(Cell<usize>);
+
+impl Turns {
+    fn next(&self) -> usize { self.0.replace(1 - self.0.get()) }
+}
+
+/// Everything on one GPU.
+pub struct Gpu<'a> {
+    rank: Rank,
+    pub cache: Cache<'a>,
+    pub states: States<'a>,
+    pub weights: Weights<'a>,
+    pub(super) projections: Projections<'a>,
+    decode: Bound<'a>,
+    prefill: Bound<'a>,
+    commit: Commit<'a>,
+    step: DeviceArena<'a, arena_class::ReadWrite>,
+    waves: Vec<DeviceArena<'a, arena_class::ReadWrite>>,
+    scratch: Allocation<'a>,
+    turns: Turns,
+    /// How many rows of the decode step count.
+    live: Live,
+    /// The uploaded tables, by the names that the plan gives their pinned copies.
+    uploaded: Vec<(String, Buffer)>,
+    /// Last: everything above is freed only after its work.
+    pub stream: Rc<Stream<'a>>,
+}
+
+pub struct Engine<'a> {
+    pub cfg: Ling33Config,
+    /// Decode steps and prefill units run the same launches.
+    pub list: Schedule,
+    pub layout: Layout,
+    /// Rows of the largest prefill unit.
+    pub prefill_rows: usize,
+    decode_route: Route,
+    /// Two GPUs: what they send each other.
+    pub halves: Option<PeerExchange<'a>>,
+    pub gpus: Vec<Gpu<'a>>,
+}
+
+impl Drop for Engine<'_> {
+    fn drop(&mut self) {
+        // Queued launches still use the buffers.
+        if let Err(error) = self.stop(&[], || Ok(())) {
+            tracing::error!("Ling-3.3 stream did not drain: {error:#}");
+            std::process::abort();
+        }
+    }
+}
+
+/// What a deployment fixes before the engine starts, all of it from the memory plan.
+pub struct Plan<'p> {
+    pub precision: DensePrecision,
+    pub programs: &'p StepPrograms,
+    pub kda_state: KdaState,
+    pub decode_rows: usize,
+    pub prefill_rows: usize,
+    /// Tokens a sequence may have.
+    pub context: usize,
+}
+
+/// One GPU of the plan, with its weights.
+pub struct Part<'a, 'p> {
+    pub device: Device<'a>,
+    pub weights: Weights<'a>,
+    pub card: &'p DenseCard,
+    pub step: StepLayout,
+    pub cache: CacheLayout,
+    pub states: StateLayout,
+}
+
+fn state_dtype(state: KdaState) -> StateDtype {
+    match state { KdaState::F32 => StateDtype::Float32, KdaState::Bf16 => StateDtype::BFloat16 }
+}
+
+impl<'a> Engine<'a> {
+    /// The engine of `launch`, with `pages` record pages of every MLA layer and `slots` sequences. `load` gives the dense
+    /// weights of each GPU, mounted or pushed. `marks` only sizes the plan's states; the prefix cache holds them.
+    pub fn open(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, slots: usize, marks: usize, taps: &[usize],
+        mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
+        let (cfg, shape, gpus) = (&launch.catalog.cfg, &launch.shape, launch.shape.gpus);
+        ensure!(devices.len() == gpus, "Ling-3.3 was planned for {gpus} GPUs, not {}", devices.len());
+        // `programs` has the variants for one kind of card.
+        let sms = devices.iter().map(|device| device.run(|| device.library.sm_count())).collect::<Result<Vec<_>>>()?;
+        ensure!(sms.iter().all(|&sm| sm == sms[0]), "Ling-3.3 runs on two GPUs of the same kind, not with {sms:?} SMs");
+        let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
+            Ok(Part { device, weights: load(gpu, device, card)?, card, step: launch.step_layout(gpu)?,
+                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages)?, states: launch.state_layout(gpu, slots, marks)? })
+        }).collect::<Result<_>>()?;
+        let plan = Plan { precision: launch.precision, programs: &launch.steps, kda_state: launch.kda_state, decode_rows: shape.decode_rows,
+            prefill_rows: shape.prefill_rows, context: shape.context };
+        Self::new(programs, cfg.clone(), parts, plan, taps)
+    }
+
+    pub fn new(programs: &'a Programs<'a>, cfg: Ling33Config, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize]) -> Result<Self> {
+        let gpus = parts.len();
+        ensure!(matches!(gpus, 1 | 2), "Ling-3.3 on {gpus} GPUs");
+        let decode_route = Route::decode(plan.decode_rows)?;
+        let list = Schedule::new(&cfg, gpus, taps);
+        let rows = plan.decode_rows.max(plan.prefill_rows);
+        let cache = &parts[0].cache;
+        ensure!(parts.iter().all(|part| (part.cache.history_pages, part.cache.index_history_pages) == (cache.history_pages, cache.index_history_pages)),
+            "Ling-3.3's GPUs have different numbers of pages");
+        let layout = Layout { history_pages: cache.history_pages, index_pages: cache.index_history_pages, context: plan.context,
+            decode_rows: plan.decode_rows };
+        let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
+            let rank = Rank { gpus, gpu, kv: part.cache.kv_cache, state: state_dtype(plan.kda_state) };
+            Gpu::new(programs, &cfg, &list, rank, decode_route, part, &plan, rows)
+        }).collect::<Result<Vec<_>>>()?;
+        let halves = (gpus.len() == 2).then(|| {
+            let library = gpus[0].stream.device.library;
+            // The halves go over in BF16.
+            PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * cfg.hidden * 2,
+                plan.decode_rows * cfg.hidden * 2)
+        }).transpose()?;
+        Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, gpus })
+    }
+
+    /// Everything allocated for it.
+    pub fn owners(&self) -> Result<Vec<Owner>> {
+        let mut out = Vec::new();
+        for gpu in &self.gpus {
+            let n = gpu.rank.gpu;
+            out.extend(std::iter::once(&gpu.step).chain(&gpu.waves).map(|arena| Owner::device(arena.layout().id(), arena.allocation().raw_buffer())));
+            out.extend([("kv", &*gpu.cache.records), ("index", &*gpu.cache.keys), ("index_pages", &*gpu.cache.logical)]
+                .map(|(name, owner)| Owner::device(format!("ling33.cache.{n}.{name}"), owner.raw_buffer())));
+            out.extend(gpu.states.owners(n));
+            out.push(Owner::device(format!("ling33.scratch.{n}"), gpu.scratch.raw_buffer()));
+            let backing = gpu.weights.backing()?;
+            out.push(Owner::device(backing.id, backing.buffer));
+            out.extend(gpu.projections.owners(n));
+            for (id, table) in &gpu.uploaded {
+                let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(*table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
+                out.push(Owner { id: id.clone(), card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 });
+            }
+        }
+        if let Some(halves) = &self.halves {
+            out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
+                Owner::device(format!("ling33.peer.{n}.{}", name.trim_start_matches("peer.")), buffer)));
+        }
+        Ok(out)
+    }
+
+    /// GPU 0, which has the embedding and the head.
+    pub fn lead(&self) -> &Gpu<'a> { &self.gpus[0] }
+
+    /// The pool of index pages that fits this engine's caches.
+    pub fn index_pool(&self) -> Result<IndexPool> { IndexPool::new(self.lead().states.layout.slots, self.layout.index_pages) }
+
+    /// Prefill units that may be in flight.
+    pub fn waves(&self) -> usize { self.lead().waves.len() - 1 }
+
+    pub fn drain(&self) -> Result<()> { self.gpus.iter().try_for_each(Gpu::drain) }
+
+    /// Waits for all work, for good. On two GPUs one may wait for what the other never got to send, here or in one of
+    /// `others`; this releases it, and nothing can be exchanged afterwards. `quiesce` does the same for the Sparks.
+    pub fn stop(&self, others: &[&dyn TerminalOwner], quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.lead().stream.device.run(|| {
+            let halves = self.halves.iter().map(|halves| halves as &dyn TerminalOwner);
+            let owners = halves.chain(others.iter().copied()).collect::<Vec<_>>();
+            terminal_sequence(&owners, quiesce, || self.drain())
+        })
+    }
+
+    /// FP32 rows over the vocabulary.
+    pub fn logits(&self) -> Result<Buffer> { named(&self.lead().step, "logits") }
+
+    /// The rows that a decode step of `rows` rows launches.
+    pub fn bucket(&self, rows: usize) -> usize {
+        // The programs that write and read BMS records do not know of rows that do not count.
+        if self.lead().rank.kv.is_bms() { rows } else { zero_waste_row_bucket(rows, self.layout.decode_rows) }
+    }
+
+    /// Tells every GPU that `live` rows of the next step's `bucket` count.
+    fn count_rows(&self, live: usize, bucket: usize) -> Result<()> {
+        // Of all rows, then of those from the 64th on, as a step of its own.
+        let whole = DecodeStepHeader::new(live, bucket, false)?;
+        let rest = DecodeStepHeader { live_rows: whole.stripe2_live_rows, bucket_rows: whole.bucket_rows, ..Default::default() };
+        let headers = [*whole.as_bytes(), *rest.as_bytes()].concat();
+        self.gpus.iter().try_for_each(|gpu| gpu.upload(gpu.live.all.buffer(), &headers))
+    }
+
+    /// Uploads the tables of a decode step. `spec`: its rows may be rejected, and [`Self::commit`] says which are not.
+    pub fn begin_decode(&self, pool: &IndexPool, spans: &[Span<'_>], spec: bool) -> Result<Frame> {
+        let live = spans.iter().map(|span| span.rows).sum::<usize>();
+        ensure!((1..=self.layout.decode_rows).contains(&live), "Ling-3.3 decode step of {live} rows, planned for {}", self.layout.decode_rows);
+        let bucket = self.bucket(live);
+        self.count_rows(live, bucket)?;
+        self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? })
+    }
+
+    /// Uploads the tables of the prefill unit in flight slot `slot`.
+    pub fn begin_prefill(&self, slot: usize, pool: &IndexPool, spans: &[Span<'_>]) -> Result<Frame> {
+        ensure!(spans.iter().map(|span| span.rows).sum::<usize>() <= self.prefill_rows, "Ling-3.3 prefill unit of more than {} rows", self.prefill_rows);
+        self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)? })
+    }
+
+    fn begin(&self, pool: &IndexPool, frame: Frame) -> Result<Frame> {
+        let tables = &frame.tables;
+        ensure!(tables.sequences.len() <= self.lead().states.layout.slots, "Ling-3.3 step of {} sequences", tables.sequences.len());
+        for gpu in &self.gpus {
+            for buf in UPLOADED {
+                gpu.write(frame.wave, buf, match buf {
+                    Buf::Positions3d => bytes(&tables.positions_3d),
+                    Buf::SeqPositions => bytes(&tables.seq_positions),
+                    Buf::KvSlots => bytes(&tables.kv_slots),
+                    Buf::PoolSlots => bytes(&tables.pool_slots),
+                    Buf::KdaSlots => bytes(&tables.kda_slots),
+                    Buf::SeqFirst => bytes(&tables.seq_first),
+                    Buf::PageTable => bytes(&tables.page_table),
+                    Buf::PoolTable => bytes(&tables.pool_table),
+                    Buf::PoolLengths => bytes(&tables.pool_lengths),
+                    other => bail!("{other:?} is no table of a step"),
+                })?;
+            }
+            if let Some(logical) = pool.changed() { gpu.upload(gpu.cache.logical.buffer, bytes(logical))?; }
+            for &slot in &tables.fresh { gpu.zero(&gpu.states.slot(slot)?)?; }
+        }
+        pool.uploaded();
+        Ok(frame)
+    }
+
+    /// Makes the accepted rows of the last decode step final, whose `rows` rows could be rejected: recurrent states,
+    /// convolution states and open blocks of every sequence that goes on.
+    pub fn commit(&self, kept: &[Kept], rows: usize) -> Result<()> {
+        let table = tables::commit(kept, rows)?;
+        let sequences = table.len() / 3;
+        if sequences == 0 { return Ok(()); }
+        for gpu in &self.gpus {
+            let on_card = gpu.wave_buffer(0, "tables")?;
+            ensure!(table.len() * 4 <= on_card.bytes, "Ling-3.3 commit of {sequences} sequences, planned for {}", on_card.bytes / 12);
+            gpu.upload(on_card, bytes(&table))?;
+            let states = &gpu.states;
+            let grid = CommitGrid { sequences, kda_layers: states.layout.kda.layers, slots: states.layout.slots, mla_layers: states.layout.mla_layers };
+            let pointers = [states.recurrent.buffer, states.conv.buffer, states.replay.buffer, on_card, states.tails.buffer, states.index_replay.buffer]
+                .map(|buffer| buffer.ptr);
+            // SAFETY: the states of this GPU for `grid`, which live until `Drop` has drained the stream; the step is queued.
+            gpu.stream.device.run(|| unsafe { gpu.commit.launch(pointers, grid, gpu.stream.raw) })
+                .with_context(|| format!("Ling-3.3 commit on GPU {}", gpu.rank.gpu))?;
+        }
+        Ok(())
+    }
+
+    /// Queues the launches `ops` of a step or unit, on both GPUs.
+    pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
+        for at in ops {
+            let op = &self.list.ops[at];
+            for gpu in self.gpus.iter().filter(|gpu| self.list.runs_on(at, gpu.rank.gpu)) {
+                gpu.stream.device.run(|| self.launch(gpu, frame, op, host))
+                    .with_context(|| format!("Ling-3.3 launch {at} on GPU {}: {op:?}", gpu.rank.gpu))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(&self, gpu: &Gpu<'a>, frame: &Frame, op: &Op, host: &mut dyn StepHost) -> Result<()> {
+        let (n, stream) = (gpu.rank.gpu, gpu.stream.raw);
+        // The host has nothing to do with the padding of a bucket.
+        let rows = frame.tables.live;
+        let buffer = |buf| self.buffer(n, frame.wave, buf);
+        match *op {
+            Op::SendExperts { layer } => host.send(self.call(gpu, frame, layer)?, stream),
+            Op::LandExperts { layer } => host.land(self.call(gpu, frame, layer)?, stream),
+            Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, frame.wave, stream),
+            Op::Tap { boundary } => {
+                let normed = (boundary == self.cfg.layers).then(|| buffer(Buf::Input)).transpose()?;
+                host.tap(boundary, buffer(Buf::Hidden)?, normed, rows, stream)
+            }
+            Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
+            _ => self.local(gpu, frame, op),
+        }
+    }
+
+    /// What only the GPUs do.
+    fn local(&self, gpu: &Gpu<'a>, frame: &Frame, op: &Op) -> Result<()> {
+        let (n, gpus) = (gpu.rank.gpu, self.gpus.len());
+        let tables = &frame.tables;
+        // The GPUs exchange the rows that count; the launches take those of the bucket and the count.
+        let (rows, count, stream) = (tables.rows, tables.live, gpu.stream.raw);
+        let live = (frame.route != Route::Prefill).then_some(gpu.live);
+        let library = gpu.stream.device.library;
+        let bound = if frame.route == Route::Prefill { &gpu.prefill } else { &gpu.decode };
+        let buffer = |buf| self.buffer(n, frame.wave, buf);
+        let halves = || self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU");
+        let shape_of = |layer, matrix| matrix_shape(&self.cfg, layer, matrix, gpus);
+        let sum = || if gpus == 2 { named(&gpu.step, "reduction").map(Some) } else { Ok(None) };
+        let hidden = count * self.cfg.hidden * 2;
+        match *op {
+            Op::Program { .. } => {
+                let launch = |shape: &Shape| {
+                    let address = |buf| Ok(view(buffer(buf)?, offset(&self.cfg, buf, shape, gpus), 1)?.ptr);
+                    // SAFETY: the buffers hold the rows of the largest step on this device, and `Drop` drains first.
+                    unsafe { bound.launch(op, shape, address, live.map(|live| live.all.live_rows_ptr()), stream) }
+                };
+                if op.per_sequence() { tables.sequences.iter().try_for_each(launch) } else { launch(&tables.whole()) }
+            }
+            Op::Project { layer, matrix, input, output } => {
+                // SAFETY: as above; the list never gives a matrix the same buffer for both.
+                unsafe { gpu.projections.launch(&gpu.weights, shape_of(layer, matrix), layer, matrix, live, rows, buffer(input)?, sum()?,
+                    buffer(output)?, stream) }
+            }
+            Op::ProjectStack { layer, ref matrices, input, ref outputs } => {
+                let outputs = outputs.iter().map(|&output| buffer(output)).collect::<Result<Vec<_>>>()?;
+                // SAFETY: as above.
+                unsafe { gpu.projections.launch_stack(&gpu.weights, shape_of(layer, matrices[0]), layer, matrices, live, rows, buffer(input)?,
+                    &outputs, stream) }
+            }
+            Op::ProjectHalf { layer, matrix, input, output } => {
+                let sum = sum()?.context("a half on one GPU")?;
+                // SAFETY: as above.
+                unsafe { gpu.projections.half(&gpu.weights, shape_of(layer, matrix), layer, matrix, live, rows, buffer(input)?, sum,
+                    buffer(output)?, stream) }
+            }
+            Op::SelectRoutes { layer } => {
+                let bias = gpu.weights.weight(super::layers::Weight::RouterBias(layer))?;
+                let cfg = &self.cfg;
+                // SAFETY: logits and routes hold `rows` rows of this step.
+                unsafe {
+                    let (logits, ids, weights) = (buffer(Buf::RouterLogits)?.ptr, buffer(Buf::RouteIds)?.ptr, buffer(Buf::RouteWeights)?.ptr);
+                    let scale = cfg.routed_scaling as f32;
+                    match live {
+                        Some(live) => library.router_select_grouped_live(logits, bias.ptr, ids, weights, rows, cfg.experts, cfg.topk, cfg.n_group,
+                            cfg.topk_group, scale, true, live.all.live_rows_ptr(), stream),
+                        None => library.router_select_grouped(logits, bias.ptr, ids, weights, rows, cfg.experts, cfg.topk, cfg.n_group,
+                            cfg.topk_group, scale, true, stream),
+                    }
+                }
+            }
+            Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
+            Op::Share => self.send_rows(n, 0, frame.wave, Buf::Hidden, hidden),
+            Op::Hand { owner } => self.send_rows(n, owner, frame.wave, Buf::Delta, hidden),
+            Op::Join { join, output } => {
+                let halves = halves()?;
+                let turn = gpu.turns.next();
+                let (own, values) = (buffer(Buf::Half)?, count * self.cfg.hidden);
+                halves.push(n, turn, own.ptr, values * 2)?;
+                halves.wait(n, turn)?;
+                let received = halves.recv_buffer(n, turn)?;
+                let parts = if n == 0 { [own, received] } else { [received, own] };
+                match join {
+                    Join::Sum => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
+                    Join::Matrix { layer, matrix } => {
+                        let sum = sum()?.context("a half on one GPU")?;
+                        // SAFETY: as above; the wait has ordered the other GPU's rows.
+                        unsafe { gpu.projections.join(&gpu.weights, shape_of(layer, matrix), layer, matrix, count, parts, sum, buffer(output)?, stream) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `bytes` of `buf` go from GPU `from` to the same place on the other one. Queued on GPU `n`, which is either of them.
+    fn send_rows(&self, n: usize, from: usize, wave: usize, buf: Buf, bytes: usize) -> Result<()> {
+        let halves = self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU")?;
+        if n == from {
+            let to = self.buffer(1 - from, wave, buf)?;
+            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)?;
+        } else {
+            halves.signal(n, DIRECT)?;
+        }
+        halves.wait(n, DIRECT)
+    }
+
+    /// The whole buffer behind an operand on GPU `n`.
+    pub fn buffer(&self, n: usize, wave: usize, buf: Buf) -> Result<Buffer> {
+        let gpu = &self.gpus[n];
+        let whole = gpu.buffer(&self.cfg, wave, buf)?;
+        let start = inner(&self.cfg, buf, self.gpus.len(), self.layout.decode_rows.max(self.prefill_rows));
+        view(whole, start, whole.bytes - start)
+    }
+
+    fn call(&self, gpu: &Gpu<'a>, frame: &Frame, layer: usize) -> Result<ExpertCall> {
+        let n = gpu.rank.gpu;
+        let buffer = |buf| self.buffer(n, frame.wave, buf);
+        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?,
+            route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?, scratch: buffer(Buf::RouterLogits)?,
+            shared: buffer(Buf::Shared)?, out: buffer(if self.gpus.len() == 2 { Buf::Half } else { Buf::Delta })? })
+    }
+}
+
+impl<'a> Gpu<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(programs: &'a Programs<'a>, cfg: &Ling33Config, list: &Schedule, rank: Rank, decode_route: Route, part: Part<'a, '_>, plan: &Plan<'_>,
+        rows: usize) -> Result<Self> {
+        let Part { device, weights, card, step, cache, states } = part;
+        let projections = Projections::load(device, programs, cfg, list, &weights, rank.gpus, card, plan.precision, rows,
+            &effective_zero_waste_row_buckets(plan.decode_rows))?;
+        let quantize = Fp8QuantizeGrid::new(device.run(|| device.library.sm_count())?, None)?;
+        let bind = |route| device.run(|| Bound::new(programs, cfg, list, route, rank, quantize));
+        let (decode, prefill) = (bind(decode_route)?, bind(Route::Prefill)?);
+        let commit = device.run(|| Commit::bind(programs, decode_route, rank))?;
+        let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
+        ensure!(scratch <= plan.programs.scratch, "Ling-3.3's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
+        let replay = states.kda.replay_layer_bytes(states.decode_capacity)?;
+        ensure!(decode.kda_replay_bytes()? == replay && commit.replay_bytes == replay && commit.replay_rows == states.decode_capacity,
+            "Ling-3.3's programs replay {} bytes a KDA layer, the plan has {replay}", commit.replay_bytes);
+        ensure!(cfg.mla_layers().len() * CSA_TAIL_BYTES > 0 && cuteafd_ffi::ling33::TAIL_BYTES == CSA_TAIL_BYTES,
+            "Ling-3.3's open blocks have {CSA_TAIL_BYTES} bytes in the plan");
+        let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("ling33/step"));
+        let waves = step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<Vec<_>>>()?;
+        let header = named(waves.first().context("Ling-3.3 has no wave")?, "step_header")?;
+        let live = Live { all: DecodeStepHeaderDeviceRef::from_buffer(header)?, rest: DecodeStepHeaderDeviceRef::from_buffer(view(header, 16, 16)?)? };
+        let mut out = Self {
+            step: arena(step.step)?,
+            waves, live,
+            scratch: Allocation::new(device, scratch.max(16), Tag::workspace("ling33/scratch"))?,
+            cache: Cache::new(device, cache)?,
+            states: States::new(device, states)?,
+            stream: Rc::new(Stream::new(device)?),
+            turns: Turns::default(),
+            rank, weights, projections, decode, prefill, commit, uploaded: Vec::new(),
+        };
+        // Pinned memory for every table, before one GPU can wait for the other.
+        for (wave, (_, uploads)) in step.uploads.iter().enumerate() {
+            for (id, name, part) in pinned_tables(uploads) { out.uploaded.push((id, view(out.wave_buffer(wave, name)?, part.start, part.len())?)); }
+        }
+        out.uploaded.push((format!("ling33.cache.{}.index_pages.upload", rank.gpu), out.cache.logical.buffer));
+        for &(_, table) in &out.uploaded { out.reserve(table)?; }
+        Ok(out)
+    }
+
+    pub fn drain(&self) -> Result<()> {
+        // SAFETY: the engine's own live stream.
+        self.stream.device.run(|| unsafe { self.stream.device.library.cuda_stream_synchronize(self.stream.raw) })
+    }
+
+    fn reserve(&self, buffer: Buffer) -> Result<()> {
+        // SAFETY: a live buffer of this device, which only this stream uses.
+        self.stream.device.run(|| unsafe { self.stream.device.library.reserve_h2d_ordered(buffer, self.stream.raw) })
+    }
+
+    pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
+
+    /// A buffer of a step's own arena.
+    pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
+        named(self.waves.get(wave).with_context(|| format!("Ling-3.3 has no wave {wave}"))?, name)
+    }
+
+    fn buffer(&self, cfg: &Ling33Config, wave: usize, buf: Buf) -> Result<Buffer> {
+        match place(buf) {
+            Some((Arena::Wave, name)) => return self.wave_buffer(wave, name),
+            Some((Arena::Step, name)) => return named(&self.step, name),
+            None => {}
+        }
+        let states = &self.states;
+        match buf {
+            Buf::Records(n) => self.cache.bank(n),
+            Buf::IndexKeys(n) => self.cache.index_bank(n),
+            Buf::PoolLogical => Ok(self.cache.logical.buffer),
+            Buf::KdaState(n) => States::part(&states.recurrent, states.layout.layer_state(n)),
+            Buf::KdaConv(n) => States::part(&states.conv, states.layout.conv_layer(n)),
+            Buf::KdaReplay(n) => States::part(&states.replay, states.layout.kda_replay_layer(n)),
+            Buf::Tails(n) => states.tails_of(states.local(cfg, n)?),
+            Buf::IndexReplay(n) => States::part(&states.index_replay, states.layout.index_replay_layer(states.local(cfg, n)?)),
+            Buf::Weight(weight) => self.weights.weight(weight),
+            Buf::Scratch | Buf::TopkScratch => Ok(self.scratch.buffer),
+            other => bail!("{other:?} has no place"),
+        }
+    }
+
+    /// Writes a table behind the work already queued, which may still read the last one.
+    fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> {
+        let (_, name) = place(buf).with_context(|| format!("{buf:?} is no table"))?;
+        self.upload(self.wave_buffer(wave, name)?, data)
+    }
+
+    /// `buffer` is the whole table, for which the pinned copy has room from the start.
+    fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
+        // SAFETY: a live buffer of this device; the call stages `data` before it returns.
+        self.stream.device.run(|| unsafe { self.stream.device.library.copy_h2d_ordered(buffer, data, self.stream.raw) })
+    }
+
+    /// Zeroes `buffers` behind the work already queued.
+    fn zero(&self, buffers: &[Buffer]) -> Result<()> {
+        let library = self.stream.device.library;
+        // SAFETY: live buffers of this device, ordered on its stream.
+        self.stream.device.run(|| buffers.iter().try_for_each(|&buffer| unsafe { library.cuda_zero_bytes_async(buffer, buffer.bytes, self.stream.raw) }))
+    }
+}
+
+fn named(arena: &DeviceArena<'_, arena_class::ReadWrite>, name: &str) -> Result<Buffer> {
+    let place = arena.layout().view(name).with_context(|| format!("{} has no buffer {name}", arena.layout().id()))?;
+    view(arena.allocation().buffer, place.offset(), place.bytes())
+}
+
+fn bytes<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: only called with integers, which have no padding.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
+}
+
+/// Nothing may be queued that uses `buffer`.
+#[cfg(test)]
+pub(super) fn poison(device: Device<'_>, buffer: Buffer, value: u8) -> Result<()> {
+    let part = vec![value; buffer.bytes.min(16 << 20)];
+    device.run(|| (0..buffer.bytes).step_by(part.len()).try_for_each(|at| {
+        let bytes = part.len().min(buffer.bytes - at);
+        device.library.copy_h2d(view(buffer, at, bytes)?, &part[..bytes])
+    }))
+}
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;

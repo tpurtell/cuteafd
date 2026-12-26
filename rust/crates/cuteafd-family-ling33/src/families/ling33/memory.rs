@@ -1,5 +1,5 @@
 //! Sizes of the buffers a step works on, from the model's own numbers.
-use super::layers::Buf;
+use super::layers::{Buf, Shape};
 use cuteafd_ffi::ling33::{ATTENDED_RECORDS, SELECTED_BLOCKS};
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
 
@@ -92,4 +92,79 @@ pub const KDA_INPUTS: &str = "kda_qkv";
 /// Which third of [`KDA_INPUTS`] `buf` is.
 pub fn kda_input(buf: Buf) -> Option<usize> {
     match buf { Buf::KdaQ => Some(0), Buf::KdaK => Some(1), Buf::KdaV => Some(2), _ => None }
+}
+
+/// The arena that holds a row plane or table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arena {
+    /// One for decode and one per prefill unit in flight: uploaded tables, and what is read again after other units ran.
+    Wave,
+    /// Shared by decode and all units.
+    Step,
+}
+
+/// Tables the host writes for every step.
+pub const UPLOADED: [Buf; 9] = [Buf::Positions3d, Buf::SeqPositions, Buf::KvSlots, Buf::PoolSlots, Buf::KdaSlots, Buf::SeqFirst,
+    Buf::PageTable, Buf::PoolTable, Buf::PoolLengths];
+
+/// The arena of a buffer and its name in there. None for weights, states, records, index keys and scratch, which are found by
+/// layer or program.
+pub fn place(buf: Buf) -> Option<(Arena, &'static str)> {
+    let name = match buf {
+        Buf::WireScales => field(Buf::Wire)?,
+        _ if kda_input(buf).is_some() => KDA_INPUTS,
+        _ => field(buf)?,
+    };
+    Some((if buf.outlives_part() || UPLOADED.contains(&buf) { Arena::Wave } else { Arena::Step }, name))
+}
+
+/// Where `buf` starts in the place it shares with others, whose planes hold `rows` rows each.
+pub fn inner(cfg: &Ling33Config, buf: Buf, gpus: usize, rows: usize) -> usize {
+    kda_input(buf).map_or(0, |third| third * rows * row_bytes(cfg, buf, gpus).expect("a row plane"))
+}
+
+/// The first byte of `buf` for a launch over `shape`, from [`inner`] on. A program numbers its rows from 0, so a launch
+/// for the second sequence of a prefill unit starts at that sequence's rows, and at its tables.
+pub fn offset(cfg: &Ling33Config, buf: Buf, shape: &Shape, gpus: usize) -> usize {
+    match buf {
+        Buf::PageTable => shape.pages.offset * 4,
+        Buf::PoolTable => shape.pools.offset * 4,
+        // The exponents lie behind the values of each row.
+        Buf::WireScales => cfg.hidden + offset(cfg, Buf::Wire, shape, gpus),
+        _ => row_bytes(cfg, buf, gpus).map_or(0, |bytes| shape.first * bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::ling33::layers::{Kernel, Op, Schedule, Table};
+    use cuteafd_loader_ling33::families::ling33::testing::official_config;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_launch_for_the_second_sequence_starts_at_its_rows_and_tables() {
+        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        let schedule = Schedule::new(&cfg, 1, &[]);
+        let shape = Shape { first: 90, rows: 33, spec: false, pages: Table { offset: 2, width: 1, stride: 0 }, pools: Table { offset: 5, width: 4, stride: 0 } };
+        let starts = |wanted: Kernel| schedule.ops.iter().find_map(|op| match op {
+            Op::Program { kernel, pointers, .. } if *kernel == wanted =>
+                Some(pointers.iter().map(|&(name, buf)| (name, offset(&cfg, buf, &shape, 1))).collect::<BTreeMap<_, _>>()),
+            _ => None }).unwrap();
+        // Keys and scratch are no rows of the step: they start at 0.
+        assert_eq!(starts(Kernel::IndexTopk), BTreeMap::from([("q_fp8", 90 * 4096), ("weights", 90 * 128), ("index_k_cache", 0),
+            ("page_table", 20), ("cache_lengths", 360), ("output_indices", 90 * 2048), ("scratch", 0)]));
+        assert_eq!(starts(Kernel::IndexExpand), BTreeMap::from([("positions", 720), ("pools", 90 * 2048), ("pool_logical", 0),
+            ("page_table", 8), ("indices", 90 * 8448), ("lengths", 360)]));
+    }
+
+    #[test]
+    fn the_inputs_of_a_kda_layer_share_one_place() {
+        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        for buf in [Buf::KdaQ, Buf::KdaK, Buf::KdaV] { assert_eq!(place(buf), Some((Arena::Step, KDA_INPUTS))); }
+        assert_eq!([Buf::KdaQ, Buf::KdaK, Buf::KdaV].map(|buf| inner(&cfg, buf, 1, 4096)), [0, 4096 * 16384, 2 * 4096 * 16384]);
+        assert_eq!(inner(&cfg, Buf::KdaV, 2, 128), 2 * 128 * 8192);
+        assert_eq!((place(Buf::Hidden), place(Buf::WireScales), place(Buf::PoolTable), place(Buf::Scratch)),
+            (Some((Arena::Wave, "hidden")), Some((Arena::Wave, "wire")), Some((Arena::Wave, "pool_table")), None));
+    }
 }

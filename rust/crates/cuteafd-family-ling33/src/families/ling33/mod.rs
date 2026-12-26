@@ -15,6 +15,7 @@ pub mod pools;
 pub mod prefill;
 pub mod prefix;
 pub mod programs;
+pub mod projections;
 pub mod scheduler;
 pub mod serve;
 pub mod startup;
