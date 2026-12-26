@@ -187,7 +187,8 @@ FITQ2_OFFLINE_PACKAGES = {
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K3', '97ce732c66a3cae471ae1bafd055af9a95547ac1'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
-    ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', None): ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
+    ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
+        ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4).

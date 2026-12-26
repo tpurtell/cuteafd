@@ -2,12 +2,18 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-26: the 3-bit package runs with real weights; the 4-bit package is untested.** On one RTX PRO 6000 and
-two Sparks the published package answers text and image questions, loaded by push or from the mount, with the same bits
-either way for seven fixed requests. In a quick check against the reference the KL was 0.026 and the top token agreed in
-96.4% of the rows; the full quality test is still to come. These runs used a development build with other kernels than
-this version. The engine has also been compared with the reference on one RTX PRO 6000 with a small model of random
-weights. [What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
+**Status, 2026-12-26: both packages run with real weights.** The 3-bit package ran on one RTX PRO 6000 and two Sparks with
+text and images, the 4-bit one on one RTX PRO 6000 and four Sparks with text only. Neither has run on two RTX cards yet.
+In a quick check against the reference (3,745 generated tokens, INT8 in prefill and decode), the full quality test is
+still to come:
+
+| Package | KL | Same top token |
+| --- | --- | --- |
+| Experts at 3 bits | 0.026 | 96.1% |
+| Experts at 4 bits | 0.016 | 96.6% |
+
+The engine has also been compared with the reference on one RTX PRO 6000 with a small model of random weights.
+[What has run on hardware](#what-has-run-on-hardware) says exactly how far each part is.
 
 ## The model
 
@@ -25,9 +31,15 @@ refused by name. The packages hold the vision tower; the drafter is a checkpoint
 
 Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
 The push path needs one or two RTX cards and at least one routed layer assigned to the Sparks. Startup stops
-if the group cannot form or commit, without retrying through the mount. Measured with the 3-bit package on 1 RTX and
-2 Sparks: three starts were ready after 115 to 135 s, and each Spark had its 120.9 GB after 61 to 85 s. Push to two
-RTX cards or four Sparks has not been measured.
+if the group cannot form or commit, without retrying through the mount. Measured on 1 RTX, from one NVMe host:
+
+| Package | Way | Ready after | Experts per Spark |
+| --- | --- | --- | --- |
+| 3 bits, 2 Sparks | push | 115 to 135 s | 120.9 GB in 61 to 85 s |
+| 3 bits, 2 Sparks | mount | 131 s | 120.9 GB in 78 and 84 s |
+| 4 bits, 4 Sparks | push | 213 s | 91.9 GB in 137 s |
+
+Loading the real packages onto two RTX cards has not been measured.
 
 ## Layouts
 
@@ -36,12 +48,13 @@ RTX cards or four Sparks has not been measured.
 
 | Layout | Experts | KV pool, tokens | Expert layers on the cards |
 | --- | --- | --- | --- |
-| 1 RTX + 2 Sparks | 3 bits | 763,840 | 9 |
+| 1 RTX + 2 Sparks | 3 bits | 763,072 | 9 |
 | 1 RTX + 2 Sparks | 4 bits | refused: each Spark lacks memory | |
-| 1 RTX + 4 Sparks | 4 bits | 1,418,688 | 0 |
-| 2 RTX + 2 Sparks | 4 bits | 815,360 | 25 |
-| 2 RTX + 4 Sparks | 4 bits | 2,133,248 | 11 |
+| 1 RTX + 4 Sparks | 4 bits | 1,418,176 | 0 |
+| 2 RTX + 2 Sparks | 4 bits | 823,680 | 25 |
+| 2 RTX + 4 Sparks | 4 bits | 2,153,472 | 11 |
 
+- 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
 - One request can use at most the whole pool. On 1 RTX + 2 Sparks that is less than the 1M context.
 - 0, 1, 3 and more than 4 Sparks are refused. The message says what helps: the package with 3-bit experts, 4 Sparks or
   a second RTX card.
@@ -53,7 +66,9 @@ RTX cards or four Sparks has not been measured.
 
 The example configs leave every setting at its default. The 3-bit package is
 [published](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K3) and pinned to revision
-`97ce732c66a3cae471ae1bafd055af9a95547ac1`. The 4-bit one is not published yet, and its name can still change:
+`97ce732c66a3cae471ae1bafd055af9a95547ac1`, the 4-bit one is
+[published](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K4) and pinned to
+`56c2f29778262b091d4d3301fa5a3486037de7a3`:
 
 | Package | Layout | Config |
 | --- | --- | --- |
@@ -255,7 +270,7 @@ weights. One card with `fp8` and `i4m` and two cards with `fp8` are tested on th
 
 ## What has run on hardware
 
-As of 2026-12-25:
+As of 2026-12-26:
 
 | Part | Card tests |
 | --- | --- |
@@ -271,5 +286,6 @@ As of 2026-12-25:
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with known tokens (weights in three layers), prompts past 2,048 tokens | selects the reference's tokens up to rounding, in both passes, in prefill and decode and from the prefix cache ([numbers](#which-tokens-the-index-selects)) |
-| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | development build: ready after about 2 minutes by push and 8 mounted; the same output with and without the drafter; one request 24.8 tok/s, 16 together 80.6 tok/s, 8K prefill 1,885 tok/s; images on once |
-| The server with the 4-bit package and the real weights | not yet. The plan charges 12 MiB per card for what the driver takes while loading; with real weights that is measured on one card only (10 to 12 MiB) |
+| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; one request 27.9 tok/s, 16 together 81.0 tok/s, 8K prefill 1,948 tok/s; two questions about an image |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights, images off | by push; six of six answers right and the quick quality check. Its speed, long prompts and images: not yet |
+| The server on two RTX PRO 6000 with the real weights | not yet. The plan charges 12 MiB per card for what the driver takes while loading; with real weights that is measured on one card only (10 to 12 MiB) |
