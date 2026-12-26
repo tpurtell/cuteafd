@@ -3113,7 +3113,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asr_route_enforces_33mib_cap_and_bounds_concurrent_uploads() {
+    async fn asr_route_enforces_65mib_cap_and_bounds_concurrent_uploads() {
         struct BlockingAsrBackend {
             started: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
@@ -3174,7 +3174,7 @@ mod tests {
             origins: Default::default(),
         }));
         primary_profile = primary_profile.with_sidecars(sidecar_router);
-        // Primary with media preparer sets max_body_bytes = 256 MiB; ASR route must still cap at 33 MiB.
+        // Primary with media preparer sets max_body_bytes = 256 MiB; ASR route must still cap at 65 MiB.
         let app = router_for_model(
             p_tx,
             NativeLimits::new(262_144, 65_536).unwrap(),
@@ -3184,7 +3184,7 @@ mod tests {
             primary_profile,
         );
 
-        // 1. Body exceeding MAX_MULTIPART_BODY_BYTES (33 MiB) is rejected with 413.
+        // 1. Body exceeding MAX_MULTIPART_BODY_BYTES (65 MiB) is rejected with 413.
         let oversized = vec![b'x'; MAX_MULTIPART_BODY_BYTES + 1];
         let oversized_resp = app
             .clone()
@@ -3296,7 +3296,7 @@ mod tests {
             .route("/console/unlock", axum::routing::get(|| async { StatusCode::OK }));
         let app = base.merge(layered_usage).merge(plain_gate);
 
-        // 3 MiB WAV upload (> Axum's 2 MiB DefaultBodyLimit, well within 32 MiB ASR limit).
+        // 3 MiB WAV upload (> Axum's 2 MiB DefaultBodyLimit, well within 64 MiB ASR limit).
         let mut big_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00".to_vec();
         big_wav.resize(3 << 20, 0u8);
         let resp = app

@@ -20,9 +20,9 @@ use crate::{
     usage::{Details, UsageHandle},
 };
 
-/// Maximum encoded audio file upload size (32 MiB, matching 300 s compressed audio).
+/// Maximum encoded audio file upload size (64 MiB).
 pub const MAX_AUDIO_FILE_BYTES: usize = ASR_MAX_ENCODED_BYTES;
-/// Maximum HTTP multipart request body size (32 MiB file + 1 MiB form fields/headers).
+/// Maximum HTTP multipart request body size (64 MiB file + 1 MiB form fields/headers).
 pub const MAX_MULTIPART_BODY_BYTES: usize = MAX_AUDIO_FILE_BYTES + (1 << 20);
 /// Maximum byte length of the optional `prompt` bias text field (sized well within the KV token pool
 /// so oversized prompts are rejected before audio decoding or BPE tokenization).
@@ -377,7 +377,7 @@ pub fn parse_transcription_request(
                     return Err(GatewayError::new(
                         ErrorKind::RequestTooLarge,
                         format!(
-                            "audio file exceeds {} byte limit (32 MiB)",
+                            "audio file exceeds {} byte limit (64 MiB)",
                             MAX_AUDIO_FILE_BYTES
                         ),
                     ));
@@ -528,7 +528,7 @@ pub fn pcm16_to_wav_bytes(pcm16_le: &[u8], sample_rate: u32) -> Result<Vec<u8>, 
         return Err(GatewayError::new(
             ErrorKind::RequestTooLarge,
             format!(
-                "audio payload exceeds {} byte limit (32 MiB)",
+                "audio payload exceeds {} byte limit (64 MiB)",
                 MAX_AUDIO_FILE_BYTES
             ),
         ));

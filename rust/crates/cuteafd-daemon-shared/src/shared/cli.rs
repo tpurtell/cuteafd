@@ -377,7 +377,7 @@ pub struct NativeExpertDaemonArgs {
     /// Pinned BF16 KV pool token capacity for Spark-hosted Qwen3-ASR (default 8192 when ASR enabled).
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_asr_pool_tokens: Option<u32>,
-    /// Default output token cap per transcription request on Spark-hosted Qwen3-ASR (default 4096 when ASR enabled).
+    /// Default output token cap per transcription chunk on Spark-hosted Qwen3-ASR (default 4096 when ASR enabled).
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_asr_max_new_tokens: Option<usize>,
     /// Published native EXLR8 manifest; binds the worker bootstrap identity.

@@ -96,7 +96,7 @@ fn read_au(mut reader: impl Read, limits: AudioDecodeLimits) -> Result<Pcm> {
     if &header[..4] != b".snd" || word(12) != 6 || !(24..=4096).contains(&offset) {
         return Err(invalid("unexpected decoder PCM header"));
     }
-    let mut pcm = Pcm::new(word(16), word(20) as usize, None, limits)?;
+    let mut pcm = Pcm::new(word(16), word(20) as usize, None, limits, super::ASR_MAX_UPLOAD_SECONDS)?;
     reader
         .read_exact(&mut [0u8; 4096][..offset as usize - 24])
         .map_err(decode_error)?;

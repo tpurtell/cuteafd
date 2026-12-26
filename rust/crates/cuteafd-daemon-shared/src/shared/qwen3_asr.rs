@@ -771,7 +771,7 @@ pub fn validate_asr_cuda_device(
 }
 
 /// CPU-only audio container decode & resample to canonical `16 kHz mono f32le` PCM
-/// (`<= 4,800,000` samples = `<= 19,200,000 B`).
+/// (up to 1200 s per upload, 300 s per inference).
 ///
 /// For Spark-hosted ASR, this runs strictly on the coordinator (`raptor`) BEFORE opening
 /// `CAFDSC03` so zero `256 MiB` multi-channel source PCM ever touches Spark UMA (RFC §2.2/§4.2).
@@ -791,7 +791,7 @@ pub fn decode_audio_to_16k_mono(
         }
         Ok(Err(AudioError::TooLong)) => {
             return Err(GatewayError::invalid(
-                "audio clip exceeds 300 second unsplit ASR limit",
+                "audio clip exceeds 1200 second ASR upload limit",
             ));
         }
         Ok(Err(other)) => return Err(GatewayError::invalid(other.to_string())),
@@ -811,12 +811,72 @@ pub fn decode_audio_to_16k_mono(
             pcm_16k.len()
         )));
     }
-    if pcm_16k.len() > ASR_MAX_CLIP_SAMPLES {
-        return Err(GatewayError::invalid(
-            "audio clip exceeds 300 second unsplit ASR limit",
-        ));
-    }
     Ok(pcm_16k)
+}
+
+/// Qwen3-ASR utils.py seeks the quietest 100 ms near each cut and splits
+/// at the quietest sample within it. Search only to the left of the hard
+/// native/RPC ceiling and leave at least half a second for the last chunk.
+fn asr_chunks(mut pcm: &[f32]) -> impl Iterator<Item = &[f32]> {
+    const SEARCH: usize = 5 * ASR_SAMPLE_RATE as usize;
+    const WINDOW: usize = ASR_SAMPLE_RATE as usize / 10;
+    std::iter::from_fn(move || {
+        if pcm.is_empty() {
+            return None;
+        }
+        if pcm.len() <= ASR_MAX_CLIP_SAMPLES {
+            return Some(std::mem::take(&mut pcm));
+        }
+        let left = ASR_MAX_CLIP_SAMPLES - SEARCH;
+        let right = ASR_MAX_CLIP_SAMPLES.min(pcm.len() - ASR_MIN_PADDED_SAMPLES);
+        let region = &pcm[left..right];
+        let mut sum: f64 = region[..WINDOW].iter().map(|x| f64::from(x.abs())).sum();
+        let mut best = sum;
+        let mut start = 0;
+        for i in WINDOW..region.len() {
+            sum += f64::from(region[i].abs()) - f64::from(region[i - WINDOW].abs());
+            if sum < best {
+                best = sum;
+                start = i + 1 - WINDOW;
+            }
+        }
+        let quiet = (start..start + WINDOW)
+            .min_by(|&i, &j| region[i].abs().total_cmp(&region[j].abs()))
+            .unwrap();
+        let (chunk, rest) = pcm.split_at(left + quiet);
+        pcm = rest;
+        Some(chunk)
+    })
+}
+
+fn merge_asr_chunks(mut outputs: Vec<TranscriptionOutput>, samples: usize) -> TranscriptionOutput {
+    // Decode rejects empty input. A failed chunk propagates before this point.
+    let mut out = outputs.remove(0);
+    if outputs.is_empty() {
+        return out;
+    }
+    for next in outputs {
+        out.text.push_str(&next.text);
+        if let Some(lang) = next.language.filter(|l| !l.is_empty()) {
+            let langs = out.language.get_or_insert_with(String::new);
+            if langs.rsplit(',').next() != Some(lang.as_str()) {
+                if !langs.is_empty() {
+                    langs.push(',');
+                }
+                langs.push_str(&lang);
+            }
+        }
+        out.prompt_tokens += next.prompt_tokens;
+        out.output_tokens += next.output_tokens;
+        out.truncated |= next.truncated;
+        out.compute_start_ms = out.compute_start_ms.or(next.compute_start_ms);
+        out.compute_end_ms = next.compute_end_ms.or(out.compute_end_ms);
+    }
+    if out.truncated {
+        out.finish_reason = "length".into();
+    }
+    out.duration_seconds = samples as f64 / f64::from(ASR_SAMPLE_RATE);
+    out
 }
 
 /// Shared worker-level fatal wake handle so a sticky CUDA context fault (`700, 709, 710, 714-719`)
@@ -2189,27 +2249,31 @@ fn run_single_transcription(
     let pcm_16k =
         decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
     let prep = prep_start.elapsed();
-    let (out, _timings) = run_single_transcription_pcm_with_prep(
-        audio_rt,
-        dec_rt,
-        tokenizer,
-        cfg,
-        page_table,
-        logits_buf,
-        rng_state,
-        pool_tokens,
-        configured_max_new_tokens,
-        gpu_turn,
-        &pcm_16k,
-        req.language.as_deref(),
-        req.prompt.as_deref(),
-        req.temperature,
-        cancelled,
-        extra_cancelled,
-        inject_prelaunch_alloc_failure,
-        prep,
-    )?;
-    Ok(out)
+    let mut outputs = Vec::new();
+    for (index, chunk) in asr_chunks(&pcm_16k).enumerate() {
+        let (out, _timings) = run_single_transcription_pcm_with_prep(
+            audio_rt,
+            dec_rt,
+            tokenizer,
+            cfg,
+            page_table,
+            logits_buf,
+            rng_state,
+            pool_tokens,
+            configured_max_new_tokens,
+            gpu_turn,
+            chunk,
+            req.language.as_deref(),
+            req.prompt.as_deref(),
+            req.temperature,
+            cancelled,
+            &extra_cancelled,
+            inject_prelaunch_alloc_failure,
+            if index == 0 { prep } else { Duration::ZERO },
+        )?;
+        outputs.push(out);
+    }
+    Ok(merge_asr_chunks(outputs, pcm_16k.len()))
 }
 
 // ============================================================================
@@ -2898,74 +2962,78 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         )
                     })??;
 
-            let meta = SidecarAsrRequestMeta {
-                language: req.language,
-                prompt: req.prompt,
-                temperature: req.temperature,
-                max_new_tokens: Some(max_new_tokens),
-                sample_count: pcm_16k.len() as u32,
-                inject_prelaunch_alloc_failure: false,
-            };
+            let mut outputs = Vec::new();
+            for chunk in asr_chunks(&pcm_16k) {
+                let meta = SidecarAsrRequestMeta {
+                    language: req.language.clone(),
+                    prompt: req.prompt.clone(),
+                    temperature: req.temperature,
+                    max_new_tokens: Some(max_new_tokens),
+                    sample_count: chunk.len() as u32,
+                    inject_prelaunch_alloc_failure: false,
+                };
 
-            match client.transcribe_asr(meta, &pcm_16k).await {
-                Ok(resp) => {
-                    counters.requests.fetch_add(1, Ordering::Relaxed);
-                    if resp.truncated {
-                        counters.truncated_requests.fetch_add(1, Ordering::Relaxed);
+                let resp = match client.transcribe_asr(meta, chunk).await {
+                    Ok(resp) => Ok(resp),
+                    Err(SidecarRpcClientError::BadRequest(msg)) => Err(GatewayError::invalid(msg)),
+                    Err(SidecarRpcClientError::QueueFull { message, .. }) => {
+                        let mut err = GatewayError::new(ErrorKind::Overloaded, message);
+                        err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                        Err(err)
                     }
-                    counters
-                        .prompt_tokens
-                        .fetch_add(resp.prompt_tokens, Ordering::Relaxed);
-                    counters
-                        .output_tokens
-                        .fetch_add(resp.output_tokens, Ordering::Relaxed);
-                    counters
-                        .audio_ms
-                        .fetch_add((resp.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
-                    Ok(TranscriptionOutput {
-                        text: resp.text,
-                        language: resp.language,
-                        duration_seconds: resp.duration_seconds,
-                        prompt_tokens: resp.prompt_tokens,
-                        output_tokens: resp.output_tokens,
-                        truncated: resp.truncated,
-                        finish_reason: resp.finish_reason,
-                        compute_start_ms: resp.compute_start_epoch_ms,
-                        compute_end_ms: resp.compute_end_epoch_ms,
-                    })
-                }
-                Err(SidecarRpcClientError::BadRequest(msg)) => Err(GatewayError::invalid(msg)),
-                Err(SidecarRpcClientError::QueueFull { message, .. }) => {
-                    let mut err = GatewayError::new(ErrorKind::Overloaded, message);
-                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                    Err(err)
-                }
-                Err(SidecarRpcClientError::Recoverable(msg)) => {
-                    // Recoverable error (e.g., pre-launch alloc failure, caught panic):
-                    // return 503 for this request ONLY without marking the sidecar dead!
-                    let mut err = GatewayError::new(ErrorKind::Overloaded, msg);
-                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                    Err(err)
-                }
-                Err(SidecarRpcClientError::Cancelled) => Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "ASR transcription cancelled",
-                )),
-                Err(SidecarRpcClientError::FatalCuda(msg)) => {
-                    let reason = format!("spark{spark_rank} sticky CUDA fault: {msg}");
-                    health.mark_unhealthy(reason.clone());
-                    Err(GatewayError::new(ErrorKind::Overloaded, reason))
-                }
-                Err(SidecarRpcClientError::Transport(msg)) => {
-                    let reason = format!("spark{spark_rank} CAFDSC03 transport error: {msg}");
-                    if dedicated {
-                        // RFC §5.1: on truly dedicated --sidecar-only rank disconnect, flip
-                        // health = false (503) so the 5 s HEALTH probe manages recovery.
+                    Err(SidecarRpcClientError::Recoverable(msg)) => {
+                        // Recoverable error (e.g., pre-launch alloc failure, caught panic):
+                        // return 503 for this request ONLY without marking the sidecar dead!
+                        let mut err = GatewayError::new(ErrorKind::Overloaded, msg);
+                        err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                        Err(err)
+                    }
+                    Err(SidecarRpcClientError::Cancelled) => Err(GatewayError::new(
+                        ErrorKind::Overloaded,
+                        "ASR transcription cancelled",
+                    )),
+                    Err(SidecarRpcClientError::FatalCuda(msg)) => {
+                        let reason = format!("spark{spark_rank} sticky CUDA fault: {msg}");
                         health.mark_unhealthy(reason.clone());
+                        Err(GatewayError::new(ErrorKind::Overloaded, reason))
                     }
-                    Err(GatewayError::new(ErrorKind::Overloaded, reason))
-                }
+                    Err(SidecarRpcClientError::Transport(msg)) => {
+                        let reason = format!("spark{spark_rank} CAFDSC03 transport error: {msg}");
+                        if dedicated {
+                            // RFC §5.1: on truly dedicated --sidecar-only rank disconnect, flip
+                            // health = false (503) so the 5 s HEALTH probe manages recovery.
+                            health.mark_unhealthy(reason.clone());
+                        }
+                        Err(GatewayError::new(ErrorKind::Overloaded, reason))
+                    }
+                }?;
+                outputs.push(TranscriptionOutput {
+                    text: resp.text,
+                    language: resp.language,
+                    duration_seconds: resp.duration_seconds,
+                    prompt_tokens: resp.prompt_tokens,
+                    output_tokens: resp.output_tokens,
+                    truncated: resp.truncated,
+                    finish_reason: resp.finish_reason,
+                    compute_start_ms: resp.compute_start_epoch_ms,
+                    compute_end_ms: resp.compute_end_epoch_ms,
+                });
             }
+            let out = merge_asr_chunks(outputs, pcm_16k.len());
+            counters.requests.fetch_add(1, Ordering::Relaxed);
+            if out.truncated {
+                counters.truncated_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            counters
+                .prompt_tokens
+                .fetch_add(out.prompt_tokens, Ordering::Relaxed);
+            counters
+                .output_tokens
+                .fetch_add(out.output_tokens, Ordering::Relaxed);
+            counters
+                .audio_ms
+                .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
+            Ok(out)
         })
     }
 }
@@ -4903,6 +4971,55 @@ mod tests {
         fn on_fatal_cuda(&self, _code: i32, _message: &str) {}
     }
 
+    #[test]
+    fn asr_chunks_cover_full_upload_and_choose_quiet_window() {
+        let mut pcm = vec![0.5; 4 * ASR_MAX_CLIP_SAMPLES];
+        let start = ASR_MAX_CLIP_SAMPLES - 32_000;
+        pcm[start..start + 1600].fill(0.125);
+        pcm[start + 777] = 0.0;
+        pcm[start - 5000] = 0.0; // isolated zero outside the quiet window
+        for n in [160, ASR_MAX_CLIP_SAMPLES, ASR_MAX_CLIP_SAMPLES + 1, pcm.len()] {
+            let mut offset = 0;
+            for chunk in asr_chunks(&pcm[..n]) {
+                assert_eq!(chunk.as_ptr(), pcm[offset..].as_ptr());
+                assert!((ASR_MIN_CLIP_SAMPLES..=ASR_MAX_CLIP_SAMPLES).contains(&chunk.len()));
+                if offset == 0 {
+                    assert_eq!(chunk.len(), if n <= ASR_MAX_CLIP_SAMPLES { n } else { start + 777 });
+                }
+                offset += chunk.len();
+            }
+            assert_eq!(offset, n);
+        }
+    }
+
+    #[test]
+    fn asr_merge_preserves_internal_truncation_and_language_changes() {
+        let part = |text: &str, language: &str, time: u64, truncated: bool| TranscriptionOutput {
+            text: text.into(),
+            language: Some(language.into()),
+            duration_seconds: 1.0,
+            prompt_tokens: 10,
+            output_tokens: 4,
+            truncated,
+            finish_reason: if truncated { "length" } else { "stop" }.into(),
+            compute_start_ms: Some(time),
+            compute_end_ms: Some(time + 1),
+        };
+        let out = merge_asr_chunks(vec![
+            part("Hello", "English", 1, false),
+            part("!", "English", 3, true),
+            part("你好", "Chinese", 5, false),
+            part("Bye", "English", 7, false),
+        ], 64_000);
+        assert_eq!(out.text, "Hello!你好Bye");
+        assert_eq!(out.language.as_deref(), Some("English,Chinese,English"));
+        assert_eq!(out.duration_seconds, 4.0);
+        assert_eq!((out.prompt_tokens, out.output_tokens), (40, 16));
+        assert_eq!((out.compute_start_ms, out.compute_end_ms), (Some(1), Some(8)));
+        assert!(out.truncated);
+        assert_eq!(out.finish_reason, "length");
+    }
+
     #[tokio::test]
     async fn coordinator_side_stereo_48k_decode_and_full_57_6m_spark_queue_503() -> Result<()> {
         let secret = SidecarAuthSecret::from_bytes([0x11; 32]);
@@ -4962,6 +5079,27 @@ mod tests {
             .unwrap();
         assert_eq!(last_samples.load(Ordering::Relaxed), 8_000);
         assert_eq!(out.text, "transcribed:8000");
+
+        // A single extra sample forces two legal RPCs and survives the split.
+        let frames = ASR_MAX_CLIP_SAMPLES + 1;
+        let long = backend
+            .transcribe(TranscriptionRequest {
+                audio_bytes: make_pcm16_wav(16_000, 1, frames),
+                format: AudioFormat::Wav,
+                filename: None,
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            })
+            .await
+            .unwrap();
+        let tail = last_samples.load(Ordering::Relaxed) as usize;
+        assert!((ASR_MIN_PADDED_SAMPLES..=80_001).contains(&tail));
+        assert_eq!(long.text, format!("transcribed:{}transcribed:{tail}", frames - tail));
+        assert_eq!(long.duration_seconds, frames as f64 / 16_000.0);
+        assert_eq!((long.prompt_tokens, long.output_tokens), (80, 10));
 
         // 2. Saturate Spark's exact 57,600,000 B byte semaphore (3 x 19,200,000 B clips), then
         //    verify a 4th coordinator WAV request fails fast with HTTP 503 (Overloaded)!
