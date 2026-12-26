@@ -843,7 +843,7 @@ fn schedule(
     let lanes = LaneSet::default();
     let (family, mut cache) = prefix_cache(engine, prefix, host_config)?;
     let starts = crate::shared::prefix::MessageStarts::load(&loaded.snapshot, &MESSAGE_STARTS,
-        Some(crate::shared::prefix::DEEPSEEK_USER))?;
+        Some(crate::shared::prefix::DEEPSEEK_USER), false)?;
     let mut states: Vec<usize> = (0..engine.shape.sequences).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &loaded.library, loaded.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, vec![eos]);

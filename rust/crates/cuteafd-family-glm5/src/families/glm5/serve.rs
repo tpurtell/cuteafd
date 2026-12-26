@@ -702,7 +702,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     // Mistral Large 4 runs here too, with a chat template of its own.
     let user = (!MistralEncoding::recognizes(&opened.snapshot)?).then_some(crate::shared::prefix::GLM_USER);
     let starts = crate::shared::prefix::MessageStarts::load(&opened.snapshot,
-        &crate::shared::serve::GLM_MESSAGE_STARTS, user)?;
+        &crate::shared::serve::GLM_MESSAGE_STARTS, user, true)?;
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
     let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;

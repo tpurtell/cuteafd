@@ -14,8 +14,8 @@
 //! At most `per_request` points per prompt, the deepest kept, so a 100K prompt does not flood
 //! the banks; the prompt-end snapshot is separate.
 //!
-//! One more point is on by default for a family that names its user header ([`plan_shared`]):
-//! the start of the first user message, i.e. the end of the tools and system prompt that
+//! One more point is there for a family that names its user header ([`plan_shared`]), on by default
+//! where it has run on hardware: the start of the first user message, i.e. the end of the tools and system prompt that
 //! separate conversations of one client share.
 use serde::Serialize;
 

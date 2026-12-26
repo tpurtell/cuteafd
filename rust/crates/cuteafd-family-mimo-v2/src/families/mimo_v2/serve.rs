@@ -588,7 +588,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
     }
     let (family, cache, selector) = owners.parts();
     let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::qwen::scheduler::MESSAGE_STARTS,
-        Some(crate::shared::prefix::CHATML_USER))?;
+        Some(crate::shared::prefix::CHATML_USER), true)?;
     let mut free_rings: Vec<i32> = (0..engine.rings as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, QwenEncoding::from_snapshot(snapshot)?.tokens().eos.clone());
