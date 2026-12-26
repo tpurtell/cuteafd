@@ -1,46 +1,44 @@
 use super::*;
-use crate::families::ling33::pools::IndexPool;
 
 const LAYOUT: Layout = Layout { history_pages: 4096, index_pages: 1040, context: 1 << 20, decode_rows: 128 };
 
-fn span<'p>(slot: usize, pages: &'p [u32], index_pages: &'p [u32], start: usize, positions: &'p [i64]) -> Span<'p> {
-    Span { slot, pages, index_pages, start, rows: positions.len() / 3, positions }
+fn span<'p>(slot: usize, units: &'p [u32], start: usize, positions: &'p [i64]) -> Span<'p> {
+    Span { slot, units, start, rows: positions.len() / 3, positions }
 }
 
-/// A sequence of `len` tokens on record pages `base..` and index pages `base..`.
-fn pages(base: u32, len: usize) -> (Vec<u32>, Vec<u32>) {
-    ((base..).take(len.div_ceil(PAGE_ROWS)).collect(), (base..).take(pools::pages(len)).collect())
-}
+/// A sequence of `len` tokens on the units `base..`.
+fn units(base: u32, len: usize) -> Vec<u32> { (base..).take(pools::units(len)).collect() }
 
 #[test]
 fn a_row_writes_a_key_when_it_completes_a_block_and_selects_among_complete_ones() {
-    let (records, index) = pages(7, 262);
+    let units = units(7, 262);
     let positions = text_positions(253, 9);
-    let tables = StepTables::decode(&LAYOUT, &[span(3, &records, &index, 253, &positions)], 9, true).unwrap();
+    let tables = StepTables::decode(&LAYOUT, &[span(3, &units, 253, &positions)], 9, true).unwrap();
     assert_eq!(tables.seq_positions, (253..262).collect::<Vec<i64>>());
-    // Tokens 252..256 are block 63, the last of the first index page; 256..260 are the first of the second.
+    // Tokens 252..256 are block 63, the last of unit 7's index page; 256..260 are the first of unit 8's.
     assert_eq!(tables.pool_slots, [-1, -1, 7 * 64 + 63, -1, -1, -1, 8 * 64, -1, -1]);
     assert_eq!(tables.pool_lengths, [63, 63, 64, 64, 64, 64, 65, 65, 65]);
-    assert_eq!(tables.kv_slots[..4], [10 * 64 + 61, 10 * 64 + 62, 10 * 64 + 63, 11 * 64]);
+    // Unit 7 has the record pages 28..32, unit 8 the pages 32..36.
+    assert_eq!(tables.kv_slots[..4], [31 * 64 + 61, 31 * 64 + 62, 31 * 64 + 63, 32 * 64]);
     assert_eq!((tables.kda_slots.clone(), tables.seq_first.clone()), (vec![3; 9], vec![0; 9]));
     assert!(tables.fresh.is_empty() && tables.whole().spec);
 }
 
 #[test]
 fn positions_stay_signed_and_as_given() {
-    let (records, index) = pages(0, 4);
+    let units = units(0, 4);
     let positions = [5, -3, -7, 5, -3, -6, 6, 6, 6, -1 << 40, 1 << 40, 0];
-    let tables = StepTables::prefill(&LAYOUT, &[span(0, &records, &index, 0, &positions)]).unwrap();
+    let tables = StepTables::prefill(&LAYOUT, &[span(0, &units, 0, &positions)]).unwrap();
     assert_eq!(tables.positions_3d, positions);
     assert_eq!(tables.seq_positions, [0, 1, 2, 3], "a row's place in its sequence is not its T");
-    assert!(StepTables::prefill(&LAYOUT, &[Span { rows: 5, ..span(0, &records, &index, 0, &positions) }]).is_err());
+    assert!(StepTables::prefill(&LAYOUT, &[Span { rows: 5, ..span(0, &units, 0, &positions) }]).is_err());
 }
 
 #[test]
 fn every_row_of_a_decode_step_has_tables_of_its_own() {
-    let ((a, ai), (b, bi)) = (pages(0, 1200), pages(100, 300));
+    let (a, b) = (units(0, 1200), units(100, 300));
     let (pa, pb) = (text_positions(1198, 2), text_positions(299, 1));
-    let spans = [span(0, &a, &ai, 1198, &pa), span(1, &b, &bi, 299, &pb)];
+    let spans = [span(0, &a, 1198, &pa), span(1, &b, 299, &pb)];
     let tables = StepTables::decode(&LAYOUT, &spans, 4, false).unwrap();
     // 19 record pages and 5 index pages, in tables of 64 and 8 columns.
     let shape = tables.sequences[0];
@@ -48,7 +46,8 @@ fn every_row_of_a_decode_step_has_tables_of_its_own() {
     assert_eq!((shape.pages, shape.pools), (Table { offset: 0, width: 64, stride: 64 }, Table { offset: 0, width: 8, stride: 8 }));
     assert_eq!(tables.page_table[..20], (0..19).chain([4096]).collect::<Vec<i32>>()[..]);
     assert_eq!(tables.page_table[64..84], tables.page_table[..20]);
-    assert_eq!(tables.page_table[128..134], [100, 101, 102, 103, 104, 4096]);
+    // The second sequence's five record pages lie in its units 100 and 101.
+    assert_eq!(tables.page_table[128..134], [400, 401, 402, 403, 404, 4096]);
     assert_eq!(tables.pool_table, [0, 1, 2, 3, 4, 1040, 1040, 1040, 0, 1, 2, 3, 4, 1040, 1040, 1040,
         100, 101, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040, 1040]);
     assert_eq!(tables.seq_first, [0, 0, 2, 3]);
@@ -60,9 +59,9 @@ fn every_row_of_a_decode_step_has_tables_of_its_own() {
 
 #[test]
 fn the_shape_of_a_decode_step_depends_on_its_bucket_and_strides_alone() {
-    let (records, index) = pages(0, 70);
+    let units = units(0, 70);
     let positions = text_positions(60, 10);
-    let tables = StepTables::decode(&LAYOUT, &[span(0, &records, &index, 60, &positions)], 16, true).unwrap();
+    let tables = StepTables::decode(&LAYOUT, &[span(0, &units, 60, &positions)], 16, true).unwrap();
     assert_eq!(LAYOUT.strides(70), (64, 1));
     assert_eq!(tables.sequences, StepTables::extents(16, (64, 1), true).sequences);
     assert_eq!(LAYOUT.strides(1 << 20), (4096, 1040), "no wider than the pools");
@@ -72,9 +71,9 @@ fn the_shape_of_a_decode_step_depends_on_its_bucket_and_strides_alone() {
 
 #[test]
 fn a_prefill_unit_launches_once_for_each_sequence() {
-    let ((a, ai), (b, bi)) = (pages(0, 3), pages(9, 262));
+    let (a, b) = (units(0, 3), units(9, 262));
     let (pa, pb) = (text_positions(0, 3), text_positions(250, 12));
-    let tables = StepTables::prefill(&LAYOUT, &[span(4, &a, &ai, 0, &pa), span(6, &b, &bi, 250, &pb)]).unwrap();
+    let tables = StepTables::prefill(&LAYOUT, &[span(4, &a, 0, &pa), span(6, &b, 250, &pb)]).unwrap();
     assert_eq!((tables.rows, tables.live, tables.fresh.clone()), (15, 15, vec![4]));
     let [first, second] = tables.sequences[..] else { panic!("two sequences") };
     assert_eq!((first.first, first.rows, second.first, second.rows), (0, 3, 3, 12));
@@ -82,7 +81,7 @@ fn a_prefill_unit_launches_once_for_each_sequence() {
     // Three tokens complete no block: the one entry is the page nobody selects from.
     assert_eq!((first.pages, first.pools), (Table { offset: 0, width: 1, stride: 0 }, Table { offset: 0, width: 1, stride: 0 }));
     assert_eq!((second.pages, second.pools), (Table { offset: 1, width: 5, stride: 0 }, Table { offset: 1, width: 2, stride: 0 }));
-    assert_eq!((tables.page_table.clone(), tables.pool_table.clone()), (vec![0, 9, 10, 11, 12, 13], vec![1040, 9, 10]));
+    assert_eq!((tables.page_table.clone(), tables.pool_table.clone()), (vec![0, 36, 37, 38, 39, 40], vec![1040, 9, 10]));
     assert_eq!(tables.seq_first, [0; 15], "counted from the first row of the sequence's own launch");
     assert_eq!(tables.kda_slots[2..4], [4, 6]);
 }
@@ -92,11 +91,11 @@ fn a_prefill_unit_launches_once_for_each_sequence() {
 /// to the place its first row decided.
 #[test]
 fn a_block_across_two_units_is_left_open_and_completed_in_place() {
-    let (records, index) = pages(20, 4096 + 2752);
+    let units = units(20, 4096 + 2752);
     for cut in [4093, 4094, 4095] {
         let (pa, pb) = (text_positions(0, cut), text_positions(cut, 2752));
-        let head = StepTables::prefill(&LAYOUT, &[span(5, &records, &index, 0, &pa)]).unwrap();
-        let tail = StepTables::prefill(&LAYOUT, &[span(5, &records, &index, cut, &pb)]).unwrap();
+        let head = StepTables::prefill(&LAYOUT, &[span(5, &units, 0, &pa)]).unwrap();
+        let tail = StepTables::prefill(&LAYOUT, &[span(5, &units, cut, &pb)]).unwrap();
         assert_eq!((head.kda_slots[cut - 1], tail.kda_slots[0], tail.seq_first[0]), (5, 5, 0));
         assert_eq!(head.pool_slots[cut - 1], -1, "the block is still open at the end of the first unit");
         assert_eq!(tail.seq_positions[0] as usize % INDEX_RATIO, cut % INDEX_RATIO, "rows the open block already holds");
@@ -109,34 +108,29 @@ fn a_block_across_two_units_is_left_open_and_completed_in_place() {
 }
 
 #[test]
-fn pages_past_the_pools_or_short_tables_are_refused() {
-    let (records, index) = pages(0, 300);
+fn units_past_the_pool_or_short_tables_are_refused() {
+    let units = units(0, 300);
     let positions = text_positions(290, 10);
-    let step = |records: &[u32], index: &[u32], bucket| StepTables::decode(&LAYOUT, &[span(0, records, index, 290, &positions)], bucket, true);
-    assert!(step(&records, &index, 10).is_ok());
-    assert!(step(&records[..4], &index, 10).unwrap_err().to_string().contains("4 record pages"));
-    assert!(step(&records, &[], 10).unwrap_err().to_string().contains("0 index pages"));
-    assert!(step(&[0, 1, 2, 3, 4096], &index, 10).unwrap_err().to_string().contains("record page 4096"));
-    assert!(step(&records, &[0, 1040], 10).unwrap_err().to_string().contains("index page 1040"));
-    assert!(step(&records, &index, 9).is_err() && step(&records, &index, 129).is_err());
+    let step = |units: &[u32], bucket| StepTables::decode(&LAYOUT, &[span(0, units, 290, &positions)], bucket, true);
+    assert!(step(&units, 10).is_ok());
+    assert!(step(&units[..1], 10).unwrap_err().to_string().contains("have 1 units"));
+    // 4096 record pages are 1024 units, though the cards have more index pages than that.
+    assert!(step(&[0, 1024], 10).unwrap_err().to_string().contains("unit 1024 of 1024"));
+    assert!(step(&units, 9).is_err() && step(&units, 129).is_err());
 }
 
+/// A rejected row has written the key of block 63. The row that completes the block for good writes it to the same place.
 #[test]
-fn the_tables_follow_the_index_pool_through_a_rejection() {
-    let mut pool = IndexPool::new(2, 8).unwrap();
-    let records = pages(0, 300).0;
-    pool.reserve(0, 0, 250).unwrap();
-    pool.commit(0, 250).unwrap();
-    pool.reserve(0, 250, 12).unwrap();
+fn the_tables_name_the_same_places_after_a_rejection() {
+    let units = [5, 2];
     let positions = text_positions(250, 12);
-    let step = StepTables::decode(&LAYOUT, &[span(0, &records, pool.pages(0).unwrap(), 250, &positions)], 12, true).unwrap();
-    assert_eq!((step.pool_slots[5], step.pool_slots[9]), (63, 64), "token 259 completes the first block of a second page");
-    pool.commit(0, 252).unwrap();
-    assert_eq!(pool.pages(0).unwrap(), [0]);
-    pool.reserve(0, 252, 4).unwrap();
+    let step = StepTables::decode(&LAYOUT, &[span(0, &units, 250, &positions)], 12, true).unwrap();
+    assert_eq!((step.pool_slots[5], step.pool_slots[9]), (5 * 64 + 63, 2 * 64), "token 259 completes the first block of the second unit");
+    assert_eq!((step.kv_slots[5], step.kv_slots[6]), (23 * 64 + 63, 8 * 64), "and token 256 is the first on its first record page");
     let positions = text_positions(252, 4);
-    let again = StepTables::decode(&LAYOUT, &[span(0, &records, pool.pages(0).unwrap(), 252, &positions)], 4, true).unwrap();
-    assert_eq!((again.pool_slots.clone(), again.pool_lengths.clone()), (vec![-1, -1, -1, 63], vec![63, 63, 63, 64]));
+    let again = StepTables::decode(&LAYOUT, &[span(0, &units, 252, &positions)], 4, true).unwrap();
+    assert_eq!((again.pool_slots.clone(), again.pool_lengths.clone()), (vec![-1, -1, -1, 5 * 64 + 63], vec![63, 63, 63, 64]));
+    assert!(again.pool_table[0] == 5 && !again.pool_table.contains(&2), "only the unit of its complete blocks is in a row's table");
 }
 
 #[test]

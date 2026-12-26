@@ -1,7 +1,7 @@
 //! The host tables of one decode step or prefill unit, and of the commit after a step whose rows could be rejected.
 //!
 //! Every MLA layer of a GPU uses the same record pages and index pages, and both GPUs use the same ids, so one set of
-//! tables serves all of them.
+//! tables serves all of them. A sequence names its units ([`pools`]); the tables have the pages behind them.
 use super::{layers::{Shape, Table}, pools};
 use anyhow::{ensure, Result};
 use cuteafd_loader_ling33::families::ling33::cache::{INDEX_POOLS_PER_PAGE, INDEX_RATIO, PAGE_ROWS};
@@ -22,6 +22,8 @@ pub struct Layout {
 
 impl Layout {
     fn padding_slot(&self) -> i64 { (self.history_pages * PAGE_ROWS) as i64 }
+    /// Units that sequences can hold.
+    pub fn units(&self) -> usize { self.history_pages / pools::UNIT_PAGES }
     /// Columns of a table that holds the record pages, and the index pages, of the longest sequence.
     fn widest(&self) -> (usize, usize) { widest(self.context) }
 
@@ -41,9 +43,8 @@ pub fn widest(context: usize) -> (usize, usize) { (context.div_ceil(PAGE_ROWS), 
 pub struct Span<'p> {
     /// Its request slot, which is also the slot of its recurrent states and open blocks.
     pub slot: usize,
-    /// Its record pages, and its index pages from the [`IndexPool`](pools::IndexPool).
-    pub pages: &'p [u32],
-    pub index_pages: &'p [u32],
+    /// Its units in order: four record pages and an index page each.
+    pub units: &'p [u32],
     pub start: usize,
     pub rows: usize,
     /// T, H and W of each row. H and W of an image are centred on T, so they can be negative.
@@ -52,6 +53,10 @@ pub struct Span<'p> {
 
 impl Span<'_> {
     fn end(&self) -> usize { self.start + self.rows }
+    /// The record pages of its rows so far.
+    fn pages(&self) -> impl Iterator<Item = u32> + '_ { (0..self.end().div_ceil(PAGE_ROWS)).map(|page| pools::record_page(self.units, page)) }
+    /// The index pages of its complete blocks.
+    fn index_pages(&self) -> &[u32] { &self.units[..pools::pages(self.end())] }
 }
 
 /// T = H = W for rows of text.
@@ -93,22 +98,18 @@ impl StepTables {
         let end = span.end();
         ensure!(span.rows > 0 && end <= layout.context, "Ling-3.3 rows {}..{end} are past the context of {}", span.start, layout.context);
         ensure!(span.positions.len() == 3 * span.rows, "Ling-3.3 rows {}..{end} have {} positions", span.start, span.positions.len());
-        ensure!(span.pages.len() >= end.div_ceil(PAGE_ROWS) && span.index_pages.len() >= pools::pages(end),
-            "Ling-3.3 rows {}..{end} have {} record pages and {} index pages", span.start, span.pages.len(), span.index_pages.len());
-        for &page in &span.pages[..end.div_ceil(PAGE_ROWS)] {
-            ensure!((page as usize) < layout.history_pages, "Ling-3.3 record page {page} of {}", layout.history_pages);
-        }
-        for &page in &span.index_pages[..pools::pages(end)] {
-            ensure!((page as usize) < layout.index_pages, "Ling-3.3 index page {page} of {}", layout.index_pages);
+        ensure!(span.units.len() >= pools::units(end), "Ling-3.3 rows {}..{end} have {} units", span.start, span.units.len());
+        for &unit in &span.units[..pools::units(end)] {
+            ensure!((unit as usize) < layout.units(), "Ling-3.3 unit {unit} of {}", layout.units());
         }
         let (slot, first) = (i32::try_from(span.slot)?, i32::try_from(first)?);
         for position in span.start..end {
             let block = position / INDEX_RATIO;
             let completes = (position + 1) % INDEX_RATIO == 0;
             self.seq_positions.push(position as i64);
-            self.kv_slots.push(i64::from(span.pages[position / PAGE_ROWS]) * PAGE_ROWS as i64 + (position % PAGE_ROWS) as i64);
+            self.kv_slots.push(i64::from(pools::record_page(span.units, position / PAGE_ROWS)) * PAGE_ROWS as i64 + (position % PAGE_ROWS) as i64);
             self.pool_slots.push(if completes {
-                i64::from(span.index_pages[block / INDEX_POOLS_PER_PAGE]) * INDEX_POOLS_PER_PAGE as i64 + (block % INDEX_POOLS_PER_PAGE) as i64
+                i64::from(span.units[block / INDEX_POOLS_PER_PAGE]) * INDEX_POOLS_PER_PAGE as i64 + (block % INDEX_POOLS_PER_PAGE) as i64
             } else { -1 });
             self.kda_slots.push(slot);
             self.seq_first.push(first);
@@ -137,8 +138,8 @@ impl StepTables {
         let mut row = 0;
         for span in spans {
             for _ in 0..span.rows {
-                fill(&mut out.page_table[row * pages..], &span.pages[..span.end().div_ceil(PAGE_ROWS)])?;
-                fill(&mut out.pool_table[row * index..], &span.index_pages[..pools::pages(span.end())])?;
+                fill(&mut out.page_table[row * pages..], span.pages())?;
+                fill(&mut out.pool_table[row * index..], span.index_pages().iter().copied())?;
                 row += 1;
             }
         }
@@ -174,15 +175,14 @@ impl StepTables {
         for span in spans {
             let first = out.rows;
             out.push_rows(layout, span, 0)?;
-            let pages = &span.pages[..span.end().div_ceil(PAGE_ROWS)];
             // A sequence without a complete block still has a table for the launch to point at.
-            let index = &span.index_pages[..pools::pages(span.end())];
-            let tables = (Table { offset: out.page_table.len(), width: pages.len(), stride: 0 },
+            let (pages, index) = (span.end().div_ceil(PAGE_ROWS), span.index_pages());
+            let tables = (Table { offset: out.page_table.len(), width: pages, stride: 0 },
                 Table { offset: out.pool_table.len(), width: index.len().max(1), stride: 0 });
             out.page_table.resize(tables.0.offset + tables.0.width, 0);
             out.pool_table.resize(tables.1.offset + tables.1.width, i32::try_from(layout.index_pages)?);
-            fill(&mut out.page_table[tables.0.offset..], pages)?;
-            fill(&mut out.pool_table[tables.1.offset..], index)?;
+            fill(&mut out.page_table[tables.0.offset..], span.pages())?;
+            fill(&mut out.pool_table[tables.1.offset..], index.iter().copied())?;
             out.sequences.push(Shape { first, rows: span.rows, spec: false, pages: tables.0, pools: tables.1 });
         }
         out.checked()
@@ -198,8 +198,8 @@ impl StepTables {
     }
 }
 
-fn fill(table: &mut [i32], pages: &[u32]) -> Result<()> {
-    for (to, &page) in table.iter_mut().zip(pages) { *to = i32::try_from(page)?; }
+fn fill(table: &mut [i32], pages: impl Iterator<Item = u32>) -> Result<()> {
+    for (to, page) in table.iter_mut().zip(pages) { *to = i32::try_from(page)?; }
     Ok(())
 }
 

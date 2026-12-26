@@ -1,17 +1,30 @@
 use super::*;
 
-/// The last sequence finds no room: the others keep the pages they had. Rows nobody accepted are given up.
+/// A step writes only to units that are the request's alone and bound in its places.
 #[test]
-fn index_pages_are_reserved_for_all_sequences_or_for_none() {
-    let mut pool = IndexPool::new(3, 3).unwrap();
-    reserve(&mut pool, &[(0, 0, 200), (1, 0, 200)]).unwrap();
-    pool.commit(0, 200).unwrap();
-    pool.commit(1, 200).unwrap();
-    assert!(reserve(&mut pool, &[(0, 200, 64), (1, 200, 64), (2, 0, 4)]).is_err());
-    assert_eq!((pool.free(), pool.len(0).unwrap(), pool.len(1).unwrap(), pool.len(2).unwrap()), (1, 200, 200, 0));
-    reserve(&mut pool, &[(0, 200, 64)]).unwrap();
-    reserve(&mut pool, &[(0, 200, 1)]).unwrap();
-    assert_eq!((pool.free(), pool.len(0).unwrap()), (1, 201));
+fn rows_go_to_units_of_the_request_alone() {
+    let mut pool = RefPagePool::new(4, UNIT_ROWS);
+    let mut table = IndexTable::new(4, 5).unwrap();
+    let pages = pool.alloc(2).unwrap();
+    table.bind(0, &pages).unwrap();
+    let placement = Placement { pages: pages.clone(), len: 250, ..Default::default() };
+    check_append(&placement, 6, &pool, &table).unwrap();
+    check_append(&placement, 262, &pool, &table).unwrap();
+    assert!(check_append(&placement, 263, &pool, &table).unwrap_err().to_string().contains("no unit for row 512"));
+    assert!(check_append(&placement, 0, &pool, &table).is_err());
+    // A snapshot holds the second unit: rows up to its edge are fine, the next one is not.
+    pool.share(&pages[1..]);
+    check_append(&placement, 6, &pool, &table).unwrap();
+    assert!(check_append(&placement, 7, &pool, &table).unwrap_err().to_string().contains("would write unit 1, which others read"));
+    // A request at row 256 writes nothing into the first unit, whoever shares it.
+    pool.share(&pages[..1]);
+    pool.release(&pages[1..]);
+    check_append(&Placement { len: 256, ..placement.clone() }, 5, &pool, &table).unwrap();
+    // Another sequence took the unit as its first.
+    table.bind(0, &pages[1..]).unwrap();
+    assert!(check_append(&Placement { len: 256, ..placement.clone() }, 5, &pool, &table).unwrap_err().to_string().contains("not bound"));
+    // Pages of 64 rows are another cache's.
+    assert!(check_append(&placement, 1, &RefPagePool::new(4, 64), &table).is_err());
 }
 
 #[test]

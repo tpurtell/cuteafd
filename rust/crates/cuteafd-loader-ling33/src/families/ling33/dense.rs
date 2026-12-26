@@ -59,6 +59,25 @@ pub struct DensePrecision {
     pub decode: Policy,
 }
 
+/// Resolved FITQ 2.0 dense programs, shared scratch, and 2-way `gate+up` INT8 decode stacks
+/// for one card's [`DenseProjectionStaging`] list (usable directly without a full [`Catalog`]).
+#[derive(Debug, Clone)]
+pub struct StagedDensePrograms {
+    /// Shared scratch for all encoded dense matrices of the layers.
+    pub scratch: Option<ProjectionScratchLayout>,
+    /// Scratch for an encoded `Kind::Linear` LM head (`None` when absent or decoded BF16).
+    pub head_scratch: Option<ProjectionScratchLayout>,
+    /// Stacked 2-way INT8 decode bundles (`gate+up` on FFN, keyed by `gate_proj` stem).
+    pub stacks: BTreeMap<String, A8StackKey>,
+    /// `gate_proj+up_proj` 2-way stack keys whose stack program was absent in this build and fell back
+    /// to individual INT8 decode programs (surfaced in `PlanReport::notes` and startup logs; never silent).
+    pub unstacked_pairs: Vec<String>,
+    /// Joined output buffer bytes for the widest INT8 decode stack on this card.
+    pub joined_bytes: usize,
+    /// Every dense FITQ program bound for these staged matrices.
+    pub programs: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DenseCard {
     /// Everything the card holds except routed experts and the vision tower.
@@ -341,6 +360,214 @@ fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8Stack
     Ok(out)
 }
 
+struct CardStagingResolved {
+    scratch: Option<ProjectionScratchLayout>,
+    head_scratch: Option<ProjectionScratchLayout>,
+    stacks: BTreeMap<String, A8StackKey>,
+    unstacked_pairs: Vec<String>,
+    joined_bytes: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_card_staging_into(
+    gpu: usize,
+    staging: &[DenseProjectionStaging],
+    programs: &Value,
+    shape: &StepShape,
+    precision: DensePrecision,
+    twins: Twins,
+    found: &mut BTreeMap<Key, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>,
+    bound: &mut BTreeSet<String>,
+    refused_fatal: &mut BTreeMap<String, String>,
+    refused_no_int8: &mut BTreeMap<String, String>,
+) -> Result<CardStagingResolved> {
+    let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
+    for matrix in staging {
+        let key = key(matrix);
+        if is_head(&matrix.stem) {
+            let rows = shape.logit_rows();
+            match validate_package_geometry_bits(
+                programs,
+                key.0,
+                key.1,
+                key.2,
+                key.3,
+                key.4,
+                rows,
+                TrellisDType::F32,
+            ) {
+                Ok(names) => {
+                    head_scratch = Some(ProjectionScratchLayout::for_exact_core(
+                        key.0,
+                        key.1,
+                        rows,
+                        names.len() == 4,
+                        key.4,
+                        key.3,
+                    )?);
+                    bound.extend(names);
+                }
+                Err(error) => {
+                    refused_fatal.insert(
+                        matrix.record_name.clone(),
+                        format!("({} K{} N{}): {:#}", key.4, key.0, key.1, anyhow::Error::from(error)),
+                    );
+                }
+            }
+            continue;
+        }
+        let layout = match found.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision, twins) {
+                Ok((layout, names)) => {
+                    bound.extend(names);
+                    Ok(layout)
+                }
+                Err(err) => Err(err),
+            }),
+        };
+        match (&mut scratch, layout) {
+            (_, Err(LayerResolveErr::Fatal(error))) => {
+                refused_fatal.insert(
+                    matrix.record_name.clone(),
+                    format!("({} K{} N{}): {error}", key.4, key.0, key.1),
+                );
+            }
+            (_, Err(LayerResolveErr::NoInt8(error))) => {
+                refused_no_int8.insert(
+                    matrix.record_name.clone(),
+                    format!("({} K{} N{}): {error}", key.4, key.0, key.1),
+                );
+            }
+            (Some(scratch), Ok(layout)) => scratch.merge(layout)?,
+            (scratch @ None, Ok(layout)) => *scratch = Some(layout.clone()),
+        }
+    }
+
+    let (mut stacked, mut unstacked_pairs, mut joined_bytes) = (BTreeMap::new(), Vec::new(), 0usize);
+    if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
+        let stacks = stacks(staging)?;
+        let decode_rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
+        for stack in stacks.values().collect::<BTreeSet<_>>() {
+            let bundle = package_a8_stack(programs, stack, decode_rows)?;
+            let named = bundle
+                .as_ref()
+                .map(|b| b.programs.each_ref().map(|n| live_program_name(n)));
+            let live = match twins {
+                Twins::Listed => package_a8_stack_live(programs, stack, decode_rows)?
+                    .map(|live| live.programs),
+                Twins::Planned => named,
+            };
+            if let (Some(bundle), Some(live)) = (bundle, live) {
+                scratch.cover_a8_decode_stack(decode_rows, stack.output(), bundle.scratch)?;
+                joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
+                bound.extend(bundle.programs.into_iter().chain(live));
+                stacked.extend(
+                    stacks
+                        .iter()
+                        .filter(|(_, k)| *k == stack)
+                        .map(|(stem, k)| (stem.clone(), k.clone())),
+                );
+            } else {
+                let count = stacks.values().filter(|k| *k == stack).count();
+                let note = format!(
+                    "card {gpu}: {} K{} N{:?} ({count} gate_proj+up_proj pair(s)) fell back to individual INT8 decode programs",
+                    stack.codebook(),
+                    stack.input(),
+                    stack.widths()
+                );
+                cuteafd_loader_plan::plan::fitq2::log_dense_stack_fallback(
+                    crate::plan::ID,
+                    gpu,
+                    &note,
+                );
+                unstacked_pairs.push(note);
+            }
+        }
+    }
+
+    Ok(CardStagingResolved {
+        scratch,
+        head_scratch,
+        stacks: stacked,
+        unstacked_pairs,
+        joined_bytes,
+    })
+}
+
+fn check_dense_refusals(
+    programs: &Value,
+    markers: impl IntoIterator<Item = usize>,
+    refused_fatal: &BTreeMap<String, String>,
+    refused_no_int8: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some((tensor, reason)) = refused_fatal.first_key_value() {
+        let more = if refused_fatal.len() > 1 {
+            format!(", and {} more tensors", refused_fatal.len() - 1)
+        } else {
+            String::new()
+        };
+        let hint = dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers)
+            .map_or(String::new(), |hint| format!(". {hint}"));
+        return Err(anyhow!(
+            "the installed programs cannot run Ling-3.3-flash's dense weights: {tensor} {reason}{more}{hint}"
+        ));
+    }
+    if let Some((tensor, reason)) = refused_no_int8.first_key_value() {
+        let more = if refused_no_int8.len() > 1 {
+            format!(", and {} more tensors", refused_no_int8.len() - 1)
+        } else {
+            String::new()
+        };
+        return Err(NoInt8(format!("Ling-3.3-flash dense matrix {tensor} {reason}{more}")).into());
+    }
+    Ok(())
+}
+
+impl DenseCard {
+    /// Resolve FITQ 2.0 encoded dense scratch, 2-way `gate+up` INT8 decode stacks, and bound
+    /// program names directly from one card's staging list (without requiring a full [`Catalog`]).
+    pub fn resolve_staging(
+        staging: &[DenseProjectionStaging],
+        programs: &Value,
+        shape: &StepShape,
+        precision: DensePrecision,
+        twins: Twins,
+    ) -> Result<StagedDensePrograms> {
+        validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
+        let mut found = BTreeMap::new();
+        let mut bound = BTreeSet::new();
+        let mut refused_fatal = BTreeMap::new();
+        let mut refused_no_int8 = BTreeMap::new();
+        let resolved = resolve_card_staging_into(
+            shape.gpu,
+            staging,
+            programs,
+            shape,
+            precision,
+            twins,
+            &mut found,
+            &mut bound,
+            &mut refused_fatal,
+            &mut refused_no_int8,
+        )?;
+        check_dense_refusals(
+            programs,
+            staging.iter().map(|m| m.marker as usize),
+            &refused_fatal,
+            &refused_no_int8,
+        )?;
+        Ok(StagedDensePrograms {
+            scratch: resolved.scratch,
+            head_scratch: resolved.head_scratch,
+            stacks: resolved.stacks,
+            unstacked_pairs: resolved.unstacked_pairs,
+            joined_bytes: resolved.joined_bytes,
+            programs: bound,
+        })
+    }
+}
+
 impl DenseCore {
     pub fn resolve(
         catalog: &Catalog,
@@ -375,104 +602,24 @@ impl DenseCore {
                 role.is_some_and(|r| card_owns_role(catalog, r, gpu, gpus))
             });
 
-            let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
-            for matrix in &staging {
-                let key = key(matrix);
-                if is_head(&matrix.stem) {
-                    let rows = shape.logit_rows();
-                    match validate_package_geometry_bits(
-                        programs,
-                        key.0,
-                        key.1,
-                        key.2,
-                        key.3,
-                        key.4,
-                        rows,
-                        TrellisDType::F32,
-                    ) {
-                        Ok(names) => {
-                            head_scratch = Some(ProjectionScratchLayout::for_exact_core(
-                                key.0,
-                                key.1,
-                                rows,
-                                names.len() == 4,
-                                key.4,
-                                key.3,
-                            )?);
-                            out.programs.extend(names);
-                        }
-                        Err(error) => {
-                            refused_fatal.insert(
-                                matrix.record_name.clone(),
-                                format!("({} K{} N{}): {:#}", key.4, key.0, key.1, anyhow::Error::from(error)),
-                            );
-                        }
-                    }
-                    continue;
-                }
-                let layout = match found.entry(key) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision, twins) {
-                        Ok((layout, names)) => {
-                            out.programs.extend(names);
-                            Ok(layout)
-                        }
-                        Err(err) => Err(err),
-                    }),
-                };
-                match (&mut scratch, layout) {
-                    (_, Err(LayerResolveErr::Fatal(error))) => {
-                        refused_fatal.insert(
-                            matrix.record_name.clone(),
-                            format!("({} K{} N{}): {error}", key.4, key.0, key.1),
-                        );
-                    }
-                    (_, Err(LayerResolveErr::NoInt8(error))) => {
-                        refused_no_int8.insert(
-                            matrix.record_name.clone(),
-                            format!("({} K{} N{}): {error}", key.4, key.0, key.1),
-                        );
-                    }
-                    (Some(scratch), Ok(layout)) => scratch.merge(layout)?,
-                    (scratch @ None, Ok(layout)) => *scratch = Some(layout.clone()),
-                }
-            }
-
-            let (mut stacked, mut unstacked_pairs, mut joined_bytes) = (BTreeMap::new(), Vec::new(), 0usize);
-            if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
-                let stacks = stacks(&staging)?;
-                let decode_rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
-                for stack in stacks.values().collect::<BTreeSet<_>>() {
-                    let bundle = package_a8_stack(programs, stack, decode_rows)?;
-                    let named = bundle
-                        .as_ref()
-                        .map(|b| b.programs.each_ref().map(|n| live_program_name(n)));
-                    let live = match twins {
-                        Twins::Listed => package_a8_stack_live(programs, stack, decode_rows)?
-                            .map(|live| live.programs),
-                        Twins::Planned => named,
-                    };
-                    if let (Some(bundle), Some(live)) = (bundle, live) {
-                        scratch.cover_a8_decode_stack(decode_rows, stack.output(), bundle.scratch)?;
-                        joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
-                        out.programs.extend(bundle.programs.into_iter().chain(live));
-                        stacked.extend(
-                            stacks
-                                .iter()
-                                .filter(|(_, k)| *k == stack)
-                                .map(|(stem, k)| (stem.clone(), k.clone())),
-                        );
-                    } else {
-                        let count = stacks.values().filter(|k| *k == stack).count();
-                        unstacked_pairs.push(format!(
-                            "card {gpu}: {} K{} N{:?} ({count} gate_proj+up_proj pair(s)) fell back to individual INT8 decode programs",
-                            stack.codebook(),
-                            stack.input(),
-                            stack.widths()
-                        ));
-                    }
-                }
-            }
+            let CardStagingResolved {
+                scratch,
+                head_scratch,
+                stacks: stacked,
+                unstacked_pairs,
+                joined_bytes,
+            } = resolve_card_staging_into(
+                gpu,
+                &staging,
+                programs,
+                shape,
+                precision,
+                twins,
+                &mut found,
+                &mut out.programs,
+                &mut refused_fatal,
+                &mut refused_no_int8,
+            )?;
 
             let manifest = view
                 .fitq2()
@@ -643,30 +790,14 @@ impl DenseCore {
             });
         }
 
-        if let Some((tensor, reason)) = refused_fatal.first_key_value() {
-            let more = if refused_fatal.len() > 1 {
-                format!(", and {} more tensors", refused_fatal.len() - 1)
-            } else {
-                String::new()
-            };
-            let markers = out
-                .cards
+        check_dense_refusals(
+            programs,
+            out.cards
                 .iter()
-                .flat_map(|card| card.staging.iter().map(|m| m.marker as usize));
-            let hint = dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers)
-                .map_or(String::new(), |hint| format!(". {hint}"));
-            return Err(anyhow!(
-                "the installed programs cannot run Ling-3.3-flash's dense weights: {tensor} {reason}{more}{hint}"
-            ));
-        }
-        if let Some((tensor, reason)) = refused_no_int8.first_key_value() {
-            let more = if refused_no_int8.len() > 1 {
-                format!(", and {} more tensors", refused_no_int8.len() - 1)
-            } else {
-                String::new()
-            };
-            return Err(NoInt8(format!("Ling-3.3-flash dense matrix {tensor} {reason}{more}")).into());
-        }
+                .flat_map(|card| card.staging.iter().map(|m| m.marker as usize)),
+            &refused_fatal,
+            &refused_no_int8,
+        )?;
         Ok(out)
     }
 }

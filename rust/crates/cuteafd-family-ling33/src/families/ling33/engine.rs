@@ -3,7 +3,7 @@ use super::{
     layers::{Buf, Join, Op, Schedule, Shape},
     memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
     owners::Owner,
-    pools::IndexPool,
+    pools::{IndexTable, UNIT_PAGES},
     programs::{Bound, Commit, CommitGrid, Rank, Route},
     projections::{matrix_shape, Live, Projections},
     tables::{self, Kept, Layout, Span, StepTables},
@@ -69,7 +69,7 @@ pub struct Cache<'a> {
     pub layout: CacheLayout,
     records: Rc<Allocation<'a>>,
     keys: Rc<Allocation<'a>>,
-    /// For every index page its place in its sequence ([`IndexPool`]).
+    /// For every index page its place in its sequence ([`IndexTable`]).
     logical: Rc<Allocation<'a>>,
 }
 
@@ -268,6 +268,9 @@ impl<'a> Engine<'a> {
         let cache = &parts[0].cache;
         ensure!(parts.iter().all(|part| (part.cache.history_pages, part.cache.index_history_pages) == (cache.history_pages, cache.index_history_pages)),
             "Ling-3.3's GPUs have different numbers of pages");
+        // A unit of the prefix cache is four record pages and the index page with its number.
+        ensure!(cache.history_pages % UNIT_PAGES == 0 && cache.history_pages / UNIT_PAGES <= cache.index_history_pages,
+            "Ling-3.3's {} record pages and {} index pages are no whole units", cache.history_pages, cache.index_history_pages);
         let layout = Layout { history_pages: cache.history_pages, index_pages: cache.index_history_pages, context: plan.context,
             decode_rows: plan.decode_rows };
         let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
@@ -311,8 +314,8 @@ impl<'a> Engine<'a> {
     /// GPU 0, which has the embedding and the head.
     pub fn lead(&self) -> &Gpu<'a> { &self.gpus[0] }
 
-    /// The pool of index pages that fits this engine's caches.
-    pub fn index_pool(&self) -> Result<IndexPool> { IndexPool::new(self.lead().states.layout.slots, self.layout.index_pages) }
+    /// The table of index pages that fits this engine's caches.
+    pub fn index_table(&self) -> Result<IndexTable> { IndexTable::new(self.layout.units(), self.layout.index_pages + 1) }
 
     /// Prefill units that may be in flight.
     pub fn waves(&self) -> usize { self.lead().waves.len() - 1 }
@@ -348,7 +351,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Uploads the tables of a decode step. `spec`: its rows may be rejected, and [`Self::commit`] says which are not.
-    pub fn begin_decode(&self, pool: &IndexPool, spans: &[Span<'_>], spec: bool) -> Result<Frame> {
+    pub fn begin_decode(&self, pool: &IndexTable, spans: &[Span<'_>], spec: bool) -> Result<Frame> {
         let live = spans.iter().map(|span| span.rows).sum::<usize>();
         ensure!((1..=self.layout.decode_rows).contains(&live), "Ling-3.3 decode step of {live} rows, planned for {}", self.layout.decode_rows);
         let bucket = self.bucket(live);
@@ -357,12 +360,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Uploads the tables of the prefill unit in flight slot `slot`.
-    pub fn begin_prefill(&self, slot: usize, pool: &IndexPool, spans: &[Span<'_>]) -> Result<Frame> {
+    pub fn begin_prefill(&self, slot: usize, pool: &IndexTable, spans: &[Span<'_>]) -> Result<Frame> {
         ensure!(spans.iter().map(|span| span.rows).sum::<usize>() <= self.prefill_rows, "Ling-3.3 prefill unit of more than {} rows", self.prefill_rows);
         self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)? })
     }
 
-    fn begin(&self, pool: &IndexPool, frame: Frame) -> Result<Frame> {
+    fn begin(&self, pool: &IndexTable, frame: Frame) -> Result<Frame> {
         let tables = &frame.tables;
         ensure!(tables.sequences.len() <= self.lead().states.layout.slots, "Ling-3.3 step of {} sequences", tables.sequences.len());
         for gpu in &self.gpus {
