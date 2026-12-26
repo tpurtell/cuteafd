@@ -131,10 +131,9 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// One GPU with every layer's experts on it, none of which computes anything.
+    /// Every layer's experts on the GPUs, none of which computes anything. `card` is the plan of the first GPU.
     #[cfg(test)]
     pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Self> {
-        ensure!(engine.gpus.len() == 1, "the stand-in for Ling-3.3's experts is for one GPU");
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed).map(|layer| layer.layer).collect();
         Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0 })
     }

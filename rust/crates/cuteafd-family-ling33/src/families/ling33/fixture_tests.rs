@@ -1,8 +1,9 @@
-//! The engine, the host's side and the scheduler's backend of a small Ling-3.3-flash on the CPU fixture, on one GPU: every
-//! allocation, binding, table and launch is the real one, only the kernels compute nothing.
+//! The engine, the host's side and the scheduler's backend of a small Ling-3.3-flash on the CPU fixture, on one GPU or on
+//! two: every allocation, binding, table and launch is the real one, only the kernels compute nothing.
 //!
 //! What stands in for something that is not there yet is here and in [`Host::on_fixture`]: experts that do nothing (the cards'
-//! loader) and a memory plan without owners.
+//! loader), a memory plan without owners, and [`dense_card`] for the loader's `DenseCore::resolve`, whose catalog refuses
+//! a model of this size.
 use super::*;
 use crate::families::ling33::{
     engine::{Part, Plan},
@@ -11,21 +12,22 @@ use crate::families::ling33::{
     memory::row_bytes,
     prefix::{tests::served, Recompute},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, package_of, plan as dense_plan, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
-use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
+use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
+use cuteafd_ffi::{dense_trellis::{validate_package_geometry_bits, TrellisDType}, native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
     LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::{
     cache::{CacheLayout, KdaState, StateLayout},
     dense::{DenseCard, DensePrecision},
     programs::StepPrograms,
-    step::StepShape,
+    step::{StepLayout, StepShape},
     testing::{dense_programs_of, official_config},
     Ling33Config,
 };
-use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
+use cuteafd_loader_placement::{formats::trellis_core::ProjectionScratchLayout, placement::planner, plan::fitq_prefill::Policy};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +40,39 @@ const PAGES: usize = 128;
 /// A quarter as many index pages, and one for the open end of every sequence.
 const INDEX_PAGES: usize = PAGES / 4 + SLOTS;
 const SCRATCH: usize = 1 << 20;
-const RANK: Rank = Rank { gpus: 1, gpu: 0, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 };
+const RANK: Rank = rank(1, 0);
+
+const fn rank(gpus: usize, gpu: usize) -> Rank { Rank { gpus, gpu, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 } }
+
+/// What a fixture is built for.
+#[derive(Clone, Copy)]
+pub(in crate::families::ling33) struct Setup {
+    pub gpus: usize,
+    /// Prefill units in flight.
+    pub waves: usize,
+    /// Changes the planned step buffers of a GPU before the engine sees them.
+    pub plan: fn(usize, StepLayout) -> StepLayout,
+}
+
+/// What `DenseCore::resolve` gives for one card, for matrices that run in 16 bits in both passes: the scratch of the encoded
+/// ones and of an encoded LM head. Goes when the loader resolves a small model (#1394).
+fn dense_card(manifest: &Value, planned: &Planned, rows: usize, logit_rows: usize) -> Result<DenseCard> {
+    let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
+    for matrix in &planned.staging {
+        let (bits, [n, k]) = (matrix.marker as usize, matrix.local_shape);
+        let (side, width, book) = (if matrix.side == TrellisSide::Input { 2 } else { 1 }, core_width(bits), Exl3Codebook::FitqF32.native_name(bits));
+        let head = matrix.stem == "lm_head";
+        let (rows, dtype) = if head { (logit_rows, TrellisDType::F32) } else { (rows, TrellisDType::Bf16) };
+        let fused = validate_package_geometry_bits(manifest, k, n, side, width, book, rows, dtype)?.len() == 4;
+        let layout = ProjectionScratchLayout::for_exact_core(k, n, rows, fused, book, width)?;
+        match if head { &mut head_scratch } else { &mut scratch } {
+            Some(all) => all.merge(&layout)?,
+            none => *none = Some(layout),
+        }
+    }
+    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch, head_scratch, stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0,
+        decoded_host_bytes: 0, exact_mount_host_bytes: 0 })
+}
 
 /// A plan that charges nobody. Nothing here compares it with what was allocated.
 fn empty_plan() -> planner::ResolvedPlan {
@@ -56,7 +90,7 @@ fn empty_plan() -> planner::ResolvedPlan {
 
 /// The step's programs of the small model, as the fixture registers them: the operands and scalars of the launch list, and what
 /// the export of the official model attests for each kind of program. `replay`: bytes of a KDA layer's replay rows.
-fn step_programs(cfg: &Ling33Config, replay: usize) -> Result<Vec<Value>> {
+fn step_programs(cfg: &Ling33Config, rank: Rank, replay: usize) -> Result<Vec<Value>> {
     let official = Ling33Config::from_hf(&official_config())?;
     let receipts: Value = serde_json::from_str(include_str!("programs/receipts.json"))?;
     let receipts = receipts["programs"].as_array().context("receipts")?;
@@ -73,22 +107,25 @@ fn step_programs(cfg: &Ling33Config, replay: usize) -> Result<Vec<Value>> {
         "capacity_rows": capacity, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": SCRATCH}});
     let mut out = BTreeMap::new();
     for route in [decode, Route::Prefill] {
-        for op in &Schedule::new(cfg, 1, &[]).ops {
+        for op in &Schedule::new(cfg, rank.gpus, &[]).ops {
             let Op::Program { kernel, pointers, scalars: values } = op else { continue };
-            let name = name(cfg, *kernel, route, RANK);
-            let mut geometry = attested(&|route| self::name(&official, *kernel, route, RANK), route);
+            let name = name(cfg, *kernel, route, rank);
+            // The export has no receipt for the programs of two GPUs yet: those of one stand in for them.
+            let mut geometry = attested(&|route| self::name(&official, *kernel, route, rank), route);
+            if geometry == json!({}) { geometry = attested(&|route| self::name(&official, *kernel, route, RANK), route); }
             if *kernel == Kernel::Kda { geometry["replay_bytes"] = replay.into(); }
             let live = name.ends_with(LIVE);
             if live { geometry["live_rows"] = true.into(); }
-            let kinds = scalars(values, &shape, route, DECODE, 1)?.iter().map(|scalar| match scalar {
+            let kinds = scalars(values, &shape, route, DECODE, rank.gpus)?.iter().map(|scalar| match scalar {
                 Scalar::I32(_) => "int32", Scalar::I64(_) => "int64", Scalar::F32(_) => "float32" }).collect();
             let pointers = pointers.iter().map(|&(operand, _)| operand).chain(live.then_some(LIVE_ROWS_POINTER)).collect();
             out.insert(name.clone(), entry(&name, pointers, kinds, route.capacity(), geometry));
         }
     }
-    let mut geometry = attested(&|route| commit_name(route, RANK), decode);
+    let mut geometry = attested(&|route| commit_name(route, rank), decode);
+    if geometry == json!({}) { geometry = attested(&|route| commit_name(route, RANK), decode); }
     (geometry["replay_bytes"], geometry["replay_rows"]) = (replay.into(), DECODE.into());
-    let commit = commit_name(decode, RANK);
+    let commit = commit_name(decode, rank);
     out.insert(commit.clone(), entry(&commit, COMMIT_POINTERS.to_vec(), vec!["int32"; 4], DECODE, geometry));
     Ok(out.into_values().collect())
 }
@@ -104,6 +141,7 @@ impl Taps for NoTaps {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::families::ling33) struct Launched {
     pub name: String,
+    pub gpu: usize,
     pub pointers: Vec<usize>,
     pub scalars: Vec<u64>,
 }
@@ -116,48 +154,68 @@ pub(in crate::families::ling33) struct Rig<'a> {
     pub backend: Backend<'a, TextOnly, Recompute>,
     /// The record pages, which the prefix cache hands out in a server.
     pub pages: RefPagePool,
+    /// What a mount puts into the weight arena of each GPU.
+    pub mounted: Vec<HostArenaSink>,
 }
 
-/// Builds the small model on the fixture, with `waves` prefill units in flight, and hands it to `run`.
+/// Builds the small model on one GPU of the fixture, with `waves` prefill units in flight, and hands it to `run`. Every matrix
+/// of its core is in BF16, as FITQ may keep them.
 pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    // Every matrix of the core in BF16, as FITQ may keep them: the encoded ones need the loader's plan of their scratch.
-    // 8 heads: a matrix with fewer outputs has no program.
-    let package = package_of(Ling33Config { heads: 8, ..config() }, BPW4, |name| !name.contains(".experts."));
+    on_cards(Setup { gpus: 1, waves, plan: |_, planned| planned }, run)
+}
+
+/// As [`on_fixture`]. On two GPUs the core is the 2 bpw package's: encoded, with the matrices that two GPUs share by their
+/// inputs in halves.
+pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    let Setup { gpus, waves, plan: alter } = setup;
+    // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
+    // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
+    let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 { 384 } else { 256 }, ..config() };
+    let package = if gpus == 1 { package_of(small, BPW4, |name| !name.contains(".experts.")) } else { package_of(small, BPW2, |_| false) };
     let cfg = package.cfg.clone();
-    let shape = StepShape { gpus: 1, gpu: 0, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS };
-    let states = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, SLOTS, 0, DECODE)?;
+    let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS })
+        .collect::<Vec<_>>();
+    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, 0, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
     for entry in entries.iter_mut() {
         for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
     }
-    entries.extend(step_programs(&cfg, states.kda.replay_layer_bytes(states.decode_capacity)?)?);
+    for (gpu, states) in states.iter().enumerate() {
+        for entry in step_programs(&cfg, rank(gpus, gpu), states.kda.replay_layer_bytes(states.decode_capacity)?)? {
+            if !entries.iter().any(|known| known["name"] == entry["name"]) { entries.push(entry); }
+        }
+    }
     let entries = entries.clone();
     let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
-    fixture.configure_memory(&library, 0, 8 << 30)?;
+    for gpu in 0..gpus { fixture.configure_memory(&library, gpu as i32, 8 << 30)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
-    // The mode in which the stand-in takes the helpers of a step, the token embedding among them.
+    // The mode in which the stand-in takes the helpers of a step, the token embedding and the exchange of two GPUs among them.
     fixture.peer_ordering_model(&library)?;
     fixture.immediate_copies(&library)?;
     fixture.register_programs(&library, &entries)?;
     fixture.accept_program_launches(&library)?;
-    let device = Device { library: &library, id: 0 };
-    let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
-    let planned = dense_plan(&package, 0, 1);
-    let card = planned.card(&package);
-    let arena = DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA)?;
-    let weights = Weights::load(device, &card, &arena, mount_host_bytes(&card)?)?;
-    let dense = DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch: None, head_scratch: None,
-        stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0, decoded_host_bytes: 0, exact_mount_host_bytes: 0 };
+    let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
+    let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
+    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
+    let arenas = planned.iter().zip(&devices).map(|(planned, &device)| DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA))
+        .collect::<Result<Vec<_>>>()?;
+    let dense = planned.iter().map(|planned| dense_card(&manifest, planned, DECODE.max(UNIT), DECODE)).collect::<Result<Vec<_>>>()?;
     let step_programs = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
-    let part = Part { device, weights, card: &dense, step: shape.layout(&cfg)?,
-        cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES, SLOTS)?, states };
+    let mut parts = Vec::new();
+    for (gpu, states) in states.into_iter().enumerate() {
+        let card = planned[gpu].card(&package);
+        let weights = Weights::load(devices[gpu], &card, &arenas[gpu], mount_host_bytes(&card)?)?;
+        parts.push(Part { device: devices[gpu], weights, card: &dense[gpu], step: alter(gpu, shapes[gpu].layout(&cfg)?),
+            cache: CacheLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, PAGES, SLOTS)?, states });
+    }
     let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
         kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: CONTEXT };
-    let engine = Engine::new(&programs, cfg, vec![part], plan, &[])?;
-    let rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense, waves)?;
+    let engine = Engine::new(&programs, cfg, parts, plan, &[])?;
+    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves)?;
+    rig.mounted = planned.iter().map(|planned| mounted(&planned.card(&package))).collect::<Result<_>>()?;
     // The rig goes before what it borrows.
     let done = run(rig);
     done
@@ -167,16 +225,42 @@ impl<'a> Rig<'a> {
     fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
         waves: usize) -> Result<Self> {
         let host = Host::on_fixture(programs, &engine, dense, DECODE)?;
+        let engine_gpus = engine.gpus.len();
         let pool = engine.index_pool()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
             marks: 0 };
         let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
-        let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: empty_plan(), devices: vec![0] }, PackingMode::default());
+        let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
-        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES, PAGE_ROWS) })
+        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES, PAGE_ROWS), mounted: Vec::new() })
     }
 
-    fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }
+    pub fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }
+
+    pub fn fixture(&self) -> (&'a Fixture, &'a NativeLibrary) { (self.fixture, self.library) }
+
+    fn gpus(&self) -> usize { self.backend.engine.gpus.len() }
+
+    /// Every program launched since [`Self::record`], the matrices' among them, with the GPU it ran on.
+    pub fn all_launched(&self) -> Result<Vec<Launched>> {
+        self.backend.engine.drain()?;
+        Ok(self.fixture.program_launches(self.library)?.into_iter().map(|launch| Launched { name: self.registered[launch.index as usize].clone(),
+            gpu: launch.device as usize, pointers: launch.ptrs, scalars: launch.scalars }).collect())
+    }
+
+    /// The step's own programs on GPU `gpu` in the order of the launch list, for one sequence.
+    pub fn listed_on(&self, route: Route, gpu: usize) -> Vec<String> {
+        let list = &self.backend.engine.list;
+        list.ops.iter().enumerate().filter(|&(at, _)| list.runs_on(at, gpu)).filter_map(|(_, op)| match op {
+            Op::Program { kernel, .. } => Some(name(self.cfg(), *kernel, route, rank(self.gpus(), gpu))),
+            _ => None,
+        }).collect()
+    }
+
+    /// The names of the step's own programs on GPU `gpu`.
+    pub fn own(&self, gpu: usize) -> Result<BTreeSet<String>> { names(self.cfg(), &self.backend.engine.list, DECODE, rank(self.gpus(), gpu)) }
+
+    pub fn address_on(&self, gpu: usize, wave: usize, buf: Buf) -> Result<usize> { Ok(self.backend.engine.buffer(gpu, wave, buf)?.ptr as usize) }
 
     /// A request in `slot` with pages for `tokens` tokens.
     pub fn request(&mut self, slot: usize, tokens: usize) -> Result<Placement> {
@@ -193,7 +277,7 @@ impl<'a> Rig<'a> {
         let own = names(self.cfg(), &self.backend.engine.list, DECODE, RANK)?;
         Ok(self.fixture.program_launches(self.library)?.into_iter().filter_map(|launch| {
             let name = self.registered[launch.index as usize].clone();
-            own.contains(&name).then_some(Launched { name, pointers: launch.ptrs, scalars: launch.scalars })
+            own.contains(&name).then_some(Launched { name, gpu: launch.device as usize, pointers: launch.ptrs, scalars: launch.scalars })
         }).collect())
     }
 
@@ -238,12 +322,12 @@ impl<'a> Rig<'a> {
             pool_lengths: self.table(wave, Buf::PoolLengths, rows)? })
     }
 
-    fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> {
+    pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> {
         self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), &self.pages)
     }
 
     /// A step over the next rows of `request`, which a drafter proposed if `spec`.
-    fn step(&self, request: &mut Placement, tokens: &[u32], spec: bool) -> Result<DeviceLogits> {
+    pub fn step(&self, request: &mut Placement, tokens: &[u32], spec: bool) -> Result<DeviceLogits> {
         self.backend.step(&[(request, tokens)], &self.pages, spec, false)
     }
 
@@ -591,3 +675,6 @@ fn the_engine_opens_a_cache_that_keeps_nothing() -> Result<()> {
         Ok(())
     })
 }
+
+#[path = "cards_tests.rs"]
+mod cards;

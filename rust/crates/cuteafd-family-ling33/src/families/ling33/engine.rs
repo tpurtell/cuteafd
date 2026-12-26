@@ -548,7 +548,7 @@ impl<'a> Gpu<'a> {
     fn new(programs: &'a Programs<'a>, cfg: &Ling33Config, list: &Schedule, rank: Rank, decode_route: Route, part: Part<'a, '_>, plan: &Plan<'_>,
         rows: usize) -> Result<Self> {
         let Part { device, weights, card, step, cache, states } = part;
-        let projections = Projections::load(device, programs, cfg, list, &weights, rank.gpus, card, plan.precision, rows,
+        let projections = Projections::load(device, programs, cfg, list, &weights, [rank.gpu, rank.gpus], card, plan.precision, rows,
             &effective_zero_waste_row_buckets(plan.decode_rows))?;
         let quantize = Fp8QuantizeGrid::new(device.run(|| device.library.sm_count())?, None)?;
         let bind = |route| device.run(|| Bound::new(programs, cfg, list, route, rank, quantize));
