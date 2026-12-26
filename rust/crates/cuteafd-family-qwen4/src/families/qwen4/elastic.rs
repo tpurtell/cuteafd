@@ -702,6 +702,12 @@ impl<'a> Qwen4ElasticVmmState<'a> {
             let (launch_gate, sidecar_va) = coord.register_sidecar_with_va(plan.spec)?;
             let active_requests = Arc::new(AtomicUsize::new(0));
             let activity_seq = Arc::new(AtomicU64::new(0));
+            let admission_lock = Arc::new(std::sync::Mutex::new(()));
+            coord.attach_live_activity(
+                slot_id,
+                Arc::clone(&active_requests),
+                Arc::clone(&admission_lock),
+            )?;
             let handle = (plan.spawn)(ElasticSidecarBinding {
                 slot_id,
                 sidecar_va,
@@ -710,6 +716,7 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                 config: self.config,
                 active_requests: Arc::clone(&active_requests),
                 activity_seq: Arc::clone(&activity_seq),
+                admission_lock: Arc::clone(&admission_lock),
                 stream_registry: self.stream_registry.clone(),
             })?;
             let accounting = coord.sidecar_accounting(slot_id)?;

@@ -370,6 +370,10 @@ pub struct ElasticSidecarBinding {
     pub config: ElasticVmmConfig,
     pub active_requests: Arc<AtomicUsize>,
     pub activity_seq: Arc<AtomicU64>,
+    /// Per-slot admission mutex serializing worker request entry (`active_requests` 0 -> 1)
+    /// against coordinator idle-victim selection + `LaunchGate::close_and_drain` so an
+    /// equal-priority wake or idle eviction can never cancel a racing newly-entered request.
+    pub admission_lock: Arc<Mutex<()>>,
     pub stream_registry: SidecarStreamRegistry,
 }
 

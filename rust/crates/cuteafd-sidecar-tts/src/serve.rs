@@ -295,6 +295,10 @@ impl TtsWorkQueue {
     /// Quiesce all future submissions, cancel and drain queued tasks, and wake
     /// the worker thread immediately regardless of lingering client clones.
     fn close_and_drain(&self) {
+        self.close_and_drain_with_reason("qwen3-tts sidecar shutting down");
+    }
+
+    fn close_and_drain_with_reason(&self, reason: &str) {
         self.shutting_down.store(true, Ordering::Release);
         self.permits.close();
         let drained: Vec<TtsPieceTask> = {
@@ -305,9 +309,9 @@ impl TtsWorkQueue {
         self.cv.notify_all();
         for task in drained {
             task.cancelled.store(true, Ordering::Release);
-            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
-                "qwen3-tts sidecar shutting down".into(),
-            )));
+            let _ = task
+                .chunk_tx
+                .try_send(Err(SpeechError::Unavailable(reason.to_owned())));
         }
     }
 }
@@ -394,13 +398,13 @@ impl TtsEngineClient {
         count_utterance_on_complete: bool,
         channel_cap: usize,
     ) -> Result<SpeechChunkReceiver, SpeechError> {
+        if let Some(reason) = self.0.health.reason() {
+            return Err(SpeechError::Unavailable(reason));
+        }
         if self.0.queue.is_shutting_down() {
             return Err(SpeechError::Unavailable(
                 "qwen3-tts sidecar shutting down".into(),
             ));
-        }
-        if let Some(reason) = self.0.health.reason() {
-            return Err(SpeechError::Unavailable(reason));
         }
         let permit = self.0.queue.acquire_permit().await?;
         if cancelled.load(Ordering::Acquire) {
@@ -434,13 +438,13 @@ impl SpeechBackend for TtsEngineClient {
         let client = self.clone();
         let seed = self.next_seed();
         Box::pin(async move {
+            if let Some(reason) = client.0.health.reason() {
+                return Err(SpeechError::Unavailable(reason));
+            }
             if client.0.queue.is_shutting_down() {
                 return Err(SpeechError::Unavailable(
                     "qwen3-tts sidecar shutting down".into(),
                 ));
-            }
-            if let Some(reason) = client.0.health.reason() {
-                return Err(SpeechError::Unavailable(reason));
             }
             let (resolved, prompts) = client.prepare_http_pieces(&request, false)?;
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -496,13 +500,13 @@ impl SpeechBackend for TtsEngineClient {
         let client = self.clone();
         let seed = self.next_seed();
         Box::pin(async move {
+            if let Some(reason) = client.0.health.reason() {
+                return Err(SpeechError::Unavailable(reason));
+            }
             if client.0.queue.is_shutting_down() {
                 return Err(SpeechError::Unavailable(
                     "qwen3-tts sidecar shutting down".into(),
                 ));
-            }
-            if let Some(reason) = client.0.health.reason() {
-                return Err(SpeechError::Unavailable(reason));
             }
             let (resolved, prompts) = client.prepare_http_pieces(&request, true)?;
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -564,16 +568,16 @@ impl Synthesizer for TtsEngineClient {
         let base_seed = self.next_seed();
 
         Box::pin(async move {
+            if let Some(reason) = client.0.health.reason() {
+                return Err(GatewayError::new(ErrorKind::Overloaded, reason)
+                    .with_code("sidecar_unavailable"));
+            }
             if client.0.queue.is_shutting_down() {
                 return Err(GatewayError::new(
                     ErrorKind::Overloaded,
                     "qwen3-tts sidecar shutting down",
                 )
                 .with_code("sidecar_unavailable"));
-            }
-            if let Some(reason) = client.0.health.reason() {
-                return Err(GatewayError::new(ErrorKind::Overloaded, reason)
-                    .with_code("sidecar_unavailable"));
             }
             let law = match req.format.to_ascii_lowercase().as_str() {
                 "pcm16" => None,
@@ -1052,11 +1056,23 @@ struct WorkerExitGuard {
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
-        if !self.clean_exit && !self.queue.is_shutting_down() {
-            let reason = "qwen3-tts sidecar worker exited unexpectedly".to_owned();
+        let drain_reason = if !self.clean_exit && !self.queue.is_shutting_down() {
+            let reason = self
+                .health
+                .reason()
+                .unwrap_or_else(|| "qwen3-tts sidecar worker exited unexpectedly".to_owned());
             tracing::error!(%reason);
-            self.health.record_failure(reason);
-        }
+            self.health.record_failure(reason.clone());
+            reason
+        } else {
+            self.health
+                .reason()
+                .unwrap_or_else(|| "qwen3-tts sidecar shutting down".to_owned())
+        };
+        // Always close and drain the queue on EVERY worker exit (normal stop,
+        // terminal fault break, or panic unwind) so already-queued requests
+        // never stall holding reply senders and queue permits with no consumer.
+        self.queue.close_and_drain_with_reason(&drain_reason);
     }
 }
 
@@ -1243,6 +1259,7 @@ pub fn prepare_elastic_tts_sidecar_plan(
         let stage_timeout_ms = binding.config.voice_stage_timeout_ms;
         let active_requests = Arc::clone(&binding.active_requests);
         let activity_seq = Arc::clone(&binding.activity_seq);
+        let admission_lock = Arc::clone(&binding.admission_lock);
         let stream_registry = binding.stream_registry.clone();
 
         let active_requests_handle = Arc::clone(&binding.active_requests);
@@ -1348,6 +1365,7 @@ pub fn prepare_elastic_tts_sidecar_plan(
                         stage_timeout_ms,
                         Arc::clone(&active_requests),
                         Arc::clone(&activity_seq),
+                        Arc::clone(&admission_lock),
                         Arc::clone(&worker_stop_flag),
                         Arc::clone(&worker_stop_notify),
                     )?;
@@ -1499,7 +1517,8 @@ pub fn prepare_elastic_tts_sidecar_plan(
                             faulted = true;
                             worker_health.record_failure(msg.clone());
                             stream_registry.mark_faulted(slot_id, msg.clone());
-                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(msg));
+                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(msg.clone()));
+                            worker_queue.close_and_drain_with_reason(&msg);
                             break;
                         }
                         Err(
@@ -1559,7 +1578,8 @@ pub fn prepare_elastic_tts_sidecar_plan(
                             let reason =
                                 "elastic Qwen3-TTS LaunchGate permanently faulted".to_owned();
                             worker_health.record_failure(reason.clone());
-                            stream_registry.mark_faulted(slot_id, reason);
+                            stream_registry.mark_faulted(slot_id, reason.clone());
+                            worker_queue.close_and_drain_with_reason(&reason);
                             break;
                         }
                         Ok(false) => {
@@ -1568,7 +1588,8 @@ pub fn prepare_elastic_tts_sidecar_plan(
                                 let reason = worker_health
                                     .reason()
                                     .unwrap_or_else(|| "elastic Qwen3-TTS faulted".into());
-                                stream_registry.mark_faulted(slot_id, reason);
+                                stream_registry.mark_faulted(slot_id, reason.clone());
+                                worker_queue.close_and_drain_with_reason(&reason);
                                 break;
                             }
                         }
@@ -1580,7 +1601,11 @@ pub fn prepare_elastic_tts_sidecar_plan(
                             tracing::error!(%reason);
                             worker_health.record_failure(reason.clone());
                             stream_registry.mark_faulted(slot_id, reason.clone());
-                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
+                            send_terminal_error(
+                                &task.chunk_tx,
+                                SpeechError::Unavailable(reason.clone()),
+                            );
+                            worker_queue.close_and_drain_with_reason(&reason);
                             break;
                         }
                     }
@@ -4617,5 +4642,137 @@ mod tests {
         .expect("reloaded utterance after eviction must succeed");
         assert_eq!(ok.codec_frames, 2);
         assert!(health.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn tts_worker_fault_and_panic_drain_all_queued_requests_and_retire_permits() {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let config = Arc::new(Qwen3TtsConfig::custom_voice_0b6_default());
+        let tokenizer = Arc::new(Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap());
+
+        for panic_exit in [false, true] {
+            let queue = Arc::new(TtsWorkQueue::new(QUEUE_CAPACITY));
+            let health = EngineHealth::new();
+            let client = TtsEngineClient(Arc::new(TtsEngineInner {
+                queue: Arc::clone(&queue),
+                config: Arc::clone(&config),
+                tokenizer: Arc::clone(&tokenizer),
+                default_voice: "vivian".into(),
+                max_prefill_tokens: 512,
+                max_talker_positions: 4096,
+                health: health.clone(),
+                utterances_total: Arc::new(AtomicU64::new(0)),
+                next_seed: AtomicU64::new(1),
+            }));
+
+            let (req1_popped_tx, req1_popped_rx) = oneshot::channel::<()>();
+            let (release_req1_tx, release_req1_rx) = std::sync::mpsc::channel::<()>();
+
+            let worker_queue = Arc::clone(&queue);
+            let worker_health = health.clone();
+            let handle = std::thread::spawn(move || {
+                let mut exit_guard = WorkerExitGuard {
+                    health: worker_health.clone(),
+                    queue: Arc::clone(&worker_queue),
+                    clean_exit: false,
+                };
+                if let Some(task) = worker_queue.pop_blocking() {
+                    let _ = req1_popped_tx.send(());
+                    let _ = release_req1_rx.recv();
+                    if panic_exit {
+                        panic!("simulated unexpected tts worker panic");
+                    } else {
+                        let reason = "simulated terminal elastic TTS fault".to_owned();
+                        worker_health.record_failure(reason.clone());
+                        send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
+                        // Intentionally mark clean_exit = true WITHOUT calling close_and_drain
+                        // manually to prove WorkerExitGuard::drop drains queued tasks on ALL exits!
+                        exit_guard.clean_exit = true;
+                    }
+                }
+            });
+
+            let mk_req = |input: &str| ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: input.into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Wav,
+                language: Some("english".into()),
+            };
+
+            let c1 = client.clone();
+            let req1_fut = tokio::spawn(async move { c1.synthesize(mk_req("First request.")).await });
+            // Wait until worker has popped Request #1 (holding permit #1).
+            tokio::time::timeout(Duration::from_secs(2), req1_popped_rx)
+                .await
+                .expect("worker must pop request #1")
+                .expect("req1_popped_tx dropped");
+
+            // Queue Request #2 BEFORE faulting/panicking Request #1 so Request #2 sits in
+            // TtsWorkQueue holding its reply sender and OwnedSemaphorePermit #2.
+            let c2 = client.clone();
+            let req2_fut =
+                tokio::spawn(async move { c2.synthesize(mk_req("Second queued request.")).await });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while queue.permits.available_permits() > QUEUE_CAPACITY - 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for request #2 to enter TtsWorkQueue"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(queue.permits.available_permits(), QUEUE_CAPACITY - 2);
+
+            // Release worker to fault or panic WITHOUT calling daemon shutdown.
+            release_req1_tx.send(()).unwrap();
+
+            let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async {
+                let r1 = req1_fut.await.expect("req1 task join");
+                let r2 = req2_fut.await.expect("req2 task join");
+                (r1, r2)
+            })
+            .await
+            .expect("both requests must terminate cleanly without hanging or daemon shutdown");
+
+            assert!(
+                matches!(r1, Err(SpeechError::Unavailable(_))),
+                "req1 expected Unavailable (panic_exit={panic_exit}), got {r1:?}"
+            );
+            assert!(
+                matches!(r2, Err(SpeechError::Unavailable(_))),
+                "req2 expected Unavailable (panic_exit={panic_exit}), got {r2:?}"
+            );
+
+            let join_res = handle.join();
+            if panic_exit {
+                assert!(join_res.is_err(), "panic_exit worker should unwind");
+            } else {
+                assert!(join_res.is_ok(), "fault worker should exit cleanly");
+            }
+
+            assert!(
+                !health.is_healthy(),
+                "worker fault/panic must record EngineHealth failure"
+            );
+            assert!(
+                queue.permits.is_closed(),
+                "TtsWorkQueue semaphore must be closed after worker exit"
+            );
+            assert_eq!(
+                queue.permits.available_permits(),
+                QUEUE_CAPACITY,
+                "all TtsWorkQueue permits must retire cleanly on worker exit (panic_exit={panic_exit})"
+            );
+
+            // Subsequent request must also fail immediately with Unavailable (never hang).
+            let r3 = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.synthesize(mk_req("Third post-fault request.")),
+            )
+            .await
+            .expect("post-fault request must not hang");
+            assert!(matches!(r3, Err(SpeechError::Unavailable(_))), "{r3:?}");
+        }
     }
 }
