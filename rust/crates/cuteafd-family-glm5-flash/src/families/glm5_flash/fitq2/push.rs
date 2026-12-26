@@ -1,0 +1,270 @@
+//! TP2 backbone delivery uses exactly the mounted dense ranks and their solved MLA placement.
+use super::*;
+use crate::shared::memory::push_fitq2_dense::{
+    self, DenseContract, DenseHostDemand, Initializer, Selection, Slice,
+};
+use cuteafd_loader_glm5_flash::{
+    families::glm5_flash::{GlmNextConfig, core},
+    plan::families::glm5_flash::fitq2::{self, EMBEDDING},
+};
+use cuteafd_loader_placement::{
+    formats::fitq2::{DenseProjectionStaging, PhysicalPart},
+    placement::AttentionPlacement,
+    plan::checkpoint::CheckpointView,
+};
+
+fn bytes(part: &PhysicalPart, start: usize, len: usize) -> Result<Slice> {
+    Ok(Slice {
+        part: part.clone(),
+        stride: usize::try_from(part.byte_length)?,
+        rows: 0..1,
+        columns: start
+            ..start
+                .checked_add(len)
+                .context("GLM Flash exact slice overflow")?,
+    })
+}
+
+fn select(plan: &DenseRank<'_>) -> Result<BTreeMap<String, Selection>> {
+    let mut selected = BTreeMap::new();
+    let mut add = |name: &str, sources, initialize| -> Result<()> {
+        ensure!(
+            selected
+                .insert(
+                    name.to_owned(),
+                    Selection {
+                        sources,
+                        initialize
+                    }
+                )
+                .is_none(),
+            "duplicate GLM Flash operand {name}"
+        );
+        Ok(())
+    };
+    for t in plan.exact() {
+        add(
+            &t.record_name,
+            vec![bytes(&t.part, 0, t.part.byte_length.try_into()?)?],
+            None,
+        )?;
+    }
+    for view in plan.packed() {
+        let mut sources = Vec::new();
+        let mut init = None;
+        for p in &view.parts {
+            let part = &p.source.part;
+            if let Some(heads) = p.heads {
+                // The inactive tail must be positive zero even when this rank owns only a prefix.
+                sources.push(bytes(part, 0, part.byte_length.try_into()?)?);
+                let start = p.offset;
+                init = Some(Initializer::from_host(move |raw, out| {
+                    cuteafd_loader_placement::kda::validate_a_log(raw, heads)?;
+                    out.copy_from_slice(&raw[start..start + out.len()]);
+                    Ok(())
+                }));
+            } else if p.widen {
+                sources.push(bytes(part, p.offset, p.bytes / 2)?);
+                init = Some(if view.parts.iter().all(|part| part.widen) {
+                    Initializer::WidenBf16
+                } else {
+                    Initializer::F32Pieces
+                });
+            } else {
+                sources.push(bytes(part, p.offset, p.bytes)?);
+            }
+        }
+        add(&view.name, sources, init)?;
+    }
+    for a in plan.absorptions() {
+        let (latent, nope) = (a.latent, a.nope);
+        let key = nope * latent * 2;
+        let stride = key + a.value * latent * 2;
+        let first = a.rows.start / (nope + a.value);
+        let head = |columns| {
+            vec![Slice {
+                part: a.source.part.clone(),
+                stride,
+                rows: first..first + a.heads,
+                columns,
+            }]
+        };
+        add(
+            &a.uk.0,
+            head(0..key),
+            Some(Initializer::new(key, move |_, src, dst| {
+                for n in 0..nope {
+                    for l in 0..latent {
+                        let (from, to) = ((n * latent + l) * 2, (l * nope + n) * 2);
+                        dst[to..to + 2].copy_from_slice(&src[from..from + 2]);
+                    }
+                }
+                Ok(())
+            })),
+        )?;
+        add(&a.uv.0, head(key..stride), None)?;
+    }
+    Ok(selected)
+}
+
+/// Both pricing and receiver construction borrow the same immutable plan.
+pub fn with_contract<T>(
+    view: &CheckpointView,
+    mla_owners: Option<&[u8]>,
+    embedding_rank: usize,
+    use_plan: impl FnOnce(&[DenseRank<'_>; 2], DenseContract<'_>, [DenseHostDemand; 2]) -> Result<T>,
+) -> Result<T> {
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let mut expected = core::expected(&cfg);
+    expected.insert(EMBEDDING.into(), vec![cfg.vocab_size, cfg.hidden]);
+    let attention = if mla_owners.is_some() {
+        AttentionPlacement::Layers
+    } else {
+        AttentionPlacement::Heads
+    };
+    let split = |stem: &str| fitq2::split(&cfg, stem, attention);
+    let rank = |n| {
+        DenseRank::prepared(view, n, 2, mla_owners, embedding_rank)?
+            .context("empty GLM Flash FITQ rank")
+    };
+    let plans = [rank(0)?, rank(1)?];
+    let selection = |_: &CheckpointView, n: usize, _: &[DenseProjectionStaging]| select(&plans[n]);
+    let contract = DenseContract {
+        expected: &expected,
+        widths: core::NATIVE_CORE_WIDTHS,
+        selection: Some(&selection),
+        split: &split,
+    };
+    let demand = push_fitq2_dense::host_demand(
+        view,
+        &plans.each_ref().map(|p| p.layout().clone()),
+        Some(&contract),
+    )?;
+    use_plan(&plans, contract, demand)
+}
+
+#[test]
+fn glmf_dense_push_matches_mount() -> Result<()> {
+    use crate::shared::fitq2_staging::HostArenaSink;
+    use cuteafd_loader_placement::{
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
+        plan::checkpoint::CoreView,
+    };
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    for encoded in [false, true] {
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let root = dir.path();
+        fitq2::generate_dense_checkpoint(root)?;
+        fitq2::add_fp32_operands(root, "BF16");
+        if encoded {
+            fitq2::store_embedding(root, true);
+            fitq2::store_head(root, true);
+            // One convolution source stored at output precision between BF16 neighbors.
+            use cuteafd_loader_io::formats::fitq2::fixture::{edit_package, patterned_bytes};
+            edit_package(root, [EMBEDDING, HEAD], |records| {
+                let (_, (metadata, parts)) = records
+                    .get_mut("model.language_model.layers.0.self_attn.k_conv1d.weight")
+                    .unwrap();
+                metadata["dtype"] = "F32".into();
+                let part = &mut parts[0];
+                part.1 = "F32";
+                part.3 = patterned_bytes(7, "F32", part.3.len() * 2);
+            });
+        }
+        let mark = |path: &std::path::Path, name: &std::ffi::CStr, data: &[u8]| -> Result<()> {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+            // SAFETY: both strings are NUL-terminated and data is live throughout this call.
+            let result = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    0,
+                )
+            };
+            ensure!(result == 0, "setxattr: {}", std::io::Error::last_os_error());
+            Ok(())
+        };
+        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "safetensors") {
+                mark(&path, c"user.sparknest.hosts", b"coordinator")?;
+            }
+        }
+        let view = CheckpointView::select(root, CoreView::Original)?;
+        let routed = |n| {
+            plan_routed_layer_staging(
+                &view,
+                "model.layers.0.mlp",
+                2,
+                n,
+                false,
+                false,
+                ExpertTileOrder::InputMajor,
+            )
+        };
+        let layers = [routed(0)?, routed(1)?];
+        for (owners, embedding) in [(None, 0), (Some(&[0, 1][..]), 1)] {
+            if encoded && embedding == 1 {
+                let err = with_contract(&view, owners, embedding, |plans, contract, [a, b]| {
+                    let budgets = [a.staging.bytes()?, b.staging.bytes()? - 1];
+                    let layouts = plans.each_ref().map(|p| p.layout().clone());
+                    push_fitq2_dense::check_group_landing(
+                        &view,
+                        layouts,
+                        contract,
+                        budgets,
+                        &layers,
+                        |_| unreachable!(),
+                    )
+                })
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("FITQ dense host admission exceeded"),
+                    "{err:#}"
+                );
+            }
+            with_contract(&view, owners, embedding, |plans, contract, [a, b]| {
+                let budgets = [a.staging.bytes()?, b.staging.bytes()?];
+                let layouts = plans.each_ref().map(|p| p.layout().clone());
+                push_fitq2_dense::check_group_landing(
+                    &view,
+                    layouts,
+                    contract,
+                    budgets,
+                    &layers,
+                    |n| {
+                        let plan = &plans[n];
+                        let device = Device {
+                            library: &library,
+                            id: 0,
+                        };
+                        let arena = DeviceWeightArena::new(
+                            device,
+                            plan.layout().clone(),
+                            crate::shared::memory::TEST_ARENA,
+                        )?;
+                        let _mounted = load_dense(plan, device, &arena)?;
+                        let mut sink = HostArenaSink::new(plan.layout().clone());
+                        for (name, target) in plan.layout().views() {
+                            let mut data = vec![0; target.bytes()];
+                            library.copy_d2h_quiescent(
+                                &mut data,
+                                arena.view(name, target.bytes())?.buffer,
+                            )?;
+                            sink.write_view(name, 0, &data)?;
+                        }
+                        Ok(sink)
+                    },
+                )
+            })?;
+        }
+    }
+    Ok(())
+}

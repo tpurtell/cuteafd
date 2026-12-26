@@ -129,7 +129,7 @@ fn attention_layer(stem: &str) -> Option<usize> {
     leaf.starts_with("self_attn.").then_some(layer)
 }
 
-pub(super) fn split(
+pub fn split(
     cfg: &GlmNextConfig,
     stem: &str,
     attention: AttentionPlacement,
