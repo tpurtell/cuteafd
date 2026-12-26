@@ -383,10 +383,30 @@ GLIMMER_SHAPES = (
     ("glimmer_mlp_gu_tp2", 6656, 9984, 1),
     ("glimmer_mlp_down_tp2", 9984, 6656, 2),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glm54": GLM54_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES}
+# Ling-3.3 KDA and FFN split on TP2. MLA stays whole and shares the KDA output
+# geometry on one card. The two 4096-square TP2 shapes shard different sides.
+LING33_SHAPES = (
+    ("ling33_kda_qkv", 4096, 8192, 1),
+    ("ling33_kda_qkv_tp2", 4096, 4096, 1),
+    ("ling33_o", 8192, 4096, 1),
+    ("ling33_kda_o_tp2", 4096, 4096, 2),
+    ("ling33_q_a", 4096, 1536, 1),
+    ("ling33_q_b", 1536, 12288, 1),
+    ("ling33_dense_gate_up", 4096, 10240, 1),
+    ("ling33_dense_gate_up_tp2", 4096, 5120, 1),
+    ("ling33_dense_down", 10240, 4096, 1),
+    ("ling33_dense_down_tp2", 5120, 4096, 2),
+    ("ling33_shared_gate_up", 4096, 1280, 1),
+    ("ling33_shared_gate_up_tp2", 4096, 640, 1),
+    ("ling33_shared_down", 1280, 4096, 1),
+    ("ling33_shared_down_tp2", 640, 4096, 2),
+    ("ling33_lm_head", 4096, 157184, 1),
+)
+
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glm54": GLM54_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES, "glimmer": GLIMMER_SHAPES, "ling33": LING33_SHAPES}
 # Vocabulary heads by name: whole, and one card's half of a head split over two.
 LM_HEADS = ("_lm_head", "_lm_head_tp2")
-F32_OUTPUTS = (262144, 131072, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
+F32_OUTPUTS = (262144, 131072, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640, 157184)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2), (2048, 6656, 2), (9984, 6656, 2)})
 
 
@@ -416,7 +436,7 @@ def shapes_for(families):
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
                                                 if family in ("kimik3", "glm", "glm54", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
-                                                              "qwen4moe", "nemochonk") else ())):
+                                                              "qwen4moe", "nemochonk", "ling33") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -579,7 +599,7 @@ FITQ_EXTRA_CODES = {"fq2": ("fitq_fq2", 2020), "fq2p5": ("fitq_q3k2p5", 10325),
                     "fq3": ("fitq_fq3", 2030), "fq3p5": ("fitq_q2k3p5", 10235),
                     "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
                     "fq5p5": ("fitq_q3k5p5", 10355)}
-FITQ_EXTRA_FAMILIES = ("hy4f", "glmf")
+FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "ling33")
 
 
 def shared_codebooks(families):
@@ -801,7 +821,7 @@ def _codebooks(name, bits=6, shared=None):
         return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
         return ("mcg",)
-    if name.startswith(("glimmer_", "glm54_")):
+    if name.startswith(("glimmer_", "glm54_", "ling33_")):
         return _fitq_dense(bits)
     if name in HY4F_FITQ_STEMS:
         return ("mul1", *_fitq_dense(bits))
@@ -1119,17 +1139,17 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
-# The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54")
-FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
+# The Ling-3.3 switch adds its own INT8 family while the new checkpoint is staged.
+FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54")
+FITQ_A8_DECODE_FAMILIES = (*FITQ_A8_DECODE_DEFAULT_FAMILIES, "ling33")
 # An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program takes
 # the routes that use them. Families are served in this order, those of one group together: a wider matrix of a later one
 # leaves the programs of the earlier ones as they are. A new family gets a group of its own at the end (#1258).
-A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",))
+A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"), ("glm54",), ("ling33",))
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
 # "nemochonk" once NemoChonk bucketed decode graphs wire live-row step headers (part 2 of #1148).
-FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer", "glm54")
+FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer", "glm54", "ling33")
 
 
 # Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119, #1148).
@@ -1156,6 +1176,14 @@ A8_DECODE_STACKS = {
         ("dense_gate_up_stack_tp2", 3072, (6912, 6912), True),
         ("shared_gate_up_stack", 3072, (1536, 1536), False),
         ("shared_gate_up_stack_tp2", 3072, (768, 768), False),
+    ),
+    "ling33": (
+        ("kda_qkv_stack", 4096, (8192,) * 3, True),
+        ("kda_qkv_stack_tp2", 4096, (4096,) * 3, True),
+        ("dense_gate_up_stack", 4096, (10240,) * 2, True),
+        ("dense_gate_up_stack_tp2", 4096, (5120,) * 2, True),
+        ("shared_gate_up_stack", 4096, (1280,) * 2, False),
+        ("shared_gate_up_stack_tp2", 4096, (640,) * 2, False),
     ),
     "glm54": (
         # q_a and kv_a read the same rows too, but kv_a is BF16.
@@ -1196,7 +1224,7 @@ def _a8_decode_keys(families, extra):
     return keys
 
 
-def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
+def fitq_a8_decode_needs(families=FITQ_A8_DECODE_FAMILIES):
     """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
     [K, N, side, bits, codebook], its stacks [K, output widths, bits, codebook] and the companions of those stacks by
     name. The release check reads it."""

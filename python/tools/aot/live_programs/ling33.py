@@ -40,6 +40,52 @@ def programs(*, live: bool, prefill_rows: int = 4096):
             yield family, suffix, op, params, compile_program
 
 
+def bf16_shapes():
+    from export_b12x_dense_trellis_k6_aot import LING33_SHAPES, LM_HEADS
+
+    # Exact cores plus KDA beta, decoded kv_a, head gate, index_q and joined
+    # index_k + gate + weights. KDA f/g reuse the corresponding qkv shapes.
+    return {(k, n) for name, k, n, _ in LING33_SHAPES if not name.endswith(LM_HEADS)} | {
+        (4096, 64), (4096, 32), (4096, 576), (1536, 4096), (4096, 288),
+    }
+
+
+def shared_ffn(*, live):
+    from export_b12x_ling3_aot import coordinator_ffn_programs, expert_wire_programs
+
+    for tp in (1, 2):
+        if not live:
+            yield from expert_wire_programs(tp=tp)
+        for entry in coordinator_ffn_programs(tp=tp, include_live=live):
+            _, suffix, op, params, _ = entry
+            if suffix.endswith("_live") == live and (op in ("swiglu_split", "post_silu_split")
+                                                     or params.get("compensated")):
+                yield entry
+
+
+def append_projections(work, compile_bf16):
+    from functools import partial
+
+    existing = {entry[:2] for entry in work}
+    work.extend(entry for entry in shared_ffn(live=False) if entry[:2] not in existing)
+    for k, n in sorted(bf16_shapes()):
+        suffix = f"k{k}_n{n}"
+        if ("draft_bf16", suffix) not in existing:
+            work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": 4096}, partial(compile_bf16, k, n)))
+
+
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
+    from live_programs import _shared
+
     if "ling33" in ctx.geometries:
         work.extend(programs(live=True, prefill_rows=ctx.prefill_rows))
+        existing = {entry[:2] for entry in work}
+        work.extend(entry for entry in shared_ffn(live=True) if entry[:2] not in existing)
+        suffixes = {f"k{k}_n{n}" for k, n in bf16_shapes()}
+        _shared.append_live_twins(work, lambda entry: entry[0] == "draft_bf16" and entry[1] in suffixes)
+    if "ling33" in ctx.dense_families:
+        from export_b12x_dense_trellis_k6_aot import LING33_SHAPES, output_dtype
+
+        outputs = {n for _, k, n, side in LING33_SHAPES if output_dtype(k, n, side) == "bf16"}
+        _shared.append_live_twins(work, lambda entry: entry[0] == "dense_trellis_k6" and entry[2] == "trellis_output"
+                                  and entry[3]["features"] in outputs and entry[3]["output_dtype"] == "bf16")

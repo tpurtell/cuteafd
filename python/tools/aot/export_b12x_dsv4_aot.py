@@ -3533,7 +3533,7 @@ def dense_family_scopes(families, exlr8_family):
     requested = set((families if families is not None else "kimik3").split(","))
     order = (
         "kimik3", "glm", "glm54", "glmf", "step5", "muse", "ml4", "inkling2",
-        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer",
+        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer", "ling33",
     )
     if not requested or requested - set(order):
         raise ValueError(f"--dense-trellis-families takes {', '.join(order[:-1])} and/or {order[-1]}")
@@ -4675,6 +4675,9 @@ def build_worklist(args, props):
         work += nemochonk_native_fp8_work(
             {suffix for family, suffix, *_ in work if family == "native_attention"},
         )
+    if "ling33" in geometries:
+        from live_programs import ling33
+        ling33.append_projections(work, compile_draft_bf16_projection)
     live_namespaces: tuple[str, ...] = ()
     if not args.context_split_only:
         try:
@@ -4945,10 +4948,10 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-a8-decode-families",
                         help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf,glm54)")
     parser.add_argument("--fitq-dense-codes",
-                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f and glmf get: "
+                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f, glmf and ling33 get: "
                              "fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer "
+                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
                              "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
