@@ -11,6 +11,7 @@ pub mod media;
 pub mod memory;
 pub mod options;
 pub mod owners;
+pub mod pools;
 pub mod prefill;
 pub mod prefix;
 pub mod programs;

@@ -259,9 +259,9 @@ impl Op {
     }
 
     /// A prefill unit runs it once for each of its sequences: the prefill programs of these kernels take the rows and the
-    /// tables of one.
+    /// tables of one, or count a sequence's first row from the first row of the launch.
     pub fn per_sequence(&self) -> bool {
-        matches!(self, Self::Program { kernel: Kernel::Kda | Kernel::IndexTopk | Kernel::IndexExpand, .. })
+        matches!(self, Self::Program { kernel: Kernel::Kda | Kernel::IndexProducer | Kernel::IndexTopk | Kernel::IndexExpand, .. })
     }
 
     /// Writes state that a step's rows must not change before they are accepted.
