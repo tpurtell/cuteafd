@@ -362,8 +362,21 @@ fn a_spark_that_cannot_be_reached_ends_the_start_before_the_card_loads() -> Resu
         let error = format!("{error:#}");
         assert!(!ran.get() && error.contains(&gone.to_string()) && error.contains("The cards have not started loading the text model"), "{error}");
         assert!(error.contains("no Spark goes on loading for this start"), "{error}");
-        // The Spark that was reached got no request, so it has nothing to load.
-        if let Some(listener) = workers.listeners.first() { assert!(closed(&mut accept(listener)?), "the first Spark got a request"); }
+        // The Spark that was reached got no request, so it has nothing to load. The Sparks are connected at the same time, and
+        // the one that refuses ends the others' attempts: the first may not have been connected at all. The start has ended,
+        // so no connection comes later.
+        if let Some(listener) = workers.listeners.first() {
+            listener.set_nonblocking(true)?;
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(GUARD))?;
+                    assert!(closed(&mut stream), "the first Spark got a request");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(())
 }
