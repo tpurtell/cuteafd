@@ -859,11 +859,26 @@ impl MlaContextUpdate {
 /// diagnostic features (margin, best probability, entropy, rank among the 16).
 /// The policy scores are either selector probability or a trained head score,
 /// as declared by the drafter's `HeadScore`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Draft {
     pub tokens: Vec<u32>,
     pub features: Vec<[f32; 4]>,
     pub confidence: Vec<f32>,
+}
+
+/// A drafter computes whole blocks. With an `end` of the context it can draft only for sequences that have a block's rows
+/// left before it: `draft` gets those and their places in `sequences`, the others get an empty draft and go on without.
+/// They are taken out here, before there is a batch, because a drafter that finds one in its batch refuses all of it.
+pub(super) fn draft_whole_blocks(sequences: &[DraftSeq], block: usize, end: Option<usize>,
+    draft: impl FnOnce(&[DraftSeq], &[usize]) -> Result<Vec<Draft>>) -> Result<Vec<Draft>> {
+    let fits = |seq: &DraftSeq| end.is_none_or(|end| seq.position.checked_add(block).is_some_and(|last| last <= end));
+    let (places, kept): (Vec<usize>, Vec<DraftSeq>) = sequences.iter().copied().enumerate().filter(|(_, seq)| fits(seq)).unzip();
+    let mut all = vec![Draft::default(); sequences.len()];
+    if kept.is_empty() && !sequences.is_empty() { return Ok(all); }
+    let drafts = draft(&kept, &places)?;
+    ensure!(drafts.len() == kept.len(), "{} drafts for {} sequences", drafts.len(), kept.len());
+    for (place, draft) in places.into_iter().zip(drafts) { all[place] = draft; }
+    Ok(all)
 }
 
 /// FP32 logits `[rows, vocab]` of BF16 rows `[rows, hidden]` on a stream: `(x, logits, rows, stream)`.
@@ -3167,7 +3182,16 @@ impl<'a> DflashDrafter<'a> {
 
     fn draft_from(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool) -> Result<Vec<Draft>> {
-        self.draft_from_rank(sequences, depths, input, head, serving, true)
+        // The rings of a GQA drafter go round and have no end; an MLA drafter's layers all end with its context.
+        let end = match &self.context {
+            DraftContext::Gqa(_) => None,
+            DraftContext::Mla(context) => Some(context.layout.cache().layers[0].context()),
+        };
+        ensure!(depths.is_none_or(|depths| depths.len() == sequences.len()), "draft depths are one for each sequence");
+        draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
+            let depths = depths.map(|depths| places.iter().map(|&place| depths[place]).collect::<Vec<_>>());
+            self.draft_from_rank(sequences, depths.as_deref(), input, head, serving, true)
+        })
     }
 
     fn draft_from_rank(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
@@ -4194,6 +4218,36 @@ mod checkpoint_header_tests {
         let duplicates = [recipes[0].clone(), recipes[0].clone()];
         assert!(AdmittedBuffers::new(&duplicates, vec![make(), make()]).is_err());
         assert_eq!(dropped.get(), 7);
+    }
+
+    /// The rule that all block drafters share: who gets into a batch, with what beside it, and where the drafts go (#1471).
+    #[test]
+    fn only_sequences_with_a_blocks_rows_left_get_into_a_batch() -> Result<()> {
+        let (block, end) = (8, 100);
+        let sequence = |slot, position| DraftSeq { slot, anchor: 0, position, valid_from: 0 };
+        let run = |positions: &[usize], end| -> Result<(Vec<usize>, Vec<Vec<u32>>)> {
+            let sequences = positions.iter().enumerate().map(|(slot, &position)| sequence(slot, position)).collect::<Vec<_>>();
+            let mut batch = Vec::new();
+            let drafts = draft_whole_blocks(&sequences, block, end, |kept, places| {
+                assert!(kept.iter().zip(places).all(|(seq, &place)| seq.slot == place));
+                batch = places.to_vec();
+                Ok(kept.iter().map(|seq| Draft { tokens: vec![seq.slot as u32], ..Default::default() }).collect())
+            })?;
+            Ok((batch, drafts.into_iter().map(|draft| draft.tokens).collect()))
+        };
+        assert_eq!(run(&[end - 8, 5], Some(end))?, (vec![0, 1], vec![vec![0], vec![1]]), "a whole block still fits");
+        assert_eq!(run(&[end - 7, 5, end - 3, 9, end], Some(end))?, (vec![1, 3], vec![vec![], vec![1], vec![], vec![3], vec![]]));
+        assert_eq!(run(&[end - 5, end - 3], Some(end))?, (vec![], vec![vec![], vec![]]), "no batch at all");
+        assert_eq!(run(&[end - 3, end + 50], None)?, (vec![0, 1], vec![vec![0], vec![1]]), "rings without an end");
+        assert_eq!(run(&[usize::MAX], Some(end))?, (vec![], vec![vec![]]));
+        assert!(draft_whole_blocks(&[], block, Some(end), |_, _| anyhow::bail!("as before")).is_err(), "an empty request still reaches the drafter");
+        Ok(())
+    }
+
+    #[test]
+    fn mla_sequence_at_the_end_of_the_context_goes_on_without_drafts() -> Result<()> {
+        physical_tests::with_mla_fixture(false, false, true, |fixture, library, drafter, _, _|
+            physical_tests::only_whole_blocks_are_drafted(fixture, library, drafter))
     }
 
     fn mla_config() -> cuteafd_loader_plan::formats::dflash::MlaDflashConfig {
