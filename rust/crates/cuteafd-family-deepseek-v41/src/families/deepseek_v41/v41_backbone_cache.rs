@@ -174,10 +174,60 @@ impl CacheAttention<'_> {
     }
 }
 
+/// Bracket stream creation only. KV allocations, graph uploads and pinned
+/// mappings have separate owners. The stream census is process-wide.
+#[derive(Debug)]
+pub(super) struct StreamSample {
+    used: u64,
+    tracked: usize,
+    live: u64,
+}
+
+impl StreamSample {
+    pub(super) fn capture(library: &NativeLibrary) -> Result<Self> {
+        use cuteafd_ffi::memory_ledger::{Space, snapshot};
+        let (free, total) = Device { library, id: 0 }.run(|| library.cuda_memory_info())?;
+        Ok(Self {
+            used: (total - free) as u64,
+            tracked: snapshot().total(Space::Device, 0),
+            live: cuteafd_ffi::stream_census().0,
+        })
+    }
+
+    pub(super) fn growth(self, after: Self, opened: u64) -> Option<u64> {
+        use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES as PAGE;
+        // Each interval opens at most three streams on RTX0, so it can
+        // cross at most one slab boundary. Keep the forecast on interference.
+        match after.used.checked_sub(self.used) {
+            Some(bytes @ (0 | PAGE)) if self.tracked == after.tracked
+                && after.live.checked_sub(self.live) == Some(opened) => Some(bytes),
+            _ => {
+                tracing::warn!(before = ?self, ?after, opened, "V4.1 ambiguous RTX0 stream growth, retaining forecast");
+                None
+            }
+        }
+    }
+}
+
+#[test]
+fn late_stream_samples_exclude_graph_growth_and_reject_interference() {
+    // Both traced #39122 intervals on RTX0, separated by a graph upload.
+    let sample = |used, live| StreamSample { used, tracked: 100_024_598_880, live };
+    let snapshots = || sample(101_069_422_592, 196);
+    let host = || sample(101_071_519_744, 199);
+    assert_eq!(snapshots().growth(sample(101_069_422_592, 199), 3), Some(0));
+    assert_eq!(host().growth(sample(101_071_519_744, 203), 4), Some(0));
+    assert_eq!(snapshots().growth(host(), 3), Some(2_097_152));
+    assert_eq!(snapshots().growth(host(), 4), None);
+    assert_eq!(snapshots().growth(sample(101_069_422_593, 199), 3), None);
+    assert_eq!(snapshots().growth(StreamSample { tracked: 100_024_598_881, ..host() }, 3), None);
+}
+
 pub struct BackboneCache<'a> {
     /// Per capture lane: a stream for queued snapshot copies and the lease it captures.
     prefix_copies: [crate::shared::memory::SnapshotCopies<'a, CacheLease>; 2],
     prefix_stream: crate::shared::memory::LoadStream<'a>,
+    pub(super) snapshot_stream_bytes: Option<u64>,
     /// Recorded on the prefix stream before a lane's queued snapshot: the lane's copies wait
     /// on it on the device instead of the host draining the prefix stream.
     prefix_queued: prefix::PrefixEvent<'a>,
@@ -417,10 +467,17 @@ impl<'a> BackboneCache<'a> {
         let owner = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("backbone cache IDs exhausted"))?;
+        let before = (placement.is_some() && !dmabuf
+            && !cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::whole_gpu_reserve())
+            .then(|| StreamSample::capture(library)).transpose()?;
         Ok(Self {
             prefix_copies: [crate::shared::memory::SnapshotCopies::new(library)?,
                 crate::shared::memory::SnapshotCopies::new(library)?],
             prefix_stream: crate::shared::memory::LoadStream { library, raw: library.cuda_stream_create()? },
+            snapshot_stream_bytes: match before {
+                Some(sample) => sample.growth(StreamSample::capture(library)?, 3),
+                None => None,
+            },
             prefix_queued: prefix::PrefixEvent::new(library)?,
             #[cfg(test)]
             test_queued: [None, None],

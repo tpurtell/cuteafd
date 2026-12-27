@@ -10,7 +10,7 @@ pub(super) mod stall;
 pub mod layout;
 use layout::ServingTarget;
 use super::scores::{ScoreRows, VOCAB};
-use crate::families::deepseek_v41::v41_backbone_cache::{CacheLease, UNIT_TOKENS};
+use crate::families::deepseek_v41::v41_backbone_cache::{CacheLease, StreamSample, UNIT_TOKENS};
 use cuteafd_engine::reserve::{Demand, KvReserve, Ledger, Lease, Room};
 use crate::families::deepseek_v41::v41_requests::RequestBatch;
 use crate::families::deepseek_v41::v41_backbone_lane::Capture;
@@ -334,6 +334,7 @@ pub(super) fn prepare_prefix_cache<'a>(
     };
     let enabled = prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0;
     ensure!(staged.is_none() || enabled && !spark_kv, "staged V4.1 prefix tier changed after admission");
+    let mut late_stream_bytes = requests.cache().snapshot_stream_bytes;
     let host = if enabled {
         // Fail closed under `local`/`auto` if `HOST_CACHE_PLACEMENT=spark` is set without an active Spark KV grant.
         let mut config = prefix.host_config_for_placement(
@@ -389,6 +390,7 @@ pub(super) fn prepare_prefix_cache<'a>(
                 crate::shared::prefix::HostCopyEngine::Remote,
             )?
         } else {
+            let before = late_stream_bytes.map(|_| StreamSample::capture(lib)).transpose()?;
             // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena
             // is passed as a strong `Rc<Allocation<'a>>` in `owners`.
             let mut engine = unsafe {
@@ -401,6 +403,11 @@ pub(super) fn prepare_prefix_cache<'a>(
                     None,
                 )
             }?;
+            if let Some(sample) = before {
+                // Two local copy streams per GPU. Only RTX0 opened snapshot streams.
+                let host = sample.growth(StreamSample::capture(lib)?, 4);
+                late_stream_bytes = late_stream_bytes.zip(host).map(|(snapshot, host)| snapshot + host);
+            }
             if let Some(slabs) = staged {
                 ensure!(slabs.matches(config.chunk_bytes as usize, (config.bytes / config.chunk_bytes) as usize),
                     "V4.1 prefix geometry changed after admission");
@@ -421,6 +428,9 @@ pub(super) fn prepare_prefix_cache<'a>(
             None
         }
     } else { None };
+    if let Some(bytes) = late_stream_bytes {
+        super::admission::backing::apply_late_streams(admitted, bytes)?;
+    }
     let config = prefix_config_for(args, admitted, arenas.slots())?;
     PrefixCache::new(arenas, config, host, layout)
 }
