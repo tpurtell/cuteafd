@@ -177,6 +177,7 @@ impl StepHost for Host<'_, '_> {
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         self.usage.filter(|_| call.gpu == 0).map_or(Ok(()), |(usage, phase)| count_routes(usage, &call, phase, stream))
     }
+    fn on_card(&self, _: usize) -> bool { true }
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let cfg = &self.engine.cfg;
         let (h, k, rows) = (cfg.hidden, cfg.topk, call.rows);

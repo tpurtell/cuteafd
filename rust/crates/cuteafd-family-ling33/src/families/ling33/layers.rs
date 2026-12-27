@@ -219,7 +219,8 @@ pub enum Value {
 pub enum Join {
     /// Those of an encoded matrix, which are transformed after they are added.
     Matrix { layer: usize, matrix: Matrix },
-    Sum,
+    /// With Spark experts, GPU 0 adds the reply and GPU 1 contributes `Shared` directly.
+    Experts { layer: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +234,7 @@ pub enum Op {
     SelectRoutes { layer: usize },
     /// Starts the routed experts on `Wire`: a request to the Sparks, or nothing on an RTX.
     SendExperts { layer: usize },
-    /// `Delta` = routed experts + `Shared`. On two GPUs `Half`, of which each has a part.
+    /// `Delta` = routed experts + `Shared`. On two GPUs each contributes a part at the next join.
     LandExperts { layer: usize },
     /// Token rows into `Hidden`, image rows included.
     Embed,
@@ -250,7 +251,7 @@ pub enum Op {
     Share,
     /// This GPU's half of the product with an encoded matrix that is split by its inputs, for [`Join::Matrix`].
     ProjectHalf { layer: usize, matrix: Matrix, input: Buf, output: Buf },
-    /// `output` = `Half` of GPU 0 + `Half` of GPU 1.
+    /// Combine the two GPUs' parts into `output`.
     Join { join: Join, output: Buf },
     /// `Delta` of the GPU that owns an MLA layer onto the other one.
     Hand { owner: usize },
@@ -515,7 +516,7 @@ impl Schedule {
                 b.mlp(layer, if clamped { Kernel::SwigluClamped } else { Kernel::SwigluShared }, Buf::Shared);
                 shared.end = b.ops.len();
                 b.push(Op::LandExperts { layer });
-                if gpus == 2 { b.push(Op::Join { join: Join::Sum, output: Buf::Delta }); }
+                if gpus == 2 { b.push(Op::Join { join: Join::Experts { layer }, output: Buf::Delta }); }
                 land = shared.end..b.ops.len();
             }
             layers.push(Layer { layer, routed, front, shared, land });

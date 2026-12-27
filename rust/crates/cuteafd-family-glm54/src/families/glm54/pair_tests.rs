@@ -176,7 +176,7 @@ impl Machine {
             }
             &Step::JoinSum(turn, join, output) => {
                 let sum = planes.get(Buf::Half)?.iter().zip(&self.gpus[n].joins[turn]).map(|(a, b)| a.wrapping_add(*b));
-                let out = match join { Join::Sum => sum.collect(), Join::Matrix { layer, matrix } => sum.map(|x| egress(layer, matrix, x)).collect() };
+                let out = match join { Join::Experts { .. } => sum.collect(), Join::Matrix { layer, matrix } => sum.map(|x| egress(layer, matrix, x)).collect() };
                 planes.rows.insert(output, out);
                 // Both halves of the next join come from a launch of its own.
                 planes.rows.remove(&Buf::Half);
