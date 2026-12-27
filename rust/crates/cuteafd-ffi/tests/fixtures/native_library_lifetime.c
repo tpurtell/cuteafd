@@ -395,6 +395,12 @@ int32_t cuteafd_reduce_compact_bf16_eight_planes_async(const uint16_t *const *pl
     (void)planes; (void)shared; (void)out; (void)rows; (void)stream;
     return extent_only && ranks >= 1 && ranks <= 8 ? 0 : 1;
 }
+/* The drafter's copy of a target state, on the same terms, with the checks of the real kernel. */
+int32_t cuteafd_glm_dflash_tap(const void *src, void *dst, int32_t rows, int32_t width, int32_t stride, int32_t offset,
+        void *stream) {
+    (void)src; (void)dst; (void)stream;
+    return extent_only && rows >= 1 && width % 8 == 0 && stride % 8 == 0 && offset % 8 == 0 && offset + width <= stride ? 0 : 1;
+}
 
 /* Binding-only fold stubs must fail rather than simulate successful math unless
    a dispatch-ordering test opts into recording the F32 addition event. */

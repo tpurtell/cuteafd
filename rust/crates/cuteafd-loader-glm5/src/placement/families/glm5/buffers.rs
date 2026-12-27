@@ -62,7 +62,7 @@ impl PrefixBuffers {
             Location::coordinator(self.device), dmabuf_bytes(FLOOR)?, lifetime, Category::Prefix, "GLM prefix storage")];
         if let Some(windows) = self.draft_windows.filter(|_| self.mark_slots > 0) {
             let mark = if windows == 0 { 0 } else {
-                windows.checked_add(super::DRAFT_MARK_HEADER as u64)
+                windows.checked_add(cuteafd_loader_plan::formats::dflash::WINDOW_MARK_HEADER as u64)
                     .ok_or(Refusal::Overflow("GLM prefix mark header"))?
             };
             let bytes = dmabuf_bytes(mul(mark, self.mark_slots)?.max(FLOOR))?;

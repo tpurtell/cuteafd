@@ -5,7 +5,7 @@
 //! Pinned against SGLang `607ec2575359ded10e44387b74d92d24b9368f5f`
 //! (`dspark_config.py:320-348`, `models/ling_v3_dspark.py:73-185,375-389`,
 //! `models/bailing_moe_v3.py:945-1062,1845-1857`) and the official checkpoint
-//! `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` (1,204 tensors, `12,857,202,690` bytes /
+//! `75169994ab632375fed7c84011b090390ab04abc` (1,204 tensors, `12,857,202,690` bytes /
 //! `11.974203 GiB` BF16 + F32 router bias).
 //!
 //! Uses shared [`MlaDraftCacheLayout`] / [`MlaDraftCacheState`],
@@ -441,7 +441,7 @@ mod tests {
     use crate::formats::dflash::MlaDraftCacheRequest;
 
     const MOUNTED_SNAPSHOT: &str =
-        "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c";
+        "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark/snapshots/75169994ab632375fed7c84011b090390ab04abc";
 
     fn fixture(name: &str) -> Value {
         let cases: Vec<Value> = serde_json::from_str(include_str!(

@@ -1,0 +1,332 @@
+//! The drafter in the plan: its taps, its owners by name on its home card, and what it takes from the experts.
+use super::*;
+use crate::families::ling33::{
+    admission::{self, DraftFacts},
+    cache::KdaState,
+    catalog::Catalog,
+    launch::{Launch, LaunchRequest},
+    placement::{Admitted, Ling33Inputs},
+    programs::Purpose,
+    testing::{dense_code_4bpw, expert_code_2bpw, expert_code_4bpw, fixture, full_dense_ladder_code, official_config,
+        write_planner_inputs},
+};
+use cuteafd_loader_placement::placement::planner::{Location, Refusal};
+use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill, Checkpoint};
+use cuteafd_loader_plan::plan::{testing::SimulatedHost, MediaMode};
+use std::sync::Arc;
+
+const SLOTS: usize = 16;
+const RING: usize = 2112;
+
+/// A snapshot with the drafter's config and a file that has its header and no data.
+fn drafter_snapshot(dir: &Path) -> PathBuf {
+    let snapshot = dir.join("drafter");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let raw = fixture("Ling-3.3-flash-dspark @");
+    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+    let config = Ling33DsparkConfig::from_hf(&raw).unwrap();
+    write_safetensors(&snapshot.join(WEIGHTS), &config.checkpoint_tensors().iter().map(|(name, dtype, shape)|
+        t(name.clone(), if *dtype == cuteafd_core::DType::F32 { "F32" } else { "BF16" }, shape)).collect::<Vec<_>>());
+    snapshot
+}
+
+#[test]
+fn the_withdrawn_revision_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let withdrawn = dir.path().join(WITHDRAWN_REVISION);
+    std::fs::rename(drafter_snapshot(dir.path()), &withdrawn).unwrap();
+    let request = DraftRequest { snapshot: &withdrawn, home: DraftHome::Gpu0, context_slots: SLOTS, sequences: SLOTS,
+        kv_cache: MlaKvLayout::Fp8, context: 4096, sms: 188 };
+    let error = format!("{:#}", Ling33Drafter::open(&Ling33Config::from_hf(&official_config()).unwrap(), &request).err().unwrap());
+    assert!(error.contains(WITHDRAWN_REVISION) && error.contains(REVISION), "{error}");
+}
+
+struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
+
+impl Case {
+    fn new(two_bit: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let programs = if two_bit { write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw) }
+            else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
+        let drafter = drafter_snapshot(dir.path());
+        let case = Self { dir, programs, drafter };
+        // A build lists the drafter's programs for every ring format, each once: nine of them are the same for all.
+        case.edit_programs(|list| for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
+            for entry in cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096).unwrap() {
+                if !list.iter().any(|listed| listed["name"] == entry["name"]) { list.push(entry); }
+            }
+        });
+        case
+    }
+
+    fn edit_programs(&self, edit: impl FnOnce(&mut Vec<serde_json::Value>)) {
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.programs).unwrap()).unwrap();
+        edit(list["programs"].as_array_mut().unwrap());
+        std::fs::write(&self.programs, serde_json::to_vec(&list).unwrap()).unwrap();
+    }
+
+    fn inputs(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Launch, Ling33Inputs)> {
+        self.inputs_with_marks(gpus, sparks, draft, 0)
+    }
+
+    /// As [`Self::inputs`], for a launch that keeps `marks` snapshots on the cards.
+    fn inputs_with_marks(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>, marks: u64) -> anyhow::Result<(Launch, Ling33Inputs)> {
+        let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
+        let sms = vec![188u32; gpus];
+        let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
+            programs: &self.programs, sms: &sms, sparks, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
+            decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
+            prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        let host = SimulatedHost::raptor();
+        let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(self.dir.path())?,
+            launch: &launch, cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks],
+            explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision: MediaMode::Off,
+            vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,
+            prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), replies: Default::default(), decode_graphs: true,
+            expert_usage: false, resident_weight_limit: None,
+            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms, programs: &self.programs }) })?;
+        Ok((launch, inputs))
+    }
+
+    fn admitted(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Ling33Inputs, Admitted)> {
+        let (launch, inputs) = self.inputs(gpus, sparks, draft)?;
+        let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+        Ok((inputs, admitted))
+    }
+}
+
+fn on(admitted: &Admitted, location: Location, prefix: &str) -> Vec<(String, u64)> {
+    admitted.solved.facts.allocations.iter().filter(|a| a.location == location && a.view.is_none() && a.id.starts_with(prefix))
+        .map(|a| (a.id.clone(), a.bytes)).collect()
+}
+
+#[test]
+fn the_taps_are_the_boundaries_behind_the_layers_the_drafter_names() {
+    let target = Ling33Config::from_hf(&official_config()).unwrap();
+    let drafter = Ling33DsparkConfig::from_hf(&fixture("Ling-3.3-flash-dspark @")).unwrap();
+    assert_eq!(drafter.taps, [55, 63, 71]);
+    let taps = DraftTaps::new(&target, &drafter).unwrap();
+    // The stream after layers 55, 63 and 71: before layers 56 and 64, and after the last add, before the final norm.
+    assert_eq!(taps.boundaries(), [56, 64, 72]);
+    assert_eq!((taps.at(56), taps.at(64), taps.at(72)), (Some(55), Some(63), Some(71)));
+    assert_eq!((taps.at(55), taps.at(63), taps.at(71), taps.at(73)), (None, None, None, None));
+    // A drafter of another target.
+    for change in [|d: &mut Ling33DsparkConfig| d.taps = vec![55, 63, 72], |d: &mut Ling33DsparkConfig| d.taps = vec![63, 55, 71],
+        |d: &mut Ling33DsparkConfig| d.taps.clear()] {
+        let mut other = drafter.clone();
+        change(&mut other);
+        assert!(DraftTaps::new(&target, &other).is_err(), "{:?}", other.taps);
+    }
+    for change in [|d: &mut Ling33DsparkConfig| d.hidden = 2048, |d: &mut Ling33DsparkConfig| d.vocab_size += 1,
+        |d: &mut Ling33DsparkConfig| d.num_target_layers = 71, |d: &mut Ling33DsparkConfig| d.mask_token_id = 157_184] {
+        let mut other = drafter.clone();
+        change(&mut other);
+        assert!(Ling33Drafter::check_target(&target, &other).is_err());
+    }
+    assert_eq!((DraftHome::of(1), DraftHome::of(2)), (DraftHome::Gpu0, DraftHome::Gpu1));
+}
+
+#[test]
+fn the_plan_has_the_drafter_whole_on_its_home_card_before_the_experts() {
+    let case = Case::new(false);
+    for (gpus, home) in [(1usize, 0u8), (2, 1)] {
+        let (without_inputs, without) = case.admitted(gpus, 4, None).unwrap();
+        let (inputs, with) = case.admitted(gpus, 4, Some(MlaKvLayout::Fp8)).unwrap();
+        assert!(without_inputs.draft.is_none());
+        let draft = inputs.draft.as_ref().unwrap();
+        let (drafter, layout) = (&draft.drafter, &draft.drafter.layout);
+        assert_eq!((drafter.home.gpu(), drafter.taps.boundaries(), drafter.capacity.context_slots), (home, &[56usize, 64, 72][..], SLOTS));
+        let card = Location::coordinator(home);
+
+        // The arena of its weights: the checkpoint's bytes, on the home card and nowhere else.
+        let arena = format!("ling33/draft/{home}");
+        assert_eq!(on(&with, card, "ling33/draft/"), [(arena.clone(), draft.arena.bytes() as u64)]);
+        assert!(draft.arena.payload_bytes() == 12_857_202_944 && draft.arena.bytes() >= draft.arena.payload_bytes());
+        assert!(with.solved.facts.allocations.iter().all(|a| !a.id.starts_with("ling33/draft/") || a.location == card));
+        // Every other device owner of the layout under its name with its bytes, and nothing else of the drafter's.
+        let mut expected = layout.owners().iter().filter(|o| !o.on_use && !layout.is_immutable_buffer(&o.id)
+            && o.domain == cuteafd_loader_plan::formats::dflash::MlaDraftDomain::Device)
+            .map(|o| (format!("ling33.draft.{}", o.id), o.bytes as u64)).collect::<Vec<_>>();
+        let mut device = on(&with, card, "ling33.draft.").into_iter().filter(|(id, _)| !id.starts_with("ling33.draft.bridge."))
+            .collect::<Vec<_>>();
+        expected.sort();
+        device.sort();
+        assert_eq!(device, expected);
+        // The rings: three layers of a window, a block and the rest of a page for each request, in FP8 records.
+        for layer in 0..3 {
+            let ring = device.iter().find(|(id, _)| *id == format!("ling33.draft.layer.{layer}.cache")).unwrap().1;
+            assert_eq!(ring, (SLOTS * RING * 656) as u64);
+        }
+        // Pinned: the ordered uploads, the landing, the upload bank, and the mount's staging while it loads.
+        let pinned = on(&with, Location::PINNED, "ling33.draft.");
+        for (id, bytes) in [("ling33.draft.host.sync_h2d", 32u64 << 20), ("ling33.draft.load.mount", 32 << 20),
+            ("ling33.draft.host.landing", (SLOTS * 5 * 8) as u64), ("ling33.draft.host.ordered.context_positions", 2048 * 3 * 8)] {
+            assert!(pinned.contains(&(id.to_owned(), bytes)), "{id}: {pinned:?}");
+        }
+        assert!(pinned.iter().all(|(id, _)| !id.ends_with("ordered.taps") && !id.ends_with("ordered.h")));
+        // The bridge of a drafter on the second card, on both; none on one card.
+        let bridge = |gpu: u8| on(&with, Location::coordinator(gpu), "ling33.draft.bridge.").into_iter().map(|(id, _)| id)
+            .filter(|id| !id.contains(".exchange.")).collect::<Vec<_>>();
+        if gpus == 1 {
+            assert!(drafter.bridge.is_empty() && bridge(0).is_empty());
+            assert!(on(&with, Location::coordinator(0), "ling33.draft.").len() == expected.len());
+        } else {
+            let mut staging = bridge(0);
+            staging.sort();
+            assert_eq!(staging, ["ling33.draft.bridge.head_workspace", "ling33.draft.bridge.hidden", "ling33.draft.bridge.ids",
+                "ling33.draft.bridge.input", "ling33.draft.bridge.logits", "ling33.draft.bridge.taps"]);
+            assert!(bridge(1).is_empty());
+            for gpu in 0..2u8 {
+                assert!(on(&with, Location::coordinator(gpu), &format!("ling33.draft.bridge.exchange.{gpu}.")).len() >= 6);
+            }
+            // Nothing else of the drafter is on the first card.
+            assert!(on(&with, Location::coordinator(0), "ling33.draft.").iter().all(|(id, _)| id.starts_with("ling33.draft.bridge.")));
+        }
+        // The drafter is counted before the experts are spread: the cards hold fewer expert layers, and the pool
+        // keeps its 2 M tokens (what a whole layer leaves over goes to it).
+        let (before, after) = (without.placement.onboard_layers, with.placement.onboard_layers);
+        eprintln!("{gpus} card(s), 4 Sparks, 4 bpw: {before} expert layers on the cards without the drafter, {after} with; \
+            pool {} and {} tokens", without.solved.pool_tokens, with.solved.pool_tokens);
+        assert!(after < before, "{gpus} card(s): {after} layers with the drafter, {before} without");
+        assert!(with.solved.pool_tokens >= 2_097_152 && without.solved.pool_tokens >= 2_097_152);
+    }
+}
+
+#[test]
+fn every_ring_format_is_planned_and_the_targets_format_is_not_the_rings() {
+    let case = Case::new(false);
+    let mut rings = Vec::new();
+    for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+        let (_, inputs) = case.inputs(1, 4, Some(format)).unwrap();
+        let draft = inputs.draft.unwrap();
+        assert_eq!((draft.drafter.kv_cache, draft.drafter.layout.cache_format(), inputs.kv_cache), (format, format, MlaKvLayout::Fp8));
+        rings.push(draft.drafter.layout.paged_cache().window_bytes);
+        assert_eq!(draft.drafter.mark_bytes().unwrap(), 16 + 3 * RING * format.record_bytes());
+    }
+    assert_eq!(rings, [1152u64, 656, 672].map(|record| (3 * SLOTS * RING) as u64 * record));
+    // What the ring's programs do not take.
+    for format in [MlaKvLayout::I4m, MlaKvLayout::I8RopeI8, MlaKvLayout::I4] {
+        assert!(case.inputs(1, 4, Some(format)).is_err(), "{format:?}");
+    }
+}
+
+#[test]
+fn without_sparks_the_plan_says_what_the_drafter_displaces() {
+    let case = Case::new(true);
+    for gpus in [1usize, 2] {
+        let without = case.admitted(gpus, 0, None).map(|(_, admitted)| admitted.placement.onboard_layers);
+        let with = case.admitted(gpus, 0, Some(MlaKvLayout::Fp8)).map(|(_, admitted)| (admitted.placement.onboard_layers,
+            admitted.solved.pool_tokens));
+        eprintln!("{gpus} card(s), no Sparks, 2 bpw: without the drafter {without:?}; with it {with:?}");
+        // All 68 layers stay on the cards or the start is refused by name; no layer is left out quietly.
+        match with {
+            Ok((layers, _)) => assert_eq!(layers, 68),
+            Err(error) => assert!(error.downcast_ref::<Refusal>().is_some() || format!("{error:#}").contains("memory"), "{error:#}"),
+        }
+    }
+}
+
+/// The drafter's thirteen programs are code of its home card, and of no card in a launch that does not draft: in the
+/// set a start loads before it measures, and in what the plan allows the card for code.
+#[test]
+fn the_drafters_programs_are_code_of_its_home_card_alone() -> anyhow::Result<()> {
+    let case = Case::new(false);
+    for gpus in [1, 2] {
+        let (launch, plain) = case.inputs(gpus, 4, None)?;
+        let base = launch.program_set();
+        for rings in [MlaKvLayout::Fp8, MlaKvLayout::I8] {
+            let drafter = cuteafd_ffi::ling33_draft::names(rings)?;
+            let (_, drafting) = case.inputs(gpus, 4, Some(rings))?;
+            for gpu in 0..gpus {
+                let (set, home) = (launch.program_set_on(gpu, Some(rings))?, gpu == gpus - 1);
+                assert_eq!(launch.program_set_on(gpu, None)?, base, "{gpus} cards, card {gpu}: a launch that does not draft");
+                let more = set.names.iter().filter(|name| !base.names.contains(name)).cloned().collect::<Vec<_>>();
+                assert_eq!(more, if home { drafter.to_vec() } else { Vec::new() }, "{gpus} cards, card {gpu}, rings {rings}");
+                assert_eq!(set.names.len(), base.names.len() + more.len());
+                assert_eq!(drafting.code[gpu] - plain.code[gpu], set.module_bytes() - base.module_bytes(), "{gpus} cards, card {gpu}: the plan's code");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A list that lacks one of the programs that the chosen rings select ends the plan, by that program's name: the load
+/// of the drafter would find it missing only when the whole target is on the cards. The programs of other rings
+/// are not asked for.
+#[test]
+fn a_plan_names_a_selected_program_that_the_list_lacks() -> anyhow::Result<()> {
+    let case = Case::new(false);
+    let lost = "ling33_dspark_attn_h64_i8_m64";
+    case.edit_programs(|list| list.retain(|entry| entry["name"] != lost));
+    for gpus in [1, 2] {
+        assert!(case.inputs(gpus, 4, None).is_ok() && case.inputs(gpus, 4, Some(MlaKvLayout::Fp8)).is_ok(), "{gpus} cards");
+        let error = case.inputs(gpus, 4, Some(MlaKvLayout::I8)).err().expect("a plan with i8 rings and no i8 attention");
+        assert!(format!("{error:#}").contains(&format!("no {lost}")), "{error:#}");
+    }
+    // An entry that is there and is not the export the engine binds is refused as well.
+    case.edit_programs(|list| {
+        let fuse = list.iter_mut().find(|entry| entry["name"] == "ling33_dspark_target_fuse_m64").unwrap();
+        fuse["capacity_rows"] = 32.into();
+    });
+    let error = case.inputs(1, 4, Some(MlaKvLayout::Fp8)).err().expect("a plan with another target fuse");
+    assert!(format!("{error:#}").contains("ling33_dspark_target_fuse_m64"), "{error:#}");
+    Ok(())
+}
+
+/// While the drafter loads, the plan has the bank of its mounted reader, or, for a pushed snapshot, what its push
+/// takes in main memory in place of that. The library's upload bank is as large as the largest upload of that way.
+#[test]
+fn the_plan_has_the_staging_of_a_mounted_or_a_pushed_drafter() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Phase};
+    let case = Case::new(false);
+    let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    for gpus in [1, 2] {
+        let (launch, mut inputs) = case.inputs(gpus, 4, Some(MlaKvLayout::Fp8))?;
+        let layout = inputs.draft.as_ref().unwrap().drafter.layout.clone();
+        // The staging while it loads, and the library's upload bank that stays behind.
+        let mut loads = |push: Option<u64>| -> anyhow::Result<_> {
+            inputs.draft.as_mut().unwrap().push = push;
+            let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+            let bank = on(&admitted, Location::PINNED, "ling33.draft.host.sync_h2d");
+            Ok((admitted.solved.facts.allocations.iter().filter(|a| a.id.starts_with("ling33.draft.load."))
+                .map(|a| (a.id.clone(), a.location, a.bytes, a.lifetime)).collect::<Vec<_>>(), bank[0].1))
+        };
+        let (mounted, bank) = loads(None)?;
+        assert!(matches!(&mounted[..], [(id, Location::PINNED, bytes, lifetime)] if id == "ling33.draft.load.mount" && *bytes > 0 && *lifetime == only), "{mounted:?}");
+        assert_eq!(bank, 32 << 20, "the bank of a mounted load is its largest window");
+        // A push uploads only the rotary table through the bank: 32 frequencies, not a window of the mount.
+        assert_eq!(loads(Some(777 << 20))?, (vec![("ling33.draft.load.push".to_owned(), Location::PINNED, 777 << 20, only)], 128), "{gpus} cards");
+        assert_eq!((layout.ling33_upload_bytes(false)?, layout.ling33_upload_bytes(true)?), (32 << 20, 128));
+    }
+    Ok(())
+}
+
+/// A snapshot keeps its request's rings. With marks the plan has the drafter's part of each of them on its home
+/// card, a header and one request's rings, and the pinned header that is on its way; a mark in main memory is as
+/// much longer. Without a drafter or without marks it has neither.
+#[test]
+fn the_plan_has_the_drafters_part_of_every_prefix_mark() -> anyhow::Result<()> {
+    use crate::families::ling33::cache::host_cache_geometry;
+    let (case, marks) = (Case::new(false), 6u64);
+    let ours = |admitted: &Admitted| admitted.solved.facts.allocations.iter().filter(|a| a.id.contains("draft_mark"))
+        .map(|a| (a.id.clone(), a.location, a.bytes)).collect::<Vec<_>>();
+    for (gpus, home) in [(1usize, 0u8), (2, 1)] {
+        for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
+            let (launch, inputs) = case.inputs_with_marks(gpus, 4, Some(rings), marks)?;
+            let mark = 16 + (3 * RING * rings.record_bytes()) as u64;
+            assert_eq!((inputs.mark_slots as u64, inputs.draft.as_ref().unwrap().drafter.mark_bytes()? as u64), (marks, mark));
+            let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+            assert_eq!(ours(&admitted), [(format!("ling33.r{home}.draft_marks"), Location::coordinator(home), marks * mark),
+                ("ling33.host.draft_mark_header".to_owned(), Location::PINNED, 16)], "{gpus} cards, rings {rings}");
+            let target = host_cache_geometry(&inputs.cfg, gpus, inputs.kv_cache, inputs.kda_state, 0)?;
+            let both = host_cache_geometry(&inputs.cfg, gpus, inputs.kv_cache, inputs.kda_state, mark as usize)?;
+            assert_eq!((both.mark_bytes - target.mark_bytes, both.page_bytes, both.draft_bytes), (mark, target.page_bytes, 0));
+        }
+        let (launch, inputs) = case.inputs_with_marks(gpus, 4, None, marks)?;
+        assert!(ours(&admission::admit(&launch, &inputs, Default::default(), Default::default())?).is_empty(), "marks without a drafter");
+        assert!(ours(&case.admitted(gpus, 4, Some(MlaKvLayout::Fp8))?.1).is_empty(), "a drafter without marks");
+    }
+    Ok(())
+}

@@ -1290,7 +1290,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
     if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
-                  "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+                  "75169994ab632375fed7c84011b090390ab04abc")
     if family_config.get("model_type") == "glm_loop":
         _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
                   "428b793910c9be5b32fe2113d88fd7c65943a44d")
@@ -4543,7 +4543,7 @@ def _ling33_config(suffix=""):
     (1, 4, "SPECULATOR=dspark\n"), (2, 0, "SPECULATOR=off\n"), (1, 4, ""), (1, 4, "SPECULATOR=auto\n"),
 ])
 def test_ling33_launch(tmp_path, rtx, sparks, spec):
-    # Until the server can run the drafter (#1396), only an explicit SPECULATOR=dspark selects it.
+    # Until a run on the cards has shown what the drafter gains (#1396), only an explicit SPECULATOR=dspark selects it.
     drafts = "dspark" in spec
     result = _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
@@ -4566,9 +4566,49 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     if drafts:
         draft = _kv_flag(plan, "--drafter-snapshot")
         assert draft == _kv_flag(serve, "--draft")
-        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/75169994ab632375fed7c84011b090390ab04abc")
+        assert _kv_flag(plan, "--draft-kv-cache") == _kv_flag(serve, "--draft-kv-cache") == "fp8"
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
+        assert "--draft-kv-cache" not in plan and "--draft-kv-cache" not in serve
+
+
+def test_ling33_default_speculator_is_one_line(tmp_path):
+    # The switch for after the card test: with this one line changed, a launch that names no SPECULATOR drafts.
+    launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert launcher.count("ling33_auto_speculator=off\n") == 1
+    switched = tmp_path / "run-family.sh"
+    switched.write_text(launcher.replace("ling33_auto_speculator=off\n", "ling33_auto_speculator=dspark\n"))
+    result = _ling33_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nVISION=off\n", stage_ling33_dspark=True, launcher_source=switched)
+    assert result.returncode == 0, result.stderr
+    assert "note: Ling-3.3 drafts with dSpark" in result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--speculator") == "dspark" and _kv_flag(plan, "--drafter-snapshot") == _kv_flag(serve, "--draft")
+
+
+@pytest.mark.parametrize("spec,ring,planned", [
+    ("dspark", "fp8", None), ("dspark", "bf16", "bf16"), ("dspark", "i8", "i8"), ("dspark", "i8", None), ("dspark", "fp8", "bf16"),
+    ("off", "i8", None),
+])
+def test_ling33_drafts_only_with_the_rings_that_the_plan_sized(tmp_path, spec, ring, planned):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"}}
+    if planned:
+        settings["draft_kv_cache"] = {"value": planned, "provenance": "explicit"}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR={spec}\nVISION=off\nDRAFT_KV_CACHE={ring}\n",
+                            deployment_overrides={"resolved_settings": settings}, stage_ling33_dspark=True)
+    serve = next((line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line), None)
+    if spec == "off":
+        assert result.returncode == 0, result.stderr
+        assert "--draft-kv-cache" not in serve and f"note: DRAFT_KV_CACHE={ring} is ignored with SPECULATOR=off" in result.stderr
+    elif (planned or "fp8") == ring:
+        assert result.returncode == 0, result.stderr
+        plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+        assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == ring
+    else:
+        assert result.returncode == 2 and serve is None, result.stderr
+        assert f"the deployment plan sizes {planned or 'fp8'} drafter records, not DRAFT_KV_CACHE={ring}" in result.stderr
 
 
 @pytest.mark.parametrize("key,flag", [("", "--expert-usage"), ("EXPERT_USAGE=on\n", "--expert-usage"),
@@ -4636,7 +4676,7 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
 
 
 @pytest.mark.parametrize("override,model,revision", [
-    ("", "inclusionAI/Ling-3.3-flash-dspark", "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"),
+    ("", "inclusionAI/Ling-3.3-flash-dspark", "75169994ab632375fed7c84011b090390ab04abc"),
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
@@ -4738,7 +4778,7 @@ def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, 
     ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
     ("MLA_KV_CACHE=i4mr", "is not a ling33 KV cache format"),
     ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
-    ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
+    ("DRAFT_KV_CACHE=i4", "DRAFT_KV_CACHE=i4 is not a ling33 KV cache format"),
     ("DECODE_LANES=2", "Ling supports one decode lane"),
     ("EMBEDDING=host", "ling33 serves GPU token embeddings only"),
     ("CORE_VIEW=k8-compact", "CORE_VIEW=k8-compact is unsupported for ling33"),

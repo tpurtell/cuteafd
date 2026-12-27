@@ -28,14 +28,14 @@
 //! each logical page consists of disjoint owner-local layer records across both GPUs; tail
 //! copies and the host tier preserve all those segments without replicating any layer.
 use super::engine::{GlmEngine, GlmPlacement, INDEX_PAGE_BYTES, PAGE_ROWS, RECORD_BYTES};
-use crate::shared::memory::{device::{Device, Event}, DeviceAllocation, HostAllocation, Tag};
+use crate::shared::draft::window_marks::WindowMarks;
+use crate::shared::memory::{device::Device, DeviceAllocation, Tag};
 use crate::shared::prefix::{view, PrefixCopies, Reader};
 use anyhow::Result;
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule,
     TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
-use std::cell::RefCell;
 
 /// Index-key page: 64 rows x 128 E4M3, then 64 FP32 scales.
 const INDEX_KEY_BYTES: usize = 128;
@@ -111,8 +111,8 @@ pub struct NativePrefix<'e, 'a> {
     scratch: DeviceAllocation<'a>,
     /// Per rank: the prefix copy stream, fenced against that rank's engine stream.
     copies: PrefixCopies<'a>,
-    /// A window-ring MLA drafter's marks (mtp_dspark): per arena slot, a [`DRAFT_MARK_HEADER`]
-    /// then one slot's draft windows. None for every other drafter (GLM DFlash2's unpaged GQA
+    /// A window-ring MLA drafter's marks (mtp_dspark): per arena slot, a header
+    /// then one slot's draft windows ([`WindowMarks`]). None for every other drafter (GLM DFlash2's unpaged GQA
     /// ring restarts cold), so their layout is unchanged.
     draft_marks: Option<DraftMarks<'a>>,
     /// On BMS pages, every mark's open-page staging (one request slot's), on the attention GPU.
@@ -133,32 +133,19 @@ impl BmsMarks<'_> {
     }
 }
 
-/// Bytes ahead of a draft-window mark: the captured canonical frontier (u64 little endian;
-/// `u64::MAX` when the drafter's history was not canonical and the restore must start cold).
-/// Admission charges marks with it ([`cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes`]).
-use cuteafd_loader_glm5::placement::families::glm5::DRAFT_MARK_HEADER;
-
 struct DraftMarks<'a> {
     storage: DeviceAllocation<'a>,
-    header: RefCell<HostAllocation<'a>>,
-    landed: Event<'a>,
-    /// One slot's draft windows (every window layer's ring).
-    windows: usize,
+    /// What is in a mark, and how it gets there and back.
+    rings: WindowMarks<'a>,
     slots: usize,
 }
 
 impl DraftMarks<'_> {
-    fn bytes(&self) -> usize { DRAFT_MARK_HEADER + self.windows }
+    fn bytes(&self) -> usize { self.rings.bytes() }
     fn mark(&self, slot: MarkSlot) -> Result<CuteafdDeviceBuffer> {
         anyhow::ensure!((slot.0 as usize) < self.slots, "draft window mark outside the arena");
         view(self.storage.buffer, slot.0 as usize * self.bytes(), self.bytes())
     }
-}
-
-/// The prefix mark of a drafter: its window bytes per mark when its whole warm state is window
-/// rings ([`DflashDrafter::mla_windows_only`]), else none (layout unchanged).
-pub fn draft_mark_bytes(windows_only: bool, window_bytes: usize) -> usize {
-    if windows_only && window_bytes > 0 { DRAFT_MARK_HEADER + window_bytes } else { 0 }
 }
 
 impl<'e, 'a> NativePrefix<'e, 'a> {
@@ -180,19 +167,13 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
         if engine.context_kv() { PrefixCopies::pair([(&copies, 0, &[]), (&copies, 1, &[])])?; }
         let draft_marks = match engine.drafter.as_ref().filter(|d| d.mla_windows_only()) {
             Some(drafter) if mark_slots > 0 => {
-                let windows = drafter.mla_window_segments(0)?.iter().map(|w| w.bytes).sum::<usize>();
-                let bytes = draft_mark_bytes(true, windows).checked_mul(mark_slots)
-                    .ok_or_else(|| anyhow::anyhow!("draft window marks overflow"))?;
+                let lead = Device { library: engine.library, id: engine.on(0, || engine.library.cuda_get_device())? };
+                let rings = WindowMarks::new(drafter, lead, engine.stream_of(0), Tag::prefix("glm/prefix-draft-header"))?;
+                let bytes = rings.bytes().checked_mul(mark_slots).ok_or_else(|| anyhow::anyhow!("draft window marks overflow"))?;
                 // Marks snapshot the drafter's rings and live on its admitted GPU.
-                let device = if let Some(device) = drafter.device() { device } else {
-                    Device { library: engine.library, id: engine.on(0, || engine.library.cuda_get_device())? }
-                };
-                Some(device.run(|| Ok(DraftMarks {
-                    storage: DeviceAllocation::dmabuf_exportable(engine.library, bytes.max(256), Tag::prefix("glm/prefix-draft-marks"))?,
-                    header: RefCell::new(HostAllocation::new(engine.library, DRAFT_MARK_HEADER,
-                        Tag::prefix("glm/prefix-draft-header"))?),
-                    landed: Event::new(device)?, windows, slots: mark_slots,
-                }))?)
+                let storage = rings.device().run(|| DeviceAllocation::dmabuf_exportable(engine.library, bytes.max(256),
+                    Tag::prefix("glm/prefix-draft-marks")))?;
+                Some(DraftMarks { storage, rings, slots: mark_slots })
             }
             _ => None,
         };
@@ -221,7 +202,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
         self.scratch.inventory(&mut inventory, "scratch")?;
         if let Some(marks) = &self.draft_marks {
             marks.storage.inventory(&mut inventory, "draft_marks")?;
-            inventory.pinned("draft_header", marks.header.borrow().buffer)?;
+            inventory.pinned("draft_header", marks.rings.header())?;
         }
         if let Some(marks) = &self.bms_marks { marks.storage.inventory(&mut inventory, "bms_marks")?; }
         // Paged descriptors borrow target KV/index storage; charge only their host container here.
@@ -267,64 +248,6 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
         -> Option<(&super::drafter::GlmDrafter<'a>, usize)> {
         let drafter = self.engine.drafter.as_ref().filter(|d| d.mla_windows_only() || d.mla_draft_page_bytes() > 0)?;
         Some((drafter, placement.draft_slot?))
-    }
-
-    /// Copies `slot`'s draft windows to (`capture`) or from its mark, behind a header.
-    fn move_draft_windows(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
-        let marks = self.draft_marks.as_ref().ok_or_else(|| anyhow::anyhow!("no draft window marks"))?;
-        let drafter = self.engine.drafter.as_ref().ok_or_else(|| anyhow::anyhow!("no drafter"))?;
-        let whole = marks.mark(mark)?;
-        let mut offset = DRAFT_MARK_HEADER;
-        let views = drafter.mla_window_segments(slot)?.iter().map(|window| {
-            let part = view(whole, offset, window.bytes)?;
-            offset += window.bytes;
-            Ok(part)
-        }).collect::<Result<Vec<_>>>()?;
-        drafter.copy_mla_windows(slot, &views, capture)
-    }
-
-    /// Use the drafter's window-copy stream. The cache publishes marks synchronously,
-    /// so join the event before publication or before inspecting a restored header.
-    fn transfer_draft_header<T>(&self, mark: MarkSlot,
-        transfer: impl FnOnce(&mut HostAllocation<'a>, CuteafdDeviceBuffer, *mut std::ffi::c_void) -> Result<()>,
-        finish: impl FnOnce(&HostAllocation<'a>) -> T) -> Result<T> {
-        let marks = self.draft_marks.as_ref().ok_or_else(|| anyhow::anyhow!("no draft window marks"))?;
-        let device_header = view(marks.mark(mark)?, 0, DRAFT_MARK_HEADER)?;
-        let stream = self.engine.drafter.as_ref().and_then(|d| d.stream()).unwrap_or_else(|| self.engine.stream_of(0));
-        let library = self.engine.library;
-        marks.landed.device.run(|| {
-            let mut header = marks.header.borrow_mut();
-            let submitted = transfer(&mut header, device_header, stream);
-            // SAFETY: both allocations outlive the event and the stream belongs to this device.
-            let joined = unsafe { library.cuda_event_record(marks.landed.raw, stream)
-                .and_then(|()| library.cuda_event_synchronize(marks.landed.raw)) };
-            if joined.is_err() {
-                // SAFETY: the cache cannot reuse a mark with a DMA still in flight.
-                crate::shared::decode_graph::fatal_drain(unsafe { library.cuda_stream_synchronize(stream) },
-                    "GLM draft mark header");
-            }
-            submitted.and(joined)?;
-            Ok(finish(&header))
-        })
-    }
-
-    fn write_draft_header(&self, mark: MarkSlot, warm: Option<(usize, usize)>) -> Result<()> {
-        self.transfer_draft_header(mark, |header, dst, stream| {
-            if let Some((slot, _)) = warm { self.move_draft_windows(mark, slot, true)?; }
-            header.bytes_mut()[..8].copy_from_slice(&warm.map_or(u64::MAX, |(_, len)| len as u64).to_le_bytes());
-            // SAFETY: the pinned source and device destination remain owned until the event lands.
-            unsafe { self.engine.library.copy_h2d_async(dst, header.bytes(), stream) }
-        }, |_| ())
-    }
-
-    fn read_draft_header(&self, mark: MarkSlot) -> Result<Option<usize>> {
-        self.transfer_draft_header(mark, |header, src, stream| {
-            // SAFETY: the pinned landing buffer is not read until the event lands.
-            unsafe { self.engine.library.copy_d2h_host_buffer_async(header.buffer, src, DRAFT_MARK_HEADER, stream) }
-        }, |header| {
-            let frontier = u64::from_le_bytes(header.bytes()[..8].try_into().unwrap());
-            (frontier != u64::MAX).then_some(frontier as usize)
-        })
     }
 
     /// Host bytes of one logical page: one complete layer set, replicated under heads,
@@ -508,12 +431,9 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     /// staging.
     fn capture(&self, slot: MarkSlot, placement: &GlmPlacement, len: usize) -> Result<(), BoxError> {
         if self.mark_bytes() == 0 { return Err("GLM 5.3 snapshots have no mark".into()); }
-        if self.draft_marks.is_some() {
-            let warm = match self.draft_of(placement) {
-                Some((drafter, draft_slot)) if drafter.mla_frontier(draft_slot)? == (0, len) => Some((draft_slot, len)),
-                _ => None,
-            };
-            self.write_draft_header(slot, warm)?;
+        if let Some(marks) = &self.draft_marks {
+            let drafter = self.engine.drafter.as_ref().ok_or("GLM draft marks without a drafter")?;
+            marks.rings.capture(drafter, marks.mark(slot)?, self.draft_of(placement).map(|(_, draft_slot)| (draft_slot, len)))?;
         }
         if self.bms_marks.is_some() { self.move_bms_staging(slot, placement, len, true)?; }
         Ok(())
@@ -529,13 +449,9 @@ impl PrefixDevice for NativePrefix<'_, '_> {
         }
         if let (Some(mark), Some(_)) = (mark, &self.bms_marks) { self.move_bms_staging(mark, placement, len, false)?; }
         if let Some((drafter, draft_slot)) = self.draft_of(placement) {
-            let warm = match mark.filter(|_| self.draft_marks.is_some()) {
-                Some(mark) => self.read_draft_header(mark)? == Some(len), None => false };
-            if warm {
-                self.move_draft_windows(mark.unwrap(), draft_slot, false)?;
-                drafter.restore_mla_windows(draft_slot, len)?;
-            } else {
-                drafter.reset_context(draft_slot, len)?;
+            match &self.draft_marks {
+                Some(marks) => { marks.rings.restore(drafter, mark.map(|mark| marks.mark(mark)).transpose()?, draft_slot, len)?; }
+                None => drafter.reset_context(draft_slot, len)?,
             }
         }
         placement.len = len;
@@ -849,7 +765,7 @@ mod ownership_tests {
             let error = |e: BoxError| anyhow::anyhow!("{e}");
             let family = GlmPrefix::new(engine, false, 2)?;
             let drafter = engine.drafter.as_ref().context("native proof needs bundled drafter")?;
-            ensure!(drafter.mla_windows_only() && family.mark_bytes() > DRAFT_MARK_HEADER,
+            ensure!(drafter.mla_windows_only() && family.mark_bytes() > cuteafd_loader_plan::formats::dflash::WINDOW_MARK_HEADER,
                 "native proof requires retained MLA window marks");
             // Hold target taps fixed: full contiguous and tail-only histories must leave
             // every raw ring byte identical, independently of target prefill row ordering.
@@ -1339,16 +1255,6 @@ mod ownership_tests {
         }
     }
 
-    /// GLM 5.3 DFlash2 (its GQA ring is not window-only MLA) keeps today's mark-free layout:
-    /// mark bytes 0 for any drafter that is not a window ring, so no arena slots and no marks.
-    #[test]
-    fn only_window_ring_drafters_get_prefix_marks() {
-        for window_bytes in [0, 1, 7 << 20] { assert_eq!(draft_mark_bytes(false, window_bytes), 0); }
-        assert_eq!(draft_mark_bytes(true, 0), 0);
-        assert_eq!(draft_mark_bytes(true, 7 << 20), DRAFT_MARK_HEADER + (7 << 20));
-        assert_eq!(DRAFT_MARK_HEADER, 16);
-    }
-
     #[test]
     fn parity_tail_copy_rejects_cross_owner_pages() {
         assert!(copy_rows(&[], true, 0, TailCopy { from: 0, to: 1, rows: 1, owner: Some(0) },
@@ -1357,8 +1263,9 @@ mod ownership_tests {
 }
 
 /// #2342: GLM 5.3's drafter/target state is GPU-only, so the rollback contract is
-/// checked on the source: a restore rejects a noncanonical mark before moving
-/// windows, and discard drops the slot's drafter context for the cold bind.
+/// checked on the source: a restore rejects a placement without its pages before the
+/// rings move (the shared window marks compare a mark's row before they copy it), and
+/// discard drops the slot's drafter context for the cold bind.
 #[cfg(test)]
 mod rollback_tests {
     fn production() -> &'static str {
@@ -1384,10 +1291,10 @@ mod rollback_tests {
     #[test]
     fn a_failed_restore_is_discarded_before_the_cold_bind() {
         let source = production();
-        let restore = body_containing(source, "fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError> {", "read_draft_header");
+        let restore = body_containing(source, "fn restore(&self, mark: Option<MarkSlot>, placement: &mut GlmPlacement, len: usize) -> Result<(), BoxError> {", "rings.restore");
         let extent = restore.find("len.div_ceil(PAGE_ROWS) > placement.pages.len()")
             .expect("restore validates the destination pages");
-        let write = restore.find("self.move_draft_windows").expect("restore moves the window mark");
+        let write = restore.find("marks.rings.restore").expect("restore moves the window mark");
         assert!(extent < write, "restore must reject before moving any state");
         let discard = body_containing(source, "fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> {",
             "discard_context");

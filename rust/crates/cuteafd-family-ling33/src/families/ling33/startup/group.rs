@@ -154,6 +154,8 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
 
 /// For `cuteafd plan --layout`, so that it charges a pushed launch as the server does.
 pub fn register_push_planner() {
+    admission::register_draft_push(|drafter, cards| alone_host_bytes(cards, crate::families::ling33::draft::push_staging(drafter)
+        .context("the push of Ling-3.3's drafter could not be priced")?));
     admission::register_push_planner(|launch, inputs, prior| {
         Ok(admit_transfer(PushPolicy::Required, launch, inputs, prior)?.context("a required push was not planned")?.admitted)
     });

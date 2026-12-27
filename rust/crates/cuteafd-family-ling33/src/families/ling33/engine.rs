@@ -375,7 +375,7 @@ impl<'a> Engine<'a> {
 
     /// Runs decode steps as graphs from now on, with `reserves` of the plan by GPU; the layers `on_cards` have their experts
     /// there. Unless that is turned off, every graph of every bucket is made now, so that no request waits for one. Rows that may
-    /// be rejected come with a drafter, which makes their graphs when it is attached (#1396).
+    /// be rejected come with a drafter, whose backend makes their graphs right after these ([`Self::warm_buckets`], #1396).
     pub fn record_graphs(&mut self, reserves: &[Resolved], on_cards: &BTreeSet<usize>) -> Result<()> {
         ensure!(!self.lead().rank.kv.is_bms(), "Ling-3.3 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.lead().rank.kv);
         ensure!(self.graphs.is_none() && reserves.len() == self.gpus.len(), "graphs for {} GPUs, or twice", reserves.len());
@@ -394,6 +394,19 @@ impl<'a> Engine<'a> {
                 other sections run as single launches, at the same results. GPU_GRAPH_RESERVE sets a larger reserve, DECODE_GRAPHS=off runs \
                 every step without graphs");
         }))
+    }
+
+    /// Logs what the graphs are and how many the reserve holds, by GPU: the count that a card's measured reserve is read
+    /// against. `spec`: the graphs of rows that may be rejected were asked for too.
+    pub fn log_graphs(&self, spec: bool) -> Result<()> {
+        let graphs = self.graphs.as_ref().context("Ling-3.3 records no graphs")?;
+        let (buckets, held) = (effective_zero_waste_row_buckets(self.layout.decode_rows).len(), graphs.held());
+        for gpu in &self.gpus {
+            let census = super::graphs::census(&graphs.sections, gpu.rank.gpu);
+            tracing::info!(gpu = gpu.rank.gpu, buckets, graphs = census.graphs, launches = census.launches, spec_graphs = census.spec_graphs,
+                spec_launches = census.spec_launches, spec, held = held[gpu.rank.gpu], "Ling-3.3's decode graphs of one bucket, and all that are held");
+        }
+        Ok(())
     }
 
     /// Makes the graphs of the bucket `rows`, without running anything. False: some were deferred.
