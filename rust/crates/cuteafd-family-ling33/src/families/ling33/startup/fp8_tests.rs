@@ -1,6 +1,7 @@
 //! A start from the vendor's FP8 checkpoint, as far as it runs without a card.
 use super::{tests::{machine, Fixture}, *};
 use crate::families::ling33::experts::fp8::tests::install;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn peers(sparks: usize) -> (String, Vec<SocketAddr>) {
     let peers = (1..=sparks).map(|n| SocketAddr::from(([192, 0, 2, n as u8], 19441))).collect::<Vec<_>>();
@@ -29,6 +30,17 @@ fn the_fp8_checkpoint_is_planned_checked_and_admitted() -> Result<()> {
             panic!("{case}: the FP8 experts were checked as something else");
         };
         assert_eq!((checked.layers, checked.budgets), (planned.on_cards(), budgets), "{case}");
+
+        // On every card the plan's arena and workspace are what the experts take, to the byte.
+        let counted = &planned.inputs.card_experts;
+        let exact = counted.arenas.iter().map(|arenas| arenas[held - 1].bytes() + counted.workspace[held - 1].iter().sum::<u64>() as usize).collect::<Vec<_>>();
+        experts::check(&view, &launch.catalog.cfg, &launch.bank, &planned.on_cards(), &ids, &exact).with_context(|| case.clone())?;
+        for card in 0..cards {
+            let mut short = exact.clone();
+            short[card] -= 1;
+            let error = experts::check(&view, &launch.catalog.cfg, &launch.bank, &planned.on_cards(), &ids, &short).err().context("a byte too few")?.to_string();
+            assert!(error.contains(&format!("take {} bytes on card {card}, and the plan has {}", exact[card], short[card])), "{case}: {error}");
+        }
 
         let admission = planned.admit_sparks(&peers)?.context("no admission")?;
         assert!(admission.execution_owners_are_upper_bounds(), "{case}");
@@ -95,6 +107,33 @@ fn a_pushed_fp8_checkpoint_keeps_its_placement() -> Result<()> {
             let pattern = &checked.plan.patterns[entry.pattern as usize];
             arrive[entry.rank as usize] += pattern.runs().len() as u64 * u64::from(pattern.run);
         }
+        // Equal totals could hide a slice sent twice and another left out: every byte of every tensor goes to one rank, on the
+        // side that holds its layer. Few cuts differ, and each is laid out once.
+        let headers = Checkpoint::open_view_for_spark_role(&view, "experts", |name| name.contains(".mlp.experts."))?;
+        let tensors = headers.tensors.iter()
+            .map(|tensor| (tensor.meta.byte_offset, (tensor.meta.byte_length, tensor.meta.name.as_str()))).collect::<BTreeMap<_, _>>();
+        let mut cuts = BTreeMap::<u64, Vec<(u64, u32)>>::new();
+        for entry in &checked.plan.entries {
+            let (&start, (_, name)) = tensors.range(..=entry.src_base).next_back().context("not an expert's bytes")?;
+            let layer = name.split_once(".layers.").and_then(|(_, rest)| rest.split('.').next()).context("no layer")?.parse::<usize>()?;
+            assert_eq!(on_cards.contains(&layer), entry.rank as usize >= sparks, "{case}: {name} for rank {}", entry.rank);
+            cuts.entry(start).or_default().push((entry.src_base - start, entry.pattern));
+        }
+        assert!(cuts.len() == 68 * 512 * 6 && cuts.keys().eq(tensors.keys()), "{case}: {} tensors sent", cuts.len());
+        let mut seen = BTreeSet::new();
+        for (start, mut cut) in cuts {
+            let (bytes, name) = tensors[&start];
+            cut.sort_unstable();
+            if !seen.insert((bytes, cut.clone())) { continue; }
+            let mut runs = cut.iter().flat_map(|&(at, pattern)| {
+                let pattern = &checked.plan.patterns[pattern as usize];
+                pattern.runs().into_iter().map(move |(from, _)| (at + from, at + from + u64::from(pattern.run)))
+            }).collect::<Vec<_>>();
+            runs.sort_unstable();
+            assert!(runs[0].0 == 0 && runs.last().is_some_and(|run| run.1 == bytes) && runs.windows(2).all(|pair| pair[0].1 == pair[1].0), "{case}: {name}");
+        }
+        assert!(seen.len() < 200, "{case}: {} cuts", seen.len());
+
         let expert = 3 * (4096 * 1280 + 32 * 10 * 4) * 512u64;
         assert_eq!(arrive[..sparks].iter().sum::<u64>(), on_sparks.len() as u64 * expert, "{case}: every expert once on the Sparks");
         assert_eq!(arrive[sparks..].iter().sum::<u64>(), on_cards.len() as u64 * expert, "{case}: every expert once on the cards");

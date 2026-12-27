@@ -86,7 +86,8 @@ What the planner calculates with every option at its default (27 December 2026, 
 
 - **What stops at 18 layers on two cards is not their free memory but the limit of 80 GiB of weights per card.**
 - The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
-  60 layers is refused, which no layout has room for anyway.
+  60 layers is refused, which no layout has room for anyway. That is so for the vendor's `config.json`; the lists in it that clamp
+  layers could also be set otherwise.
 - `EXL3_PREFILL` and `EXL3_DECODE` choose the arithmetic of a FITQ package and are refused here.
 
 ## Memory

@@ -2,13 +2,13 @@
 //! cards run the shared FP8 expert owners on BF16 rows, which are the step's own; the Sparks get the FP8 rows.
 use super::{Fp8Bank, SparkAdmission};
 use crate::shared::{
-    experts::{fp8::Fp8Layer, rtx::{fp8moe::Fp8MoeTp2, whole::Whole, RtxExpertLayer}},
+    experts::{fp8::Fp8Layer, rtx::{fp8moe::Fp8MoeTp2, whole::Whole, RtxExpertLayer}, weight_layout},
     memory::device::Device,
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
 use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, GEOMETRY}, Ling33Config};
-use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView};
+use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView, serving_capacity::fp8_expert_regions};
 use cuteafd_transport::worker_selection::ModelAdmission;
 use std::path::PathBuf;
 
@@ -42,7 +42,9 @@ pub fn check(cfg: &Ling33Config, bank: &Fp8Bank, layers: &[usize], devices: &[i3
             (plan.arena.bytes(), [plan.scratch_bytes, plan.output_bytes])
         } else {
             let plan = Fp8MoeTp2::plan(&bank.tensors, &package, layers, rank, bank.rows)?;
-            (plan.resident_layer_bytes * layers.len(), [plan.scratch_bytes, plan.output_bytes])
+            // The arena as it is laid out, not a sum of layers: it pads every plane.
+            let regions = fp8_expert_regions(&bank.tensors.for_coordinator(), layers, bank.cards, rank, plan.slicing)?;
+            (weight_layout::layout(device, "fp8", regions)?.bytes(), [plan.scratch_bytes, plan.output_bytes])
         };
         ensure!(workspace.map(|bytes| bytes as u64) == planned,
             "card {rank} binds a workspace of {workspace:?} bytes, and the plan counted {planned:?}");
