@@ -8,7 +8,7 @@ use crate::shared::{
 use cuteafd_loader_glm5_flash::{
     families::glm5_flash::{GlmNextAttention, GlmNextConfig, core::CoreInventory},
     placement::families::glm5_flash::embedding_home,
-    plan::families::glm5_flash::fitq2::{EMBEDDING, InstalledExperts, Routing, needs_rtx},
+    plan::families::glm5_flash::fitq2::{EMBEDDING, InstalledExperts, Placed, Routing, needs_rtx, place_experts},
 };
 use cuteafd_loader_placement::{placement::{LayerMode, Placement}, plan::fitq_decode};
 use std::collections::HashMap;
@@ -157,8 +157,9 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let needs_rtx = needs_rtx(&input);
     let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, world, needs_rtx)?;
     let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
-    let policy = routing.selection(args.fitq_prefill, args.fitq_decode.opt_in())?;
     let decode = args.fitq_decode.opt_in();
+    let Placed { split, programs: policy, routing } =
+        place_experts(view, &input, routing, spark_packages.as_deref(), args.fitq_prefill, decode)?;
     let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(
         cuteafd_loader_glm5_flash::FAMILIES,
         view,
@@ -214,6 +215,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             &devices,
             needs_rtx.then_some(package.as_path()),
             bank,
+            split,
             policy,
             process,
             needs_rtx,

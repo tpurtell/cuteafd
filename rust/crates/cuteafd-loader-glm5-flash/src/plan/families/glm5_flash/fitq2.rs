@@ -16,7 +16,7 @@ use cuteafd_loader_placement::{
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
     plan::fitq_decode::{self, NoInt8, RoutedPrograms},
-    plan::fitq_prefill::{Policy, Request},
+    plan::fitq_prefill::{self, Policy, Request},
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_loader_plan::plan::{fitq2::{ExecutablePlan, Fitq2PlanContext}, fitq_bank};
@@ -131,6 +131,7 @@ pub fn expert_contract(view: &CheckpointView) -> Result<cuteafd_loader_plan::pla
 }
 
 /// What the installed packages of the experts run, for both homes of a launch. A home that takes no part has `None`.
+#[derive(Clone)]
 pub struct Routing {
     pub block: cuteafd_loader_io::formats::fitq2::A8Block,
     pub programs: Fitq2RoutedPrograms,
@@ -189,10 +190,6 @@ impl InstalledExperts {
         };
         Ok(Self { rtx, sparks: packages, routing })
     }
-
-    pub fn spark_dirs(&self) -> Option<Vec<&Path>> {
-        self.sparks.as_ref().map(|dirs| dirs.iter().map(PathBuf::as_path).collect())
-    }
 }
 
 /// Whether the cards may hold expert layers, so that their package has to be installed.
@@ -209,11 +206,14 @@ pub enum Split {
 }
 
 /// Decided before the solver: it fills the KV pool first and gives the Sparks layers that the cards could hold, and with
-/// several prefill waves it has no candidate without Spark layers. `refusal` is [`spark_decode_refusal`]'s.
+/// several prefill waves it has no candidate without Spark layers. `sparks` are the Sparks' installed packages, one per
+/// rank. Without them each Spark checks its own programs when it loads.
 pub fn split_experts(view: &CheckpointView, input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
-    refusal: Option<&str>) -> Result<Split> {
+    sparks: Option<&[&Path]>, programs: RoutedPrograms) -> Result<Split> {
     use cuteafd_loader_placement::placement::Onboard;
-    let layers = input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count();
+    let refusal = sparks.map(|dirs| spark_decode_refusal(view, dirs, programs.for_sparks())).transpose()?.flatten();
+    let refusal = refusal.as_deref();
+    let layers = expert_layers(input);
     if let Onboard::Layers(count) = input.onboard {
         check_spark_decode_layers(view, refusal, layers.saturating_sub(count))?;
     }
@@ -222,6 +222,45 @@ pub fn split_experts(view: &CheckpointView, input: &crate::placement::families::
         None if input.onboard == Onboard::Layers(layers) => Split::Cards(None),
         None => Split::Shared,
     })
+}
+
+fn expert_layers(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> usize {
+    input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count()
+}
+
+/// Where the experts may go, and what runs them there.
+pub struct Placed {
+    pub split: Split,
+    pub programs: RoutedPrograms,
+    pub routing: Routing,
+}
+
+/// The one decision of plan and start. What the Sparks lack counts only if they take part: with all layers on the cards,
+/// the cards' package alone decides. A launch that leaves the split open puts them there if the Sparks can't run what is
+/// asked for by name.
+pub fn place_experts(view: &CheckpointView, input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    routing: Routing, sparks: Option<&[&Path]>, prefill: Request, decode: fitq_decode::Decode) -> Result<Placed> {
+    use cuteafd_loader_placement::placement::Onboard;
+    let cards = Routing { spark_a8: None, ..routing.clone() };
+    let split = if input.spark_ranks == 0 || input.onboard == Onboard::Layers(expert_layers(input)) {
+        Split::Cards(None)
+    } else {
+        match routing.selection(prefill, decode) {
+            Ok(programs) => match split_experts(view, input, sparks, programs)? {
+                Split::Shared => return Ok(Placed { split: Split::Shared, programs, routing }),
+                cards => cards,
+            },
+            Err(why) => {
+                // What the cards themselves lack is no reason to put more layers there.
+                if cards.rtx_a8.is_some() { cards.selection(prefill, decode)?; }
+                let why = format!("the installed package of the Sparks can't prefill as {}={prefill} asks: {why:#}", fitq_prefill::KEY);
+                ensure!(input.onboard == Onboard::Auto, "expert layers are on Sparks, but {why}. Put every layer on the \
+                    cards with RTX_EXPERT_LAYERS=all, or prefill the experts at 16 bits");
+                Split::Cards(Some(format!("every expert layer has to go on the cards, because {why}")))
+            }
+        }
+    };
+    Ok(Placed { split, programs: cards.selection(prefill, decode)?, routing: cards })
 }
 
 /// What every Spark executes for this launch.
@@ -310,22 +349,20 @@ pub(crate) fn admit(
     validate_geometry(input.cfg)?;
     ensure!(input.gpus.len() == 2 && options.head_split, "GLM Flash FITQ admission requires two RTX ranks");
     let needs_rtx = needs_rtx(&input);
-    let installed = InstalledExperts::find(view, installed_programs(options), input.spark_ranks, needs_rtx)?;
-    let policy = installed.routing.selection(options.fitq_prefill, options.fitq_decode.opt_in())?;
-    if input.spark_ranks == 0 {
-        let rtx = rtx(view, &input, &installed.rtx, policy, true)?;
-        return Ok(admit_rtx(view, input, sms, rtx, process)?.0);
-    }
-    let programs = policy.for_sparks();
-    let refusal = installed.spark_dirs().map(|dirs| spark_decode_refusal(view, &dirs, programs)).transpose()?.flatten();
-    if let Split::Cards(why) = split_experts(view, &input, refusal.as_deref())? {
+    let InstalledExperts { rtx: package, sparks, routing } =
+        InstalledExperts::find(view, installed_programs(options), input.spark_ranks, needs_rtx)?;
+    let sparks: Option<Vec<_>> = sparks.as_ref().map(|dirs| dirs.iter().map(PathBuf::as_path).collect());
+    let Placed { split, programs: policy, routing } = place_experts(view, &input, routing, sparks.as_deref(),
+        options.fitq_prefill, options.fitq_decode.opt_in())?;
+    if let Split::Cards(why) = split {
         input.spark_ranks = 0;
-        let rtx = rtx(view, &input, &installed.rtx, policy, true)?;
+        let rtx = rtx(view, &input, &package, policy, true)?;
         let admitted = admit_rtx(view, input, sms, rtx, process);
         return Ok(match why { Some(why) => admitted.context(why)?, None => admitted? }.0);
     }
-    let rtx = rtx(view, &input, &installed.rtx, policy, needs_rtx)?;
-    let workspace = spark_workspace(installed.routing.programs, input.spark_ranks, &spark_executions(&input, programs)?, programs)?;
+    let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
+    let programs = policy.for_sparks();
+    let workspace = spark_workspace(routing.programs, input.spark_ranks, &spark_executions(&input, programs)?, programs)?;
     plan_workers(view, input, sms, rtx, process, |link| Ok(vec![workspace; link.ranks]))
 }
 

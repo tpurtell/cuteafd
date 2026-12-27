@@ -1469,7 +1469,7 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
                 let programs = routed_programs(&view)?.unwrap();
                 let (_, _, remote) = solve_split(
                     &view, input.clone(), 188, &[devices[0].id, devices[1].id],
-                    (local > 0).then_some(package.path()), SparkBank::Remote,
+                    (local > 0).then_some(package.path()), SparkBank::Remote, Split::Shared,
                     programs.rtx(Policy::Exact, Policy::Exact),
                     ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
                         .with_spark_capacities(vec![96 << 30; 2]), local > 0,
@@ -1659,7 +1659,9 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(vec![96 << 30; world]);
             let local = onboard != Onboard::Layers(0);
             let policy = routed_programs(&view)?.context("no experts")?.rtx(prefill, decode);
-            solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, policy, process, local)
+            let sparks = match bank { SparkBank::Installed(packages) => Some(packages), SparkBank::Remote => None };
+            let split = split_experts(&view, &input, sparks, policy)?;
+            solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, split, policy, process, local)
                 .map(|(admitted, _, workers)| (admitted.working, workers))
         };
         let admit = |onboard, bank: SparkBank<'_>, prefill, decode| admit_on(inventory::PRO_TOTAL_BYTES, 1, onboard, bank, prefill, decode);
@@ -2227,17 +2229,18 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         items.sort();
         items
     };
-    // The plan's layers on the cards, its prefill waves, and what it charges each Spark, checked against the start's.
-    let start = |world: usize, setting: &str, drafter: Option<bool>| -> Result<(usize, u64, usize)> {
-        let at = format!("{world} Sparks, RTX_EXPERT_LAYERS={setting}, drafter {drafter:?}");
+    let launch = |world: usize, setting: &str, drafter: Option<bool>, prefill: &str| {
         let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--rtx-expert-layers", setting,
-            "--exl3-prefill", "exact", "--peers", &vec!["127.0.0.1:1"; world].join(",")]);
+            "--exl3-prefill", prefill, "--peers", &vec!["127.0.0.1:1"; world].join(",")]);
         args.native_lib = kit.kit.path().join("libcuteafd_native.so");
         args.manifest = kit.manifest();
         args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
         args.draft = drafter.map(|_| kit.draft.path().to_owned());
         args.tp2_dflash = drafter == Some(true);
-        let report = kit.input.plan(&PlanOptions {
+        args
+    };
+    let plan = |args: &super::super::EngineArgs, world: usize, drafter: Option<bool>| {
+        kit.input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(world), draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
             layout: Some(LayoutOptions {
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true,
@@ -2247,7 +2250,28 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
                 decode_rows: 64, onboard: args.rtx_expert_layers, fitq_prefill: args.fitq_prefill, ..Default::default()
             }),
             ..Default::default()
-        })?;
+        })
+    };
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let started = |args: &mut super::super::EngineArgs, world: usize, drafter, onboard, (waves, rows): (u64, u64)| {
+        let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        args.prefill_rows = rows.try_into()?;
+        (input.spark_ranks, input.prefill_lanes, input.prefill_rows, input.onboard) = (world, waves, rows, onboard);
+        input.decode_rows = args.program_decode_rows() as u64;
+        (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
+        (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
+        let (input, process) = with_drafter(args, input, kit.draft.path(), drafter)?;
+        let process = process.with_spark_capacities(vec![capacity; world]);
+        let (admitted, pending) = runtime::prepare_tp2(args, view, input, 188, process)?;
+        let prefill = pending.reported_prefill(args, !admitted.working.rtx_layers.is_empty())?.0;
+        Ok::<_, anyhow::Error>((admitted, pending.workers.is_some(), prefill))
+    };
+    // The plan's layers on the cards, its prefill waves, and what it charges each Spark, checked against the start's.
+    let start = |world: usize, setting: &str, drafter: Option<bool>| -> Result<(usize, u64, usize)> {
+        let at = format!("{world} Sparks, RTX_EXPERT_LAYERS={setting}, drafter {drafter:?}");
+        let mut args = launch(world, setting, drafter, "exact");
+        let report = plan(&args, world, drafter)?;
         assert!(report.placement_supported && report.solver_placement.is_some(), "{at}: {:?}", report.hints);
         let (waves, rows) = (report.prefill_waves.context("no waves")?, report.prefill_unit_rows.context("no rows")?);
         let cards = report.onboard_layers.context("no split")?;
@@ -2260,18 +2284,9 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         assert!(report.spark_rank_share < 1.1, "{at}: a Spark holds {} of the experts", report.spark_rank_share);
         assert!(report.unqualified_work_warnings[0].cell.starts_with(&format!("2xRTX+{sparks}xSpark/")), "{at}");
 
-        let cfg = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
-        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-        args.prefill_rows = rows.try_into()?;
         // The plan's own choice of a split starts as that number of layers.
-        (input.spark_ranks, input.prefill_lanes, input.prefill_rows, input.onboard) = (world, waves, rows, Onboard::Layers(cards));
-        input.decode_rows = args.program_decode_rows() as u64;
-        (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
-        (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
-        let (input, process) = with_drafter(&args, input, kit.draft.path(), drafter)?;
-        let process = process.with_spark_capacities(vec![capacity; world]);
-        let (admitted, pending) = runtime::prepare_tp2(&args, view, input, 188, process).with_context(|| at.clone())?;
-        assert_eq!((admitted.working.rtx_layers.len(), pending.workers.is_some()), (cards, sparks > 0), "{at}");
+        let (admitted, workers, _) = started(&mut args, world, drafter, Onboard::Layers(cards), (waves, rows)).with_context(|| at.clone())?;
+        assert_eq!((admitted.working.rtx_layers.len(), workers), (cards, sparks > 0), "{at}");
         for (rank, planned) in planned.into_iter().enumerate() {
             let started = admitted.solved.items(p::Location { device: p::Device::Spark(rank as u8), domain: p::Domain::Managed })?;
             assert_eq!(planned, charges(&started), "{at}, Spark {rank}");
@@ -2295,6 +2310,31 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         }
         for (setting, remote) in ["0", "1", "all", "auto"].iter().zip(&remote) {
             assert_eq!(both(world, setting)?, *remote, "{world} Sparks, RTX_EXPERT_LAYERS={setting}, with the Sparks' programs");
+        }
+        // Sparks without INT8 prefill programs refuse a launch that asks for them only if they take part. Without them the
+        // cards' package alone decides.
+        for rank in &ranks {
+            for entry in std::fs::read_dir(rank)? {
+                let programs = entry?.path();
+                if programs.to_string_lossy().ends_with("-a8") { std::fs::remove_dir_all(programs)?; }
+            }
+        }
+        const INT8: &str = "core:exact,rtx:int8";
+        for (setting, onboard) in [("auto", Onboard::Auto), ("all", Onboard::Layers(4))] {
+            let mut args = launch(world, setting, None, INT8);
+            let report = plan(&args, world, None)?;
+            assert!(report.placement_supported && report.onboard_layers == Some(4), "{world} Sparks, {setting}: {:?}", report.hints);
+            let (admitted, workers, prefill) = started(&mut args, world, None, onboard, (1, 256))?;
+            assert_eq!((admitted.working.rtx_layers.len(), workers, prefill.as_str()), (4, false, INT8), "{world} Sparks, {setting}");
+        }
+        for layers in [0, 1] {
+            let mut args = launch(world, &layers.to_string(), None, INT8);
+            let hints = format!("{:?}", plan(&args, world, None)?.hints);
+            let error = started(&mut args, world, None, Onboard::Layers(layers), (1, 256)).err().context("started")?;
+            for refusal in [hints, format!("{error:#}")] {
+                for part in ["expert layers are on Sparks", "the installed package of the Sparks can't prefill as EXL3_PREFILL=",
+                    "RTX_EXPERT_LAYERS=all"] { assert!(refusal.contains(part), "{refusal:?} lacks {part:?}"); }
+            }
         }
         std::fs::remove_dir_all(ranks[world - 1].join("m16-a8-decode"))?;
         assert_eq!(both(world, "auto")?, (4, 1, 0), "{world} Sparks without one program");

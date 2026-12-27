@@ -20,7 +20,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, Split, layer_leaf, routed_programs, spark_decode_refusal, spark_executions, spark_workspace, split_experts,
+    DenseRank, HEAD, Split, layer_leaf, routed_programs, spark_executions, spark_workspace, split_experts,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -142,6 +142,7 @@ pub fn admit_split<'a>(
     let policy = policy.into();
     validate_geometry(&input)?;
     let count = pinned_prefix(&input)?;
+    let split = split_experts(view, &input, Some(spark_packages), policy)?;
     let (target, plans, worker) = solve_split(
         view,
         input,
@@ -149,6 +150,7 @@ pub fn admit_split<'a>(
         devices,
         rtx_package,
         SparkBank::Installed(spark_packages),
+        split,
         policy,
         process,
         count > 0,
@@ -183,6 +185,7 @@ pub fn admit_auto<'a>(
             && input.spark_ranks > 0,
         "automatic FITQ split requires Auto and Spark ranks"
     );
+    let split = split_experts(view, &input, Some(spark_packages), policy)?;
     solve_split(
         view,
         input,
@@ -190,6 +193,7 @@ pub fn admit_auto<'a>(
         devices,
         Some(rtx_package),
         SparkBank::Installed(spark_packages),
+        split,
         policy,
         process,
         true,
@@ -210,6 +214,7 @@ fn solve_split<'a>(
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
     bank: SparkBank<'_>,
+    split: Split,
     policy: RoutedPrograms,
     process: ProcessOwners,
     needs_rtx: bool,
@@ -225,11 +230,7 @@ fn solve_split<'a>(
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
     }
     let programs = policy.for_sparks();
-    let refusal = match bank {
-        SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
-        SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
-    };
-    if let Split::Cards(why) = split_experts(view, &input, refusal.as_deref())? {
+    if let Split::Cards(why) = split {
         input.spark_ranks = 0;
         let admitted = admit_local(view, input, sms, devices, rtx_package.context("missing RTX package")?, policy, process);
         let (admitted, plans) = match why {
