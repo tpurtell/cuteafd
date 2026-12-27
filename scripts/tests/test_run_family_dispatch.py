@@ -5025,11 +5025,11 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
 
     on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
           if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
-    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2"}
+    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2", "qwen4"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
-                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
-    # Dense Qwen asks for one more point, which includes this one.
-    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "auto", "1"]
+                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on - {"qwen4"}), "qwen4_moe"], capture_output=True, text=True, check=True)
+    # Dense Qwen asks for one more point, which includes this one. Of the two in qwen4's server only the MoE has it.
+    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "auto", "1", "auto"]
     more = {path.parent.name: found[1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
             if (found := re.search(r"fn boundaries_by_default\(&self\) -> usize \{ (\d+) \}", path.read_text()))}
     assert more == {"glm54": "1"}, "GLM-5.4's server adds one message boundary by itself"
@@ -5054,10 +5054,20 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
 
 
 @pytest.mark.parametrize("launch", [
-    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
         QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + extra, physical_gpus=(0,)), id="qwen4_moe"),
+])
+def test_the_shared_start_snapshot_is_on_unless_turned_off(tmp_path: Path, launch) -> None:
+    """#1389: unset leaves it to the server, whose default is on."""
+    for name, key, passed in (("unset", "", None), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0")):
+        result = launch(tmp_path / name, key)
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
+@pytest.mark.parametrize("launch", [
+    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
         "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
@@ -6072,7 +6082,7 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
     assert _kv_flag(plan, "--gqa-kv-cache") == setting
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
-    assert _kv_flag(serve, "--prefix-point-boundaries") == ("0" if family == "qwen4_moe" else "1")
+    assert _kv_flag(serve, "--prefix-point-boundaries") == (None if family == "qwen4_moe" else "1")
 
 
 def test_qwen_chat_boundary_can_be_disabled(tmp_path):

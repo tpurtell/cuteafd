@@ -43,6 +43,12 @@ and individual E4M3 FP8 routed expert projections with FP32 128×128 block scale
   depends on the row count ([FITQ INT8 prefill](../options.md#fitq-int8-prefill)). `PREFILL_ROWS`
   moves the splits, so fidelity and A/B cards that are compared must use the
   same value.
+- The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+  more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with
+  FITQ2-K3 on 1 RTX, DFlash2 and FP8 KV, prompts of about 11,500 tokens with 9,300 in front of the first user message:
+  a second conversation started in 21% of the cold time (0.11 instead of 0.53 s), with the same results as a cold run.
+  The first one with a new beginning took 1.6% (8 ms) longer; both are medians of 5 pairs. The other checkpoints, two
+  RTX, Sparks and prompts with images take the same path but have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns it off.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
   `fp8`), forwarded as `--gqa-kv-cache`. Every layout admits with its own native
   record programs and record bytes. Opt-in BMS (`i4m`, `i8:i4m`, and rotated
