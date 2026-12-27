@@ -182,6 +182,31 @@ class StopSafetyContractTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(lines, [])
 
+    def test_local_snapshot_name_does_not_block_scoped_stop(self):
+        cfg = self.root / "local.config"
+        cfg.write_text(
+            "MODEL_ID=local/flash\nMODEL_REVISION=bringup-standin\n"
+            "INSTANCE=own\nEXPERT_PORT=19555\n"
+            "SPARK_COUNT=1\nSPARK_0_HOST=ostrich\nSPARK_0_LANE_A=10.55.0.1\n"
+        )
+        self.seed_containers("cuteafd-coordinator-own", "cuteafd-coordinator-other")
+        res, ssh_lines, _ = self.run_stop("--config", str(cfg))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.live_containers(), {"cuteafd-coordinator-other": "running"})
+        self.assertEqual(set(self.hosts(ssh_lines)), {"ostrich"})
+        self.assertTrue(any("cuteafd-spark-expert-ostrich-19555" in line for line in ssh_lines))
+
+        # The release loader still validates explicit pins outside stop mode.
+        env = minimal_env()
+        env.update(HF_HOME=str(self.root / "hf"), CUTEAFD_NAMESPACE_ROOT=str(self.root / "namespace"))
+        launch = subprocess.run(
+            ["bash", "-euc", 'source scripts/lib/release-common.sh; release_load_config "$1" dry-run',
+             "test", str(cfg)],
+            cwd=ROOT, env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(launch.returncode, 2, launch.stderr)
+        self.assertIn("MODEL_REVISION must be empty or a 40..64 lowercase hex revision", launch.stderr)
+
     def test_default_stop_preserves_unmatched_containers_wip_containers_and_other_ports(self):
         unmatched = (
             "cuteafd-coordinator",

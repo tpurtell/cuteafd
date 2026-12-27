@@ -2098,8 +2098,12 @@ release_load_config() {
   [[ "$ADDR" == *:* ]] || release_die "ADDR must be HOST:PORT"
   [[ -n "$MODEL_ID" && "$MODEL_ID" == */* && "$MODEL_ID" != *[[:space:]]* ]] ||
     release_die "MODEL_ID must be a Hugging Face repository ID"
-  [[ -z "$MODEL_REVISION" || "$MODEL_REVISION" =~ ^[0-9a-f]{40,64}$ ]] ||
-    release_die "MODEL_REVISION must be empty or a 40..64 lowercase hex revision"
+  # The generic family launcher can serve a named local snapshot. Stop never
+  # opens the checkpoint, so its revision cannot affect cleanup scope.
+  if [[ "$mode" != stop ]]; then
+    [[ -z "$MODEL_REVISION" || "$MODEL_REVISION" =~ ^[0-9a-f]{40,64}$ ]] ||
+      release_die "MODEL_REVISION must be empty or a 40..64 lowercase hex revision"
+  fi
 
   release_validate_tp2_options
   if [[ "$mode" != stop ]]; then
