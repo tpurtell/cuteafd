@@ -2364,7 +2364,7 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
 }
 
 /// #1437: a pushed package goes to both cards and the Sparks as one group. The plan and the start charge the same for it,
-/// only the load differs from a mounted start, and until push with Sparks is opened both refuse it for that.
+/// only the load differs from a mounted start.
 #[test]
 fn glmf_fitq2_cards_and_sparks_receive_in_one_push_group() -> Result<()> {
     use cuteafd_loader_placement::placement::Onboard;
@@ -2429,7 +2429,7 @@ fn glmf_fitq2_cards_and_sparks_receive_in_one_push_group() -> Result<()> {
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true, glmf_drafter_disabled: true,
                 spark_bytes: capacity, workspace_manifest: Some(kit.manifest()), decode_rows: 64, onboard: "0".parse().ok(),
                 fitq_prefill: "exact".parse().unwrap(), ..Default::default() }), ..Default::default() })?;
-        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("push loading")), "{:?}", report.hints);
+        assert!(report.hints.is_empty(), "{world} Sparks: {:?}", report.hints);
     }
     Ok(())
 }

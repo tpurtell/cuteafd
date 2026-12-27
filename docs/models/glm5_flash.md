@@ -98,8 +98,8 @@ a BF16 matrix on the card. The bundled MTP drafter does not run with such a head
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`, `1`, `2`, `4` or `8`. Without Sparks, a package in SparkNest is
-pushed to the cards and any other is mounted; with Sparks, only a mounted copy loads so far.
+For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`, `1`, `2`, `4` or `8`. A package in SparkNest is
+pushed to the cards and Sparks, any other is mounted.
 The target requires GPU embeddings and decode graphs, and its vision tower runs on a card.
 The Sparks take routed expert layers (`RTX_EXPERT_LAYERS`). `auto` keeps all 42 layers of the 4 bpw package on the
 cards and leaves the Sparks idle, because the KV pool there is already above 2,097,152 tokens; one prefill wave runs then.

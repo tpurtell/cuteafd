@@ -3008,10 +3008,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
             "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, &view)?;
-        use crate::shared::experts::rtx::push::PushPolicy;
-        ensure!(args.peers.is_none() || PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
-            "GLM Flash FITQ has no push loading with Sparks yet, and this namespace requires it: load the package from a \
-             mounted copy, or start without Sparks");
     }
     let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
