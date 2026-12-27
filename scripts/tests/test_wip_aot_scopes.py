@@ -1742,7 +1742,7 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
 
-def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path) -> None:
+def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_ling33_manifest", SCRIPT)
     base_names = [
         "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
@@ -1790,6 +1790,42 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     path.write_text(json.dumps(manifest), encoding="utf-8")
     wip.check_programs("ling33", path)
 
+    # A build whose scope has the official FP8 checkpoint seals only with each of its dense programs, and the
+    # release check wants the same ones. A build with FITQ alone needs none of them.
+    release = _load_module("ling33_fp8_inventory", ROOT / "scripts/build/release-scope.py")
+    monkeypatch.setattr(release, "check_package", lambda *_, **__: None)  # the expert packages have their own check
+    names = [f"native_attention_n{n}_k{k}_{stage}" for n, k, out in (
+        (1536, 4096, ""), (576, 4096, ""), (12288, 1536, ""), (4096, 8192, ""), (8192, 4096, ""), (10240, 4096, ""),
+        (4096, 10240, ""), (1280, 4096, ""), (4096, 1280, ""), (4096, 4096, ""), (4096, 4096, "_f32"),
+        (5120, 4096, ""), (4096, 5120, "_f32"), (640, 4096, ""), (4096, 640, "_f32"),
+    ) for stage in (f"m64{out}", f"m64{out}_live", f"m128{out}", f"m128{out}_live", f"m4096{out}_static")]
+    fitq = "ling33_unclamped:k4fq2-fitq;ling33_post10:k4fq2-fitq"
+    mixed = f"{fitq};ling33:fp8;ling33_post10:fp8"
+
+    def both_checks(present, scope):
+        path.write_text(json.dumps({"programs": [*programs, *({"family": "native_attention", "name": n} for n in present)]}))
+        share = tmp_path / "root/share"
+        share.mkdir(parents=True, exist_ok=True)
+        (share / "PROGRAMS.json").write_bytes(path.read_bytes())
+        experts = [item for item in scope.split(";") if item.endswith(":fp8")]
+        entry = dict(name="official", family="ling33", programs=["ling33", *(["native_attention"] if experts else [])],
+                     experts=experts, spark_experts=[], spark_count=0, context_split=False, audio=False, dual=True)
+        with monkeypatch.context() as patch:
+            patch.setenv("CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES", scope)
+            yield lambda: wip.check_programs("ling33", path)
+            yield lambda: release.check_inventory(tmp_path / "root", "coordinator", [entry], symbols=set())
+
+    assert len(names) == 75
+    for check in both_checks(names, mixed):
+        check()
+    for check in both_checks((), fitq):
+        check()
+    for missing in ("_n576_k4096_", "_n576_k4096_m4096_static", "_n4096_k5120_m128_f32_live"):
+        for check in both_checks([n for n in names if missing not in n], mixed):
+            with pytest.raises(ValueError, match=f"FP8 programs .*{missing}"):
+                check()
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
     # Sealing via check_programs refuses builds missing m128 KDA/CSA/Sparse-MLA programs (#4984).
     for missing in (
         "ling33_kda_core_m128_live",
@@ -1834,6 +1870,8 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
 
 @pytest.mark.parametrize('arch,count', [(120, 0), (121, 4), (121, 6), (121, 8)])
 def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
+    finalize = (ROOT / "wip.sh").read_text().split("/wip/source/scripts/build/finalize-wip-slot.sh")[0].rsplit("docker exec", 1)[1]
+    assert '-e "CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=$wip_coordinator_expert_families"' in finalize
     wip = _load_module("ling33_fp8_scopes", SCRIPT)
     pkg = _load_module("ling33_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
     monkeypatch.setenv("HF_HOME", str(tmp_path))
