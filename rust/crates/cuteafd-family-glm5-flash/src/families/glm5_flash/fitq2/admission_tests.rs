@@ -30,15 +30,20 @@ fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result
 }
 
 fn generate_target(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>) -> Result<()> {
-    let mut linears = vec![FixtureLinearSpec {
+    generate_target_with_head(dir, routed, full, Some(("fq6", [8192, 4096])))
+}
+
+fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>, head: Option<(&str, [usize; 2])>)
+    -> Result<()> {
+    let mut linears: Vec<_> = head.map(|(code, shape)| FixtureLinearSpec {
         record_name: "lm_head.weight".into(),
         layer: -1,
         role: "proj".into(),
-        shape: [8192, 4096],
-        code: "fq6".into(),
-        sign_in: "hidden".into(),
+        shape,
+        code: code.into(),
+        sign_in: if shape[1] == 4096 { "hidden" } else { "intermediate" }.into(),
         shard: 0,
-    }];
+    }).into_iter().collect();
     for &(layer, codes) in routed {
         for expert in 0..288 {
             let code = codes[expert % codes.len()];
@@ -1716,30 +1721,13 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     let devices = [0, 1].map(|id| Device { library: &library, id });
     for device in devices { fixture.configure_memory(&library, device.id, 32 << 30)?; }
     let dir = tempfile::tempdir_in(fixture.directory())?;
-    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact",
-        "--exl3-decode", "exact"]);
-    args.native_lib = dir.path().join("native.so");
-    args.snapshot = dir.path().to_owned();
-    args.prefill_rows = 128;
-    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
-    checkpoint(dir.path())?;
-    let cfg = GlmNextConfig::from_hf(&CheckpointView::select(dir.path(), CoreView::Original)?.config()?)?
-        .with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
-    generate_target(dir.path(), &[(43, &["fq2", "fq3"]), (44, &["fq2", "fq3"])], Some(&cfg))?;
+    let (mut args, cfg) = tp2_launch(dir.path(), dir.path().join("native.so"))?;
+    generate_target(dir.path(), &TP2_ROUTED, Some(&cfg))?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let package = aot_layout_directory_for(&args.native_lib, &FITQ_FQ_TIERS, Exl3Codebook::FitqF32, "rtx-tp2");
     write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", false)?;
     let _modules = cpu_modules(&package, 128, 4)?;
-    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-    input.spark_ranks = 0;
-    input.prefill_lanes = 1;
-    input.prefill_rows = 128;
-    input.decode_rows = 128;
-    input.speculation = false;
-    input.drafter_bytes = 0;
-    input.drafter_weights.0 = 0;
-    input.expert_workspace = 0;
-    input.tp2_workspace = [0; 2];
+    let input = tp2_input(&cfg);
     let draft = tempfile::tempdir()?;
     cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), cfg.vocab_size);
     let mut pools = Vec::new();
@@ -1785,6 +1773,93 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         let (input, process) = with_drafter(&args, input.clone(), draft.path(), planned)?;
         let error = runtime::prepare_tp2(&args, &view, input, 188, process).err().context("started")?;
         assert!(error.to_string().contains("drafter owners differ from the launch"), "{launch:?} {planned:?}: {error}");
+    }
+    Ok(())
+}
+
+const TP2_ROUTED: [(i64, &[&str]); 2] = [(43, &["fq2", "fq3"]), (44, &["fq2", "fq3"])];
+
+/// The settings of a start on two cards for a package that is still to be written to `dir`, and its config.
+fn tp2_launch(dir: &Path, native_lib: std::path::PathBuf) -> Result<(super::super::EngineArgs, GlmNextConfig)> {
+    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact",
+        "--exl3-decode", "exact"]);
+    args.native_lib = native_lib;
+    args.snapshot = dir.to_owned();
+    args.prefill_rows = 128;
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    checkpoint(dir)?;
+    let cfg = GlmNextConfig::from_hf(&CheckpointView::select(dir, CoreView::Original)?.config()?)?
+        .with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+    Ok((args, cfg))
+}
+
+/// The target of [`tp2_launch`] without a drafter.
+fn tp2_input(cfg: &GlmNextConfig) -> GlmfInputs<'_> {
+    let mut input = inputs(cfg, 2, inventory::PRO_TOTAL_BYTES);
+    (input.spark_ranks, input.prefill_lanes, input.prefill_rows, input.decode_rows) = (0, 1, 128, 128);
+    (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
+    (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
+    input
+}
+
+/// Give the head of a sparse package the scale 1 in every row: decoding it refuses 0.
+fn scale_head(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("fitq_manifest.json"))?)?;
+    let part = manifest["tensors"]["lm_head.weight"]["parts"]["s_row"].as_str().context("no scales")?;
+    let shard = std::fs::File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
+    let mut length = [0; 8];
+    shard.read_exact_at(&mut length, 0)?;
+    let mut header = vec![0; u64::from_le_bytes(length) as usize];
+    shard.read_exact_at(&mut header, 8)?;
+    let [from, to]: [u64; 2] = serde_json::from_value(serde_json::from_slice::<serde_json::Value>(&header)?[part]["data_offsets"].take())?;
+    shard.write_all_at(&1f32.to_le_bytes().repeat((to - from) as usize / 4), 8 + header.len() as u64 + from)?;
+    Ok(())
+}
+
+/// The drafter borrows the target's head. A package may store it without output rotation, and the start opens and mounts
+/// it as BF16. A missing head or one of another shape is refused by its name.
+#[test]
+fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
+    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::fitq2::fixture::write_rtx_package};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::{Exl3Codebook, formats::{exl3_storage::FITQ_FQ_TIERS, fitq2::fixture::UNROTATED_HEAD}};
+
+    if receipt_child("glmf_fitq2_drafter_takes_a_head_without_output_rotation")? { return Ok(()); }
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.extent_only(&library)?;
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    for device in devices { fixture.configure_memory(&library, device.id, 32 << 30)?; }
+    let native_lib = fixture.directory().join("liblifetime_fixture.so");
+    let package = aot_layout_directory_for(&native_lib, &FITQ_FQ_TIERS, Exl3Codebook::FitqF32, "rtx-tp2");
+    write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, INPUT_MAJOR, [12, 0], "fp32", false)?;
+    let _modules = cpu_modules(&package, 128, 4)?;
+    let draft = tempfile::tempdir()?;
+    cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), 8192);
+    for (head, refusal) in [(Some((UNROTATED_HEAD, [8192, 4096])), None),
+        (Some((UNROTATED_HEAD, [8192, 2048])), Some("expected the head without output rotation lm_head.weight [8192, 4096]")),
+        (Some(("fq6", [8192, 2048])), Some("lm_head.weight: expected [8192, 4096], found [8192, 2048]")),
+        (None, Some("missing FITQ target head"))] {
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let (mut args, cfg) = tp2_launch(dir.path(), native_lib.clone())?;
+        generate_target_with_head(dir.path(), &TP2_ROUTED, Some(&cfg), head)?;
+        if refusal.is_none() { scale_head(dir.path())?; }
+        (args.draft, args.tp2_dflash) = (Some(draft.path().to_owned()), true);
+        let start = || -> Result<_> {
+            let opened = super::super::open_selected(&args, true)?;
+            let (mut input, process) = with_drafter(&args, tp2_input(&cfg), draft.path(), Some(true))?;
+            input.blas_head = runtime::blas_head(&args, &opened.view);
+            let (admitted, pending) = runtime::prepare_tp2(&args, &opened.view, input, 188, process)?;
+            Ok(matches!(pending.mount(&cfg, &admitted, &devices)?.model.head, super::super::head::GlmfHead::Bf16(_)))
+        };
+        match (start(), refusal) {
+            (Ok(bf16), None) => assert!(bf16, "{head:?}"),
+            (Err(error), Some(refusal)) => assert!(format!("{error:#}").contains(refusal), "{head:?}: {error:#}"),
+            (started, _) => panic!("{head:?}: {started:?}"),
+        }
     }
     Ok(())
 }
