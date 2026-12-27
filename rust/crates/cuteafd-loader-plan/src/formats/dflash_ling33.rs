@@ -390,7 +390,7 @@ mod tests {
             packing.clone(), sources.iter().map(|(n, _, s)| (n.clone(), s.clone())).collect::<Vec<_>>())).collect();
         destinations.sort_by(|a, b| a.0.cmp(&b.0));
         lines.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(destinations.len(), 7 + 3 * 16);
+        assert_eq!(destinations.len(), 7 + 3 * 17);
         for (found, line) in destinations.iter().zip(&lines) { assert_eq!(found, line, "{}", line.0); }
         assert_eq!(destinations.len(), lines.len());
         assert!(layout.weight_destinations().iter().all(|w| w.shard.is_none()));
