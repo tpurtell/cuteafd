@@ -38,7 +38,7 @@ pub fn row_bytes(cfg: &Ling33Config, buf: Buf, gpus: usize) -> Option<usize> {
         Buf::RouterLogits => cfg.experts * 4,
         Buf::PageTable | Buf::PoolTable | Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
             | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
-            | Buf::Weight(_) => return None,
+            | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Weight(_) => return None,
     })
 }
 
@@ -88,7 +88,7 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::Half => "half",
         Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
             | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
-            | Buf::Weight(_) => return None,
+            | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Weight(_) => return None,
     })
 }
 
@@ -105,8 +105,8 @@ pub enum Arena {
 pub const UPLOADED: [Buf; 9] = [Buf::Positions3d, Buf::SeqPositions, Buf::KvSlots, Buf::PoolSlots, Buf::KdaSlots, Buf::SeqFirst,
     Buf::PageTable, Buf::PoolTable, Buf::PoolLengths];
 
-/// The arena of a buffer and its name in there. None for weights, states, records, index keys and scratch, which are found by
-/// layer or program.
+/// The arena of a buffer and its name in there. None for weights, states, records, index keys, open pages and scratch, which are
+/// found by layer or program.
 pub fn place(buf: Buf) -> Option<(Arena, &'static str)> {
     // The exponents lie in the rows of the values.
     let name = field(if buf == Buf::WireScales { Buf::Wire } else { buf })?;

@@ -91,7 +91,7 @@ for no drafter unless `SPECULATOR=dspark` is set, which the server refuses until
 | `SPECULATOR` | `off`, also for `auto`. The server has no drafter yet |
 | `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
-| `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are refused |
+| `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have not yet run on hardware. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
 | `EXL3_PREFILL`, `EXL3_DECODE` | INT8 in the core and the experts. `exact` runs both in 16 bits. `core:exact` in prefill and `core:exact,rtx:int8` in decode run only the core in 16 bits |
 | `PREFIX_PARTIAL` | `off`. A request goes on from a stored one only where a snapshot was taken, because the recurrent states exist only there |
@@ -106,7 +106,8 @@ rejected drafts, and requests that go on from a snapshot. It needs no reference 
 
 With INT8 prefill, a prompt that is cut into other units, or packed with others, gets other logits. The check reports that and doesn't
 fail. The 16-bit programs give the same bits only in units of up to 129 rows, so with `EXL3_PREFILL=exact` the check compares units of
-that size and reports longer ones.
+that size and reports longer ones. With `i4m` and `i4m:i8` it only reports a prompt in two calls, because the last page of a call is
+read before it has its final form.
 
 ## Quality against the original
 

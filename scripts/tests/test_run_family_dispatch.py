@@ -4296,7 +4296,8 @@ def test_ling33_expert_usage_reaches_the_plan_and_the_server(tmp_path, key, flag
     assert all(flag in line.split() for line in (plan, serve))
 
 
-@pytest.mark.parametrize("record,planned", [("fp8", None), ("i4:i8", "i4:i8"), ("i8", None), ("i8", "bf16"), ("fp8", "i8")])
+@pytest.mark.parametrize("record,planned", [("fp8", None), ("i4:i8", "i4:i8"), ("i8", None), ("i8", "bf16"), ("fp8", "i8"),
+                                           ("i4m", "i4m"), ("i4m:i8", "i4m:i8"), ("i4m", "i4"), ("i4m:i8", "i4m")])
 def test_ling33_starts_only_with_the_kv_record_that_the_plan_sized(tmp_path, record, planned):
     settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"}}
     if planned:
@@ -4400,7 +4401,22 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
 
 
-# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+# The programs of BMS pages take no row buckets, so auto is off with them.
+@pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
+def test_ling33_auto_graphs_are_off_with_bms_pages(tmp_path, record):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"},
+                "mla_kv_cache": {"value": record, "provenance": "explicit"}}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE={record}\nDECODE_GRAPHS=auto\n",
+                            deployment_overrides={"resolved_settings": settings})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == ("auto", "off")
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+
+
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format but BMS pages.
 @pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
     ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("", "off", "false", None),
@@ -4434,7 +4450,7 @@ def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, 
     ("ATTENTION_PLACEMENT=context", "context is not implemented"),
     ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers", "ATTENTION_PLACEMENT=layers requires two RTX"),
     ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
-    ("MLA_KV_CACHE=i4m", "is not a ling33 KV cache format"),
+    ("MLA_KV_CACHE=i4mr", "is not a ling33 KV cache format"),
     ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
     ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
     ("DECODE_LANES=2", "Ling supports one decode lane"),

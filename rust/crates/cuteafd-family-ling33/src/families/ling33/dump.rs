@@ -18,7 +18,7 @@ use super::{
     scheduler::{Backend, RequestProcessor, RowPositions},
     startup::{with_runtime, Planned, Runtime},
 };
-use crate::shared::{memory::device::Stream, memory_report::ready::hash_file, prefix::view, qwen::scheduler::Backend as _, token_io::DeviceLogits};
+use crate::shared::{memory::device::Stream, memory_report::ready::hash_file, prefix::view, qwen::scheduler::{score_appended, Backend as _}, token_io::DeviceLogits};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{MediaPoll, MediaWaiter, RequestMedia}, prefix::RefPagePool};
@@ -206,7 +206,8 @@ fn record(backend: &Served<'_>, recording: &RefCell<Recording>, tokens: &[u32], 
         backend.prefill_device(&mut request, before, 0, &pool)?;
         for token in last.chunks(1) {
             start(0, 1)?;
-            keep(backend.score_device(&mut [(&mut request, token)], &pool)?.context("a step without logits")?)?;
+            // With BMS records the row that completes a page is followed by its seal, as in a served request.
+            keep(score_appended(backend, &mut request, token, &pool)?.context("a step without logits")?)?;
         }
     } else {
         start(1, rows)?;

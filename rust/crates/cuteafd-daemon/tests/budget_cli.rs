@@ -707,7 +707,7 @@ fn installed_example_programs_plan_glm54() {
 /// Ling-3.3-flash in both packages on layouts that hold them and on some that don't, and in every KV record with decode
 /// graphs, with the programs of a real build.
 fn assert_ling33_plans(programs: &std::path::Path) {
-    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I4m, I4mRopeI8, I8, I8RopeI8};
     use cuteafd_loader::plan::testing::{ling33_dense_code_4bpw, ling33_expert_code_4bpw, ling33_full_dense_ladder_code,
         write_ling33_planner_inputs};
     use cuteafd_loader_plan::plan::{layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, PlanOptions};
@@ -717,7 +717,9 @@ fn assert_ling33_plans(programs: &std::path::Path) {
     write_ling33_planner_inputs(large.path(), ling33_dense_code_4bpw, ling33_expert_code_4bpw);
     let cells = [(1, 0, false), (1, 1, true), (2, 0, true), (2, 4, true)].map(|cell| ("2 bits", &small, cell, Fp8, false)).into_iter()
         .chain([(1, 1, false), (1, 2, true), (2, 0, false), (2, 2, true)].map(|cell| ("4 bits", &large, cell, Fp8, false)))
-        .chain([Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, true))).collect::<Vec<_>>();
+        .chain([Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, true)))
+        // BMS pages have no graphs.
+        .chain([I4m, I4mRopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, false))).collect::<Vec<_>>();
     run_bounded_parallel(budget_cli_workers(), &cells, |&(label, dir, (gpus, ranks, fits), kv, graphs)| {
         let layout = format!("{label} GPUs={gpus} Sparks={ranks} {kv} graphs={graphs}");
         let report = cuteafd_loader::plan::open(dir.path()).unwrap().plan(&PlanOptions {

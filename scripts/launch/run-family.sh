@@ -4188,11 +4188,11 @@ decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
 if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
   release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
 fi
-# Ling-3.3's server settles auto itself: on, as every KV format it takes has programs for row buckets.
+# Ling-3.3's server settles auto itself: on, but off with BMS pages, whose programs take no row buckets.
 decode_graphs_flag=""
 if [[ "$family" == ling33 && "$decode_graphs" == auto ]]; then
   decode_graphs_flag=auto
-  decode_graphs=on
+  case "$(get MLA_KV_CACHE)" in i4m*) decode_graphs=off ;; *) decode_graphs=on ;; esac
 fi
 case "$decode_graphs" in
   on|off) ;;

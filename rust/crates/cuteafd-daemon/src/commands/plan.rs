@@ -1229,8 +1229,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
             "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
-            // The same records, and the server's own refusal of BMS pages.
-            "ling33" => kv.mla = crate::families::ling33::options::mla_kv_cache(set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?).map_err(anyhow::Error::msg)?,
+            // The same records, and BMS pages.
+            "ling33" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -1474,7 +1474,8 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if matches!(family, "glm54" | "ling33") && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
     if args.decode_graphs == "auto" {
         anyhow::ensure!(family == "ling33", "DECODE_GRAPHS must be on or off");
-        args.decode_graphs = "on".into(); // As the launcher plans it: the server records graphs where it can.
+        // As the launcher plans it: the server records graphs where it can, and the programs of BMS pages have none.
+        args.decode_graphs = if args.kv.mla.is_bms() { "off" } else { "on" }.into();
     }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
@@ -4134,6 +4135,7 @@ mod tests {
         }
         // Only Ling-3.3's server and launcher take auto.
         assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto")]).unwrap(), "on");
+        for record in ["i4m", "i4m:i8"] { assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto"), ("MLA_KV_CACHE", record)]).unwrap(), "off"); }
         for (family, asked) in [("glm54", "auto"), ("glm5", "auto"), ("ling33", "true")] {
             let error = planned(family, &[("DECODE_GRAPHS", asked)]).unwrap_err().to_string();
             assert_eq!(error, "DECODE_GRAPHS must be on or off", "{family} {asked}");
@@ -4190,13 +4192,12 @@ mod tests {
         assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
         for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
-        // Ling-3.3 sizes what its server takes, and refuses BMS pages in the server's words.
-        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
-        for value in ["i4m", "i4m:i8"] {
-            let refused = format!("{:#}", resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap_err());
-            assert!(refused.ends_with(&crate::families::ling33::options::mla_kv_cache(Mla::parse_with_bms(value).unwrap()).unwrap_err()), "{refused}");
-            assert!(refused.contains(&format!("MLA_KV_CACHE={value} is refused")) && refused.contains("#1399"), "{refused}");
-        }
+        // Ling-3.3 sizes what its launcher offers, which is the same.
+        let offered = launcher.lines().find(|line| line.trim_start().starts_with("ling33) echo")).unwrap().split('\'').nth(1).unwrap()
+            .strip_prefix("MLA_KV_CACHE ").unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
+        for value in offered { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4772,9 +4773,9 @@ mod tests {
     /// Hy4 and Ling-3.3 plans also name their non-FP8 record so the launcher can assert plan == serve.
     #[test]
     fn hy4_and_ling33_plans_name_their_record_unless_it_is_fp8() {
-        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I4m, I4mRopeI8, I8, I8RopeI8};
         for family in ["hy4", "ling33"] {
-            for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
+            for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8, I4m, I4mRopeI8] {
                 let mut request = args(std::path::Path::new("/model"), 0, false);
                 request.kv.mla = record;
                 let named = resolve_settings(&mut request, family, &Default::default()).unwrap()
