@@ -105,8 +105,8 @@ pub const FITQ2_RTX_WORLDS: &[usize] = &[1, 2];
 /// Dense codes with native Qwen4 programs. Each projection still needs its exact bank entry.
 pub const FITQ2_DENSE_CORE_CODES: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
 
-/// The program width key differs from the storage marker for fq6 only.
-pub(crate) const FITQ2_DENSE_WIDTHS: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, 6, 8];
+/// Native FITQ target widths for placement, mounted staging and push. Only fq6 uses a different storage marker.
+pub const FITQ2_DENSE_WIDTHS: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, 6, 8];
 
 /// Decode/verify capacity specializations (strictly A16).
 pub const FITQ2_DECODE_CAPACITIES: &[u32] = &[1, 16, 80, 128];
