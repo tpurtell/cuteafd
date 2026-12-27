@@ -592,6 +592,21 @@ wip_native_key
     return res.stdout.strip()
 
 
+def test_private_top512_native_key_is_specific_to_v41_coordinator():
+    def key(features, role="coordinator", v41="ON"):
+        return _eval_wip_native_key(ROOT, role, {
+            "CUTEAFD_WIP_V41_AOT": v41,
+            "CUTEAFD_WIP_CARGO_FEATURES": features,
+        })
+
+    selector = "dev-private-top512"
+    assert key("") != key(selector)
+    assert key(selector) == key("jemalloc," + selector + " dev-test")
+    assert key("") == key("jemalloc " + selector + "-other")
+    assert key("", "expert") == key(selector, "expert")
+    assert key("", v41="OFF") == key(selector, v41="OFF")
+
+
 def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
     # Minimal synthetic checkout mirroring the real repo layout for wip_native_key()
     src = tmp_path / "repo"

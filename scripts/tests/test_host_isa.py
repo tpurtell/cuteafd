@@ -178,7 +178,7 @@ def test_wip_cargo_features_are_allowlisted_keyed_and_reach_cargo():
     assert '-e "CUTEAFD_WIP_CARGO_FEATURES=${wip_cargo_features:-}"' in wip
     build = (ROOT / 'scripts/build/build-wip-artifacts.sh').read_text()
     assert '--quiet "${cargo_feature_args[@]}"' in build
-    # The Rust phase marker changes with the feature set; the native key ignores it.
+    # The Rust phase keys the feature set. Native keys only resolved codegen switches.
     assert 'features=%s' in build.split('wip_rust_fingerprint=')[1].split('\n')[0]
     native_key = build.split('wip_native_key() {', 1)[1].split('\n}\n', 1)[0]
     assert 'CUTEAFD_WIP_CARGO_FEATURES' not in native_key

@@ -1,8 +1,8 @@
-//! Private qualification build only. The native artifact includes the selector DSO.
+//! Private prefill selection in the coordinator native library.
 use crate::{cuda_status_to_result, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
-use std::{ffi::c_void, path::Path, ptr::NonNull};
+use std::{ffi::c_void, ptr::NonNull};
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,6 @@ pub struct Plan {
 
 type Stream = *mut c_void;
 pub struct Module {
-    _library: Library,
     initialize: unsafe extern "C" fn() -> i32,
     bind: unsafe extern "C" fn(Stream, *mut Stream) -> i32,
     unbind: unsafe extern "C" fn(Stream),
@@ -50,17 +49,17 @@ pub struct Module {
 }
 
 impl crate::NativeLibrary {
-    /// Keep the selector pinned through graph retirement, including quarantine
-    /// after a failed drain. Device initialization is per binding, outside capture.
+    /// The selector borrows the same native module as the rest of the wave.
+    /// Its library pin survives graph retirement and failed-drain quarantine.
     pub fn v41_selector(&self) -> Result<&Module> {
         self.selector
             .get_or_init(|| {
-                // golden-run mounts additional read-only files at their host paths.
-                let path = std::env::var_os("CUTEAFD_V41_SELECTION_TEST_LIB")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| self.artifact_root().join("libselection_bound.so"));
-                // SAFETY: private kits supply this trusted ABI after digest verification.
-                unsafe { Module::load(&path) }.map_err(|e| format!("{}: {e:#}", path.display()))
+                Module::resolve(&self.lib).map_err(|e| {
+                    format!(
+                        "{} lacks the V4.1 prefill selector (CUTEAFD_V41_PREFILL_TOP512): {e}",
+                        self.loaded_path.display()
+                    )
+                })
             })
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e}"))
@@ -68,25 +67,16 @@ impl crate::NativeLibrary {
 }
 
 impl Module {
-    /// # Safety
-    /// Supply the trusted, ABI-matched selection library. Keep this module
-    /// loaded through the last graph and stream using its kernels.
-    pub unsafe fn load(path: &Path) -> Result<Self> {
-        ensure!(
-            path.is_absolute() && path.is_file(),
-            "expected absolute selector DSO path"
-        );
-        // SAFETY: the caller supplies the matching private C ABI. Every
-        // symbol is resolved before device initialization and retained here.
+    fn resolve(lib: &Library) -> Result<Self> {
+        // SAFETY: these signatures match cuteafd_v41_selection.h. Resolve
+        // all five before initialization. Only NativeLibrary owns the table.
         unsafe {
-            let lib = Library::new(path)?;
             Ok(Self {
                 initialize: *lib.get(b"cuteafd_v41_selection_initialize")?,
                 bind: *lib.get(b"cuteafd_v41_selection_bind")?,
                 unbind: *lib.get(b"cuteafd_v41_selection_unbind")?,
                 launch: *lib.get(b"cuteafd_v41_selection_launch_bound")?,
                 validate: *lib.get(b"cuteafd_v41_selection_validate")?,
-                _library: lib,
             })
         }
     }
