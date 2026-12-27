@@ -270,9 +270,9 @@ impl Build {
         for entry in entries.iter_mut() {
             for part in ["pointers", "scalars"] { if entry.get(part).is_none() { entry[part] = json!([]); } }
         }
-        for (gpus, gpu) in [(1, 0), (2, 0), (2, 1)] {
-            let states = StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, 16, 0, 64)?;
-            let rank = Rank { gpus, gpu, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 };
+        for (kv, (gpus, gpu)) in [MlaKvLayout::Fp8, MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8].into_iter().flat_map(|kv| [(1, 0), (2, 0), (2, 1)].map(|at| (kv, at))) {
+            let states = StateLayout::new(&cfg, gpus, gpu, kv, KdaState::F32, 16, 0, 64)?;
+            let rank = Rank { gpus, gpu, kv, state: StateDtype::Float32 };
             for entry in step_programs(&cfg, rank, states.kda.replay_layer_bytes(states.decode_capacity)?)? {
                 match entries.iter_mut().find(|known| known["name"] == entry["name"]) {
                     Some(known) => *known = entry,

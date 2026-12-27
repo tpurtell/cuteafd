@@ -183,6 +183,9 @@ launches! { self_test:
     one_card_holds_one_request_and_the_prefix_cache 1 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
     one_card_holds_four_requests 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
     one_card_holds_four_requests_and_the_prefix_cache 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
+    two_cards_hold_bms_pages 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"]
+    two_cards_hold_bms_pages_with_a_small_key 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0", "--mla-kv-cache", "i4m:i8"]
+    one_card_holds_bms_pages 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"]
 }
 
 fn self_test(gpus: usize, flags: &[&str]) -> Result<()> {
@@ -238,6 +241,8 @@ launches! { server:
     the_server_on_two_cards_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072"]
     the_server_without_a_prefix_cache_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
     the_server_on_one_card_holds_what_its_plan_says 1 ["--max-sequences", "4", "--max-context-tokens", "131072"]
+    the_server_with_bms_pages_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m"]
+    the_server_with_bms_pages_on_one_card_holds_what_its_plan_says 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m:i8"]
 }
 
 fn server(gpus: usize, flags: &[&str]) -> Result<()> {
