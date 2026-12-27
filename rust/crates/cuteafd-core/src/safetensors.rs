@@ -7,9 +7,11 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn new(metadata: Map<String, Value>) -> Self {
+    /// Safetensors metadata is a string-to-string map, even for numeric fields.
+    pub fn new<'a>(metadata: impl IntoIterator<Item = (&'a str, String)>) -> Self {
+        let metadata = metadata.into_iter().map(|(key, value)| (key.into(), Value::String(value))).collect();
         let mut entries = Map::new();
-        entries.insert("__metadata__".into(), metadata.into());
+        entries.insert("__metadata__".into(), Value::Object(metadata));
         Self { entries, offset: 0 }
     }
 
