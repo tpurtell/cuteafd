@@ -693,7 +693,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             resolved.insert("swa_kv_cache".into(), setting(defaults::selected(Some(swa.label()), None, "", "")));
         }
     }
-    if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+    if matches!(family, "hy4" | "ling33") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     if family == "ergo" && args.draft_fp8.is_none() {
@@ -4769,17 +4769,19 @@ mod tests {
         }
     }
 
-    /// Hy4 plans also name their non-FP8 record so the launcher can assert plan == serve.
+    /// Hy4 and Ling-3.3 plans also name their non-FP8 record so the launcher can assert plan == serve.
     #[test]
-    fn a_hy4_plan_names_its_record_unless_it_is_fp8() {
+    fn hy4_and_ling33_plans_name_their_record_unless_it_is_fp8() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
-        for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
-            let mut request = args(std::path::Path::new("/model"), 0, false);
-            request.kv.mla = record;
-            let named = resolve_settings(&mut request, "hy4", &Default::default()).unwrap()
-                .remove("mla_kv_cache").map(|setting| setting.value);
-            assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{record}");
-            assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+        for family in ["hy4", "ling33"] {
+            for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
+                let mut request = args(std::path::Path::new("/model"), 0, false);
+                request.kv.mla = record;
+                let named = resolve_settings(&mut request, family, &Default::default()).unwrap()
+                    .remove("mla_kv_cache").map(|setting| setting.value);
+                assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{family} {record}");
+                assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+            }
         }
     }
 
