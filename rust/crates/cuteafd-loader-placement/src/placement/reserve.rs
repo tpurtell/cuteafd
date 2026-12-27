@@ -145,7 +145,7 @@ pub fn untabled_baseline(family: &str) -> u64 {
 /// when set, else `FAMILY_RESERVE` (the key or the family constant) plus release padding.
 /// A plan without a card sample adds [`untabled_baseline`].
 pub fn gpu(family: &str) -> u64 {
-    MemoryPolicy::current().named_reserve(DeviceKind::Gpu, family_constant(family)) + untabled_baseline(family)
+    MemoryPolicy::current().named_reserve(DeviceKind::Gpu, family_constant(family)).saturating_add(untabled_baseline(family))
 }
 
 /// The per-Spark named reserve (`SPARK_RESERVE`, else 0).
@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn a_plan_without_a_card_sample_keeps_and_names_the_typical_baseline() {
         use cuteafd_core::memory_layout::{Category, DeviceKind as Kind, DeviceLayout, MemoryLayout};
-        use crate::placement::planner::{search::apply_reserve_override, Baseline, Budget, Contract, Facts, Location, PhaseOrder};
+        use crate::placement::planner::{search::apply_reserve_override, Baseline, Budget, Contract, Facts, Location, PhaseOrder, Refusal};
         let padding = cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING;
         assert_eq!((untabled_baseline("glm54"), gpu("glm54")), (0, padding), "a server and the planner tests count nothing");
         let plan = MemoryPolicy { unsampled_cards: true, ..Default::default() };
@@ -462,6 +462,10 @@ mod tests {
                 allowances: vec![] };
             apply_reserve_override(&mut Contract::fixed(64, 1, 1, facts), &mut budgets);
             assert_eq!(budgets[0].headroom, 9 + (68 << 20));
+            MemoryPolicy { gpu_reserve: Some(u64::MAX), ..plan }.scoped(|| {
+                budgets[0].headroom = gpu("glm54");
+                assert!(matches!(budgets[0].available(), Err(Refusal::Capacity { .. })), "too large, not wrapped");
+            });
         });
     }
 

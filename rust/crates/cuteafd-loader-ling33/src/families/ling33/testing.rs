@@ -1907,7 +1907,7 @@ mod tests {
         let pool = |sampled: bool| {
             let mut options = options.clone();
             let layout = options.layout.as_mut().unwrap();
-            layout.rtx_bytes = if sampled { vec![101_973_491_712, 101_970_345_984] } else { vec![101_973_491_712; 2] };
+            layout.rtx_bytes = vec![101_973_491_712, 101_970_345_984];
             layout.card_memory_samples = sampled.then(||
                 cuteafd_loader_plan::plan::card_memory::CardMemorySamples::parse_log("server.log", &log).unwrap());
             let report = input.plan(&options).unwrap();
