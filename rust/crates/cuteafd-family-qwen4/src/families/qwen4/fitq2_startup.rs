@@ -1152,9 +1152,11 @@ fn assess_fitq2_host(
 
     let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);
     let mut host_budget = host.budget("qwen4_moe")?;
+    // The prefix cache's headroom also holds the media cache, which is an owner of its own here (`loaded_media_cache`).
     let host_floor = args.planner_host_prefix.as_ref().map_or(
         reserve::DEFAULT_HOST_FLOOR,
-        |(prefix, _)| prefix.host_cache_headroom_bytes.max(reserve::DEFAULT_HOST_FLOOR),
+        |(prefix, _)| prefix.host_cache_headroom_bytes.saturating_sub(args.planner_media_cache_bytes)
+            .max(reserve::DEFAULT_HOST_FLOOR),
     );
     host_budget.headroom = reserve::host(memory.total, host_floor);
     let budget_available_bytes = host_budget.available().with_context(|| {
@@ -3059,6 +3061,19 @@ pub(super) mod tests {
             assert_eq!(host.host.loaded_media_cache, 8 << 30);
             assert!(host.peak_required_bytes > text_host.peak_required_bytes);
         }
+        // The server's own prefix settings, whose headroom holds the embedding cache too. It counts once.
+        let sample = |available| HostMemory { total: host.total, available };
+        let (prefix, cache) = make_prefix_args(&["--host-cache-bytes", "2GiB"])?.media_headroom(Some(8 << 30),
+            crate::shared::prefix::budget::HostMemory { total: host.total, available: host.available })?;
+        assert_eq!(cache as u64, args.planner_media_cache_bytes);
+        let mut serving = args.clone();
+        serving.planner_host_prefix = Some((prefix, 4));
+        let admit_host = |available| admit_fitq2_host_memory_with_sample(&serving, &cfg, &checkpoint, &live, 131_072, 65_536,
+            sample(available), None);
+        let exact = host.reserve() + admit_host(host.available)?.peak_required_bytes;
+        admit_host(exact)?;
+        assert!(admit_host(exact - 1).is_err());
+
         // A SparkNest package pushes its tower before the weights load: a ring on each card and what the tower converts.
         let converted = spec.push_host_staging()?.bytes()?;
         let push = (2 * crate::shared::experts::rtx::push::ring_bytes()? + converted) as u64;

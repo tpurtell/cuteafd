@@ -57,6 +57,7 @@ use cuteafd_core::{
     memory_policy::MemoryPolicy,
     DType, Exl3RowPolicy, ExpertGeometry, SparkReplyFormat,
 };
+use cuteafd_loader_io::media::{ImageFamily, ProcessorConfig, QWEN_MAX_IMAGE_TOKENS};
 use cuteafd_loader_io::formats::{
     exl3_contract::{mtp, routed},
     exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes},
@@ -2376,8 +2377,8 @@ pub fn executable_plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePl
 }
 
 /// Whether the package has a vision tower. An error names what keeps a stored one from running.
-fn has_tower(manifest: &Manifest, hidden: usize) -> Result<bool> {
-    let stored = manifest.exact_tensors("model.visual.")?;
+fn has_tower(view: &CheckpointView, hidden: usize) -> Result<bool> {
+    let stored = view.fitq2().context("expected a FITQ 2.0 manifest")?.exact_tensors("model.visual.")?;
     if stored.is_empty() {
         return Ok(false);
     }
@@ -2388,12 +2389,13 @@ fn has_tower(manifest: &Manifest, hidden: usize) -> Result<bool> {
             "vision tower: {name} is {:?} {:?} instead of BF16 {shape:?}", tensor.dtype, tensor.shape);
     }
     ensure!(stored.len() == expected.len(), "vision tower: {} tensors instead of {}", stored.len(), expected.len());
+    ProcessorConfig::from_snapshot(view.snapshot(), ImageFamily::Qwen).context("the vision tower's preprocessor_config.json")?;
     Ok(true)
 }
 
 /// The cards the tower may take, the preferred one first, and the text-only placement where the launch may do without it.
 /// An error names why a requested tower cannot run.
-fn tower_homes(manifest: &Manifest, hidden: usize, mode: MediaMode, rtx_bytes: &[u64])
+fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, rtx_bytes: &[u64])
     -> Result<(Vec<EncoderPlacement>, Option<EncoderPlacement>)> {
     let off = |reason: String| (Vec::new(), Some(EncoderPlacement {
         kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: Vec::new(), reason, shortfall: 0,
@@ -2401,7 +2403,7 @@ fn tower_homes(manifest: &Manifest, hidden: usize, mode: MediaMode, rtx_bytes: &
     if mode == MediaMode::Off {
         return Ok(off("VISION=off".into()));
     }
-    let tower = has_tower(manifest, hidden)
+    let tower = has_tower(view, hidden)
         .and_then(|stored| if stored { Ok(()) } else { bail!("the package has no vision tower") });
     match tower {
         Err(error) if mode == MediaMode::Auto => return Ok(off(format!("{error:#}"))),
@@ -2411,7 +2413,7 @@ fn tower_homes(manifest: &Manifest, hidden: usize, mode: MediaMode, rtx_bytes: &
     let homes = candidates(&EncoderRequest {
         mode,
         weights: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
-        scratch: qwen_vision_scratch_bytes(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH),
+        scratch: qwen_vision_scratch_bytes(QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH),
         copies: 1,
     }, &EncoderHardware {
         v41: false,
@@ -2711,8 +2713,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
     }
 
     let vision = ctx.options.vision;
-    let manifest = ctx.view.fitq2().context("expected a FITQ 2.0 manifest")?;
-    let (homes, text_only) = match tower_homes(manifest, catalog.geometry.hidden, vision, &layout.rtx_bytes) {
+    let (homes, text_only) = match tower_homes(ctx.view, catalog.geometry.hidden, vision, &layout.rtx_bytes) {
         Ok(homes) => homes,
         Err(error) => return refusal_plan(
             format!("VISION={vision}: {error:#}"),
@@ -9676,6 +9677,20 @@ mod tests {
             let explicit = plan(&input, rtx(0), &[card], None)?;
             assert!(!explicit.fits && !explicit.placement_supported
                 && hints(&explicit).contains(&format!("VISION=rtx:0: {reason}")), "{}", hints(&explicit));
+            assert!(plan(&input, MediaMode::Off, &[card], None)?.fits);
+        }
+
+        // The start also needs the image processor of a whole tower.
+        let (dir, input) = package(333)?;
+        let processor = dir.path().join("preprocessor_config.json");
+        for (broken, detail) in [(None, "No such file"), (Some("{"), "EOF"), (Some(r#"{"patch_size": 0}"#), "invalid processor geometry")] {
+            match broken { None => std::fs::remove_file(&processor)?, Some(text) => std::fs::write(&processor, text)? }
+            let auto = plan(&input, MediaMode::Auto, &[card], None)?;
+            let reason = &auto.encoder.as_ref().unwrap().reason;
+            assert!(auto.fits && kind(&auto) == Some(EncoderKind::Off), "{}", hints(&auto));
+            assert!(reason.starts_with("the vision tower's preprocessor_config.json: ") && reason.contains(detail), "{reason}");
+            let explicit = plan(&input, rtx(0), &[card], None)?;
+            assert!(!explicit.fits && hints(&explicit).contains(&format!("VISION=rtx:0: {reason}")), "{}", hints(&explicit));
             assert!(plan(&input, MediaMode::Off, &[card], None)?.fits);
         }
         Ok(())

@@ -368,6 +368,16 @@ impl Hy4Inputs {
         Ok(updated)
     }
 
+    /// Host staging of the target's mounted load.
+    pub fn mount_owners(&self) -> Vec<Allocation> {
+        ["dense", "native"].into_iter().flat_map(|reader| {
+            // One set of staging lanes loads the whole package.
+            let fitq2_lanes = if reader == "dense" { self.target_mount_load.fitq2_lanes } else { 0 };
+            cuteafd_loader_placement::shared::dense_read::MountLoad { fitq2_lanes, ..self.target_mount_load }
+                .allocations(&format!("hy4_flash.{reader}.mount"))
+        }).collect()
+    }
+
     pub fn admit(&self, request: Request) -> Result<AdmittedHy4, Refusal> {
         let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
             &self.pool, "Hy4-flash")?;
@@ -961,16 +971,10 @@ impl Recipe for Hy4Inputs {
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
-        for reader in ["dense", "native"] {
-            // One set of staging lanes loads the whole package.
-            let fitq2_lanes = if reader == "dense" { self.target_mount_load.fitq2_lanes } else { 0 };
-            let load = cuteafd_loader_placement::shared::dense_read::MountLoad { fitq2_lanes, ..self.target_mount_load };
-            components.extend(load.allocations(&format!("hy4_flash.{reader}.mount"))
-                .into_iter().map(|owner| {
-                    let bytes = owner.bytes;
-                    Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
-                }));
-        }
+        components.extend(self.mount_owners().into_iter().map(|owner| {
+            let bytes = owner.bytes;
+            Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
+        }));
         components.extend(
             serving::ServingOwners {
                 selector: serving::SelectorOwners {

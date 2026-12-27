@@ -331,6 +331,15 @@ fn tower_pushed_alone(view: &cuteafd_loader_placement::plan::checkpoint::Checkpo
         && PushPolicy::for_snapshot(tower)? == PushPolicy::Required).then_some(tower))
 }
 
+/// Charge that push. It ends before the target loads, so only what it takes beyond the target's `mount` staging counts.
+fn charge_tower_push(vision: Option<&mut cuteafd_loader_plan::placement::still_encoder::StillEncoder>,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, gpus: usize, mount: u64) -> Result<()> {
+    let (Some(vision), Some(tower)) = (vision, tower_pushed_alone(view)?) else { return Ok(()) };
+    let spec = crate::shared::vision::TowerSpec::from_snapshot(tower, vision.inventory.max_output_rows)?;
+    vision.load_host = crate::shared::experts::rtx::push::alone_host_bytes(gpus, spec.push_host_staging()?)?.saturating_sub(mount);
+    Ok(())
+}
+
 /// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for programs of the capacities
 /// `exports`.
 pub(super) fn spark_model(
@@ -854,8 +863,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 vision_replicas: worker_args.media.vision_replicas,
                 media_cache_bytes: worker_args.media.media_cache_bytes,
             };
-            let inputs = admission::gather(&facts_req)
+            let mut inputs = admission::gather(&facts_req)
                 .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+            let mount = inputs.mount_owners().iter().map(|owner| owner.bytes).sum();
+            charge_tower_push(inputs.vision.as_mut(), &view, gpus, mount)?;
             let solve_req = hy4_place::request(
                 inputs.context,
                 worker_args.pool_tokens,
@@ -1122,7 +1133,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 cuteafd_loader_io::media::ImageFamily::Hy4Flash,
                 inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
             let mut media_push = std::mem::take(&mut media.push);
-            if let Some(tower) = tower_pushed_alone(&view)? {
+            if let Some(tower) = tower_pushed_alone(&view)?.filter(|_| !media_push.is_empty()) {
                 crate::shared::experts::rtx::push::load_alone_with_media(tower, &devices, std::mem::take(&mut media_push), || Ok(()))?;
             }
             library.cuda_set_device(worker_args.device)?;
@@ -1410,7 +1421,10 @@ mod tests {
     fn a_mounted_package_pushes_a_sparknest_tower_alone() -> anyhow::Result<()> {
         use crate::shared::placement::fitq2_fixture::mark_namespace;
         use cuteafd_loader_hy4::families::hy4_flash::second_source::{test_fixture::{package, source, tower_shapes, Vit}, with_source};
-        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_placement::{media::still_tower::StillTowerInventory, plan::checkpoint::{CheckpointView, CoreView}};
+        use cuteafd_loader_plan::{placement::still_encoder::StillEncoder, plan::{encoder::{EncoderGpuBudget, EncoderHardware}, MediaMode}};
+        use crate::shared::experts::rtx::push::ring_bytes;
+        use super::Checkpoint;
         for (vit, package_pushed, source_pushed) in [(Vit::Encoded, false, false), (Vit::Encoded, false, true),
             (Vit::Encoded, true, false), (Vit::Encoded, true, true), (Vit::Plain, false, true)] {
             let (dir, tables) = (tempfile::tempdir()?, tempfile::tempdir()?);
@@ -1419,9 +1433,22 @@ mod tests {
             if package_pushed { mark_namespace(dir.path())?; }
             if source_pushed { mark_namespace(tables.path())?; }
             let view = with_source(CheckpointView::select(dir.path(), CoreView::Original)?, Some(tables.path()),
-                cuteafd_loader_plan::plan::MediaMode::Auto)?;
+                MediaMode::Auto)?;
             let alone = matches!(vit, Vit::Encoded) && !package_pushed && source_pushed;
             assert_eq!(super::tower_pushed_alone(&view)?, alone.then_some(tables.path()));
+
+            let checkpoint = Checkpoint::open_view(&view)?;
+            let rows = cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS;
+            let hardware = EncoderHardware { v41: false, sparks: vec![],
+                gpus: vec![EncoderGpuBudget { free_bytes: u64::MAX, kv_target_bytes: 0 }; 2] };
+            let mut vision = StillEncoder::new(StillTowerInventory::from_checkpoint(&checkpoint, rows)?, MediaMode::Auto, 1, &hardware, 0)?;
+            let push = 2 * ring_bytes()? as u64;
+            for (mount, at_least) in [(0, push), (push - 5, 5), (u64::MAX, 0)] {
+                super::charge_tower_push(Some(&mut vision), &view, 2, mount)?;
+                assert!(if alone && at_least > 0 { vision.load_host >= at_least } else { vision.load_host == 0 },
+                    "{} beside {mount}", vision.load_host);
+            }
+            super::charge_tower_push(None, &view, 2, 0)?;
         }
         Ok(())
     }

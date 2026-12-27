@@ -124,6 +124,8 @@ impl Contribution {
         self.completions.append(&mut other.completions);
     }
     pub fn records(&self) -> Records { self.records.clone() }
+    /// Nothing waits for a push: the tower is loaded, remote or off.
+    pub fn is_empty(&self) -> bool { self.records.operands.is_empty() && self.records.steps.is_empty() }
     /// Invoke only after the family's existing receive has committed/drained.
     pub fn commit(mut self) -> Result<()> {
         while !self.completions.is_empty() {
@@ -498,7 +500,9 @@ pub mod tests {
         let mut media = Contribution::prepare(0, None, None, None, Some((commit, acknowledgement, owner))).unwrap();
         let metadata = cuteafd_loader_io::SafetensorsTensorMetadata { name: "patch".into(), dtype: cuteafd_core::DType::Bf16,
             shape: vec![8], byte_offset: 0, byte_length: 16 };
+        assert!(media.is_empty());
         append(&mut media.records, 0, 4096, 16, &root.path().join("weights"), &metadata, 0, ReadTransform::Direct).unwrap();
+        assert!(!media.is_empty());
         let error = crate::shared::experts::rtx::push::load_alone_with_media(root.path(), &[], media,
             || -> Result<()> { panic!("loaded") }).unwrap_err();
         assert!(error.to_string().contains("a mounted checkpoint has no push records"), "{error:#}");
