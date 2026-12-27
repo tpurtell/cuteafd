@@ -184,13 +184,11 @@ fn grouped_windows_reuse_admitted_planes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires matching private selector DSO and its runtime, no GPU"]
+#[ignore = "requires CUTEAFD_NATIVE_LIB built with CUTEAFD_V41_PREFILL_TOP512, no GPU"]
 fn grouped_windows_pass_native_abi() -> Result<()> {
-    let path = std::env::var_os("CUTEAFD_V41_SELECTION_TEST_LIB")
-        .context("missing test selector library")?;
-    // SAFETY: the private test job verifies and retains the matching DSO.
-    let module = unsafe { Module::load(path.as_ref())? };
-    check_windows(Some(&module))
+    // SAFETY: the test supplies the trusted, ABI-matched coordinator artifact.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    check_windows(Some(library.v41_selector()?))
 }
 
 #[cfg(test)]

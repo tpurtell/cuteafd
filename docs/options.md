@@ -578,6 +578,14 @@ Eager and captured launches reuse the same score and selection buffers.
 The MMA accumulation order changes. Serving fidelity and speed remain
 unqualified.
 
+For private V4.1 coordinator WIP builds, `CUTEAFD_WIP_CARGO_FEATURES=dev-private-top512`
+also sets `-DCUTEAFD_V41_PREFILL_TOP512=ON` (default OFF). It requires the
+V4.1 FP8 AOT build and a verified SparkInfer pin providing `_v41_top512`.
+The native library includes four fused MXFP4 selection kernels for eligible
+prefill groups. Decode, verification, audits and single-group capturable
+followers keep the existing selector. The coordinator preloads the kernels
+on each device during admission. Serving fidelity and speed remain unqualified.
+
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |
