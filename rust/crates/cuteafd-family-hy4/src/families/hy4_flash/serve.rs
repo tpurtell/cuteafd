@@ -1031,11 +1031,12 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     && std::env::var("CUTEAFD_GRAPH_CENSUS").is_ok_and(|v| v == "1"))
                     .map(|catalog| (catalog, model_adm.clone()));
                 let mut admission = match &launch {
-                    // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
                         let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
-                        let loading: Vec<u64> = inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
-                            .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?;
+                        let loading: Vec<u64> = if working.spark_layers.is_empty() { Vec::new() } else {
+                            inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
+                                .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?
+                        };
                         super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets, &loading)?
                     }
                     None => SparkAdmission::plan_view(

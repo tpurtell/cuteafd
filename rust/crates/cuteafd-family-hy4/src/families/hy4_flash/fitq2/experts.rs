@@ -66,12 +66,16 @@ fn shard(cards: usize, rank: usize) -> RtxShard {
     if cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } }
 }
 
-/// The admission of the Sparks that hold `working.spark_layers`, each inside its budget. Every Spark derives the same
-/// package, sizes and layers from its own copy of the checkpoint, and knows no second one: the admission names the package
-/// as a Spark opens it, not `view`, whose fingerprint also names the source of the Engram tables and the vision tower.
-/// A package in SparkNest is pushed to them. `loading` is what the plan counted on each Spark for the loading alone.
+/// Admit Spark workers. Expert ranks derive the package, sizes and layers from their own copy of
+/// the checkpoint. Only the coordinator knows a second source for Engram tables or vision.
+/// For expert ranks, `loading` is the planned cost of the SparkNest push or mounted reader.
 pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank, working: &SparkWorkingSet,
     model: ModelAdmission, budgets: &[usize], loading: &[u64]) -> Result<SparkAdmission> {
+    // Table-only ranks have already been budgeted by the Engram probe. Bind their identities and
+    // empty assignments to the table peers, even when the cards-only bank has no Spark programs.
+    if working.spark_layers.is_empty() {
+        return SparkAdmission::plan_view(view, GEOMETRY, None, working, working.spark_ranks, model);
+    }
     let world = bank.sparks;
     ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world && loading.len() == world,
         "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());

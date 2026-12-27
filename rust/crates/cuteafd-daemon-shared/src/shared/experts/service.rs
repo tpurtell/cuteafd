@@ -1286,6 +1286,15 @@ impl Experts {
         }
     }
 
+    /// A package with its own Engram tables may be serving only those tables. Wait for the
+    /// coordinator's selection before checking its expert shard count.
+    fn require_bootstrap_wire(&self, world: SparkWorld) -> Result<()> {
+        if matches!(self, Self::Fitq2(source) if source.view.engram_fp8().is_some()) {
+            return Ok(());
+        }
+        self.require_wire(world)
+    }
+
     /// The launched wire world this checkpoint's Spark experts can serve.
     fn require_wire(&self, world: SparkWorld) -> Result<()> {
         match self {
@@ -1362,7 +1371,9 @@ impl Experts {
                     source.geometry.layers as usize,
                 )?;
                 let world = config.spark_world()?;
-                self.require_wire(world)?;
+                if !layers.is_empty() || selection.remote_engram().is_none() || source.view.engram_fp8().is_none() {
+                    self.require_wire(world)?;
+                }
                 ensure!(
                     config.world == world.topology().world_size() && config.rank < config.world,
                     "Spark worker rank/world differs from its declared topology"
@@ -4220,6 +4231,43 @@ mod fitq2_service_tests {
                 assert!(refusal().contains("slot class H") && refusal().contains("fq5"), "{at}: {}", refusal());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hy4_flash_table_only_workers_do_not_need_expert_shards() -> Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture;
+        use cuteafd_loader_plan::plan::spark_executions::admit_family;
+        use cuteafd_transport::worker_selection::RemoteEngramSelection;
+
+        let dir = tempfile::tempdir()?;
+        fixture::package_with_source(dir.path(), |_| None, false);
+        let view = fixture::with_own_tables(dir.path());
+        let mut config = test_service_config(view.snapshot().to_owned(), dir.path().join("lib.so"), None, 6, 5)?;
+        let experts = Experts::open(&config, &view, "hy4_flash")?;
+        let world = config.spark_world()?;
+        experts.require_bootstrap_wire(world)?;
+        let geometry = experts.geometry()?;
+        let identity = WorkerIdentity::from_view(&view, geometry, world, None)?;
+        let model = ModelAdmission::for_clients(geometry,
+            SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,
+            admit_family("hy4_flash", &[64, 4096], Some(64), 4096, 1)?)?;
+        let tables = RemoteEngramSelection {
+            row_bytes: cuteafd_core::remote_arena::ENGRAM_HY4_FLASH_FP8_ROW_BYTES as u32,
+            push_host_arena: false,
+        };
+        let empty = WorkerSelection::new(identity.clone(), &[])?.with_model(model.clone())?;
+        assert!(experts.admit_selection(&mut config, &empty).is_err());
+        experts.admit_selection(&mut config, &empty.with_remote_engram(tables)?)?;
+        assert!(config.resident_layers(geometry.layers as usize)?.is_empty());
+        let (_, map) = push::prepare_remote_engram_sources(view.snapshot(), tables, config.world)?;
+        assert_eq!(map.num_ranks(), config.world);
+        // An Engram request must never relax the expert ABI for a hybrid selection.
+        let hybrid = WorkerSelection::new(identity, &[1])?.with_model(model)?
+            .with_remote_engram(tables)?.with_fitq_prefill(Policy::Exact);
+        let error = experts.admit_selection(&mut config, &hybrid).unwrap_err();
+        assert!(error.to_string().contains("does not support world=6"), "{error:#}");
         Ok(())
     }
 

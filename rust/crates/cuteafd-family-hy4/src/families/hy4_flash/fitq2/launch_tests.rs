@@ -14,16 +14,12 @@ use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership, tes
 use cuteafd_transport::worker_selection::WorkerIdentity;
 use std::sync::Arc;
 
-fn plan(installed: &Installed, layout: [usize; 2], decode: fitq_decode::Request) -> Result<PlanReport> {
-    plan_holding(installed, layout, decode, None)
-}
-
-/// With `held` expert layers on the cards, or as many as the plan likes.
-fn plan_holding(installed: &Installed, [gpus, sparks]: [usize; 2], decode: fitq_decode::Request, held: Option<usize>) -> Result<PlanReport> {
+fn plan(installed: &Installed, [gpus, sparks]: [usize; 2], decode: fitq_decode::Request,
+    edit: impl FnOnce(&mut LayoutOptions)) -> Result<PlanReport> {
     let mut host = SimulatedHost::raptor();
     host.gpu_count = gpus;
-    let layout = LayoutOptions { workspace_manifest: Some(installed.programs.clone()), tp2_dflash: gpus == 2, fitq_decode: decode,
-        onboard: held.map(OnboardSetting::Layers), ..host.layout() };
+    let mut layout = LayoutOptions { workspace_manifest: Some(installed.programs.clone()), tp2_dflash: gpus == 2, fitq_decode: decode, ..host.layout() };
+    edit(&mut layout);
     Ok(PlanInput::open_view_with_families(&installed.view, cuteafd_loader_hy4::FAMILIES)?.plan(&PlanOptions {
         coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::from_spark_ranks(sparks),
         draft_ownership: Some(DraftOwnership::BundledDfly2), decode_rows: Some(64), vision: MediaMode::Auto, layout: Some(layout),
@@ -66,7 +62,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     let both = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::INT8));
     for ([gpus, sparks], decode) in layouts.into_iter().chain(int8).chain(both) {
         let at = format!("{gpus} RTX, {sparks} Sparks, decode {decode}");
-        let report = plan(&installed, [gpus, sparks], decode)?;
+        let report = plan(&installed, [gpus, sparks], decode, |_| {})?;
         assert!(report.fits && report.executable(), "{at}: {:?}", report.hints);
         let memory = report.memory_layout.as_ref().context("no memory layout")?;
         let (cards, spark_devices) = memory.devices.split_at(gpus);
@@ -148,7 +144,7 @@ fn a_package_in_sparknest_is_pushed_to_the_sparks() -> Result<()> {
         if pushed { mark_namespace(installed.view.snapshot())?; }
         for (n, &([gpus, sparks], held)) in layouts.iter().enumerate() {
             let at = format!("{gpus} RTX, {sparks} Sparks, pushed {pushed}");
-            let report = plan_holding(&installed, [gpus, sparks], fitq_decode::Request::AUTO, held)?;
+            let report = plan(&installed, [gpus, sparks], fitq_decode::Request::AUTO, |layout| layout.onboard = held.map(OnboardSetting::Layers))?;
             assert!(report.fits && report.executable(), "{at}: {:?}", report.hints);
             let onboard = report.onboard_layers.context("no onboard count")? as usize;
             assert!(onboard < routed.len() && held.is_none_or(|held| held == onboard), "{at}: {onboard}");
@@ -184,6 +180,76 @@ fn a_package_in_sparknest_is_pushed_to_the_sparks() -> Result<()> {
             let error = format!("{:#}", admit(&other).err().context("another figure than the plan's was taken")?);
             assert!(error.contains(&format!("Spark {}", sparks - 1)) && error.contains("the plan counted"), "{at}: {error}");
         }
+    }
+    Ok(())
+}
+
+/// No Spark INT8 programs are needed when the cards run every expert and Sparks hold only FP8 tables.
+#[test]
+fn cards_only_experts_keep_spark_engram() -> Result<()> {
+    use crate::families::hy4_flash::engram::resolve_runtime_engram_plan_with;
+    use clap::Parser;
+    use cuteafd_loader_hy4::families::hy4_flash::fitq2::routed::package_name;
+    use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
+
+    let dir = tempfile::tempdir()?;
+    let mut installed = fixture::install(dir.path(), three);
+    installed.view = fixture::with_own_tables(dir.path());
+    let checkpoint = Checkpoint::open_view(&installed.view)?;
+    let catalog = Arc::new(Catalog::open(&installed.view)?);
+    let package = package_name(catalog.routed_programs()?);
+    std::fs::remove_dir_all(installed.programs.with_file_name("exl3").join(package).join("tp2-rank1/m16-a8-decode"))?;
+    // Six ranks can share the tables even though the expert programs cannot shard six ways.
+    for (placement, onboard, ranks) in [("auto", None, 2), ("spark", Some(OnboardSetting::All), 6)] {
+        let worker = WorkerIdentity::from_view(&installed.view, ExpertGeometry::HY4_FLASH, spark_topology::world(ranks)?)?;
+        let peers = (0..ranks).map(|rank| format!("127.0.0.1:{}", 19441 + rank)).collect::<Vec<_>>().join(",");
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-hy4f", "--snapshot", installed.view.snapshot().to_str().unwrap(),
+            "--native-lib", "unused", "--engram-peers", &peers, "--engram-placement", placement])?;
+        let crate::cli::Commands::ServeHy4f(args) = cli.command else { unreachable!() };
+        let report = plan(&installed, [2, ranks], fitq_decode::Request::INT8, |layout| {
+            layout.onboard = onboard;
+            layout.engram_placement = args.engram_placement.into_mode();
+        })?;
+        assert!(report.fits && report.executable(), "{:?}", report.hints);
+        assert_eq!(report.spark_expert_world(), 0);
+        let deployment = DeploymentOptions { rtx_gpus: 2, speculator: "dfly2".into(), ..Default::default() };
+        let spec = DeploymentSpec::from_report(&report, &deployment)?;
+        assert_eq!(spec.spark_roles.len(), ranks);
+        assert!(spec.spark_roles.iter().all(|role| role.engram && !role.experts));
+        let sparks = &report.memory_layout.as_ref().context("no layout")?.devices[2..];
+        assert_eq!(sparks.len(), ranks);
+        let unit = report.prefill_unit_rows.context("no unit")?;
+        let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest {
+            programs: &installed.programs, gpus: 2, attention: AttentionPlacement::Context, sparks: report.spark_expert_world(),
+            rows: DenseRows { prefill: unit as usize, decode: 64 }, prefill: Request::Auto, decode: fitq_decode::Request::INT8,
+            buckets: Default::default(), prefill_reply: cuteafd_core::spark_reply::requested().prefill(false),
+        })?;
+        let sessions = (1..=ranks as u64).collect::<Vec<_>>();
+        let resolve = |leftovers: &[u64]| resolve_runtime_engram_plan_with(&args, &checkpoint, &catalog.cfg, 2,
+            Some(leftovers), Some(sessions.clone()), None, |_| Ok(()));
+        let mut leftovers = vec![64 << 30; ranks];
+        let tables = resolve(&leftovers)?;
+        assert!(tables.table_only && tables.is_spark());
+        let load = tables.coordinator_plan.context("no table load")?;
+        for spark in sparks {
+            assert_eq!(bytes(spark, Category::Tables, ""), load.column_map.per_rank_arena_bytes() as u64);
+            assert_eq!(bytes(spark, Category::Experts, ""), 0);
+        }
+        let working = SparkWorkingSet { rtx_layers: catalog.cfg.routed_layers(), spark_layers: vec![],
+            spark_ranks: tables.engram_peers.len(), prefill_lanes: 1 };
+        let model = spark_model(&launch.bank.spark_exports()?, unit as usize, 64, unit, report.prefill_waves.unwrap())?;
+        let admission = admit_sparks(&launch.view, &catalog, &launch.bank, &working, model, &[], &[])?
+            .with_expected_worker_sessions(tables.engram_sessions.unwrap())?.with_remote_engram(load)?;
+        let selection = admission.selection_for_test();
+        selection.validate_for(&worker)?;
+        assert_eq!(selection.expected_worker_sessions(), Some(sessions.as_slice()));
+        assert!(selection.remote_engram().is_some() && selection.ranges().is_empty());
+        assert!(selection.fitq_programs().is_none() && selection.fitq_slot_class().is_none());
+        assert_eq!(admission.assignments_for_test().len(), sparks.len());
+        assert!(admission.assignments_for_test().iter().all(|rank| rank.resident_bytes == 0 && rank.slices.is_empty()));
+        leftovers[ranks - 1] = 0;
+        let tight = resolve(&leftovers);
+        if placement == "auto" { assert!(!tight?.is_spark()); } else { assert!(tight.is_err()); }
     }
     Ok(())
 }

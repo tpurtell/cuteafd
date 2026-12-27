@@ -863,7 +863,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let family = cuteafd_loader::plan::family_registry::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
     let mut experts = super::Experts::open(&config, &view, family)?;
-    experts.require_wire(config.spark_world()?)?;
+    experts.require_bootstrap_wire(config.spark_world()?)?;
     let geometry = experts.geometry()?;
     let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
