@@ -1097,7 +1097,7 @@ tokens, and video is refused.
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
 with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded.
-A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has not run on a card yet.
+A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has run with that test package only.
 
 | Option | Default | Accepted |
 | --- | --- | --- |
@@ -1150,8 +1150,7 @@ results.
 
 #### The drafter of Ling-3.3-flash
 
-`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It is tested on the
-CPU only, with stand-in kernels; no speed and no acceptance has been measured.** That is why `auto` means `off`.
+`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501).** That is why `auto` means `off`.
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is

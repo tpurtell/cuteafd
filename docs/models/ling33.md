@@ -4,7 +4,7 @@
 `cuteafd serve-ling33`), from FITQ 2.0 packages only.
 
 **Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
-no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which is tested on the CPU only: [what has run on hardware](#what-has-run-on-hardware). The quality has
+no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which has run on two RTX with the same test package: [what has run on hardware](#what-has-run-on-hardware). The quality has
 not been measured, and no package has been published. The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
@@ -88,7 +88,7 @@ for no drafter unless `SPECULATOR=dspark` is set.
 
 | Setting | Here |
 | --- | --- |
-| `SPECULATOR` | `off`, also for `auto`. `dspark` loads the drafter, which has not run on a card yet: [the drafter](#the-drafter) |
+| `SPECULATOR` | `off`, also for `auto`. `dspark` loads the drafter: [the drafter](#the-drafter) |
 | `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
@@ -102,7 +102,7 @@ for no drafter unless `SPECULATOR=dspark` is set.
 ## The drafter
 
 `inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
-`SPECULATOR=dspark` turns it on. **It has not run on a card: no speed and no acceptance has been measured**, so the default
+`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501)**, so the default
 stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 
