@@ -1249,6 +1249,7 @@ pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::
 
 /// Every card of a group with Sparks receives its dense weights and FP8 experts over the protocol. The dense views are compared
 /// with mounted ones, and `bind` gets everything.
+#[cfg(feature = "test-support")]
 pub fn check_fp8_landing<const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     catalog: &cuteafd_loader_placement::OfficialV41Catalog, layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
     contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, budgets: [usize; N], experts: Option<CoordinatorExperts>,
