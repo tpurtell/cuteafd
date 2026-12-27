@@ -66,13 +66,13 @@ pub(in crate::families::ling33) struct Bench<'a> {
 
 /// The small model on `gpus` cards with records `kv`, and the drafter with rings `rings` on its home card.
 pub(in crate::families::ling33) fn drafting(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
-    drafting_within(gpus, kv, rings, CONTEXT, run)
+    drafting_within(gpus, kv, rings, CONTEXT, false, run)
 }
 
-/// As [`drafting`], with rings laid out for sequences of `context` rows.
-fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
+/// As [`drafting`], with rings laid out for sequences of `context` rows, and with the core of the vendor's checkpoint if it is `official`.
+fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, official: bool, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, official: false };
+    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, official };
     on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, extra, |mut rig| {
         let (_, library) = rig.fixture();
         let dir = tempfile::tempdir()?;
@@ -182,8 +182,9 @@ impl<'a> Bench<'a> {
 /// does. Planted mistake: every row of a step goes into the context.
 #[test]
 fn the_rings_end_where_the_sequence_does() -> Result<()> {
-    for gpus in [1, 2] {
-        drafting(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, |mut bench| {
+    // The encoded core of a FITQ package, and the vendor's, whose head is BF16 and has a launch of its own.
+    for (gpus, official) in [(1, false), (2, false), (1, true), (2, true)] {
+        drafting_within(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, CONTEXT, official, |mut bench| {
             // 100 rows, all of them staged. 5,000 in one call, of which the drafter gets its window, as from a launch
             // whose prefill calls are longer than that.
             for (slot, rows) in [(0, 100), (1, 5000)] {
@@ -207,7 +208,7 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
             assert_eq!(bench.frontier(2)?, (0, 2602));
             bench.backend().engine().drain()?;
             bench.backend().require_live()
-        }).with_context(|| format!("{gpus} GPUs"))?;
+        }).with_context(|| format!("{gpus} GPUs, the vendor's core: {official}"))?;
     }
     Ok(())
 }
@@ -219,7 +220,7 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
 fn a_request_without_room_for_a_block_goes_on_without_drafts() -> Result<()> {
     // Half of the fixture's units, so that a request at the end of the context has another beside it.
     const END: usize = CONTEXT / 2;
-    drafting_within(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, END, |mut bench| {
+    drafting_within(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, END, false, |mut bench| {
         let ask = |bench: &mut Bench<'_>, members: &mut [(&Placement, &mut DraftState, usize)]| -> Result<Vec<usize>> {
             let mut seqs = members.iter_mut().map(|(placement, seq, depth)| DraftSeq { placement: *placement, seq: &mut **seq, depth: *depth }).collect::<Vec<_>>();
             let drafted = bench.rig.backend.draft(&mut seqs, &mut DraftTiming::default(), &mut bench.selector)?;

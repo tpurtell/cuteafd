@@ -1,8 +1,9 @@
 //! A start from the vendor's FP8 checkpoint, as far as it runs without a card.
-use super::{tests::{machine, Fixture}, *};
+use super::{tests::{machine, registered, Fixture, SPARKS}, *};
 use crate::families::ling33::experts::fp8::tests::install;
 use crate::shared::experts::rtx::push::ring_bytes;
-use cuteafd_loader_placement::placement::planner::Phase;
+use cuteafd_loader_ling33::families::ling33::testing;
+use cuteafd_loader_placement::placement::planner::{Location, Phase};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn peers(sparks: usize) -> (String, Vec<SocketAddr>) {
@@ -200,6 +201,43 @@ fn fitq_options_are_refused_for_the_fp8_checkpoint() -> Result<()> {
         let fixture = Fixture::official(2, &[&["--peers", &peers(4).0][..], &flags].concat())?;
         let error = format!("{:#}", fixture.planned().err().with_context(|| format!("{flags:?} was taken"))?);
         assert!(error.contains("no EXL3 experts") || error.contains("non-EXL3 checkpoint"), "{flags:?}: {error}");
+    }
+    Ok(())
+}
+
+/// The drafter beside the vendor's checkpoint: the same bytes on its home card as beside a FITQ package, so fewer expert
+/// layers fit there and the Sparks hold more, mounted and pushed. What the plan leaves on the cards passes the check
+/// before the start loads anything.
+#[test]
+fn the_vendors_checkpoint_is_planned_with_a_drafter() -> Result<()> {
+    registered();
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let draft = dir.path().display().to_string();
+    let on_home = |planned: &Planned| planned.admitted.solved.facts.allocations.iter()
+        .filter(|owner| owner.view.is_none() && ["ling33.draft.", "ling33/draft/"].iter().any(|name| owner.id.starts_with(name)) && owner.location == Location::coordinator(planned.launch.shape.gpus as u8 - 1))
+        .map(|owner| owner.bytes).sum::<u64>();
+    for (cards, sparks) in [(2, 4), (2, 6), (1, 5)] {
+        let (list, _) = peers(sparks);
+        let flags = ["--peers", &list, "--vision", "off"];
+        let plain = Fixture::official(cards, &flags)?;
+        let drafting = Fixture::official(cards, &[&flags[..], &["--draft", &draft]].concat())?;
+        drafting.list_drafter()?;
+        let fitq = Fixture::on(cards, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &draft])?;
+        fitq.list_drafter()?;
+        let fitq = fitq.planned()?;
+        let bytes = on_home(&fitq);
+        let _modules = install(drafting.args.manifest.parent().context("programs")?, &fitq.launch.catalog.cfg, cards)?;
+        for pushed in [false, true] {
+            if pushed { for fixture in [&plain, &drafting] { fixture.in_sparknest(true)?; } }
+            let (without, with) = (plain.planned()?, drafting.planned()?);
+            assert_eq!((on_home(&without), on_home(&with), with.taps()), (0, bytes, &[56, 64, 72][..]), "{cards} cards and {sparks} Sparks");
+            assert!(bytes > 12 << 30 && with.on_cards().len() < without.on_cards().len() && !with.on_cards().is_empty(),
+                "{cards} cards and {sparks} Sparks: {} layers with the drafter, {} without", with.on_cards().len(), without.on_cards().len());
+            assert_eq!(with.transfer.is_some(), pushed);
+            let budgets = budget::available(&with.admitted.solved, "rtx", cards)?;
+            experts::check(&drafting.view()?, &with.launch.catalog.cfg, &with.launch.bank, &with.on_cards(), &drafting.args.devices(), &budgets)?;
+        }
     }
     Ok(())
 }

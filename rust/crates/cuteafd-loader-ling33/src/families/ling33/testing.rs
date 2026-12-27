@@ -1946,6 +1946,26 @@ mod tests {
         }
     }
 
+    /// Only the settings that ran on the hardware are planned without a warning; one other setting brings it back.
+    #[test]
+    fn only_what_ran_of_the_official_checkpoint_is_not_called_untested() {
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_official_planner_inputs(dir.path());
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let warned = |pool: u64, concurrency: u64| {
+            let layout = LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![101_973_278_720; 2],
+                spark_bytes: 115 << 30, workspace_manifest: Some(programs.clone()), pool_tokens: Some(pool), concurrency, mimo_prefix_entries: 0, decode_graphs: false,
+                ..Default::default() };
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4), vision: MediaMode::Off, coordinator_budget_bytes: 101_973_278_720, layout: Some(layout),
+                ..Default::default() }).unwrap();
+            assert!(report.fits, "{:?}", report.hints);
+            report.memory_layout.unwrap().notes.iter().any(|note| note.contains("untested on 2 RTX and 4 Spark(s) with these settings"))
+        };
+        assert_eq!([warned(1 << 20, 4), warned(1 << 20, 16), warned(2 << 20, 4)], [false, true, true]);
+    }
+
     /// The vendor's checkpoint through the planner a user calls, on cards with 94.97 GiB and Sparks with 115 GiB.
     #[test]
     fn official_fp8_checkpoint_plans_on_two_cards_and_four_sparks() {

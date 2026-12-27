@@ -26,10 +26,14 @@ fn empty(note: String) -> MemoryLayout {
     MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes: vec![note] }
 }
 
-/// The official checkpoint has not run yet, on any layout.
-fn untested(format: Format, inputs: &Ling33Inputs) -> Option<String> {
-    (format == Format::Fp8).then(|| {
-        format!("Ling-3.3-flash: the official FP8 checkpoint is untested on {} RTX and {} Spark(s)", inputs.shape.gpus, inputs.sparks)
+/// The official checkpoint ran with exactly these settings, pushed and mounted, on 28 December 2026 (commit `92757ea73c`,
+/// before the server had a drafter: docs/models/ling33.md). Every other launch of it is untested.
+fn untested(format: Format, inputs: &Ling33Inputs, held: usize, pool: u64, graphs: bool) -> Option<String> {
+    let ran = (inputs.shape.gpus, inputs.sparks, held, pool, inputs.shape.sequences) == (2, 4, 20, 1 << 20, 4)
+        && (inputs.kv_cache, inputs.kda_state) == (cuteafd_core::MlaKvLayout::Fp8, KdaState::F32)
+        && inputs.draft.is_none() && inputs.vision.is_none() && inputs.mark_slots == 0 && !graphs;
+    (format == Format::Fp8 && !ran).then(|| {
+        format!("Ling-3.3-flash: the official FP8 checkpoint is untested on {} RTX and {} Spark(s) with these settings", inputs.shape.gpus, inputs.sparks)
     })
 }
 
@@ -239,7 +243,7 @@ fn fill(
             None => "Ling-3.3-flash: official FP8 weights as stored, with 16-bit inputs".into(),
         },
     ];
-    if let Some(note) = untested(launch.catalog.format, inputs) {
+    if let Some(note) = untested(launch.catalog.format, inputs, held, placed.pool_tokens, options.decode_graphs) {
         notes.push(note);
     }
     if options.decode_graphs {

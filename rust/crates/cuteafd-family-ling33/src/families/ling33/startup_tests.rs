@@ -1,7 +1,7 @@
 use super::*;
 use clap::Parser;
 use cuteafd_loader_ling33::families::ling33::testing;
-use cuteafd_loader_placement::{placement::planner::Phase, plan::checkpoint::CoreView};
+use cuteafd_loader_placement::{placement::planner::{Location, Phase}, plan::checkpoint::CoreView};
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]
@@ -16,7 +16,7 @@ pub(super) struct Fixture {
     pub(super) args: EngineArgs,
 }
 
-const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
+pub(super) const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
 
 /// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
 pub(super) fn machine(args: &EngineArgs) -> Machine {
@@ -57,6 +57,13 @@ impl Fixture {
 
     pub(super) fn planned(&self) -> Result<Planned> { self.planned_on(machine(&self.args)) }
 
+    /// Adds the drafter's programs to the list of the build.
+    pub(super) fn list_drafter(&self) -> Result<()> {
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.args.manifest)?)?;
+        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(self.args.draft_kv_cache, 4096)?);
+        Ok(std::fs::write(&self.args.manifest, serde_json::to_vec(&list)?)?)
+    }
+
     /// As SparkNest shows a snapshot that it pushes; `complete` if it has the shard too.
     pub(super) fn in_sparknest(&self, complete: bool) -> Result<()> {
         setxattr(self.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
@@ -67,7 +74,7 @@ impl Fixture {
 }
 
 /// What the daemon installs at its start for a plan of a push. Once for all tests.
-fn registered() {
+pub(super) fn registered() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(register_push_planner);
 }
@@ -78,15 +85,13 @@ fn registered() {
 #[test]
 fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
     use crate::shared::experts::rtx::push::ring_bytes;
-    use cuteafd_loader_placement::placement::planner::{Lifetime, Location};
+    use cuteafd_loader_placement::placement::planner::Lifetime;
     registered();
     for cards in [1, 2] {
         let dir = tempfile::tempdir()?;
         crate::families::ling33::draft::tests::snapshot(dir.path())?;
         let fixture = Fixture::on(cards, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
-        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
-        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?);
-        std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+        fixture.list_drafter()?;
         let loads = |planned: &Planned| planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.load."))
             .map(|owner| (owner.id.clone(), owner.location, owner.bytes, owner.lifetime)).collect::<Vec<_>>();
         let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };

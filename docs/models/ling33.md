@@ -92,6 +92,9 @@ when idle. The last column is for a checkpoint that is read through the mount; a
   use the memory of the card, 94.97 GiB. A `serve-ling33` that is started by hand has 80 GiB: 18 layers on two cards, and up to 98.9 GiB
   on each of 4 Sparks. Pass the plan's number to it.
 - A smaller KV pool leaves room for one more layer: 20 on two cards with 1,048,576 tokens.
+- [The drafter](#the-drafter) runs with this checkpoint too, but has done so only with stand-in kernels on the CPU. It takes the same memory of its
+  card as with a FITQ package, so with it the plan has 17 layers on two cards (100.5 GiB on each of 4 Sparks) and 5 on one with 5 or 6 Sparks.
+  1 RTX + 4 Sparks doesn't fit with it.
 - The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
   60 layers is refused, which no layout has room for anyway. That is so for the vendor's `config.json`; the lists in it that clamp
   layers could also be set otherwise.
@@ -287,7 +290,7 @@ Each Spark kept 96.7 GB. The machine with the cards was busy with other work:
 
 The mounted start missed the goal of 2 GB/s.
 
-**What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
+**What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card; the drafter;
 the prefix cache and its restores; vision; decode graphs; more than 4 requests at once; key/value records other than `fp8`; a start through
 `run.sh`.
 
