@@ -4280,6 +4280,17 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
 
 
+@pytest.mark.parametrize("key,flag", [("", "--expert-usage"), ("EXPERT_USAGE=on\n", "--expert-usage"),
+                                      ("EXPERT_USAGE=off\n", "--expert-usage=false")])
+def test_ling33_expert_usage_reaches_the_plan_and_the_server(tmp_path, key, flag):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert all(flag in line.split() for line in (plan, serve))
+
+
 def _ling33_launch(tmp_path, keys, **kwargs):
     return _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash", keys,
