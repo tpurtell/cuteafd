@@ -3626,7 +3626,7 @@ mod wave_pulls {
 /// Probe 0-B, part 2: the Spark's and the coordinator's side over one shared memory.
 mod wave_ring {
     use super::*;
-    use crate::shared::wave_pull_probe::{Cell, Pulls, Stamps};
+    use crate::shared::wave_pull_probe::{run, Card, Cell, Pulls, Reader, Stamps};
     use crate::shared::wave_ring::{checksum, unit_of, Copier, Link, Orders, Producer, RingPulls, CONTROL, GRAIN, NUMBERS, RING,
         STATUS, SUMS, SUM_WORDS, UNIT, UNITS};
     use std::sync::atomic::AtomicU64;
@@ -3698,6 +3698,93 @@ mod wave_ring {
             Ok(self.landed[rank][place..place + bytes].chunks_exact(GRAIN).enumerate()
                 .all(|(i, grain)| checksum(grain) == self.sums[(unit * UNIT + at) / GRAIN + i]))
         }
+    }
+    /// Part 1's reads: only their timing matters here.
+    impl Reader for Wire<'_> {
+        fn ranks(&self) -> usize { self.open.len() }
+        fn read(&mut self, rank: usize, _n: u64, bytes: usize) -> Result<()> { self.data(rank, 0, 0, bytes) }
+        fn done(&mut self, rank: usize) -> Result<bool> { Link::done(self, rank) }
+    }
+    impl Card for Wire<'_> {
+        fn compare_last(&mut self) -> Result<usize> { Ok(0) }
+        fn give_orders(&mut self, orders: &Orders) -> Result<()> {
+            for (i, word) in orders.words().iter().enumerate().rev() { self.memory.at(CONTROL + i * 8).store(*word, Ordering::Release); }
+            wait_for(|| self.memory.at(STATUS).load(Ordering::Acquire) == orders.generation);
+            Ok(())
+        }
+    }
+    /// The cells of the job script `part2c.py`, in its order (`part2c.py cells` prints them).
+    const CELLS: &str = "\
+1 1 512 0 3 0
+2 2 512 0 3 0
+3 1 512 0 3 0
+4 7 512 0 3 0 4
+5 1 512 0 3 0
+6 5 512 0 3 0 3 1
+7 6 512 0 3 0 3 1
+8 8 512 0 3 0 1 1 100
+9 1 512 0 3 0
+10 2 512 0 3 0
+11 1 512 0 3 0
+12 5 512 0 3 0 3
+13 1 512 0 3 0
+14 6 512 0 3 0 3
+15 1 512 0 3 0
+16 1 512 0 1 0";
+    /// The probe's own loop, driven by the control file like on the hardware, with short cells of 128 KiB chunks.
+    #[test]
+    fn every_cell_of_the_job_hands_over_to_the_next() {
+        let sums = sums();
+        let memory = Shared((0..TOTAL / 8).map(|_| AtomicU64::new(0)).collect());
+        let dir = std::env::temp_dir().join(format!("wave-cells-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stamps, stop, replies) = (Stamps::default(), AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: `memory` is aligned, large enough and outlives this thread.
+                let mut spark = unsafe { Producer::new(memory.base(), Slow { memory: &memory, ns: 100_000, open: None }, &sums) };
+                let mut answered = 0;
+                while !stop.load(Ordering::Acquire) {
+                    spark.poll().unwrap();
+                    if replies.load(Ordering::Acquire) > answered { answered += 1; spark.replied().unwrap(); }
+                }
+            });
+            let probe = scope.spawn(|| {
+                let mut wire = Wire { memory: &memory, ns: 60_000, open: vec![None, None, None], heard: vec![(0, Vec::new()); 3],
+                    landed: vec![vec![0; UNIT]; 3], sums: &sums };
+                run(&mut wire, &dir, &stamps, &stop)
+            });
+            for line in CELLS.lines() {
+                let id = line.split(' ').next().unwrap();
+                std::fs::write(dir.join("control"), line.replace(" 512 ", " 128 ")).unwrap();
+                let since = Instant::now();
+                while std::fs::read_to_string(dir.join("ack")).ok().as_deref() != Some(id) {
+                    assert!(!probe.is_finished(), "the probe ended at cell {id}");
+                    assert!(since.elapsed() < Duration::from_secs(15), "the probe did not take cell {id}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                for _ in 0..90 {
+                    stamps.posting(8);
+                    spin(Duration::from_micros(300));
+                    replies.fetch_add(1, Ordering::Release);
+                    stamps.landed(8);
+                    spin(Duration::from_millis(4));
+                }
+            }
+            stop.store(true, Ordering::Release);
+            probe.join().unwrap().unwrap();
+        });
+        let mut hung = Vec::new();
+        for id in 0..16 {
+            let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("cell-{id}.json"))).unwrap()).unwrap();
+            if let Some(place) = report.get("hung") { hung.push(format!("cell {id}: {place}")); }
+            let count = |key: &str| report["ring"][key].as_u64().unwrap_or(0);
+            assert_eq!(count("wrong_bytes_confirmed"), 0, "{report}");
+            if [6, 7, 8].contains(&id) { assert!(count("slots_checked") > 0, "{report}"); }
+            if [2, 10].contains(&id) { assert!(report["bytes"].as_u64() > Some(0), "{report}"); }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(hung.is_empty(), "{}", hung.join("\n"));
     }
     /// 200 waves with 3 ms gaps; the Spark's loop, the waves and the reader on a thread each.
     fn play(line: &str, copy_ns: u64) -> RingPulls {

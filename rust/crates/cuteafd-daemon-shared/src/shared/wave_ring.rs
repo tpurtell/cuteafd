@@ -201,6 +201,7 @@ pub trait Link {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase { Idle, Before, Data(usize), After(usize), Check(usize) }
+#[derive(Debug)]
 struct Lane { phase: Phase, open: bool, since: u64, posts: u64, next: u64, synced: bool, lands: u64, finished: bool, seen: Vec<u64>, same: Vec<bool> }
 /// The coordinator's side of one cell.
 pub struct RingPulls {
@@ -217,6 +218,9 @@ impl RingPulls {
             wrong_caught: 0, dropped: 0, polls: 0, resyncs: 0 }
     }
     pub fn idle(&self) -> bool { self.lanes.iter().all(|lane| !lane.open && lane.phase == Phase::Idle) }
+    /// Whether a transfer is in flight.
+    pub fn reading(&self) -> bool { self.lanes.iter().any(|lane| lane.open) }
+    pub fn place(&self) -> String { format!("{:?}", self.lanes) }
     pub fn step(&mut self, stamps: &Stamps, link: &mut impl Link, stop: bool) -> Result<()> {
         self.base.observe(stamps);
         let cell = self.base.cell;
@@ -274,7 +278,8 @@ impl RingPulls {
         let lane = &mut self.lanes[rank];
         if let Phase::Check(got) = lane.phase {
             // After the gap: copying from the card and summing takes longer than a read.
-            if !forced && !stop && v.gap() && v.lands == lane.lands { return Ok(()); }
+            // Bounded by the clock: no wave follows the last gap of a cell.
+            if !forced && !stop && v.gap() && v.lands == lane.lands && now <= v.land_ns + self.base.gap_ns { return Ok(()); }
             for j in 0..got {
                 self.checked += 1;
                 if !link.genuine(rank, j * cell.chunk, cell.chunk, unit_of(lane.next), j * cell.chunk)? {

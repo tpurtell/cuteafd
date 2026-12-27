@@ -94,7 +94,7 @@ pub trait Reader {
     fn done(&mut self, rank: usize) -> Result<bool>;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Flight { issued: u64, posts: u64, in_gap: bool }
 /// One cell's schedule and counters.
 pub struct Pulls {
@@ -124,6 +124,7 @@ let chunk_ns = first_chunk_ns(&cell);
             here: 0, carried: Vec::with_capacity(1 << 16), timed: 0, dry: 0, since: 0 }
     }
     pub fn idle(&self) -> bool { self.flights.iter().all(Option::is_none) }
+    pub fn place(&self) -> String { format!("flights {:?}", self.flights) }
     fn may_issue(&self, now: u64, v: &View, place: usize) -> bool {
         let started = now >= v.land_ns + place as u64 * self.cell.stagger_ns;
         match self.cell.arm {
@@ -339,20 +340,39 @@ impl Native {
     }
 }
 
-fn run(mut native: Native, dir: &Path, stamps: &Stamps, stop: &AtomicBool) -> Result<()> {
-    let start = Cell::parse("0 1 512 0 1 0")?;
-    let mut pulls = Pulls::new(start, stamps.view(), vec![0; native.ranks.len()]);
+/// The reads of both parts, and what happens between two cells.
+pub trait Card: Reader + wave_ring::Link {
+    /// Compares each rank's last landed chunk with its pattern and forgets it; no read is in flight.
+    fn compare_last(&mut self) -> Result<usize>;
+    fn give_orders(&mut self, orders: &wave_ring::Orders) -> Result<()>;
+}
+impl Card for Native {
+    fn compare_last(&mut self) -> Result<usize> {
+        let equal = self.compare()?;
+        for rank in &mut self.ranks { rank.last = None; }
+        Ok(equal)
+    }
+    fn give_orders(&mut self, orders: &wave_ring::Orders) -> Result<()> { self.order(orders) }
+}
+
+/// A cell that does not rest this long after the next one was asked for is given up, with a note of where it hung.
+const SWITCH_NS: u64 = 1_000_000_000;
+/// The whole probe: one cell after the other, as the control file asks.
+pub fn run(card: &mut impl Card, dir: &Path, stamps: &Stamps, stop: &AtomicBool) -> Result<()> {
+    let ranks = Reader::ranks(card);
+    let mut pulls = Pulls::new(Cell::parse("0 1 512 0 1 0")?, stamps.view(), vec![0; ranks]);
     let mut ring: Option<wave_ring::RingPulls> = None;
     let mut checked = now_ns();
+    let mut asked: Option<u64> = None;
     loop {
         let stopping = stop.load(Relaxed);
         let idle = match &mut ring {
-            Some(ring) => { ring.step(stamps, &mut native, stopping)?; ring.idle() }
-            None => { pulls.step(stamps, &mut native, stopping)?; pulls.idle() }
+            Some(ring) => { ring.step(stamps, card, stopping)?; ring.idle() }
+            None => { pulls.step(stamps, card, stopping)?; pulls.idle() }
         };
         if stopping && idle { return Ok(()); }
         let (now, v) = (now_ns(), stamps.view());
-        if now.saturating_sub(checked.max(v.post_ns).max(v.land_ns)) < 20_000_000 || !v.gap() || !idle {
+        if now.saturating_sub(checked.max(v.post_ns).max(v.land_ns)) < 20_000_000 {
             std::hint::spin_loop();
             continue;
         }
@@ -360,15 +380,29 @@ fn run(mut native: Native, dir: &Path, stamps: &Stamps, stop: &AtomicBool) -> Re
         let Ok(line) = std::fs::read_to_string(dir.join("control")) else { continue };
         let Ok(cell) = Cell::parse(&line) else { continue };
         if cell.id == pulls.cell.id { continue; }
-        let compared = native.compare()?;
-        let report = ring.as_ref().map_or_else(|| pulls.report(compared), wave_ring::RingPulls::report);
-        for rank in &mut native.ranks { rank.last = None; }
+        let mut hung = None;
+        if !idle || !v.gap() {
+            let waited = now - *asked.get_or_insert(now);
+            if waited < SWITCH_NS { continue; }
+            let place = format!("{v:?} {}", ring.as_ref().map_or_else(|| pulls.place(), wave_ring::RingPulls::place));
+            // A read in flight still writes to the landing buffer: it has to end before the next cell.
+            if ring.as_ref().map_or_else(|| !pulls.idle(), wave_ring::RingPulls::reading) {
+                ensure!(waited < 10 * SWITCH_NS, "cell {} hangs in a read: {place}", pulls.cell.id);
+                continue;
+            }
+            tracing::warn!(target: "cuteafd::timing", id = pulls.cell.id, %place, "wave pull cell given up");
+            hung = Some(place);
+        }
+        asked = None;
+        let compared = card.compare_last()?;
+        let mut report = ring.as_ref().map_or_else(|| pulls.report(compared), wave_ring::RingPulls::report);
+        if let Some(place) = hung { report["hung"] = place.into(); }
         tracing::info!(target: "cuteafd::timing", %report, "wave pull cell end");
         std::fs::write(dir.join(format!("cell-{}.json", pulls.cell.id)), report.to_string())?;
         pulls = Pulls::new(cell, v, pulls.next);
         let orders = wave_ring::Orders::of(&cell, cell.id + 1);
-        native.order(&orders)?;
-        ring = (cell.arm >= 5).then(|| wave_ring::RingPulls::new(Pulls::new(cell, stamps.view(), Vec::new()), orders, native.ranks.len()));
+        card.give_orders(&orders)?;
+        ring = (cell.arm >= 5).then(|| wave_ring::RingPulls::new(Pulls::new(cell, stamps.view(), Vec::new()), orders, ranks));
         tracing::info!(target: "cuteafd::timing", id = cell.id, "wave pull cell begin");
         std::fs::write(dir.join("ack"), cell.id.to_string())?;
     }
@@ -421,7 +455,7 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
     tracing::info!(ranks = native.ranks.len(), arena_bytes = ARENA, chunks_compared_equal = compared, "wave pull probe attached");
     let stop = Arc::clone(&probe.stop);
     probe.thread = Some(std::thread::Builder::new().name("wave-pulls".into()).spawn(move || {
-        if let Err(error) = run(native, &dir, stamps, &stop) {
+        if let Err(error) = run(&mut native, &dir, stamps, &stop) {
             tracing::error!("wave pull probe failed: {error:#}");
             let _ = std::fs::write(dir.join("failed"), format!("{error:#}"));
         }
