@@ -1846,6 +1846,62 @@ mod tests {
         assert!(ep1tp1.fits && ep1tp1.placement_supported, "2bpw 1xRTX+1Sp refused: {:?}", ep1tp1.hints);
     }
 
+    /// A plan with the cards of an earlier start has their budgets and the code that start had yet to load, as the server's
+    /// [`admission::Cards::Measured`]; without a sample, or with one that lacks the code, nothing passes for measured.
+    #[test]
+    fn a_sample_of_an_earlier_start_is_what_the_plan_counts_with() {
+        use cuteafd_core::memory_layout::DeviceKind;
+        use cuteafd_loader_placement::placement::planner::Baseline;
+        use cuteafd_loader_plan::plan::card_memory::CardMemorySamples;
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        const TOTAL: u64 = 101_973_491_712;
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw);
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let log = |free: [u64; 2], pending: Option<u64>| (0..2).map(|gpu| {
+            let sample = format!("INFO inv: runtime inventory device={gpu} family=\"ling33\" total_bytes={TOTAL} free_bytes={} sms=188 phase=PreWeight\n", free[gpu]);
+            let code = pending.map(|bytes| format!("INFO inv: loaded code reserved beside admission device={gpu} family=\"ling33\" pending_bytes={bytes}\n"));
+            sample + &code.unwrap_or_default()
+        }).collect::<String>();
+        let plan = |log: Option<String>| input.plan(&PlanOptions {
+            placement: ExpertPlacement::from_spark_ranks(0),
+            vision: MediaMode::Off,
+            layout: Some(LayoutOptions {
+                host_memory: Some(SimulatedHost::raptor().host_ram),
+                // What the launcher asks for may be more than the cards have.
+                rtx_bytes: vec![96 << 30; 2],
+                workspace_manifest: Some(programs.clone()),
+                context_tokens: 32768,
+                concurrency: 8,
+                card_memory_samples: log.map(|log| CardMemorySamples::parse_log("server.log", &log).unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        const FREE: [u64; 2] = [101_292_703_744, 101_100_000_000];
+        const PENDING: u64 = 71_303_168;
+        let measured = plan(Some(log(FREE, Some(PENDING)))).unwrap();
+        assert!(measured.fits, "{:?}", measured.hints);
+        assert!(measured.card_memory_sample.as_ref().unwrap().contains("family ling33"));
+        let ledger = measured.phase_ledger.as_ref().unwrap();
+        let cards = measured.memory_layout.as_ref().unwrap().devices.iter().filter(|device| device.kind == DeviceKind::Rtx).collect::<Vec<_>>();
+        for gpu in 0..2 {
+            let budget = &ledger.budgets[gpu];
+            assert!(matches!(budget.baseline, Baseline::Sampled { free, .. } if free == FREE[gpu]), "{budget:?}");
+            assert_eq!((budget.physical_bytes, cards[gpu].capacity_bytes), (TOTAL, TOTAL));
+        }
+        // The code still to load and the memory in use elsewhere are both taken from the pool.
+        let pool = |log| plan(Some(log)).unwrap().solver_placement.unwrap().pool_tokens;
+        let full = measured.solver_placement.as_ref().unwrap().pool_tokens;
+        assert!(pool(log(FREE, Some(PENDING + (2 << 30)))) < full && pool(log(FREE.map(|free| free - (2 << 30)), Some(PENDING))) < full);
+
+        let planned = plan(None).unwrap();
+        assert!(planned.card_memory_sample.is_none());
+        assert!(matches!(planned.phase_ledger.as_ref().unwrap().budgets[0].baseline, Baseline::Forecast { .. }));
+        let error = plan(Some(log(FREE, None))).err().expect("a sample without the code to load").to_string();
+        assert!(error.contains("missing 'loaded code reserved beside admission'"), "{error}");
+    }
+
     #[test]
     fn planner_4bpw_ep1_tp2_ep2_tp2_shortfall_and_six_spark_refusal() {
         static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];

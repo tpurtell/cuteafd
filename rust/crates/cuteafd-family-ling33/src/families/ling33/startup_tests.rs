@@ -188,6 +188,35 @@ fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> R
     Ok(())
 }
 
+/// Every option that the start settles is in the server's report with the value of the plan, the snapshots of the prefix
+/// cache included.
+#[test]
+fn the_report_has_the_values_of_the_plan() -> Result<()> {
+    use crate::shared::bench_seam::assert_resolved_args_seam;
+    let all = &["--rtx-expert-layers", "all"][..];
+    for (flags, entries, graphs) in [(&[][..], cuteafd_core::concurrency::prefix_entries(4).to_string(), "false"),
+        (&["--prefix-cache-entries", "7", "--decode-graphs", "auto"], "7".into(), "true"), (&["--prefix-cache-entries", "0"], "0".into(), "false")] {
+        let fixture = Fixture::new(testing::expert_code_2bpw, &[all, flags].concat())?;
+        let planned = fixture.planned()?;
+        let report = || -> Result<()> {
+            fixture.args.clone().check()?;
+            planned.publish(&fixture.args);
+            Ok(())
+        };
+        assert_resolved_args_seam::<super::super::serve::ServeArgs, _>("ling33", &[], report)?;
+        let ((), facts) = cuteafd_bench::context::capture_resolved(|| report().unwrap());
+        let mut context = cuteafd_bench::context::ServerContext::default();
+        facts.apply(&mut context);
+        let pool = planned.admitted.placement.pool_tokens.to_string();
+        for (name, value) in [("prefix-cache-entries", entries.as_str()), ("decode-graphs", graphs), ("pool-tokens", &pool), ("exl3-decode", "int8"),
+            ("mla-kv-cache", "fp8"), ("kda-state", "f32"), ("max-context-tokens", "131072"), ("decode-rows", "64"), ("rtx-expert-layers", "68")] {
+            let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
+            ensure!(found == Some(value), "{flags:?} {name}: {found:?}, not {value}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn the_still_tower_follows_the_admitted_device() -> Result<()> {
     use cuteafd_loader_plan::plan::encoder::EncoderKind;

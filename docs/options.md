@@ -1453,7 +1453,7 @@ whole-host anonymous growth cannot be attributed to this process from these logs
 | `--embedding-placement host\|gpu` | Same as `EMBEDDING=host\|gpu`. |
 | `--wip SLOT` | Serve a `./wip.sh` slot's artifacts. |
 | `--restart [--all]` | Replace running containers; `--all` also stops other instances. |
-| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
+| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `ling33`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
 | `--rotate-console-secret` | Re-provision the console unlock secret. |
 
 `./stop.sh [--config FILE] [--all]` stops the containers for that config
@@ -2786,7 +2786,9 @@ cache may decline captures under pressure. `DECODE_GRAPH_BUCKETS=auto`
 keeps exact rows pending hardware qualification. To inspect graph usage,
 run `scripts/dev/graph-prewarm-from-trace.py --family ling3 --ranks 1 --trace
 trace.json --output census.json` on a settled `GRAPH_TRACE` snapshot.
-The reported physical charge is specific to that run.
+The reported physical charge is specific to that run. `--family ling33` does
+the same for Ling-3.3 by row bucket, with the replays that requests made and
+the capture bytes of each; its engine warms every bucket and has no list.
 
 Ling-3.2-flash EXL3 K4 uses measured graph reserves on one RTX PRO 6000
 with four Sparks hosting all routed layers, exact rows, 16 sequences,

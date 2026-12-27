@@ -1391,7 +1391,7 @@ mod tests {
     fn plan_and_every_serve_command_share_context_syntax() {
         use clap::Parser;
         let mut commands = vec![vec!["cuteafd", "plan", "/model"]];
-        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-glm54", "serve-mimo",
+        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-glm54", "serve-ling33", "serve-mimo",
             "serve-qwen4", "serve-qwen35", "serve-kimi", "serve-step5", "serve-muse", "serve-muse-glimmer"] {
             let mut command = vec!["cuteafd", family, "--snapshot", "/model", "--native-lib", "/native.so"];
             if !matches!(family, "serve-qwen35" | "serve-muse-glimmer") { command.extend(["--peers", "127.0.0.1:19441"]); }
