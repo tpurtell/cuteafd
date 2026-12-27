@@ -482,7 +482,7 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 ## Optional performance levers
 
 For GLM 5.3 Flash FITQ 2.0, use a mounted checkpoint with `RTX_GPUS=2`,
-`SPARK_COUNT=0`, `SPECULATOR=off`, GPU embeddings and decode graphs enabled.
+`SPARK_COUNT=0`, GPU embeddings and decode graphs enabled.
 The standard server checks the installed routed programs and both cards’
 memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. SparkNest namespaces that require push delivery cannot
@@ -2169,7 +2169,7 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
       16 bits under `auto`. Requesting routed INT8 explicitly on a slot package fails startup.
     - **Both (`EXL3_DECODE=int8`):** runs stacked dense-core INT8 + paired routed INT8 under all routed INT8
       preconditions (paired trunk + active MTP, `DECODE_ROWS` up to 128, no `fq5`/`fq5p5` tiers).
-  - **GLM 5.3 Flash** serves mounted FITQ 2.0 targets on two RTX cards with `SPECULATOR=off`. Regular SM120
+  - **GLM 5.3 Flash** serves mounted FITQ 2.0 targets on two RTX cards, by default with its DFlash2 drafter. Regular SM120
     coordinator builds export its exact-row stacked dense INT8 decode (`core:int8`, `#1148`) and routed INT8 decode
     (`rtx:int8`, `#1115`, `#1193`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`) for 1 or 2 RTX cards,
     including the bundled NextN body. Up to 128 rows run in stripes of at most 64.

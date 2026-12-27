@@ -159,7 +159,7 @@ pub(crate) fn prepare<'v>(
         specs.len() == 2
             && admitted.working.spark_layers.is_empty()
             && admitted.solved.decisions.draft_home.is_none(),
-        "unexpected GLM Flash push participants"
+        "GLM Flash FITQ push loading takes two cards, without Sparks or a drafter"
     );
     let price = Price::new(view, admitted.encoder.as_slice())?;
     let dense = planned(view, attention, plans, |_, d| Ok(d))?;
