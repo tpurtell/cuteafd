@@ -1020,8 +1020,13 @@ pub(super) mod tests {
         split.prime(&library, peers, cfg.hidden, cfg.topk, prefill_cap)?;
         // Both links take the requests the planner charges, one by one (copy streams add zero device buffers).
         let allocated = |link: &PeerExchange<'_>| [0, 1].map(|rank| link.allocation_buffers().into_iter()
-            .filter(|(owner, name, _)| *owner == rank && name != "peer.progress").map(|(.., buffer)| buffer.bytes as u64).collect::<Vec<_>>());
-        assert_eq!(allocated(&split.pair.routes), [0; 2].map(|_: i32| head_split::route_requests(cfg.topk, prefill_cap)));
+            .filter(|(owner, ..)| *owner == rank).map(|(.., buffer)| buffer.bytes as u64).collect::<Vec<_>>());
+        let mut routes = head_split::route_requests(cfg.topk, prefill_cap);
+        // The route link's progress is charged separately by dual_peer_diagnostics.
+        if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+            routes.insert(routes.len() - 1, 256);
+        }
+        assert_eq!(allocated(&split.pair.routes), [routes.clone(), routes]);
         assert_eq!(allocated(&split.exchange), [0; 2].map(|_: i32| head_split::exchange_requests(cfg.hidden as u64, prefill_cap as u64, 1).unwrap()));
         assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some());
         engine.set_experts(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), local_layers: (0..LAYERS).collect(),

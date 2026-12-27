@@ -7393,10 +7393,16 @@ pub mod tests {
             // rtx1: 58, 9,686,064 B -> 799,696 B) plus the index tails added since: 4 and 6
             // full layers' tails and records, and on rtx0 the MTP layer's two tails.
             if mtp && !graphs && rows == 4096 && pool == Some(9_870_336) {
-                for (rank, expected_reqs, expected_small, expected_tail) in [
+                // The recorded run had diagnostics off. The two-slot expert link adds one
+                // 256-byte progress request per rank, inside the same pool block.
+                let progress = usize::from(peer_wait_diagnostics());
+                for (rank, base_reqs, base_small, base_tail) in [
                     (0usize, 89usize, 14_376_288u64 + 50_176 + 65_536 + 25_088, 162_976u64),
                     (1usize, 60usize, 9_686_064u64 + 75_264 + 98_304, 626_128u64),
                 ] {
+                    let expected_reqs = base_reqs + progress;
+                    let expected_small = base_small + 256 * progress as u64;
+                    let expected_tail = base_tail - 256 * progress as u64;
                     let pool_row = solved.facts.allowances.iter().find(|a| {
                         a.location == Location::coordinator(rank as u8)
                             && a.lifetime.contains(Phase::Ready, solved.facts.phase_order)

@@ -2852,7 +2852,7 @@ mod tests {
     /// geometry and the request lists the engine allocates from.
     #[test]
     fn head_split_admits_half_of_every_layer_on_both_gpus() {
-        use crate::families::qwen4::{head_split, resident::Qwen4Representation, weight_layout::head_split_arenas};
+        use crate::families::qwen4::{resident::Qwen4Representation, weight_layout::head_split_arenas};
         use crate::serving_capacity::{qwen_cache_geometry_heads_rows, qwen_graphs::qwen_heads_step_requests};
         let mut config = crate::plan::testing::qwen4_config(4);
         config["text_config"]["mtp_num_hidden_layers"] = 1.into();
@@ -2903,8 +2903,11 @@ mod tests {
                     let state: u64 = (0..4).map(|layer| bytes(&format!("qwen.layer.{layer}.half{gpu}.state"))).sum();
                     assert_eq!(state, target.active_state_per_sequence_bytes * 16 + target.speculative_replay_bytes
                         + target.retained_mark_bytes * 18, "GPU {gpu} state and marks");
-                    let exchange = shape.map_or_else(|| head_split::exchange_requests(2560, 4096, 1), |s| head_split::exchange_requests(2560, s.unit_rows, s.waves)).unwrap();
-                    assert_eq!(bytes(&format!("qwen.owner{gpu}.partials")), exchange.iter().sum::<u64>());
+                    let progress = if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+                        if shape.is_some() { 9 * 48 } else { 256 }
+                    } else { 0 };
+                    // Four FP32 partials per lane, one control block and one abort word on each GPU.
+                    assert_eq!(bytes(&format!("qwen.owner{gpu}.partials")), 4 * 4096 * 2560 * 4 + 256 + progress + 256);
                     assert_eq!(bytes(&format!("qwen.owner{gpu}.hops")) + bytes("qwen.hops"), 0, "no residual hop link");
                     let steps = qwen_heads_step_requests(&admission(gpu)).unwrap();
                     assert_eq!(bytes(&format!("qwen.owner{gpu}.step.")), steps.iter().map(|(_, step)| step.bytes()).sum::<u64>());
