@@ -206,6 +206,7 @@ mod tests {
 
     fn phase_profiles(profile: &CapacityProfile) -> crate::families::mimo_v2::capacity::MimoCapacityProfiles {
         crate::families::mimo_v2::capacity::MimoCapacityProfiles { weight_arenas: vec![vec![]; profile.devices.len()], resident_weights: vec![ResidentWeights(0); profile.devices.len()],
+            table_units: vec![vec![256]; profile.devices.len()],
             loading: profile.devices.iter().map(|costs| DeviceCosts { device: costs.device, reservations: vec![], pool_unit_bytes: 0, reserve_bytes: 0 }).collect(),
             post_target_kv: profile.devices.clone(), steady: profile.clone() }
     }
@@ -241,6 +242,34 @@ mod tests {
                     occupied: 0, source: "unit test".into(), assumed: false }; ranks],
                 cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram, 108 << 30, 6).unwrap(),
         }
+    }
+
+    #[test]
+    fn tp2_pool_tables_cross_the_shared_threshold_independently() {
+        use cuteafd_loader_placement::placement::planner::{ComponentKind, Operation, Recipe};
+        let (cfg, spark, no_spark) = fixture(2, 4096);
+        let mut facts = input(&cfg, &spark, &no_spark, 2, 4096);
+        let tokens = 4097 * spark.pool_unit_rows;
+        facts.pool = cuteafd_loader_placement::placement::prepare_pool(
+            cuteafd_loader_placement::placement::PoolFacts::new(4096, Some(tokens), spark.pool_unit_rows)).unwrap();
+        for profile in [&mut facts.spark, &mut facts.no_spark] {
+            for (costs, units) in profile.steady.devices.iter_mut().zip(&mut profile.table_units) {
+                units.push(3 * 4);
+                costs.pool_unit_bytes += 3 * 4;
+            }
+        }
+        let prepared = facts.prepare().unwrap();
+        let request = admission::production_request(4096, Some(tokens), Onboard::Layers(0),
+            prepared.recipe.prefill, Operation::Serving, ResidentWeights(u64::MAX), Default::default());
+        let contract = prepared.recipe.prepare(&request).unwrap();
+        let table = |index| {
+            let id = format!("rtx0.pool.table{index}");
+            &contract.components.iter().find(|component| matches!(&component.kind,
+                ComponentKind::Allocation { template, .. } if template.id == id)).unwrap().bytes
+        };
+        assert_eq!(table(0).at(4096).unwrap(), 1 << 20);
+        assert_eq!(table(0).at(4097).unwrap(), 2 << 20);
+        assert_eq!(table(1).at(4097).unwrap(), 4097 * 12);
     }
 
     #[test]

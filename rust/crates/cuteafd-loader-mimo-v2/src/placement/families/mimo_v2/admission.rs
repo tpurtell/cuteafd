@@ -872,16 +872,26 @@ impl Recipe for MimoRecipe<'_> {
                     contract.components.push(component);
                 }
                 let (records, tables) = self.pool_pages(profile, rank)?;
-                for (group, category, bytes, curve) in [
-                    ("records", Category::Kv, records,
-                        ByteCurve::paged(records, records, SM120_ALLOCATION_GRANULARITY_BYTES,
-                            self.pool_backings()?, maximum)),
-                    ("pool page tables", Category::Workspace, tables,
-                        ByteCurve::linear(tables, tables, maximum)),
-                ] {
-                    if bytes == 0 { continue; }
-                    let owner = Allocation::buffer(format!("rtx{rank}.pool.{group}"), location,
-                        bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth }, category, group);
+                let lifetime = Lifetime { first: Phase::Warmup, last: Phase::Growth };
+                if records > 0 {
+                    let owner = Allocation::buffer(format!("rtx{rank}.pool.records"), location,
+                        records, lifetime, Category::Kv, "records");
+                    let curve = ByteCurve::paged(records, records, SM120_ALLOCATION_GRANULARITY_BYTES,
+                        self.pool_backings()?, maximum);
+                    let mut component = Component::allocation(owner, curve, false, maximum);
+                    component.activation = activation.clone();
+                    contract.components.push(component);
+                }
+                // Decode and prefill have separate cudaMalloc requests. Only the
+                // table crossing 1 MiB leaves the shared small-request pool.
+                let units = profiles.table_units.get(rank).ok_or_else(|| invalid("missing table rank"))?;
+                if units.iter().try_fold(tables, |left, &unit| left.checked_sub(unit)) != Some(0) {
+                    return Err(invalid("workspace table units disagree with pool profile"));
+                }
+                for (index, &unit) in units.iter().enumerate() {
+                    let owner = Allocation::buffer(format!("rtx{rank}.pool.table{index}"), location,
+                        unit, lifetime, Category::Workspace, "pool page tables");
+                    let curve = ByteCurve::linear_rounded(unit, unit, maximum, SM120_ALLOCATION_GRANULARITY_BYTES);
                     let mut component = Component::allocation(owner, curve, false, maximum);
                     component.activation = activation.clone();
                     contract.components.push(component);
