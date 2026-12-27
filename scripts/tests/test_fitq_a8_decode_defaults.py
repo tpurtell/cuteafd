@@ -361,9 +361,16 @@ def _dense_live(dense, families, header, monkeypatch, live):
         if (row["input_features"], row["output_features"]) in shapes and row["output_program"].endswith("_bf16")}
 
 
-def _build_of(dense, families, monkeypatch, codes=()):
-    """The dense part of the PROGRAMS.json that the exporter's work list gives for these families, with the codes on
-    request; nothing is compiled."""
+def _release_codes(dense, families):
+    """The codes that a release of these families has besides fq6 and plain8."""
+    release = _load_module("fitq_dense_codes_release_scope", RELEASE_SCOPE)
+    return release.FITQ_DENSE_CODES if set(families) & set(dense.FITQ_EXTRA_FAMILIES) else ()
+
+
+def _build_of(dense, families, monkeypatch, codes=None):
+    """The dense part of the PROGRAMS.json that the exporter's work list gives for these families, with `codes` or
+    those of a release; nothing is compiled."""
+    codes = _release_codes(dense, families) if codes is None else codes
     for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
         monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
     header = {"architectures": list(families), "row_policies": dense.row_policies(families), "fitq_abi": 1}
@@ -371,7 +378,7 @@ def _build_of(dense, families, monkeypatch, codes=()):
     if codes:
         dense.add_fitq_extra_codes(work, header, families, codes)
     dense.add_fitq_a8_decode(work, header, families)
-    names = {item[1] for item in work} | {row["output_program"] for row in header["row_policies"]}
+    names = {item[1] for item in work} | {row[key] for row in header["row_policies"] for key in ("native_input", "output_program")}
     if live := tuple(f for f in ("glm54", "ling33") if f in families):
         names |= _dense_live(dense, families, header, monkeypatch, live)
     return header, [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
@@ -444,7 +451,9 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     dense = _load_module("fitq_a8_release_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     families = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33")
     assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
-    assert needs == dense.fitq_a8_decode_needs(), "the pinned SparkInfer has every code of the table"
+    listed = dense.fitq_a8_decode_needs()
+    assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
+        "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
         "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 12)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
@@ -465,9 +474,9 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
               for book in dense._codebooks(item[0], dense._bits(item)) if dense._is_fitq_codebook(book)}
     with monkeypatch.context() as patch:
         patch.setattr(dense, "_a8_decode_keys", lambda *_: merged)
-        broken = _build_of(dense, families, monkeypatch)
+        broken = _build_of(dense, families, monkeypatch, codes=())
     with pytest.raises(ValueError) as error:
-        check(*broken)
+        release.check_fitq_dense_int8_decode({name: {**need, "codes": []} for name, need in needs.items()}, *broken)
     text = str(error.value)
     assert "nemochonk (8): " in text and " | " not in text, text
     for n in (4608, 9216):
@@ -558,8 +567,9 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
     header, programs = _build_of(dense, built, monkeypatch)
     live = [p["name"] for p in programs if p["name"].endswith("_live")]
     outputs = [name for name in live if re.search(r"trellis_output_n\d+_bf16_live$", name)]
-    # 52 of the exporter, and the output step of each of the six widths.
-    assert (len(live), len(outputs)) == (58, 6)
+    # 52 of the exporter for fq6 and plain8, 24 for each other code, and the output step of each of the six widths.
+    codes = len(release.FITQ_DENSE_CODES)
+    assert (len(live), len(outputs)) == (58 + 24 * codes, 6)
     assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == ("glm" in built)
     checks = (lambda programs: release.check_fitq_dense_int8_decode(needs, header, programs),
               lambda programs: release.check_default_fitq_dense_a8_decode("glm54", {"glm54": needs["glm54"]}, header, programs))
@@ -568,7 +578,7 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
         for gone in ([name] for name in live):
             with pytest.raises(ValueError, match=r"families need: glm54 \(\d+\): live twin of "):
                 check([p for p in programs if p["name"] not in gone])
-        with pytest.raises(ValueError, match=r"families need: glm54 \(32\): live twin of "):
+        with pytest.raises(ValueError, match=rf"families need: glm54 \({32 + 16 * codes}\): live twin of "):
             check([p for p in programs if p["name"] not in live])
 
 
@@ -640,7 +650,7 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
         assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "glm54", "ling33")
         monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
-    needs = {name: release.fitq_dense_int8_decode(ROOT)[name]}
+    needs = {name: {**release.fitq_dense_int8_decode(ROOT)[name], "codes": []}}  # None of them is one a release has to have.
     header, programs = _build_of(dense, (name,), monkeypatch, codes)
     rows, stacks = header["row_policies"], header["a8_decode_stacks"]
     int8 = [row for row in rows if "a8_decode_program" in row]
@@ -685,6 +695,57 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
     check({**header, "row_policies": [*rows, other]}, programs)
     for key in ("a8_decode_input", "a8_decode_program"):
         refused({**header, "row_policies": [*rows, {**other, key: "not_there"}]}, programs)
+
+
+def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
+    """One list for the release, the placement export and the image check, with the codes of all width maps (#1449)."""
+    release = _load_module("fitq_dense_codes_release", RELEASE_SCOPE)
+    dense = _load_module("fitq_dense_codes_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    codes = release.FITQ_DENSE_CODES
+    maps = json.loads((ROOT / "scripts/tests/fixtures/fitq2-core-codes.json").read_text())
+    stored = {code for name, entry in maps.items() if name != "note"
+              for kind, found in entry["codes"].items() if kind != "experts" for code in found}
+    assert stored - {"fq6", "plain8"} <= set(codes) <= set(dense.FITQ_EXTRA_CODES)
+    program, = [job for job in json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"] if job[0] == "programs"]
+    assert program[2][program[2].index("--fitq-dense-codes") + 1] == ",".join(codes)
+
+    key, switches = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", release.FITQ_DENSE_CODE_SWITCHES
+    assert {switch.removesuffix("_AOT").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
+    matrix = ROOT / release.DEFAULT_MATRIX
+    derived = lambda scope, **environ: release.derive(ROOT, matrix, scope, {"HF_HUB_OFFLINE": "1", **environ})[0]
+    assert derived("all")[key] == ";".join(codes)
+    # A build without one of the families takes no codes, and an explicit scope only its own.
+    other = next(entry["name"] for entry in json.loads(matrix.read_text())["entries"] if entry.get("family") == "glm5")
+    assert derived(other)[key] == ""
+    for switch in switches:
+        name = f"CUTEAFD_RELEASE_{switch}"
+        assert derived(other, **{name: "ON"})[key] == ";".join(codes)
+        assert derived("explicit", **{name: "ON"})[key] == ""
+        assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"
+
+
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33"])
+def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, name):
+    release = _load_module("fitq_dense_codes_image", RELEASE_SCOPE)
+    dense = _load_module("fitq_dense_codes_image_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
+    needs = {name: release.fitq_dense_int8_decode(ROOT)[name]}
+    checks = (lambda *build: release.check_default_fitq_dense_a8_decode(family, needs, *build),
+              lambda *build: release.check_fitq_dense_int8_decode(needs, *build))
+    codes = release.FITQ_DENSE_CODES
+    for check in checks:
+        check(*_build_of(dense, (name,), monkeypatch))
+        for gone in codes:
+            build = _build_of(dense, (name,), monkeypatch, tuple(code for code in codes if code != gone))
+            with pytest.raises(ValueError, match=rf"{name} has no core program in {dense.FITQ_EXTRA_CODES[gone][0]}$"):
+                check(*build)
+    # The 16-bit and the INT8 prefill program of each matrix.
+    header, programs = _build_of(dense, (name,), monkeypatch)
+    for row in header["row_policies"]:
+        if row["codebook"] == "fitq_fq1p5" and "a8_program" in row:
+            for key in ("native_program", "a8_program"):
+                with pytest.raises(ValueError, match=rf"lacks programs of {row['shape']} in fitq_fq1p5: .*{row[key]}"):
+                    checks[0](header, [p for p in programs if p["name"] != "dense_trellis_k6_" + row[key]])
 
 
 def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):

@@ -730,10 +730,11 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     assert two["programs"] == ["dense_trellis_k6", "glm54", "glm54_tp2"] and two["context_split"]
 
     # Every matrix and stack that the family needs, as the release check reads them from the exporter's tables.
-    need = one["fitq_dense_int8_decode"]["glm54"]
+    need = release.fitq_dense_in_codes(one["fitq_dense_int8_decode"]["glm54"])
     row_policies = [
         {"shape": f"glm54_{n}", "input_features": k, "output_features": width, "sharded_side": side, "bits": bits,
          "codebook": book, "a8_decode_input": f"in_{k}_{book}", "a8_decode_program": f"trellis_glm54_{n}_a8_decode",
+         "native_program": f"core_{n}", "native_input": f"in16_{k}", "a8_program": f"core_{n}_a8",
          "output_program": f"out_{width}"} for n, (k, width, side, bits, book) in enumerate(need["matrices"])]
     stacks = [
         {"input_features": k, "output_widths": widths, "bits": bits, "codebook": book, "input_program": f"in_{k}_{book}",
@@ -744,7 +745,8 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     exact |= {stack[key] for stack in stacks for key in ("input_program", "core_program", "output_program")}
     exact |= {row["output_program"] for row in row_policies}
     decode = sorted(exact | {name + "_live" for name in exact})
-    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in decode]
+    others = {row[key] for row in row_policies for key in ("native_program", "native_input", "a8_program")}
+    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in (*decode, *sorted(others))]
     programs += [{"family": "glm54", "name": "glm54_norm", "op": "norm"},
                  {"family": "glm54", "name": "glm54_topk", "op": "scored_index_topk"},
                  {"family": "glm54_tp2", "name": "glm54_tp2_values", "op": "attention_stage"}]
@@ -798,6 +800,19 @@ def test_an_explicit_release_switch_reaches_the_native_build() -> None:
                                   check=True, env={"PATH": os.environ["PATH"], "role": role,
                                                    "CUTEAFD_RELEASE_DSV4_AOT": "OFF", **dict([seen.split("=")])}).stdout.splitlines()
             assert args == [f"-DCUTEAFD_ENABLE_GLM54_AOT={wanted}", f"-DCUTEAFD_CONTEXT_SPLIT_AOT={wanted}"]
+    # The dense FITQ codes, with their semicolons.
+    key, codes = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", ";".join(release.FITQ_DENSE_CODES)
+    line, = [line.strip().removesuffix("\\") for line in container.splitlines() if key in line]
+    flag, = [line.strip().removesuffix("\\") for line in (ROOT / "scripts/build/build-release-artifacts.sh").read_text().splitlines()
+             if "-DCUTEAFD_FITQ_DENSE_CODES=" in line]
+    for value in (codes, ""):
+        environ = {"PATH": os.environ["PATH"], key: value}
+        seen = subprocess.run(["bash", "-euc", f"set -- {line}; printf %s \"$2\""], text=True, capture_output=True, check=True, env=environ)
+        assert seen.stdout == f"{key}={value}"
+        for role, wanted in (("coordinator", value), ("expert", "")):
+            seen = subprocess.run(["bash", "-euo", "pipefail", "-c", f"printf '%s\n' {flag}"], text=True, capture_output=True,
+                                  check=True, env={**environ, "role": role})
+            assert seen.stdout == f"-DCUTEAFD_FITQ_DENSE_CODES={wanted}\n"
 
 
 def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:

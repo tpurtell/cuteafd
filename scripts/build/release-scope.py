@@ -21,7 +21,12 @@ import types
 PREFIX = 'CUTEAFD_RELEASE_'
 SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
-         'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
+         'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES', 'FITQ_DENSE_CODES')
+# The codes besides fq6 and plain8 that a release and the placement export (export-placement-inputs.py) have dense core
+# programs of, and the families that have them. FITQ picks the code of each core matrix, so a package can hold any.
+FITQ_DENSE_CODES = ('fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75', 'fq2', 'fq2p5', 'fq3', 'fq3p5',
+                    'fq4', 'fq4p5', 'fq5', 'fq5p5')
+FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
 PREVIOUS_RELEASE_FLOOR = {
     'EXPERT_FAMILIES': {'dsv4p:exl3-k23', 'glm:exl3-k45', 'glmf:exl3-k34', 'qwen4:exl3-k45',
@@ -402,6 +407,9 @@ def derive(repo, matrix, scope='all', environ=None):
             if key.endswith('MIMO_GEOMETRIES'):
                 value = value.replace(',', ';')
             result[key] = ';'.join(sorted(tokens(result[key]) | tokens(value)))
+    # An explicit scope names its own codes. CMake refuses codes in a build without one of the families.
+    if scope != 'explicit' and any(result[PREFIX + switch] == 'ON' for switch in FITQ_DENSE_CODE_SWITCHES):
+        result[PREFIX + 'FITQ_DENSE_CODES'] = ';'.join(FITQ_DENSE_CODES)
     if scope == 'all':
         # Card scopes are intentionally narrow. A complete release must instead
         # expose every alias backed by its enabled families' width-class objects.
@@ -493,7 +501,11 @@ def fitq_dense_int8_decode(repo):
         if not hasattr(exporter, 'fitq_a8_decode_needs'):
             return None
         exporter._probed = lambda name: True
-        return exporter.fitq_a8_decode_needs()
+        needs = exporter.fitq_a8_decode_needs()
+        codes = [list(exporter.FITQ_EXTRA_CODES[code][::-1]) for code in FITQ_DENSE_CODES]
+        for family, need in needs.items():
+            need['codes'] = codes if family in exporter.FITQ_EXTRA_FAMILIES else []
+        return needs
     finally:
         sys.path[:] = search_path
         if pinned is None:
@@ -936,18 +948,22 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
-    # `needs` leaves out the codes that a build has on request (fq0p5 through fq5p5). The exporter makes such a code
-    # for every fq6 matrix and stack of the family, or for none.
-    need, fq6 = needs[prefix], [6, 'fitq_q4k6']
+    # A code beyond those that the release has to have is there for all of the family, or not at all.
+    need = needs[prefix]
     codes = {(stack['bits'], stack['codebook']) for stack in stacks} | {(row.get('bits', 6), row['codebook']) for row in policies}
-    extra = sorted(codes - {tuple(matrix[3:]) for matrix in need['matrices']})
-    matrices = need['matrices'] + [[*matrix[:3], *code] for code in extra for matrix in need['matrices'] if matrix[3:] == fq6]
+    extra = codes - {tuple(code) for code in need['codes']} - {tuple(matrix[3:]) for matrix in need['matrices']}
+    need = {**need, 'codes': need['codes'] + [list(code) for code in sorted(extra)]}
+    known = fitq_dense_in_codes(need)['matrices']
     # Every matrix of a listed stack also runs alone; the engine stacks matrices of side 1 only.
     alone = [[stack['input_features'], width, 1, stack['bits'], stack['codebook']] for stack in stacks for width in stack['output_widths']]
-    matrices += [matrix for matrix in alone if matrix not in matrices]
     check_fitq_dense_int8_decode({prefix: dict(
-        need, matrices=matrices, stacks=need['stacks'] + [[*stack[:2], *code] for code in extra for stack in need['stacks'] if stack[2:] == fq6],
-    )}, dense, programs, (prefix,))
+        need, matrices=need['matrices'] + [matrix for matrix in alone if matrix not in known])}, dense, programs, (prefix,))
+    # Their 16-bit and INT8 prefill programs have no list of their own; the exporter writes them with the matrix.
+    for row in policies:
+        if [row.get('bits', 6), row['codebook']] in need['codes']:
+            missing = [row.get(key) for key in ('native_program', 'native_input', 'output_program', 'a8_program')
+                       if f'dense_trellis_k6_{row.get(key)}' not in names]
+            require(not missing, f"PROGRAMS.json lacks programs of {row['shape']} in {row['codebook']}: {missing}")
     for stack in stacks:
         require(all('dense_trellis_k6_' + stack[key] in names for key in ('input_program', 'core_program', 'output_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
@@ -964,6 +980,14 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
 
 # Its decode graphs run only live twins of the dense INT8 decode programs; the engine refuses a build without one.
 FITQ_DENSE_A8_DECODE_LIVE_ONLY = ('glm54', 'ling33')
+
+
+def fitq_dense_in_codes(need):
+    """The matrices and stacks of a family in fq6 and plain8, and each one of fq6 in all of its `codes` too."""
+    codes, fq6 = need['codes'], [6, 'fitq_q4k6']
+    return {**need,
+            'matrices': need['matrices'] + [[*matrix[:3], *code] for code in codes for matrix in need['matrices'] if matrix[3:] == fq6],
+            'stacks': need['stacks'] + [[*stack[:2], *code] for code in codes for stack in need['stacks'] if stack[2:] == fq6]}
 
 
 def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
@@ -985,9 +1009,14 @@ def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
         return matrices, stacks
 
     exact, live = listed(''), listed('_live')
+    built = {(row.get('bits', 6), row.get('codebook')) for row in dense.get('row_policies', [])}
     problems = []
     for family in [name for name in dense.get('architectures', []) if name in needs] if families is None else families:
-        need = needs[family]
+        lacks = [book for bits, book in needs[family]['codes'] if (bits, book) not in built]
+        if lacks:
+            problems.append(f'{family} has no core program in {", ".join(lacks)}')
+            continue
+        need = fitq_dense_in_codes(needs[family])
         absent = []
         for (matrices, stacks), twin in ((exact, ''), (live, 'live twin of '))[:1 + (family in FITQ_DENSE_A8_DECODE_LIVE_ONLY)]:
             absent += [f'{twin}{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
