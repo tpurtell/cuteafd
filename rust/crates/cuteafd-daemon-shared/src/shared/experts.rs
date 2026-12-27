@@ -24,6 +24,7 @@ pub mod local;
 pub mod paired_load;
 pub mod pull;
 pub mod pull_attach;
+pub mod pull_check;
 pub mod pull_link;
 pub mod pull_ring;
 pub mod pull_transport;

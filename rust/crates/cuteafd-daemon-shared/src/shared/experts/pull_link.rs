@@ -41,13 +41,15 @@ pub struct EngineLink<B: RemoteArenaBackend, W: Words> {
     budget: Arc<PortBudget>,
     /// While a ticket is open for a card: its place in line for reads and for the order writes.
     waiting: [Option<(Waiting, Waiting)>; CARDS],
+    /// `fail` was called: nothing is submitted any more.
+    stopped: bool,
 }
 
 impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
     /// Joins every engine to `budget`, so a drain that proves nothing closes the port.
     pub fn new(mut lanes: Vec<Lane<B>>, words: W, cards: Vec<CardRegion>, budget: Arc<PortBudget>) -> Self {
         for lane in &mut lanes { lane.engine.attach_port_budget(Arc::clone(&budget)); }
-        Self { lanes, words, cards, budget, waiting: [None, None] }
+        Self { lanes, words, cards, budget, waiting: [None, None], stopped: false }
     }
 }
 
@@ -55,6 +57,7 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
     fn ranks(&self) -> usize { self.lanes.len() }
 
     fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool> {
+        anyhow::ensure!(!self.stopped, "the expert pull's connections were taken down");
         let rkey = self.lanes[rank].rkey;
         let device = |card: u8| self.cards[card as usize].device;
         let read = |device: i32, bytes: usize| self.budget.try_read(Class::Pull, rank as u8, device, bytes as u32);
@@ -90,6 +93,7 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
     fn head(&self, rank: usize, index: usize) -> u64 { self.words.get(rank * RANK_WORDS + index) }
 
     fn fail(&mut self, reason: &str) -> bool {
+        self.stopped = true;
         self.waiting = [None, None];
         let mut proven = true;
         for (rank, lane) in self.lanes.iter_mut().enumerate() {

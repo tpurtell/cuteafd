@@ -145,7 +145,7 @@ fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>) -> Result<
         let id = lane.engine.submit(RemoteArenaOpcode::Read, vec![TransferOp { local_region: buffer.region(), local_offset: 0,
             remote_offset: ring::CATALOG as u64, rkey: lane.rkey, bytes: (words * 4) as u32 }], None)?;
         ensure!(lane.engine.wait(id, deadline.saturating_duration_since(Instant::now()))?, "Spark rank {rank}: the catalog read did not complete");
-        let read: Vec<u32> = buffer.as_slice()[..words * 4].chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().expect("four bytes"))).collect();
+        let read: Vec<u32> = buffer.as_slice()[..words * 4].chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().expect("four bytes"))).collect();
         catalogs.push(Catalog::parse(&read).with_context(|| format!("Spark rank {rank}"))?);
         buffer.deregister()?;
     }
