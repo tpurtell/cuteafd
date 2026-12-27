@@ -281,7 +281,7 @@ impl<'a> MlaDraftStorage<'a> {
                 "MLA draft vocabulary workspace disagrees with admission");
         }
         let selector_bytes = layout.selector_workspace_bytes()?;
-        if layout.kind().is_dflash() {
+        if layout.parts().selector_top_k > 0 {
             ensure!(selector_bytes == expected("topk_workspace")?,
                 "MLA draft top-k workspace disagrees with admission");
             let drafted = layout.capacity().block_rows - layout.capacity().max_batch_sequences;
@@ -694,7 +694,8 @@ impl<'a> Workspace<'a> {
     fn admitted_mla(library: &'a NativeLibrary, cfg: &DflashConfig, sequences: usize, target_projection: TargetProjection,
         layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         owners: &mut AdmittedBuffers<Dev<'a>>) -> Result<Self> {
-        let plain = layout.kind().is_ml4();
+        let parts = layout.parts();
+        let selector = parts.selector_top_k > 0;
         let head = if layout.has_head() {
             let head_workspace = owners.take("head_workspace")?;
             let head = if target_projection == TargetProjection::Bf16 {
@@ -703,21 +704,21 @@ impl<'a> Workspace<'a> {
                     cfg.hidden as u32, (sequences * cfg.block) as u32, cfg.vocab as u32,
                     cuteafd_ffi::programs::HeadMode::Gemm)? })
             } else { None };
-            let landing_bytes = if plain { layout.host_owner("host.landing")?.bytes }
+            let landing_bytes = if parts.host_landing { layout.host_owner("host.landing")?.bytes }
                 else { sequences * cfg.drafts() * 20 };
             Some(HeadWorkspace { head, _head_workspace: head_workspace, logits: owners.take("logits")?,
                 anchors: owners.take("anchors")?, ids: owners.take("ids")?, tokens: owners.take("tokens")?,
                 landing: crate::shared::memory::HostAllocation::new(library, landing_bytes, Tag::staging("shared/dflash-landing"))?,
-                unary: if plain { None } else { Some(owners.take("unary")?) },
-                candidates: if plain { None } else { Some(owners.take("candidates")?) },
-                projected: if plain { None } else { Some(owners.take("projected")?) },
-                features: if plain { None } else { Some(owners.take("features")?) },
-                topk_workspace: if plain { None } else { Some(owners.take("topk_workspace")?) },
+                unary: if selector { Some(owners.take("unary")?) } else { None },
+                candidates: if selector { Some(owners.take("candidates")?) } else { None },
+                projected: if selector { Some(owners.take("projected")?) } else { None },
+                features: if selector { Some(owners.take("features")?) } else { None },
+                topk_workspace: if selector { Some(owners.take("topk_workspace")?) } else { None },
             })
         } else { None };
-        let dflash = if plain { None } else { Some(DflashWorkspace {
+        let dflash = if parts.convolved { Some(DflashWorkspace {
             conv: owners.take("conv")?, dynamic: owners.take("dynamic")?,
-        }) };
+        }) } else { None };
         Ok(Self { sequences, dflash,
             h: owners.take("h")?, n: owners.take("n")?, delta: owners.take("delta")?,
             gate_up: owners.take("gate_up")?, act: owners.take("act")?,
@@ -725,7 +726,7 @@ impl<'a> Workspace<'a> {
             positions: owners.take("positions")?,
             attention: AttentionWorkspace::Mla(MlaWorkspace {
                 query: owners.take("query")?,
-                q_residual: if plain { None } else { Some(owners.take("q_residual")?) },
+                q_residual: if parts.q_residual { Some(owners.take("q_residual")?) } else { None },
                 attention: owners.take("attention")?, lse: owners.take("lse")?,
                 scratch: owners.take("native_scratch")?, lengths: owners.take("lengths")?,
                 query_offsets: owners.take("query_offsets")?, slots: owners.take("native_slots")?,
@@ -3555,7 +3556,7 @@ impl<'a> DflashDrafter<'a> {
             let landing = |offset: usize, bytes: usize| cuteafd_ffi::CuteafdHostBuffer {
                 ptr: host.ptr.cast::<u8>().add(offset).cast(), bytes, ..host };
             let token_buffer = if let DraftContext::Mla(context) = &self.context {
-                if context.layout.kind().is_ml4() {
+                if context.layout.parts().host_landing {
                     let views = context.layout.result_views(s_count)?;
                     ensure!(views[1].offset + views[1].bytes <= w.head()?.landing.buffer.bytes,
                         "draft landing differs from admitted host view");
