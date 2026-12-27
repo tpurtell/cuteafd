@@ -610,10 +610,19 @@ pub fn low_tile(code: &str, words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Refuses a matrix without whole blocks of 128, and inputs that are not whole rows.
+fn whole_rows([n, k]: [usize; 2], x: &[f32]) -> Result<()> {
+    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0 && !x.is_empty() && x.len() % k == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    Ok(())
+}
+
 /// The outputs `[rows, N]` of a matrix in a code below 2 bits with both rotations, for the inputs `x`, `[rows, K]`.
 /// `parts` are the stored bytes of its `streams` and `s_row`, of its input signs and of its `out_signs`.
 pub fn low_outputs(code_name: &str, [n, k]: [usize; 2], [streams, s_row, inputs, outputs]: [&[u8]; 4], x: &[f32]) -> Result<Vec<f32>> {
+    whole_rows([n, k], x)?;
     let (_, words, unit) = code(code_name)?;
+    let (found, wanted) = ([streams, s_row, inputs, outputs].map(<[u8]>::len), [n / 16 * (k / 16) * words * 4, n * 4, k / 8, n / 8]);
+    ensure!(found == wanted, "a [{n}, {k}] matrix in {code_name} has parts of {found:?} bytes, not {wanted:?}");
     let centre = match code_name { "fq0p5" => 1.5, "fq0p75" => 1.0, "fq1" => 7.5, _ => 15.0 };
     let flips = unpack_signs(inputs, k)?;
     let x: Vec<f32> = x.chunks_exact(k).flat_map(|x| {
@@ -663,7 +672,7 @@ pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, see
     const NAME: &str = "lm_head.weight";
     const BAND: usize = 1024;
     let [n, k] = shape;
-    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0 && !x.is_empty() && x.len() % k == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    whole_rows(shape, x)?;
     if slots::FITQ2_CODE_LADDER.iter().any(|&(name, marker)| name == code && fitq_low_code(marker)) {
         let (_, parts) = linear_record(code, shape, [128, 128], "HEAD.in", seed);
         let part = |field: &str| parts.iter().find(|part| part.0 == field).unwrap().3.as_slice();
