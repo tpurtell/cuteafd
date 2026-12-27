@@ -165,7 +165,24 @@ REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS = 72.0
 REMOTE_UNIT_MIN_AGE_HOURS = 336.0  # 14 days
 BUILD_CACHE_NOATIME_MIN_AGE_HOURS = 72.0
 WORK_SCRATCH_MIN_AGE_HOURS = 24.0
+WORK_DATA_SCRATCH_MIN_AGE_HOURS = 72.0
+STALE_WIP_CONTAINER_WARN_HOURS = 48.0
 WIP_SLOT_META_MIN_AGE_HOURS = 48.0
+WORK_DATA_PROTECTED_TOP_DIRS = frozenset({
+    'gc-archive',
+    'host-gc',
+    'host-storage',
+    'remote-units',
+    'operator-uploads',
+    'scratch',
+})
+_WORK_DATA_YEAR_OR_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}(?:-[0-9]{2}-[0-9]{2})?$')
+_WORK_DATA_RECEIPT_SUFFIXES = (
+    '.json', '.jsonl', '.log', '.md', '.txt', '.csv', '.tsv', '.parquet',
+    '.png', '.jpg', '.jpeg', '.svg', '.pdf', '.sh',
+    '.exit', '.exit.ephemeral', '.exit.tmp', '.patch', '.bundle', '.id',
+    '.yaml', '.yml', '.toml',
+)
 REMOTE_TMP_ALLOWED_RE = re.compile(
     r'^(?:duel(?:[-_0-9][A-Za-z0-9._-]*)?'
     r'|fitq[A-Za-z0-9._-]+'
@@ -185,6 +202,8 @@ REMOTE_UNIT_DIR_SUFFIXES = ('.claim',)
 SECONDARY_ROOT_KINDS = frozenset({
     'legacy_build',
     'work_scratch',
+    'work_data_scratch',
+    'work_data_build_cache',
     'remote_task_snapshot',
     'remote_tmp',
     'remote_var_tmp',
@@ -454,6 +473,7 @@ class Candidate:
     reason: str = ''
     newest_mtime: float = 0.0
     newest_atime: float = 0.0
+    stopped_early: bool = False
 
 
 @dataclass
@@ -6303,9 +6323,14 @@ def scan(
     use_atime: bool = False,
     atime_lag_secs: float = 0.0,
     include_dir_mtime: bool = False,
+    watch_inodes: set[int] | frozenset[int] | None = None,
 ) -> None:
     """Fill newest timestamp (mtime, or max(atime, mtime) when use_atime=True), allocated bytes and inodes;
     refuse to cross st_dev mount boundaries (N1, I-A, I-R4-1).
+
+    When ``watch_inodes`` is provided (e.g. plan mode's fixed ``held_inodes`` snapshot), only
+    matching inodes are recorded in ``candidate.inodes``, avoiding multi-million-int sets across
+    multi-TiB Cargo trees while keeping ``candidate.inodes & held_inodes`` identical.
 
     Directory ``st_mtime`` counts everywhere outside anchored Cargo target subtrees (so freshly created
     directories populated with old-mtime files via ``cp -p`` / ``copy2`` / hardlinks — including non-Cargo
@@ -6342,12 +6367,15 @@ def scan(
                 stop_early=stop_early, use_atime=True,
                 atime_lag_secs=atime_lag_secs,
                 include_dir_mtime=include_dir_mtime,
+                watch_inodes=watch_inodes,
             )
         finally:
             os.close(dir_fd)
         return
     root_dev = root_info.st_dev
-    seen: set[tuple[int, int]] = set()
+    # Every visited entry stays on root_dev, directories are visited once, and st_nlink <= 1
+    # entries cannot be hardlinked elsewhere; track only multi-link non-directory inodes.
+    seen: set[int] = set()
 
     def _merge_empty_target_subtree(done_subtree: list) -> bool:
         if not done_subtree[0]:
@@ -6357,9 +6385,11 @@ def scan(
                 candidate.newest_atime = done_subtree[2]
             if done_subtree[3] > candidate.newest:
                 candidate.newest = done_subtree[3]
-            return stop_early and _is_candidate_recent(
+            if stop_early and _is_candidate_recent(
                 candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
-            )
+            ):
+                candidate.stopped_early = True
+                return True
         return False
 
     def record_stat(info: os.stat_result, target_subtree: list | None) -> bool:
@@ -6382,14 +6412,23 @@ def scan(
                 target_subtree[2] = info.st_atime
             if entry_ts > target_subtree[3]:
                 target_subtree[3] = entry_ts
-        candidate.inodes.add(info.st_ino)
-        key = (info.st_dev, info.st_ino)
-        if key not in seen:
-            seen.add(key)
+        if watch_inodes is None:
+            candidate.inodes.add(info.st_ino)
+        elif watch_inodes and info.st_ino in watch_inodes:
+            candidate.inodes.add(info.st_ino)
+        if is_dir or info.st_nlink <= 1:
             candidate.allocated += info.st_blocks * 512
-        return stop_early and (not deferred_dir) and _is_candidate_recent(
+        else:
+            ino = info.st_ino
+            if ino not in seen:
+                seen.add(ino)
+                candidate.allocated += info.st_blocks * 512
+        if stop_early and (not deferred_dir) and _is_candidate_recent(
             candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
-        )
+        ):
+            candidate.stopped_early = True
+            return True
+        return False
 
     root_is_dir = stat.S_ISDIR(root_info.st_mode)
     root_subtree: list | None = (
@@ -6480,12 +6519,47 @@ def _scan_tree(
     use_atime: bool = False,
     atime_lag_secs: float = 0.0,
     include_dir_mtime: bool = False,
+    watch_inodes: set[int] | frozenset[int] | None = None,
 ) -> tuple[float, int, set[int], str]:
     cand = Candidate(path, 'tree')
     scan(
         cand, cutoff, stop_early=stop_early, use_atime=use_atime,
         atime_lag_secs=atime_lag_secs, include_dir_mtime=include_dir_mtime,
+        watch_inodes=watch_inodes,
     )
+    return cand.newest, cand.allocated, cand.inodes, cand.reason
+
+
+def _scan_tree_cached(
+    path: Path,
+    cutoff: float,
+    *,
+    stop_early: bool = True,
+    scan_cache: dict | None = None,
+    cache_cutoff: float | None = None,
+    watch_inodes: set[int] | frozenset[int] | None = None,
+) -> tuple[float, int, set[int], str]:
+    """Cached wrapper around ``scan()`` that reuses complete scans across early_reclaim & cutoff checks."""
+    if scan_cache is not None and path in scan_cache:
+        cached = scan_cache[path]
+        if len(cached) == 6:
+            c_newest, c_alloc, c_inodes, c_err, c_complete, c_watched = cached
+        elif len(cached) == 5:
+            c_newest, c_alloc, c_inodes, c_err, c_complete = cached
+            c_watched = None
+        else:
+            c_newest, c_alloc, c_inodes, c_err = cached
+            c_complete, c_watched = False, None
+        inodes_ok = (c_watched is None) or (
+            watch_inodes is not None and (c_watched is watch_inodes or c_watched == watch_inodes)
+        )
+        if inodes_ok and (c_complete or (stop_early and (cache_cutoff is None or cutoff == cache_cutoff))):
+            return c_newest, c_alloc, c_inodes, c_err
+    cand = Candidate(path, 'tree')
+    scan(cand, cutoff, stop_early=stop_early, watch_inodes=watch_inodes)
+    complete = (not cand.stopped_early) and (not cand.reason)
+    if scan_cache is not None and (complete or (stop_early and (cache_cutoff is None or cutoff == cache_cutoff))):
+        scan_cache[path] = (cand.newest, cand.allocated, cand.inodes, cand.reason, complete, watch_inodes)
     return cand.newest, cand.allocated, cand.inodes, cand.reason
 
 
@@ -6501,11 +6575,12 @@ def scan_fd(
     use_atime: bool = False,
     atime_lag_secs: float = 0.0,
     include_dir_mtime: bool = False,
+    watch_inodes: set[int] | frozenset[int] | None = None,
 ) -> None:
     """Descriptor-bound equivalent of scan(), refusing to cross st_dev mount boundaries (N1, I-A, I-R4-1)."""
     me = os.getuid()
     root_dev = target_stat.st_dev
-    seen: set[tuple[int, int]] = set()
+    seen: set[int] = set()
     ignored = set(ignore_inodes)
     adjusted = adjusted_mtimes or {}
     stopped_early = False
@@ -6523,21 +6598,29 @@ def scan_fd(
                 candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
             ):
                 stopped_early = True
+                candidate.stopped_early = True
                 return True
         return False
 
     def record(info: os.stat_result, target_subtree: list | None) -> bool:
         nonlocal stopped_early
-        key = (info.st_dev, info.st_ino)
         is_dir = stat.S_ISDIR(info.st_mode)
         deferred_dir = is_dir and target_subtree is not None
-        if key not in ignored:
+        if not ignored and not adjusted:
             mtime = info.st_mtime
-            if key in adjusted:
-                expected_ns, prior_mtime = adjusted[key]
-                if info.st_mtime_ns == expected_ns:
-                    mtime = prior_mtime
             ts = max(info.st_atime, mtime) if use_atime else mtime
+            skip_ts = False
+        else:
+            key = (info.st_dev, info.st_ino)
+            skip_ts = key in ignored
+            if not skip_ts:
+                mtime = info.st_mtime
+                if key in adjusted:
+                    expected_ns, prior_mtime = adjusted[key]
+                    if info.st_mtime_ns == expected_ns:
+                        mtime = prior_mtime
+                ts = max(info.st_atime, mtime) if use_atime else mtime
+        if not skip_ts:
             if not deferred_dir:
                 if not is_dir and target_subtree is not None:
                     target_subtree[0] = True
@@ -6554,14 +6637,22 @@ def scan_fd(
                     target_subtree[2] = info.st_atime
                 if ts > target_subtree[3]:
                     target_subtree[3] = ts
-        candidate.inodes.add(info.st_ino)
-        if key not in seen:
-            seen.add(key)
+        if watch_inodes is None:
+            candidate.inodes.add(info.st_ino)
+        elif watch_inodes and info.st_ino in watch_inodes:
+            candidate.inodes.add(info.st_ino)
+        if is_dir or info.st_nlink <= 1:
             candidate.allocated += info.st_blocks * 512
+        else:
+            ino = info.st_ino
+            if ino not in seen:
+                seen.add(ino)
+                candidate.allocated += info.st_blocks * 512
         if stop_early and (not deferred_dir) and _is_candidate_recent(
             candidate, cutoff, use_atime=use_atime, atime_lag_secs=atime_lag_secs,
         ):
             stopped_early = True
+            candidate.stopped_early = True
             return True
         return False
 
@@ -6742,7 +6833,7 @@ def _measure_kept_bytes(
         return top_st.st_blocks * 512
 
     root_dev = top_st.st_dev
-    seen: set[tuple[int, int]] = {(top_st.st_dev, top_st.st_ino)}
+    seen: set[int] = set()
     total = top_st.st_blocks * 512
     visited = 1
     flags = _DIR_OPEN_FLAGS | (_O_NOATIME if (noatime and _O_NOATIME) else 0)
@@ -6788,11 +6879,15 @@ def _measure_kept_bytes(
                     visited += 1
                     if info.st_dev != root_dev or stat.S_ISLNK(info.st_mode):
                         continue
-                    key = (info.st_dev, info.st_ino)
-                    if key not in seen:
-                        seen.add(key)
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    if is_dir or info.st_nlink <= 1:
                         total += info.st_blocks * 512
-                    if stat.S_ISDIR(info.st_mode):
+                    else:
+                        ino = info.st_ino
+                        if ino not in seen:
+                            seen.add(ino)
+                            total += info.st_blocks * 512
+                    if is_dir:
                         child_fd = _open_dir(cur_fd, name)
                         if child_fd is not None:
                             try:
@@ -6981,6 +7076,108 @@ def _scan_protected_content_markers(
     return ''
 
 
+def _scan_work_data_receipt_markers(
+    entry: Path,
+    *,
+    max_depth: int = _CONTENT_MARKER_SCAN_MAX_DEPTH,
+    max_entries: int = _CONTENT_MARKER_SCAN_MAX_ENTRIES,
+) -> str:
+    """Fail-closed scan refusing any receipts, JSON/JSONL, logs, scripts, or report files under work/data/scratch."""
+    try:
+        top_st = os.lstat(entry)
+    except OSError as error:
+        return f'protected: work_data_receipt_stat_failed ({error})'
+    if stat.S_ISLNK(top_st.st_mode):
+        return 'protected: refusing_symlink'
+    if not stat.S_ISDIR(top_st.st_mode):
+        return ''
+
+    root_dev = top_st.st_dev
+    try:
+        root_fd = os.open(entry, _DIR_OPEN_FLAGS)
+    except OSError as error:
+        return f'protected: work_data_receipt_unreadable ({error})'
+
+    visited = 0
+    stack: list[tuple[int, int]] = [(root_fd, 0)]
+    try:
+        while stack:
+            cur_fd, depth = stack.pop()
+            try:
+                try:
+                    sc_entries = list(os.scandir(cur_fd))
+                except OSError as error:
+                    return f'protected: work_data_receipt_unreadable ({error})'
+                for de in sc_entries:
+                    visited += 1
+                    if visited > max_entries:
+                        return 'protected: work_data_receipt_scan_limit_exceeded'
+                    name = de.name
+                    low = name.lower()
+                    if low.endswith(_WORK_DATA_RECEIPT_SUFFIXES) or '.exit.ephemeral.tmp.' in low:
+                        return f'protected: work_data_receipt_or_log ({name})'
+                    try:
+                        is_link = de.is_symlink()
+                        is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
+                    except OSError as error:
+                        return f'protected: work_data_receipt_unreadable ({error})'
+                    if is_dir:
+                        if depth >= max_depth:
+                            return 'protected: work_data_receipt_scan_depth_exceeded'
+                        try:
+                            child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+                        except OSError as error:
+                            return f'protected: work_data_receipt_unreadable ({error})'
+                        try:
+                            cst = os.fstat(child_fd)
+                        except OSError as error:
+                            os.close(child_fd)
+                            return f'protected: work_data_receipt_unreadable ({error})'
+                        if cst.st_dev != root_dev:
+                            os.close(child_fd)
+                            return 'protected: work_data_receipt_cross_device_mount'
+                        stack.append((child_fd, depth + 1))
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+    return ''
+
+
+def _stale_wip_container_warnings(kept_containers: list[dict], cache_root: Path) -> list[str]:
+    """Emit read-only visibility warnings for kept running WIP containers older than 48h holding mounts."""
+    out: list[str] = []
+    real_root = real(cache_root) if cache_root.exists() else None
+    for entry in kept_containers:
+        if not entry.get('running'):
+            continue
+        if entry.get('wip_role') == 'golden':
+            continue
+        age_h = float(entry.get('age_hours') or 0.0)
+        if age_h < STALE_WIP_CONTAINER_WARN_HOURS:
+            continue
+        raw_mount = entry.get('wip_mount')
+        if not raw_mount:
+            continue
+        mount_label = str(raw_mount)
+        if real_root is not None:
+            try:
+                mount_label = Path(raw_mount).relative_to(real_root).as_posix()
+            except ValueError:
+                mount_label = Path(raw_mount).name or mount_label
+        reasons = entry.get('reasons') or []
+        top_reason = str(reasons[0]) if reasons else 'kept'
+        out.append(
+            f'stale_wip_container_holding_mount:{entry.get("target", "")} '
+            f'(age={age_h:.1f}h, mount={mount_label}, kept={top_reason})'
+        )
+    return out
+
+
 def _collect_present_wip_instances(
     cache_root: Path,
     containers: list[ContainerInfo],
@@ -7144,6 +7341,28 @@ def _secondary_relative_parts(path: Path, root: Path, kind: str) -> tuple[str, .
         if len(parts) == 3 and parts[0] == 'work' and parts[1] == 'scratch' and not parts[2].startswith('.'):
             return parts
         raise PermissionError(f'path outside work/scratch/: {path}')
+    if kind == 'work_data_scratch':
+        if (
+            len(parts) == 4
+            and parts[0] == 'work'
+            and parts[1] == 'data'
+            and parts[2] == 'scratch'
+            and not parts[3].startswith('.')
+        ):
+            return parts
+        raise PermissionError(f'path outside work/data/scratch/: {path}')
+    if kind == 'work_data_build_cache':
+        if (
+            len(parts) == 4
+            and parts[0] == 'work'
+            and parts[1] == 'data'
+            and not parts[2].startswith('.')
+            and parts[2] not in WORK_DATA_PROTECTED_TOP_DIRS
+            and not _WORK_DATA_YEAR_OR_DATE_RE.fullmatch(parts[2])
+            and _is_cargo_target_dir_name(parts[3])
+        ):
+            return parts
+        raise PermissionError(f'path outside allowed work/data/<dir>/target*: {path}')
     if kind == 'remote_task_snapshot':
         if (
             len(parts) == 4
@@ -7232,7 +7451,7 @@ def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str
         if stat.S_ISLNK(info.st_mode):
             raise PermissionError(f'refusing symlink target: {child_name!r}')
         is_dir = stat.S_ISDIR(info.st_mode)
-        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_task_snapshot', 'remote_worktree_extra') and not is_dir:
+        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_task_snapshot', 'remote_worktree_extra', 'work_data_scratch', 'work_data_build_cache') and not is_dir:
             raise PermissionError(f'refusing non-directory {kind}: {child_name!r}')
         if kind == 'remote_unit':
             if not (is_dir or stat.S_ISREG(info.st_mode)):
@@ -7267,6 +7486,11 @@ def _open_secondary_candidate_fd(root_fd: int, root: Path, path: Path, kind: str
                     os.close(target_fd)
                     os.close(parent_fd)
                     return None, child_name, None, None, ancestor_inodes, [], set(), {}, snap_err
+            if kind == 'work_data_build_cache':
+                if not (_is_cargo_target_dir_name(child_name) and _has_cargo_target_marker_fd(target_fd, root_dev=target_stat.st_dev)):
+                    os.close(target_fd)
+                    os.close(parent_fd)
+                    return None, child_name, None, None, ancestor_inodes, [], set(), {}, 'not_anchored_cargo_target'
             if kind == 'remote_unit':
                 lfd, _, lreason = _acquire_flock_at(
                     target_fd, 'launch.lock', create_if_missing=False, label=f'{child_name}/launch.lock',
@@ -11073,12 +11297,14 @@ def _evaluate_wip_container(
         if bpath is not None:
             reasons.append(f'wip_mount_in_use_by_process:{bpath}')
         if not reasons:
-            if scan_cache is not None and c.wip_mount in scan_cache and not early_reclaim:
-                newest, _alloc, inodes, scan_err = scan_cache[c.wip_mount]
-            else:
-                newest, alloc, inodes, scan_err = _scan_tree(c.wip_mount, cutoff, stop_early=not early_reclaim)
-                if scan_cache is not None and not early_reclaim:
-                    scan_cache[c.wip_mount] = (newest, alloc, inodes, scan_err)
+            newest, _alloc, inodes, scan_err = _scan_tree_cached(
+                c.wip_mount,
+                cutoff,
+                stop_early=not early_reclaim,
+                scan_cache=scan_cache,
+                cache_cutoff=cutoff,
+                watch_inodes=held_inodes,
+            )
             if scan_err:
                 reasons.append(f'wip_mount_scan_failed:{scan_err}')
             elif not early_reclaim and newest >= cutoff:
@@ -11674,9 +11900,14 @@ def _plan_host_filesystem(
         if is_remote and remote_worktree_extra_roots
         else []
     )
+    work_data_dir: Path | None = (
+        (peerswarm_state_dir / 'work' / 'data')
+        if (peerswarm_state_dir is not None and _is_real_dir(peerswarm_state_dir / 'work' / 'data'))
+        else None
+    )
     remote_units_dir: Path | None = (
-        (peerswarm_state_dir / 'work' / 'data' / 'remote-units')
-        if (peerswarm_state_dir is not None and _is_real_dir(peerswarm_state_dir / 'work' / 'data' / 'remote-units'))
+        (work_data_dir / 'remote-units')
+        if (work_data_dir is not None and _is_real_dir(work_data_dir / 'remote-units'))
         else None
     )
     extra_roots = tuple(dict.fromkeys(
@@ -11686,7 +11917,7 @@ def _plan_host_filesystem(
             real_tmp_root,
             real_var_tmp_root,
             *real_wt_extra_roots,
-            (remote_units_dir if state_root is None else None),
+            (work_data_dir if state_root is None else None),
         )
         if r is not None
     ))
@@ -11873,7 +12104,7 @@ def _plan_host_filesystem(
                     ignore_pids=ignore_busy_pids,
                 ))
                 if not cand.reasons:
-                    newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True)
+                    newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True, watch_inodes=held_inodes)
                     cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
                     if scan_err:
                         cand.reasons.append(scan_err)
@@ -11925,7 +12156,7 @@ def _plan_host_filesystem(
                 if cont_err:
                     cand.reasons.append(cont_err)
                 if not cand.reasons:
-                    newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True)
+                    newest, alloc, inodes, scan_err = _scan_tree(entry, cutoff, stop_early=True, watch_inodes=held_inodes)
                     cand.newest, cand.allocated, cand.inodes = max(newest, pub_mtime), alloc, inodes
                     if scan_err:
                         cand.reasons.append(scan_err)
@@ -12140,13 +12371,14 @@ def _plan_host_filesystem(
             except OSError:
                 pass
             return cand
-        use_scan_cache = scan_cache is not None and not early_reclaim and eff_cutoff == cutoff
-        if use_scan_cache and entry in scan_cache:
-            newest, alloc, inodes, scan_err = scan_cache[entry]
-        else:
-            newest, alloc, inodes, scan_err = _scan_tree(entry, eff_cutoff, stop_early=not early_reclaim)
-            if use_scan_cache:
-                scan_cache[entry] = (newest, alloc, inodes, scan_err)
+        newest, alloc, inodes, scan_err = _scan_tree_cached(
+            entry,
+            eff_cutoff,
+            stop_early=not early_reclaim,
+            scan_cache=scan_cache,
+            cache_cutoff=cutoff,
+            watch_inodes=held_inodes,
+        )
         cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
         if scan_err:
             cand.reasons.append(scan_err)
@@ -12254,7 +12486,7 @@ def _plan_host_filesystem(
             except OSError:
                 pass
             return cand
-        newest, alloc, inodes, scan_err = _scan_tree(checkout, cutoff, stop_early=False)
+        newest, alloc, inodes, scan_err = _scan_tree(checkout, cutoff, stop_early=False, watch_inodes=held_inodes)
         cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
         if scan_err:
             cand.reasons.append(scan_err)
@@ -12676,6 +12908,8 @@ def _plan_host_filesystem(
             rel_prefix = {
                 'legacy_build': 'legacy-cache',
                 'work_scratch': 'state',
+                'work_data_scratch': 'state',
+                'work_data_build_cache': 'state',
                 'remote_task_snapshot': 'state',
                 'remote_tmp': 'tmp-root',
                 'remote_var_tmp': 'var-tmp-root',
@@ -12766,7 +13000,7 @@ def _plan_host_filesystem(
         bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
         if bpath is not None:
             cand.reasons.append(f'in_use_by_process:{bpath}')
-        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra'):
+        if kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra', 'work_data_scratch', 'work_data_build_cache'):
             live_unix_socks, unix_socks_err = _get_live_unix_sockets()
             unix_r = _find_live_unix_socket_reason(entry, live_unix_socks, unix_socks_err)
             if unix_r:
@@ -12813,7 +13047,7 @@ def _plan_host_filesystem(
                 if not is_entry_dir:
                     cand.allocated = st_e.st_blocks * 512
                 return cand
-            newest, alloc, inodes, scan_err = _scan_tree(entry, sec_cutoff, stop_early=True)
+            newest, alloc, inodes, scan_err = _scan_tree(entry, sec_cutoff, stop_early=True, watch_inodes=held_inodes)
             cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
             if scan_err:
                 cand.reasons.append(scan_err)
@@ -12826,7 +13060,11 @@ def _plan_host_filesystem(
             return cand
 
         cand_ids = _extract_candidate_item_ids(entry.name)
+        if kind == 'work_data_build_cache':
+            cand_ids |= _extract_candidate_item_ids(entry.parent.name)
         open_r = _matching_open_item_reason(entry.name, open_item_ids)
+        if not open_r and kind == 'work_data_build_cache':
+            open_r = _matching_open_item_reason(entry.parent.name, open_item_ids)
         if open_r:
             cand.reasons.append(open_r)
         active_hits = sorted(cand_ids & active_item_ids)
@@ -12842,6 +13080,15 @@ def _plan_host_filesystem(
                 cand.reasons.append('protected: item_policy_unavailable')
             else:
                 sec_meta['closed_worktree_binding'] = entry.name
+        elif kind in ('work_data_scratch', 'work_data_build_cache'):
+            if item_policy is None:
+                cand.reasons.append('protected: item_policy_unavailable')
+            else:
+                closed_hits = sorted(cand_ids & closed_item_ids)
+                if closed_hits:
+                    sec_meta['item_id'] = closed_hits[0]
+            if kind == 'work_data_build_cache' and not _is_cargo_target_dir_path(str(entry), entry.name):
+                cand.reasons.append('not_anchored_cargo_target')
         elif kind == 'remote_var_tmp' and cand_ids:
             if item_policy is None:
                 cand.reasons.append('protected: item_policy_unavailable')
@@ -12854,18 +13101,23 @@ def _plan_host_filesystem(
             if open_wi and open_wi not in cand.reasons:
                 cand.reasons.append(open_wi)
         slot_tokens = tuple(wip_slots_map.get(wip_instance, ())) if wip_instance else ()
+        parent_tok = entry.parent.name if kind == 'work_data_build_cache' else ''
         sec_tokens = tuple(dict.fromkeys(
-            t for t in (entry.name, wip_instance, f'wip-{wip_instance}' if wip_instance else '', *slot_tokens)
+            t for t in (entry.name, parent_tok, wip_instance, f'wip-{wip_instance}' if wip_instance else '', *slot_tokens)
             if t
         ))
         cand.reasons.extend(_active_ref_reasons(
             active_refs, full_path=str(entry), rel_path=rel_sub, tokens=sec_tokens,
             ignore_pids=ignore_busy_pids,
         ))
-        if kind in ('remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra') and not cand.reasons:
+        if kind in ('remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra', 'work_data_scratch', 'work_data_build_cache') and not cand.reasons:
             cm_r = _scan_protected_content_markers(entry, kind=kind)
             if cm_r:
                 cand.reasons.append(cm_r)
+        if kind == 'work_data_scratch' and not cand.reasons:
+            rc_r = _scan_work_data_receipt_markers(entry)
+            if rc_r:
+                cand.reasons.append(rc_r)
         if check_pmul and not cand.reasons:
             pmul_r = _match_pmul_or_sparkinfer(entry, host_sparkinfer_revs, host_pmul_shas)
             if pmul_r:
@@ -12873,7 +13125,7 @@ def _plan_host_filesystem(
         if cand.reasons:
             cand.newest = st_e.st_mtime
             return cand
-        newest, alloc, inodes, scan_err = _scan_tree(entry, sec_cutoff, stop_early=True)
+        newest, alloc, inodes, scan_err = _scan_tree(entry, sec_cutoff, stop_early=True, watch_inodes=held_inodes)
         cand.newest, cand.allocated, cand.inodes = newest, alloc, inodes
         if scan_err:
             cand.reasons.append(scan_err)
@@ -13044,6 +13296,59 @@ def _plan_host_filesystem(
                 min_age_hours=REMOTE_UNIT_MIN_AGE_HOURS,
             )
             (kept if cand.reasons else reclaimable).append(cand)
+
+    # 10h. #1491: Strictly receipt-preserving work/data scratch & anchored Cargo target caches
+    #      (>=72h, same-UID, zero active jobs/open items/open fds/mounts/locks; NEVER dated YYYY/,
+    #      gc-archive, host-gc, host-storage, remote-units, operator-uploads, or receipt/JSON/log dirs).
+    if work_data_dir is not None and peerswarm_state_dir is not None:
+        wd_scratch = work_data_dir / 'scratch'
+        if _is_real_dir(wd_scratch):
+            try:
+                wds_entries = sorted(wd_scratch.iterdir())
+            except OSError:
+                wds_entries = []
+            for child in wds_entries:
+                if child.name.startswith('.'):
+                    continue
+                cmode = _lstat_mode(child)
+                if cmode is None or stat.S_ISLNK(cmode) or not stat.S_ISDIR(cmode):
+                    continue
+                cand = eval_secondary_candidate(
+                    child, peerswarm_state_dir, 'work_data_scratch',
+                    min_age_hours=WORK_DATA_SCRATCH_MIN_AGE_HOURS, check_pmul=True,
+                )
+                (kept if cand.reasons else reclaimable).append(cand)
+        try:
+            wd_top_entries = sorted(work_data_dir.iterdir())
+        except OSError:
+            wd_top_entries = []
+        for top_dir in wd_top_entries:
+            if (
+                top_dir.name.startswith('.')
+                or top_dir.name in WORK_DATA_PROTECTED_TOP_DIRS
+                or _WORK_DATA_YEAR_OR_DATE_RE.fullmatch(top_dir.name)
+            ):
+                continue
+            tmode = _lstat_mode(top_dir)
+            if tmode is None or stat.S_ISLNK(tmode) or not stat.S_ISDIR(tmode):
+                continue
+            try:
+                sub_entries = sorted(top_dir.iterdir())
+            except OSError:
+                continue
+            for sub in sub_entries:
+                if not _is_cargo_target_dir_name(sub.name):
+                    continue
+                smode = _lstat_mode(sub)
+                if smode is None or stat.S_ISLNK(smode) or not stat.S_ISDIR(smode):
+                    continue
+                if not _is_cargo_target_dir_path(str(sub), sub.name):
+                    continue
+                cand = eval_secondary_candidate(
+                    sub, peerswarm_state_dir, 'work_data_build_cache',
+                    min_age_hours=WORK_DATA_SCRATCH_MIN_AGE_HOURS, check_pmul=True,
+                )
+                (kept if cand.reasons else reclaimable).append(cand)
 
     # 11. G9b: Populate real allocated bytes for kept candidates in plan mode so operators see where space sits.
     if measure_kept:
@@ -13465,6 +13770,7 @@ def _plan_host_build_caches(
                             stop_early=True, use_atime=bc_use_atime,
                             atime_lag_secs=bc_atime_lag,
                             include_dir_mtime=True,
+                            watch_inodes=held_inodes,
                         )
                         newest, allocated, inodes, scan_err = (
                             cand_bc.newest, cand_bc.allocated, cand_bc.inodes, cand_bc.reason,
@@ -14556,6 +14862,8 @@ def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map:
         return tuple(t for t in (cand.path.name, str(cand.meta.get('sha12') or ''), str(cand.meta.get('head_sha') or '')) if t)
     if cand.kind == 'remote_unit':
         return tuple(dict.fromkeys(t for t in (cand.path.name, str(cand.meta.get('unit_base') or '')) if t))
+    if cand.kind == 'work_data_build_cache':
+        return tuple(dict.fromkeys(t for t in (cand.path.name, cand.path.parent.name) if t))
     return tuple(t for t in (cand.path.name, wip_inst, f'wip-{wip_inst}' if wip_inst else '', *slot_tokens) if t and t != 'tmp')
 
 
@@ -14833,9 +15141,9 @@ def run_host_agent(payload: dict) -> dict:
         if is_remote and ps_state_init is not None:
             agent_extra_roots_list.append(ps_state_init)
         elif ps_state_init is not None:
-            ru_init = ps_state_init / 'work' / 'data' / 'remote-units'
-            if _is_real_dir(ru_init):
-                agent_extra_roots_list.append(real(ru_init))
+            wd_init = ps_state_init / 'work' / 'data'
+            if _is_real_dir(wd_init):
+                agent_extra_roots_list.append(real(wd_init))
         if legacy_cache_root is not None and _is_real_dir(legacy_cache_root):
             rlr_init = real(legacy_cache_root)
             if rlr_init != rr_init and not related(rlr_init, rr_init):
@@ -15402,6 +15710,8 @@ def run_host_agent(payload: dict) -> dict:
         kept_out.extend(docker_kept)
         kept_out.extend(trash_kept)
 
+        if include_scraps:
+            warnings.extend(_stale_wip_container_warnings(kept_containers, cache_root))
         reclaimable_docker_images = sum(1 for d in docker_reclaimable if d.get('kind') == 'docker_image')
         reclaimable_docker_bytes = sum(int(d.get('bytes', 0)) for d in docker_reclaimable)
         reclaimable_bytes = (
@@ -16128,6 +16438,7 @@ def run_host_agent(payload: dict) -> dict:
                                 break
                     if not pin_r and cand.kind in (
                         'build', 'ad_hoc_cache', 'legacy_build', 'work_scratch',
+                        'work_data_scratch', 'work_data_build_cache',
                         'remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra',
                     ):
                         try:
@@ -16256,7 +16567,7 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': cand.allocated, 'reasons': [f'rechecked:{proc_busy}'], 'meta': cand.meta,
                             })
                             continue
-                        if cand.kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra'):
+                        if cand.kind in ('remote_tmp', 'remote_var_tmp', 'remote_worktree_extra', 'work_data_scratch', 'work_data_build_cache'):
                             fresh_unix_socks, fresh_unix_err = _load_live_unix_socket_paths()
                             unix_r = _find_live_unix_socket_reason(cand.path, fresh_unix_socks, fresh_unix_err)
                             if unix_r:
@@ -16367,6 +16678,21 @@ def run_host_agent(payload: dict) -> dict:
                                 re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
                         elif cand.kind in ('ad_hoc_cache', 'remote_task_snapshot', 'remote_var_tmp'):
                             re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                        elif cand.kind in ('work_data_scratch', 'work_data_build_cache'):
+                            if item_policy is None:
+                                re_extra_reason = 'protected: item_policy_unavailable'
+                            else:
+                                re_ids = _extract_candidate_item_ids(cand.path.name)
+                                if cand.kind == 'work_data_build_cache':
+                                    re_ids |= _extract_candidate_item_ids(cand.path.parent.name)
+                                if re_ids & open_item_ids:
+                                    re_extra_reason = f'active_open_item:#{sorted(re_ids & open_item_ids)[0]}'
+                                elif re_ids & active_item_ids:
+                                    re_extra_reason = f'active_item:#{sorted(re_ids & active_item_ids)[0]}'
+                            if not re_extra_reason:
+                                re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                            if not re_extra_reason and cand.kind == 'work_data_scratch':
+                                re_extra_reason = _scan_work_data_receipt_markers(cand.path)
                         elif cand.kind == 'wip_slot_meta':
                             c_slot_m = str(cand.meta.get('slot') or '')
                             if not fleet_wip_slots_prune_allowed:
@@ -17972,6 +18298,8 @@ def run_host_agent(payload: dict) -> dict:
                     else:
                         errors.append(bp_err)
 
+        if include_scraps:
+            warnings.extend(_stale_wip_container_warnings(kept_containers, cache_root))
         reclaimable_docker_images_apply = sum(1 for d in docker_reclaimable if d.get('kind') == 'docker_image')
         reclaimable_docker_bytes_apply = sum(int(d.get('bytes', 0)) for d in docker_reclaimable)
         free_after = _free_bytes_safe(cache_root) if cache_root.is_dir() else 0

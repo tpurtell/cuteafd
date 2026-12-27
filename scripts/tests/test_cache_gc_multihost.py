@@ -16848,3 +16848,264 @@ def test_proc_net_unix_relative_socket_paths_protected_plan_and_apply(cluster, m
         finally:
             secret_sub.chmod(0o755)
 
+
+def test_default_plan_timeout_raised_to_900s_and_cli_matches():
+    assert mh.DEFAULT_PLAN_TIMEOUT == 900
+    cache_gc_cli = (ROOT / 'scripts/dev/cache-gc').read_text(encoding='utf-8')
+    assert "parser.add_argument('--remote-timeout', type=int, default=900," in cache_gc_cli
+
+
+def test_scan_optimizations_preserve_hardlink_dedup_watch_inodes_and_early_reclaim_cache(tmp_path, monkeypatch):
+    tree = tmp_path / 'build-tree'
+    tree.mkdir()
+    age_80h = FIXED_NOW.timestamp() - 80 * 3600
+    f1 = _make_file(tree / 'a.o', age=age_80h, content=b'a' * 8192)
+    f2 = tree / 'a-hardlink.o'
+    os.link(f1, f2)
+    f3 = _make_file(tree / 'single.rlib', age=age_80h, content=b'b' * 16384)
+    _backdate_tree(tree, age=age_80h)
+
+    watched = {os.lstat(f3).st_ino}
+    cutoff = FIXED_NOW.timestamp() - 3 * 3600
+
+    # 1. scan() with watch_inodes records ONLY matching inodes while keeping identical allocated bytes
+    #    (including hardlink deduplication across f1/f2!).
+    full_cand = agent.Candidate(tree, 'tree')
+    agent.scan(full_cand, cutoff, stop_early=False)
+    watched_cand = agent.Candidate(tree, 'tree')
+    agent.scan(watched_cand, cutoff, stop_early=False, watch_inodes=watched)
+    assert watched_cand.allocated == full_cand.allocated
+    assert watched_cand.newest == full_cand.newest
+    assert watched_cand.inodes == watched
+    assert watched_cand.inodes < full_cand.inodes
+    assert not watched_cand.stopped_early
+
+    # Hardlink dedup: allocating f1 + f2 counts f1's blocks once, plus f3 + tree dir blocks.
+    expected_alloc = (
+        os.lstat(tree).st_blocks * 512
+        + os.lstat(f1).st_blocks * 512
+        + os.lstat(f3).st_blocks * 512
+    )
+    assert watched_cand.allocated == expected_alloc
+    assert agent._measure_kept_bytes(tree) == expected_alloc
+
+    # 2. scan_fd() with watch_inodes matches full scan_fd() allocated bytes & newest mtime.
+    tfd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tst = os.fstat(tfd)
+        fd_full = agent.Candidate(tree, 'tree')
+        agent.scan_fd(fd_full, cutoff, target_fd=tfd, target_stat=tst, stop_early=False)
+        fd_watched = agent.Candidate(tree, 'tree')
+        agent.scan_fd(fd_watched, cutoff, target_fd=tfd, target_stat=tst, stop_early=False, watch_inodes=watched)
+        assert fd_watched.allocated == fd_full.allocated == expected_alloc
+        assert fd_watched.newest == fd_full.newest
+        assert fd_watched.inodes == watched
+    finally:
+        os.close(tfd)
+
+    # 3. _scan_tree_cached reuses complete early_reclaim (stop_early=False) scans without re-walking!
+    real_scan = agent.scan
+    scan_calls = {'n': 0}
+
+    def _counting_scan(*args, **kwargs):
+        scan_calls['n'] += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(agent, 'scan', _counting_scan)
+    cache: dict = {}
+    r1 = agent._scan_tree_cached(tree, cutoff, stop_early=False, scan_cache=cache, cache_cutoff=cutoff, watch_inodes=watched)
+    r2 = agent._scan_tree_cached(tree, cutoff, stop_early=False, scan_cache=cache, cache_cutoff=cutoff, watch_inodes=watched)
+    r3 = agent._scan_tree_cached(tree, cutoff - 3600, stop_early=True, scan_cache=cache, cache_cutoff=cutoff, watch_inodes=watched)
+    assert scan_calls['n'] == 1, f'complete early_reclaim scan must be reused without walking again: {scan_calls}'
+    assert r1 == r2 == r3
+    # Different watch_inodes set MUST miss cache and re-scan cleanly (fail-closed correctness).
+    other_watched = {os.lstat(f1).st_ino}
+    r4 = agent._scan_tree_cached(tree, cutoff, stop_early=False, scan_cache=cache, cache_cutoff=cutoff, watch_inodes=other_watched)
+    assert scan_calls['n'] == 2
+    assert r4[2] == other_watched
+
+
+def test_stale_running_wip_container_over_48h_emits_mount_warning(cluster):
+    raptor_cache = cluster['raptor_cache']
+    stale_mount = raptor_cache / 'builds/wip-stale-48h'
+    young_mount = raptor_cache / 'builds/wip-young-12h'
+    exited_mount = raptor_cache / 'builds/wip-exited-72h'
+    for d in (stale_mount, young_mount, exited_mount):
+        _make_file(d / 'slots/s1/META.json', age=FRESH_TS)
+        _backdate_tree(d, age=FRESH_TS)
+
+    # FIXED_NOW is 2026-12-10T12:00:00Z; stale_60h is 60h old (>48h), young_12h is 12h old (<48h).
+    t_60h = (FIXED_NOW - dt.timedelta(hours=60)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    t_12h = (FIXED_NOW - dt.timedelta(hours=12)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    c_stale = _container_obj(
+        'a1' * 32, 'cuteafd-coordinator-wip-stale-48h', running=True,
+        created=t_60h, started=t_60h, wip_mount=stale_mount, wip_instance='stale-48h',
+    )
+    c_young = _container_obj(
+        'b2' * 32, 'cuteafd-coordinator-wip-young-12h', running=True,
+        created=t_12h, started=t_12h, wip_mount=young_mount, wip_instance='young-12h',
+    )
+    c_exited_kept = _container_obj(
+        'c3' * 32, 'cuteafd-coordinator-wip-exited-72h', running=False,
+        created=t_60h, started=t_60h, finished=t_60h, wip_mount=exited_mount, wip_instance='exited-72h',
+    )
+    # Keep c_stale busy via docker top so it is kept (not reclaimed) while >48h old!
+    top_map = {
+        'a1' * 32: [0, 'PID PPID COMMAND COMMAND\n10 1 sleep sleep infinity\n11 10 cargo cargo build\n'],
+        'b2' * 32: [0, 'PID PPID COMMAND COMMAND\n20 1 sleep sleep infinity\n21 20 cargo cargo build\n'],
+    }
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_stale_warn', cluster['tmp'] / 'dk_stale_warn.json',
+        [c_stale, c_young, c_exited_kept], top_map=top_map,
+    )
+
+    def run_raptor(payload: dict) -> dict:
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    warnings = rep['hosts'][0]['warnings']
+    stale_warns = [w for w in warnings if w.startswith('stale_wip_container_holding_mount:')]
+    assert len(stale_warns) == 1, warnings
+    assert 'cuteafd-coordinator-wip-stale-48h' in stale_warns[0]
+    assert 'builds/wip-stale-48h' in stale_warns[0]
+    assert not any('young-12h' in w or 'exited-72h' in w for w in stale_warns)
+
+
+def test_work_data_scratch_and_anchored_cargo_targets_preserve_receipts_and_open_items(cluster, monkeypatch):
+    raptor_cache = cluster['raptor_cache']
+    state_dir = raptor_cache.parent
+    work_data = state_dir / 'work' / 'data'
+    age_96h = FIXED_NOW.timestamp() - 96 * 3600
+    age_12h = FIXED_NOW.timestamp() - 12 * 3600
+
+    # Seed closed item #444 and open item #555 in PeerSwarm DB.
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, branch, worktree_path) VALUES (444, 'closed work', 'done', '', '')")
+    conn.execute("INSERT INTO items (id, title, status, branch, worktree_path) VALUES (555, 'open work', 'in_progress', '', '')")
+    conn.commit()
+    conn.close()
+
+    # 1. work/data/scratch/*
+    wd_scratch_clean = work_data / 'scratch' / 'old-bin-444'
+    wd_scratch_preapply = work_data / 'scratch' / 'old-preapply-444'
+    wd_scratch_midapply = work_data / 'scratch' / 'old-midapply-444'
+    wd_scratch_receipt = work_data / 'scratch' / 'old-with-receipt-444'
+    wd_scratch_open = work_data / 'scratch' / 'old-open-555'
+    wd_scratch_young = work_data / 'scratch' / 'young-444'
+
+    _make_file(wd_scratch_clean / 'obj/kernel.o', age=age_96h)
+    _make_file(wd_scratch_preapply / 'obj/tmp.o', age=age_96h)
+    _make_file(wd_scratch_midapply / 'obj/tmp.o', age=age_96h)
+    _make_file(wd_scratch_receipt / 'obj/tmp.o', age=age_96h)
+    _make_file(wd_scratch_receipt / 'receipt.json', age=age_96h, content=b'{"ok":true}')
+    _make_file(wd_scratch_open / 'obj/tmp.o', age=age_96h)
+    _make_file(wd_scratch_young / 'obj/tmp.o', age=age_12h)
+
+    # 2. work/data/<non-year-dir>/target* (anchored Cargo target ONLY, preserving sibling receipts/logs!)
+    closed_parent = work_data / 'duel-444-closed'
+    closed_target = closed_parent / 'target-release'
+    closed_sibling_receipt = closed_parent / 'summary.jsonl'
+    _make_file(closed_target / 'CACHEDIR.TAG', age=age_96h, content=b'Signature: 8a477f597d28d172789f06886806bc55\n')
+    _make_file(closed_target / 'release/libfoo.rlib', age=age_96h)
+    _make_file(closed_sibling_receipt, age=age_96h, content=b'{"kept":true}\n')
+
+    # Open item parent -> MUST be kept!
+    open_target = work_data / 'duel-555-open' / 'target'
+    _make_file(open_target / '.rustc_info.json', age=age_96h, content=b'{}')
+    _make_file(open_target / 'debug/libbar.rlib', age=age_96h)
+
+    # Unanchored target/ (no CACHEDIR.TAG / .rustc_info.json) -> NOT even a candidate!
+    unanchored_target = work_data / 'duel-444-closed' / 'target-model'
+    _make_file(unanchored_target / 'weights.bin', age=age_96h)
+
+    # Dated work/data/2026/.../target and protected gc-archive/target -> NEVER scanned!
+    dated_target = work_data / '2026' / 'target'
+    _make_file(dated_target / 'CACHEDIR.TAG', age=age_96h, content=b'Signature: 8a477f597d28d172789f06886806bc55\n')
+    gc_arch_target = work_data / 'gc-archive' / 'target'
+    _make_file(gc_arch_target / 'CACHEDIR.TAG', age=age_96h, content=b'Signature: 8a477f597d28d172789f06886806bc55\n')
+
+    for d in (
+        wd_scratch_clean, wd_scratch_preapply, wd_scratch_midapply, wd_scratch_receipt, wd_scratch_open,
+        closed_parent, open_target.parent, dated_target.parent, gc_arch_target.parent,
+    ):
+        _backdate_tree(d, age=age_96h)
+    _backdate_tree(wd_scratch_young, age=age_12h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_wd', cluster['tmp'] / 'dk_wd.json', [])
+    plan_file = cluster['tmp'] / 'wd_plan.json'
+
+    def run_raptor(payload: dict) -> dict:
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert cand_rels == {
+        'state/work/data/scratch/old-bin-444',
+        'state/work/data/scratch/old-preapply-444',
+        'state/work/data/scratch/old-midapply-444',
+        'state/work/data/duel-444-closed/target-release',
+    }, cand_rels
+    kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+    assert 'protected_work_data_receipt_or_log' in kept_by_rel['state/work/data/scratch/old-with-receipt-444']['reason_keys']
+    assert 'active_open_item' in kept_by_rel['state/work/data/scratch/old-open-555']['reason_keys']
+    assert 'within_grace_window' in kept_by_rel['state/work/data/scratch/young-444']['reason_keys']
+    assert 'active_open_item' in kept_by_rel['state/work/data/duel-555-open/target']['reason_keys']
+    assert 'state/work/data/2026/target' not in kept_by_rel and 'state/work/data/2026/target' not in cand_rels
+    assert 'state/work/data/gc-archive/target' not in kept_by_rel and 'state/work/data/gc-archive/target' not in cand_rels
+
+    # 1) Pre-apply receipt drop -> caught by apply re-plan!
+    _make_file(wd_scratch_preapply / 'late-receipt.json', age=age_96h, content=b'{"important":1}')
+    _backdate_tree(wd_scratch_preapply, age=age_96h)
+
+    # 2) Mid-apply TOCTOU receipt drop right before unlink -> caught by delete-loop recheck!
+    orig_receipt_scan = agent._scan_work_data_receipt_markers
+    mid_calls = {'n': 0}
+
+    def _inject_midapply_receipt(entry: Path, **kwargs):
+        if entry == wd_scratch_midapply:
+            mid_calls['n'] += 1
+            if mid_calls['n'] >= 2:
+                _make_file(wd_scratch_midapply / 'mid-receipt.log', age=age_96h, content=b'late log\n')
+                _backdate_tree(wd_scratch_midapply, age=age_96h)
+        return orig_receipt_scan(entry, **kwargs)
+
+    monkeypatch.setattr(agent, '_scan_work_data_receipt_markers', _inject_midapply_receipt)
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not wd_scratch_clean.exists()
+    assert not closed_target.exists()
+    assert closed_sibling_receipt.is_file(), 'sibling receipt/JSONL beside Cargo target must NEVER be removed'
+    assert (unanchored_target / 'weights.bin').is_file()
+    assert (dated_target / 'CACHEDIR.TAG').is_file()
+    assert (gc_arch_target / 'CACHEDIR.TAG').is_file()
+    assert (wd_scratch_receipt / 'receipt.json').is_file()
+    assert (wd_scratch_open / 'obj/tmp.o').is_file()
+    assert (wd_scratch_young / 'obj/tmp.o').is_file()
+    assert (open_target / 'debug/libbar.rlib').is_file()
+    assert (wd_scratch_preapply / 'late-receipt.json').is_file(), 'pre-apply receipt drop must block deletion'
+    assert (wd_scratch_midapply / 'mid-receipt.log').is_file(), 'mid-apply TOCTOU receipt drop must block deletion'
+    kept_a = {k['rel']: k for k in rep_a['hosts'][0]['kept']}
+    assert 'protected_work_data_receipt_or_log' in kept_a['state/work/data/scratch/old-preapply-444']['reason_keys']
+    assert 'rechecked_protected_work_data_receipt_or_log' in kept_a['state/work/data/scratch/old-midapply-444']['reason_keys']
+
+
