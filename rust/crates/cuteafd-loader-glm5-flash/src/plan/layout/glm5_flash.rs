@@ -30,7 +30,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
     let physical_sparks = report.placement.spark_ranks();
     if let Some(view) = input.checkpoint().view.as_ref().filter(|view| view.fitq2().is_some()) {
-        match fitq2::expert_contract(view) {
+        match fitq2::expert_contract(view, options.rtx_bytes.len()) {
             Ok(contract) => report.experts = Some(contract),
             Err(error) => {
                 report.refuse_placement(format!("{error:#}"), "Use a package whose experts GLM Flash runs.");
@@ -134,13 +134,13 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((view, manifest)) = fitq {
-            if ranks == 1 {
+            if ranks == 1 && expert_world == 0 {
                 let gb = |bytes: u64| bytes as f64 / 1e9;
                 let experts = report.fitq2.as_ref().context("missing FITQ inventory")?.routed_bytes;
                 let card = options.rtx_bytes.first().copied().unwrap_or(0);
-                anyhow::ensure!(expert_world > 0 || experts <= card, "GLM Flash FITQ requires two RTX cards: its experts alone take \
+                anyhow::ensure!(experts <= card, "GLM Flash FITQ requires two RTX cards, or one with Sparks: its experts alone take \
                     {:.1} GB, {:.1} GB more than this card has", gb(experts), gb(experts - card));
-                anyhow::bail!("GLM Flash FITQ requires two RTX cards, also with its experts on Sparks");
+                anyhow::ensure!(physical_sparks > 0, "GLM Flash FITQ requires two RTX cards, or one with Sparks");
             }
             anyhow::ensure!(!options.host_embedding && options.decode_graphs && exlr8.is_none(),
                 "GLM Flash FITQ requires GPU embedding and decode graphs");
@@ -148,7 +148,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             let programs = fitq2::installed_programs(options);
             let decision = fitq2::resolve_decode(view, &fitq2::DecodeLaunch {
-                manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
+                cards: ranks, manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
                 bucketed_graphs: options.decode_graph_buckets == BucketsMode::On,
             }, options.fitq_decode)?;
             options.fitq_decode = decision.decode.into();
@@ -635,7 +635,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
                 report.native_serving_admitted = true;
                 let warning = fitq2::serving_warning(
-                    manifest, working.spark_ranks, options.decode_rows, options.fitq_prefill, options.fitq_decode.opt_in(),
+                    manifest, ranks, working.spark_ranks, options.decode_rows, options.fitq_prefill, options.fitq_decode.opt_in(),
                 );
                 notes.push(warning.format());
                 report.unqualified_work_warnings.push(warning);

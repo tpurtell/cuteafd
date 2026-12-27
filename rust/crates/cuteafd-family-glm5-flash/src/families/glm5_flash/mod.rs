@@ -1807,7 +1807,7 @@ mod prefill_plan_tests {
             set_activation_block(dir.path(), Some(block))?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let manifest = view.fitq2().unwrap();
-            let planned = serving_warning(manifest, 0, 64, prefill, fitq_decode::Decode::EXACT);
+            let planned = serving_warning(manifest, 2, 0, 64, prefill, fitq_decode::Decode::EXACT);
             assert!(planned.format().starts_with("[UNQUALIFIED_WORK] area=fitq2_serving family=glm5_flash "));
             assert_eq!(planned.cell, format!("2xRTX+0xSpark/weights={}/rows=64/prefill={prefill}/decode=exact",
                 manifest.weights_sha256));
@@ -1820,7 +1820,7 @@ mod prefill_plan_tests {
     }
 
     #[test]
-    fn fitq2_public_startup_requires_two_cards_and_all_experts() -> Result<()> {
+    fn fitq2_public_startup_requires_all_experts_on_two_cards_or_sparks_beside_one() -> Result<()> {
         let dir = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint(dir.path())?;
         let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
@@ -1829,9 +1829,10 @@ mod prefill_plan_tests {
         assert!(refusal(&args).contains("requires all its experts"));
         args.local_experts = true;
         let sparks = EngineArgs { local_experts: false, peers: Some("127.0.0.1:1".into()), ..args.clone() };
-        for args in [&args, &sparks] {
+        let one_card = EngineArgs { split_device: None, ..sparks.clone() };
+        for args in [&args, &sparks, &one_card] {
             assert!(super::serve::open_serving(args, true).err().unwrap().to_string().contains("vision tower on a card"));
-            assert!(!refusal(args).contains("requires all its experts"));
+            assert!(!["requires all its experts", "TP2 target"].iter().any(|named| refusal(args).contains(named)));
         }
         // The same with a drafter, on both cards or on the first.
         let draft = tempfile::tempdir()?;
@@ -3003,9 +3004,9 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     let fitq2 = view.fitq2().is_some();
     if fitq2 {
         ensure!(allow_fitq2, "GLM Flash FITQ requires all its experts, on the cards or on Sparks, and the vision tower on a card");
-        ensure!(args.split_device.is_some() && !args.skip_experts
+        ensure!((args.split_device.is_some() || args.peers.is_some()) && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
-            "GLM Flash FITQ requires a TP2 target with decode graphs");
+            "GLM Flash FITQ requires a TP2 target, or one card with Sparks, and decode graphs");
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
             "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, &view)?;
@@ -3390,8 +3391,7 @@ impl Opened {
                 engine::GlmfAttention { first_owner: attention.first_owner ^ 1, ..attention })?);
         }
         let geometry = if fitq2 {
-            ensure!(split && core_charge.is_some(),
-                "GLM Flash FITQ startup requires two local ranks and a selected core");
+            ensure!(core_charge.is_some(), "GLM Flash FITQ startup requires a selected core");
             inputs.representation.head = head::GlmfHeadFormat::Auto;
             let routed = self.cfg.dense[..layers].iter().filter(|&&dense| !dense).count();
             inputs.onboard = runtime_onboard(args, false, routed, routed);
@@ -4148,12 +4148,13 @@ impl Opened {
         let mut native_local = None;
         let mut native_shared = None;
         let mut pushed_whole = None;
-        let mut fitq_lanes = None;
+        let mut fitq_lanes = Vec::new();
         let (embedding, ((model, mut shares), tp2)) = if let Some(pending) = fitq_pending {
             let loaded = crate::shared::placement::load_while_admitting(admission, ||
                 pending.mount(&self.cfg, &admitted, &devices, media, fitq_sparks.take()))?;
             fitq_lanes = loaded.lanes;
-            (loaded.embedding, ((loaded.model, vec![loaded.peer]), None))
+            let shares = if peer_stream.is_some() { vec![loaded.peer] } else { Vec::new() };
+            (loaded.embedding, ((loaded.model, shares), None))
         } else if let Some(native) = &native_admission {
             crate::shared::placement::load_while_admitting(admission, || {
                 let (mut pushed, (loaded, shared)) = match native_push.take() {
@@ -4331,11 +4332,13 @@ impl Opened {
         let kda = args.kda_fp8 != fp8::KdaFp8::Off || core.native.iter().any(|(stem, weight)|
             stem.contains(".self_attn.") && weight.fp8);
         engine.fp8_prefill = fp8_prefill_policy(args, kda);
-        let ranks = match (fitq_lanes, tp2) {
-            (Some(ranks), None) => Some(ranks),
-            (None, Some(weights)) => Some(weights.execution()?),
-            (None, None) => None,
-            (Some(_), Some(_)) => anyhow::bail!("duplicate GLM Flash TP2 lanes"),
+        ensure!(fitq_lanes.is_empty() || tp2.is_none(), "duplicate GLM Flash TP2 lanes");
+        // FITQ lanes: both ranks of a pair, or the whole layers of the one card.
+        let mut whole_lane = None;
+        let ranks = match (fitq_lanes.len(), tp2) {
+            (0, weights) => weights.map(|weights| weights.execution()).transpose()?,
+            (1, _) => { whole_lane = fitq_lanes.pop(); None }
+            _ => Some(fitq_lanes.try_into().map_err(|_| anyhow::anyhow!("GLM Flash TP2 needs two lanes"))?),
         };
         if let Some(ranks) = ranks {
             probe("expert-packages")?;
@@ -4351,8 +4354,12 @@ impl Opened {
                 let mut expert_args = args.clone();
                 expert_args.local_experts = true;
                 expert_args.peers = None;
-                let experts = if let Some(native) = native_local.take() {
-                    engine::Experts::LocalNative(std::cell::RefCell::new(Box::new(native.execution()?)))
+                let whole_lane = match native_local.take() {
+                    Some(native) => Some(Box::new(native.execution()?) as Box<dyn crate::shared::experts::rtx::RtxExpertLayer>),
+                    None => whole_lane.take(),
+                };
+                let experts = if let Some(lane) = whole_lane {
+                    engine::Experts::LocalNative(engine::LocalLane::new(&self.library, lane)?)
                 } else {
                     ensure!(native_admission.is_none(), "native whole expert owner missing");
                     let pushed = pushed_whole.take().map(|ranks| {

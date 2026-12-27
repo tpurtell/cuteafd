@@ -1,4 +1,4 @@
-//! The one group of both cards and the Sparks. All owners are checked before any card joins.
+//! The one group of the cards and the Sparks. All owners are checked before any card joins.
 use super::*;
 use crate::shared::{
     experts::rtx::{
@@ -36,9 +36,11 @@ impl<'v> Price<'v> {
 
     fn charges(
         &self,
-        dense: &[DenseHostDemand; 2],
-        routed: &[RoutedReceiver; 2],
+        dense: &[DenseHostDemand],
+        routed: &[RoutedReceiver],
     ) -> Result<Vec<p::Allocation>> {
+        ensure!(dense.len() == routed.len() && self.tower.is_none_or(|tower| tower.rank < dense.len()),
+            "GLM Flash push receivers differ from the launch's cards");
         let mut owners = Vec::new();
         let mut charge = |rank, name: &str, location, bytes: usize| {
             if bytes > 0 {
@@ -69,7 +71,7 @@ impl<'v> Price<'v> {
             }
         }
         if let Some(tower) = self.tower {
-            // The single-card tower starts after both target receivers retire.
+            // The tower, on one card, starts after every target receiver has retired.
             charge(
                 tower.rank,
                 "tower_extra",
@@ -91,11 +93,9 @@ impl PushPricing for Price<'_> {
         &self,
         attention: AttentionPlacement,
         plans: &[DenseRank<'_>],
-        routed: &[RoutedReceiver; 2],
+        routed: &[RoutedReceiver],
     ) -> Result<Vec<p::Allocation>> {
-        planned(self.view, attention, plans.try_into()?, |_, demand| {
-            self.charges(&demand, routed)
-        })
+        self.charges(&host_demand(self.view, attention, plans)?, routed)
     }
 
     fn spark(&self, layers: &[&RoutedLayerStaging]) -> Result<u64> {
@@ -149,29 +149,29 @@ pub(crate) struct Group<'v> {
     attention: AttentionPlacement,
     specs: Vec<routed::Rank>,
     deliveries: Vec<RoutedDelivery<'v>>,
-    /// None if the Sparks hold every expert layer.
-    sets: Vec<[RtxSet; 2]>,
-    dense: [DenseHostDemand; 2],
+    /// One per card, or none if the Sparks hold every expert layer.
+    sets: Vec<RtxSet>,
+    dense: Vec<DenseHostDemand>,
     tower: Option<Tower>,
-    routed: [RoutedReceiver; 2],
+    routed: Vec<RoutedReceiver>,
 }
 
 pub(crate) fn prepare<'v>(
     view: &'v CheckpointView,
     admitted: &AdmittedGlmf,
-    ordinals: [i32; 2],
+    ordinals: &[i32],
     package: &std::path::Path,
     plans: &[DenseRank<'_>],
     attention: AttentionPlacement,
 ) -> Result<Group<'v>> {
-    let plans: &[DenseRank<'_>; 2] = plans.try_into()?;
+    ensure!(plans.len() == ordinals.len(), "GLM Flash push ranks differ from the launch's cards");
     let price = Price::new(view, admitted.encoder.as_slice())?;
-    let dense = planned(view, attention, plans, |_, d| Ok(d))?;
+    let dense = host_demand(view, attention, plans)?;
     let mut routed = Vec::new();
     let mut deliveries = Vec::new();
     let mut sets = Vec::new();
     let (workspace, specs) = if admitted.working.rtx_layers.is_empty() { (None, Vec::new()) } else {
-        let (workspace, specs) = routed::prepare(admitted, &ordinals, package)?;
+        let (workspace, specs) = routed::prepare(admitted, ordinals, package)?;
         (Some(workspace), specs)
     };
     for (rank, spec) in specs.iter().enumerate() {
@@ -187,10 +187,7 @@ pub(crate) fn prepare<'v>(
         routed.push(cost);
         deliveries.push(delivery);
     }
-    if specs.is_empty() { routed = vec![RoutedReceiver::default(); 2]; }
-    let routed = routed
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("missing GLM Flash routed demand"))?;
+    if specs.is_empty() { routed = vec![RoutedReceiver::default(); plans.len()]; }
     let expected = price.charges(&dense, &routed)?;
     let ledger: Vec<_> = admitted
         .solved
@@ -207,9 +204,6 @@ pub(crate) fn prepare<'v>(
                 && if open { charged.bytes >= owner.bytes } else { charged.bytes == owner.bytes })),
         "GLM Flash receiver demand differs from admission"
     );
-    let sets = if specs.is_empty() { Vec::new() } else {
-        vec![sets.try_into().map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 expert set"))?]
-    };
     Ok(Group {
         view,
         attention,
@@ -222,14 +216,32 @@ pub(crate) fn prepare<'v>(
     })
 }
 
+type Sparks = (crate::shared::placement::SparkAdmission, Vec<std::net::SocketAddr>);
+/// The expert lanes, one per card or none, and the dense ranks.
+type Delivered<'d> = (Vec<Exl3Tp2<'d>>, Vec<DenseWeights<'d>>);
+
 impl Group<'_> {
     pub(crate) fn deliver<'d>(
         self,
         devices: &[Device<'d>],
         media: Records,
         plans: &[DenseRank<'_>],
-        sparks: Option<(crate::shared::placement::SparkAdmission, Vec<std::net::SocketAddr>)>,
-    ) -> Result<(Vec<Exl3Tp2<'d>>, Vec<DenseWeights<'d>>)> {
+        sparks: Option<Sparks>,
+    ) -> Result<Delivered<'d>> {
+        match devices {
+            &[card] => self.deliver_to([card], media, plans.try_into()?, sparks),
+            &[first, second] => self.deliver_to([first, second], media, plans.try_into()?, sparks),
+            _ => anyhow::bail!("GLM Flash pushes to one or two cards, not {}", devices.len()),
+        }
+    }
+
+    fn deliver_to<'d, const N: usize>(
+        self,
+        devices: [Device<'d>; N],
+        media: Records,
+        plans: &[DenseRank<'_>; N],
+        sparks: Option<Sparks>,
+    ) -> Result<Delivered<'d>> {
         let Self {
             view,
             attention,
@@ -240,13 +252,11 @@ impl Group<'_> {
             tower,
             routed,
         } = self;
-        let devices: [Device<'d>; 2] = devices.try_into()?;
-        let plans: &[DenseRank<'_>; 2] = plans.try_into()?;
         let ordinals = devices.map(|d| d.id);
         let mapping = p::CoordinatorDevices::new(&ordinals)?;
         planned(view, attention, plans, |contract, demand| {
             ensure!(
-                demand == dense && deliveries.len() == 2 * sets.len(),
+                demand[..] == dense[..] && deliveries.len() == sets.len(),
                 "GLM Flash dense receivers changed after admission"
             );
             for (rank, delivery) in deliveries.iter().enumerate() {
@@ -256,15 +266,19 @@ impl Group<'_> {
                 );
             }
             let layouts = plans.each_ref().map(|p| p.layout().clone());
-            let budgets = [demand[0].staging.bytes()?, demand[1].staging.bytes()?];
+            let mut budgets = [0; N];
+            for (budget, demand) in budgets.iter_mut().zip(&demand) { *budget = demand.staging.bytes()?; }
             Tower::validate(tower, &devices, &media)?;
+            let sets: Vec<[RtxSet; N]> = if sets.is_empty() { Vec::new() } else {
+                vec![sets.try_into().map_err(|_| anyhow::anyhow!("a GLM Flash card has no expert set"))?]
+            };
             let count = sets.len();
             let owners = match sparks {
                 Some((admission, peers)) => admission.load_fitq2_core_routed(&peers, devices, layouts, Some(contract), None,
                     budgets, sets, cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor)?,
                 None => load_fitq2_alone(view, devices, layouts, contract, budgets, sets)?,
             };
-            ensure!(owners.len() == 2, "missing GLM Flash push rank");
+            ensure!(owners.len() == N, "missing GLM Flash push rank");
             if let Some(tower) = tower {
                 tower.land(view, devices[tower.rank], media)?;
             }
@@ -295,22 +309,24 @@ impl Group<'_> {
     pub(crate) fn check_refusals(
         mut self,
         admitted: &mut AdmittedGlmf,
-        devices: &[Device<'_>; 2],
+        devices: &[Device<'_>],
         package: &std::path::Path,
         plans: &[DenseRank<'_>],
         spec: &crate::shared::vision::TowerSpec,
     ) -> Result<()> {
         let tower = self.tower.context("missing RTX tower")?;
-        assert_eq!(tower.rank, 1);
-        let records = crate::shared::vision::push::tests::vision_records(devices[1].id, spec)?;
+        let last = devices.last().context("no card")?;
+        assert_eq!(tower.rank, devices.len() - 1);
+        let records = crate::shared::vision::push::tests::vision_records(last.id, spec)?;
         Tower::validate(Some(tower), devices, &records)?;
         assert!(Tower::validate(None, devices, &records).is_err());
         assert!(Tower::validate(Some(tower), devices, &Records::default()).is_err());
-        assert!(Tower::validate(Some(tower), &[devices[1], devices[0]], &records).is_err());
+        let others: Vec<_> = devices.iter().map(|device| Device { id: device.id ^ 1, ..*device }).collect();
+        assert!(Tower::validate(Some(tower), &others, &records).is_err());
         let layout = crate::shared::experts::rtx::dense::RankLayout::new(
             records.operands,
             records.steps,
-            devices[1].id,
+            last.id,
         )?;
         assert_eq!(layout.host_staging, tower.staging);
         assert_eq!(
@@ -327,7 +343,7 @@ impl Group<'_> {
         let err = prepare(
             self.view,
             admitted,
-            devices.map(|d| d.id),
+            &devices.iter().map(|d| d.id).collect::<Vec<_>>(),
             package,
             plans,
             self.attention,

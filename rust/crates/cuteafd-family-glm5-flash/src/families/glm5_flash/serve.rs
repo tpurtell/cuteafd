@@ -281,7 +281,7 @@ pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, view: &cuteafd_loa
     let mut resolved = args.clone();
     let decode = super::fitq2::runtime::resolve_activations(&mut resolved, view)?.decode;
     Ok(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::serving_warning(
-        view.fitq2().context("missing FITQ manifest")?, sparks, resolved.resolved_decode_rows().try_into()?, resolved.fitq_prefill, decode,
+        view.fitq2().context("missing FITQ manifest")?, 1 + usize::from(args.split_device.is_some()), sparks, resolved.resolved_decode_rows().try_into()?, resolved.fitq_prefill, decode,
     ))
 }
 
