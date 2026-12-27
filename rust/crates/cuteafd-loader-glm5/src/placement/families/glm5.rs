@@ -495,20 +495,12 @@ pub fn drafter_residency(snapshot: &std::path::Path, slots: usize, sequences: us
 /// Mistral Large 4's bundled mtp_dspark on the shared MLA block-draft path: its
 /// immutable runtime layout from the checkpoint's own params.json and text
 /// config (every draft layer windowed, so the target pool does not size it).
-/// Bytes ahead of a draft-window prefix mark (its captured frontier; the GLM prefix family).
-pub const DRAFT_MARK_HEADER: usize = 16;
-
 /// The records in a saved memory figure's layout: the target's, and ML4's drafter ring's. FP8
 /// adds nothing, so FP8 figures keep their identities.
 pub fn figure_records(target: cuteafd_core::MlaKvLayout, ml4_draft: Option<cuteafd_core::MlaKvLayout>) -> String {
     [("mla-kv", Some(target)), ("draft-mla-kv", ml4_draft)].into_iter()
         .filter_map(|(name, record)| record.filter(|&record| record != cuteafd_core::MlaKvLayout::Fp8)
             .map(|record| format!("; {name}/{record}"))).collect()
-}
-
-/// One prefix mark of a window-ring drafter: its header and one slot's draft windows.
-pub fn draft_window_mark_bytes(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> anyhow::Result<usize> {
-    Ok(DRAFT_MARK_HEADER + layout.window_mark_bytes()?)
 }
 
 /// The BMS open-page segment of one GLM 5.3 / ML4 prefix mark (`MLA_KV_CACHE=i4m`, `i4m:i8`;
@@ -539,7 +531,7 @@ pub fn bms_mark_owner(segment: Option<cuteafd_core::BmsMarkSegment>, slots: usiz
 /// (one slot's rings each; the warm state a prefix restore copies back).
 pub fn ml4_draft_resident_bytes(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout, marks: usize)
     -> anyhow::Result<u64> {
-    let windows = (draft_window_mark_bytes(layout)? as u64).checked_mul(marks as u64)
+    let windows = (layout.prefix_mark_bytes()? as u64).checked_mul(marks as u64)
         .ok_or_else(|| anyhow::anyhow!("draft window marks overflow"))?;
     layout.resident_bytes()?.checked_add(windows).ok_or_else(|| anyhow::anyhow!("drafter bytes overflow"))
 }

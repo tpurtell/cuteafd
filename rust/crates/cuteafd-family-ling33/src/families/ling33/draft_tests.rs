@@ -9,10 +9,10 @@ use crate::families::ling33::{
 };
 use crate::shared::{experts::rtx::dense::recording, prefix::PrefixArgs, qwen::scheduler::{Backend as _, PrefillSeq}, token_io::{SelectPlacement, TokenSelector}};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_engine::prefix::{PrefixFamily, RefPagePool};
+use cuteafd_engine::prefix::{PrefixCache, PrefixFamily, RefPagePool};
 use cuteafd_loader_ling33::families::ling33::{testing::fixture, Ling33Config};
 use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
-use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, formats::{dflash::MlaDraftRuntimeLayout, ling33_dspark::Ling33DsparkConfig},
+use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, formats::{dflash::{MlaDraftRuntimeLayout, WINDOW_MARK_HEADER}, ling33_dspark::Ling33DsparkConfig},
     placement::draft::remote_dflash_bridge_demands};
 
 /// The drafter's weights are gigabytes of address space, so only one test at a time has one.
@@ -126,6 +126,39 @@ impl<'a> Bench<'a> {
 
     pub fn frontier(&self, slot: usize) -> Result<(usize, usize)> { self.backend().drafter()?.common.mla_frontier(slot) }
 
+    /// The card of the drafter, as the engine counts its cards, and the rings of `slot` on it, layer by layer.
+    fn ring_buffers(&self, slot: usize) -> Result<(usize, Vec<Buffer>)> {
+        let drafter = &self.backend().drafter()?.common;
+        Ok((usize::from(drafter.is_remote()), drafter.mla_window_buffers(slot)?))
+    }
+
+    /// The rings of `slot`, one layer behind the other, once everything queued has run.
+    pub fn rings(&self, slot: usize) -> Result<Vec<u8>> {
+        self.backend().engine().drain()?;
+        self.backend().drafter()?.common.synchronize()?;
+        let (gpu, buffers) = self.ring_buffers(slot)?;
+        let mut out = Vec::new();
+        for buffer in buffers {
+            let at = out.len();
+            out.resize(at + buffer.bytes, 0);
+            self.backend().read(gpu, buffer, &mut out[at..])?;
+        }
+        Ok(out)
+    }
+
+    /// Writes bytes over the rings of `slot` that no other `salt` gives, as the kernels of a card would have written
+    /// records, and returns them.
+    pub fn fill_rings(&self, slot: usize, salt: usize) -> Result<Vec<u8>> {
+        let (gpu, buffers) = self.ring_buffers(slot)?;
+        let mut out = Vec::new();
+        for (layer, buffer) in buffers.into_iter().enumerate() {
+            let data = crate::families::ling33::prefix::tests::coded(salt, layer, buffer.bytes);
+            crate::families::ling33::prefix::tests::write(&self.rig, gpu, buffer, &data)?;
+            out.extend(data);
+        }
+        Ok(out)
+    }
+
     /// The first `count` numbers of the drafter's buffer `name`.
     fn staged(&self, name: &str, count: usize) -> Result<Vec<i64>> {
         let drafter = &self.backend().drafter()?.common;
@@ -237,26 +270,79 @@ fn packed_prompts_fill_their_own_rings() -> Result<()> {
     })
 }
 
-/// A request that goes on from a snapshot starts its rings at that row, since the snapshot has no part of them, and a
-/// slot's next request at row 0. Planted mistakes: no reset in a restore; none in a bind.
+fn boxed(error: cuteafd_engine::prefix::BoxError) -> anyhow::Error { anyhow::anyhow!("{error}") }
+
+/// Test 5 of the plan: a snapshot has its request's rings. A request that goes on from it in another slot has them
+/// byte for byte and ending where the snapshot does, drafts with a context that begins with the sequence, and is
+/// then where the request is that went on by itself. Rings in every format, beside BMS records, on one card and on
+/// two. Planted mistakes: a mark without the rings; the rings back into the slot they came from; the header's row
+/// not compared.
 #[test]
-fn a_request_starts_its_rings_where_it_starts() -> Result<()> {
+fn a_snapshot_carries_the_rings_into_another_slot() -> Result<()> {
     use cuteafd_engine::prefix::MarkSlot;
-    let boxed = |error: cuteafd_engine::prefix::BoxError| anyhow::anyhow!("{error}");
+    for (gpus, kv, rings) in [(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8), (2, MlaKvLayout::Fp8, MlaKvLayout::Bf16), (2, MlaKvLayout::I4m, MlaKvLayout::I8)] {
+        drafting(gpus, kv, rings, |mut bench| {
+            let (mut first, mut draft) = (bench.admit(0, 600)?, DraftState::default());
+            bench.prefill(&bench.rig.pages, &mut first, &mut draft, 256)?;
+            let written = bench.fill_rings(0, 1)?;
+            assert_eq!(written.len(), 3 * RING * rings.record_bytes());
+            bench.family.capture(MarkSlot(1), &first, 256).map_err(boxed)?;
+            // The first request goes on by itself.
+            bench.prefill(&bench.rig.pages, &mut first, &mut draft, 44)?;
+            bench.round(&mut first, &mut draft, 3)?;
+
+            let (mut second, mut resumed) = (bench.admit(1, 600)?, DraftState::default());
+            assert!(bench.fill_rings(1, 2)? != written);
+            bench.family.restore(Some(MarkSlot(1)), &mut second, 256).map_err(boxed)?;
+            bench.rig.backend.restore_draft(&second, 256, &[], &mut resumed)?;
+            assert_eq!((bench.frontier(1)?, resumed.valid_from, resumed.ready), ((0, 256), 0, false));
+            assert!(bench.rings(1)? == written, "the rings of the request that goes on are not the snapshot's");
+            bench.prefill(&bench.rig.pages, &mut second, &mut resumed, 44)?;
+            bench.round(&mut second, &mut resumed, 3)?;
+            assert_eq!((bench.frontier(1)?, bench.frontier(0)?, second.len), ((0, 303), (0, 303), first.len));
+            assert_eq!((resumed.valid_from, resumed.ready, resumed.anchor), (draft.valid_from, draft.ready, draft.anchor));
+            assert!(bench.rings(1)? == bench.rings(0)?, "the two requests' rings differ");
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs, records {kv}, rings {rings}"))?;
+    }
+    Ok(())
+}
+
+/// A snapshot whose writer's rings do not hold the whole sequence is as good a snapshot of the target: the request
+/// that goes on from it starts its rings empty at that row, and so does one that goes on from a snapshot of that
+/// request, whose rings begin there. A mark that had rings before has none after such a capture. Then a slot's next
+/// request, and its end. Planted mistakes: no reset in a restore; none in a bind; the header left as it was.
+#[test]
+fn a_snapshot_without_whole_rings_starts_them_empty() -> Result<()> {
+    use cuteafd_engine::prefix::MarkSlot;
     drafting(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, |mut bench| {
-        let (mut first, mut draft) = (bench.admit(0, 600)?, DraftState::default());
-        bench.prefill(&bench.rig.pages, &mut first, &mut draft, 256)?;
+        // The mark has rings at first.
+        let (mut drafted, mut draft) = (bench.admit(2, 300)?, DraftState::default());
+        bench.prefill(&bench.rig.pages, &mut drafted, &mut draft, 256)?;
+        bench.family.capture(MarkSlot(0), &drafted, 256).map_err(boxed)?;
+        // A request that does not draft: its rows never reach the drafter.
+        let mut first = bench.admit(0, 600)?;
+        let tokens = (0..256u32).map(|n| 9 + n % 100).collect::<Vec<_>>();
+        bench.backend().prefill_device(&mut first, &tokens, 1, &bench.rig.pages)?;
+        assert_eq!(bench.frontier(0)?, (0, 0));
         bench.family.capture(MarkSlot(0), &first, 256).map_err(boxed)?;
-        bench.prefill(&bench.rig.pages, &mut first, &mut draft, 44)?;
-        // Slot 1 goes on from the mark, as the scheduler lets it: its rings are empty from row 256 on.
+
         let (mut second, mut draft) = (bench.admit(1, 600)?, DraftState::default());
-        assert_eq!(bench.frontier(1)?, (0, 0));
         bench.family.restore(Some(MarkSlot(0)), &mut second, 256).map_err(boxed)?;
         bench.rig.backend.restore_draft(&second, 256, &[], &mut draft)?;
-        assert_eq!((bench.frontier(1)?, bench.frontier(0)?), ((256, 256), (0, 300)));
+        assert_eq!((bench.frontier(1)?, draft.valid_from, draft.ready), ((256, 256), 256, false));
         bench.prefill(&bench.rig.pages, &mut second, &mut draft, 100)?;
+        assert_eq!((bench.frontier(1)?, draft.valid_from), ((256, 356), 256));
+        // Its rings lack the rows before 256, so its own snapshot has none either.
+        bench.family.capture(MarkSlot(2), &second, 356).map_err(boxed)?;
         bench.round(&mut second, &mut draft, 4)?;
         assert_eq!((bench.frontier(1)?, draft.valid_from), ((256, 360), 256));
+        bench.family.discard(&mut drafted).map_err(boxed)?;
+        let (mut third, mut draft) = (bench.admit(2, 600)?, DraftState::default());
+        bench.family.restore(Some(MarkSlot(2)), &mut third, 356).map_err(boxed)?;
+        bench.rig.backend.restore_draft(&third, 356, &[], &mut draft)?;
+        assert_eq!((bench.frontier(2)?, draft.valid_from), ((356, 356), 356));
+
         // The slot's next request, and its end.
         bench.family.bind(&mut second).map_err(boxed)?;
         assert_eq!(bench.frontier(1)?, (0, 0));
@@ -264,6 +350,48 @@ fn a_request_starts_its_rings_where_it_starts() -> Result<()> {
         assert!(bench.frontier(1).is_err(), "a slot without a request has rings");
         Ok(())
     })
+}
+
+/// The rings are part of the snapshot's copy in main memory: once the cards have given the snapshot up, a request
+/// that repeats its prompt gets them back with the states. A mark is as long as the plan's.
+#[test]
+fn the_rings_come_back_from_main_memory() -> Result<()> {
+    use crate::families::ling33::prefix::tests::{served, HOST};
+    use crate::shared::prefix::budget::HostBudget;
+    use cuteafd_engine::prefix::{After, SnapshotKind};
+    use cuteafd_loader_ling33::families::ling33::cache::{host_cache_geometry, KdaState};
+    for gpus in [1, 2] {
+        drafting(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, |bench| {
+            let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+            let (family, mut cache, _) = bench.rig.snapshots(&args, MARKS, HOST)?;
+            let backend = bench.backend();
+            let tokens = (0..1200u32).map(|n| 9 + n % 100).collect::<Vec<_>>();
+            let admit = |cache: &mut _, tokens: &[u32], slot: usize| -> Result<_> {
+                Ok(PrefixCache::admit(cache, &family, tokens, tokens.len() + 300, false, |units| backend.placement(units, slot as i32))?)
+            };
+            let (mut first, mut draft) = (admit(&mut cache, &tokens, 0)?.placement, DraftState::default());
+            bench.prefill(cache.pool(), &mut first, &mut draft, 1000)?;
+            let written = bench.fill_rings(0, 1)?;
+            let mark = WINDOW_MARK_HEADER + written.len();
+            assert_eq!(family.layout().host_geometry(), host_cache_geometry(&backend.engine().cfg, gpus, MlaKvLayout::Fp8, KdaState::F32, mark)?);
+            assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens[..1000], &first, After::default())?);
+            cache.release(&family, &first.pages)?;
+            cache.clear(&family)?;
+            assert_eq!(cache.arena().free(), MARKS);
+            // Every mark on the cards gets another request's rings, and so does the slot of the next request.
+            let (mut other, mut draft) = (admit(&mut cache, &[7; 300], 2)?.placement, DraftState::default());
+            bench.prefill(cache.pool(), &mut other, &mut draft, 256)?;
+            bench.fill_rings(2, 3)?;
+            for mark in 0..MARKS as u32 { family.capture(cuteafd_engine::prefix::MarkSlot(mark), &other, 256).map_err(boxed)?; }
+            bench.fill_rings(1, 2)?;
+
+            let second = admit(&mut cache, &tokens, 1)?;
+            assert_eq!((second.resume, cache.stats().host_promotions, bench.frontier(1)?), (1000, 1, (0, 1000)));
+            assert!(bench.rings(1)? == written, "the rings from main memory are not the snapshot's");
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
+    Ok(())
 }
 
 /// A request whose rows from 80 on stand 37 further on than their numbers say, behind an image in the rows 60..80.

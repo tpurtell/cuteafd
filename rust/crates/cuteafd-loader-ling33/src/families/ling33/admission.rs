@@ -147,10 +147,20 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts.clone())
         .context("the KV pool of Ling-3.3-flash")?;
 
+    // Whole on one card: the first of one, the second of two. Every request keeps a ring.
+    let draft = request.draft.map(|facts| {
+        let home = DraftHome::of(gpus);
+        let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
+        Draft::new(Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
+            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?)
+    }).transpose().context("the drafter of Ling-3.3-flash")?;
+
     // Host prefix cache is planned in 256-token units (4 MLA KV record pages + 1 CSA index page)
     // and mark slots follow the shared sum-over-cards rule (`total_mark_bytes`, #45909).
     let host_cache = request.host_cache_bytes != Some(0) && request.prefix_entries > 0;
-    let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state)?;
+    // A mark has the drafter's rings too, so fewer marks fit a budget.
+    let draft_mark = draft.as_ref().map_or(Ok(0), |draft| draft.drafter.mark_bytes())?;
+    let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state, draft_mark)?;
     let (host_total, host_available) = request.host;
     let quota = if !host_cache {
         0
@@ -275,14 +285,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     } else {
         Vec::new()
     };
-
-    // Whole on one card: the first of one, the second of two. Every request keeps a ring.
-    let draft = request.draft.map(|facts| {
-        let home = DraftHome::of(gpus);
-        let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
-        Draft::new(Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
-            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?)
-    }).transpose().context("the drafter of Ling-3.3-flash")?;
 
     let _ = request.checkpoint;
     Ok(Ling33Inputs {

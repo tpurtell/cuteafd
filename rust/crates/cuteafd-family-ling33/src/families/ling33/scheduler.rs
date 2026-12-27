@@ -490,6 +490,20 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         ensure!(media.prompt_len() == tokens.len(), "images for {} tokens in a prompt of {}", media.prompt_len(), tokens.len());
         self.media.positions(tokens, job, media)
     }
+    /// A request that goes on from a snapshot drafts with the rings the snapshot had for it, which begin with the
+    /// sequence, or with empty ones from where it goes on. The prefix cache has restored them.
+    fn restore_draft(&self, placement: &Placement, frontier: usize, _: &[u32], draft: &mut DraftState) -> Result<()> {
+        let from = match &self.drafter {
+            Some(drafter) => {
+                let (origin, end) = drafter.common.mla_frontier(placement.slot)?;
+                ensure!(end == frontier, "the rings of slot {} end at {end}, and its request goes on at {frontier}", placement.slot);
+                origin
+            }
+            None => frontier,
+        };
+        scheduler::DraftState::restored(draft, from);
+        Ok(())
+    }
     fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
         // The cache hands out units of its own pool only. All work that reads their index pages in another place is queued
         // before anything of this request.

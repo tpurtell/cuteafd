@@ -120,8 +120,8 @@ impl Ling33Drafter {
         Ok(())
     }
 
-    /// One prefix mark of the drafter: one request's rings.
-    pub fn mark_bytes(&self) -> Result<usize> { Ok(self.layout.window_mark_bytes()?) }
+    /// The drafter's part of one prefix mark: a header and one request's rings.
+    pub fn mark_bytes(&self) -> Result<usize> { Ok(self.layout.prefix_mark_bytes()?) }
 }
 
 #[cfg(test)]

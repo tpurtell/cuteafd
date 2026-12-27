@@ -805,7 +805,7 @@ impl DraftFacts {
             self.owners.push(Allocation::buffer("glm.draft.window_marks", Location::coordinator(0), bytes,
                 Lifetime::TARGET, cuteafd_core::memory_layout::Category::Prefix, "GLM draft window marks"));
             self.owners.push(Allocation::buffer("glm.draft.window_mark_header", Location::PINNED,
-                super::DRAFT_MARK_HEADER as u64, Lifetime::TARGET,
+                cuteafd_loader_plan::formats::dflash::WINDOW_MARK_HEADER as u64, Lifetime::TARGET,
                 cuteafd_core::memory_layout::Category::Prefix, "GLM draft mark pinned staging"));
         }
         self

@@ -306,6 +306,10 @@ fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
         backend.require_live()?;
         runtime.check_ready().with_context(|| what.clone())?;
         for gpu in 0..gpus { assert_eq!(allocated(gpu)?, planned_on(planned, gpu, |_| false) + LOADED_PROGRAMS, "{what}, GPU {gpu}"); }
+        // A snapshot keeps its request's rings: the drafter's part of the marks is on its card, and the comparison had it.
+        let marks = backend.owners()?.into_iter().filter(|owner| owner.id.contains("draft_mark")).map(|owner| (owner.id, owner.card)).collect::<Vec<_>>();
+        assert_eq!(marks, [(format!("ling33.r{}.draft_marks", gpus - 1), backend.memory().devices.last().copied()),
+            ("ling33.host.draft_mark_header".to_owned(), None)], "{what}");
 
         // Each of the drafter's buffers is compared: one that is missing or a byte short is named.
         let (receipts, memory) = (backend.draft_receipts()?, backend.memory());

@@ -364,6 +364,10 @@ impl MlaDraftParts {
     }
 }
 
+/// Bytes ahead of the rings in a prefix mark: the row at which they ended (u64, little endian), or `u64::MAX` when they
+/// did not hold the whole sequence and a request that goes on from the mark starts them empty.
+pub const WINDOW_MARK_HEADER: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MlaDraftRuntimeLayout {
     kind: cuteafd_core::coordinator_programs::MlaDraftKind,
@@ -615,6 +619,9 @@ impl MlaDraftRuntimeLayout {
         usize::try_from(self.paged_cache.window_bytes / self.capacity.context_slots as u64)
             .map_err(|_| unsupported("draft window mark overflow"))
     }
+
+    /// One prefix mark of a drafter whose whole context is its rings: the header and one request's rings.
+    pub fn prefix_mark_bytes(&self) -> Result<usize> { Ok(WINDOW_MARK_HEADER + self.window_mark_bytes()?) }
 
     /// The most bytes one step of a mounted load reads into pinned staging and uploads: a window of at most
     /// [`STEP_BYTES`](cuteafd_loader_placement::shared::dense_read::STEP_BYTES) of each source, or whole heads of an

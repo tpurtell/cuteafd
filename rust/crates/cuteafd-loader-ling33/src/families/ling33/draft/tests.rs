@@ -44,6 +44,11 @@ impl Case {
     }
 
     fn inputs(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Launch, Ling33Inputs)> {
+        self.inputs_with_marks(gpus, sparks, draft, 0)
+    }
+
+    /// As [`Self::inputs`], for a launch that keeps `marks` snapshots on the cards.
+    fn inputs_with_marks(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>, marks: u64) -> anyhow::Result<(Launch, Ling33Inputs)> {
         let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
         let sms = vec![188u32; gpus];
         let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
@@ -54,8 +59,8 @@ impl Case {
         let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(self.dir.path())?,
             launch: &launch, cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks],
             explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision: MediaMode::Off,
-            vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
-            prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: true,
+            vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,
+            prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), replies: Default::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None,
             draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms }) })?;
         Ok((launch, inputs))
@@ -174,7 +179,7 @@ fn every_ring_format_is_planned_and_the_targets_format_is_not_the_rings() {
         let draft = inputs.draft.unwrap();
         assert_eq!((draft.drafter.kv_cache, draft.drafter.layout.cache_format(), inputs.kv_cache), (format, format, MlaKvLayout::Fp8));
         rings.push(draft.drafter.layout.paged_cache().window_bytes);
-        assert_eq!(draft.drafter.mark_bytes().unwrap(), 3 * RING * format.record_bytes());
+        assert_eq!(draft.drafter.mark_bytes().unwrap(), 16 + 3 * RING * format.record_bytes());
     }
     assert_eq!(rings, [1152u64, 656, 672].map(|record| (3 * SLOTS * RING) as u64 * record));
     // What the ring's programs do not take.
@@ -219,6 +224,34 @@ fn the_drafters_programs_are_code_of_its_home_card_alone() -> anyhow::Result<()>
                 assert_eq!(drafting.code[gpu] - plain.code[gpu], set.module_bytes() - base.module_bytes(), "{gpus} cards, card {gpu}: the plan's code");
             }
         }
+    }
+    Ok(())
+}
+
+/// A snapshot keeps its request's rings. With marks the plan has the drafter's part of each of them on its home
+/// card, a header and one request's rings, and the pinned header that is on its way; a mark in main memory is as
+/// much longer. Without a drafter or without marks it has neither.
+#[test]
+fn the_plan_has_the_drafters_part_of_every_prefix_mark() -> anyhow::Result<()> {
+    use crate::families::ling33::cache::host_cache_geometry;
+    let (case, marks) = (Case::new(false), 6u64);
+    let ours = |admitted: &Admitted| admitted.solved.facts.allocations.iter().filter(|a| a.id.contains("draft_mark"))
+        .map(|a| (a.id.clone(), a.location, a.bytes)).collect::<Vec<_>>();
+    for (gpus, home) in [(1usize, 0u8), (2, 1)] {
+        for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
+            let (launch, inputs) = case.inputs_with_marks(gpus, 4, Some(rings), marks)?;
+            let mark = 16 + (3 * RING * rings.record_bytes()) as u64;
+            assert_eq!((inputs.mark_slots as u64, inputs.draft.as_ref().unwrap().drafter.mark_bytes()? as u64), (marks, mark));
+            let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+            assert_eq!(ours(&admitted), [(format!("ling33.r{home}.draft_marks"), Location::coordinator(home), marks * mark),
+                ("ling33.host.draft_mark_header".to_owned(), Location::PINNED, 16)], "{gpus} cards, rings {rings}");
+            let target = host_cache_geometry(&inputs.cfg, gpus, inputs.kv_cache, inputs.kda_state, 0)?;
+            let both = host_cache_geometry(&inputs.cfg, gpus, inputs.kv_cache, inputs.kda_state, mark as usize)?;
+            assert_eq!((both.mark_bytes - target.mark_bytes, both.page_bytes, both.draft_bytes), (mark, target.page_bytes, 0));
+        }
+        let (launch, inputs) = case.inputs_with_marks(gpus, 4, None, marks)?;
+        assert!(ours(&admission::admit(&launch, &inputs, Default::default(), Default::default())?).is_empty(), "marks without a drafter");
+        assert!(ours(&case.admitted(gpus, 4, Some(MlaKvLayout::Fp8))?.1).is_empty(), "a drafter without marks");
     }
     Ok(())
 }

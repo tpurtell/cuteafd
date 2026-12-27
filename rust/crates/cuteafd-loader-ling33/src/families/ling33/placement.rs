@@ -28,7 +28,7 @@ use cuteafd_loader_placement::serving_capacity::{
     peer_wait_diagnostics, PackedRoutes, PeerStorageLayout, WeightArenaLayout,
 };
 use cuteafd_loader_plan::{
-    formats::dflash::MlaDraftDomain,
+    formats::dflash::{MlaDraftDomain, WINDOW_MARK_HEADER},
     placement::draft::remote_dflash_bridge_owners,
     placement::still_encoder::require_spark_worker_for,
     plan::{
@@ -328,8 +328,8 @@ impl Draft {
 
     /// Every owner of the drafter's layout under `ling33.draft.<name>`: the arena of its weights, its rings and
     /// workspace on its card, its pinned uploads and landing, the mount's staging while it loads, and on two cards
-    /// the bridge.
-    fn components(&self, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    /// the bridge. With `marks` prefix marks, its part of each of them: a snapshot keeps a request's rings.
+    fn components(&self, maximum: u64, marks: usize) -> Result<Vec<Component>, Refusal> {
         let (location, layout) = (self.location(), &self.drafter.layout);
         let mut out = weight_arena_components(&self.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::DrafterWeights)?;
         let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
@@ -344,6 +344,13 @@ impl Draft {
         out.extend(buffer("ling33.draft.load.mount", Location::PINNED, layout.mount_bank_bytes().map_err(refusal)? as u64,
             Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
             "staging of the drafter's mounted load", maximum));
+        if marks > 0 {
+            let bytes = marks.checked_mul(self.drafter.mark_bytes().map_err(refusal)?).ok_or(Refusal::Overflow("the drafter's prefix marks"))?;
+            out.extend(buffer(format!("ling33.r{}.draft_marks", self.drafter.home.gpu()), location, bytes as u64, Lifetime::TARGET,
+                Category::Prefix, "retained prefix marks (the drafter's rings)", maximum));
+            out.extend(buffer("ling33.host.draft_mark_header", Location::PINNED, WINDOW_MARK_HEADER as u64, Lifetime::TARGET,
+                Category::Prefix, "header of the drafter's prefix mark on its way", maximum));
+        }
         for owner in remote_dflash_bridge_owners(&self.drafter.bridge).map_err(refusal)? {
             out.extend(buffer(format!("ling33.draft.bridge.{}", owner.leaf), Location::coordinator(owner.gpu), owner.bytes,
                 lifetime, owner.category, &owner.group, maximum));
@@ -1260,7 +1267,7 @@ impl Recipe for Ling33Inputs {
             components.extend(checks.components(&self.routed, |_| 1, onboard, maximum));
         }
         if let Some(draft) = &self.draft {
-            components.extend(draft.components(maximum)?);
+            components.extend(draft.components(maximum, self.mark_slots)?);
         }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;

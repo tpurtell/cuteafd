@@ -1,17 +1,20 @@
 //! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
 //! behind is more than its units: recurrent states, convolution tails and open blocks. A snapshot keeps a copy of them, its
 //! mark, so a request goes on only where a snapshot ends, and from there as if it had computed every row itself. With BMS
-//! records the mark also has the BF16 rows of the open page, which only become records with the page's last row. Units and
-//! marks have copies in pinned main memory if the plan admitted some. A plan without marks keeps no snapshots.
+//! records the mark also has the BF16 rows of the open page, which only become records with the page's last row. With a
+//! drafter it has the request's rings, so that a request that goes on from the snapshot drafts with the context of the
+//! one that wrote it. Units and marks have copies in pinned main memory if the plan admitted some. A plan without marks
+//! keeps no snapshots.
 use super::{draft::Drafter, engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
     bms_kernels::copy_open_page,
+    draft::window_marks::WindowMarks,
     bms_mla::open_pages::page_parts,
     memory::{device::{Allocation, Stream}, Tag},
     prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, BmsPageLayout, DraftRecords, KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::{ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_PAGE_BYTES, INDEX_SCALE_BYTES}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_hostcache::copy::DeviceRange;
@@ -196,6 +199,32 @@ impl<'a> Cards<'a> {
     }
 }
 
+/// The drafter's part of every mark, on the drafter's card: a header and one request's rings.
+struct Rings<'a> {
+    /// First, because its end waits for the copies into the arena.
+    marks: WindowMarks<'a>,
+    arena: Rc<Allocation<'a>>,
+    drafter: Rc<Drafter<'a>>,
+}
+
+impl<'a> Rings<'a> {
+    fn new(engine: &Engine<'a>, drafter: Rc<Drafter<'a>>, marks: usize) -> Result<Self> {
+        let lead = &engine.lead().stream;
+        let rings = WindowMarks::new(&drafter.common, lead.device, lead.raw, Tag::prefix("ling33/draft-mark-header"))?;
+        let arena = Rc::new(Allocation::new(rings.device(), marks * rings.bytes(), Tag::prefix("ling33/draft-marks"))?);
+        Ok(Self { marks: rings, arena, drafter })
+    }
+
+    fn mark(&self, mark: MarkSlot) -> Result<Buffer> { view(self.arena.buffer, mark.0 as usize * self.marks.bytes(), self.marks.bytes()) }
+
+    /// The arena and the pinned header under the plan's names. The plan counts the drafter's card as it counts the cards.
+    fn owners(&self) -> [Owner; 2] {
+        let header = self.marks.header();
+        [Owner::device(format!("ling33.r{}.draft_marks", usize::from(self.drafter.common.is_remote())), self.arena.raw_buffer()),
+            Owner { id: "ling33.host.draft_mark_header".into(), card: None, address: header.ptr as u64, bytes: header.bytes as u64 }]
+    }
+}
+
 /// A request goes on from a snapshot only where the snapshot has its states.
 pub fn check_partial(args: &PrefixArgs) -> Result<()> {
     ensure!(args.prefix_partial == Toggle::Off,
@@ -214,27 +243,32 @@ pub struct Kept<'a> {
     context: usize,
     /// Main memory for copies of snapshots, as the plan admitted it.
     host_bytes: u64,
-    /// Its rings are no part of a snapshot yet: a request that goes on from one starts them anew at that row.
+    /// A new request starts its rings empty.
     drafter: Option<Rc<Drafter<'a>>>,
+    /// With a drafter and marks: the rings in every mark.
+    rings: Option<Rings<'a>>,
 }
 
 /// What a snapshot's bytes are. Another engine reads them back only with the same records, the same precision of the
-/// recurrent states and the same share of every GPU.
-fn identity(cfg: &Ling33Config, states: &StateLayout) -> PrefixIdentity {
+/// recurrent states, the same share of every GPU and the same rings of a drafter (`draft`), if its marks have some.
+fn identity(cfg: &Ling33Config, states: &StateLayout, draft: Option<DraftRecords>) -> PrefixIdentity {
     let schema = match states.kda.state { KdaState::F32 => "ling33_csa_kda_f32_v1", KdaState::Bf16 => "ling33_csa_kda_bf16_v1" };
     let split = match states.gpus { 1 => KvSplit::Whole, ranks => KvSplit::Layers { ranks } };
-    PrefixIdentity::new(schema, KvRecords::Mla { layout: states.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim }).with_split(split)
+    PrefixIdentity::new(schema, KvRecords::Mla { layout: states.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim }).with_draft(draft).with_split(split)
 }
 
 impl<'a> Kept<'a> {
     /// Over the units of `engine`, with the marks that `sizes` has from the plan. `table` is the one the steps upload.
     pub fn new(engine: &Engine<'a>, drafter: Option<Rc<Drafter<'a>>>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes) -> Result<Self> {
         let cards = Cards::new(engine, sizes.marks)?;
-        let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes: cards.mark_bytes()?,
+        let rings = drafter.clone().filter(|_| sizes.marks > 0).map(|drafter| Rings::new(engine, drafter, sizes.marks)).transpose()?;
+        let mark_bytes = cards.mark_bytes()? + rings.as_ref().map_or(0, |rings| rings.marks.bytes());
+        let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes,
             draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform,
             open_page: cuteafd_core::prefix::OpenPageRows::of(engine.bms_pages(), true) };
-        Ok(Self { cards, layout, identity: identity(&engine.cfg, &engine.lead().states.layout), table, state_rows: engine.state_rows(),
-            context: sizes.context, host_bytes: sizes.host_bytes, drafter })
+        let draft = rings.as_ref().map(|rings| rings.drafter.common.draft_records());
+        Ok(Self { cards, layout, identity: identity(&engine.cfg, &engine.lead().states.layout, draft), table, state_rows: engine.state_rows(),
+            context: sizes.context, host_bytes: sizes.host_bytes, drafter, rings })
     }
 
     /// The shared cache over these units and marks, with the copies in main memory that the plan admitted. `args` have
@@ -250,15 +284,16 @@ impl<'a> Kept<'a> {
             (0, _) | (_, 0) => None,
             (_, bytes) => {
                 let library = self.cards.cards[0].stream.device.library;
-                Some((args.host_config_for(self.layout, self.context, bytes)?, HostCopyEngine::registered_owned(library, self.cards.allocations())?))
+                let allocations = self.cards.allocations().into_iter().chain(self.rings.as_ref().map(|rings| rings.arena.clone())).collect();
+                Some((args.host_config_for(self.layout, self.context, bytes)?, HostCopyEngine::registered_owned(library, allocations)?))
             }
         };
         let config = PrefixConfig { entries, mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
         Ok(PrefixCache::new(self.layout, config, host)?)
     }
 
-    /// The arenas of the marks under the plan's names.
-    pub fn owners(&self) -> Vec<Owner> { self.cards.owners() }
+    /// The arenas of the marks, and what the drafter's part of them needs, under the plan's names.
+    pub fn owners(&self) -> Vec<Owner> { self.cards.owners().into_iter().chain(self.rings.iter().flat_map(Rings::owners)).collect() }
 
     /// The rings of the request's slot start empty at row `origin`.
     pub(super) fn reset_drafter(&self, placement: &Placement, origin: usize) -> Result<()> {
@@ -320,7 +355,10 @@ impl PrefixFamily for Kept<'_> {
         if len == 0 || placement.len != len || states != len {
             return Err(format!("a Ling-3.3 snapshot at {len} of slot {}, which ends at {} and has its states at {states}", placement.slot, placement.len).into());
         }
-        Ok(self.cards.capture(mark, placement.slot, len)?)
+        self.cards.capture(mark, placement.slot, len)?;
+        // The rings are in the mark only if they end where the sequence does and began with it.
+        if let Some(rings) = &self.rings { rings.marks.capture(&rings.drafter.common, rings.mark(mark)?, Some((placement.slot, len)))?; }
+        Ok(())
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
@@ -333,7 +371,11 @@ impl PrefixFamily for Kept<'_> {
             None if len == 0 => {}
             _ => return Err(format!("a Ling-3.3 request goes on at {len} only from a snapshot's mark").into()),
         }
-        self.reset_drafter(placement, len)?;
+        // The mark's rings, or empty ones from this row on if its writer's did not hold the whole sequence.
+        match &self.rings {
+            Some(rings) => { rings.marks.restore(&rings.drafter.common, mark.map(|mark| rings.mark(mark)).transpose()?, placement.slot, len)?; }
+            None => self.reset_drafter(placement, len)?,
+        }
         placement.len = len;
         Ok(())
     }
@@ -341,7 +383,10 @@ impl PrefixFamily for Kept<'_> {
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> { Ok(self.cards.copy_unit(copy)?) }
     fn drain(&self) -> Result<(), BoxError> { Ok(self.cards.drain()?) }
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> { self.cards.unit_segments(page).unwrap_or_default() }
-    fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> { self.cards.mark_segments(mark).unwrap_or_default() }
+    fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
+        let rings = self.rings.as_ref().map(|rings| rings.mark(mark).map(range)).transpose();
+        self.cards.mark_segments(mark).and_then(|cards| Ok(cards.into_iter().chain(rings?).collect())).unwrap_or_default()
+    }
 }
 
 /// A deployment with snapshots: as many marks on the cards as its plan has.
