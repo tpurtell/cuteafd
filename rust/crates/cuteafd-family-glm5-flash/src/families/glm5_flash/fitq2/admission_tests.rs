@@ -2256,6 +2256,8 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
             .map(|device| charges(&device.items)).collect();
         let sparks = if cards == 4 { 0 } else { world };
         assert_eq!(planned.len(), sparks, "{at}");
+        assert_eq!(sparks > 0, report.spark_rank_share > 0.0, "{at}");
+        assert!(report.spark_rank_share < 1.1, "{at}: a Spark holds {} of the experts", report.spark_rank_share);
         assert!(report.unqualified_work_warnings[0].cell.starts_with(&format!("2xRTX+{sparks}xSpark/")), "{at}");
 
         let cfg = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;

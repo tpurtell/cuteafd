@@ -685,7 +685,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     }
     if let Some(widest) = fitq_sparks.iter().map(|spark: &DeviceLayout|
         spark.items.iter().filter(|item| item.category == Category::Experts).map(|item| item.bytes).sum::<u64>()).max() {
-        let total = report.components.iter().filter(|c| c.component == Component::RoutedExpert).map(|c| c.bytes).sum::<u64>();
+        let total = report.fitq2.as_ref().map_or(0, |inventory| inventory.routed_bytes);
         report.spark_rank_share = widest as f64 / total.max(1) as f64;
     }
     let native_fitq = !fitq_sparks.is_empty();
