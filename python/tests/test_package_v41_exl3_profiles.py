@@ -270,6 +270,13 @@ class PackageProfileTests(unittest.TestCase):
             if 'codebook' in options:
                 self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
+            if qualify_mul1_a8 and capacity > 128:
+                rows, hidden = capacity * topk, options['hidden']
+                route_rows = dict(allocation='rotation_gate', shape=[rows, hidden], bytes=rows * hidden * 2,
+                                  dtype='torch.float16', zero_on_create=False)
+                meta['buffers'] = dict(rotation_gate=route_rows, fc2=route_rows)
+                meta['objects'][0]['pointer_slots'] = ['fc2']
+                meta['objects'][1]['pointer_slots'] = ['fc2_ptr', 'output_ptr']
             if options.get('activations') == 'a8' and options.get('codebook') == 'mul1':
                 self.assertTrue(options.get('warp_specialized'))
                 meta.update(activations='a8', a8_form='fc2_rows')
@@ -3464,6 +3471,32 @@ class PackageProfileTests(unittest.TestCase):
                     with self.subTest(name=name, change=change), self.assertRaises(ValueError):
                         package.verify(out)
                 path.write_text(original)
+
+    def test_private_glmf_mul1_prefill_requires_fc2_rows_in_both_arms(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'coordinator', (3, 4), geometry='glmf', profiles=('rtx-tp2',),
+                capacities=(256,), codebook='mul1', qualify_mul1_a8=True)
+            for variant in manifest['variants']:
+                name = variant['directory'] + '/v41_exl3.json'
+                path = out / name
+                original = path.read_bytes()
+                for field, key, bad in [
+                        ('fc2', 'dtype', 'torch.bfloat16'), ('fc2', 'allocation', 'workspace'),
+                        ('fc2', 'shape', [256, 4096]), ('fc2', 'bytes', 256 * 4096 * 2),
+                        ('rotation_gate', 'bytes', 256 * 4096 * 2), ('rotation_gate', 'zero_on_create', True),
+                        (0, 'pointer_slots', []), (1, 'pointer_slots', ['output_ptr'])]:
+                    meta = json.loads(original)
+                    meta['objects' if isinstance(field, int) else 'buffers'][field][key] = bad
+                    path.write_text(json.dumps(meta))
+                    signed = json.loads(json.dumps(manifest))
+                    signed['files'][name] = dict(bytes=path.stat().st_size, sha256=package.digest(path))
+                    (out / 'manifest.json').write_text(json.dumps(signed))
+                    with self.subTest(name=name, field=field, key=key), self.assertRaisesRegex(ValueError, 'FC2'):
+                        package.verify(out)
+                path.write_bytes(original)
+            (out / 'manifest.json').write_text(json.dumps(manifest))
+            package.verify(out)
 
     def test_only_v41s_routed_mul1_package_ever_gets_int8_siblings(self):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).
