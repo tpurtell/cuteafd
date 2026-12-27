@@ -389,6 +389,36 @@ mod tests {
     }
 
     #[test]
+    fn tp2_resolved_capacity_matches_tight_growth_budget() {
+        use cuteafd_loader_placement::placement::planner::{Location, Operation, Phase, SUB_MIB_POOL_GROUP};
+        let tokens = 32768;
+        let (cfg, spark, no_spark) = fixture(2, tokens);
+        // One prefill buffer fits in the Ready block. Two cross its boundary.
+        for buffers in [1, 2] {
+            let mut facts = input(&cfg, &spark, &no_spark, 2, tokens);
+            for i in 0..buffers {
+                facts.spark.steady.devices[1].reservations.push(MemoryReservation {
+                    name: format!("prefill.workspace{i}"), bytes: 768 << 10,
+                });
+            }
+            let mut prepared = facts.prepare().unwrap();
+            let request = admission::production_request(tokens, Some(tokens), Onboard::Layers(0),
+                prepared.recipe.prefill, Operation::Serving, ResidentWeights(u64::MAX), Default::default());
+            let first = prepared.admit(request.clone()).unwrap();
+            let items = |phase| first.solved.items_at(Location::coordinator(1), phase).unwrap();
+            let slack = |phase| items(phase).iter().filter(|item| item.group.starts_with(SUB_MIB_POOL_GROUP))
+                .map(|item| item.bytes).sum::<u64>();
+            assert_eq!(slack(Phase::Growth) > slack(Phase::Ready), buffers == 2);
+            let growth = items(Phase::Growth).iter().map(|item| item.bytes).sum::<u64>();
+            prepared.budgets[1].logical_bytes = growth;
+            let tight = prepared.admit(request).unwrap();
+            let capacity = admission::resolved_capacity(&tight, 1, 1).unwrap();
+            assert_eq!(capacity.devices[1].unused_budget_bytes, 0);
+            assert_eq!(capacity.devices[1].reserved_bytes + capacity.devices[1].pool_bytes, growth);
+        }
+    }
+
+    #[test]
     fn gpu_reserve_keeps_pending_code_and_graphs_in_their_phases() {
         use cuteafd_loader_placement::placement::planner::{Baseline, Location, Operation, Phase};
         use cuteafd_core::memory_policy::MemoryPolicy;
@@ -398,6 +428,9 @@ mod tests {
             MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }.scoped(|| {
                 let mut facts = input(&cfg, &spark, &no_spark, 2, 4096);
                 let pending = MemoryReservation { name: "runtime.loaded_code".into(), bytes: 32 << 20 };
+                let tails = ["state.active_rings.tail", "prefix.exact_mark_arena.tail",
+                    "draft.backing.tail", "transport.spark_intake_planes.tail"]
+                    .map(|name| MemoryReservation { name: name.into(), bytes: 512 << 10 });
                 for rank in 0..2 {
                     let budget = &mut facts.budgets[rank];
                     budget.baseline = Baseline::Sampled { free: budget.physical_bytes - 686_424_064,
@@ -405,6 +438,8 @@ mod tests {
                     facts.spark.loading[rank].reservations.push(pending.clone());
                     facts.post_kv_additional[rank].push(pending.clone());
                     let steady = &mut facts.spark.steady.devices[rank].reservations;
+                    facts.post_kv_additional[rank].push(tails[0].clone());
+                    steady.extend(tails.iter().cloned());
                     steady.push(pending.clone());
                     steady.extend(graphs.reservations(rank).unwrap());
                 }
@@ -421,6 +456,11 @@ mod tests {
                         assert_eq!(bytes(&pending.name), pending.bytes, "rank {rank} {phase:?}");
                         let warm = matches!(phase, Phase::Warmup | Phase::Ready | Phase::Growth);
                         assert_eq!(bytes("graph reserve"), if warm { graphs.reserves[rank] } else { 0 });
+                        for tail in &tails {
+                            let live = warm || (phase != Phase::Load && tail.name == tails[0].name);
+                            assert_eq!(bytes(&tail.name), if live { tail.bytes } else { 0 },
+                                "{} rank {rank} {phase:?}", tail.name);
+                        }
                     }
                 }
             });

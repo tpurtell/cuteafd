@@ -41,10 +41,11 @@ pub fn startup_peak_live_streams() -> u64 {
 }
 
 /// Loading and steady profiles both report program code as runtime memory.
-/// Keep it and the bounded graph arena charged during their declared phases.
+/// Code, graphs and backing slack are physical even under GPU_RESERVE.
 fn reservation_component(owner: Allocation, maximum: u64) -> Component {
     match owner.group.as_str() {
         "runtime.loaded_code" | "graph reserve" => Component::fixed_occupancy(owner, maximum),
+        group if group.ends_with(".tail") => Component::fixed_occupancy(owner, maximum),
         _ => {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             Component::allocation(owner, bytes, false, maximum)
@@ -773,7 +774,7 @@ impl Recipe for MimoRecipe<'_> {
             contract.add_small_request_pool();
         }
         let decode = self.host.decode.rows() as u64;
-        let route_sizes = if self.route[0] > 0 {
+        let route_sizes = if self.route.iter().any(|&bytes| bytes > 0) {
             route_slot_bytes(self.prefill.rows.max(decode), self.cfg.topk as u64, self.lanes, decode)
                 .map_err(invalid)?
         } else { Vec::new() };
@@ -995,22 +996,37 @@ pub fn resolved_capacity(admitted: &AdmittedMimo, concurrency: u32, rings: u32)
                 }
             }
         }
+        // The steady profile already includes lazy prefill allocations. Their
+        // pooled slack and host mappings must describe that same phase.
+        let phase = Phase::Growth;
         reservations.extend(admitted.solved.facts.allowances.iter().filter(|owner|
             owner.location == Location::coordinator(rank as u8)
-                && owner.lifetime.contains(Phase::Ready, admitted.solved.facts.phase_order))
+                && owner.lifetime.contains(phase, admitted.solved.facts.phase_order))
             .map(|owner| MemoryReservation { name: owner.source.clone(), bytes: owner.bytes }));
         // Portable CUDA host backings (the retained prefix chunks and every
         // other PINNED owner) register driver page tables in each coordinator
         // context. The solve charged them; this list must too, or the pool
         // sized around them reads back as an unexplained residual.
-        reservations.extend(admitted.solved.facts.table_items_at(Location::coordinator(rank as u8), Phase::Ready)
-            .map_err(|_| PlacementError::Overflow("MiMo Ready page tables"))?
+        reservations.extend(admitted.solved.facts.table_items_at(Location::coordinator(rank as u8), phase)
+            .map_err(|_| PlacementError::Overflow("MiMo Growth page tables"))?
             .into_iter().map(|item| MemoryReservation { name: item.format, bytes: item.bytes }));
+        // Keep logical pool bytes separate from the selected layers' and
+        // workspace tables' independent driver backing, as for peer slots.
+        let pool_bytes = units.checked_mul(costs.pool_unit_bytes)
+            .ok_or(PlacementError::Overflow("MiMo pool bytes"))?;
+        let pool_prefix = format!("rtx{rank}.pool.");
+        let backing = admitted.solved.facts.allocations.iter()
+            .filter(|owner| owner.id.starts_with(&pool_prefix))
+            .try_fold(0u64, |sum, owner| sum.checked_add(owner.bytes))
+            .ok_or(PlacementError::Overflow("MiMo pool backing"))?;
+        let tail = backing.checked_sub(pool_bytes)
+            .ok_or(PlacementError::Inventory("MiMo pool backing below logical bytes"))?;
+        if tail > 0 {
+            reservations.push(MemoryReservation { name: "pool.backing.tail".into(), bytes: tail });
+        }
         let reserved = reservations.iter().try_fold(0u64, |sum, reservation|
             sum.checked_add(reservation.bytes))
             .ok_or(PlacementError::Overflow("MiMo reservations"))?;
-        let pool_bytes = units.checked_mul(costs.pool_unit_bytes)
-            .ok_or(PlacementError::Overflow("MiMo pool bytes"))?;
         let used = reserved.checked_add(pool_bytes)
             .ok_or(PlacementError::Overflow("MiMo engine bytes"))?;
         let unused = available.checked_sub(used).ok_or(PlacementError::Mandatory {
