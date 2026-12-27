@@ -2164,6 +2164,8 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
         args.tp2_dflash = split == Some(true);
         let (input, process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
         assert_eq!(process.draft_push.is_some(), pushed);
+        let read = process.allocations.iter().any(|a| a.id == "glmf.load.draft.file");
+        assert_eq!(read, split.is_some() && !pushed, "only a mounted drafter is read into host memory");
         let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process)?;
         for (rank, (device, started)) in layout.devices.iter().zip(&admitted.placement.items).enumerate() {
             let drafter = |items: &[cuteafd_core::memory_layout::Item]| {
