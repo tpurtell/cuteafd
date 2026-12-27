@@ -447,20 +447,6 @@ struct SegmentRegion {
     offset: u64,
 }
 
-/// The exporter's activation name for a family's expert arithmetic.
-fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static str> {
-    Ok(match activation {
-        cuteafd_core::FfnActivation::SiluBf16Product { .. } => "silu",
-        cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
-        cuteafd_core::FfnActivation::Situ { .. } => "situ",
-        cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
-        cuteafd_core::FfnActivation::Relu2 => "relu2",
-        cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-        // Ling once0-v1 banks: the plain W4A16 SiLU epilogue, no limit.
-        cuteafd_core::FfnActivation::SiluFp32Once => "silu",
-    })
-}
-
 // The m80 persistent workspace needs 4 + 704/2 words at four words per CTA.
 // Both the compiled grid and the device clamp must cover these with one CTA/SM.
 const HY4_M80_MIN_SMS: usize = 89;
@@ -1000,7 +986,7 @@ impl Manifest {
                 && self.experts == layout.experts
                 && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
-        ensure!(self.activation.as_deref().unwrap_or("silu") == exl3_activation(geometry.activation())?,
+        ensure!(self.activation.as_deref().unwrap_or("silu") == geometry.activation().exl3_manifest_name(),
             "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
         if !self.is_gated() {
             ensure!(
@@ -2196,7 +2182,7 @@ impl<'a> Exl3Execution<'a> {
             Exl3Epilogue::Sum
         };
         parsed.dispatch(epilogue)?;
-        let expected_activation = exl3_activation(geometry.activation())?;
+        let expected_activation = geometry.activation().exl3_manifest_name();
         let expected_decode = capacity <= Exl3Prefill::DECODE_ROWS;
         ensure!(
             parsed.capacity == capacity as usize
