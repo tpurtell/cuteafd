@@ -251,6 +251,8 @@ pub fn context_buffers_rows(cfg: &GlmNextConfig, extent: u64, rows: u64, decode_
 
 #[derive(Debug, Clone)]
 pub struct GlmfInputs<'a> {
+    /// Split-input projections borrow the BF16 suffix in each TP2 receive slot.
+    pub native_core: Option<&'a crate::families::glm5_flash::core_admission::CoreCharges>,
     pub target_pool_tokens: Option<u64>,
     pub resident_weight_limit: Option<ResidentWeights>,
     pub spark_reply_format: cuteafd_core::SparkReplyFormat,
@@ -458,6 +460,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     if !(1..=2).contains(&ranks) || i.layers == 0 || i.layers > i.cfg.layers
         || i.cfg.dense.len() < i.layers || i.cfg.attention.len() < i.layers
         || i.resident.len() != ranks
+        || i.native_core.is_some_and(|core| core.ranks.len() != ranks)
         || i.pending_code.len() != ranks || i.drafter_scratch.len() != ranks
         || ![2, 4].contains(&i.partial_bytes) || i.attention.first_owner as usize >= ranks {
         return Err(PlacementError::Inventory("GLM Flash rank/layer inventory"));
@@ -467,6 +470,17 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
         return Err(PlacementError::Inventory("GLM Flash drafter request inventory"));
     }
     let prefill_lanes = admitted_prefill_waves(i.attention.mode, i.prefill_lanes)?;
+    // attach_peer extends each partial receive buffer for split-input projections.
+    // The native core borrows this memory, so only the exchange owns the suffix.
+    let rows = i.prefill_rows.max(i.decode_rows) as usize;
+    let suffix = i.native_core.map_or(0, |core| core.ranks[0].receive_suffix);
+    if let Some(core) = i.native_core {
+        if core.ranks.iter().any(|rank| rank.receive_suffix != suffix)
+            || suffix > 0 && (ranks != 2 || crate::families::glm5_flash::core_admission::receive_suffix_bytes(
+                rows, i.cfg.hidden, prefill_lanes as usize, i.representation.output_shard).ok() != Some(suffix)) {
+            return Err(PlacementError::Inventory("GLM Flash peer receive suffix geometry"));
+        }
+    }
     // Context attention commits and gathers latent rows at a uniform row stride; BMS pages have
     // their headers inside each 64-row page.
     if i.cfg.kv_cache.is_bms() && i.attention.mode == AttentionPlacement::Context {
@@ -540,9 +554,18 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
                     + g.glmf_pool_mark_backing_unit_bytes(i.pool_marks)) * cuteafd_loader_placement::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS, Basis::Formula));
         }
         if ranks == 2 {
-            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport, "peer exchange",
-                glmf_graphs::peer_exchange_bytes(prefill_lanes, i.prefill_rows.max(i.decode_rows),
-                    i.cfg.hidden as u64, i.partial_bytes, i.representation.output_shard), Basis::Formula));
+            let slots = prefill_lanes as usize * if i.representation.output_shard { 6 } else { 4 };
+            let slot = rows.checked_mul(i.cfg.hidden)
+                .and_then(|n| n.checked_mul(i.partial_bytes as usize + if suffix > 0 { 2 } else { 0 }))
+                .ok_or(PlacementError::Overflow("GLM Flash peer slot"))?;
+            let layout = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(slots, slot, false)
+                .map_err(|_| PlacementError::Inventory("GLM Flash peer storage"))?;
+            let mut requests = vec![layout.receive_bytes as u64; slots];
+            requests.push(layout.control_bytes as u64);
+            let bytes = requests.iter().try_fold(0u64, |sum, &n| sum.checked_add(n))
+                .ok_or(PlacementError::Overflow("GLM Flash peer exchange"))?;
+            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport,
+                "peer exchange", bytes, Basis::Exact).with_requests(requests));
             // new_abortable owns a separate 256-byte word on each exchange end.
             // CUDA publisher streams/function loading are driver costs, not payload storage.
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport,
@@ -1542,8 +1565,8 @@ pub mod tests {
                 assert_eq!(charged("Spark intake"), 0);
                 assert_eq!(charged("steps"), input.local_workspace[rank].demand.bytes);
                 if ranks == 2 {
-                    assert_eq!(charged("peer exchange"), glmf_graphs::peer_exchange_bytes(1, 4096, 4096, 2,
-                        input.representation.kda_fp8 && input.representation.output_shard));
+                    let slots = if input.representation.output_shard { 6 } else { 4 };
+                    assert_eq!(charged("peer exchange"), slots * 4096 * 4096 * 2 + 256);
                 }
             }
             // Zero Spark experts refuse multi-wave prefill in shared admission (matching `resolve_prefill`).
@@ -2437,7 +2460,7 @@ pub mod fixture {
 
     pub fn inputs(cfg: &GlmNextConfig, ranks: usize, capacity: u64) -> GlmfInputs<'_> {
         let context = ArchContext::coordinator(capacity, None).context_bytes;
-        GlmfInputs { decode_graphs: true, target_pool_tokens: None, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, context: cuteafd_loader_placement::placement::planner::Context::pinned(262_144),
+        GlmfInputs { native_core: None, decode_graphs: true, target_pool_tokens: None, resident_weight_limit: None, spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, context: cuteafd_loader_placement::placement::planner::Context::pinned(262_144),
             attention: Default::default(), cfg, layers: cfg.layers,
             gpus: (0..ranks).map(|rank| (capacity, Baseline::Planned {
                 context_bytes: context + inventory::loaded_code_allowance("glmf", "exl3", ranks == 2,
