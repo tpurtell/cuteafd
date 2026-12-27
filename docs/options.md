@@ -105,13 +105,27 @@ CPU dev wrapper with `CUTEAFD_PLACEMENT_EXPORT=1`, under a durable generated
 job holding the `build,export-mem` lease and qualified owned-container cleanup.
 `CUTEAFD_PLACEMENT_POLICY_WORKERS` defaults to 1; set 2 only for an explicitly
 approved two-worker publication. At grant the launcher reserves 32 GiB host
-headroom plus 4 GiB container overhead and budgets 32 GiB per compiler
+headroom plus 4 GiB container overhead and budgets 32 GiB per heavy compiler
 worker (measured 26–31 GB RSS); it refuses zero workers. It applies the
-resulting hard Docker memory/no-extra-swap cap, honoring any tighter explicit
-cap. Inside the container the publisher verifies the finite memory limit and
-cgroup headroom, and clamps `--workers` and the existing worker admission to
-the resulting 1–2 worker budget. No RAM reservation for unrelated workloads
-or guarantee of unchanged timing is implied.
+resulting hard Docker memory/no-extra-swap cap (`36 GiB` at W1, `68 GiB` at W2),
+honoring any tighter explicit cap. Inside the container the publisher verifies
+the finite memory limit and cgroup headroom, and clamps `--workers` and heavy
+package jobs (`exl3/*`, `fp8/*`, `v41-*`) to the resulting 1–2 worker budget.
+The lightweight sharded `programs` phase (primary SM188 and secondary SM170
+batches, `<= 160` catalog groups per subprocess; measured `~1.8 GiB` RSS/worker
+live) budgets `6 GiB/worker` and admits up to 8 workers (`5` under `36 GiB`, `8`
+under `68 GiB`, bounded by container headroom and usable CPUs) via
+`--program-workers` or `CUTEAFD_PLACEMENT_PROGRAM_WORKERS` (clamped strictly by
+container admission; explicit `--workers 1` without `--program-workers` keeps
+single-worker serialization). Whenever the sharded `programs` and heavy worker
+counts differ, the sharded `programs` phase completes and drains before heavy
+package jobs start so expanded shard workers never overlap with heavy jobs
+inside the unchanged container cap. Size the enclosing `peerswarm job run
+--max-run` for a full cold export (for example `14400` s with
+`CUTEAFD_PLACEMENT_POLICY_WORKERS=2`, `18000` s with `1`); queued `./wip.sh`
+slots wait `CUTEAFD_WIP_EXPORT_WAIT_S` (default `14400` s = 4 h) on
+`export-mem`. No RAM reservation for unrelated workloads or guarantee of
+unchanged timing is implied.
 
 The staging launcher detects `muse_glimmer` from the checkpoint and runs
 `serve-muse-glimmer`. Set `MODEL_ID=meta-models/Muse-Glimmer-1.5-30B`,
