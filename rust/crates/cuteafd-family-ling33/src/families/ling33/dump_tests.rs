@@ -11,6 +11,7 @@ use clap::Parser;
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ling33::families::ling33::{testing::official_config, Ling33Config};
+use serde_json::json;
 use std::cell::Cell;
 
 /// Rows of the prompt, and the ones among them whose states are kept.
@@ -60,7 +61,12 @@ fn with_records(gpus: usize, kv: MlaKvLayout, run: impl for<'a> FnOnce(Rig<'a>) 
 fn read(path: &Path) -> Result<(Value, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
     let end = 8 + u64::from_le_bytes(bytes[..8].try_into()?) as usize;
-    Ok((serde_json::from_slice(&bytes[8..end])?, bytes[end..].to_vec()))
+    assert_eq!(end % 8, 0);
+    let header: Value = serde_json::from_slice(&bytes[8..end])?;
+    let mut expected = serde_json::to_vec(&header)?;
+    expected.resize(expected.len().next_multiple_of(8), b' ');
+    assert_eq!(&bytes[8..end], expected.as_slice());
+    Ok((header, bytes[end..].to_vec()))
 }
 
 /// Both files have every layer once, in the right shapes, with the numbers that were in the buffers of GPU 0 at the end of the
