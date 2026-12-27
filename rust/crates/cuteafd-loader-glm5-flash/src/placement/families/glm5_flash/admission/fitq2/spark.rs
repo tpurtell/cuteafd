@@ -8,7 +8,9 @@ pub(super) struct Rank {
     resident: u64,
     io: SparkIoBytes,
     workspace: SparkWorkspaceBytes,
+    /// Host memory of the load: the mounted reader's, or the push receiver's.
     staging: u64,
+    pushed: bool,
 }
 
 impl Rank {
@@ -62,10 +64,8 @@ impl Rank {
                     lifetime: resident,
                     bytes: reserve,
                     assumed: policy.spark_reserve.is_none(),
-                    source: format!(
-                        "spark{rank} {}",
-                        cuteafd_core::memory_layout::spark_runtime_reserve_group()
-                    ),
+                    // The plan recognizes the reserve by this name and does not add it again.
+                    source: cuteafd_core::memory_layout::spark_runtime_reserve_group().into(),
                 }),
             });
         }
@@ -83,7 +83,7 @@ impl Rank {
                 self.staging,
                 load,
                 Category::Staging,
-                "FITQ Spark expert reader",
+                if self.pushed { "FITQ Spark push receiver" } else { "FITQ Spark expert reader" },
             ),
             (
                 "execution",
@@ -180,7 +180,8 @@ pub fn admit_workers<'a, T>(
     input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
-    mut process: ProcessOwners,
+    process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
     bind: impl FnOnce(
         &GlmfWorkingSet,
@@ -189,6 +190,62 @@ pub fn admit_workers<'a, T>(
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
+    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } = solve(view, input, sms, rtx, process, push, quote)?;
+    if admitted.working.spark_layers.is_empty() {
+        return Ok((admitted, plans, None));
+    }
+    let world = owners.len();
+    let expected = &candidates[&admitted.working.rtx_layers.len()];
+    let (selection, assignments, actual) = bind(&admitted.working, endpoints, &ranks, &caps)?;
+    ensure!(
+        expected.len() == world && assignments.len() == world && actual == owners,
+        "FITQ Spark workspace changed after placement"
+    );
+    for (rank, assignment) in expected.iter().zip(assignments) {
+        ensure!(
+            assignment.rank as usize == rank.rank
+                && assignment.resident_bytes == rank.resident
+                && assignment.io == rank.io
+                && assignment.slices.len() == admitted.working.spark_layers.len(),
+            "FITQ Spark assignment mismatch"
+        );
+    }
+    Ok((admitted, plans, Some(selection)))
+}
+
+/// The same placement for a plan, which has no workers to bind.
+pub(crate) fn plan_workers(
+    view: &CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+) -> Result<AdmittedGlmf> {
+    Ok(solve(view, input, sms, rtx, process, push, quote)?.admitted)
+}
+
+/// The solved split. `ranks` holds each Spark's staged layers of the selected suffix.
+struct Solved<'a> {
+    admitted: AdmittedGlmf,
+    plans: Vec<DenseRank<'a>>,
+    candidates: Rc<BTreeMap<usize, Vec<Rank>>>,
+    ranks: Vec<Vec<RoutedLayerStaging>>,
+    endpoints: SparkEndpointOwners,
+    owners: Vec<SparkWorkspaceBytes>,
+    caps: Vec<u64>,
+}
+
+fn solve<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    mut process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+) -> Result<Solved<'a>> {
     let first = match input.onboard {
         Onboard::Auto => 0,
         Onboard::Layers(_) => pinned_prefix(&input)?,
@@ -249,9 +306,9 @@ pub fn admit_workers<'a, T>(
         )?;
         io.validate_workspace(workspace)?;
         let layout = routed_arena(layers, input.cfg.experts, true, world, rank, 0)?;
-        let mut staging = 0;
+        let mut staging = push.map(|price| price.spark(layers)).transpose()?.unwrap_or(0);
         for (at, layer) in layers.iter().enumerate().rev() {
-            staging = staging.max(layer.transient_expert_staging_bytes);
+            if push.is_none() { staging = staging.max(layer.transient_expert_staging_bytes); }
             if input.onboard != Onboard::Auto && at != 0 {
                 continue;
             }
@@ -277,6 +334,7 @@ pub fn admit_workers<'a, T>(
                 io,
                 workspace,
                 staging,
+                pushed: push.is_some(),
             });
         }
         let names = layers
@@ -295,14 +353,15 @@ pub fn admit_workers<'a, T>(
         );
     }
     let candidates = Rc::new(candidates);
-    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), None)?;
+    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), push)?;
     let count = admitted.working.rtx_layers.len();
     let expected = candidates
         .get(&count)
         .context("missing solved FITQ Spark split")?;
     if admitted.working.spark_layers.is_empty() {
         ensure!(expected.is_empty(), "unexpected idle Spark owners");
-        return Ok((admitted, plans, None));
+        ranks.clear();
+        return Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps });
     }
     let start = count.checked_sub(first).context("invalid FITQ prefix")?;
     ensure!(
@@ -312,19 +371,5 @@ pub fn admit_workers<'a, T>(
     for layers in &mut ranks {
         layers.drain(..start);
     }
-    let (selection, assignments, actual) = bind(&admitted.working, endpoints, &ranks, &caps)?;
-    ensure!(
-        expected.len() == world && assignments.len() == world && actual == owners,
-        "FITQ Spark workspace changed after placement"
-    );
-    for (rank, assignment) in expected.iter().zip(assignments) {
-        ensure!(
-            assignment.rank as usize == rank.rank
-                && assignment.resident_bytes == rank.resident
-                && assignment.io == rank.io
-                && assignment.slices.len() == admitted.working.spark_layers.len(),
-            "FITQ Spark assignment mismatch"
-        );
-    }
-    Ok((admitted, plans, Some(selection)))
+    Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps })
 }

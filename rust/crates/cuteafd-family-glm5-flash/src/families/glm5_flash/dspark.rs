@@ -381,6 +381,13 @@ mod tests {
             for ranks in 1..=if block { 1 } else { 2 } {
                 let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
                 process.draft(snapshot, representation, ranks, ranks == 2)?;
+                let charged = process.allocations.iter().find(|owner| owner.id == "glmf.load.draft.file").map(|owner| owner.bytes);
+                let read = match DraftRead::start(snapshot)? {
+                    DraftRead::Pushed { .. } => None,
+                    read @ DraftRead::Dflash(_) => Some(read.join_dflash()?.len() as u64),
+                    read @ DraftRead::Dspark(_) => read.join_dspark()?.map(|tensors| tensors.values().map(|t| t.len() as u64).sum()),
+                };
+                assert_eq!(charged, read, "host memory of the drafter's read");
                 let devices = [3, 1];
                 let mut runtime = if block { DsparkDrafter::arena_requests(snapshot, representation, devices[0])? }
                     else { crate::shared::speculation::dflash::DflashDrafter::arena_requests(

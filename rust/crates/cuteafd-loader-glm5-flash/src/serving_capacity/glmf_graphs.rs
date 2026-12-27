@@ -62,6 +62,33 @@ pub fn bootstrap_bytes(gpus: usize, sparks: bool, rank: usize) -> u64 {
 
 pub use cuteafd_loader_placement::{serving_capacity::decode_graph_key::GraphGeometry, serving_capacity::decode_graph_key::MIN_PAGE_STRIDE, serving_capacity::decode_graph_key::decode_page_stride, serving_capacity::decode_graph_key::decode_strides};
 
+/// Bytes per value of the BF16 rows a core split at its input receives behind the ordinary partials.
+pub const CORE_PARTIAL_BYTES: u64 = 2;
+
+/// Receive slots of the exchange between two cards: four per prefill lane, six with the KDA output shard.
+pub fn peer_slots(lanes: u64, output_shard: bool) -> u64 { lanes * if output_shard { 6 } else { 4 } }
+
+/// Bytes per value in one receive slot: the partial itself (BF16, or FP32 for KDA partials kept at FP32), and
+/// behind it [`CORE_PARTIAL_BYTES`] where a core matrix is split at its input.
+pub fn peer_value_bytes(kda_fp32_partials: bool, core_split_input: bool) -> u64 {
+    (if kda_fp32_partials { 4 } else { 2 }) + if core_split_input { CORE_PARTIAL_BYTES } else { 0 }
+}
+
+/// Bytes of `rows` rows at `value_bytes` ([`peer_value_bytes`]) in one receive slot.
+pub fn peer_slot_bytes(rows: u64, hidden: u64, value_bytes: u64) -> u64 { rows * hidden * value_bytes }
+
+/// The receive slots one card allocates for the exchange, in bytes.
+pub fn peer_receive_slots(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> anyhow::Result<Vec<usize>> {
+    Ok(vec![usize::try_from(peer_slot_bytes(rows, hidden, value_bytes))?; usize::try_from(peer_slots(lanes, output_shard))?])
+}
+
+/// Every device request of one card's exchange: its [`peer_receive_slots`] and the completion words. The driver rounds
+/// each of them by itself. The abort word is an owner of its own.
+pub fn peer_exchange_requests(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> anyhow::Result<Vec<u64>> {
+    use cuteafd_loader_placement::serving_capacity::{peer_storage, peer_wait_diagnostics};
+    peer_storage::peer_exchange_requests(&peer_receive_slots(lanes, rows, hidden, value_bytes, output_shard)?, peer_wait_diagnostics())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -54,12 +54,12 @@ impl Family for GlmFlash {
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         use crate::families::glm5_flash::core::{expected, NATIVE_CORE_WIDTHS};
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::split(&cfg, stem, attention)).map(Some)
+        dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::rank_split(&cfg, stem, attention, ranks)).map(Some)
     }
 
     fn fitq2_staged_layout(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>) -> bool {
-        ctx.options.layout.is_some() && ctx.rtx_gpus == 2
-            && ctx.options.placement.spark_ranks() == 0
+        ctx.options.layout.is_some() && matches!(ctx.rtx_gpus, 1 | 2)
+            && matches!(ctx.options.placement.spark_ranks(), 0 | 1 | 2 | 4 | 8)
             && ctx.options.draft_ownership.is_none_or(|d| d == cuteafd_loader_plan::plan::spec::DraftOwnership::None)
     }
 

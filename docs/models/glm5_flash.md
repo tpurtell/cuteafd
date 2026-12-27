@@ -98,12 +98,49 @@ a BF16 matrix on the card. The bundled MTP drafter does not run with such a head
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2` and `SPARK_COUNT=0`.
-The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
-The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
+For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`, `1`, `2`, `4` or `8`, or `RTX_GPUS=1` with at least one Spark. A package in SparkNest is
+pushed to the cards and Sparks, any other is mounted.
+The target requires GPU embeddings and decode graphs, and its vision tower runs on a card.
+The plan charges the tower there. A package with an incomplete tower is refused by name; `VISION=off` starts it text-only.
+The Sparks take routed expert layers (`RTX_EXPERT_LAYERS`). Beside two cards, `auto` keeps all 42 layers of the 4 bpw package on the
+cards and leaves the Sparks idle, because the KV pool there is already above 2,097,152 tokens; one prefill wave runs then.
+Sparks help when that pool is too small, for many long contexts: set `RTX_EXPERT_LAYERS` to fewer layers.
+With `RTX_EXPERT_LAYERS=0` the cards run no expert, so a named `EXL3_DECODE=int8` needs only the Sparks' expert programs beside the core's.
+One RTX needs Sparks, because the experts alone take 150 GB; `auto` then puts as many layers on the card as fit.
+Plans for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests, the DFlash2 drafter and the vision tower:
+
+| Layout | Expert layers on the cards | Memory per Spark | KV pool, tokens | Prefill waves | Started on hardware |
+| --- | --- | --- | --- | --- | --- |
+| 2 RTX | 42 | none | 3,606,016 | 1 | yes |
+| 2 RTX + 4 Sparks, `RTX_EXPERT_LAYERS=10` | 10 | 30.8 GB | 21,693,952 | 3 | yes |
+| 2 RTX + 2 Sparks, `RTX_EXPERT_LAYERS=0` | 0 | 78.5 GB | 28,057,088 | 3 | no |
+| 2 RTX + 4 Sparks, `RTX_EXPERT_LAYERS=0` | 0 | 40.5 GB | 28,009,472 | 3 | no |
+| 1 RTX + 1 Spark | 17 | 88.0 GB | 2,327,296 | 3 | no |
+| 1 RTX + 2 Sparks | 17 | 45.2 GB | 2,315,520 | 3 | yes |
+| 1 RTX + 4 Sparks | 17 | 23.7 GB | 2,291,712 | 3 | no |
+
+A server measures the free memory of its cards, so its pool may be up to 16,000 tokens larger than the plan's: 3,621,888 with 2 RTX and
+21,709,824 with 2 RTX + 4 Sparks. Both ran by push with the tower and the prompt cache in host memory at their defaults; the answers were
+those of starts without them, in 16 of 16 texts.
+
+Measured on RTX PRO 6000 cards on 2026-12-27, INT8 decode with the DFlash2 drafter:
+
+| | 2 RTX + 4 Sparks, 10 layers on the cards, `VISION=off` | 1 RTX + 2 Sparks, 16 layers on the card |
+| --- | --- | --- |
+| One request at a time | 135 tokens per second | 93 tokens per second |
+| Loading, per Spark, by push | 1.19 to 1.23 GB/s | 1.56 to 1.59 GB/s |
+| Loading, per Spark, from the mount | 1.02 to 1.08 GB/s | 2.42 to 2.49 GB/s |
+| Push and mount give the same answers | 16 of 16 texts | 16 of 16 texts and 2 of 2 pictures |
+| Same text with and without drafts | 10 of 10 | 10 of 10 |
+
+The goal is 2 GB/s per Spark; so far only the mount with 2 Sparks meets it. With `DECODE_GRAPH_BUCKETS=on` the expert layers on the
+cards also ran from recorded graphs in both layouts, at 130 tokens per second with two cards. That run had `GPU_MEMORY_CAP=94GiB`: without it
+the first card had too little free memory for graphs. Since `#1474` the plan charges that memory, and with the default settings both cards
+record and replay their graphs without a cap.
+The DFlash2 drafter runs by default, split over two cards or whole on one, as with the other GLM Flash checkpoints;
 `TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
-parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
-4,416,512 to 4,082,688 tokens. Only the package itself has to be mounted, the drafter may load by push.
+parts decode in INT8. In the plan for two cards it lowers the KV pool from 4,106,752 to 3,606,016 tokens
+(with `VISION=off` from 4,344,832 to 4,019,200). Package and drafter each load by push or from a mount, whichever their own folder needs.
 `SPECULATOR=dspark` is accepted for FITQ 2.0 packages too, but has not been tested with them.
 With the drafter and exact-row graphs the server records about 5 decode graphs per round, mostly by rewriting graphs it
 already holds. On two cards with FITQ2-4bpw (card job 39036, `#1472`) an unexplained time difference with one request comes to
