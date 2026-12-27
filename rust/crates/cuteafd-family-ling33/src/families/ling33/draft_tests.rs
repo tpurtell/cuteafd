@@ -394,6 +394,38 @@ fn the_rings_come_back_from_main_memory() -> Result<()> {
     Ok(())
 }
 
+/// A pushed drafter is priced before anything is loaded. What its headers give is what its load then asks a push to
+/// stage: the same steps, found on the drafter's card alone.
+#[test]
+fn a_push_of_the_drafter_is_priced_from_its_headers() -> Result<()> {
+    use crate::shared::experts::rtx::dense::RankLayout;
+    let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    for gpus in [1, 2] {
+        let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?, memory: 32 << 30 };
+        on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: MlaKvLayout::Fp8 }, extra, |rig| {
+            let (_, library) = rig.fixture();
+            let dir = tempfile::tempdir()?;
+            let admitted = admitted(dir.path(), rig.cfg(), gpus, MlaKvLayout::Fp8, CONTEXT)?;
+            let found = std::cell::RefCell::new(None);
+            Drafter::start(library, rig.programs, &admitted, rig.backend.engine(), &rig.backend.host(), |load| {
+                let (drafter, records) = recording(load)?;
+                found.replace(Some(records));
+                Ok(drafter)
+            })?;
+            let records = found.take().context("the load recorded nothing")?;
+            let mut cards = records.steps.iter().map(|step| step.device).collect::<Vec<_>>();
+            cards.dedup();
+            ensure!(cards.len() == 1, "the drafter's steps are on the cards {cards:?}");
+            let staged = RankLayout::new(records.operands, records.steps, cards[0])?.host_staging;
+            let priced = push_staging(&admitted)?;
+            assert_eq!((priced.staging_bytes, priced.largest_step, priced.table_bytes), (staged.staging_bytes, staged.largest_step, staged.table_bytes));
+            assert!(priced.staging_bytes > 0 && priced.largest_step > 0);
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
+    Ok(())
+}
+
 /// Test 7 of the plan: with a drafter the start makes the graphs of both kinds of steps, those whose rows are final
 /// and those whose rows may be rejected, as many as the count says. Rounds of drafts then run graphs and make none.
 /// Planted mistake: the graphs of rows that may be rejected are not made at the start.

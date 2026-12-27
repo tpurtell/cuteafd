@@ -53,6 +53,7 @@ mod allocation;
 pub mod context_split;
 #[path = "dflash_ling33.rs"]
 mod ling33;
+pub use ling33::ling33_push_staging;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "dflash_physical_fixtures.rs"]
 pub mod physical_tests;

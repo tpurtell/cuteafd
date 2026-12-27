@@ -813,6 +813,7 @@ dependencies = [
  "cuteafd-loader-io",
  "cuteafd-loader-kimi-k3",
  "cuteafd-loader-lfm3",
+ "cuteafd-loader-ling33",
  "cuteafd-loader-mimo-v2",
  "cuteafd-loader-muse-spark",
  "cuteafd-loader-nemochonk",

@@ -1050,6 +1050,34 @@ impl<'a, 'b> Load<'a, 'b> {
     }
 }
 
+/// The parts of the checkpoint that one destination of the recipe is made of.
+fn recipe_sources(weight: &cuteafd_loader_plan::formats::dflash::MlaDraftWeight, source: &dyn Fn(&str, &[usize]) -> Result<Rect>)
+    -> Result<Vec<Rect>> {
+    use cuteafd_loader_plan::formats::dflash::{MlaDraftShard, MlaDraftShardAxis};
+    weight.sources.iter().map(|(name, shape)| {
+        let rect = source(name, shape)?;
+        match weight.shard {
+            Some(MlaDraftShard { axis: MlaDraftShardAxis::Rows, rank, ranks }) => shard(rect, ShardAxis::Rows, rank, ranks),
+            Some(MlaDraftShard { axis: MlaDraftShardAxis::Columns, rank, ranks }) => shard(rect, ShardAxis::Columns, rank, ranks),
+            None => Ok(rect),
+        }
+    }).collect()
+}
+
+/// What a push of [`mla_weights_into`]'s weights stages in main memory, from the checkpoint's headers alone. Only the
+/// absorbed Uk sources are transformed on the way; every other tensor lands where it stays.
+pub fn mla_push_staging(weights: &[cuteafd_loader_plan::formats::dflash::MlaDraftWeight],
+    geometry: &cuteafd_loader_io::formats::mla::MlaGeometry, source: &dyn Fn(&str, &[usize]) -> Result<Rect>)
+    -> Result<crate::shared::experts::rtx::dense::HostStaging> {
+    use cuteafd_loader_plan::formats::dflash::MlaDraftPacking;
+    let mut steps = Vec::new();
+    for weight in weights.iter().filter(|weight| weight.packing == MlaDraftPacking::Uk) {
+        let rect = recipe_sources(weight, source)?.into_iter().next().context("draft Uk source missing")?;
+        steps.extend(absorb_sources(&rect, geometry.heads, geometry.nope, geometry.value, geometry.kv_rank)?.map(|(_, _, rect)| vec![rect]));
+    }
+    crate::shared::experts::rtx::dense::HostStaging::for_steps(steps.iter().map(Vec::as_slice), 0)
+}
+
 /// Source-backed destinations from the admitted MLA recipe; synthetic scales
 /// are initialized separately and Uv shares its Uk source staging.
 pub fn mla_weights_into(
@@ -1060,20 +1088,11 @@ pub fn mla_weights_into(
     source: &dyn Fn(&str, &[usize]) -> Result<Rect>,
     stream: *mut c_void,
 ) -> Result<()> {
-    use cuteafd_loader_plan::{formats::dflash::MlaDraftPacking, formats::dflash::MlaDraftShard, formats::dflash::MlaDraftShardAxis};
+    use cuteafd_loader_plan::formats::dflash::MlaDraftPacking;
     for weight in weights {
         if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
         let buffer = destination(&weight.owner)?;
-        let rects = weight.sources.iter().map(|(name, shape)| {
-            let rect = source(name, shape)?;
-            match weight.shard {
-                Some(MlaDraftShard { axis: MlaDraftShardAxis::Rows, rank, ranks }) =>
-                    shard(rect, ShardAxis::Rows, rank, ranks),
-                Some(MlaDraftShard { axis: MlaDraftShardAxis::Columns, rank, ranks }) =>
-                    shard(rect, ShardAxis::Columns, rank, ranks),
-                None => Ok(rect),
-            }
-        }).collect::<Result<Vec<_>>>()?;
+        let rects = recipe_sources(weight, source)?;
         if weight.packing == MlaDraftPacking::Uk {
             let uv_id = weight.owner.strip_suffix(".uk").context("draft Uk owner suffix")?.to_owned() + ".uv";
             absorb_into(dense, rects.into_iter().next().context("draft Uk source missing")?,
@@ -1097,20 +1116,29 @@ pub fn mla_weights_into(
 #[allow(clippy::too_many_arguments)]
 pub fn absorb_into(dense: &DenseLoad<'_>, source: Rect, heads: usize, nope: usize, value: usize, latent: usize,
     uk: CuteafdDeviceBuffer, uv: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
-    let (rows, head_bytes, uk_head, uv_head) = absorb_geometry(heads, nope, value, latent)?;
-    ensure!(source.rows.len() == heads * rows && source.width() == latent * 2
-        && uk.device_id == uv.device_id && !uk.ptr.is_null() && !uv.ptr.is_null()
+    let (_, _, uk_head, uv_head) = absorb_geometry(heads, nope, value, latent)?;
+    ensure!(uk.device_id == uv.device_id && !uk.ptr.is_null() && !uv.ptr.is_null()
         && uk.bytes >= heads * uk_head && uv.bytes >= heads * uv_head,
-        "draft absorption geometry differs from source or destination");
-    let per = STEP_BYTES / head_bytes;
-    for first in (0..heads).step_by(per) {
-        let count = per.min(heads - first);
-        dense.step(Step { device: uk.device_id, rects: vec![source.sub(first * rows..(first + count) * rows)],
+        "draft absorption geometry differs from destination");
+    for (first, count, rect) in absorb_sources(&source, heads, nope, value, latent)? {
+        dense.step(Step { device: uk.device_id, rects: vec![rect],
             jobs: vec![Job::Absorb { heads: count, nope, v: value, lat: latent,
                 uk: view(uk, first * uk_head, count * uk_head)?,
                 uv: view(uv, first * uv_head, count * uv_head)? }] }, stream)?;
     }
     Ok(())
+}
+
+/// The steps that absorb `source`: the first head of each, how many heads, and their part of the source.
+fn absorb_sources(source: &Rect, heads: usize, nope: usize, value: usize, latent: usize)
+    -> Result<impl Iterator<Item = (usize, usize, Rect)> + '_> {
+    let (rows, head_bytes, ..) = absorb_geometry(heads, nope, value, latent)?;
+    ensure!(source.rows.len() == heads * rows && source.width() == latent * 2, "draft absorption geometry differs from source");
+    let per = STEP_BYTES / head_bytes;
+    Ok((0..heads).step_by(per).map(move |first| {
+        let count = per.min(heads - first);
+        (first, count, source.sub(first * rows..(first + count) * rows))
+    }))
 }
 
 

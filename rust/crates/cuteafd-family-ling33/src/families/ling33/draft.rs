@@ -11,11 +11,11 @@ use super::{
 };
 use crate::shared::{
     draft::{glm_drafter::GlmDrafter, home::{self, Far, Home, Target}},
-    experts::rtx::dense::is_recording,
+    experts::rtx::dense::{is_recording, HostStaging},
     memory::weight_arena::DeviceWeightArena,
     prefill_packing::Segment,
     qwen::scheduler::{DraftSeq, DraftTiming, PrefillSeq, Verified},
-    speculation::{dflash::{ContextRow, DflashDrafter, DraftSeq as DflashSeq, Rotary, TargetHead, TAP_ROWS}, weights::Source},
+    speculation::{dflash::{ling33_push_staging, ContextRow, DflashDrafter, DraftSeq as DflashSeq, Rotary, TargetHead, TAP_ROWS}, weights::Source},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Category};
@@ -67,6 +67,12 @@ pub struct Drafter<'a> {
     context: usize,
     /// The rows of the last prefill call of one sequence that are staged: its slot, the first row and how many.
     prefilled: Cell<Option<(usize, usize, usize)>>,
+}
+
+/// What a push of the drafter's weights stages in main memory, from its headers: for a plan, before anything is loaded.
+pub fn push_staging(admitted: &Ling33Drafter) -> Result<HostStaging> {
+    let source = Source::open_file(&admitted.snapshot.join(WEIGHTS))?;
+    ling33_push_staging(&admitted.config, &admitted.layout, &|name, shape, dtype| source.native_rect(name, shape, dtype))
 }
 
 impl<'a> Drafter<'a> {

@@ -312,16 +312,18 @@ pub struct Draft {
     pub drafter: Ling33Drafter,
     /// The one arena of its weights, `ling33/draft/{gpu}`.
     pub arena: WeightArenaLayout,
+    /// Main memory of its push: a ring for each card and what the push stages. None: its snapshot is mounted.
+    pub push: Option<u64>,
 }
 
 impl Draft {
-    pub fn new(drafter: Ling33Drafter) -> anyhow::Result<Self> {
+    pub fn new(drafter: Ling33Drafter, push: Option<u64>) -> anyhow::Result<Self> {
         let arena = WeightArenaLayout::new(format!("ling33/draft/{}", drafter.home.gpu()), drafter.weights.iter().cloned())?;
         let weights: usize = drafter.layout.owners().iter().filter(|owner| drafter.layout.is_immutable_buffer(&owner.id))
             .map(|owner| owner.bytes).sum();
         anyhow::ensure!(weights == arena.payload_bytes(),
             "the drafter's weights take {weights} bytes, and its arena has {}", arena.payload_bytes());
-        Ok(Self { drafter, arena })
+        Ok(Self { drafter, arena, push })
     }
 
     fn location(&self) -> Location { Location::coordinator(self.drafter.home.gpu()) }
@@ -341,9 +343,13 @@ impl Draft {
             out.extend(buffer(format!("ling33.draft.{}", owner.id), at, owner.bytes as u64, lifetime, category,
                 "the dSpark drafter", maximum));
         }
-        out.extend(buffer("ling33.draft.load.mount", Location::PINNED, layout.mount_bank_bytes().map_err(refusal)? as u64,
-            Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
-            "staging of the drafter's mounted load", maximum));
+        // The drafter loads when the target's staging is gone, so its own is beside nothing of that.
+        let (load, bytes, what) = match self.push {
+            Some(bytes) => ("ling33.draft.load.push", bytes, "receive rings and staging of the drafter's push"),
+            None => ("ling33.draft.load.mount", layout.mount_bank_bytes().map_err(refusal)? as u64, "staging of the drafter's mounted load"),
+        };
+        out.extend(buffer(load, Location::PINNED, bytes, Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad },
+            Category::Staging, what, maximum));
         if marks > 0 {
             let bytes = marks.checked_mul(self.drafter.mark_bytes().map_err(refusal)?).ok_or(Refusal::Overflow("the drafter's prefix marks"))?;
             out.extend(buffer(format!("ling33.r{}.draft_marks", self.drafter.home.gpu()), location, bytes as u64, Lifetime::TARGET,

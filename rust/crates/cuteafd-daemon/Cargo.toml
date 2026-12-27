@@ -74,6 +74,7 @@ cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }
 cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3" }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3" }
+cuteafd-loader-ling33 = { path = "../cuteafd-loader-ling33" }
 cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
 cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
 cuteafd-loader-nemochonk = { path = "../cuteafd-loader-nemochonk" }

@@ -3155,6 +3155,8 @@ release_reject_kv_kinds "$family" "$checkpoint_family"
 # refuses a bad DRAFT_KV_CACHE); it is forwarded only when the DFlash2 drafter is served.
 [[ "$family" != muse_spark && "$family" != muse_glimmer ]] || release_kv_cache muse_draft_kv DRAFT_KV_CACHE
 [[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
+# The rings of Ling-3.3's drafter: checked with or without one, sent to the plan and the server only with one.
+[[ "$family" != ling33 ]] || release_kv_cache ling_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -3636,11 +3638,17 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. The server cannot run it yet (#1396), so nothing
-# selects it unless SPECULATOR=dspark asks for it.
+# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. Until a run on the cards has shown what it gains
+# (#1396), only SPECULATOR=dspark selects it. This line is the default, and the plan's is checked against it
+# (AUTO_SPECULATOR in rust/crates/cuteafd-loader-ling33/src/families/ling33/draft.rs).
+ling33_auto_speculator=off
 if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
-  speculator=off
-  echo "note: Ling-3.3 serves without a drafter: the server cannot run inclusionAI/Ling-3.3-flash-dspark yet (#1396)" >&2
+  speculator="$ling33_auto_speculator"
+  if [[ "$speculator" == off ]]; then
+    echo "note: Ling-3.3 serves without a drafter; SPECULATOR=dspark drafts with inclusionAI/Ling-3.3-flash-dspark" >&2
+  else
+    echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2
+  fi
 fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
@@ -4057,6 +4065,7 @@ case "$speculator" in
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }
       draft_args=(--draft "$draft_snapshot")
+      [[ "$family" != ling33 ]] || draft_args+=(--draft-kv-cache "$ling_draft_kv")
       if [[ "$family" == muse_spark || "$family" == muse_glimmer || "$family" == kimi_k3 ]]; then
         [[ "$family" != kimi_k3 ]] || muse_draft_kv="$kimi_draft_kv"
         draft_args+=(--draft-kv-cache "$muse_draft_kv")
@@ -4425,6 +4434,9 @@ fi
 if [[ $family == ling3 || $family == ling33 ]]; then
   release_kv_cache ling_kv MLA_KV_CACHE
   family_args+=(--mla-kv-cache "$ling_kv")
+  if [[ "$family" == ling33 && "$speculator" != dspark && -n "$(get DRAFT_KV_CACHE)" ]]; then
+    echo "note: DRAFT_KV_CACHE=$ling_draft_kv is ignored with SPECULATOR=off" >&2
+  fi
 fi
 if [[ $family == nemochonk ]]; then
   release_kv_cache nemochonk_kv GQA_KV_CACHE
@@ -5088,6 +5100,7 @@ audio_encoder_hash=""
   fi
   [[ "$family" != glm5 && "$family" != glm5_flash && "$family" != glm54 ]] || plan_draft_args+=(--mla-kv-cache "$glm_mla_kv")
   [[ "$family" != ling33 ]] || plan_draft_args+=(--mla-kv-cache "$ling_kv")
+  [[ "$family:$speculator" != ling33:dspark ]] || plan_draft_args+=(--draft-kv-cache "$ling_draft_kv")
   if [[ "$family" == glm54 || "$family" == ling33 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
@@ -5436,6 +5449,11 @@ audio_encoder_hash=""
     planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
     [[ "$planned_mla_kv" == "$served_mla_kv" ]] ||
       release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$served_mla_kv"
+  fi
+  if [[ "$family:$speculator" == ling33:dspark ]]; then
+    planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    [[ "$planned_draft_kv" == "$ling_draft_kv" ]] ||
+      release_die "the deployment plan sizes $planned_draft_kv drafter records, not DRAFT_KV_CACHE=$ling_draft_kv"
   fi
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"

@@ -228,6 +228,27 @@ fn the_drafters_programs_are_code_of_its_home_card_alone() -> anyhow::Result<()>
     Ok(())
 }
 
+/// While the drafter loads, the plan has the bank of its mounted reader, or, for a pushed snapshot, what its push
+/// takes in main memory in place of that.
+#[test]
+fn the_plan_has_the_staging_of_a_mounted_or_a_pushed_drafter() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Phase};
+    let case = Case::new(false);
+    let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    for gpus in [1, 2] {
+        let (launch, mut inputs) = case.inputs(gpus, 4, Some(MlaKvLayout::Fp8))?;
+        let mut loads = |push: Option<u64>| -> anyhow::Result<_> {
+            inputs.draft.as_mut().unwrap().push = push;
+            Ok(admission::admit(&launch, &inputs, Default::default(), Default::default())?.solved.facts.allocations.iter()
+                .filter(|a| a.id.starts_with("ling33.draft.load.")).map(|a| (a.id.clone(), a.location, a.bytes, a.lifetime)).collect::<Vec<_>>())
+        };
+        let mounted = loads(None)?;
+        assert!(matches!(&mounted[..], [(id, Location::PINNED, bytes, lifetime)] if id == "ling33.draft.load.mount" && *bytes > 0 && *lifetime == only), "{mounted:?}");
+        assert_eq!(loads(Some(777 << 20))?, [("ling33.draft.load.push".to_owned(), Location::PINNED, 777 << 20, only)], "{gpus} cards");
+    }
+    Ok(())
+}
+
 /// A snapshot keeps its request's rings. With marks the plan has the drafter's part of each of them on its home
 /// card, a header and one request's rings, and the pinned header that is on its way; a mark in main memory is as
 /// much longer. Without a drafter or without marks it has neither.

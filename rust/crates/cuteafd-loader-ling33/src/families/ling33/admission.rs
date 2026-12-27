@@ -158,8 +158,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let draft = request.draft.map(|facts| {
         let home = DraftHome::of(gpus);
         let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
-        Draft::new(Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
-            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?)
+        let drafter = Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
+            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?;
+        let push = draft_push(&drafter, gpus)?;
+        Draft::new(drafter, push)
     }).transpose().context("the drafter of Ling-3.3-flash")?;
 
     // Host prefix cache is planned in 256-token units (4 MLA KV record pages + 1 CSA index page)
@@ -410,6 +412,23 @@ pub fn register_push_planner(planner: PushPlanner) {
     PUSH_PLANNER
         .set(planner)
         .expect("Ling-3.3-flash push planner already registered");
+}
+
+// Installed with the push planner: what a push of the drafter's own snapshot takes in main memory on `cards` cards.
+type DraftPush = fn(&Ling33Drafter, usize) -> Result<u64>;
+static DRAFT_PUSH: std::sync::OnceLock<DraftPush> = std::sync::OnceLock::new();
+
+pub fn register_draft_push(price: DraftPush) {
+    DRAFT_PUSH.set(price).expect("the price of a pushed Ling-3.3 drafter is already registered");
+}
+
+/// Main memory of the drafter's push. None: its snapshot is mounted. The drafter is a snapshot of its own, so it can
+/// be pushed beside a mounted package, and mounted beside a pushed one.
+fn draft_push(drafter: &Ling33Drafter, cards: usize) -> Result<Option<u64>> {
+    use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+    if required_namespace(&drafter.snapshot, namespace(&drafter.snapshot))?.is_none() { return Ok(None); }
+    let price = DRAFT_PUSH.get().context("a pushed drafter of Ling-3.3-flash is priced by the daemon")?;
+    price(drafter, cards).map(Some)
 }
 
 /// Plan SparkNest push transfer if the snapshot requires push.

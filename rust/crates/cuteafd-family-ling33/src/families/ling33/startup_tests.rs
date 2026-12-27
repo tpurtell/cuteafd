@@ -58,6 +58,46 @@ impl Fixture {
     }
 }
 
+/// What the daemon installs at its start for a plan of a push. Once for all tests.
+fn registered() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(register_push_planner);
+}
+
+/// The drafter is a snapshot of its own. Mounted, the plan has the reader's bank while the drafter loads. Pushed, it
+/// has a receive ring for each card and what the push stages, priced from the drafter's headers, and nothing else of
+/// the plan changes.
+#[test]
+fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
+    use crate::shared::experts::rtx::push::ring_bytes;
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Location};
+    registered();
+    for cards in [1, 2] {
+        let dir = tempfile::tempdir()?;
+        crate::families::ling33::draft::tests::snapshot(dir.path())?;
+        let fixture = Fixture::on(cards, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
+        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?);
+        std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+        let loads = |planned: &Planned| planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.load."))
+            .map(|owner| (owner.id.clone(), owner.location, owner.bytes, owner.lifetime)).collect::<Vec<_>>();
+        let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+
+        let mounted = fixture.planned()?;
+        let drafter = &mounted.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
+        assert_eq!(loads(&mounted), [("ling33.draft.load.mount".to_owned(), Location::PINNED, drafter.layout.mount_bank_bytes()? as u64, only)]);
+
+        setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        let pushed = fixture.planned()?;
+        let staged = crate::families::ling33::draft::push_staging(drafter)?.bytes()?;
+        assert!(staged > 0, "the drafter's push stages nothing");
+        assert_eq!(loads(&pushed), [("ling33.draft.load.push".to_owned(), Location::PINNED, (cards * ring_bytes()? + staged) as u64, only)], "{cards} cards");
+        assert!(pushed.transfer.is_none(), "the package is mounted");
+        assert_eq!((&pushed.admitted.solved.decisions, pushed.admitted.solved.pool_tokens), (&mounted.admitted.solved.decisions, mounted.admitted.solved.pool_tokens));
+    }
+    Ok(())
+}
+
 fn charged(planned: &Planned, part: &str) -> u64 {
     planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
 }
@@ -103,8 +143,7 @@ fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
         let host = |planned: &Planned| planned.admitted.solved.remaining("host", Phase::Load);
         assert!(host(&pushed).is_some() && host(&pushed) != host(&mounted), "{:?}", host(&pushed));
 
-        static REGISTER: std::sync::Once = std::sync::Once::new();
-        REGISTER.call_once(register_push_planner);
+        registered();
         let offline = admission::plan_transfer(&mounted.launch, &mounted.inputs, mounted.admitted.clone())?;
         assert!(offline.solved == pushed.admitted.solved, "`cuteafd plan` and the server plan a push differently");
     }
