@@ -1305,3 +1305,6 @@ fn graphs_can_be_made_in_advance() -> Result<()> {
         Ok(())
     })
 }
+
+#[path = "spark_tests.rs"]
+mod spark_tests;

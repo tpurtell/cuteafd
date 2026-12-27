@@ -140,12 +140,14 @@ impl StepShape {
         let mut add = |name: &str, row_bytes: usize| out.push((name.to_owned(), rows * row_bytes));
         add("hidden", hidden);
         add("input", hidden);
+        // FP8 K32 wire rows for Spark exchange (1 B payload + 1 B exponent per 32 dims).
+        // Placed between `input` and `delta` so its enclosing host pages stay inside the
+        // wave arena allocation for GPUDirect RDMA (`RequestPlane`) with zero extra padding.
+        add("wire", cfg.hidden + cfg.hidden / 32);
         add("delta", hidden);
         add("shared", hidden);
         add("route_ids", cfg.topk * 4);
         add("route_weights", cfg.topk * 4);
-        // FP8 K32 wire rows for Spark exchange (1 B payload + 1 B exponent per 32 dims).
-        add("wire", cfg.hidden + cfg.hidden / 32);
         out
     }
 
@@ -239,4 +241,56 @@ pub fn pinned_tables(uploads: &WeightArenaLayout) -> Vec<(String, &str, Range<us
         .iter()
         .map(|(name, table)| (format!("{}.{name}", uploads.id()), name.as_str(), 0..table.bytes()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `"wire"` sits between `"input"` and `"delta"` in every wave arena so its
+    /// enclosing 4 KiB host pages stay strictly inside the arena allocation for
+    /// GPUDirect RDMA (`RequestPlane::new`), even for worst-case 256-byte-aligned
+    /// `cudaMalloc` / fixture base pointers and every valid row/wave/GPU count.
+    #[test]
+    fn prefill_wire_stays_host_page_contained_for_every_shape_and_base_alignment() -> Result<()> {
+        const PAGE: usize = 4096;
+        let cfg = Ling33Config::from_hf(&crate::families::ling33::testing::official_config())?;
+        for gpus in [1usize, 2] {
+            for waves in 1..=4usize {
+                for prefill_rows in [1usize, 64, 256, 2048, 2752, 4096] {
+                    let shape = StepShape {
+                        gpus,
+                        gpu: 0,
+                        decode_rows: 64,
+                        prefill_rows,
+                        waves,
+                        context: 1 << 16,
+                        sequences: 16,
+                    };
+                    let layout = shape.layout(&cfg)?;
+                    assert_eq!(layout.waves.len(), 1 + waves);
+                    for slot in 0..waves {
+                        let (kind, arena) = &layout.waves[1 + slot];
+                        assert_eq!(*kind, Wave::Prefill { slot });
+                        let wire = arena.view("wire").context("missing wire view")?;
+                        assert_eq!(wire.bytes(), prefill_rows * (cfg.hidden + cfg.hidden / 32));
+                        for shift in [0usize, 256, 512, PAGE - 256] {
+                            let base = 64 * PAGE + shift;
+                            let limit = base + arena.bytes();
+                            let start = base + wire.offset();
+                            let end = start + wire.bytes();
+                            let first_page = start / PAGE * PAGE;
+                            let end_page = end.next_multiple_of(PAGE);
+                            assert!(
+                                first_page >= base && end_page <= limit,
+                                "gpus={gpus} waves={waves} rows={prefill_rows} slot={slot} shift={shift}: \
+                                 wire [{start:#x}, {end:#x}) pages [{first_page:#x}, {end_page:#x}) outside [{base:#x}, {limit:#x})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

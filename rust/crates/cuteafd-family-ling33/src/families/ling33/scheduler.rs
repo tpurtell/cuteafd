@@ -255,14 +255,25 @@ impl<'a, M, X> Backend<'a, M, X> {
         let mut host = self.host.borrow_mut();
         // A stream may wait for a reply that never comes; this releases it.
         let mut spark = host.spark.take();
+        #[cfg(test)]
+        let test_exchange = host.test_exchange.take();
         let others = host.pairs().map(|pair| &pair.routes as &dyn TerminalOwner).collect::<Vec<_>>();
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "Ling-3.3");
-        if let Some(spark) = &mut spark {
-            let _ = spark.terminal_drain_copies();
-            let _ = spark.terminal_release();
-        }
+        // Deregister all Spark RDMA MRs (including prefill RequestPlanes over `gpu.waves`)
+        // before `spark` drops and before `engine` can free `gpu.waves`.
+        let released = spark.as_mut().map_or(Ok(()), |spark| {
+            self.engine.lead().stream.device.run(|| {
+                spark.terminal_drain_copies()?;
+                spark.terminal_release()
+            })
+        });
+        if released.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
+        crate::shared::decode_graph::fatal_drain(released, "Ling-3.3");
+        drop(spark);
+        #[cfg(test)]
+        drop(test_exchange);
     }
 
     /// An error if anything that a step waits for has stopped. The scheduler asks before every round, and every step before it
