@@ -13,7 +13,7 @@ Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
 `SPECULATOR` unset or `auto` serves without a drafter until a run on the
 cards has shown what the drafter gains (#1396). `SPECULATOR=dspark` selects
 `inclusionAI/Ling-3.3-flash-dspark` at
-`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`, and `DRAFT_KV_CACHE` the format
+`75169994ab632375fed7c84011b090390ab04abc`, and `DRAFT_KV_CACHE` the format
 of its rings. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
@@ -1135,6 +1135,10 @@ results.
 
 `SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It is tested on the
 CPU only, with stand-in kernels; no speed and no acceptance has been measured.** That is why `auto` means `off`.
+
+The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
+first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
+right. A launch that names the older revision is refused.
 
 - It proposes up to 4 tokens for each request. The model checks them in its next step and keeps those it would have
   chosen itself, so an answer is the model's own whether a proposal is right or not.

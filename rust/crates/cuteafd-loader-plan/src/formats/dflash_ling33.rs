@@ -238,7 +238,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     const MOUNTED_SNAPSHOT: &str =
-        "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c";
+        "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash-dspark/snapshots/75169994ab632375fed7c84011b090390ab04abc";
 
     fn config() -> Ling33DsparkConfig {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(

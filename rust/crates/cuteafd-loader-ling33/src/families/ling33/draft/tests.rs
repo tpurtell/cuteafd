@@ -32,6 +32,17 @@ fn drafter_snapshot(dir: &Path) -> PathBuf {
     snapshot
 }
 
+#[test]
+fn the_withdrawn_revision_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let withdrawn = dir.path().join(WITHDRAWN_REVISION);
+    std::fs::rename(drafter_snapshot(dir.path()), &withdrawn).unwrap();
+    let request = DraftRequest { snapshot: &withdrawn, home: DraftHome::Gpu0, context_slots: SLOTS, sequences: SLOTS,
+        kv_cache: MlaKvLayout::Fp8, context: 4096, sms: 188 };
+    let error = format!("{:#}", Ling33Drafter::open(&Ling33Config::from_hf(&official_config()).unwrap(), &request).err().unwrap());
+    assert!(error.contains(WITHDRAWN_REVISION) && error.contains(REVISION), "{error}");
+}
+
 struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
 
 impl Case {
