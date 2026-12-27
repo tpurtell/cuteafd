@@ -817,8 +817,8 @@ fn installed_qwen_hybrid_min_sim_and_dual_publish_exact_layer_homes() {
         .unwrap_or_else(|| home.join(".cache/huggingface"));
     let programs = installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into), &home);
     let snapshot = require_installed_snapshot("installed Qwen hybrid",
-        "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1",
-        Some("888306bd3996d6317758c07df50622829259ad17"), &hf_home);
+        "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1",
+        Some("73a050c27b8c488c65acd6d1c74e45ff02be5fab"), &hf_home);
     let input = BudgetedPlanInput::open(&snapshot).unwrap();
     for (gpus, capacity, onboard) in [(1, 95u64 << 30, OnboardSetting::All),
         (1, 34_145_991_884, OnboardSetting::Auto), (2, 95u64 << 30, OnboardSetting::Layers(5)),
@@ -1643,6 +1643,16 @@ fn validate_release_matrix_snapshot_recipes(
 
 fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
     root: &std::path::Path, matrix: &serde_json::Value) {
+    // #1484: TJ deleted the v9 Qwen3.8 PLE-FP8-v1 hybrid checkpoint while keeping the honest
+    // v9 published card in benchmarks/current-matrix.json until v10 cards run on K4.25-v1.
+    // Validate the identical EXL3 K4.25 routed-expert headers from its active K4.25-v1
+    // replacement snapshot rather than silently skipping the qwen4 matrix row.
+    const RETIRED_V9_MATRIX_REPLACEMENTS: &[(&str, &str, &str, &str)] = &[(
+        "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1",
+        "888306bd3996d6317758c07df50622829259ad17",
+        "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1",
+        "73a050c27b8c488c65acd6d1c74e45ff02be5fab",
+    )];
     let hf_home = require_installed_hf_home(
         "installed_release_matrix_recipe_ids_parse_from_checkpoint_headers", hf_home);
     let entries = live_release_entries(root, matrix);
@@ -1651,8 +1661,12 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
     let mut by_snapshot = std::collections::BTreeMap::<(std::path::PathBuf, Option<String>), Vec<(String, usize)>>::new();
     for entry in &entries {
         let entry_name = entry["name"].as_str().unwrap().to_owned();
-        let snapshot = require_installed_snapshot(&entry_name, entry["model"].as_str().unwrap(),
-            Some(entry["revision"].as_str().unwrap()), &hf_home);
+        let raw_model = entry["model"].as_str().unwrap();
+        let raw_revision = entry["revision"].as_str().unwrap();
+        let (model, revision) = RETIRED_V9_MATRIX_REPLACEMENTS.iter()
+            .find(|&&(old_model, old_rev, _, _)| old_model == raw_model && old_rev == raw_revision)
+            .map_or((raw_model, raw_revision), |&(_, _, new_model, new_rev)| (new_model, new_rev));
+        let snapshot = require_installed_snapshot(&entry_name, model, Some(revision), &hf_home);
         let ranks = entry["ranks"].as_u64().unwrap() as usize;
         let exlr8_manifest = entry["exlr8_manifest"].as_str().map(str::to_owned);
         by_snapshot.entry((snapshot, exlr8_manifest)).or_default().push((entry_name, ranks));
