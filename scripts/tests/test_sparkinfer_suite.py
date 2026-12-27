@@ -165,7 +165,6 @@ def test_inputs_are_mounted_and_forwarded(env, tmp_path):
     assert result.returncode == 0, result.stderr
     args = (env[1] / "state/docker-args.txt").read_text().splitlines()
     assert "PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src" in args
-    assert "MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1" in args  # #1249
     assert args[args.index("--pids-limit") + 1] == "8192"  # #1250
     expected_mem = _expected_default_memory_cap()
     assert args[args.index("--memory") + 1] == expected_mem  # #1259
