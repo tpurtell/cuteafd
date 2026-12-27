@@ -2089,6 +2089,7 @@ esac
 count_args+=(--decode-graphs "$v41_decode_graphs")
 v41_decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets deepseek_v41 "$v41_decode_graphs" "$v41_decode_graph_buckets"
+[[ -z "$v41_decode_graph_buckets" ]] || count_args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
 v41_decode_lanes="$(get DECODE_LANES)"
 [[ -z "$v41_decode_lanes" || "$v41_decode_lanes" =~ ^[12]$ ]] || release_die "DECODE_LANES must be 1 or 2"
 [[ -z "$v41_decode_lanes" ]] || count_args+=(--decode-lanes "$v41_decode_lanes")
@@ -5046,9 +5047,6 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
-    if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
-      plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
-    fi
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -5058,7 +5056,6 @@ audio_encoder_hash=""
     [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
     plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth")
     plan_draft_args+=(--mla-kv-cache "$ling_kv" --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -5093,7 +5090,6 @@ audio_encoder_hash=""
   if [[ "$family" == muse_spark ]]; then
     plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     # The serve command's partial-reply overrides and drafter rings, so plan == serve admission.
@@ -5115,11 +5111,9 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   fi
   if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
     if [[ "$family" == qwen4_moe ]]; then plan_draft_args+=(--embedding-placement "$embedding"); fi
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
     [[ "${qwen4_engram_placement:-auto}" == auto ]] || plan_draft_args+=(--engram-placement "$qwen4_engram_placement")
     [[ "${qwen4_engram_warm:-off}" != on ]] || plan_draft_args+=(--engram-warm)
@@ -5153,7 +5147,6 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
   fi
   if [[ "$family" == deepseek_v4 ]]; then
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
@@ -5171,6 +5164,7 @@ audio_encoder_hash=""
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$step5_swa_kv")
   fi
   plan_draft_args+=(--decode-graphs "$decode_graphs" --max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
+  [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   for pair in 'CONCURRENCY:--concurrency' 'PREFIX_CACHE_ENTRIES:--prefix-cache-entries' \
     'PREFILL_BATCH_TOKENS:--prefill-rows' \
     'RTX_EXPERT_LAYERS:--rtx-expert-layers'; do
