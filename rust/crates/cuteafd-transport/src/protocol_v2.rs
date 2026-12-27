@@ -59,6 +59,10 @@ pub const EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32: u32 = 1 << 21;
 /// its rank's gain against a reference direction (`PartialWire::reference_record_bytes`).
 /// Valid only with `EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES`; echoed in responses.
 pub const EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE: u32 = 1 << 22;
+/// Masked per-row routes (#1520): each row descriptor's reserved trailing u32 at
+/// byte `+36` carries a low-`K` cold-route bitmask (`1` = Spark executes route slot
+/// `k`, `0` = resident on RTX, Spark skips). Echoed in responses.
+pub const EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES: u32 = 1 << 23;
 const EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_SHIFT: u32 = 12;
 const EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_MASK: u32 =
     0x0f << EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_SHIFT;
@@ -486,6 +490,11 @@ pub struct ExpertProtocolV2Request {
     device_payload: Option<DevicePayload>,
     /// Per-expert partial replies: set exactly when the flag is.
     pub partial: Option<PartialReplyPlan>,
+    /// Per-row cold-route bitmasks (`len == rows.len()`): set exactly when
+    /// `EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES` is set. Low `route_count` bits
+    /// select routes executed by Sparks (`1` = cold/Spark, `0` = hot/RTX);
+    /// upper bits `route_count..32` must be zero.
+    pub route_masks: Option<Vec<u32>>,
 }
 
 /// The wide partial format (rows outside the BF16 region).
@@ -799,6 +808,10 @@ fn spark_collective_part_count(flags: u32) -> usize {
     usize::try_from(encoded).expect("four-bit Spark collective part count fits usize")
 }
 
+fn masked_routes_enabled(flags: u32) -> bool {
+    flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0
+}
+
 fn response_row_indices_enabled(flags: u32) -> bool {
     flags & EXPERT_PROTOCOL_V2_FLAG_RESPONSE_ROW_INDICES != 0
 }
@@ -840,6 +853,7 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
                 | EXPERT_PROTOCOL_V2_SPARK_COLLECTIVE_PART_COUNT_MASK
                 | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES
                 | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE
+                | EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES
         }
         "response" => {
             EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32
@@ -852,6 +866,7 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
                 | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_MORE_CHUNKS
                 | EXPERT_PROTOCOL_V2_FLAG_RESPONSE_UNIT_PACE
                 | EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE
+                | EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES
         }
         _ => EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM,
     };
@@ -894,6 +909,9 @@ fn validate_flags(flags: u32, label: &str) -> Result<()> {
             || stream_data_enabled(flags) || spark_reduction_enabled(flags)
             || formats != 0) {
             bail!("ExpertProtocolV2 partial replies are whole-row requests with their own reply formats");
+        }
+        if masked_routes_enabled(flags) && (stream_plan_enabled(flags) || stream_data_enabled(flags)) {
+            bail!("ExpertProtocolV2 masked routes cannot be used with streamed ingress frames");
         }
     }
     Ok(())
@@ -943,7 +961,12 @@ fn validate_common_header(bytes: &[u8], expected_kind: u16) -> Result<usize> {
     Ok(read_u32(bytes, 12, "header_len")? as usize)
 }
 
-fn encode_row_descriptor(out: &mut Vec<u8>, row: &ExpertProtocolV2RowDescriptor, region: u8) {
+fn encode_row_descriptor(
+    out: &mut Vec<u8>,
+    row: &ExpertProtocolV2RowDescriptor,
+    region: u8,
+    route_mask: u32,
+) {
     push_u64(out, row.row_id);
     push_u16(out, row.source_kind as u16);
     // Partial-reply region of this row (0 without the flag).
@@ -952,12 +975,52 @@ fn encode_row_descriptor(out: &mut Vec<u8>, row: &ExpertProtocolV2RowDescriptor,
     push_u64(out, row.token_position);
     push_u32(out, row.route_offset);
     push_u32(out, row.route_count);
-    push_u32(out, 0);
+    // Flag-gated per-row cold-route bitmask (0 without MASKED_ROUTES).
+    push_u32(out, route_mask);
 }
 
 /// The partial-reply region a row descriptor carries (byte +10).
 fn decode_row_region(bytes: &[u8], offset: usize) -> Result<u16> {
     read_u16(bytes, offset + 10, "row_region")
+}
+
+/// The masked-routes bitmask a row descriptor carries (byte +36).
+fn decode_row_route_mask(bytes: &[u8], offset: usize) -> Result<u32> {
+    read_u32(bytes, offset + 36, "row_route_mask")
+}
+
+/// Validate a row descriptor's `+36` cold-route mask against `MASKED_ROUTES` and `route_count`.
+pub(crate) fn validate_row_route_mask(
+    row_index: usize,
+    route_count: u32,
+    masked: bool,
+    mask: u32,
+) -> Result<()> {
+    if !masked {
+        if mask != 0 {
+            bail!(
+                "ExpertProtocolV2 row {row_index} carries nonzero route mask 0x{mask:08x} without MASKED_ROUTES flag"
+            );
+        }
+        return Ok(());
+    }
+    if route_count > 32 {
+        bail!(
+            "ExpertProtocolV2 row {row_index} route_count {route_count} exceeds 32-bit route mask"
+        );
+    }
+    let allowed = if route_count == 32 {
+        u32::MAX
+    } else {
+        (1u32 << route_count) - 1
+    };
+    let stray = mask & !allowed;
+    if stray != 0 {
+        bail!(
+            "ExpertProtocolV2 row {row_index} route mask 0x{mask:08x} has stray bits 0x{stray:08x} outside route_count {route_count}"
+        );
+    }
+    Ok(())
 }
 
 fn decode_row_descriptor(bytes: &[u8], offset: usize) -> Result<ExpertProtocolV2RowDescriptor> {
