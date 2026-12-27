@@ -382,6 +382,29 @@ impl Runner for Units<'_> {
 
 fn list(phase: Phase) -> Schedule { Schedule::pair(&cfg(), &LayerPlan::new(&cfg()), &TAPS, phase) }
 
+#[test]
+fn saved_selections_share_a_local_graph_with_peer_attention() {
+    use crate::families::glm54::graphs;
+    let schedule = list(Phase::Decode);
+    let sections = graphs::sections(&schedule);
+    let mut saved = 0;
+    for (at, op) in schedule.ops.iter().enumerate() {
+        if !matches!(op, Op::Program { kernel: Kernel::LoopIndices, .. }) { continue; }
+        saved += 1;
+        let section = sections.iter().find(|s| s.ops.contains(&at)).expect("saved selection outside a graph");
+        assert!(section.reads_table);
+        assert_eq!(section.ops, at - 1..at + 2);
+        assert!(matches!(&schedule.ops[at - 3..=at + 2], [
+            Op::Wait { swap: Swap::Candidates, slot: candidates },
+            Op::Wait { swap: Swap::Queries, slot: queries },
+            Op::Program { kernel: Kernel::Merge, .. }, _,
+            Op::Program { kernel: Kernel::Partial(Heads::Peer), .. },
+            Op::Push { swap: Swap::Heads, slot: heads },
+        ] if candidates == queries && queries == heads));
+    }
+    assert_eq!(saved, 7);
+}
+
 impl Pair {
     fn new(slots: usize, ahead: usize, sparks: bool) -> Self {
         let geometry = WindowPages::new(&cfg(), 2);
