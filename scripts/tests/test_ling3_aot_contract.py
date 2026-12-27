@@ -537,6 +537,23 @@ def _ling33_step_programs():
     return found
 
 
+# The exporter's shape of each kind of core matrix, whole and on one of two cards; MLA stays whole.
+LING33_MATRICES = {
+    **{f"attention.{name}_proj": ("kda_qkv", "kda_qkv_tp2") for name in "qkv"},
+    "attention.o_proj": ("o", "kda_o_tp2"), "attention.dense": ("o",), "attention.q_a_proj": ("q_a",), "attention.q_b_proj": ("q_b",),
+    **{f"mlp.{name}_proj": ("dense_gate_up", "dense_gate_up_tp2") for name in ("gate", "up")},
+    "mlp.down_proj": ("dense_down", "dense_down_tp2"),
+    **{f"mlp.shared_experts.{name}_proj": ("shared_gate_up", "shared_gate_up_tp2") for name in ("gate", "up")},
+    "mlp.shared_experts.down_proj": ("shared_down", "shared_down_tp2"), "lm_head": ("lm_head",),
+}
+GLM54_MATRICES = {
+    "self_attn.q_a_proj": ("q_a",), "self_attn.q_b_proj": ("q_b", "q_b_tp2"), "self_attn.o_proj": ("o", "o_tp2"),
+    **{kind: shapes for kind, shapes in LING33_MATRICES.items() if kind.startswith("mlp.") or kind == "lm_head"},
+}
+# Decoded to BF16 when the weights load, so without a FITQ program.
+DECODED_MATRICES = {"attention.kv_a_proj_with_mqa", "self_attn.kv_a_proj_with_mqa", "self_attn.kv_b_proj"}
+
+
 def _ling33_inventories(monkeypatch):
     """Ling-3.3's two inventories out of the pinned SparkInfer: their lists, without the CuTe kernels they compile."""
     kernels = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd"
@@ -571,7 +588,7 @@ def _ling33_inventories(monkeypatch):
 
 def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling3_env, monkeypatch, tmp_path):
     """The programs that the placement export lists, against what a plan of Ling-3.3 asks for on one and two cards:
-    FITQ 2.0 in INT8 and in 16 bits (dense codes fq6 and plain8), and the official FP8 checkpoint."""
+    both FITQ 2.0 checkpoints in INT8 and in 16 bits, in the codes of their width maps, and the official FP8 checkpoint."""
     pinned = ModuleType("_pinned_sparkinfer")
     pinned.REVISION, pinned.LOCK_DATA = "test", {"revision": "test", "source_tree_sha256": "0" * 64}
     pinned.SOURCE = ROOT / "third_party/sparkinfer"
@@ -612,13 +629,50 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     table = header["families"]["dense_trellis_k6"]
     rows = {(row["input_features"], row["output_features"], row["sharded_side"], row.get("bits", 6), row["codebook"]): row
             for row in table["row_policies"]}
-    for name, k, n, side in dense.LING33_SHAPES:
-        for bits, book in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
-            row = rows[(k, n, side, bits, book)]
-            keys = ["native_program", "native_input", "output_program"]
-            if not name.endswith(dense.LM_HEADS):  # The head runs in 16 bits.
-                keys += ["a8_program", "a8_decode_input", "a8_decode_program"]
-            assert {f"dense_trellis_k6_{row[key]}" for key in keys} <= listed, (name, book)
+    stacks = {(stack["input_features"], tuple(stack["output_widths"]), stack["codebook"]): stack for stack in table["a8_decode_stacks"]}
+    codes = {"fq6": ("fitq_q4k6", 6), "plain8": ("fitq_plain8", 8), **dense.FITQ_EXTRA_CODES}
+
+    def check_matrix(name, k, n, side, code, *, int8):
+        book, bits = codes[code]
+        row = rows.get((k, n, side, bits, book))
+        assert row, f"no programs for {name} ({k} x {n}, side {side}) in {code}"
+        keys = ["native_program", "native_input", "output_program"]
+        if int8:
+            keys += ["a8_program", "a8_decode_input", "a8_decode_program"]
+        assert {f"dense_trellis_k6_{row[key]}" for key in keys} <= listed, (name, code)
+
+    def check_stacks(family, code):
+        for name, k, widths, _ in dense.A8_DECODE_STACKS[family]:
+            stack = stacks.get((k, widths, codes[code][0]))
+            assert stack, f"no {name} of {family} in {code}"
+            assert {f"dense_trellis_k6_{stack[key]}" for key in ("input_program", "core_program", "output_program")} <= listed
+
+    maps = json.loads((ROOT / "scripts/tests/fixtures/fitq2-core-codes.json").read_text())
+    checkpoints = {name: entry["codes"] for name, entry in maps.items() if name != "note"}
+    assert set(checkpoints) == {"ling33-4bpw", "ling33-2bpw", "glm54-3p25bpw", "glm54-2p0bpw"}
+    used = set()
+    for checkpoint, stored in checkpoints.items():
+        family = checkpoint.split("-")[0]
+        matrices, table_of = {"ling33": (LING33_MATRICES, dense.LING33_SHAPES), "glm54": (GLM54_MATRICES, dense.GLM54_SHAPES)}[family]
+        shapes = {name: shape for name, *shape in table_of}
+        assert set(stored) - DECODED_MATRICES - {"experts"} == set(matrices)
+        for kind, names in matrices.items():
+            for shape, code in itertools.product(names, stored[kind]):
+                # The head runs in 16 bits.
+                check_matrix(f"{checkpoint} {kind}", *shapes[f"{family}_{shape}"], code, int8=kind != "lm_head")
+            used |= set(stored[kind])
+    # Another family's matrix of a size that Ling-3.3 has too, and the launches of several matrices: every code of the job.
+    extra = option(jobs["programs"], "--fitq-dense-codes").split(",")
+    families = option(jobs["programs"], "--dense-trellis-families").split(",")
+    assert used - {"fq6", "plain8"} <= set(extra) == set(dense.FITQ_EXTRA_CODES)
+    for family in dense.FITQ_EXTRA_FAMILIES:
+        assert family in families
+        for code in (*extra, "fq6", "plain8"):
+            check_stacks(family, code)
+        for name, k, n, side, *bits in dense.shapes_for((family,)):
+            if not bits and any(map(dense._is_fitq_codebook, dense._codebooks(name))):
+                for code in extra:
+                    check_matrix(name, k, n, side, code, int8=dense._runs_a8(name))
     spec = importlib.util.spec_from_file_location("ling33_placement_scope", ROOT / "scripts/build/release-scope.py")
     release = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(release)
@@ -629,18 +683,24 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     assert "ling33" in needs
     release.check_fitq_dense_int8_decode(needs, table, programs, list(needs))
 
-    # The experts: a package for each activation class, of the slot class of the 4-bit checkpoint, INT8 decode included.
+    # The experts: a package for each activation class, of the slot class of each checkpoint, INT8 decode included.
     source = (ROOT / "rust/crates/cuteafd-loader-ling33/src/families/ling33/routed.rs").read_text()
     classes = re.findall(r'Self::\w+ => "(ling33_\w+)"', source)
     spec = importlib.util.spec_from_file_location("ling33_placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     registry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(registry)
-    menu = registry.FITQ_SLOT_CLASSES["H"]
     assert len(classes) == 2
-    for geometry in classes:
-        package = jobs[f"exl3/exl3-{geometry}-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"]
-        assert option(package, "--geometry") == geometry and option(package, "--bits") == ",".join(map(str, menu))
-        assert "--fitq-a8-decode" in package and "--layouts" not in package  # both layouts, rtx-tp1 and rtx-tp2
+    for checkpoint, slot_class in (("ling33-4bpw", "H"), ("ling33-2bpw", "M")):
+        stored = {dense.FITQ_EXTRA_CODES[code][1] for code in checkpoints[checkpoint]["experts"]}
+        menus = {name: set(menu) for name, menu in registry.FITQ_SLOT_CLASSES.items()}
+        menus["H"].add(1035)  # Class H holds fq5, whose INT8 decode is class X's.
+        assert next(name for name, menu in menus.items() if stored <= menu) == slot_class
+        menu = registry.FITQ_SLOT_CLASSES[slot_class]
+        for geometry in classes:
+            package = jobs[f"exl3/exl3-{geometry}-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"]
+            assert option(package, "--geometry") == geometry and option(package, "--bits") == ",".join(map(str, menu))
+            assert "--fitq-a8-decode" in package and "--layouts" not in package  # both layouts, rtx-tp1 and rtx-tp2
+            assert stored <= set(registry.FITQ_SLOT_CLASSES[registry.fitq_slot_a8_decode(geometry, slot_class)])
     for geometry in ("ling33", "ling33_post10"):
         assert option(jobs[f"fp8/fp8-{geometry}"], "--layouts") == "tp1,tp2"
 

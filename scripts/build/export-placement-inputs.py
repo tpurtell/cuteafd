@@ -181,9 +181,10 @@ def export_jobs(ernie55f_target=False):
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = registry.fitq_slot_classes("glm")
     experts.update(f"glm:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
-    # Ling-3.3's layers have two activation classes, a package each, and the 4-bit checkpoint's experts are class H.
-    slots = registry.fitq_slot_classes("ling33_clamp10")
-    experts.update(f"{geometry}:exl3-k{registry.FITQ_SLOT_TAGS[slots['H']]}-fitq" for geometry in registry.LING33_EXPERTS)
+    # Ling-3.3's layers have two activation classes, a package each: class M holds the 2-bit checkpoint, H the 4-bit one.
+    for geometry in registry.LING33_EXPERTS:
+        slots = registry.fitq_slot_classes(geometry)
+        experts.update(f"{geometry}:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
     # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
     experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
@@ -203,6 +204,8 @@ def export_jobs(ernie55f_target=False):
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
         "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
+        # The codes besides fq6 and plain8 that the core matrices of the FITQ 2.0 checkpoints are stored in.
+        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")

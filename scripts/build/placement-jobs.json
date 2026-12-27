@@ -20,6 +20,8 @@
     "--fitq-a8-decode",
     "--fitq-a8-decode-families",
     "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
+    "--fitq-dense-codes",
+    "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5",
     "--exlr8-family",
     "glm,glmf",
     "--exlr8-role",
@@ -326,6 +328,23 @@
    ]
   ],
   [
+   "exl3/exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "ling33_clamp10",
+    "--bits",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "fitq",
+    "--fitq-a8-decode"
+   ]
+  ],
+  [
    "exl3/exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
    "package_exl3_aot.py",
    [
@@ -354,6 +373,23 @@
     "tp1,tp2",
     "--role",
     "coordinator"
+   ]
+  ],
+  [
+   "exl3/exl3-ling33_unclamped-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "ling33_unclamped",
+    "--bits",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235",
+    "--capacities",
+    "1,16,80,128,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "fitq",
+    "--fitq-a8-decode"
    ]
   ],
   [
