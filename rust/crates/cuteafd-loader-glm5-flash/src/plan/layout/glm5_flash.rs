@@ -422,13 +422,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let mut pending_code = Vec::new();
         for rank in 0..ranks {
             let total = options.rtx_bytes[rank];
-            if fitq.is_some() {
-                let (context_bytes, loaded_bytes) = fitq2::runtime_baseline(ranks)[rank];
-                pending_code.push(0);
-                baselines.push((total, Baseline::Planned { context_bytes, loaded_bytes }));
-                continue;
-            }
-            let package = if exlr8.is_some() { "glmf:exlr8" } else if local_tp2_exl3 { "exl3-tp2-local" } else if catalog.is_some_and(|c| c.exl3().is_some()) { "exl3" } else { "fp8" };
+            let package = if exlr8.is_some() { "glmf:exlr8" } else if local_tp2_exl3 { "exl3-tp2-local" } else if fitq.is_some() { "*" } else if catalog.is_some_and(|c| c.exl3().is_some()) { "exl3" } else { "fp8" };
             let runtime = if let (Some(charge), Some(manifest)) = (&native_charge, manifest) {
                 let mut set = placement::ProgramSet::from_manifest(manifest, &["glmf", "glmf2", "exlr8_glmf"]);
                 set.names.extend(charge.programs.iter().cloned()); set.names.sort(); set.names.dedup();
