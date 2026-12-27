@@ -797,4 +797,245 @@ mod tests {
         assert_eq!(err.to_string(), "unexpected FITQ delivered bytes");
         Ok(())
     }
+
+    /// #1520 Step 2: one-card `static` partial-residency FITQ 2.0 layer loads byte-for-byte
+    /// identically through SparkNest push (`RoutedPush` + `Fitq2RoutedSigns` + `RtxSet`) and
+    /// direct mount (`HostArenaSink`), with `-1` cold descriptors, zeroed cold rotation rows,
+    /// `other_bytes == 0`, and passes `validate_slot_layer(partial_residency = true)`.
+    #[test]
+    fn partial_residency_fitq2_push_matches_mount_byte_for_byte_and_validates() -> Result<()> {
+        use super::super::{
+            TEST_ARENA,
+            device::Device,
+            weight_arena::{ArenaLayout, LoadingArena},
+        };
+        use crate::shared::experts::exl3::{
+            execution::validate_slot_layer,
+            fitq2::residency_for_fitq2_layer,
+        };
+        use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, PRIORITY_TIER_STANDARD, StartupFillBudget,
+            V1_MAX_LOCAL_SLOTS_PER_LAYER, plan_deterministic_startup_fill,
+        };
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::{
+            V41Exl3Layer,
+            formats::fitq2::{
+                plan_fitq2_static_startup_fill, plan_partial_routed_layer_staging,
+                resident_accounting,
+            },
+            placement::expert_cache::fitq2_startup_layer_specs,
+        };
+        use std::{collections::BTreeMap, fs::File, os::unix::fs::FileExt};
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        // Fill the fixture shard payloads past the safetensors header with non-zero deterministic
+        // pattern bytes so any offset/row/rotation mismatch shows up immediately!
+        for entry in std::fs::read_dir(dir.path())? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                let mut bytes = std::fs::read(&path)?;
+                let hdr_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+                let data_start = 8 + hdr_len;
+                for (i, b) in bytes[data_start..].iter_mut().enumerate() {
+                    *b = ((i * 37 + 13) % 251 + 1) as u8;
+                }
+                std::fs::write(&path, bytes)?;
+            }
+        }
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+        // 1) Drive deterministic startup fill planner -> materialize partial & full layers.
+        let spec_inputs = vec![
+            (0usize, "model.layers.0.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (1usize, "model.layers.1.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (2usize, "model.layers.2.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+        ];
+        let specs = fitq2_startup_layer_specs(&view, &spec_inputs, 1, 0)?;
+        let l0_two_experts = specs[0].rotation_bytes
+            + specs[0].per_layer_fixed_bytes
+            + specs[0].experts[0].projections.iter().map(|p| p.slot_bytes).sum::<u64>()
+            + specs[0].experts[1].projections.iter().map(|p| p.slot_bytes).sum::<u64>();
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: l0_two_experts + (64 << 10),
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 4096,
+            exec_workspace_bytes: 32 << 10,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let fill_plan = plan_deterministic_startup_fill(&specs, &budget)?;
+        assert!(fill_plan.layer(0).unwrap().is_partial());
+        assert!(!fill_plan.layer(0).unwrap().skip_spark_wave);
+        assert_eq!(fill_plan.ledger.other_bytes, 0);
+        let prefixes: BTreeMap<usize, String> = spec_inputs
+            .iter()
+            .map(|(id, p, _, _)| (*id, p.clone()))
+            .collect();
+        let filled_layers = plan_fitq2_static_startup_fill(
+            &view,
+            &fill_plan,
+            &prefixes,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(filled_layers.len(), 1);
+        assert!(filled_layers[0].1.is_partial_residency());
+
+        // 2) Also test non-contiguous partial subset `[0, 3]` on 3-code layer 0 (expert 3 mixes
+        //    FC1=`fq2` and FC2=`fq1p75`, leaving tier 1 w13 and tier 2 w2 as empty 16-byte guards!).
+        let layer = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            &[0, 3],
+        )?;
+        layer.verify_accounting()?;
+        let accounting = resident_accounting(&[], &[], &[&layer])?;
+        assert_eq!(accounting.other_bytes, 0);
+        assert!(accounting.routed_cold_rotation_bytes > 0);
+
+        let refs = [&layer];
+        let push_plan = RoutedPush::new(&refs, 0)?;
+        let (device_bytes, tail_bytes, pinned_bytes) = (
+            push_plan.device_bytes(),
+            push_plan.tail_bytes(),
+            push_plan.pinned_bytes(),
+        );
+        // RtxSet validates whole one-card static partial residency cleanly!
+        let rtx_set = RtxSet::new(
+            dir.path(),
+            vec![layer.clone()].into(),
+            device_bytes,
+            tail_bytes,
+            pinned_bytes,
+        )?;
+        rtx_set.check_whole()?;
+
+        // Simulate SparkNest push delivery of tiles, s_row, and packed sign tail from checkpoint shards.
+        let mut device_image = vec![0xa5u8; device_bytes];
+        let mut tail_image = Vec::<u8>::new();
+        let mut spans = Vec::<(u64, u64)>::new();
+        for p in &layer.projections {
+            let file = File::open(dir.path().join(&p.weights_part.shard))?;
+            let dst = push_plan.offset(&layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+            let pitch = p.global_shape[0] / 16;
+            let stride = pitch * p.tile_bytes;
+            let row_len = p.n_tile_range.len() * p.tile_bytes;
+            for k in 0..p.k_tile_range.len() {
+                let src_off = p.weights_part.byte_offset
+                    + ((p.k_tile_range.start + k) * stride + p.n_tile_range.start * p.tile_bytes) as u64;
+                file.read_exact_at(
+                    &mut device_image[dst + k * row_len..dst + (k + 1) * row_len],
+                    src_off,
+                )?;
+            }
+            spans.push((dst as u64, p.tiles_bytes as u64));
+
+            let sfile = File::open(dir.path().join(&p.s_row_part.shard))?;
+            let sdst = push_plan.offset(&layer, &p.srow_buffer, p.srow_offset, p.row_scales_bytes)?;
+            sfile.read_exact_at(
+                &mut device_image[sdst..sdst + p.row_scales_bytes],
+                p.s_row_part.byte_offset + (p.s_row_range.start * 4) as u64,
+            )?;
+            spans.push((sdst as u64, p.row_scales_bytes as u64));
+        }
+        // Build the exact packed sign tail in `Fitq2RoutedSigns` deduplicated order.
+        let mut seen_parts = std::collections::HashSet::new();
+        for p in &layer.projections {
+            for part in [&p.in_signs_part, &p.out_signs_part] {
+                if seen_parts.insert((part.shard.clone(), part.byte_offset, part.byte_length)) {
+                    let f = File::open(dir.path().join(&part.shard))?;
+                    let start = tail_image.len();
+                    tail_image.resize(start + part.byte_length as usize, 0);
+                    f.read_exact_at(&mut tail_image[start..], part.byte_offset)?;
+                }
+            }
+        }
+        assert_eq!(tail_image.len(), tail_bytes);
+        spans.push((device_bytes as u64, tail_bytes as u64));
+        spans.sort_unstable();
+        let expected_cov = ExpectedCoverage::spans(&spans);
+        push_plan.verify_delivery(&expected_cov, device_bytes, tail_bytes)?;
+
+        // Run `RoutedPush::initialize` on the CPU lifetime fixture and compare byte-for-byte
+        // against mounted `HostArenaSink` + `stage_routed_layer`!
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let arena_layout = ArenaLayout::new([device_bytes], device_bytes)?
+            .with_validation(tail_bytes, tail_bytes)?;
+        let mut loading = LoadingArena::new(device, arena_layout, expected_cov, TEST_ARENA)?;
+        device.run(|| library.copy_h2d(loading.destination(0, device_bytes)?, &device_image))?;
+        for &(at, len) in &spans {
+            if at < device_bytes as u64 {
+                loading.copied(at, len)?;
+            } else {
+                loading.copy_validation(at, &tail_image)?;
+            }
+        }
+        let ready = push_plan.initialize(loading.done()?, pinned_bytes)?;
+        let mut pushed = vec![0u8; device_bytes];
+        library.copy_d2h_quiescent(&mut pushed, ready.region(0)?.buffer())?;
+
+        let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+        stage_routed_layer(dir.path(), &layer, &mut oracle)?;
+        oracle.verify_complete()?;
+        for (name, _) in &layer.arena_regions {
+            let expected = oracle.view_bytes(name)?;
+            let at = push_plan.offset(&layer, name, 0, expected.len())?;
+            assert_eq!(
+                &pushed[at..at + expected.len()],
+                expected,
+                "partial FITQ 2.0 push region {name} differs from mounted oracle"
+            );
+        }
+
+        // Verify cold experts' rotation rows are all-zero while resident experts' rows are F16 +-1.0!
+        let up_suh = oracle.view_bytes("up_suh")?;
+        let row_bytes = layer.hidden * 2;
+        for expert in 0..layer.experts {
+            let slice = &up_suh[expert * row_bytes..(expert + 1) * row_bytes];
+            if expert == 0 || expert == 3 {
+                assert!(
+                    slice.chunks_exact(2).all(|b| {
+                        let w = u16::from_le_bytes([b[0], b[1]]);
+                        w == 0x3c00 || w == 0xbc00
+                    }),
+                    "resident expert {expert} up_suh must be F16 +-1.0"
+                );
+            } else {
+                assert!(
+                    slice.iter().all(|&b| b == 0),
+                    "cold expert {expert} up_suh must be deterministically zeroed"
+                );
+            }
+        }
+
+        // Verify residency + partial slot-layer validator accept the pushed layer!
+        let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &layer)?;
+        assert!(residency.partial_residency);
+        let desc = residency
+            .buffers
+            .iter()
+            .find(|b| b.name == "descriptor_map")
+            .unwrap();
+        validate_slot_layer(
+            &residency,
+            true,
+            &desc.initial_words,
+            residency.partial_residency,
+            residency.resident_bitset.as_deref(),
+        )?;
+        Ok(())
+    }
 }

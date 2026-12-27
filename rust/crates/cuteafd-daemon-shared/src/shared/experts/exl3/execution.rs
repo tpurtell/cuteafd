@@ -1000,7 +1000,13 @@ impl Manifest {
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
         if slots.is_some() {
             let words = &descriptor.initial_words;
-            validate_slot_layer(layout, self.is_gated(), words)?;
+            validate_slot_layer(
+                layout,
+                self.is_gated(),
+                words,
+                layout.partial_residency,
+                layout.resident_bitset.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -1613,60 +1619,225 @@ fn bind_slot_tiers(
     Ok(())
 }
 
-/// The host checks of DESIGN-1053 1.4(i) on one slot-ABI layer (SparkInfer `validate_slot_layer`):
-/// per resident slot its `(gate, up, down)` counts within the descriptor's local range, at least one
-/// nonzero and no gate when ungated; the `3 x E` descriptor's used rows (gate when gated, up, down)
-/// decode every expert to `slot < k` with `local < count`, each local of a (row, slot) exactly once;
-/// an ungated gate row is all -1. Fails closed naming the slot or entry.
-fn validate_slot_layer(
+/// The host checks of DESIGN-1053 1.4(i) and #1520 Step 2 on one slot-ABI layer:
+/// - When `partial_residency == false` (all v10 whole layers): strict full-coverage validation
+///   unchanged — every expert in every used row (`gate` when gated, `up`, `down`) must map to
+///   `slot < k`, `local < count`, covering every local of each `(row, slot)` exactly once; an
+///   ungated gate row is all `-1`.
+/// - When `partial_residency == true` (#1520 Step 2): allows `-1` cold entries (rejecting `< -1`)
+///   while strictly enforcing `resident_mask` agreement (no stray trailing bits), cross-projection
+///   agreement across all required planar projections (`gate`/`up`/`down`), per-pool local capacity
+///   bounds (`< 512`), uniqueness across live slots, and expert-indexed rotation buffer bounds.
+/// Fails closed naming the slot, projection, buffer, or entry.
+pub(crate) fn validate_slot_layer(
     layout: &cuteafd_loader_placement::V41Exl3Residency,
     gated: bool,
     descriptor: &[i32],
+    partial_residency: bool,
+    resident_mask: Option<&[u64]>,
 ) -> Result<()> {
     let (k, experts) = (layout.tiers.len(), layout.experts);
     let bits = if experts <= 512 { 9 } else { 10 };
     let limit = 1usize << bits;
-    ensure!(layout.projection_counts.len() == k, "FITQ 2.0 slot layer {:?}: {k} codes but {} count triples",
-        layout.layer, layout.projection_counts.len());
+    let pool_cap_limit = if partial_residency { 511usize } else { limit };
+    ensure!(
+        layout.projection_counts.len() == k,
+        "FITQ 2.0 slot layer {:?}: {k} codes but {} count triples",
+        layout.layer,
+        layout.projection_counts.len()
+    );
     let mut kinds = std::collections::BTreeSet::new();
     for (slot, (&code, counts)) in layout.tiers.iter().zip(&layout.projection_counts).enumerate() {
-        ensure!(code != cuteafd_loader_io::formats::fitq2::slots::SLOT_ABSENT_CODE && kinds.insert(code),
-            "FITQ 2.0 slot layer {:?}: slot {slot} code {code} is absent or repeats", layout.layer);
-        ensure!(counts.iter().all(|&count| count <= limit) && counts.iter().any(|&count| count > 0)
-            && (gated || counts[0] == 0),
-            "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {limit})", layout.layer);
+        ensure!(
+            code != cuteafd_loader_io::formats::fitq2::slots::SLOT_ABSENT_CODE && kinds.insert(code),
+            "FITQ 2.0 slot layer {:?}: slot {slot} code {code} is absent or repeats",
+            layout.layer
+        );
+        ensure!(
+            counts.iter().all(|&count| count <= pool_cap_limit)
+                && counts.iter().any(|&count| count > 0)
+                && (gated || counts[0] == 0),
+            "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {pool_cap_limit})",
+            layout.layer
+        );
     }
-    ensure!(descriptor.len() == 3 * experts,
-        "FITQ 2.0 slot layer {:?}: descriptor holds {} words, expected 3 x E = {}", layout.layer, descriptor.len(),
-        3 * experts);
+    ensure!(
+        descriptor.len() == 3 * experts,
+        "FITQ 2.0 slot layer {:?}: descriptor holds {} words, expected 3 x E = {}",
+        layout.layer,
+        descriptor.len(),
+        3 * experts
+    );
+
+    if partial_residency {
+        let mask = resident_mask.with_context(|| {
+            format!(
+                "FITQ 2.0 partial-residency slot layer {:?}: requires resident_mask",
+                layout.layer
+            )
+        })?;
+        let expected_words = cuteafd_core::expert_cache::resident_bitset_words(experts);
+        ensure!(
+            mask.len() == expected_words,
+            "FITQ 2.0 partial-residency slot layer {:?}: resident_mask has {} words, expected {expected_words}",
+            layout.layer,
+            mask.len()
+        );
+        let rem = experts % 64;
+        if rem != 0 {
+            let stray = mask[expected_words - 1] & !((1u64 << rem) - 1);
+            ensure!(
+                stray == 0,
+                "FITQ 2.0 partial-residency slot layer {:?}: resident_mask has stray bits 0x{stray:016x} past E = {experts}",
+                layout.layer
+            );
+        }
+        // Validate expert-indexed rotation buffer bounds (v1 keeps all E rotation rows).
+        let find_buf = |name: &str| {
+            layout
+                .buffers
+                .iter()
+                .find(|b| b.name == name)
+                .with_context(|| {
+                    format!(
+                        "FITQ 2.0 partial-residency slot layer {:?}: missing rotation buffer {name}",
+                        layout.layer
+                    )
+                })
+        };
+        let up_suh = find_buf("up_suh")?;
+        let down_svh = find_buf("down_svh")?;
+        let inter_rot = find_buf("intermediate_rotations")?;
+        let suh_row_divisor = experts
+            .checked_mul(2)
+            .context("FITQ 2.0 rotation divisor overflow")?;
+        ensure!(
+            up_suh.bytes > 0
+                && up_suh.bytes % suh_row_divisor == 0
+                && (up_suh.bytes / suh_row_divisor) % 16 == 0,
+            "FITQ 2.0 partial-residency slot layer {:?}: up_suh rotation bytes {} invalid for E = {experts}",
+            layout.layer,
+            up_suh.bytes
+        );
+        ensure!(
+            down_svh.bytes == up_suh.bytes,
+            "FITQ 2.0 partial-residency slot layer {:?}: down_svh rotation bytes {} != up_suh {}",
+            layout.layer,
+            down_svh.bytes,
+            up_suh.bytes
+        );
+        if gated {
+            let gate_suh = find_buf("gate_suh")?;
+            ensure!(
+                gate_suh.bytes == up_suh.bytes,
+                "FITQ 2.0 partial-residency slot layer {:?}: gate_suh rotation bytes {} != up_suh {}",
+                layout.layer,
+                gate_suh.bytes,
+                up_suh.bytes
+            );
+        } else {
+            ensure!(
+                layout.buffers.iter().all(|b| b.name != "gate_suh"),
+                "FITQ 2.0 partial-residency slot layer {:?}: ungated layer must not carry gate_suh",
+                layout.layer
+            );
+        }
+        let kinds_len = if gated { 3usize } else { 2usize };
+        let expected_inter_bytes = experts
+            .checked_mul(layout.intermediate)
+            .and_then(|v| v.checked_mul(kinds_len))
+            .and_then(|v| v.checked_mul(2))
+            .context("FITQ 2.0 intermediate_rotations extent overflow")?;
+        ensure!(
+            inter_rot.bytes >= expected_inter_bytes && expected_inter_bytes > 0,
+            "FITQ 2.0 partial-residency slot layer {:?}: intermediate_rotations bytes {} < required {expected_inter_bytes}",
+            layout.layer,
+            inter_rot.bytes
+        );
+    }
+
+    let mask_bit = |expert: usize| -> bool {
+        resident_mask
+            .map(|mask| (mask[expert / 64] >> (expert % 64)) & 1 != 0)
+            .unwrap_or(true)
+    };
+
     for (row, name) in ["gate", "up", "down"].into_iter().enumerate() {
         let entries = &descriptor[row * experts..(row + 1) * experts];
         if row == 0 && !gated {
             if let Some(expert) = entries.iter().position(|&word| word != -1) {
-                anyhow::bail!("FITQ 2.0 slot layer {:?}: ungated gate row must be -1, expert {expert} holds {}",
-                    layout.layer, entries[expert]);
+                anyhow::bail!(
+                    "FITQ 2.0 slot layer {:?}: ungated gate row must be -1, expert {expert} holds {}",
+                    layout.layer,
+                    entries[expert]
+                );
             }
             continue;
         }
         let mut seen = vec![vec![false; limit]; k];
         for (expert, &word) in entries.iter().enumerate() {
-            ensure!(word >= 0, "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} is {word} \
-                (every expert is resident)", layout.layer);
+            if partial_residency {
+                let expected_resident = mask_bit(expert);
+                if word == -1 {
+                    ensure!(
+                        !expected_resident,
+                        "FITQ 2.0 partial-residency slot layer {:?}: resident mask marks expert {expert} resident, but {name} projection is cold (-1)",
+                        layout.layer
+                    );
+                    continue;
+                }
+                ensure!(
+                    word >= 0,
+                    "FITQ 2.0 partial-residency slot layer {:?}: {name} descriptor of expert {expert} has invalid negative word {word}",
+                    layout.layer
+                );
+                ensure!(
+                    expected_resident,
+                    "FITQ 2.0 partial-residency slot layer {:?}: resident mask marks expert {expert} cold, but {name} descriptor holds live word {word}",
+                    layout.layer
+                );
+            } else {
+                ensure!(
+                    word >= 0,
+                    "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} is {word} \
+                     (every expert is resident)",
+                    layout.layer
+                );
+            }
             let (slot, local) = ((word as usize) >> bits, (word as usize) & (limit - 1));
-            ensure!(slot < k, "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} names slot {slot} \
-                >= k = {k}", layout.layer);
-            ensure!(local < layout.projection_counts[slot][row],
+            ensure!(
+                slot < k,
+                "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert} names slot {slot} \
+                 >= k = {k}",
+                layout.layer
+            );
+            ensure!(
+                !partial_residency || local < 512,
+                "FITQ 2.0 partial-residency slot layer {:?}: {name} descriptor of expert {expert}: local {local} >= 512",
+                layout.layer
+            );
+            ensure!(
+                local < layout.projection_counts[slot][row],
                 "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert}: local {local} >= slot {slot} count {}",
-                layout.layer, layout.projection_counts[slot][row]);
-            ensure!(!std::mem::replace(&mut seen[slot][local], true),
+                layout.layer,
+                layout.projection_counts[slot][row]
+            );
+            ensure!(
+                !std::mem::replace(&mut seen[slot][local], true),
                 "FITQ 2.0 slot layer {:?}: {name} descriptor of expert {expert}: slot {slot} local {local} repeats",
-                layout.layer);
+                layout.layer
+            );
         }
-        for (slot, seen) in seen.iter().enumerate() {
-            let named = seen.iter().filter(|&&used| used).count();
-            ensure!(named == layout.projection_counts[slot][row],
-                "FITQ 2.0 slot layer {:?}: slot {slot} {name} count {} but the descriptor names {named} experts",
-                layout.layer, layout.projection_counts[slot][row]);
+        if !partial_residency {
+            for (slot, seen) in seen.iter().enumerate() {
+                let named = seen.iter().filter(|&&used| used).count();
+                ensure!(
+                    named == layout.projection_counts[slot][row],
+                    "FITQ 2.0 slot layer {:?}: slot {slot} {name} count {} but the descriptor names {named} experts",
+                    layout.layer,
+                    layout.projection_counts[slot][row]
+                );
+            }
         }
     }
     Ok(())
@@ -3305,6 +3476,7 @@ mod tests {
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
         let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
+            partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
             tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
@@ -3365,6 +3537,7 @@ mod tests {
             let rows = if compact { 7 } else { 3 };
             let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+                partial_residency: false, resident_bitset: None,
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
@@ -3551,6 +3724,7 @@ mod tests {
             world: 6,
             rank: 0,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+            partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
@@ -4230,6 +4404,7 @@ mod tests {
             let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
             cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
+                partial_residency: false, resident_bitset: None,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
                 tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
                 buffers: vec![cuteafd_loader_placement::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
@@ -5278,9 +5453,9 @@ mod tests {
         let layout = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
             &plans["model.layers.0.mlp"])?;
         let words = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map").unwrap().initial_words.clone();
-        validate_slot_layer(&layout, true, &words)?;
+        validate_slot_layer(&layout, true, &words, false, None)?;
         let check = |layout: &cuteafd_loader_placement::V41Exl3Residency, gated, words: &[i32], needle: &str| {
-            let error = format!("{:#}", validate_slot_layer(layout, gated, words).unwrap_err());
+            let error = format!("{:#}", validate_slot_layer(layout, gated, words, false, None).unwrap_err());
             assert!(error.contains(needle), "{needle}: {error}");
         };
         let mut bad = words.clone();
@@ -5309,6 +5484,145 @@ mod tests {
             &plans["model.layers.0.mlp"])?;
         overcount.projection_counts[0][2] += 1;
         check(&overcount, true, &words, "but the descriptor names");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_residency_slot_layer_validator_enforces_mask_projections_bounds_and_rotations() -> Result<()> {
+        use cuteafd_loader_placement::{
+            formats::{
+                fitq2::{plan_partial_routed_layer_staging, ExpertTileOrder},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            },
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer,
+        };
+        let root = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(root.path())?;
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        // Layer 0 has 4 experts across 3 codes (`fq1p25`, `fq1p75`, `fq2`), where expert 3 has
+        // FC1=`fq2`, FC2=`fq1p75`. Select partial subset `[0, 3]` -> experts 1 & 2 are cold (`-1`)!
+        let partial_plan = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            &[0, 3],
+        )?;
+        assert!(partial_plan.is_partial_residency());
+        let layout = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &partial_plan,
+        )?;
+        assert!(layout.partial_residency);
+        let mask = layout.resident_bitset.as_deref().context("missing resident_bitset")?;
+        assert_eq!(mask, &[0b1001u64]);
+        let words = layout
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "descriptor_map")
+            .unwrap()
+            .initial_words
+            .clone();
+
+        // Positive: partial_residency = true accepts exact partial descriptor + matching mask.
+        validate_slot_layer(&layout, true, &words, true, Some(mask))?;
+        // Strict v10 full-coverage mode (`partial_residency = false`) MUST still reject `-1`!
+        assert!(validate_slot_layer(&layout, true, &words, false, None).is_err());
+
+        // Pool capacity > live occupancy (`K_stage` headroom, still < 512) passes in partial mode!
+        let mut with_headroom = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &partial_plan,
+        )?;
+        with_headroom.projection_counts[0][0] += 4;
+        validate_slot_layer(&with_headroom, true, &words, true, Some(mask))?;
+
+        let check = |layout: &cuteafd_loader_placement::V41Exl3Residency,
+                     gated: bool,
+                     words: &[i32],
+                     mask: Option<&[u64]>,
+                     needle: &str| {
+            let err = format!(
+                "{:#}",
+                validate_slot_layer(layout, gated, words, true, mask).unwrap_err()
+            );
+            assert!(err.contains(needle), "expected {needle:?} in: {err}");
+        };
+
+        // 1) Missing mask, wrong mask len, stray high bits, and mask disagreement (resident vs cold).
+        check(&layout, true, &words, None, "requires resident_mask");
+        check(&layout, true, &words, Some(&[]), "expected 1");
+        check(&layout, true, &words, Some(&[0b1001 | (1u64 << 4)]), "stray bits");
+        check(&layout, true, &words, Some(&[0b1011]), "but gate projection is cold (-1)");
+        check(&layout, true, &words, Some(&[0b0001]), "resident mask marks expert 3 cold");
+
+        // 2) Missing single projection (gate/up resident, down cold) fails closed!
+        let mut missing_down = words.clone();
+        missing_down[2 * 4 + 3] = -1;
+        check(&layout, true, &missing_down, Some(mask), "down projection is cold (-1)");
+
+        // 3) Invalid negative word (`-2`) fails closed!
+        let mut bad_neg = words.clone();
+        bad_neg[1] = -2;
+        check(&layout, true, &bad_neg, Some(mask), "invalid negative word -2");
+
+        // 4) Duplicate live slot in same `(row, slot)` fails closed!
+        let mut dup = words.clone();
+        dup[3] = dup[0]; // expert 3 gate collides with expert 0 gate (slot 0, local 0)
+        check(&layout, true, &dup, Some(mask), "repeats");
+
+        // 5) Out-of-range local (`>= count`) and out-of-range pool capacity (`>= 512`) fail closed!
+        let mut oob_local = words.clone();
+        oob_local[0] = 5; // slot 0, local 5 >= count 1
+        check(&layout, true, &oob_local, Some(mask), "local 5 >= slot 0 count");
+
+        let mut oob_cap = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &partial_plan,
+        )?;
+        oob_cap.projection_counts[0][0] = 512;
+        check(&oob_cap, true, &words, Some(mask), "limit 511");
+
+        // 6) Rotation buffer bounds checks (truncated or missing rotation buffers fail closed!).
+        for rot_name in ["gate_suh", "up_suh", "down_svh", "intermediate_rotations"] {
+            let mut truncated = super::super::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &partial_plan,
+            )?;
+            truncated
+                .buffers
+                .iter_mut()
+                .find(|b| b.name == rot_name)
+                .unwrap()
+                .bytes -= 16;
+            check(&truncated, true, &words, Some(mask), rot_name);
+
+            let mut missing = super::super::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &partial_plan,
+            )?;
+            missing.buffers.retain(|b| b.name != rot_name);
+            check(&missing, true, &words, Some(mask), rot_name);
+        }
+
+        // 7) Ungated partial layer: gate row all -1, no gate_suh, up/down match mask!
+        let mut ungated = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &partial_plan,
+        )?;
+        ungated.buffers.retain(|b| b.name != "gate_suh");
+        ungated.projection_counts.iter_mut().for_each(|c| c[0] = 0);
+        let mut ungated_words = words.clone();
+        for w in &mut ungated_words[..4] {
+            *w = -1;
+        }
+        validate_slot_layer(&ungated, false, &ungated_words, true, Some(mask))?;
+        ungated_words[0] = 0;
+        check(&ungated, false, &ungated_words, Some(mask), "ungated gate row must be -1");
         Ok(())
     }
 
