@@ -11,7 +11,7 @@ use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::{planner::{Allocation, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
 use rustix::fs::{setxattr, XattrFlags};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path, sync::{Mutex, Weak}};
 
 /// By card its bytes and those in use before the first weight: the first real start's (#1398, run 38276).
 const MEASURED: [(u64, u64); 2] = [(101_973_491_712, 695_468_032), (101_970_345_984, 703_856_640)];
@@ -42,10 +42,24 @@ fn arrived<'a>(device: Device<'a>, layout: &WeightArenaLayout, layers: &[(usize,
     })
 }
 
+fn copy(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() { copy(&entry.path(), &to)? } else { std::fs::copy(entry.path(), to)?; }
+    }
+    Ok(())
+}
+
 /// Starts the launch that `flags` describe with every expert layer on `gpus` cards, and hands it to `run` where
 /// [`with_runtime`] does, with the bytes that the cards have allocated since they were measured.
-fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineArgs, Runtime<'_, '_>, &dyn Fn(usize) -> Result<u64>) -> Result<()>) -> Result<()> {
-    let (snapshot, programs) = (build.dir.path().display().to_string(), build.programs.display().to_string());
+fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineArgs, Runtime<'_, '_>, &dyn Fn(usize) -> Result<u64>) -> Result<()>) -> Result<()> {
+    // The stand-in's expert programs are written beside the list of programs, so every launch has a copy of its own.
+    let own = tempfile::tempdir()?;
+    copy(build.programs.parent().context("no folder of programs")?, own.path())?;
+    let programs = own.path().join(build.programs.file_name().context("no list of programs")?);
+    let (snapshot, programs) = (build.dir.path().display().to_string(), programs.display().to_string());
     let mut line = vec!["ling33-golden", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--rtx-expert-layers", "all"];
     if gpus == 2 { line.extend(["--split-device", "1"]); }
     let mut args = Line::try_parse_from(line.iter().chain(flags))?.args;
@@ -120,97 +134,121 @@ fn everything(runtime: &Runtime<'_, '_>) -> Result<Vec<Owner>> {
     Ok([runtime.backend.owners()?, experts].concat())
 }
 
-/// The self-test's way to its first case, on one card and on two, with the prefix cache and without it, for one request at
-/// once and for four; and the first real start, with its options.
-#[test]
-fn the_self_test_holds_what_its_plan_says() -> Result<()> {
-    let build = Build::new()?;
-    // The experts and the dense weights arrive in the arenas of a push from here on, as on the cards.
-    setxattr(build.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
-    setxattr(build.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
-    let first = ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"];
-    let mut cases = vec![(2, first.to_vec())];
-    for gpus in [2, 1] {
-        for sequences in ["1", "4"] {
-            for entries in ["0", "8"] {
-                if (gpus, sequences, entries) == (2, "4", "0") { continue; }
-                cases.push((gpus, vec!["--max-sequences", sequences, "--max-context-tokens", "131072", "--prefix-cache-entries", entries]));
-            }
-        }
-    }
-    cases.push((2, [&first[..], &["--prefill-waves", "2", "--expert-usage=false"]].concat()));
-    for (gpus, flags) in cases {
-        let what = format!("{gpus} GPUs, {flags:?}");
-        started(&build, gpus, &flags, |args, runtime, allocated| {
-            let planned = runtime.planned;
-            assert!(planned.transfer.is_some(), "{what}: mounted");
-            let baselines = planned.admitted.solved.facts.allowances.iter().filter(|allowance| allowance.source.starts_with("sampled baseline"))
-                .map(|allowance| allowance.bytes).collect::<Vec<_>>();
-            assert_eq!(baselines, MEASURED[..gpus].iter().map(|(_, used)| *used).collect::<Vec<_>>(), "{what}");
-            runtime.check_ready_alone(&args.prefix).with_context(|| what.clone())?;
+/// A package for all tests that use it at the same time, and only read it. The last one deletes it.
+type Shared = Mutex<Weak<Build>>;
 
-            // Nothing on a card is outside of the comparison: what the cards have allocated is the plan's, to the byte. The
-            // self-test has no token selector, and the marks went with the cache that was open for the check.
-            for gpu in 0..gpus {
-                let gone = |owner: &Allocation| owner.id.starts_with("selector.") || owner.id.ends_with(".marks");
-                assert_eq!(allocated(gpu)?, planned_on(planned, gpu, gone) + LOADED_PROGRAMS, "{what}, GPU {gpu}");
-            }
-
-            // Two cards keep the routes of every unit in flight, layer and card.
-            let all = everything(&runtime)?;
-            let checks = all.iter().filter(|owner| owner.id.contains(".check.")).collect::<Vec<_>>();
-            let shape = &planned.launch.shape;
-            assert_eq!(checks.len(), if gpus == 2 { 2 * shape.waves * 68 } else { 0 }, "{what}");
-            assert!(checks.iter().all(|owner| owner.card.is_none() && owner.bytes == (shape.most_rows() * 8 * 8) as u64), "{what}");
-
-            // Each owner that is missing or a byte short is noticed. The launch of the first real start is enough for that.
-            compare(&runtime, all.clone()).with_context(|| what.clone())?;
-            if flags != first { return Ok(()); }
-            for n in 0..all.len() {
-                // One a kind is enough: every layer and card has the same.
-                if all[n].id.contains(".check.") && !all[n].id.ends_with(".71.0") { continue; }
-                let (mut lost, mut short) = (all.clone(), all.clone());
-                lost.remove(n);
-                short[n].bytes -= 1;
-                for owners in [lost, short] { assert!(compare(&runtime, owners).is_err(), "{what}: nobody notices {}", all[n].id); }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+fn shared(slot: &Shared, build: impl FnOnce() -> Result<Build>) -> Result<Arc<Build>> {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(build) = slot.upgrade() { return Ok(build); }
+    let build = Arc::new(build()?);
+    *slot = Arc::downgrade(&build);
+    Ok(build)
 }
 
-/// The server's way: its scheduler has opened the prefix cache and made the token selector before the launch is checked.
-/// The plan is that of weights from the mount, which counts other memory while loading.
-#[test]
-fn the_server_holds_what_its_plan_says() -> Result<()> {
-    let build = Build::new()?;
-    for (gpus, entries) in [(2, "auto"), (2, "0"), (1, "auto")] {
-        let flags = ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", entries];
-        let flags = if entries == "auto" { &flags[..4] } else { &flags[..] };
-        let what = format!("{gpus} GPUs, {flags:?}");
-        started(&build, gpus, flags, |args, runtime, allocated| {
-            let (planned, backend) = (runtime.planned, &runtime.backend);
-            assert!(planned.transfer.is_none(), "{what}: pushed");
-            let (_family, _cache) = backend.prefix_cache(&planned.prefix(&args.prefix), args.max_sequences)?;
-            let geometry = backend.geometry();
-            let mut selector = TokenSelector::new(backend.library(), args.token_io.token_select, geometry.vocab_size, geometry.decode_rows)?;
-            backend.selector_ready(&mut selector)?;
-            backend.require_live()?;
-            runtime.check_ready().with_context(|| what.clone())?;
-            for gpu in 0..gpus { assert_eq!(allocated(gpu)?, planned_on(planned, gpu, |_| false) + LOADED_PROGRAMS, "{what}, GPU {gpu}"); }
-            Ok(())
-        })?;
-    }
-    Ok(())
+/// The official model as the mount gives it.
+fn mounted() -> Result<Arc<Build>> {
+    static BUILD: Shared = Mutex::new(Weak::new());
+    shared(&BUILD, Build::new)
+}
+
+/// The same as SparkNest pushes it: the experts and the dense weights arrive in the arenas of a push, as on the cards.
+fn pushed_build() -> Result<Arc<Build>> {
+    static BUILD: Shared = Mutex::new(Weak::new());
+    shared(&BUILD, || {
+        let build = Build::new()?;
+        setxattr(build.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        setxattr(build.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+        Ok(build)
+    })
+}
+
+/// A test of its own for each launch, so that they run at the same time.
+macro_rules! launches {
+    ($run:ident: $($name:ident $gpus:literal [$($flag:literal),*])*) => { $(#[test] fn $name() -> Result<()> { $run($gpus, &[$($flag),*]) })* };
+}
+
+/// The options of the first real start.
+const FIRST: [&str; 6] = ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"];
+
+// The self-test's way to its first case, on one card and on two, with the prefix cache and without it, for one request at
+// once and for four; and the first real start, with its options, and with two units in flight.
+launches! { self_test:
+    the_first_start_holds_what_its_plan_says 2 ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"]
+    two_units_in_flight_hold_what_their_plan_says 2 ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0", "--prefill-waves", "2", "--expert-usage=false"]
+    two_cards_hold_one_request 2 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
+    two_cards_hold_one_request_and_the_prefix_cache 2 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
+    two_cards_hold_four_requests_and_the_prefix_cache 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
+    one_card_holds_one_request 1 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
+    one_card_holds_one_request_and_the_prefix_cache 1 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
+    one_card_holds_four_requests 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
+    one_card_holds_four_requests_and_the_prefix_cache 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
+}
+
+fn self_test(gpus: usize, flags: &[&str]) -> Result<()> {
+    let what = format!("{gpus} GPUs, {flags:?}");
+    started(pushed_build()?, gpus, flags, |args, runtime, allocated| {
+        let planned = runtime.planned;
+        assert!(planned.transfer.is_some(), "{what}: mounted");
+        let baselines = planned.admitted.solved.facts.allowances.iter().filter(|allowance| allowance.source.starts_with("sampled baseline"))
+            .map(|allowance| allowance.bytes).collect::<Vec<_>>();
+        assert_eq!(baselines, MEASURED[..gpus].iter().map(|(_, used)| *used).collect::<Vec<_>>(), "{what}");
+        runtime.check_ready_alone(&args.prefix).with_context(|| what.clone())?;
+
+        // Nothing on a card is outside of the comparison: what the cards have allocated is the plan's, to the byte. The
+        // self-test has no token selector, and the marks went with the cache that was open for the check.
+        for gpu in 0..gpus {
+            let gone = |owner: &Allocation| owner.id.starts_with("selector.") || owner.id.ends_with(".marks");
+            assert_eq!(allocated(gpu)?, planned_on(planned, gpu, gone) + LOADED_PROGRAMS, "{what}, GPU {gpu}");
+        }
+
+        // Two cards keep the routes of every unit in flight, layer and card.
+        let all = everything(&runtime)?;
+        let checks = all.iter().filter(|owner| owner.id.contains(".check.")).collect::<Vec<_>>();
+        let shape = &planned.launch.shape;
+        assert_eq!(checks.len(), if gpus == 2 { 2 * shape.waves * 68 } else { 0 }, "{what}");
+        assert!(checks.iter().all(|owner| owner.card.is_none() && owner.bytes == (shape.most_rows() * 8 * 8) as u64), "{what}");
+
+        // Each owner that is missing or a byte short is named. The launch of the first real start is enough for that.
+        compare(&runtime, all.clone()).with_context(|| what.clone())?;
+        if flags != FIRST { return Ok(()); }
+        let short = all.iter().cloned().map(|owner| Owner { bytes: owner.bytes - 1, ..owner }).collect();
+        for (how, owners) in [("missing", Vec::new()), ("short", short)] {
+            let error = format!("{:#}", compare(&runtime, owners).unwrap_err());
+            for owner in &all { assert!(error.contains(&format!("{:?}", owner.id)), "{what}: nobody notices that {} is {how}", owner.id); }
+        }
+        Ok(())
+    })
+}
+
+// The server's way: its scheduler has opened the prefix cache and made the token selector before the launch is checked.
+// The plan is that of weights from the mount, which counts other memory while loading.
+launches! { server:
+    the_server_on_two_cards_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072"]
+    the_server_without_a_prefix_cache_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
+    the_server_on_one_card_holds_what_its_plan_says 1 ["--max-sequences", "4", "--max-context-tokens", "131072"]
+}
+
+fn server(gpus: usize, flags: &[&str]) -> Result<()> {
+    let what = format!("{gpus} GPUs, {flags:?}");
+    started(mounted()?, gpus, flags, |args, runtime, allocated| {
+        let (planned, backend) = (runtime.planned, &runtime.backend);
+        assert!(planned.transfer.is_none(), "{what}: pushed");
+        let (_family, _cache) = backend.prefix_cache(&planned.prefix(&args.prefix), args.max_sequences)?;
+        let geometry = backend.geometry();
+        let mut selector = TokenSelector::new(backend.library(), args.token_io.token_select, geometry.vocab_size, geometry.decode_rows)?;
+        backend.selector_ready(&mut selector)?;
+        backend.require_live()?;
+        runtime.check_ready().with_context(|| what.clone())?;
+        for gpu in 0..gpus { assert_eq!(allocated(gpu)?, planned_on(planned, gpu, |_| false) + LOADED_PROGRAMS, "{what}, GPU {gpu}"); }
+        Ok(())
+    })
 }
 
 /// Every name in the plan at the time of the comparison is an owner that the start reports, or one that is checked
 /// elsewhere. A buffer in main memory that nobody reports would be neither.
 #[test]
 fn the_plan_names_nothing_that_nobody_reports() -> Result<()> {
-    let build = Build::new()?;
-    started(&build, 2, &["--max-sequences", "4", "--prefix-cache-entries", "0"], |args, runtime, _| {
+    started(mounted()?, 2, &["--max-sequences", "4", "--prefix-cache-entries", "0"], |args, runtime, _| {
         runtime.check_ready_alone(&args.prefix)?;
         let reported = everything(&runtime)?.into_iter().map(|owner| owner.id).collect::<BTreeSet<_>>();
         let facts = &runtime.planned.admitted.solved.facts;
