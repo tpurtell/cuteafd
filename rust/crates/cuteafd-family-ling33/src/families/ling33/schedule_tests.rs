@@ -855,7 +855,7 @@ fn a_client_that_leaves_inside_an_image_leaves_no_snapshot() -> Result<()> {
     assert_eq!(image.tokens, 320);
     // The opening marker is row 128, the image is rows 129 to 448, and the units end at rows 256 and 512.
     let (inside, behind, rows) = (format!("{}[:]{}", text(128, 1), text(300, 2)), format!("{}[:]{}", text(128, 5), text(300, 6)), 128 + 2 + 320 + 300);
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, _) = serve_media(plan, 8, tower(0), |client| {
         let leave = |prompt: &str, at: usize| {
             let (mut request, events) = native_request(prompt, 4);

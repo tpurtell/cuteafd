@@ -236,7 +236,8 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
         let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
         let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
         let arenas = planned.iter().zip(&devices).map(|(p, &dev)| DeviceWeightArena::new(dev, p.arena.clone(), TEST_ARENA)).collect::<Result<Vec<_>>>()?;
-        let dense = planned.iter().map(|p| dense_card(&manifest, p, DECODE.max(PREFILL_ROWS), DECODE)).collect::<Result<Vec<_>>>()?;
+        let precision = DensePrecision { prefill: Policy::Exact, decode: Policy::Exact };
+        let dense = planned.iter().zip(&shapes).map(|(p, shape)| dense_card(&manifest, p, shape, precision)).collect::<Result<Vec<_>>>()?;
         let step_programs_meta = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
         let mut parts = Vec::new();
         for (gpu, st) in states.into_iter().enumerate() {
@@ -245,7 +246,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
             parts.push(Part { device: devices[gpu], weights, card: &dense[gpu], step: shapes[gpu].layout(&cfg)?,
                 cache: CacheLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, LARGE_PAGES, SLOTS)?, states: st });
         }
-        let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs_meta,
+        let plan = Plan { precision, programs: &step_programs_meta,
             kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: PREFILL_ROWS, logit_rows: DECODE, context: LARGE_CONTEXT };
         let engine = Engine::new(&programs, cfg.clone(), parts, plan, &[])?;
 
