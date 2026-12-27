@@ -3335,6 +3335,10 @@ and refuses one for a kind of cache the family does not store.
 Qwen4 MoE FITQ 2.0 uses one prefill wave of up to 4,096 rows when all
 expert layers run on RTX, including launches with a Spark dedicated to a
 sidecar. With remote expert layers the default is three waves of 2,752 rows.
+For a bundled FITQ 2.0 vision tower, `VISION=auto` tries Spark expert workers
+first, then RTX, then text only. `VISION=spark` requires the requested
+`VISION_REPLICAS` to fit on distinct expert workers. `VISION=spark:N` also
+pins the first copy to worker N. A sidecar-only Spark cannot host the tower.
 
 Qwen4 MoE admits every supported shape through the shared planner, like the
 other families: each RTX's live pre-weight sample is charged once as a named

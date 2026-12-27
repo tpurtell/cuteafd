@@ -31,7 +31,8 @@ use crate::{
             QWEN4_ENGRAM_DECODE_LANES,
         },
         encoder::{
-            qwen_vision_scratch_bytes, qwen_vision_weight_bytes, rtx_planned_vision, QWEN4_MOE_VISION_OUTPUT_WIDTH,
+            qwen_vision_scratch_bytes, qwen_vision_weight_bytes, rtx_planned_vision, spark_vision_owners,
+            validate_tower_home, QWEN4_MOE_VISION_OUTPUT_WIDTH,
         },
         moe_plan::{
             draft_head_rows, is_public_rht128_i4mr, qwen4_moe_bms_rank_owners,
@@ -97,7 +98,7 @@ use cuteafd_loader_placement::{
     },
 };
 use cuteafd_loader_plan::plan::{
-    encoder::{candidates, EncoderGpuBudget, EncoderHardware, EncoderKind, EncoderPlacement, EncoderRequest},
+    encoder::{candidates, EncoderGpuBudget, EncoderHardware, EncoderKind, EncoderPlacement, EncoderRequest, EncoderSparkBudget},
     family::{ExpertContract, Hint, RuntimeStatus},
     fitq2::{ExecutableDeployment, ExecutablePlan, Fitq2PlanContext},
     layout::{planner_host_memory, HostMemorySample, LayoutOptions},
@@ -2393,9 +2394,9 @@ fn has_tower(view: &CheckpointView, hidden: usize) -> Result<bool> {
     Ok(true)
 }
 
-/// The cards the tower may take, the preferred one first, and the text-only placement where the launch may do without it.
+/// The expert workers and cards the tower may take, the preferred one first, and the text-only placement where the launch may do without it.
 /// An error names why a requested tower cannot run.
-pub fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, rtx_bytes: &[u64])
+pub fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, layout: &LayoutOptions, table: &Qwen4Fitq2MemoryTable)
     -> Result<(Vec<EncoderPlacement>, Option<EncoderPlacement>)> {
     let off = |reason: String| (Vec::new(), Some(EncoderPlacement {
         kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: Vec::new(), reason, shortfall: 0,
@@ -2409,34 +2410,49 @@ pub fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, rtx_by
         Err(error) if mode == MediaMode::Auto => return Ok(off(format!("{error:#}"))),
         tower => tower?,
     }
-    ensure!(!matches!(mode, MediaMode::Spark(_)), "the FITQ 2.0 start runs the vision tower on an RTX, not on a Spark");
+    let workers = &table.spark_ranks;
+    if let MediaMode::Spark(primary) = mode {
+        ensure!(!workers.is_empty(), "vision requires a Spark holding experts, but this launch has none");
+        ensure!(primary.is_none_or(|rank| rank < workers.len()) && layout.vision_replicas <= workers.len(),
+            "the launch has {} Spark expert workers for {} requested replicas", workers.len(), layout.vision_replicas);
+    }
     let homes = candidates(&EncoderRequest {
         mode,
         weights: qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH),
         scratch: qwen_vision_scratch_bytes(QWEN_MAX_IMAGE_TOKENS as u64, QWEN4_MOE_VISION_OUTPUT_WIDTH),
-        copies: 1,
+        copies: layout.vision_replicas,
     }, &EncoderHardware {
         v41: false,
-        // The solve prices each card, so no card is ruled out here.
-        gpus: rtx_bytes.iter().map(|_| EncoderGpuBudget { free_bytes: u64::MAX, kv_target_bytes: 0 }).collect(),
-        sparks: Vec::new(),
+        // The solve prices each card and worker, including its transient load peak.
+        gpus: layout.rtx_bytes.iter().map(|_| EncoderGpuBudget { free_bytes: u64::MAX, kv_target_bytes: 0 }).collect(),
+        sparks: workers.iter().enumerate().map(|(rank, worker)| EncoderSparkBudget {
+            rank, host: format!("spark{rank}"), idle: false,
+            expert_bytes: worker.weight_arena.bytes() as u64,
+            // A zero layout capacity defers to the launch budget at solve time.
+            free_bytes: match layout.spark_capacity(rank) { 0 => u64::MAX, bytes => bytes },
+        }).collect(),
     });
-    ensure!(!homes.is_empty(), "the launch has {} RTX", rtx_bytes.len());
+    ensure!(!homes.is_empty(), "the launch has {} RTX and {} Spark workers with no eligible tower placement",
+        layout.rtx_bytes.len(), workers.len());
     let text = (mode == MediaMode::Auto).then(|| off(String::new()).1).flatten();
     Ok((homes, text))
 }
 
 type SolvedMemory = (MemoryLayout, bool, Vec<Hint>);
 
-/// Solve the launch with the tower on each card it may take and keep the one that fits with the largest pool, then with
-/// the most free memory. Without one, `auto` serves text only and an explicit request is refused.
+/// Prefer the first fitting set of Spark workers. Otherwise choose the RTX with the
+/// largest pool, then the most free memory. Only auto may fall back to text.
 pub fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>, mode: MediaMode,
     solve: impl Fn(&EncoderPlacement) -> Result<SolvedMemory>) -> Result<(EncoderPlacement, SolvedMemory)> {
     let mut best: Option<(Option<(u64, i64)>, EncoderPlacement, SolvedMemory)> = None;
     for home in homes {
         let solved = solve(&home)?;
-        let EncoderKind::Rtx { gpu } = home.kind else { bail!("vision tower home {:?} is not an RTX", home.kind) };
-        let room = solved.1.then(|| (solved.0.pool_tokens, solved.0.devices[gpu].free_bytes()));
+        let room = match home.kind {
+            EncoderKind::Spark { .. } if solved.1 => return Ok((home, solved)),
+            EncoderKind::Spark { .. } => None,
+            EncoderKind::Rtx { gpu } => solved.1.then(|| (solved.0.pool_tokens, solved.0.devices[gpu].free_bytes())),
+            _ => bail!("invalid vision tower candidate {:?}", home.kind),
+        };
         if best.as_ref().is_none_or(|(kept, ..)| room > *kept) {
             best = Some((room, home, solved));
         }
@@ -2456,7 +2472,11 @@ pub fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>,
         (Some((None, home, mut solved)), None) => {
             solved.2 = vec![Hint {
                 what: format!("VISION={mode}: {}", missing(&home, &solved.2)),
-                how: "Set VISION=off, or free RTX memory: a smaller pool or context, or routed experts on Sparks.".into(),
+                how: if matches!(mode, MediaMode::Spark(_)) {
+                    "Set VISION=auto or off, reduce VISION_REPLICAS or free memory on the selected Spark workers.".into()
+                } else {
+                    "Set VISION=off, or free RTX memory: a smaller pool or context, or routed experts on Sparks.".into()
+                },
             }];
             Ok((home, solved))
         }
@@ -2712,15 +2732,6 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         );
     }
 
-    let vision = ctx.options.vision;
-    let (homes, text_only) = match tower_homes(ctx.view, catalog.geometry.hidden, vision, &layout.rtx_bytes) {
-        Ok(homes) => homes,
-        Err(error) => return refusal_plan(
-            format!("VISION={vision}: {error:#}"),
-            "Set VISION=auto or off, or name an RTX of this launch with VISION=rtx:N.".into(),
-        ),
-    };
-
     // Optional external DFlash2 drafter descriptor & shared `MoeDrafter` owner sizing.
     let sequences = usize::try_from(layout.resolved_state_slots(catalog.geometry.family_id()))?;
     let (parsed_drafter, external_drafter) = match layout.qwen4_moe_drafter_snapshot.as_deref() {
@@ -2834,6 +2845,15 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         bank.tile_order,
     )?;
     staging.verify_memory_table_parity(&catalog, &table)?;
+
+    let vision = ctx.options.vision;
+    let (homes, text_only) = match tower_homes(ctx.view, catalog.geometry.hidden, vision, layout, &table) {
+        Ok(homes) => homes,
+        Err(error) => return refusal_plan(
+            format!("VISION={vision}: {error:#}"),
+            "Set VISION=auto or off, or select an active RTX or Spark expert worker.".into(),
+        ),
+    };
 
     let mut resolved_layout = layout.clone();
     resolved_layout.host_memory = Some(planner_host_memory(
@@ -2963,7 +2983,7 @@ impl Fitq2LiveRtxSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fitq2LiveSparkSample {
     /// Live allocatable free memory sampled after worker startup / CUDA context bind,
-    /// before expert weights load (`free_bytes <= total_bytes`).
+    /// before expert weights load, reconciled to before the vision tower (`free_bytes <= total_bytes`).
     pub free_bytes: u64,
     /// Physical memory reported by this Spark rank.
     pub total_bytes: u64,
@@ -3225,8 +3245,9 @@ pub fn solve_fitq2_memory_layout_with_draft(
     let cfg = &catalog.geometry;
     let rtx = topology.rtx_ranks;
     let tower = encoder.filter(|encoder| encoder.vision_on());
-    ensure!(tower.is_none_or(|tower| matches!(tower.kind, EncoderKind::Rtx { gpu } if gpu < rtx)),
-        "FITQ 2.0 vision tower home {:?} is not one of {rtx} RTX", tower.map(|tower| &tower.kind));
+    if let Some(tower) = tower {
+        validate_tower_home(tower, rtx, table.spark_ranks.len())?;
+    }
     let sparks = topology.spark_ranks;
     let remote = topology.has_spark_layers();
     let split_cut = (rtx == 2).then_some(cfg.layers / 2);
@@ -4428,6 +4449,17 @@ pub fn solve_fitq2_memory_layout_with_draft(
             None => physical,
         };
         let mut items = spark_mem.memory_items();
+        // The worker loads its tower before the experts. The live baseline is
+        // reconciled to before media, so price it once at every peak.
+        let vision_bytes = if let Some(tower) = tower.filter(|tower| tower.spark_ranks().contains(&rank)) {
+            let (buffers, blas) = spark_vision_owners(tower, rank)?;
+            let start = items.len();
+            items.extend(buffers.into_iter().map(|buffer|
+                MemoryItem::new(buffer.category, buffer.group, "vision", buffer.bytes, Basis::Exact)));
+            items.extend(blas.into_iter().map(|owner|
+                MemoryItem::new(Category::Runtime, owner.source, "vision", owner.bytes, Basis::Calibrated)));
+            items[start..].iter().map(|item| item.bytes).sum::<u64>()
+        } else { 0 };
         let live_spark_sample = live.spark.map(|samples| samples[rank]);
         let resident_baseline_bytes = if let Some(sample) = live_spark_sample {
             ensure!(
@@ -4475,6 +4507,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             .checked_add(spark_mem.driver_page_table_bytes)
             .and_then(|v| v.checked_add(spark_mem.load_staging_bytes))
             .and_then(|v| v.checked_add(resident_baseline_bytes))
+            .and_then(|v| v.checked_add(vision_bytes))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark load peak overflow")?;
         let spark_staging_transient = staging
@@ -4486,6 +4519,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
             .checked_add(spark_mem.driver_page_table_bytes)
             .and_then(|v| v.checked_add(spark_staging_transient))
             .and_then(|v| v.checked_add(resident_baseline_bytes))
+            .and_then(|v| v.checked_add(vision_bytes))
             .and_then(|v| v.checked_add(spark_reserve))
             .context("FITQ 2.0 Spark staging peak overflow")?;
         let peak_need = serving_total.max(load_peak_total).max(staging_peak_total);
@@ -9599,6 +9633,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn fitq2_plan_spark_tower_prices_selected_workers_and_falls_back_only_for_auto() -> Result<()> {
+        use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
+        let (dir, bank) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) })?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let plan = |vision, copies, caps: [u64; 2], local| -> Result<PlanReport> {
+            let mut layout = make_layout_options(vec![96 << 30], 0, Some(manifest.clone()));
+            layout.spark_rank_bytes = caps.to_vec();
+            layout.vision_replicas = copies;
+            if local { layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::All); }
+            Ok(input.plan_spark_count(&PlanOptions {
+                vision, layout: Some(layout), inventory_host_memory: Some((256 << 30, 128 << 30)), ..Default::default()
+            }, 2, Some(2))?)
+        };
+        let caps = [128 << 30; 2];
+        let off = plan(MediaMode::Off, 1, caps, false)?;
+        let text = off.memory_layout.as_ref().unwrap();
+        let owners = [893_960_264u64, 438_340_864, 67_508_224, 158_674_944];
+        let pin = |rank| MediaMode::Spark(Some(rank));
+        for (vision, copies, ranks) in [(MediaMode::Auto, 1, vec![0]), (MediaMode::Spark(None), 1, vec![0]),
+            (pin(1), 1, vec![1]), (pin(1), 2, vec![1, 0])] {
+            let report = plan(vision, copies, caps, false)?;
+            assert!(report.fits && report.executable(), "{vision}: {:?}", report.hints);
+            let options = DeploymentOptions { rtx_gpus: 1, speculator: "off".into(), ..Default::default() };
+            let deploy = DeploymentSpec::from_report(&report, &options)?;
+            assert_eq!(deploy.encoder.unwrap().spark_ranks(), ranks);
+            assert_eq!(deploy.spark_roles.len(), 2);
+            for role in deploy.spark_roles {
+                assert!(role.experts && role.encoder.is_some() == ranks.contains(&role.rank));
+            }
+            let memory = report.memory_layout.as_ref().unwrap();
+            assert_eq!(memory.pool_tokens, text.pool_tokens);
+            for (index, device) in memory.devices.iter().enumerate() {
+                let selected = index > 0 && ranks.contains(&(index - 1));
+                let charged = device.items.iter().filter(|item| item.format == "vision").map(|item| item.bytes).collect::<Vec<_>>();
+                assert_eq!(charged, if selected { &owners[..] } else { &[] });
+                assert_eq!(device.used_bytes(), text.devices[index].used_bytes() + charged.iter().sum::<u64>());
+            }
+        }
+        let exact = text.devices[1].used_bytes() + owners.iter().sum::<u64>();
+        let boundary = plan(pin(0), 1, [exact; 2], false)?;
+        assert!(boundary.fits, "{:?}", boundary.hints);
+        let tight = exact - 1;
+        let auto = plan(MediaMode::Auto, 1, [tight; 2], false)?;
+        assert!(auto.fits && auto.encoder.unwrap().kind == EncoderKind::Rtx { gpu: 0 }, "{:?}", auto.hints);
+        let auto = plan(MediaMode::Auto, 1, [tight, caps[1]], false)?;
+        assert!(auto.fits && auto.encoder.unwrap().spark_ranks() == [1], "{:?}", auto.hints);
+        for (vision, copies, local) in [(pin(0), 1, false), (pin(2), 1, false), (pin(1), 2, false),
+            (MediaMode::Spark(None), 3, false), (pin(0), 1, true)] {
+            let refused = plan(vision, copies, [tight, caps[1]], local)?;
+            assert!(!refused.fits && refused.hints.iter().any(|hint| hint.what.contains(&format!("VISION={vision}"))),
+                "{vision}: {:?}", refused.hints);
+        }
+        Ok(())
+    }
+
     /// `VISION` over a package without a tower, with one missing a tensor and with a whole one, on cards with and
     /// without room for it: where the plan puts the tower, what it charges, and what it says otherwise.
     #[test]
@@ -9663,7 +9756,7 @@ mod tests {
             "{}", hints(&refused));
 
         for (vision, expected) in [(rtx(1), "VISION=rtx:1: the launch has 1 RTX"),
-            (MediaMode::Spark(None), "VISION=spark: the FITQ 2.0 start runs the vision tower on an RTX")] {
+            (MediaMode::Spark(None), "VISION=spark: vision requires a Spark holding experts")] {
             let report = plan(&whole, vision, &[card], None)?;
             assert!(!report.fits && !report.placement_supported && hints(&report).contains(expected), "{}", hints(&report));
         }
