@@ -2717,18 +2717,43 @@ def test_private_mul1_a8_exports_match_the_packager(monkeypatch, tmp_path):
                 for suffix in ("", "-qualify-int8")}
 
 
-def test_glm54_jobs_are_opt_in_and_name_the_programs_its_placement_exports():
+@pytest.mark.parametrize("family, experts", [("glm54", {"glm54": "glm"}),
+                                             ("ling33", {name: name for name in ("ling33_unclamped", "ling33_clamp10")})])
+def test_slot_family_jobs_are_opt_in_and_name_the_programs_its_placement_exports(family, experts):
     opt_in = {name: args for name, _, args in compare_sm.opt_in_jobs("all")}
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]
     value = lambda args, flag: args[args.index(flag) + 1]
-    slots = {value(args, "--bits") for name, _, args in jobs if name.startswith("exl3/exl3-glm-kfq")}
-    assert {value(opt_in[f"exl3-glm54-{name}"], "--bits") for name in ("M", "X")} == slots and len(slots) == 2
+    for label, geometry in experts.items():
+        placed = [args for name, _, args in jobs if name.startswith(f"exl3/exl3-{geometry}-kfq")]
+        assert len(placed) == 2 and all(opt_in[f"exl3-{label}-{name}"] in placed for name in ("M", "X"))
+        assert opt_in[f"exl3-{label}-M"] != opt_in[f"exl3-{label}-X"]
+        for name in ("M", "X"):
+            spark = opt_in[f"exl3-{label}-{name}-spark"]
+            assert value(spark, "--role") == "spark" and value(spark, "--bits") == value(opt_in[f"exl3-{label}-{name}"], "--bits")
     programs = next(args for name, _, args in jobs if name == "programs")
-    assert set(value(opt_in["glm54"], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
-    dense = opt_in["glm54-dense-trellis"]
-    assert value(dense, "--fitq-a8-decode-families") == "glm54"
-    assert "glm54" in value(programs, "--fitq-a8-decode-families").split(",")
-    assert not any("glm54" in name for name, _, _ in compare_sm.jobs("all"))
+    assert set(value(opt_in[family], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
+    assert value(opt_in[family], "--live-rows") == family
+    dense = opt_in[f"{family}-dense-trellis"]
+    assert value(dense, "--dense-trellis-families") == value(dense, "--fitq-a8-decode-families") == family
+    assert family in value(programs, "--dense-trellis-families").split(",")
+    assert family in value(programs, "--fitq-a8-decode-families").split(",")
+    default = {name for name, _, _ in compare_sm.jobs("all")}
+    assert not default & {family, f"{family}-dense-trellis", *(f"exl3-{label}-{name}" for label in experts for name in ("M", "X"))}
+
+
+@pytest.mark.parametrize("role, arch", [("coordinator", (12, 0)), ("spark", (12, 1))])
+@pytest.mark.parametrize("slot_class", ["M", "X"])
+@pytest.mark.parametrize("label", ["glm54", "ling33_unclamped", "ling33_clamp10"])
+def test_slot_family_expert_jobs_match_the_package_build(monkeypatch, tmp_path, label, slot_class, role, arch):
+    opt_in = {name: args for name, _, args in compare_sm.opt_in_jobs("all")}
+    extra = opt_in[f"exl3-{label}-{slot_class}" + ("-spark" if role == "spark" else "")]
+    package = _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
+    paths = {json.loads(construction)[-1]["path"] for _, construction in recorded}
+    # GLM-5.4 runs in INT8 only. Ling-3.3 also has 16-bit programs.
+    assert paths == {"a8_decode", "a8_prefill"} | (set() if label == "glm54" else {"a16_decode", "a16_prefill"})
+    if role == "coordinator":
+        assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
 
 
 def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):
