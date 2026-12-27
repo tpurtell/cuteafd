@@ -705,15 +705,24 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
         let (args, planned) = (&deployment.args, &deployment.planned);
         let reserves = &planned.inputs.graph_reserve;
         ensure!(reserves.len() == 2 && reserves.iter().all(|reserve| (reserve.bytes > 0) == graphs), "graphs {graphs}: {reserves:?}");
-        on_fixture(&deployment, true, |fixture, library, mut engine, host| {
+        on_fixture(&deployment, true, |fixture, library, engine, host| {
             fixture.trace_program_launches(library)?;
             fixture.configure_capture_nodes(library, 3)?;
-            if args.decode_graphs { engine.record_graphs(reserves, None)?; }
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
             let counted = counter_buffer(&host)?;
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
-            let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            let mut backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            if args.decode_graphs {
+                // A first step runs without graphs before any is made: no program's first launch falls into their measured growth.
+                // Only recorded launches are events.
+                fixture.record_program_launches(library)?;
+                let before = fixture.events()?.len();
+                backend.record_graphs(reserves, None)?;
+                let events = fixture.events()?;
+                ensure!(events[before..].split('[').next().is_some_and(|first| first.contains('k')) && fixture.graph_launches(library)?.is_empty(),
+                    "no step ran before the graphs were made, or one ran them");
+            }
             let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
             ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
             let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
