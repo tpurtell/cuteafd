@@ -358,15 +358,10 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
             && meta["top_k"].as_u64() == Some(geometry.topk as u64)
             && meta["output_dtype"].as_str() == Some("fp32"),
             "EXL3 shard package geometry/output differs from selected experts");
-        let activation = match geometry.activation() {
-            cuteafd_core::FfnActivation::SiluBf16Product { .. } => "silu",
-            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
-            cuteafd_core::FfnActivation::Situ { .. } => "situ",
-            cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
-            cuteafd_core::FfnActivation::Relu2 => "relu2",
-            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-            cuteafd_core::FfnActivation::SiluFp32Once => anyhow::bail!("per-layer EXL3 activation bank is not yet installed"),
-        };
+        let activation = geometry.activation();
+        ensure!(!matches!(activation, cuteafd_core::FfnActivation::SiluFp32Once),
+            "per-layer EXL3 activation bank is not yet installed");
+        let activation = activation.exl3_manifest_name();
         // The exporter omits the activation key only for its ordinary SiLU default.
         let exported_activation = match meta.get("activation") {
             None => Some("silu"),
@@ -1480,6 +1475,7 @@ mod tests {
         let directory = temp.path().join("m1");
         std::fs::create_dir(&directory)?;
         for (geometry, activation) in [(ExpertGeometry::GLM5, "silu"),
+            (ExpertGeometry::LING33_UNCLAMPED, "silu"),
             (ExpertGeometry::KIMI_K3, "situ"), (ExpertGeometry::STEP5, "silu_post_clamp")] {
             for intermediate in [geometry.intermediate, geometry.intermediate / 2] {
                 let mut meta = serde_json::json!({"capacity":1,"hidden":geometry.hidden,
@@ -1490,6 +1486,12 @@ mod tests {
                     validate_shard_package(temp.path(), 1, Exl3RowPolicy::for_geometry(geometry),
                         RtxSelectionPolicy::FirstCapacity, geometry, u64::from(intermediate), Exl3Prefill::A16)
                 };
+                if geometry == ExpertGeometry::LING33_UNCLAMPED {
+                    // Even an explicit SiLU name cannot select a per-layer bank here.
+                    meta["activation"] = activation.into();
+                    assert!(validate(&meta).unwrap_err().to_string().contains("per-layer EXL3"));
+                    continue;
+                }
                 assert_eq!(validate(&meta).is_ok(), activation == "silu");
                 meta["activation"] = activation.into();
                 validate(&meta)?;
