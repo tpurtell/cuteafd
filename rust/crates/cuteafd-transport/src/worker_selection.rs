@@ -1649,7 +1649,7 @@ fn start_model_admission_reopening(peers: &[SocketAddr], selection: &WorkerSelec
         if let Some(previous) = peer_selection_digest(peer)? { ensure!(previous == digest, "worker peer already sealed to another placement"); }
     }
     let cancel = AdmissionCancel::default();
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout).context("invalid coordinator admission timeout")?;
     // No request goes out before every rank has a fresh connection: a request can't be taken back.
     let fresh = |link: &Option<(TcpStream, Instant)>| link.as_ref().is_some_and(|(_, since)| since.elapsed() <= reopen_after);
     let mut links: Vec<_> = peers.iter().map(|_| None).collect();

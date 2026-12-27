@@ -3,7 +3,7 @@
 on raptor's RTX GPUs, optionally against real expert workers on Sparks, or a native
 test or command on one Spark's GB10 GPU (SM121, --sm121-host).
 
-  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|glm54|mimo|qwen4|qwen35|step5|kimi|muse|muse_glimmer|minimax|ergo|ling3|lfm3|nemochonk \\
+  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|glm54|mimo|qwen4|qwen35|step5|kimi|muse|muse_glimmer|minimax|ergo|ling3|ling33|lfm3|nemochonk \\
       --model HF_ID_OR_SNAPSHOT_DIR --arm A=WIP_INSTANCE:SLOT [--arm B=...] \\
       [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1] [--repeats N] \\
       [--timeout SECONDS] [--preflight CMD] [--compare-logits A:B] \\
@@ -137,6 +137,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -164,7 +165,7 @@ SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 
                'kimi': 'kimi-golden',
                'minimax': 'minimax-golden', 'inkling2': 'inkling2-golden',
                'inkling2_mini': 'inkling2-mini-golden', 'hy4f': 'hy4f-golden', 'hy4': 'hy4-golden',
-               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'lfm3': 'lfm3-golden',
+               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'ling33': 'ling33-golden', 'lfm3': 'lfm3-golden',
                'nemochonk': 'nemochonk-golden'}
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 ROW_FILE = re.compile(r'row-[0-9]+\.safetensors\Z')
@@ -174,9 +175,15 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 KEY_LINE = re.compile(r'(?i)(admission|context-only|nll sanity|prefill logits|decode logits|logits digest|top-1|agreement|mean nll|mean kl|'
                       r'resume at|resume check|vs one straight|byte-identical|rows:|verify|layer +[0-9]+: cosine|'
                       r'test result|^test |^running [0-9]+ test|'
-                      r'\berror\b|panicked|failed|refus|out of memory|golden-run:)')
+                      r'\berror\b|panicked|failed|refus|out of memory|systemd-oomd|SIGKILL|exit 137|golden-run:)')
 TEST_RESULT = re.compile(r'test result: (\w+)\. (\d+) passed; (\d+) failed')
 GPU_CHECK_EXIT = 86
+SIGKILL_EXIT = 137
+OOMD_JOURNAL_TIMEOUT_S = 5.0
+OOMD_REMOTE_JOURNAL_TIMEOUT_S = 10.0
+OOMD_MAX_LINES = 8
+OOMD_MAX_LINE_LEN = 500
+CID_HEX = re.compile(r'[0-9a-f]{64}\Z')
 # Golden flags that write files: only the arm's {out} directory is writable.
 # Diagnostic options the daemons declare with `#[arg(long, hide = true)]`: Clap's
 # --help omits them, so the help-derived schema adds them here. Booleans take no
@@ -955,7 +962,7 @@ def sm121_mounts(state, record):
     return mounts
 
 
-def sm121_docker_command(state, name, arm, record, remote_out, golden):
+def sm121_docker_command(state, name, arm, record, remote_out, golden, *, cidfile=None):
     """The raw-mode container on the Spark: the slot's sealed aarch64 artifacts and
     source tree, read-only, in its sealed dev image, one GPU, capped memory."""
     root = Path(record['root'])
@@ -980,11 +987,13 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden):
         test = record['native_test']['path']
         mounts.append((test, f'{TEST_DIR}/{Path(test).name}'))
     # The Spark's serving identity (release_serving_docker_args: uid, groups, --init, caches).
-    cmd = ['docker', 'run', '--rm', '--name', container_name(state['task'], name),
-           '--label', f"{WORKER_LABEL}={state['task']}/{name}", *record['serving_args'],
-           '--device', 'nvidia.com/gpu=all', '--ipc', 'host', '--ulimit', 'memlock=-1:-1',
-           '--security-opt', f"seccomp={record['seccomp']}",
-           '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory'], *timed_container(state)]
+    cmd = ['docker', 'run', '--rm', '--name', container_name(state['task'], name)]
+    if cidfile:
+        cmd += ['--cidfile', str(cidfile)]
+    cmd += ['--label', f"{WORKER_LABEL}={state['task']}/{name}", *record['serving_args'],
+            '--device', 'nvidia.com/gpu=all', '--ipc', 'host', '--ulimit', 'memlock=-1:-1',
+            '--security-opt', f"seccomp={record['seccomp']}",
+            '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory'], *timed_container(state)]
     for source, target in mounts:
         cmd += ['-v', f'{source}:{target}:ro']
     cmd += ['-v', f'{remote_out}:{OUT}', '-w', SOURCE]
@@ -1142,8 +1151,9 @@ def run_arm_sm121(state, name, repeat, arms):
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
     remote_out = f"{record['scratch']}/{name}/r{repeat}"
+    remote_cidfile = f"{remote_out}.cid"
     golden = run_args(state, arm)
-    cmd, env = sm121_docker_command(state, name, arm, record, remote_out, golden)
+    cmd, env = sm121_docker_command(state, name, arm, record, remote_out, golden, cidfile=remote_cidfile)
     container = container_name(state['task'], name)
     native = record['native_test'] or {}
     rec = dict(arm=name, repeat=repeat, argv=cmd, golden=golden, container=container, mode=state['mode'],
@@ -1168,7 +1178,8 @@ def run_arm_sm121(state, name, repeat, arms):
     with open(out_dir / 'log', 'w') as log:
         try:
             # Fresh, ours: Docker would create a missing bind source as root.
-            ssh(host, shlex.join(['bash', '-c', 'rm -rf -- "$1" && mkdir -p -- "$1"', 'mk', remote_out]), timeout=120)
+            ssh(host, shlex.join(['bash', '-c', 'rm -rf -- "$1" "$2" && mkdir -p -- "$1"', 'mk',
+                                  remote_out, remote_cidfile]), timeout=120)
             proc = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, shlex.join(cmd)],
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             code = proc.wait(timeout=state['timeout'])
@@ -1194,7 +1205,23 @@ def run_arm_sm121(state, name, repeat, arms):
     elif code == 0 and problem is None and state['mode'] == 'native-test':
         problem = test_verdict(out_dir / 'log')
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
-    rec.update(started=started, seconds=round(time.time() - started, 1), exit=exit_code, problem=problem)
+    finished = time.time()
+    container_id = None
+    oomd_result = None
+    if exit_code != 0 and not timed_out:
+        container_id, oomd_result = query_remote_oomd_kills(host, started, finished, cidfile=remote_cidfile)
+        oom_note = append_oom_diagnostic(
+            out_dir / 'log', exit_code, oomd_result, container_id=container_id, timed_out=False,
+        )
+        if oom_note:
+            problem = '; '.join(filter(None, [problem, oom_note]))
+    rec.update(started=started, seconds=round(finished - started, 1), exit=exit_code, problem=problem)
+    if container_id:
+        rec['container_id'] = container_id
+    if oomd_result is not None and oomd_result['matched']:
+        rec['oomd_kills'] = oomd_result['matched']
+    elif exit_code == SIGKILL_EXIT and not timed_out and oomd_result is None:
+        rec['oomd_check'] = 'unavailable'
     (out_dir / 'exit').write_text(f"{rec['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(rec, indent=2) + '\n')
     return rec
@@ -1224,7 +1251,12 @@ WORKER_TEARDOWN = ('n={name}; docker container inspect "$n" >/dev/null 2>&1 || e
 
 
 def start_worker(host, cmd):
-    ssh(host, shlex.join(cmd), timeout=180)
+    res = ssh(host, shlex.join(cmd), timeout=180)
+    for line in reversed((res.stdout or '').splitlines()):
+        cand = line.strip()
+        if CID_HEX.fullmatch(cand):
+            return cand
+    return None
 
 
 def worker_state(host, name):
@@ -1254,12 +1286,19 @@ def teardown_worker(host, name, label, log):
     return problem
 
 
-def start_workers(state, arm, records, out_dir):
-    """Start every rank, then wait for all to be ready; raises on exit or timeout."""
+def start_workers(state, arm, records, out_dir, *, worker_cids=None):
+    """Start every rank, then wait for all to be ready; raises on exit or timeout.
+
+    Populates worker_cids ({host: [64-hex cid, ...]}) as each rank starts so
+    post-failure diagnostics retain launched worker CIDs even if readiness fails.
+    """
+    cids_by_host = worker_cids if worker_cids is not None else {}
     hosts = state['sparks']['hosts']
     for rank, host in enumerate(hosts):
         print(f'golden-run: starting expert rank {rank} on {host}', flush=True)
-        start_worker(host, worker_command(state, arm, rank, records[host]))
+        cid = start_worker(host, worker_command(state, arm, rank, records[host]))
+        if cid:
+            cids_by_host.setdefault(host, []).append(cid)
     deadline = time.monotonic() + state['sparks']['ready_timeout']
     pending = dict(enumerate(hosts))
     while pending:
@@ -1276,6 +1315,7 @@ def start_workers(state, arm, records, out_dir):
             raise RuntimeError(f"expert ranks {sorted(pending)} not ready after {state['sparks']['ready_timeout']} s")
         time.sleep(state['sparks']['poll_s'])
     print(f"golden-run: {len(hosts)} expert ranks ready", flush=True)
+    return cids_by_host
 
 
 def stop_workers(state, arm, out_dir):
@@ -1792,17 +1832,19 @@ def coordinator_env(state, arm, slot, packages=None):
     return env
 
 
-def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
+def docker_command(state, name, arm, slot, out_dir, golden, packages=None, *, cidfile=None):
     gpus = state['gpus']
     mode = state['mode']
     mounts = coordinator_mounts(state, slot, packages=packages, fixtures_writable=bool(state.get('fixtures_writable')))
-    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name),
-           '--label', f"cuteafd.golden-run={state['task']}/{name}",
-           *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
-           '--ulimit', 'memlock=-1:-1',
-           # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
-           # tables gather through io_uring instead of the mmap fallback.
-           '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
+    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name)]
+    if cidfile:
+        cmd += ['--cidfile', str(cidfile)]
+    cmd += ['--label', f"cuteafd.golden-run={state['task']}/{name}",
+            *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
+            '--ulimit', 'memlock=-1:-1',
+            # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
+            # tables gather through io_uring instead of the mmap fallback.
+            '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
     if state.get('memory'):  # cap the coordinator container's host memory, swap equally
         cmd += ['--memory', str(state['memory']), '--memory-swap', str(state['memory'])]
     if state.get('sparks') or state.get('rdma'):
@@ -1954,8 +1996,11 @@ def run_arm(state, name, repeat, arms):
                 golden += ['--spark-memory-samples', json.dumps(samples, separators=(',', ':'))]
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
+    # Keep the cidfile outside out_dir (which is bind-mounted as /out inside the container).
+    cidfile = out_dir.parent / f'.{out_dir.name}.cid'
+    cidfile.unlink(missing_ok=True)
     packages, package_digests = spark_package_files(state, name, slot) if state.get('sparks') else (None, None)
-    cmd, env = docker_command(state, name, arm, slot, out_dir, golden, packages)
+    cmd, env = docker_command(state, name, arm, slot, out_dir, golden, packages, cidfile=cidfile)
     workers = [dict(host=host, rank=rank, container=worker_name(state['task'], name, rank),
                     argv=worker_command(state, name, rank, slot['sparks'][host]),
                     worker_budget_bytes=slot['sparks'][host]['worker_budget_bytes'],
@@ -1977,12 +2022,13 @@ def run_arm(state, name, repeat, arms):
         record['timing_memory'] = timed_memory(sparks['hosts'], [[budget] for budget in budgets], samples)
     print(f"golden-run: {name} r{repeat} -> {out_dir}", flush=True)
     started = time.time()
-    code, problem, proc, timed_out = None, None, None, False
+    code, problem, proc, timed_out, container_id = None, None, None, False, None
+    worker_cids = {}
     with open(out_dir / 'log', 'w') as log, PowerSampler(state['gpus']) as sampler:
         try:
             if workers:
                 started_workers = time.time()
-                start_workers(state, name, slot['sparks'], out_dir)
+                start_workers(state, name, slot['sparks'], out_dir, worker_cids=worker_cids)
                 record['workers_ready_s'] = round(time.time() - started_workers, 1)
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             code = proc.wait(timeout=state['timeout'])
@@ -1991,6 +2037,8 @@ def run_arm(state, name, repeat, arms):
         except (RuntimeError, subprocess.SubprocessError) as error:
             problem = f'expert workers: {error}'
         finally:
+            container_id = read_cidfile(cidfile)
+            cidfile.unlink(missing_ok=True)
             removal = remove_container(record['container'])
             if proc is not None and proc.poll() is None:
                 try:
@@ -2007,12 +2055,365 @@ def run_arm(state, name, repeat, arms):
         problem = test_verdict(out_dir / 'log')
     # A problem never leaves exit 0: timeouts are 124, other failures keep a nonzero code or become 1.
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
-    record.update(started=started, seconds=round(time.time() - started, 1), exit=exit_code, problem=problem,
+    finished = time.time()
+    oomd_result = None
+    if exit_code != 0 and not timed_out:
+        oomd_result = collect_arm_oomd_kills(
+            started, finished, container_id=container_id, worker_cids=worker_cids,
+        )
+        oom_note = append_oom_diagnostic(
+            out_dir / 'log', exit_code, oomd_result, container_id=container_id, timed_out=False,
+        )
+        if oom_note:
+            problem = '; '.join(filter(None, [problem, oom_note]))
+    record.update(started=started, seconds=round(finished - started, 1), exit=exit_code, problem=problem,
                   power_after=governor_summary(),
                   power_samples=sampler.summary())
+    if container_id:
+        record['container_id'] = container_id
+    if worker_cids:
+        record['worker_cids'] = worker_cids
+    if oomd_result is not None:
+        all_matched = list(dict.fromkeys([*oomd_result.get('matched', ()), *oomd_result.get('worker_matched', ())]))
+        if all_matched:
+            record['oomd_kills'] = all_matched
+        if oomd_result.get('unchecked_hosts'):
+            record['oomd_check'] = 'partial'
+            record['oomd_unchecked_hosts'] = oomd_result['unchecked_hosts']
+    elif exit_code == SIGKILL_EXIT and not timed_out:
+        record['oomd_check'] = 'unavailable'
     (out_dir / 'exit').write_text(f"{record['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(record, indent=2) + '\n')
     return record
+
+
+def read_cidfile(path):
+    """Read and validate a 64-hex Docker container ID from a --cidfile."""
+    try:
+        raw = Path(path).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return None
+    return raw if CID_HEX.fullmatch(raw) else None
+
+
+def is_local_host(host):
+    """True when host names this local coordinator host rather than a remote Spark."""
+    if not host:
+        return True
+    name = host.strip().lower()
+    if name in ('local', 'localhost', '127.0.0.1'):
+        return True
+    local = socket.gethostname().strip().lower()
+    fqdn = socket.getfqdn().strip().lower()
+    return name in {local, local.split('.', 1)[0], fqdn}
+
+
+def _killed_cgroup_path(line):
+    _, sep, after = line.partition('Killed ')
+    if not sep:
+        return None
+    parts = after.split(None, 1)
+    return parts[0] if parts else None
+
+
+def _is_container_cgroup_path(path):
+    return (
+        '/docker-' in path
+        or '/docker/' in path
+        or '/libpod-' in path
+        or '/cuteafd-containers.slice/' in path
+        or path.startswith(('docker-', 'docker/', 'libpod-'))
+    )
+
+
+def _cid_matches_cgroup_path(cid, path):
+    return f'docker-{cid}.scope' in path or f'/docker/{cid}' in path or path == f'docker/{cid}'
+
+
+def partition_oomd_kill_lines(output, container_id=None, *, container_ids=None, worker_container_ids=None,
+                              limit=OOMD_MAX_LINES):
+    """Split systemd-oomd kill lines into exact scope matches for this arm and unrelated host container kills.
+
+    Never falls back to an unrelated scope when container IDs are known, and never
+    causally attributes a kill when no matching container ID is present.
+    """
+    coord_cids = []
+    if container_id and CID_HEX.fullmatch(container_id):
+        coord_cids.append(container_id)
+    for cid in (container_ids or ()):
+        if cid and CID_HEX.fullmatch(cid) and cid not in coord_cids:
+            coord_cids.append(cid)
+    worker_cids = [
+        cid for cid in (worker_container_ids or ())
+        if cid and CID_HEX.fullmatch(cid) and cid not in coord_cids
+    ]
+
+    matched, worker_matched, other = [], [], []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        killed_path = _killed_cgroup_path(line)
+        if not killed_path:
+            continue
+        clipped = line[:OOMD_MAX_LINE_LEN]
+        if any(_cid_matches_cgroup_path(cid, killed_path) for cid in coord_cids):
+            matched.append(clipped)
+        elif any(_cid_matches_cgroup_path(cid, killed_path) for cid in worker_cids):
+            worker_matched.append(clipped)
+        elif _is_container_cgroup_path(killed_path):
+            other.append(clipped)
+    result = {'matched': matched[-limit:], 'other': other[-limit:]}
+    if worker_container_ids is not None or worker_matched:
+        result['worker_matched'] = worker_matched[-limit:]
+    return result
+
+
+def filter_oomd_kill_lines(output, container_id=None, *, container_ids=None, limit=OOMD_MAX_LINES):
+    """Return only exact docker-<cid>.scope matches for causal attribution."""
+    return partition_oomd_kill_lines(output, container_id=container_id, container_ids=container_ids,
+                                     limit=limit)['matched']
+
+
+def query_oomd_kills(since_epoch, until_epoch, *, container_id=None, container_ids=None,
+                     worker_container_ids=None, journalctl_bin='journalctl', timeout=OOMD_JOURNAL_TIMEOUT_S):
+    """Best-effort bounded query for systemd-oomd kills in [since-2s, until+5s].
+
+    Returns None if journalctl could not be run or exited non-zero, otherwise
+    {'matched': [...], 'other': [...], ...}.
+    """
+    since_ts = max(0, int(since_epoch) - 2)
+    until_ts = max(since_ts + 1, int(until_epoch) + 5)
+    try:
+        res = subprocess.run(
+            [journalctl_bin, '-u', 'systemd-oomd', '--since', f'@{since_ts}', '--until', f'@{until_ts}',
+             '-r', '-n', '128', '--no-pager', '-o', 'short-iso'],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    chronological = '\n'.join(reversed((res.stdout or '').splitlines()))
+    return partition_oomd_kill_lines(
+        chronological, container_id=container_id, container_ids=container_ids,
+        worker_container_ids=worker_container_ids,
+    )
+
+
+REMOTE_OOMD_PROBE = '''
+import json, pathlib, re, subprocess, sys
+cid_path, since_ts, until_ts = sys.argv[1:4]
+cid = None
+if cid_path:
+    p = pathlib.Path(cid_path)
+    raw = p.read_text(encoding="utf-8", errors="replace").strip() if p.is_file() else ""
+    p.unlink(missing_ok=True)
+    cid = raw if re.fullmatch(r"[0-9a-f]{64}", raw) else None
+ok, out = False, ""
+try:
+    r = subprocess.run(
+        ["journalctl", "-u", "systemd-oomd", "--since", f"@{since_ts}", "--until", f"@{until_ts}",
+         "-r", "-n", "128", "--no-pager", "-o", "short-iso"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    ok = (r.returncode == 0)
+    out = "\\n".join(reversed(r.stdout.splitlines())) if ok else ""
+except (OSError, subprocess.SubprocessError):
+    pass
+print(json.dumps({"container_id": cid, "journal_ok": ok, "stdout": out}))
+'''.strip()
+
+
+def query_remote_oomd_kills(host, since_epoch, until_epoch, *, cidfile=None, container_ids=None,
+                            timeout=OOMD_REMOTE_JOURNAL_TIMEOUT_S):
+    """Best-effort bounded remote SSH lookup of optional cidfile + systemd-oomd journal on a host.
+
+    Returns (container_id_or_None, oomd_result_or_None), where oomd_result is None
+    whenever SSH or remote journalctl failed/was unavailable.
+    """
+    since_ts = max(0, int(since_epoch) - 2)
+    until_ts = max(since_ts + 1, int(until_epoch) + 5)
+    remote_cmd = shlex.join(['python3', '-c', REMOTE_OOMD_PROBE, str(cidfile or ''), str(since_ts), str(until_ts)])
+    try:
+        res = ssh(host, remote_cmd, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None, None
+    try:
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None, None
+    cid = payload.get('container_id')
+    if not (isinstance(cid, str) and CID_HEX.fullmatch(cid)):
+        cid = None
+    if not payload.get('journal_ok'):
+        return cid, None
+    all_cids = list(container_ids or ())
+    if cid and cid not in all_cids:
+        all_cids.insert(0, cid)
+    return cid, partition_oomd_kill_lines(payload.get('stdout') or '', container_ids=all_cids)
+
+
+def collect_arm_oomd_kills(since_epoch, until_epoch, *, container_id=None, worker_cids=None):
+    """Query local (coordinator + local workers) and distinct remote worker hosts for exact-CID oomd kills."""
+    local_worker_cids = []
+    remote_worker_hosts = {}
+    for host, cids in (worker_cids or {}).items():
+        valid = [c for c in cids if c and CID_HEX.fullmatch(c)]
+        if not valid:
+            continue
+        if is_local_host(host):
+            local_worker_cids.extend(valid)
+        else:
+            remote_worker_hosts.setdefault(host, []).extend(valid)
+
+    matched, worker_matched, other, unchecked_hosts = [], [], [], []
+    any_checked = False
+
+    local_res = query_oomd_kills(
+        since_epoch, until_epoch, container_id=container_id, worker_container_ids=local_worker_cids,
+    )
+    if local_res is None:
+        unchecked_hosts.append('local')
+    else:
+        any_checked = True
+        matched.extend(local_res.get('matched', ()))
+        worker_matched.extend(local_res.get('worker_matched', ()))
+        other.extend(local_res.get('other', ()))
+
+    for host, cids in remote_worker_hosts.items():
+        _, remote_res = query_remote_oomd_kills(host, since_epoch, until_epoch, container_ids=cids)
+        if remote_res is None:
+            unchecked_hosts.append(host)
+        else:
+            any_checked = True
+            worker_matched.extend(remote_res.get('matched', ()))
+
+    if not any_checked:
+        return None
+    result = {
+        'matched': list(dict.fromkeys(matched))[-OOMD_MAX_LINES:],
+        'worker_matched': list(dict.fromkeys(worker_matched))[-OOMD_MAX_LINES:],
+        'other': list(dict.fromkeys(other))[-OOMD_MAX_LINES:],
+    }
+    if unchecked_hosts:
+        result['unchecked_hosts'] = unchecked_hosts
+    return result
+
+
+def _format_unchecked_hosts_note(unchecked_hosts):
+    hosts = ', '.join(unchecked_hosts)
+    if all(h != 'local' for h in unchecked_hosts):
+        return f'golden-run: note: systemd-oomd journal could not be checked on worker host(s): {hosts}'
+    return f'golden-run: note: systemd-oomd journal could not be checked on host(s): {hosts}'
+
+
+def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None, timed_out=False):
+    """Append exit-137 / systemd-oomd diagnostics to the arm log and stderr.
+
+    oomd_result is None when no journal could be checked, or
+    {'matched': [...], 'worker_matched': [...], 'other': [...], ...} when checked.
+    """
+    if timed_out or exit_code == 0:
+        return None
+    matched = oomd_result.get('matched', []) if oomd_result is not None else []
+    worker_matched = oomd_result.get('worker_matched', []) if oomd_result is not None else []
+    other = oomd_result.get('other', []) if oomd_result is not None else []
+    unchecked_hosts = oomd_result.get('unchecked_hosts', []) if oomd_result is not None else []
+    all_matched = list(dict.fromkeys([*matched, *worker_matched]))
+    diag_lines = []
+    if exit_code == SIGKILL_EXIT:
+        if matched and worker_matched:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; systemd-oomd killed coordinator and worker container(s) of this arm)'
+            )
+            diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in all_matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+            problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
+        elif matched:
+            diag_lines.append('golden-run: container exited with 137 (SIGKILL; systemd-oomd killed this container)')
+            diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+            problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
+        elif worker_matched:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; systemd-oomd killed an expert worker container of this arm)'
+            )
+            diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in worker_matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+            problem = 'killed by SIGKILL (exit 137; worker killed by systemd-oomd)'
+        elif oomd_result is None or 'local' in unchecked_hosts:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; systemd-oomd journal could not be checked)'
+            )
+            remote_unchecked = [h for h in unchecked_hosts if h != 'local']
+            if remote_unchecked:
+                diag_lines.append(_format_unchecked_hosts_note(remote_unchecked))
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+        elif container_id:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry for this container)'
+            )
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+            if other:
+                diag_lines.append(
+                    'golden-run: note: unrelated host systemd-oomd activity (different scope; not attributed to this container):'
+                )
+                diag_lines.extend(f'golden-run: systemd-oomd (other scope): {line}' for line in other)
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+        else:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; container ID unavailable for exact systemd-oomd attribution)'
+            )
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+            if other:
+                diag_lines.append(
+                    'golden-run: note: unattributed host systemd-oomd activity (container ID unknown; not attributed to this container):'
+                )
+                diag_lines.extend(f'golden-run: systemd-oomd (other scope): {line}' for line in other)
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+    elif matched and worker_matched:
+        diag_lines.append(
+            f'golden-run: arm exited with {exit_code} while systemd-oomd killed coordinator and worker container(s) of this arm'
+        )
+        diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in all_matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+        problem = 'systemd-oomd killed arm containers during run'
+    elif matched:
+        diag_lines.append(
+            f'golden-run: container exited with {exit_code} while systemd-oomd killed this container'
+        )
+        diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+        problem = 'systemd-oomd killed this container during run'
+    elif worker_matched:
+        diag_lines.append(
+            f'golden-run: arm exited with {exit_code} after systemd-oomd killed an expert worker container of this arm'
+        )
+        diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in worker_matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
+        problem = 'expert worker killed by systemd-oomd'
+    else:
+        return None
+    try:
+        with open(log_path, 'a') as log:
+            for line in diag_lines:
+                log.write(line + '\n')
+    except OSError:
+        pass
+    for line in diag_lines:
+        print(line, file=sys.stderr, flush=True)
+    return problem
 
 
 def test_verdict(log):
@@ -2409,6 +2810,8 @@ def write_summary(state, records, comparisons):
         run_dir = Path(state['root']) / r['arm'] / f"r{r['repeat']}"
         lines += ['', f"## {r['arm']} r{r['repeat']} (exit {r['exit']})", '', '```',
                   *(key_lines(run_dir / 'log') or ['(no key lines)']), '```']
+        if r.get('oomd_kills'):
+            lines += ['', 'systemd-oomd:', '', '```', *r['oomd_kills'], '```']
         if r.get('workers'):
             lines += ['', f"workers (ready after {r.get('workers_ready_s', '-')} s):", '', '```',
                       *(worker_lines(run_dir / 'workers') or ['(no worker logs)']), '```']
@@ -2899,7 +3302,7 @@ def main(argv=None):
         state['timing_verdict'] = verdict
         (root / 'spark-timing.json').write_text(json.dumps(verdict, indent=2) + '\n')
         if not verdict['valid'] and not code:
-            code = 1
+            code = SIGKILL_EXIT if any(r['exit'] == SIGKILL_EXIT for r in records) else 1
     print(write_summary(state, records, comparisons))
     if code:
         return code
@@ -2907,7 +3310,7 @@ def main(argv=None):
         print('golden-run: missing preregistered native golden arm', file=sys.stderr)
         return 1
     if any(r['exit'] != 0 for r in records) or any(c.get('error') for c in comparisons):
-        return 1
+        return SIGKILL_EXIT if any(r['exit'] == SIGKILL_EXIT for r in records) else 1
     if args.require_identical and not all(c.get('byte_identical') for c in comparisons):
         print('golden-run: --require-identical: a --compare-logits pair is not byte-identical', file=sys.stderr)
         return 1

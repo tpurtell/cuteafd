@@ -74,6 +74,7 @@ fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()>
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
         ),
+        "ling33" if source.qwen4_catalog.is_none() => {}
         family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
     }
     Ok(())
@@ -169,7 +170,7 @@ pub(super) fn load<'d>(
         .collect::<Vec<_>>();
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
-        let workspace = backend::fitq2_workspace(source, config, &prepared)?;
+        let workspace = backend::fitq2_workspace(config, &prepared)?;
         let delivery = plan(
             config,
             source,

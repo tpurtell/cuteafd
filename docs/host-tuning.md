@@ -14,16 +14,24 @@ should pass `--role coordinator|spark` explicitly. ARM64 is not proof of GB10.
 | `vm.zone_reclaim_mode` | Both | `0` | Avoid local-zone reclaim stalls. |
 | Energy-performance preference (EPP) | Coordinator, where exposed | `performance` | Prefer responsiveness over energy saving. |
 | cpuidle `disable` | Coordinator | `1` when exit `latency >= 50` microseconds | Avoid deep-idle wake latency between waves; retain shallow states. |
-| cpuidle `disable` | Spark | `1` when exit `latency >= 200` microseconds | Avoid deep GB10 wake latency; retain shallow states. |
+| cpuidle `disable` | Spark | None: all idle states stay available | No measured gain from disabling the deep ones, and the Sparks' firmware handles long heat badly (TJ 2026-12-27, Ask #430). |
 | `vm.compaction_proactiveness` | Both | `0` | TJ's 2026-10-23 Spark policy, extended to both roles: stop proactive background compaction competing with serving. This does not disable allocation-time compaction. |
 | `kernel.perf_event_paranoid` | Coordinator | `1` (`/etc/sysctl.d/91-cuteafd-perf.conf`) | TJ 2026-11-08: lets agents CPU-sample their own processes with nsys (`--sample=process-tree --cpuctxsw=process-tree`) to find host-side stalls. System-wide sampling stays off. Not yet applied by tune.sh. |
 
-The cutoffs are variables at the top of the script. Selection uses each
-state's measured sysfs `latency`, never its name. On raptor this excludes
-C2 (100 microseconds), retaining POLL/C1. On GB10 it excludes LPI-2
-(231 microseconds) and LPI-3 (433 microseconds), retaining LPI-0/LPI-1.
-The script only disables deep states; it never re-enables a shallow state
-an operator deliberately disabled. Governor and EPP apply per cpufreq policy.
+The coordinator cutoff is a variable at the top of the script. Selection uses
+each state's measured sysfs `latency`, never its name. On raptor this excludes
+C2 (100 microseconds), retaining POLL/C1. The script never re-enables a shallow
+state an operator deliberately disabled. Governor and EPP apply per cpufreq policy.
+
+**Sparks have no idle policy since 27 December 2026.** Before, the script
+disabled LPI-2 (231 microseconds) and LPI-3 (433 microseconds) on GB10, at every
+boot since 23 December.
+TJ ended that (Ask #430): it had no measured gain, and the Sparks' firmware
+handles long heat badly, so idle cores should be able to save power. For hosts
+that still have the old bits, `apply` and `install --role spark` set `disable`
+back to `0` on states with exit latency of at least 200 microseconds. The script
+cannot tell who set a bit, so it also clears one an operator set on such a deep
+state. It leaves LPI-0/LPI-1 alone.
 
 **Measured evidence:** [#717](https://github.com/tpurtell/cuteafd/issues/717)
 profiles identify per-wave host gaps: V4.1 had 11.8 seconds host-late in a
@@ -31,8 +39,8 @@ profiles identify per-wave host gaps: V4.1 had 11.8 seconds host-late in a
 Other families show route/exchange waits. These establish latency-sensitive
 host work, not that idle exit caused every gap.
 
-**Recommended, not measured speedups:** the idle cutoffs are TJ's
-2026-10-25 decision, approved without an A/B. They trade idle power for
+**Recommended, not measured speedups:** the idle cutoff is TJ's
+2026-10-25 decision, approved without an A/B. It trades idle power for
 wake responsiveness. Governor/EPP performance and Spark compaction zero
 were already cluster policy; the script enforces them. No throughput gain
 is claimed for this host-tuning change.

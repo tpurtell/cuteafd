@@ -220,12 +220,7 @@ impl<'a> LingExl3<'a> {
         let shared_manifest = Exl3Worker::bank_workspace(&manifests)?;
         let hidden = geometry.hidden as usize;
         let topk = geometry.topk as usize;
-        let scratch_bytes = Exl3Workspace::plan_banks(
-            std::slice::from_ref(&shared_manifest),
-            &manifests,
-            Exl3InputFormat::Bf16,
-            Exl3Epilogue::Sum,
-        )?;
+        let scratch_bytes = Exl3Workspace::plan_banks(&manifests, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
         let output_bytes = ROWS.checked_mul(hidden * 2).context("Ling EXL3 output size overflow")?;
         let workspace_bytes = scratch_bytes.checked_add(output_bytes).context("Ling EXL3 workspace size overflow")?;
 
@@ -526,13 +521,8 @@ mod tests {
             });
             for bank_count in [1usize, 2] {
                 let manifests = vec![manifest.clone(); bank_count];
-                let shared = Exl3Worker::bank_workspace(&manifests)?;
-                let scratch = Exl3Workspace::plan_banks(
-                    std::slice::from_ref(&shared),
-                    &manifests,
-                    Exl3InputFormat::Bf16,
-                    Exl3Epilogue::Sum,
-                )?;
+                Exl3Worker::bank_workspace(&manifests)?;
+                let scratch = Exl3Workspace::plan_banks(&manifests, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
                 let total = (scratch + ROWS * 4096 * 2) as u64;
                 let planned = cuteafd_loader_ling3::families::ling3::workspace::rtx_exl3_workspace(
                     &cfg, width as u64, bank_count,

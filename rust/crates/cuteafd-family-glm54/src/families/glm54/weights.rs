@@ -2,7 +2,7 @@
 //! [`Weights`] holds the result by the names of the launch list.
 use super::{owners::Owner, schedule::{Matrix, Weight}};
 use crate::shared::{
-    dense_trellis::CoreWeights,
+    dense_trellis::{projections::Matrices, CoreWeights},
     fitq2_staging::{stage_bf16_rows, stage_dense_projections, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink,
         Fitq2SourceReader},
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
@@ -234,11 +234,7 @@ pub struct Weights<'a> {
     embedding: Option<TokenEmbedding<'a>>,
 }
 
-/// A matrix as the package stores it.
-pub enum Loaded<'w, 'a> {
-    Encoded(&'w CoreWeights<'a>),
-    Bf16(Buffer),
-}
+pub use crate::shared::dense_trellis::projections::Loaded;
 
 impl<'a> Weights<'a> {
     pub fn load(device: Device<'a>, catalog: &Catalog, view: &CheckpointView, card: &DenseCard, arena: &DeviceWeightArena<'a>,
@@ -296,6 +292,12 @@ impl<'a> Weights<'a> {
     }
 
     pub fn encoded(&self) -> impl Iterator<Item = &CoreWeights<'a>> { self.encoded.values() }
+}
+
+impl<'a> Matrices<'a> for Weights<'a> {
+    type Matrix = Matrix;
+
+    fn matrix(&self, layer: usize, which: Matrix) -> Result<Loaded<'_, 'a>> { Weights::matrix(self, layer, which) }
 }
 
 #[cfg(test)]

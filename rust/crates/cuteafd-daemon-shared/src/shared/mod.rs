@@ -70,6 +70,7 @@ pub mod speculation;
 pub mod speculation_trace;
 pub mod token_io;
 pub mod spark_intake;
+pub mod spark_start;
 pub mod spark_topology;
 pub mod spark_waves;
 pub mod wave_geometry;

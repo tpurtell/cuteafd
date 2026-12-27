@@ -605,6 +605,58 @@ fn real_fitq2_push_initialize() -> Result<()> {
     Ok(())
 }
 
+/// Push `layers` as one rank and compare every region with mounted staging. Also for a Spark's rank, whose arena is laid
+/// out like a card's. One byte less pinned memory has to be refused.
+#[cfg(feature = "test-support")]
+pub fn check_landing(snapshot: &Path, layers: &[RoutedLayerStaging]) -> Result<()> {
+    use super::{TEST_ARENA, device::Device, weight_arena::{ArenaLayout, LoadingArena}};
+    use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let device = Device { library: &library, id: 0 };
+    let refs = layers.iter().collect::<Vec<_>>();
+    let plan = RoutedPush::new(&refs, 0)?;
+    let (bytes, tail) = (plan.device_bytes(), plan.tail_bytes());
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+    let mut builder = Builder::new(&root, vec![(bytes + tail) as u64]);
+    plan.append(&mut builder, snapshot)?;
+    let checked = builder.finish()?;
+    let mut image = cuteafd_loader_placement::push_load::builder::test_helpers::land(&checked, &root)
+        .pop()
+        .context("no rank")?;
+    let deliver = || -> Result<DeliveredArena<'_>> {
+        let layout = ArenaLayout::new([bytes], bytes)?.with_validation(tail, tail)?;
+        let mut loading = LoadingArena::new(device, layout, ExpectedCoverage::from_plan(&checked, 0)?, TEST_ARENA)?;
+        device.run(|| library.copy_h2d(loading.destination(0, bytes)?, &image[..bytes]))?;
+        for entry in &checked.plan.entries {
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            for (_, dst) in pattern.runs() {
+                let at = entry.dst_base + dst;
+                if at < bytes as u64 {
+                    loading.copied(at, pattern.run as u64)?;
+                } else {
+                    loading.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                }
+            }
+        }
+        loading.done()
+    };
+    ensure!(plan.initialize(deliver()?, plan.pinned_bytes() - 1).is_err(), "initialized without admitted staging");
+    let ready = plan.initialize(deliver()?, plan.pinned_bytes())?;
+    library.copy_d2h_quiescent(&mut image[..bytes], ready.region(0)?.buffer())?;
+    for layer in layers {
+        let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+        stage_routed_layer(snapshot, layer, &mut oracle)?;
+        oracle.verify_complete()?;
+        for (name, _) in &layer.arena_regions {
+            let expected = oracle.view_bytes(name)?;
+            let at = plan.offset(layer, name, 0, expected.len())?;
+            ensure!(&image[at..at + expected.len()] == expected, "{} {name} differs from mount", layer.layer_prefix);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

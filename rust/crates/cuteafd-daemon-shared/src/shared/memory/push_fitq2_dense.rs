@@ -1009,8 +1009,7 @@ pub fn check_group_landing<const N: usize>(
 ) -> Result<()> {
     use super::push_fitq2::{RoutedPush, RtxSet};
     use crate::shared::{
-        experts::{exl3::fitq2, rtx::{exl3::fitq2::target_tag, push::{CoordinatorExperts, tests::receive_fitq2}}},
-        fitq2_staging::{HostArenaSink, stage_routed_layer},
+        experts::rtx::push::{CoordinatorExperts, tests::receive_fitq2},
     };
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
@@ -1027,32 +1026,60 @@ pub fn check_group_landing<const N: usize>(
     for (rank, (plan, receiver)) in plans.into_iter().zip(receivers).enumerate() {
         let device = devices[rank];
         let ready = receive_fitq2(device, &root, plan, receiver, &experts, N, rank)?;
-        let layer = &routed[rank];
+        compare_routed(device, view, std::slice::from_ref(&routed[rank]), ready)
+            .with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    for (rank, output) in outputs.into_iter().enumerate() {
+        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+        compare_dense(&arena, &mounted(rank)?).with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    Ok(())
+}
+
+/// Bind the pushed experts as an engine does and compare every region with mounted staging.
+#[cfg(feature = "test-support")]
+pub(crate) fn compare_routed<'d>(
+    device: Device<'d>,
+    view: &CheckpointView,
+    layers: &[cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging],
+    ready: ReadyArena<'d>,
+) -> Result<()> {
+    use crate::shared::{
+        experts::{exl3::fitq2, rtx::exl3::fitq2::target_tag},
+        fitq2_staging::{HostArenaSink, stage_routed_layer},
+    };
+    let plans = layers.iter().map(|layer| {
         let id = fitq2::parse_fitq2_layer_prefix(&layer.layer_prefix)?;
-        let residency = fitq2::residency_for_fitq2_layer(id, layer)?;
-        let weights = fitq2::load_fitq2_layers(
-            device, view, "fitq2", target_tag(), vec![(layer.clone(), residency)], 0,
-            ready.allocation_buffer().bytes, Some(ready),
-        )?;
+        Ok((layer.clone(), fitq2::residency_for_fitq2_layer(id, layer)?))
+    }).collect::<Result<Vec<_>>>()?;
+    let bytes = ready.allocation_buffer().bytes;
+    let weights = fitq2::load_fitq2_layers(device, view, "fitq2", target_tag(), plans, 0, bytes, Some(ready))?;
+    ensure!(weights.len() == layers.len(), "{} of {} routed layers", weights.len(), layers.len());
+    for (layer, weights) in layers.iter().zip(&weights) {
         let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
         stage_routed_layer(view.snapshot(), layer, &mut oracle)?;
         oracle.verify_complete()?;
         for (name, _) in &layer.arena_regions {
             let expected = oracle.view_bytes(name)?;
             let mut data = vec![0; expected.len()];
-            library.copy_d2h_quiescent(&mut data, weights[0].buffer(name)?)?;
-            ensure!(data == expected, "routed mismatch on rank {rank}/{N} in {name}");
+            device.library.copy_d2h_quiescent(&mut data, weights.buffer(name)?)?;
+            ensure!(data == expected, "routed mismatch in {} {name}", layer.layer_prefix);
         }
     }
-    for (rank, output) in outputs.into_iter().enumerate() {
-        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
-        let oracle = mounted(rank)?;
-        oracle.verify_complete()?;
-        for (name, target) in layouts[rank].views() {
-            let mut data = vec![0; target.bytes()];
-            library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
-            ensure!(data == oracle.view_bytes(name)?, "dense mismatch on rank {rank}/{N} in {name}");
-        }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn compare_dense(
+    arena: &super::weight_arena::DeviceWeightArena<'_>,
+    oracle: &crate::shared::fitq2_staging::HostArenaSink,
+) -> Result<()> {
+    oracle.verify_complete()?;
+    for (name, target) in oracle.layout().views() {
+        let view = arena.view(name, target.bytes())?;
+        let mut data = vec![0; target.bytes()];
+        view.device.library.copy_d2h_quiescent(&mut data, view.buffer)?;
+        ensure!(data == oracle.view_bytes(name)?, "dense mismatch in {name}");
     }
     Ok(())
 }
@@ -1448,6 +1475,59 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
         let mut data = vec![0; target.bytes()];
         library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
         ensure!(data == mounted.view_bytes(name)?, "{name} differs");
+    }
+    Ok(())
+}
+
+/// `Initializer::WidenBf16` takes whole BF16 values only.
+#[test]
+fn only_whole_bf16_values_are_widened() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{PartSpec, linear_record, patterned_bytes, signs_record, write_package};
+    use cuteafd_loader_placement::{formats::fitq2::plan_exact_staging, plan::checkpoint::CoreView};
+    const Q: &str = "model.layers.0.attention.q_proj";
+    let dir = tempfile::tempdir()?;
+    let snapshot = dir.path();
+    let exact = |dtype: &'static str| (serde_json::json!({"kind":"exact","dtype":dtype,"role":"norm","shape":[4, 8]}),
+        vec![PartSpec("data", dtype, vec![4, 8], patterned_bytes(3, dtype, 64))]);
+    write_package(snapshot, serde_json::json!({"num_hidden_layers": 1}), vec![
+        ("L0.in", 0, signs_record(256, 128, 11)),
+        (&format!("{Q}.weight"), 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
+        ("bf16", 0, exact("BF16")),
+        ("f16", 0, exact("F16")),
+    ], |_| {});
+    for (path, name, value) in [(snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
+        (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator")] {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both strings end in NUL, and the value is one live buffer of this length.
+        let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+    }
+    let view = CheckpointView::select(snapshot, CoreView::Original)?;
+    let expected = view.fitq2().context("manifest")?.records.iter().map(|(name, record)| (name.clone(), record.shape.clone())).collect();
+    let split = |stem: &str| (stem == Q).then_some(CoreSplit::Whole);
+    let staging = plan_dense_staging(&view, &expected, &[6], 0, 1, split)?;
+    let parts = plan_exact_staging(&view)?;
+    let demand = |record: &str, stride: usize, columns: Range<usize>| {
+        let part = parts.iter().find(|tensor| tensor.record_name == record).context("exact record")?.part.clone();
+        let rows = 0..64 / stride;
+        let mut regions = staging.iter().flat_map(Projection::arena_regions).collect::<Vec<_>>();
+        regions.push(("wide".to_owned(), 2 * rows.len() * columns.len()));
+        let layout = WeightArenaLayout::new("widened", regions)?;
+        let selection = |_: &CheckpointView, _: usize, _: &[Projection]| Ok(BTreeMap::from([("wide".to_owned(), Selection {
+            sources: vec![Slice { part: part.clone(), stride, rows: rows.clone(), columns: columns.clone() }],
+            initialize: Some(Initializer::WidenBf16),
+        })]));
+        let contract = DenseContract { expected: &expected, widths: &[6], selection: Some(&selection), split: &split };
+        host_demand::<1>(&view, &[layout], Some(&contract))
+    };
+    demand("bf16", 16, 0..16)?;
+    demand("bf16", 16, 4..8)?;
+    let refused = |record, stride, columns| Ok::<_, anyhow::Error>(format!("{:#}", demand(record, stride, columns).err().context("accepted")?));
+    let error = refused("f16", 16, 0..16)?;
+    ensure!(error.contains("wide: only BF16 is widened, f16"), "{error}");
+    for (stride, columns) in [(16, 3..7), (16, 0..3), (1, 0..1)] {
+        let error = refused("bf16", stride, columns)?;
+        ensure!(error.contains("wide: a slice of bf16"), "{error}");
     }
     Ok(())
 }

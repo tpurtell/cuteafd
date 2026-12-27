@@ -18,6 +18,11 @@ pub use cuteafd_loader_ergo::plan::testing::{
 pub use cuteafd_loader_glm5::plan::testing::{glm5_native_programs, glm_k6_programs};
 pub use cuteafd_loader_glm5_flash::plan::testing::{glm5_flash_tensors, glm5_flash_vision_tensors};
 pub use cuteafd_loader_glm54::families::glm54::testing::{write_planner_inputs as write_glm54_planner_inputs, PlannerInputs as Glm54PlannerInputs};
+pub use cuteafd_loader_ling33::families::ling33::testing::{
+    dense_code_4bpw as ling33_dense_code_4bpw, expert_code_2bpw as ling33_expert_code_2bpw,
+    expert_code_4bpw as ling33_expert_code_4bpw, full_dense_ladder_code as ling33_full_dense_ladder_code,
+    write_planner_inputs as write_ling33_planner_inputs, write_stock_package as write_ling33_stock_package,
+};
 pub use cuteafd_loader_kimi_k3::plan::testing::{
     kimi_record_manifests, write_kimi_complete_headers, write_kimi_core_snapshot,
     write_kimi_installed_inventory, write_kimi_snapshot,

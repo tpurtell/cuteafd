@@ -13,7 +13,7 @@ def production(source):
     masked = tokens.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
     # Attributes contain no strings here; keep them available for cfg discovery.
     for match in reversed(list(re.finditer(r'#\[(?:cfg\(test\)|test)\]', masked))):
-        item = masked[match.end():].lstrip()
+        item = re.sub(r'^(?:\s*#\[(?:[^\[\]]|\[[^\]]*\])*\])*', '', masked[match.end():]).lstrip()
         if not re.match(r'(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*(?:mod|fn)\b', item):
             continue
         start = masked.find('{', match.end())
@@ -71,6 +71,17 @@ def test_match_arm_guards_are_not_rewrites():
     assert [field for field, _ in rewritten_fields("args.snapshot = source;")] == ["snapshot"]
 
 
+def cfg_test_modules(path, source):
+    """Module files declared as `#[cfg(test)] mod name;` in `path`."""
+    tokens = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|\b(?:br|r)(\#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])' '''.rstrip())
+    masked = tokens.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
+    names = set()
+    for match in re.finditer(r'#\[cfg\(test\)\](?:\s*#\[(?:[^\[\]]|\[[^\]]*\])*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', masked):
+        names.add(match[1])
+    stem = path.with_suffix('') if path.name != 'mod.rs' else path.parent
+    return {stem / f'{name}.rs' for name in names} | {stem / name / 'mod.rs' for name in names}
+
+
 def test_every_rewritten_serve_argument_is_marked_derived():
     rules = registry()
     common = {}
@@ -80,7 +91,11 @@ def test_every_rewritten_serve_argument_is_marked_derived():
     for directory in all_family_dirs(ROOT):
         if not directory.is_dir():
             continue
-        sources = {path: production(path.read_text()) for path in directory.rglob('*.rs')}
+        raw = {path: path.read_text() for path in directory.rglob('*.rs')}
+        cfg_test_files = set()
+        for path, text in raw.items():
+            cfg_test_files.update(cfg_test_modules(path, text))
+        sources = {path: production(text) for path, text in raw.items() if path not in cfg_test_files}
         fields = dict(common)
         for source, _ in sources.values():
             fields.update(argument_fields(source))
@@ -106,10 +121,12 @@ def test_rewrite_scan_keeps_production_after_tests_and_ignores_test_mutations():
 fn normalize() { args.rings = 16; }
 #[cfg(test)] fn test() { args.rings = 2; }
 #[test] fn standalone() { args.snapshot = fixture(); }
+#[test] #[ignore = "needs hardware"] fn ignored() { args.native_lib = fixture(); }
 fn later() { args.max_context = 512; }'''
     _, code = production(source)
     assert 'args.slots' not in code
     assert 'args.snapshot' not in code
+    assert 'args.native_lib' not in code
     assert 'args.rings = 16' in code
     assert 'args.rings = 2' not in code
     assert 'args.max_context = 512' in code
