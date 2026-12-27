@@ -2379,6 +2379,45 @@ mod tests {
         Ok(())
     }
 
+    /// The report of a package lists no components, so the plan finds the tower in the package itself.
+    #[test]
+    fn glmf_fitq2_plan_finds_the_tower_and_refuses_an_explicit_one_without_it() -> Result<()> {
+        use crate::plan::{layout::glm5_flash::glm_flash_towers, testing::glm5_flash_vision_tensors};
+        use cuteafd_loader_io::formats::fitq2::fixture::generate_sparse_checkpoint;
+        use cuteafd_loader_plan::plan::{layout::vision_source_bytes, MediaMode};
+        let tower = glm5_flash_vision_tensors();
+        for (count, whole) in [(tower.len(), true), (tower.len() - 1, false), (0, false)] {
+            let dir = tempfile::tempdir()?;
+            let mut exacts = vec![("model.language_model.norm.weight", "BF16", vec![4096], -1, "norm", 0)];
+            exacts.extend(tower[..count].iter().map(|(name, dtype, shape)| (name.as_str(), *dtype, shape.clone(), -1, "native", 0)));
+            generate_sparse_checkpoint(dir.path(), 1, 2, None, &[], &[], &exacts);
+            let path = dir.path().join("config.json");
+            let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut cfg = cuteafd_loader_placement::plan::testing::glm5_flash_config(2);
+            cfg["vision_config"] = serde_json::json!({
+                "depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,
+                "out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
+                "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,
+                "hidden_act":"silu","rms_norm_eps":1e-5,"swiglu_limit":10.0});
+            cfg["quantization_config"] = generated["quantization_config"].clone();
+            std::fs::write(path, serde_json::to_vec(&cfg)?)?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let mut report = input.plan(&PlanOptions::default())?;
+            assert_eq!(vision_source_bytes(&report), 0);
+            for mode in [MediaMode::Auto, MediaMode::Rtx(None), MediaMode::Rtx(Some(1)), MediaMode::Spark(None), MediaMode::Off] {
+                report.vision = mode;
+                let vision = glm_flash_towers(&report, input.checkpoint()).vision;
+                match (whole, count, mode) {
+                    (true, ..) => assert_eq!(vision.unwrap().0, 1_128_026_176, "{mode:?}"),
+                    (_, 0, MediaMode::Auto | MediaMode::Off) => assert_eq!(vision.unwrap().0, 0, "{mode:?}"),
+                    (_, 0, _) => assert!(vision.unwrap_err().contains("no model.visual tensors"), "{mode:?}"),
+                    _ => assert!(vision.unwrap_err().contains("resident tower needs"), "{mode:?}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The BF16 `fn` matrices are planned at their FP32 size on every card, as if the package stored FP32.
     #[test]
     fn glmf_fitq2_plans_the_fp32_size_of_bf16_operands() -> Result<()> {
