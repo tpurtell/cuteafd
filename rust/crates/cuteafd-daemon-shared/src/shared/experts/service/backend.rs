@@ -52,6 +52,18 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// Expert pull (#1518): per resident layer its id, its experts and where they lie. Empty
+    /// for every storage but the full format's flat planes; the others come with #1520.
+    pub(super) fn export_layers(&self) -> Vec<super::pull_export::Layer> {
+        match self {
+            Self::Full(weights) => weights.iter().filter_map(|weight| {
+                let (experts, planes) = weight.export_planes()?;
+                Some(super::pull_export::Layer { id: weight.layer.layer() as u32, experts, planes })
+            }).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(weights) => weights.len(),
