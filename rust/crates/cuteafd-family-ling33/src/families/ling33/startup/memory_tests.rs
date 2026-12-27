@@ -209,9 +209,20 @@ fn self_test(gpus: usize, flags: &[&str]) -> Result<()> {
         assert_eq!(checks.len(), if gpus == 2 { 2 * shape.waves * 68 } else { 0 }, "{what}");
         assert!(checks.iter().all(|owner| owner.card.is_none() && owner.bytes == (shape.most_rows() * 8 * 8) as u64), "{what}");
 
-        // Each owner that is missing or a byte short is named. The launch of the first real start is enough for that.
+        // The launch of the first real start is enough for the rest.
         compare(&runtime, all.clone()).with_context(|| what.clone())?;
         if flags != FIRST { return Ok(()); }
+        // One owner missing, or one byte of one owner, is noticed, and nothing else is named. A comparison takes about 2 ms.
+        for (n, Owner { id, .. }) in all.iter().enumerate() {
+            let (mut lost, mut short) = (all.clone(), all.clone());
+            lost.remove(n);
+            short[n].bytes -= 1;
+            for (owners, mismatch) in [(lost, format!("[Missing({id:?})]")), (short, format!("[Contract({id:?})]"))] {
+                let error = compare(&runtime, owners).err().with_context(|| format!("{what}: nobody notices {mismatch}"))?;
+                assert!(format!("{error:#}").ends_with(&mismatch), "{what}: {mismatch} is {error:#}");
+            }
+        }
+        // Many at once are all named.
         let short = all.iter().cloned().map(|owner| Owner { bytes: owner.bytes - 1, ..owner }).collect();
         for (how, owners) in [("missing", Vec::new()), ("short", short)] {
             let error = format!("{:#}", compare(&runtime, owners).unwrap_err());
