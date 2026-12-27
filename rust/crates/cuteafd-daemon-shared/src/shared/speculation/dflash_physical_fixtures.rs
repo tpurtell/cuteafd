@@ -36,12 +36,21 @@ pub fn with_mla_arena_fixture_precision(complete: bool, verify: impl FnMut(&Dfla
 pub fn with_mla_arena_fixture_config(complete: bool, windows_only: bool, mut verify: impl FnMut(&DflashDrafter<'_>,
     &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
     &cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
+    with_mla_fixture(complete, windows_only, false, |_, _, drafter, layout, planned| verify(drafter, layout, planned))
+}
+
+/// [`with_mla_arena_fixture_config`], and with `real` on memory that exists: the copies are done and the fixture's own
+/// kernels compute, so the drafter can run. `verify` also gets the fixture and its library.
+pub fn with_mla_fixture(complete: bool, windows_only: bool, real: bool,
+    mut verify: impl FnMut(&cuteafd_ffi::native_library_lifetime_fixture::Fixture, &NativeLibrary, &DflashDrafter<'_>,
+        &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
+        &cuteafd_loader_placement::serving_capacity::WeightArenaLayout) -> Result<()>) -> Result<()> {
     use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
     use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    fixture.extent_only(&library)?;
+    if real { fixture.immediate_copies(&library)?; } else { fixture.extent_only(&library)?; }
     fixture.quiet_events(&library, true)?;
     fixture.configure_memory(&library, 1, 96usize << 30)?;
     let device = Device { library: &library, id: 1 };
@@ -158,8 +167,10 @@ pub fn with_mla_arena_fixture_config(complete: bool, windows_only: bool, mut ver
                     matches!(job,crate::shared::experts::rtx::dense::Job::AbsorbQuant { .. }))));
                 assert!(records.steps.iter().all(|step|step.bytes()<=crate::shared::experts::rtx::dense::STEP_BYTES));
             } else { assert_arena_bindings(&planned, &requests[&1], &bound); }
+            // A drafter that runs needs its weights; the checks of the allocations are made after the arena is gone.
+            if real { device.run(|| verify(&fixture, &library, &drafter, &layout, &planned))?; }
             drop(arena);
-            device.run(|| verify(&drafter, &layout, &planned))?;
+            if !real { device.run(|| verify(&fixture, &library, &drafter, &layout, &planned))?; }
             stream.drain()?;
             drop(drafter);
             fixture.finish_ordered_uploads(&library)?;
