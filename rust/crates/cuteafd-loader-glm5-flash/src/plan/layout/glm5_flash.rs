@@ -924,11 +924,17 @@ fn glmf_step_workspace(manifest: &serde_json::Value, checkpoint: &cuteafd_loader
         usize::try_from(lanes).ok()?, rows, decode_rows, shape, decode, prefill))
 }
 
-/// GLM Flash's official BF16 tower (refused for any other geometry).
+/// GLM Flash's official BF16 tower (refused for any other geometry). The headers say whether there is one: the report of
+/// a FITQ 2.0 package lists no components. An explicit placement without a tower is an error, not a start without it.
 pub fn glm_flash_towers(report: &PlanReport, checkpoint: &cuteafd_loader_placement::plan::Checkpoint) -> Towers {
-    let vision = if vision_source_bytes(report) > 0 {
-        crate::plan::families::glm5_flash::glm_flash_vision_resident_weights(checkpoint)
-            .map(|weights| (weights, GLM_FLASH_ENCODER_SCRATCH_BYTES))
-    } else { Ok((0, 512 * MIB)) };
+    use crate::plan::families::glm5_flash::{glm_flash_vision_headers, glm_flash_vision_resident_weights};
+    use cuteafd_loader_plan::plan::MediaMode;
+    let absent = vision_source_bytes(report) == 0
+        && glm_flash_vision_headers(checkpoint).is_ok_and(|tensors| tensors.is_empty());
+    let vision = match report.vision {
+        MediaMode::Rtx(_) | MediaMode::Spark(_) if absent => Err("this checkpoint has none (no model.visual tensors)".into()),
+        _ if absent => Ok((0, 512 * MIB)),
+        _ => glm_flash_vision_resident_weights(checkpoint).map(|weights| (weights, GLM_FLASH_ENCODER_SCRATCH_BYTES)),
+    };
     Towers { name: "GLM Flash", vision, v41: false, audio: no_audio() }
 }
