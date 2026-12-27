@@ -98,7 +98,7 @@ a BF16 matrix on the card. The bundled MTP drafter does not run with such a head
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`, `1`, `2`, `4` or `8`. A package in SparkNest is
+For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`, `1`, `2`, `4` or `8`, or `RTX_GPUS=1` with at least one Spark. A package in SparkNest is
 pushed to the cards and Sparks, any other is mounted.
 The target requires GPU embeddings and decode graphs, and its vision tower runs on a card.
 The Sparks take routed expert layers (`RTX_EXPERT_LAYERS`). `auto` keeps all 42 layers of the 4 bpw package on the
@@ -106,8 +106,11 @@ cards and leaves the Sparks idle, because the KV pool there is already above 2,0
 Sparks help when that pool is too small, for many long contexts: with `RTX_EXPERT_LAYERS=0` the plan for
 `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests and no drafter has 28,962,816 tokens with 2 Sparks (78.5 GB on each)
 and 28,954,624 with 4 (40.5 GB on each), instead of 4,416,512, and three prefill waves. Launches with Sparks are planned
-and tested on the CPU only so far. One RTX is refused: the experts alone take 150 GB.
-The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
+and tested on the CPU only so far.
+One RTX needs Sparks, because the experts alone take 150 GB. In the plan with 2 Sparks `auto` puts 17 of the 42 expert
+layers on the card (18 without the drafter) and 45 GB on each Spark, with a pool of 2,657,024 tokens and three prefill
+waves; this layout has not run on hardware yet.
+The DFlash2 drafter runs by default, split over two cards or whole on one, as with the other GLM Flash checkpoints;
 `TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
 parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
 4,416,512 to 4,082,688 tokens. Package and drafter each load by push or from a mount, whichever their own folder needs.
