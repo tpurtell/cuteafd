@@ -4060,7 +4060,7 @@ case "$speculator" in
         draft_revision=dd6ea892381880c614a3b6167efb37ebd6dc781f
       fi
       if [[ -z "$draft_revision" && "$family:$speculator" == ling33:dspark && "$drafter" == "$default_drafter" ]]; then
-        draft_revision=209b980dcb8f20f130dabf04f279fdb4ecfe6f0c
+        draft_revision=75169994ab632375fed7c84011b090390ab04abc
       fi
       draft_snapshot="$(snapshot_of "$drafter" "$draft_revision")" ||
         { [[ -z "$default_drafter" ]] || echo "download it (hf download $drafter${draft_revision:+ --revision $draft_revision}) or set SPECULATOR=off" >&2; exit 1; }

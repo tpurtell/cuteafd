@@ -1290,7 +1290,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
     if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
-                  "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+                  "75169994ab632375fed7c84011b090390ab04abc")
     if family_config.get("model_type") == "glm_loop":
         _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
                   "428b793910c9be5b32fe2113d88fd7c65943a44d")
@@ -4280,7 +4280,7 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     if drafts:
         draft = _kv_flag(plan, "--drafter-snapshot")
         assert draft == _kv_flag(serve, "--draft")
-        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/75169994ab632375fed7c84011b090390ab04abc")
         assert _kv_flag(plan, "--draft-kv-cache") == _kv_flag(serve, "--draft-kv-cache") == "fp8"
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
@@ -4390,7 +4390,7 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
 
 
 @pytest.mark.parametrize("override,model,revision", [
-    ("", "inclusionAI/Ling-3.3-flash-dspark", "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"),
+    ("", "inclusionAI/Ling-3.3-flash-dspark", "75169994ab632375fed7c84011b090390ab04abc"),
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
