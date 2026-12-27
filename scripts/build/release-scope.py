@@ -568,7 +568,9 @@ def requirements(repo, matrix, scope):
             programs = {'lfm3'}
         elif family == 'ling33':
             programs = {'ling33', 'ling332', 'ling3', 'ling32'}
-            if experts != {f'{g}:fp8' for g in packages.LING33_FP8_GEOMETRIES}:
+            if experts == {f'{g}:fp8' for g in packages.LING33_FP8_GEOMETRIES}:
+                programs.add('native_attention')
+            else:
                 programs.add('dense_trellis_k6')
                 slots = fitq_slot_packages(repo, experts)
                 require({p['geometry'] for p in slots.values()} == set(LING33_EXPERTS)
