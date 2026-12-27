@@ -270,6 +270,7 @@ pub struct GlmfInputs<'a> {
     pub prefill_lanes: u64,
     pub prefill_rows: u64,
     pub decode_rows: u64,
+    /// Bytes per value on the exchange between two cards ([`glmf_graphs::peer_value_bytes`]).
     pub partial_bytes: u64,
     pub max_context: u64,
     pub sequences: u64,
@@ -459,7 +460,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
         || i.cfg.dense.len() < i.layers || i.cfg.attention.len() < i.layers
         || i.resident.len() != ranks
         || i.pending_code.len() != ranks || i.drafter_scratch.len() != ranks
-        || ![2, 4].contains(&i.partial_bytes) || i.attention.first_owner as usize >= ranks {
+        || ![2, 4, 6].contains(&i.partial_bytes) || i.attention.first_owner as usize >= ranks {
         return Err(PlacementError::Inventory("GLM Flash rank/layer inventory"));
     }
     if i.drafter_requests.as_ref().is_some_and(|(resident, scratch)|
