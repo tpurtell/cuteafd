@@ -57,6 +57,10 @@ pub trait AttentionGraphTail {
     fn rollback(&mut self, checkpoint: Option<super::v41_block::FfnGraphState>);
     unsafe fn prepare(&mut self, stream: *mut c_void) -> Result<()>;
     unsafe fn enqueue(&mut self, attention: &QueuedSparseAttention, stream: *mut c_void) -> Result<()>;
+    fn supports_grouped_golden(&self) -> bool { false }
+    /// Same storage and stream contract as enqueue. False leaves the ordinary tail pending.
+    unsafe fn try_grouped_golden(&mut self, _attention: &QueuedSparseAttention,
+        _prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, _stream: *mut c_void) -> Result<bool> { Ok(false) }
     unsafe fn restore_warmup(&mut self) -> Result<()>;
     unsafe fn replay_state(&mut self) -> Result<()>;
 }
@@ -179,6 +183,32 @@ fn sparse_warmup_bit<const HEADS: usize>(rows: usize, source: bool, batched: boo
         _ => 3,
     };
     1 << (recipe + 4 * usize::from(source))
+}
+
+// Only the selected FP4-source layers of the encoder have a qualifying
+// producer. Keep replay, decode, packed units and compact TP2 on their own paths.
+fn grouped_golden_shape(step: Step, heads: usize, layer: usize, rows: usize,
+    requests: usize, batch: bool, selected: bool) -> bool {
+    step == Step::Prefill && heads == 64 && (2..20).contains(&layer)
+        && rows > cuteafd_core::V41_VOCAB_ROWS
+        && rows <= cuteafd_core::coordinator_programs::V41_PREFILL_MAX_ROWS as usize
+        && requests == 1 && !batch && selected
+}
+
+#[test]
+fn grouped_golden_excludes_decode_and_packed_prefill() {
+    let cap = cuteafd_core::V41_VOCAB_ROWS;
+    for rows in [1, cuteafd_core::V41_VERIFY_ROWS, cap, cap + 1, 2752, 2688, 4096, 4097] {
+        for layer in [0, 1, 2, 19, 20, 39] {
+            let eligible = (2..20).contains(&layer) && rows > cap && rows <= 4096;
+            assert_eq!(grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, false, true), eligible);
+            assert!(!grouped_golden_shape(Step::Decode, 64, layer, rows, 1, false, true));
+            assert!(!grouped_golden_shape(Step::Prefill, 32, layer, rows, 1, false, true));
+            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 2, false, true));
+            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, true, true));
+            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, false, false));
+        }
+    }
 }
 
 /// Exact-pointer (non-descriptor) keys at decode-band rows come only from short
@@ -352,6 +382,36 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
     ) -> Result<()> {
         f(self.storage.query.buffer.device_id, "sparse_attention", false, &mut self.graphs)
     }
+    fn grouped_golden_eligible(&self, queued: &QueuedSparseAttention, launches: &[RequestLaunch],
+        selected: Option<CuteafdDeviceBuffer>, batch: Option<&V41SparseBatch>,
+        tail: &Option<&mut dyn AttentionGraphTail>) -> bool {
+        self.storage.kernel.supports_grouped_golden()
+            && grouped_golden_shape(self.step, HEADS, queued.layer, queued.rows, launches.len(),
+                batch.is_some(), selected.is_some())
+            && tail.as_ref().is_some_and(|t| t.supports_grouped_golden())
+    }
+
+    unsafe fn enqueue_chain(&self, sink: CuteafdDeviceBuffer, launches: &[RequestLaunch],
+        selected: Option<CuteafdDeviceBuffer>, batch: Option<&V41SparseBatch>,
+        queued: &QueuedSparseAttention, tail: &mut Option<&mut dyn AttentionGraphTail>) -> Result<()> {
+        // Keep the BF16 producer contract intact during qualification, including
+        // on graph replay. An eligible WO-A reads the second, fused launch.
+        unsafe { self.enqueue(sink, launches, selected, batch)?; }
+        let grouped = self.grouped_golden_eligible(queued, launches, selected, batch, tail);
+        let Some(tail) = tail.as_deref_mut() else { return Ok(()); };
+        let stream = self.storage.stream.raw;
+        if grouped {
+            let l = &launches[0];
+            ensure!(l.width == 0 && l.rows == queued.rows, "grouped golden launch geometry differs");
+            let prefill = self.storage.kernel.grouped_golden(self.storage.query.buffer, sink,
+                self.storage.metadata.buffer, selected.context("grouped selection absent")?, &l.window,
+                l.source.as_ref().context("grouped source absent")?, queued.values, queued.rows)?;
+            // SAFETY: metadata, query, selection and cache owners are still held on this same stream.
+            if unsafe { tail.try_grouped_golden(queued, &prefill, stream)? } { return Ok(()); }
+        }
+        unsafe { tail.enqueue(queued, stream) }
+    }
+
     unsafe fn enqueue(
         &self,
         sink: CuteafdDeviceBuffer,
@@ -514,10 +574,9 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             Err(error) if cuteafd_ffi::is_small_graph(&error) => {
                 // SAFETY: the cold plan and tail retain the exact recorded backing.
                 unsafe {
-                    self.enqueue(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref())?;
-                    if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&QueuedSparseAttention {
+                    self.enqueue_chain(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref(), &QueuedSparseAttention {
                         values: slice(self.storage.output.buffer, 0, plan.rows * (HEADS*1024)),
-                        layer: plan.layer, rows: plan.rows }, self.storage.stream.raw)?; }
+                        layer: plan.layer, rows: plan.rows }, &mut tail)?;
                 }
                 return Ok(QueuedSparseAttention { values: slice(self.storage.output.buffer, 0, plan.rows * (HEADS*1024)),
                     layer: plan.layer, rows: plan.rows });
@@ -541,9 +600,8 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
     unsafe fn record_plan(&self, plan: &mut ColdSparse, tail: &mut Option<&mut dyn AttentionGraphTail>) -> Result<(*mut c_void, usize, usize, bool)> {
         let ColdSparse { sink, launches, selected, batch, layer, rows, ticket, .. } = plan;
         let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, ticket, || {
-            self.enqueue(*sink, launches, *selected, batch.as_ref())?;
-            if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&QueuedSparseAttention {
-                values: slice(self.storage.output.buffer, 0, *rows * (HEADS*1024)), layer: *layer, rows: *rows }, self.storage.stream.raw)?; }
+            self.enqueue_chain(*sink, launches, *selected, batch.as_ref(), &QueuedSparseAttention {
+                values: slice(self.storage.output.buffer, 0, *rows * (HEADS*1024)), layer: *layer, rows: *rows }, tail)?;
             Ok(())
         }) }?;
         // The transaction around this recording rolls the tail back only on an error.
@@ -818,6 +876,9 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             fingerprint.push(usize::MAX - 1); fingerprint.extend(identity);
             unsafe { tail.as_deref_mut().unwrap().prepare(self.storage.stream.raw)?; }
         }
+        if self.grouped_golden_eligible(&queued, &launches, selected, batch.as_ref(), &tail) {
+            fingerprint.push(usize::MAX - 2);
+        }
         let key = (layer, fingerprint.clone());
         let cached = if self.window.is_windowed() { None } else { self.graphs.cached_launch(&key).map(|owner| owner.raw) };
         if crate::shared::decode_graph::census::eager("sparse") {
@@ -825,8 +886,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             unsafe {
                 self.storage.stream.library.cuda_graph_census_call(self.storage.stream.raw, c"sparse", rows, false,
                     crate::shared::decode_graph::census::arm(), || {
-                        self.enqueue(sink, &launches, selected, batch.as_ref())?;
-                        if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&queued, self.storage.stream.raw)?; }
+                        self.enqueue_chain(sink, &launches, selected, batch.as_ref(), &queued, &mut tail)?;
                         Ok(())
                     })?;
             }
@@ -841,8 +901,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             tracing::debug!(target: "cuteafd::target_step", layer, rows,
                 retained=self.graph_count(layer), "V4.1 sparse attention eager binding");
             unsafe {
-                self.enqueue(sink, &launches, selected, batch.as_ref())?;
-                if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&queued, self.storage.stream.raw)?; }
+                self.enqueue_chain(sink, &launches, selected, batch.as_ref(), &queued, &mut tail)?;
             }
             return Ok(Some(queued));
         }
@@ -873,8 +932,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                 ticket: ticket.expect("capture miss reserved a ticket") };
             if needs_warmup {
                 let launched = (|| unsafe {
-                    self.enqueue(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref())?;
-                    if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&queued, self.storage.stream.raw)?; }
+                    self.enqueue_chain(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref(), &queued, &mut tail)?;
                     Ok(())
                 })();
                 if defer_warmup {
@@ -893,8 +951,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                 Err(error) if cuteafd_ffi::is_small_graph(&error) => {
                     // SAFETY: same persistent plan and tail as the rejected recording.
                     unsafe {
-                        self.enqueue(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref())?;
-                        if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&queued, self.storage.stream.raw)?; }
+                        self.enqueue_chain(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref(), &queued, &mut tail)?;
                     }
                     return Ok(Some(queued));
                 }

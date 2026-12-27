@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <mma.h>
+#include <type_traits>
 #ifdef CUTEAFD_V41_PREFILL_TMA
 #include <cuda/ptx>
 #endif
@@ -88,6 +89,59 @@ __device__ __forceinline__ uint64_t locate(const cuteafd_v41_sparse_kv_t& v,cons
   const uint64_t physical=uint64_t(v.pages[pos/256])*256+pos%256;
   return physical<v.source_capacity?((2ull<<62)|physical):UINT64_MAX;
 }
+struct GroupedOutput;
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+// One warp produces one 4096-column WO-A group. Keep both BF16
+// boundaries of the AOT path (normalized attention and inverse RoPE).
+struct GroupedOutput {
+  const float* frequencies;
+  uint32_t* values;
+  uint8_t* scales;
+  uint8_t* mma;
+
+  __device__ void store(const __nv_bfloat16* scratch) const {
+    const int lane=threadIdx.x%32, group=threadIdx.x/32;
+    const int row=blockIdx.x, rows=gridDim.x;
+#pragma unroll 1
+    for(int word=lane;word<1024;word+=32) {
+      const int head=group*8+word/128, col=(word%128)*4;
+      const auto* src=scratch?scratch+head*kKvStride+col:nullptr;
+      float v[4];
+#pragma unroll
+      for(int i=0;i<4;++i)v[i]=src?__bfloat162float(src[i]):0.f;
+      if(col>=448) {
+        const float* f=frequencies+row*64+col-448;
+#pragma unroll
+        for(int i=0;i<4;i+=2) {
+          const float x=v[i],y=v[i+1];
+          v[i]=__bfloat162float(__float2bfloat16_rn(__fmaf_rn(x,f[i],-__fmul_rn(y,-f[i+1]))));
+          v[i+1]=__bfloat162float(__float2bfloat16_rn(__fmaf_rn(y,f[i],__fmul_rn(x,-f[i+1]))));
+        }
+      }
+      float peak=fmaxf(fmaxf(fabsf(v[0]),fabsf(v[1])),fmaxf(fabsf(v[2]),fabsf(v[3])));
+#pragma unroll
+      for(int d=1;d<8;d*=2)peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,d));
+      // Pinned WO quantizer rounds the exponent up on any nonzero
+      // mantissa. A zero block has unit scale and preserves signed zeros.
+      const uint32_t bits=__float_as_uint(__fmul_rn(peak,1.f/448.f));
+      const uint8_t scale=peak==0.f?127:(bits+0x7fffff)>>23;
+      float inv;
+      asm("ex2.approx.f32 %0, %1;" : "=f"(inv) : "f"(float(127-scale)));
+      if(scale==0)inv=0.f;
+      const float4 scaled=make_float4(v[0]*inv,v[1]*inv,v[2]*inv,v[3]*inv);
+      values[(group*rows+row)*1024+word]=__nv_fp8x4_e4m3(scaled).__x;
+      if(lane%8==0) {
+        const int chunk=word/8;
+        scales[(group*rows+row)*128+chunk]=scale;
+        const int tile=group*((rows+127)/128)+row/128;
+        mma[(tile*32+chunk/4)*512+(row%32)*16+(row/32%4)*4+chunk%4]=scale;
+      }
+    }
+  }
+};
+
+#endif
+
 // One warp owns eight heads for the entire row. K Q^T and V^T P put
 // the same pair of heads in each lane, so a warp can do the whole
 // online softmax without exchanging partial sums with its neighbours.
@@ -187,7 +241,8 @@ struct PrefillWarp {
     }
   }
 
-  __device__ void finish(const float* sink,__nv_bfloat16* output,__nv_bfloat16* scratch) {
+  template<class Output>
+  __device__ void finish(const float* sink,Output output,__nv_bfloat16* scratch) {
     const int lane=threadIdx.x%32, first=(threadIdx.x/32)*8;
     // Transpose into the retired KV allocation for coalesced output.
 #pragma unroll
@@ -199,7 +254,9 @@ struct PrefillWarp {
         scratch[head*kKvStride+j*8+lane/4]=__float2bfloat16_rn(acc[j/2][2*(j%2)+h]/divisor);
     }
     __syncwarp();
-    for(int i=lane;i<512;i+=32) {
+    if constexpr(std::is_same_v<Output,GroupedOutput>) {
+      output.store(scratch);
+    } else for(int i=lane;i<512;i+=32) {
       const int head=first+i/64;
       *reinterpret_cast<uint4*>(output+head*512+(i%64)*8)=
           *reinterpret_cast<const uint4*>(scratch+head*kKvStride+(i%64)*8);
@@ -273,9 +330,19 @@ __device__ __forceinline__ void unpack_fp4(const uint64_t* refs,const uint8_t* p
 }
 
 // Grid-constant descriptor avoids a per-thread copy for dynamic source indexing.
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Heads=64,bool RegQ=false,
+    class Output=__nv_bfloat16*>
+#else
 template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Heads=64,bool RegQ=false>
+#endif
 __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* query,const float* sink,
-    const uint64_t* metadata,const int32_t* selected,__nv_bfloat16* output,
+    const uint64_t* metadata,const int32_t* selected,
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+    Output output,
+#else
+    __nv_bfloat16* output,
+#endif
     int width,const __grid_constant__ cuteafd_v41_sparse_kv_t uniform_view,float* partial,
     const uint64_t* window_begins,const cuteafd_v41_sparse_kv_t* row_views=nullptr) {
   const auto& v=Batched?row_views[blockIdx.x]:uniform_view;
@@ -286,6 +353,10 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     const uint64_t position=metadata[uint64_t(blockIdx.x)*10+3];
     width=position<127?int(position+1):128;
   }
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+  constexpr bool Quant=std::is_same_v<Output,GroupedOutput>;
+  static_assert(!Quant || RegQ);
+#endif
   static_assert(!RegQ || (!Split && !Batched && Groups==2 && SourceFP4 && Heads==64));
   static_assert(Groups==1 || Groups==2 || Groups==4);
   static_assert((Heads==32 || Heads==64) && Groups*16<=Heads);
@@ -310,6 +381,10 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     m[8]<=v.source_proposal_capacity && (!m[7] || (m[8]<v.source_proposal_capacity &&
       m[7]-1<=(v.source_proposal_capacity-1-m[8])/m[9]));
   if(!valid) {
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+    if constexpr(Quant)output.store(nullptr);
+    else
+#endif
     if constexpr(RegQ) {
       for(int i=global_tid;i<64*512;i+=256)output[uint64_t(row)*64*512+i]=__float2bfloat16(0);
     } else if constexpr(Split) {
@@ -521,6 +596,10 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     __syncthreads();
   }
   if constexpr(RegQ) {
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+    if constexpr(Quant)prefill.finish(sink,output,kv);
+    else
+#endif
     prefill.finish(sink,output+uint64_t(row)*64*512,kv);
   } else if constexpr(Groups==4) {
     // Two groups fit in the retired KV tile. Drain both pairs before reuse.
@@ -894,5 +973,23 @@ extern "C" int32_t cuteafd_v41_sparse_attention_heads32_batch_aot(
   auto* bytes=reinterpret_cast<uint8_t*>(partial);
   return cuteafd_v41_attention_heads32_aot_launch(query,device_views,metadata,selected,begins,
       sink,bytes,bytes+uint64_t(rows)*327680,output,rows,stream);
+}
+#endif
+
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+// Qualification only. The caller supplies disjoint AOT planes and the same
+// validated inputs as the immediately preceding BF16 launch.
+int32_t test_v41_grouped_output(const uint16_t* query,const float* sink,
+    const uint64_t* metadata,const int32_t* selected,const cuteafd_v41_sparse_kv_t& v,
+    const uint64_t* begins,int rows,const float* frequencies,uint8_t* values,
+    uint8_t* scales,uint8_t* mma,cudaStream_t stream) {
+  if(rows<=CUTEAFD_V41_VOCAB_ROWS || rows>4096 || v.compressed!=2)return cudaErrorInvalidValue;
+  const auto status=cudaFuncSetAttribute(attend<false,2,true,false,64,true,GroupedOutput>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize,kPrefillBytes);
+  if(status!=cudaSuccess)return status;
+  const GroupedOutput output{frequencies,reinterpret_cast<uint32_t*>(values),scales,mma};
+  attend<false,2,true,false,64,true,GroupedOutput><<<rows,256,kPrefillBytes,stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(query),sink,metadata,selected,output,0,v,nullptr,begins);
+  return cudaGetLastError();
 }
 #endif
