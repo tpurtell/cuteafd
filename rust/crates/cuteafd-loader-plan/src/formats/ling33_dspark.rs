@@ -576,7 +576,8 @@ impl Ling33DsparkRuntimeLayout {
         }
 
         // 4. Draft block forward & MoE / MLA / Markov / Confidence workspaces.
-        let max_batch_rows = (slots * config.block_size).min(max_decode_rows).max(config.block_size);
+        // Whole blocks only: the kernels never see a block split across two launches (60 of 64 rows, 125 of 128).
+        let max_batch_rows = (slots.min(max_decode_rows / config.block_size).max(1)) * config.block_size;
         let page_table_width = cache.layers[0].table_width();
         let max_splits = 16usize;
         let attn_part_bytes = align_1024(max_batch_rows * heads * max_splits * config.kv_lora_rank * 2)
@@ -804,6 +805,14 @@ mod tests {
             Path::new("/tmp/ling33-dspark"), cfg.clone(), MlaKvLayout::Fp8,
             16, 262_144, LING33_DSPARK_TAP_ROWS, 3, 64, 64, 2 << 30, true,
         ).unwrap();
+        assert_eq!(layout.max_batch_rows, 60);
+        for (slots, decode_rows, rows) in [(64, 128, 125), (64, 64, 60), (16, 128, 80), (1, 64, 5), (16, 3, 5)] {
+            let layout = Ling33DsparkRuntimeLayout::plan(
+                Path::new("/tmp/ling33-dspark"), cfg.clone(), MlaKvLayout::Fp8,
+                slots, 262_144, LING33_DSPARK_TAP_ROWS, 3, decode_rows, 64, 2 << 30, true,
+            ).unwrap();
+            assert_eq!(layout.max_batch_rows, rows, "{slots} slots, {decode_rows} rows");
+        }
         assert_eq!(layout.weights.id(), "ling33/draft");
         assert!(layout.weight_arena_bytes() >= LING33_DSPARK_CHECKPOINT_BYTES + 157_184 * 4 + 128);
         assert!(layout.weight_arena_bytes() < LING33_DSPARK_CHECKPOINT_BYTES + 2 * 1024 * 1024);
