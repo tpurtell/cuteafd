@@ -77,7 +77,8 @@ impl Cards {
     fn prefill(&mut self, s: usize, rows: usize) -> Result<()> {
         let (rope, start) = (RopePositions::default(), self.lens[s]);
         self.window.reserve(s, start, rows)?;
-        let unit = Gathered::new(&LAYOUT, &self.window, &Span { slot: s, pages: &self.pages[s], start, rows, rope: &rope }, STAGING)?;
+        let unit = Gathered::new(&LAYOUT, &self.window, &[Span { slot: s, pages: &self.pages[s], start, rows, rope: &rope }],
+            STAGING..STAGING + self.window.geometry().table_width(rows))?;
         let shape = unit.tables.sequences[0];
         let page = |memory: &Memory, id: usize| memory[id * PAGE_ROWS..][..PAGE_ROWS].to_vec();
         let mut stored = self.own.clone();
@@ -94,7 +95,7 @@ impl Cards {
                     staging[(unit.window_place(owner) + 2 * n) * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize));
                 }
             }
-            for (owner, store) in unit.tail.iter().flat_map(|&(owner, stores)| stores.map(|store| (owner, store))) {
+            for (owner, store) in unit.tails.iter().flat_map(|&(owner, stores)| stores.map(|store| (owner, store))) {
                 let block = store.block(PAGE_ROWS, 0, 1);
                 staging[block.to..][..block.bytes].clone_from_slice(&self.own[owner][block.from..][..block.bytes]);
             }
@@ -165,12 +166,13 @@ fn both_gpus_choose_the_same_places_for_a_unit() {
     cards.prefill(0, 1000).unwrap();
     cards.window.reserve(0, 1000, 700).unwrap();
     let rope = RopePositions::default();
-    let unit = Gathered::new(&LAYOUT, &cards.window, &Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }, STAGING).unwrap();
+    let unit = Gathered::new(&LAYOUT, &cards.window, &[Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }],
+        STAGING..STAGING + cards.window.geometry().table_width(700)).unwrap();
     // 1000 rows are 15 pages and a part of one, which is gathered on its own; 1700 are 26 and a part of one.
     assert_eq!([0, 1].map(|gpu| (unit.pages(gpu, false), unit.pages(gpu, true))), [(8, 14), (7, 13)]);
     // Rows 873 to 999 are still read: pages 13, 14 and a part of 15.
     assert_eq!((unit.window[0].len(), unit.window[1].len()), (1, 1));
-    let (owner, [history, window]) = unit.tail.unwrap();
+    let (owner, [history, window]) = unit.tails[0];
     assert_eq!((owner, history), (1, Store { from: cards.pages[0][15] as usize / 2, to: 15, first: 0, rows: 40 }));
     assert_eq!((window.to, window.rows), (STAGING + 2, 40));
     assert_eq!([0, 1].map(|gpu| unit.window_place(gpu)), [STAGING + 1, STAGING]);
@@ -191,8 +193,39 @@ fn wrong_pages_are_refused() {
     cards.window.reserve(0, 0, 200).unwrap();
     let swapped = cards.pages[0].iter().map(|page| page ^ 1).collect::<Vec<_>>();
     let span = |pages| Span { slot: 0, pages, start: 0, rows: 200, rope: &rope };
-    assert!(Gathered::new(&LAYOUT, &cards.window, &span(&swapped), STAGING).is_err());
-    assert!(Gathered::new(&LAYOUT, &cards.window, &span(&cards.pages[0]), 3).is_err());
+    assert!(Gathered::new(&LAYOUT, &cards.window, &[span(&swapped)], STAGING..STAGING + 4).is_err());
+    assert!(Gathered::new(&LAYOUT, &cards.window, &[span(&cards.pages[0])], 3..7).is_err());
     assert!(StepTables::decode(&LAYOUT, &cards.window, &[Span { rows: 100, ..span(&swapped) }], 128, 0).is_err());
     assert!(StepTables::prefill(&LAYOUT, &cards.window, &[span(&cards.pages[0])]).is_err());
+}
+
+#[test]
+fn packed_restores_gather_prefixes_before_partial_pages_on_both_owners() -> Result<()> {
+    let mut cards = Cards::new(2);
+    let rope = RopePositions::default();
+    let spans = [(0, 193, 3), (1, 257, 1)].map(|(slot, start, rows)| Span {
+        slot, pages: &cards.pages[slot], start, rows, rope: &rope,
+    });
+    for span in &spans {
+        cards.window.restore(span.slot, span.start)?;
+        cards.window.reserve(span.slot, span.start, span.rows)?;
+    }
+    // Slot 0 retains logical pages 1..=3, slot 1 pages 2..=4. Each has one partial prefix row.
+    let gather = |pages| Gathered::new(&LAYOUT, &cards.window, &spans, STAGING..STAGING + pages);
+    assert!(gather(5).unwrap_err().to_string().contains("window page"));
+    let unit = gather(6)?;
+    assert_eq!(unit.before, [4, 3]);
+    assert_eq!(unit.within, [5, 4]);
+    assert_eq!(unit.tables.page_table, [0, 1, 2, 7, 4, 3, 6, 5, 8]);
+    let w = STAGING as i32;
+    assert_eq!(unit.tables.window_table, [-1, w, w + 1, w + 4, w + 2, w + 5, w + 3]);
+    for (slot, owner, history, window, rows) in [(0, 1, 7, STAGING + 4, 3), (1, 0, 8, STAGING + 5, 1)] {
+        let h = cards.pages[slot][3 + slot] as usize / 2;
+        let v = cards.window.pages(slot)?.last().unwrap().id as usize;
+        assert_eq!(unit.tails[slot], (owner, [Store { from: h, to: history, first: 0, rows: 1 },
+            Store { from: v, to: window, first: 0, rows: 1 }]));
+        assert_eq!(unit.store_history[owner], [Store { from: history, to: h, first: 1, rows }]);
+        assert_eq!(unit.store_window[owner], [Store { from: window, to: v, first: 1, rows }]);
+    }
+    Ok(())
 }

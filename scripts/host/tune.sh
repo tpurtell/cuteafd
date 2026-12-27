@@ -9,7 +9,9 @@ if [[ ${1:-} == fabric-lossless ]]; then
 fi
 
 COORDINATOR_IDLE_LATENCY_US=50
-SPARK_IDLE_LATENCY_US=200
+# Sparks have no idle policy (TJ 2026-12-27, Ask #430). Older versions of this script
+# disabled their states from this latency up; apply clears those bits again.
+SPARK_CLEAR_IDLE_LATENCY_US=200
 SYSFS=$(realpath -m -- "${TUNE_SYSFS_ROOT:-/sys}")
 # Every path below hangs off this root: / would be the real host, taken for a fixture.
 if [[ -z $SYSFS || $SYSFS == / ]]; then echo 'TUNE_SYSFS_ROOT must not be the root directory.' >&2; exit 2; fi
@@ -60,7 +62,7 @@ if [[ -z $ROLE ]]; then
 fi
 case $ROLE in
     coordinator) IDLE_LATENCY_US=$COORDINATOR_IDLE_LATENCY_US ;;
-    spark) IDLE_LATENCY_US=$SPARK_IDLE_LATENCY_US ;;
+    spark) IDLE_LATENCY_US= ;;
     *) usage >&2; exit 2 ;;
 esac
 if ((DRY_RUN)) && [[ $ACTION != @(apply|install|uninstall) ]]; then usage >&2; exit 2; fi
@@ -333,7 +335,11 @@ if [[ $ACTION == install ]]; then
     ACTION=apply
     INSTALL=1
 fi
-printf 'role=%s idle_disable_latency_us>=%s mode=%s\n' "$ROLE" "$IDLE_LATENCY_US" "$ACTION"
+if [[ $ROLE == coordinator ]]; then
+    printf 'role=%s idle_disable_latency_us>=%s mode=%s\n' "$ROLE" "$IDLE_LATENCY_US" "$ACTION"
+else
+    printf 'role=%s idle states: no policy mode=%s\n' "$ROLE" "$ACTION"
+fi
 
 policies=("$SYSFS"/devices/system/cpu/cpufreq/policy*)
 if ((${#policies[@]} == 0)); then
@@ -357,12 +363,20 @@ done
 
 states=("$SYSFS"/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*)
 if [[ $ACTION == report ]] && ((${#states[@]} == 0)); then
-    row cpuidle unknown "disable states with latency >= $IDLE_LATENCY_US us"
+    row cpuidle unknown "$(
+        if [[ $ROLE == coordinator ]]; then echo "disable states with latency >= $IDLE_LATENCY_US us"; else echo 'site policy (read-only)'; fi)"
 fi
 for state in "${states[@]}"; do
     latency=$(read_value "$state/latency")
     target=unknown
-    if [[ $latency =~ ^[0-9]+$ ]]; then
+    if [[ $ROLE == spark ]]; then
+        target='site policy (read-only)'
+        # Only the states the old policy disabled; a disabled shallow state stays disabled.
+        if [[ $ACTION == apply && $latency =~ ^[0-9]+$ && $(read_value "$state/disable") == 1 ]] &&
+            ((10#$latency >= SPARK_CLEAR_IDLE_LATENCY_US)); then
+            write_value "$state/disable" 0
+        fi
+    elif [[ $latency =~ ^[0-9]+$ ]]; then
         target=0
         if ((10#$latency >= IDLE_LATENCY_US)); then target=1; fi
     fi

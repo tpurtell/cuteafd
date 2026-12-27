@@ -10,7 +10,7 @@ use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, 
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::dense_trellis::{A8StackKey, FITQ_A8_DECODE_MAX_ROWS, package_a8_stack, validate_package_a8_decode_striped};
-use cuteafd_loader_placement::plan::fitq_decode::Request;
+use cuteafd_loader_placement::plan::{fitq_decode::{NoInt8, Request}, fitq_programs::Int8Programs};
 
 /// Routed INT8 requires all experts resident on RTX.
 pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
@@ -22,10 +22,91 @@ pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
 impl CoreInventory {
     /// Check before the no-body fast path in both layout selection and admission.
     pub fn check_decode_body(&self, policy: Policy) -> Result<()> {
-        ensure!(!policy.dense() || self.runs_fitq(),
-            "EXL3_DECODE=core:int8 requires a FITQ dense body; set EXL3_DECODE=exact");
+        ensure!(!policy.dense() || self.runs_fitq(), NoInt8("this checkpoint's dense core has no FITQ matrices".into()));
         Ok(())
     }
+
+    /// Whether the installed programs decode this core in INT8, with the MLA layers split over the cards and with whole
+    /// ones on each. A build with only some of the programs is refused, and one with none says so with [`NoInt8`].
+    pub fn check_int8_decode(&self, cfg: &GlmNextConfig, ranks: usize, decode_rows: usize, manifest: &serde_json::Value)
+        -> Result<()> {
+        self.check_decode_body(Policy::Int8)?;
+        let whole = vec![0; cfg.layers];
+        let owners = [None, Some(whole.as_slice())];
+        self.int8_decode(cfg, cfg.layers, ranks, &owners[..ranks], decode_rows, manifest).map(drop)
+    }
+
+    /// The INT8 decode programs of every body matrix and stack under each of `owners`, the homes of the MLA layers.
+    fn int8_decode(&self, cfg: &GlmNextConfig, layers: usize, ranks: usize, owners: &[Option<&[u8]>], decode_rows: usize,
+        manifest: &serde_json::Value) -> Result<Int8Decode> {
+        let mut found = Int8Decode { stacks: vec![BTreeMap::new(); ranks], ..Default::default() };
+        let mut installed = Int8Programs::default();
+        // Each missing program once, with the first matrix that needs it.
+        let (mut missing, mut named) = (BTreeSet::new(), Vec::new());
+        for (owners, layer) in owners.iter().flat_map(|owners| (0..layers).map(move |layer| (owners, layer))) {
+            let owner = owners.and_then(|o| (cfg.attention[layer] == super::GlmNextAttention::Mla).then_some(o[layer]));
+            for (rank, weights) in self.layer_weights(cfg, layer, ranks, owner)?.into_iter().enumerate() {
+                for weight in weights.values() {
+                    let key = decode_key(weight);
+                    if found.scratch.contains_key(&key) || missing.contains(&key) { continue; }
+                    let (k, n, side, bits, book) = key;
+                    match validate_package_a8_decode_striped(manifest, k, n, side, bits, book, decode_rows)
+                        .with_context(|| weight.stem.clone())? {
+                        Some(bundle) => {
+                            installed.found();
+                            found.scratch.insert(key, bundle.scratch);
+                            found.programs.extend(bundle.programs);
+                        }
+                        None => {
+                            missing.insert(key);
+                            named.push(format!("{} ({book} K{k} N{n} side {side})", weight.stem));
+                        }
+                    }
+                }
+                for group in STACK_GROUPS {
+                    let Some(matrices) = group.iter().map(|&name| weights.get(name).map(|w|
+                        (w.shape, w.width(), w.codebook.native_name(w.bits),
+                            self.sign_in.get(&w.stem).filter(|_| w.side == TrellisSide::Output)))).collect::<Option<Vec<_>>>()
+                        else { continue; };
+                    let Some(key) = stack_key(&matrices)
+                        .with_context(|| format!("GLM Flash layer {layer} group {group:?}"))? else { continue; };
+                    if found.stacks[rank].contains_key(&key) { continue; }
+                    match package_a8_stack(manifest, &key, decode_rows.min(FITQ_A8_DECODE_MAX_ROWS))
+                        .with_context(|| format!("GLM Flash layer {layer} group {group:?}"))? {
+                        Some(stack) => {
+                            installed.found();
+                            found.programs.extend(stack.programs);
+                            found.stacks[rank].insert(key, stack.scratch);
+                        }
+                        None => {
+                            let name = format!("the stack {} ({} N{})", group.join("+"), matrices[0].2, matrices[0].0[0]);
+                            if !named.contains(&name) { named.push(name); }
+                        }
+                    }
+                }
+            }
+        }
+        if !named.is_empty() {
+            installed.missing(format!("no INT8 decode program for the dense core: {}", named.join(", ")));
+        }
+        installed.decode("glmf")?;
+        Ok(found)
+    }
+}
+
+/// What tells the programs of a dense matrix apart: inputs, outputs, side, width and codebook.
+type DecodeKey = (usize, usize, usize, usize, &'static str);
+
+fn decode_key(w: &CoreWeightLayout) -> DecodeKey {
+    (w.shape[1], w.shape[0], if w.side == TrellisSide::Input { 2 } else { 1 }, w.width(), w.codebook.native_name(w.bits))
+}
+
+/// The INT8 decode programs of a core: scratch bytes by matrix, and by stack on each rank.
+#[derive(Default)]
+struct Int8Decode {
+    scratch: BTreeMap<DecodeKey, usize>,
+    stacks: Vec<BTreeMap<A8StackKey, usize>>,
+    programs: BTreeSet<String>,
 }
 
 pub const STACK_GROUPS: [&[&str]; 3] = [
@@ -48,7 +129,7 @@ pub fn stack_key<T: Eq>(matrices: &[([usize; 2], usize, &str, Option<T>)]) -> Re
     let k = shape[1];
     ensure!(matrices.iter().all(|m| m.0 == shape), "GLM Flash stack shapes differ");
     ensure!(class.is_some() && matrices.iter().all(|m| &m.3 == class),
-        "GLM Flash stacked INT8 decode requires one sign_in record and matching suh and program, set EXL3_DECODE=exact");
+        NoInt8("matrices that share an INT8 decode launch need one sign_in record, with matching suh and program".into()));
     let widths = matrices.iter().map(|m| m.0[0]).collect();
     Ok(Some(A8StackKey::new(k, widths, bits, book).context("invalid GLM Flash INT8 stack geometry")?))
 }
@@ -152,7 +233,6 @@ impl CoreCharges {
         let owned = owned_mla(cfg, layers, ranks, owners.is_some());
         core.check_decode_body(core_precision.fitq_decode)?;
         let int8 = core_precision.fitq_decode.dense();
-        let mut stacks = vec![BTreeSet::new(); ranks];
         let mut bodies = vec![Vec::new(); ranks];
         let mut native_names = vec![[BTreeSet::new(), BTreeSet::new()]; ranks];
         let mut bf16_shapes = BTreeSet::new();
@@ -161,18 +241,6 @@ impl CoreCharges {
         for layer in 0..layers {
             let owner = owners.and_then(|o| (cfg.attention[layer] == super::GlmNextAttention::Mla).then_some(o[layer]));
             for (rank, weights) in core.layer_weights(cfg, layer, ranks, owner)?.into_iter().enumerate() {
-                if int8 {
-                    for group in STACK_GROUPS {
-                        if let Some(matrices) = group.iter().map(|&name| weights.get(name).map(|w|
-                            (w.shape, w.width(), w.codebook.native_name(w.bits),
-                                core.sign_in.get(&w.stem).filter(|_| w.side == TrellisSide::Output)))).collect::<Option<Vec<_>>>() {
-                            if let Some(key) = stack_key(&matrices)
-                                .with_context(|| format!("GLM Flash layer {layer} group {group:?}"))? {
-                                stacks[rank].insert(key);
-                            }
-                        }
-                    }
-                }
                 bodies[rank].extend(weights.into_values());
             }
             for (rank, weights) in core.layer_native(cfg, layer, ranks, owner)?.into_iter().enumerate() {
@@ -202,9 +270,7 @@ impl CoreCharges {
         let mut fused_keys = BTreeSet::new();
         let mut a8_bytes = BTreeMap::new();
         let mut prefill_keys = BTreeSet::new();
-        let mut prefill_programs = cuteafd_loader_placement::plan::fitq_programs::Int8Programs::default();
-        let mut decode_bytes = BTreeMap::new();
-        const NEED_INT8: &str = "GLM Flash INT8 decode requires CUTEAFD_FITQ_A8_DECODE=glmf; set EXL3_DECODE=exact";
+        let mut prefill_programs = Int8Programs::default();
         let mut mul1_fused_head = false;
         for weight in bodies.iter().flatten().chain(head.iter()) {
             if weight.codebook.is_fitq() { cuteafd_ffi::dense_trellis::validate_fitq_abi(manifest)?; }
@@ -243,16 +309,6 @@ impl CoreCharges {
                 fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, is_head));
             }
             programs.extend(resolved);
-            if int8 && !is_head {
-                let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
-                if let std::collections::btree_map::Entry::Vacant(entry) = decode_bytes.entry(key) {
-                    let needed = || format!("{}: {NEED_INT8}", weight.stem);
-                    let bundle = validate_package_a8_decode_striped(manifest, key.0, key.1, side, key.3, book, decode_rows)
-                        .with_context(needed)?.with_context(needed)?;
-                    entry.insert(bundle.scratch);
-                    programs.extend(bundle.programs);
-                }
-            }
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook.is_fitq() {
                 let key = (weight.shape[1], weight.shape[0], side, weight.width(), book);
@@ -264,6 +320,9 @@ impl CoreCharges {
                 }
             }
         }
+        let int8_decode = if int8 { core.int8_decode(cfg, layers, ranks, &[owners], decode_rows, manifest)? }
+            else { Int8Decode::default() };
+        programs.extend(int8_decode.programs);
         if !prefill_keys.is_empty() {
             ensure!(prefill_programs.prefill()?, "int8 prefill: the package has no FITQ A8 prefill programs for \
                 GLM Flash; use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact");
@@ -312,9 +371,7 @@ impl CoreCharges {
                     None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows, has_fused(w), book, w.width())?,
                 };
                 let layout = if int8 && !prefill {
-                    let side = if w.side == TrellisSide::Input { 2 } else { 1 };
-                    let key = (w.shape[1], w.shape[0], side, w.width(), book);
-                    let bytes = *decode_bytes.get(&key).context("missing GLM Flash INT8 decode scratch")?;
+                    let bytes = *int8_decode.scratch.get(&decode_key(w)).context("missing GLM Flash INT8 decode scratch")?;
                     layout.with_a8_decode(bytes)?
                 } else { layout };
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
@@ -380,12 +437,9 @@ impl CoreCharges {
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
             let mul1_prefill = mul1_route(&body, sms[rank], &mut programs)?;
             let mut decode = projection(&body, decode_rows, false)?;
-            for key in &stacks[rank] {
-                let stack = package_a8_stack(manifest, key, decode_rows.min(FITQ_A8_DECODE_MAX_ROWS))
-                    .context(NEED_INT8)?.context(NEED_INT8)?;
+            for (key, &scratch) in int8_decode.stacks.get(rank).into_iter().flatten() {
                 let slot = decode.as_mut().context("missing GLM Flash decode slot")?;
-                slot.cover_joined_a8_decode_stack(slot.rows, key.output(), stack.scratch)?;
-                programs.extend(stack.programs);
+                slot.cover_joined_a8_decode_stack(slot.rows, key.output(), scratch)?;
             }
             let prefill = if mul1_prefill.as_ref().is_some_and(|owner| owner.precision == Precision::A8) {
                 None

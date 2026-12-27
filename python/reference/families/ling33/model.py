@@ -77,21 +77,30 @@ def index_features(x, q_low, cos, sin, w, c):
     return rotate_front(queries, cos, sin), keys, project("weights_proj", x)
 
 
-def sparse_mask(start, stop, features, c, device):
+def sparse_mask(start, stop, features, c, device, *, width=None):
     """Only complete blocks compete. A partial block retains its causal prefix."""
-    rows = torch.arange(start, stop, device=device)[:, None]
-    visible = torch.arange(stop, device=device) <= rows
+    width = stop if width is None else width
+    rows = torch.arange(start, width, device=device)[:, None]
+    cols = torch.arange(width, device=device)
+    visible = (cols <= rows) & (cols < stop)
     r = c.index_compress_ratio
-    count = stop // r
-    if count * r <= c.index_topk:
+    valid_k = stop // r
+    if valid_k * r <= c.index_topk:
         return visible
+    count = width // r
     queries, keys, weights = features
-    scores = queries[start:stop] @ keys[:count].T
-    scores = (scores.relu() * weights[start:stop, :, None]).sum(1)
-    complete = torch.arange(1, count + 1, device=device) * r <= rows + 1
+    pad_q = width - stop
+    pad_k = count - valid_k
+    q_tile = F.pad(queries[start:stop], (0, 0, 0, 0, 0, pad_q)) if pad_q else queries[start:stop]
+    k_tile = F.pad(keys[:valid_k], (0, 0, 0, pad_k)) if pad_k else keys[:valid_k]
+    w_tile = F.pad(weights[start:stop], (0, 0, 0, pad_q)) if pad_q else weights[start:stop]
+    scores = q_tile @ k_tile.T
+    scores = (scores.relu() * w_tile[:, :, None]).sum(1)
+    block_end = torch.arange(1, count + 1, device=device) * r
+    complete = (block_end <= rows + 1) & (block_end <= stop)
     best = scores.masked_fill(~complete, -torch.inf).topk(c.index_topk // r).indices
     keep = (~complete).scatter(1, best, True)
-    visible[:, :count*r] &= keep.repeat_interleave(r, dim=1)
+    visible[:, :count * r] &= keep.repeat_interleave(r, dim=1)
     return visible
 
 
@@ -117,15 +126,25 @@ def attention(x, w, c, positions, numerics):
     output = []
     for start in range(0, len(x), tile):
         stop = min(start + tile, len(x))
+        valid = stop - start
+        width = start + tile
         plain, rot = q[start:stop].split([c.qk_nope_head_dim, c.qk_rope_head_dim], -1)
+        rot = ling.rotate(rot, cos[start:stop], sin[start:stop])
+        pad_q = tile - valid
+        pad_k = width - stop
+        if pad_q:
+            plain = F.pad(plain, (0, 0, 0, 0, 0, pad_q))
+            rot = F.pad(rot, (0, 0, 0, 0, 0, pad_q))
         absorbed = torch.einsum("thd,hdr->thr", plain, w["attention.w_kc"])
-        query = torch.cat((absorbed, ling.rotate(rot, cos[start:stop], sin[start:stop])), -1)
-        scores = (query @ key[:stop].T) * c.qk_head_dim ** -0.5
-        keep = sparse_mask(start, stop, features, c, x.device)
+        query = torch.cat((absorbed, rot), -1)
+        key_tile = F.pad(key[:stop], (0, 0, 0, pad_k)) if pad_k else key[:stop]
+        latent_tile = F.pad(latent[:stop], (0, 0, 0, pad_k)) if pad_k else latent[:stop]
+        scores = (query @ key_tile.T) * c.qk_head_dim ** -0.5
+        keep = sparse_mask(start, stop, features, c, x.device, width=width)
         probs = scores.masked_fill_(~keep[:, None], -torch.inf).softmax(-1)
-        context = probs @ latent[:stop]
+        context = probs @ latent_tile
         values = torch.einsum("thr,hrd->thd", context, w["attention.w_vc"])
-        output.append(values * gate[start:stop, :, None])
+        output.append(values[:valid] * gate[start:stop, :, None])
     return project("dense", torch.cat(output).flatten(1))
 
 

@@ -6,10 +6,7 @@
 use super::{Ling33Attention, Ling33Config};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::{
-    core_width, fitq_dense_code, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5,
-    FITQ_Q3K5, FITQ_Q3K5P5,
-};
+use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code, FITQ_DENSE_WIDTHS};
 use cuteafd_loader_io::formats::fitq2::{Bf16Rows, Kind, Manifest, Record};
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice,
@@ -29,19 +26,8 @@ pub const HEAD: &str = "lm_head.weight";
 pub const VISION: &str = "model.visual.";
 pub const VISION_PROJ: &str = "linear_proj.";
 
-/// Full dense FITQ 2.0 code ladder (`fq2..fq6 + plain8`), matching `glm5_flash::core::NATIVE_CORE_WIDTHS`.
-pub const CORE_WIDTHS: &[usize] = &[
-    4,
-    6,
-    8,
-    FITQ_FQ2,
-    FITQ_Q3K2P5,
-    FITQ_FQ3,
-    FITQ_Q2K3P5,
-    FITQ_Q3K4P5,
-    FITQ_Q3K5,
-    FITQ_Q3K5P5,
-];
+/// Program widths (`core_width`) of the dense matrices: `fq0p5` through `fq6` and `plain8`.
+pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
 /// Vision tower geometry shared verbatim with Ling-3.2-flash (`qwen3_moe_vit` + `linear_proj`).
 pub const VISION_MAX_MERGED_ROWS: usize = 4096;
@@ -172,7 +158,7 @@ pub(super) enum Forms {
     Head,
     /// Decoded BF16 matrix (`kv_a_proj_with_mqa` and the 111 vision matrices): `Kind::Decoded` or exact BF16.
     DecodedBf16,
-    /// Dense FITQ core (`CORE_WIDTHS`: `fq2..fq6 + plain8`), or left in exact BF16.
+    /// Dense FITQ core (`CORE_WIDTHS`), or left in exact BF16.
     Core,
     /// Routed FITQ expert (`Kind::Linear` only).
     Expert,
@@ -608,7 +594,7 @@ pub(super) fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored
             let code = *marker as usize;
             ensure!(
                 forms == Forms::Expert || (fitq_dense_code(code) && CORE_WIDTHS.contains(&core_width(code))),
-                "{name}: no Ling-3.3-flash program runs a dense matrix in {}, only in fq2..fq6 and plain8",
+                "{name}: no Ling-3.3-flash program runs a dense matrix in {} (only fq0p5 to fq6 and plain8)",
                 code_name(*marker)
             );
             Stored::Fitq { code }
@@ -691,7 +677,7 @@ impl Catalog {
                     ensure!(
                         self.get(&name)?.stored != Stored::Exact(DType::Bf16),
                         "{name}: no Ling-3.3-flash program splits this matrix between two cards in BF16; \
-                         it must be in fq2..fq6 or plain8, or the model must run on one card"
+                         it must be encoded in FITQ, or the model must run on one card"
                     );
                 }
             }
