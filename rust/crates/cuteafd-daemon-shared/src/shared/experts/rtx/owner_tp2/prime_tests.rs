@@ -1,4 +1,4 @@
-//! What startup launches of the routed experts that two cards reduce onto one, over the stub library.
+//! What startup and the steps launch of the routed experts that two cards reduce onto one, over the stub library.
 
 use super::*;
 use crate::shared::{experts::{qwen4_moe::ResidentExperts, rtx::{qwen4_moe::Qwen4MoeRank, ExpertInput, PartialDtype, Routes,
@@ -138,10 +138,87 @@ fn a_failed_warm_up_drains_both_cards_before_it_frees_the_operands() -> Result<(
     Ok(())
 }
 
-/// The native Qwen4 MoE experts bind a decode and a prefill program, or one for both. Startup launches what they bind, on
-/// one card and on two.
+/// One card's half that notes how each step after startup names its phase.
+struct Named<'a> {
+    rank: u8,
+    output: Allocation<'a>,
+    ran: Rc<RefCell<Vec<(Option<UsagePhase>, usize)>>>,
+}
+
+impl RtxExpertLayer for Named<'_> {
+    fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+    fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+    fn uses_fp8_input(&self) -> bool { false }
+    fn layers(&self) -> &[usize] { &LAYERS }
+    fn device(&self) -> i32 { self.output.device.id }
+    fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+    fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+    unsafe fn enqueue(&mut self, _: usize, rows: usize, _: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+        self.ran.borrow_mut().push((None, rows));
+        Ok(())
+    }
+    unsafe fn enqueue_phase(&mut self, phase: UsagePhase, _: usize, rows: usize, _: ExpertInput, _: Routes, _: *mut c_void,
+        _: &mut dyn FnMut()) -> Result<()> {
+        self.ran.borrow_mut().push((Some(phase), rows));
+        Ok(())
+    }
+}
+
+/// The planes of one step on its owning card: input, routes, shared rows and output.
+struct Step<'a>([Allocation<'a>; 5]);
+
+impl<'a> Step<'a> {
+    fn new(device: Device<'a>, rows: usize, hidden: usize, topk: usize) -> Result<Self> {
+        let plane = |row: usize| Allocation::new(device, rows * row, TEST);
+        Ok(Self([plane(hidden * 2)?, plane(topk * 4)?, plane(topk * 4)?, plane(hidden * 2)?, plane(hidden * 2)?]))
+    }
+    fn routes(&self) -> Routes { Routes { ids: self.0[1].buffer.ptr, weights: self.0[2].buffer.ptr } }
+    /// A decode (or verify) or a prefill step of `rows` rows.
+    fn run(&self, pair: &mut OwnerTp2<'_>, phase: UsagePhase, owner: usize, layer: usize, rows: usize) -> Result<()> {
+        let (input, shared, output) = (self.0[0].buffer.ptr, self.0[3].buffer.ptr, self.0[4].buffer.ptr);
+        // SAFETY: the owner's disjoint planes hold the most rows and outlive both streams, which the stub runs at once.
+        unsafe { match phase {
+            UsagePhase::Decode => pair.enqueue(owner, layer, rows, input, self.routes(), shared, output),
+            UsagePhase::Prefill => pair.enqueue_prefill(owner, layer, rows, input, self.routes(), shared, output),
+        } }
+    }
+}
+
+/// Decode and prefill steps name their phase to both cards' lanes, whatever their rows and whichever card owns them. The
+/// steps of a family that doesn't tell them apart name none.
 #[test]
-fn startup_launches_the_decode_and_the_prefill_program_of_qwen4_moe() -> Result<()> {
+fn every_step_names_its_phase_to_both_cards() -> Result<()> {
+    use UsagePhase::{Decode, Prefill};
+    let fixture = Fixture::build_for_tests()?;
+    let library = cards(&fixture)?;
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+    let ranks = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+    let ran = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
+    let lane = |rank: usize| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(Named { rank: rank as u8,
+        output: Allocation::new(devices[rank], ROWS * HIDDEN * 2, TEST)?, ran: ran[rank].clone() })) };
+    let mut pair = OwnerTp2::new(&library, ranks, [lane(0)?, lane(1)?], HIDDEN, TOPK, ROWS, DECODE_ROWS, false, "test")?;
+    for owner in 0..2 {
+        for ran in &ran { ran.borrow_mut().clear(); }
+        let step = Step::new(devices[owner], ROWS, HIDDEN, TOPK)?;
+        for (phase, rows) in [(Decode, 1), (Decode, DECODE_ROWS), (Prefill, 5), (Prefill, ROWS)] {
+            step.run(&mut pair, phase, owner, LAYERS[0], rows)?;
+        }
+        // SAFETY: as in `Step::run`.
+        unsafe { pair.enqueue_routed(owner, LAYERS[0], 5, step.0[0].buffer.ptr, step.routes(), step.0[4].buffer.ptr)?; }
+        for ran in &ran {
+            assert_eq!(*ran.borrow(), [(Some(Decode), 1), (Some(Decode), DECODE_ROWS), (Some(Prefill), 5), (Some(Prefill), ROWS),
+                (None, 5)], "owner {owner}");
+        }
+        for stream in &streams { stream.drain()?; }
+    }
+    Ok(())
+}
+
+/// The native Qwen4 MoE experts bind a decode and a prefill program, or one for both. Startup launches what they bind, on
+/// one card and on two, and on two each step then runs its phase's program, whatever its rows.
+#[test]
+fn qwen4_moe_launches_its_decode_and_its_prefill_program_at_startup_and_by_phase() -> Result<()> {
     const LAYER: usize = 7;
     let (hidden, topk) = (2048, 8);
     let base: serde_json::Value = serde_json::from_str(include_str!(
@@ -167,6 +244,14 @@ fn startup_launches_the_decode_and_the_prefill_program_of_qwen4_moe() -> Result<
         let lane = |rank: usize| Qwen4MoeRank::new(ResidentExperts::test_resident_layer(devices[rank], &programs, LAYER, capacities,
             units, units * 256, (cards_used, rank))?);
         let rows = capacities[capacities.len() - 1];
+        // Card, program and rows of each launch since the last look.
+        let launched = || -> Result<Vec<_>> {
+            let launched = fixture.program_launches(&library)?.iter()
+                .map(|launch| (launch.device, capacities[launch.index as usize], launch.scalars[0] as usize)).collect();
+            fixture.record_program_launches(&library)?;
+            Ok(launched)
+        };
+        let every: Vec<_> = (0..cards_used as i32).flat_map(|card| capacities.iter().map(move |&capacity| (card, capacity, capacity))).collect();
         fixture.record_program_launches(&library)?;
         if cards_used == 1 {
             let mut lane = lane(0)?;
@@ -176,14 +261,22 @@ fn startup_launches_the_decode_and_the_prefill_program_of_qwen4_moe() -> Result<
             unsafe { crate::shared::experts::rtx::prime_programs(&mut lane, ExpertInput::Bf16(input.buffer.ptr),
                 Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr }, rows, streams[0].raw)?; }
             streams[0].drain()?;
+            assert_eq!(launched()?, every, "one card");
         } else {
             let ranks = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
-            OwnerTp2::new(&library, ranks, [Box::new(lane(0)?), Box::new(lane(1)?)], hidden, topk, rows, 64, false, "qwen4moe")?;
+            let mut pair = OwnerTp2::new(&library, ranks, [Box::new(lane(0)?), Box::new(lane(1)?)], hidden, topk, rows, 64, false, "qwen4moe")?;
+            assert_eq!(launched()?, every, "two cards");
+            for owner in 0..2 {
+                let step = Step::new(devices[owner], rows, hidden, topk)?;
+                for (phase, program, most) in [(UsagePhase::Decode, capacities[0], 64), (UsagePhase::Prefill, rows, rows)] {
+                    for live in [1, 5, 16, most] {
+                        step.run(&mut pair, phase, owner, LAYER, live)?;
+                        assert_eq!(launched()?, [owner, 1 - owner].map(|card| (card as i32, program, live)), "{phase:?}, {live} rows");
+                    }
+                }
+                for stream in &streams { stream.drain()?; }
+            }
         }
-        let launched: Vec<_> = fixture.program_launches(&library)?.iter()
-            .map(|launch| (launch.device, capacities[launch.index as usize], launch.scalars[0] as usize)).collect();
-        let every: Vec<_> = (0..cards_used as i32).flat_map(|card| capacities.iter().map(move |&capacity| (card, capacity, capacity))).collect();
-        assert_eq!(launched, every, "{cards_used} cards");
     } }
     Ok(())
 }

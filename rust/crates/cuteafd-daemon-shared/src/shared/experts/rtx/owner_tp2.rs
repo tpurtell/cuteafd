@@ -166,6 +166,8 @@ impl<'a> OwnerTp2<'a> {
             weights: ptr.cast::<u8>().wrapping_add(layout.weights).cast() }
     }
 
+    /// A decode or verify step's experts and shared add, on the ranks' decode programs.
+    ///
     /// # Safety
     /// Input/routes/shared/output belong to owner, cover rows, are disjoint
     /// except the read-only operands, and stay live until both streams drain.
@@ -173,7 +175,7 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, shared: *const c_void, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the retained input/output and ordering contract.
-        unsafe { self.enqueue_destination(false, owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
+        unsafe { self.enqueue_destination(Some(UsagePhase::Decode), owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
     }
 
     /// [`Self::enqueue`] for a prefill step, on the ranks' prefill programs.
@@ -184,10 +186,11 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue_prefill(&mut self, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, shared: *const c_void, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the retained input/output and ordering contract.
-        unsafe { self.enqueue_destination(true, owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
+        unsafe { self.enqueue_destination(Some(UsagePhase::Prefill), owner, layer, rows, input, routes, Destination::Shared { shared, output }) }
     }
 
     /// Routed-only reduction; the family owns its single shared add and residual update.
+    /// Its steps name no phase, so the ranks' lanes must pick a program that holds any admitted rows.
     ///
     /// # Safety
     /// Input/routes/output belong to owner, cover rows and are disjoint. All
@@ -196,15 +199,15 @@ impl<'a> OwnerTp2<'a> {
     pub unsafe fn enqueue_routed(&mut self, owner: usize, layer: usize, rows: usize,
         input: *const c_void, routes: crate::shared::experts::rtx::Routes, output: *mut c_void) -> Result<()> {
         // SAFETY: forwards the same retained operands without a shared-add operand.
-        unsafe { self.enqueue_destination(false, owner, layer, rows, input, routes, Destination::Routed(output)) }
+        unsafe { self.enqueue_destination(None, owner, layer, rows, input, routes, Destination::Routed(output)) }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_destination(&mut self, prefill: bool, owner: usize, layer: usize, rows: usize, input: *const c_void,
+    unsafe fn enqueue_destination(&mut self, phase: Option<UsagePhase>, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
         self.exchange.require_live()?;
         // SAFETY: caller retains and orders the selected reduction/add destination.
-        let result = unsafe { self.enqueue_live(prefill, owner, layer, rows, input, routes, destination) };
+        let result = unsafe { self.enqueue_live(phase, owner, layer, rows, input, routes, destination) };
         if result.is_err() {
             // Publish independently, but the whole-engine boundary owns drainage.
             crate::shared::decode_graph::fatal_drain(self.exchange.publish_abort(), "owner RTX enqueue abort");
@@ -213,7 +216,7 @@ impl<'a> OwnerTp2<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn enqueue_live(&mut self, prefill: bool, owner: usize, layer: usize, rows: usize, input: *const c_void,
+    unsafe fn enqueue_live(&mut self, phase: Option<UsagePhase>, owner: usize, layer: usize, rows: usize, input: *const c_void,
         routes: crate::shared::experts::rtx::Routes, destination: Destination) -> Result<()> {
         use crate::shared::experts::rtx::PartialDtype;
         ensure!(owner < 2 && (1..=self.max_rows).contains(&rows), "invalid owner TP2 owner/rows");
@@ -249,8 +252,10 @@ impl<'a> OwnerTp2<'a> {
             // A failed rank launch publishes both abort words from the home device
             // before returning, so no queued peer wait outlives its producer.
             unsafe {
-                if prefill { expert.enqueue_phase(UsagePhase::Prefill, layer, rows, input, routes, stream, &mut abort)?; }
-                else { expert.enqueue(layer, rows, input, routes, stream, &mut abort)?; }
+                match phase {
+                    Some(phase) => expert.enqueue_phase(phase, layer, rows, input, routes, stream, &mut abort)?,
+                    None => expert.enqueue(layer, rows, input, routes, stream, &mut abort)?,
+                }
             }
         }
         let elems = rows * self.hidden;
