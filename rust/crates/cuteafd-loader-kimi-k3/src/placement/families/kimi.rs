@@ -1083,6 +1083,23 @@ impl Recipe for KimiRecipe {
         cuteafd_loader_placement::placement::planner::fixed_request_tails(&mut contract.components, self.maximum_pages,
             &[allocation::GRAPH_RESERVE, allocation::CODE_OWNER,
                 allocation::CONTEXT_ESTIMATE, allocation::CONTEXT_MEASURED])?;
+        // The TP2 exchange words share blocks with the selected fixed requests.
+        // Pool-scaled drafter payloads retain their exact runtime extents.
+        if self.gpus == 2 {
+            // Enumerating unrelated choices (notably whole vision towers) would
+            // multiply the attention, onboard and draft domains past the solver cap.
+            let small = contract.components.iter().filter(|component| match &component.kind {
+                ComponentKind::Allocation { template, .. } => template.view.is_none()
+                    && matches!(template.location.device, Device::Coordinator(_))
+                    && !matches!(template.category, Category::Runtime | Category::Reserved)
+                    && !independent_request(template.bytes),
+                ComponentKind::AllocationGranularity(owner) => owner.backings.iter()
+                    .any(|backing| backing.requests.iter().any(|&bytes| !independent_request(bytes))),
+                _ => false,
+            }).cloned().collect::<Vec<_>>();
+            contract.components.extend(pooled_small_request_selections(&small,
+                &contract.variables, contract.phase_order, self.maximum_pages)?);
+        }
         contract.components.extend(self.shaped_components(request)?);
         Ok(contract)
     }
@@ -1652,6 +1669,53 @@ mod tests {
             recipe.fixed = vec![invalid];
             assert!(recipe.prepare(&single()).is_err());
         }
+    }
+
+    #[test]
+    fn peer_exchange_rounds_one_receive_and_pools_the_words_on_each_gpu() -> anyhow::Result<()> {
+        use crate::families::kimi_k3::core::{CoreInventory, CoreSplit};
+        use cuteafd_loader_placement::formats::native_attention::NativeProjection;
+        let mut recipe = recipe();
+        recipe.gpus = 2;
+        recipe.owners.clear();
+        recipe.attention.fill(LayerMode::HeadSplit);
+        recipe.records_per_page = vec![0; 2];
+        recipe.records_by_layer.fill([0; 2]);
+        recipe.experts = None;
+        recipe.arenas.clear();
+        let mut native = CoreInventory::default();
+        native.native.insert("language_model.model.layers.0.self_attn.o_proj".into(),
+            NativeProjection { shape: [7168, 12288], split: CoreSplit::Input, fp8: false });
+        let shared = CoreInventory { shared_pmul_k2: true, ..Default::default() };
+        for (core, width) in [(CoreInventory::default(), 2), (native, 4), (shared, 4)] {
+            for (rows, diagnostics) in [(64, false), (640, true), (2752, false), (4096, true)] {
+                let demands = allocation::exchange_demands(&core, rows, diagnostics)?;
+                recipe.fixed = demands.iter().map(FixedOwner::ready).collect();
+                let contract = recipe.prepare(&single())?;
+                let facts = contract.facts(&vec![0; contract.variables.len()], 1)?;
+                let receive = (rows * 7168 * width) as u64;
+                let block = 2_u64 << 20;
+                let peak = if receive <= 1 << 20 { block } else { receive.next_multiple_of(block) + block };
+                let mut limits = budgets(&[(peak, peak); 2], 0, &[0; 2], &[])?;
+                let usage = evaluate(&facts, &limits)?;
+                assert!(usage.iter().all(|row| row.owned + row.opaque == peak));
+                for rank in 0..2 {
+                    let mut sizes = facts.allocations.iter().filter(|a| a.location == Location::coordinator(rank))
+                        .map(|a| a.bytes).collect::<Vec<_>>();
+                    sizes.sort_unstable();
+                    let mut expected = vec![256, 256, receive];
+                    if diagnostics {
+                        expected.push((2 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>() as u64).max(256));
+                        expected.sort_unstable();
+                    }
+                    assert_eq!(sizes, expected);
+                    limits[rank as usize].logical_bytes -= 1;
+                    assert!(matches!(evaluate(&facts, &limits), Err(Refusal::Capacity { .. })));
+                    limits[rank as usize].logical_bytes += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
