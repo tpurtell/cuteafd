@@ -223,6 +223,9 @@ impl RtxExpertLayer for Exlr8Rtx<'_> {
     fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
     fn uses_fp8_input(&self) -> bool { true }
     fn layers(&self) -> &[usize] { &self.owner.layers }
+    fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
+        [1, DECODE_ROWS.min(rows), rows].map(|rows| (UsagePhase::Prefill, rows)).to_vec()
+    }
     fn device(&self) -> i32 { self.owner.device.id }
     fn workspace_bytes(&self) -> usize { self.owner.workspace_bytes }
     fn output(&self) -> *mut c_void { self.output.buffer.ptr }

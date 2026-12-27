@@ -369,6 +369,7 @@ impl RtxExpertLayer for LingExl3<'_> {
     fn group_rows(&self, _rows: usize) -> Result<usize> { Ok(1) }
     fn weight_read_bytes(&self) -> Result<usize> { Ok(self.weight_read_bytes) }
 
+    fn prime_rows(&self) -> usize { ROWS }
     unsafe fn prime(&mut self, input: ExpertInput, routes: Routes, stream: *mut c_void) -> Result<()> {
         for bank in 0..self.executions.len() {
             let index = self.route.iter().position(|&(b, _)| b == bank).context("unused Ling EXL3 bank")?;
