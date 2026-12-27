@@ -51,6 +51,8 @@ pub type Dev<'a> = DeviceAllocation<'a>;
 mod allocation;
 #[path = "dflash_context.rs"]
 pub mod context_split;
+#[path = "dflash_ling33.rs"]
+mod ling33;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "dflash_physical_fixtures.rs"]
 pub mod physical_tests;

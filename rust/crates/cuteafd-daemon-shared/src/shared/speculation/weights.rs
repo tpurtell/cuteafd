@@ -85,7 +85,7 @@ impl Source {
     pub fn native_rect(&self, name: &str, shape: &[usize], dtype: DType) -> Result<Rect> {
         let tensor = self.tensors.get(name).with_context(|| format!("drafter checkpoint has no {name}"))?;
         ensure!(tensor.dtype == dtype, "{name}: expected {dtype:?}, found {:?}", tensor.dtype);
-        let width = match dtype { DType::Bf16 => 2, DType::F8E4M3 | DType::U8 => 1,
+        let width = match dtype { DType::Bf16 => 2, DType::F8E4M3 | DType::U8 => 1, DType::F32 => 4,
             _ => anyhow::bail!("unsupported native drafter encoding {dtype:?}") };
         let bytes = shape.iter().try_fold(width, |n: usize, &d| n.checked_mul(d))
             .with_context(|| format!("{name}: native tensor byte count overflow"))?;
