@@ -178,9 +178,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         }),
     };
 
-    let programs = launch.program_set();
     let (mut budgets, mut code) = (Vec::new(), Vec::new());
     for gpu in 0..gpus {
+        let programs = launch.program_set_on(gpu, request.draft.map(|facts| facts.kv_cache))?;
         let location = vec![Location::coordinator(gpu as u8)];
         let headroom = reserve::gpu("ling33");
         match &request.cards {

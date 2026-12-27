@@ -42,11 +42,11 @@ pub(in crate::families::ling33) fn snapshot(dir: &std::path::Path) -> Result<()>
 }
 
 /// What a plan would have admitted for the small model on `gpus` cards, with a file that has the weights' header.
-fn admitted(dir: &std::path::Path, target: &Ling33Config, gpus: usize, kv: MlaKvLayout) -> Result<Ling33Drafter> {
+fn admitted(dir: &std::path::Path, target: &Ling33Config, gpus: usize, kv: MlaKvLayout, context: usize) -> Result<Ling33Drafter> {
     let config = config()?;
     write_weights(dir, &config);
     let capacity = GlmDraftCapacity::new(SLOTS, SLOTS, config.block_size)?;
-    let layout = MlaDraftRuntimeLayout::ling33(&config, capacity, CONTEXT, CONTEXT, 188, kv)?;
+    let layout = MlaDraftRuntimeLayout::ling33(&config, capacity, context, context, 188, kv)?;
     let home = DraftHome::of(gpus);
     let bridge = match home {
         DraftHome::Gpu0 => Vec::new(),
@@ -66,12 +66,17 @@ pub(in crate::families::ling33) struct Bench<'a> {
 
 /// The small model on `gpus` cards with records `kv`, and the drafter with rings `rings` on its home card.
 pub(in crate::families::ling33) fn drafting(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
+    drafting_within(gpus, kv, rings, CONTEXT, run)
+}
+
+/// As [`drafting`], with rings laid out for sequences of `context` rows.
+fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
     let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30 };
     on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, extra, |mut rig| {
         let (_, library) = rig.fixture();
         let dir = tempfile::tempdir()?;
-        let admitted = admitted(dir.path(), rig.cfg(), gpus, rings)?;
+        let admitted = admitted(dir.path(), rig.cfg(), gpus, rings, context)?;
         assert_eq!(admitted.taps.boundaries(), [2, 3, 4]);
         // The file has no weights, so they are bound and not read.
         let drafter = Drafter::start(library, rig.programs, &admitted, rig.backend.engine(), &rig.backend.host(), |load| Ok(recording(load)?.0))?;
@@ -172,6 +177,36 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
         }).with_context(|| format!("{gpus} GPUs"))?;
     }
     Ok(())
+}
+
+/// A block that would cross the end of the context is not drafted: its request goes on without drafts, alone and beside
+/// one that has room, which keeps its own. A block that ends with the context is drafted. Planted mistake: every
+/// request that asks is in the batch, and the drafter refuses all of them.
+#[test]
+fn a_request_without_room_for_a_block_goes_on_without_drafts() -> Result<()> {
+    // Half of the fixture's units, so that a request at the end of the context has another beside it.
+    const END: usize = CONTEXT / 2;
+    drafting_within(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, END, |mut bench| {
+        let ask = |bench: &mut Bench<'_>, members: &mut [(&Placement, &mut DraftState, usize)]| -> Result<Vec<usize>> {
+            let mut seqs = members.iter_mut().map(|(placement, seq, depth)| DraftSeq { placement: *placement, seq: &mut **seq, depth: *depth }).collect::<Vec<_>>();
+            let drafted = bench.rig.backend.draft(&mut seqs, &mut DraftTiming::default(), &mut bench.selector)?;
+            ensure!(drafted.iter().zip(members.iter()).all(|(tokens, (_, seq, _))| tokens.len() == seq.confidence.len()), "scores without drafts");
+            Ok(drafted.iter().map(Vec::len).collect())
+        };
+        let (mut roomy, mut roomy_draft) = (bench.admit(0, 300)?, DraftState::default());
+        bench.prefill(&bench.rig.pages, &mut roomy, &mut roomy_draft, 100)?;
+        // The scheduler asks for at most the rows that are left less one. A block that ends with the context first.
+        let (mut last, mut draft) = (bench.admit(1, END)?, DraftState::default());
+        for (left, drafts) in [(5, 4), (3, 0)] {
+            let rows = END - left - last.len;
+            bench.prefill(&bench.rig.pages, &mut last, &mut draft, rows)?;
+            assert_eq!(ask(&mut bench, &mut [(&last, &mut draft, left - 1)])?, [drafts], "alone, {left} rows before the end");
+            assert_eq!(ask(&mut bench, &mut [(&last, &mut draft, left - 1), (&roomy, &mut roomy_draft, 5)])?, [drafts, 5], "{left} rows before the end, beside another");
+            assert_eq!(ask(&mut bench, &mut [(&roomy, &mut roomy_draft, 5), (&last, &mut draft, left - 1)])?, [5, drafts], "{left} rows before the end, behind another");
+            assert_eq!(bench.frontier(1)?, (0, END - left));
+        }
+        Ok(())
+    })
 }
 
 /// Prompts that run as one unit hand over each one's rows at its own place in the staging, and a member that does not

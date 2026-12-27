@@ -394,16 +394,19 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     }
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
-    let wanted = launch.program_set();
+    // By card: the drafter's programs are code of its home card.
+    let rings = args.draft.as_ref().map(|_| args.draft_kv_cache);
+    let wanted = (0..ids.len()).map(|gpu| launch.program_set_on(gpu, rings)).collect::<Result<Vec<_>>>()?;
     let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
-        let (loaded, skipped) = programs.load_matching(|name| wanted.names.iter().any(|wanted| wanted == name))?;
+        let wanted = &ids.iter().zip(&wanted).find(|(&card, _)| card == id).context("programs for a card that is not the launch's")?.1.names;
+        let (loaded, skipped) = programs.load_matching(|name| wanted.iter().any(|wanted| wanted == name))?;
         tracing::info!(device = id, loaded, skipped, "Ling-3.3 programs loaded");
         if ids.len() == 2 { library.peer_exchange_initialize()?; }
         Ok(())
     })?;
     let policy = MemoryPolicy::current();
     let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
-        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted)? })).collect::<Result<_>>()?;
+        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted[rank])? })).collect::<Result<_>>()?;
     let mut planned = Planned::solve(args, launch, prefill, Machine { cards: Cards::Measured(cards), sparks, host, sms }, replies)?;
     let solved = planned.admitted.solved.clone();
     planned.publish(args);

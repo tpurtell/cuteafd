@@ -9,7 +9,7 @@ use crate::families::ling33::{experts::tests::install_card_programs, owners::Own
 use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena}, memory_report::ready, token_io::TokenSelector};
 use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::{planner::{Allocation, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
+use cuteafd_loader_placement::{formats::fitq2::{rank_arena_layout, RoutedLayerStaging}, placement::{planner::{Allocation, CoordinatorDevices, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
 use rustix::fs::{setxattr, XattrFlags};
 use std::{collections::BTreeSet, path::Path, sync::{Mutex, Weak}};
 
@@ -64,7 +64,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let programs = own.path().join(build.programs.file_name().context("no list of programs")?);
     let (snapshot, programs) = (build.dir.path().display().to_string(), programs.display().to_string());
     let mut line = vec!["ling33-golden", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--rtx-expert-layers", "all", "--vision", "off"];
-    if gpus == 2 { line.extend(["--split-device", "1"]); }
+    if gpus == 2 && !flags.contains(&"--split-device") { line.extend(["--split-device", "1"]); }
     let mut args = Line::try_parse_from(line.iter().chain(flags))?.args;
     args.check()?;
     if let Err(set) = cuteafd_core::set_expert_geometry(routed::GEOMETRY) { ensure!(set == routed::GEOMETRY, "geometry {set:?}"); }
@@ -74,8 +74,9 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
     fixture.extent_only(&library)?;
-    for (gpu, &(total, used)) in measured[..gpus].iter().enumerate() {
-        fixture.configure_memory_usage(&library, gpu as i32, total as usize, used as usize)?;
+    let ids = args.devices();
+    for (&id, &(total, used)) in ids.iter().zip(&measured[..gpus]) {
+        fixture.configure_memory_usage(&library, id, total as usize, used as usize)?;
     }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
@@ -89,7 +90,6 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     }
     fixture.register_programs(&library, read(&args.manifest)?["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
-    let ids = args.devices();
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_for_sms(&args.manifest, 188))?;
 
@@ -108,8 +108,9 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
         let card = Card::of(launch, gpu);
         weights_push::adopt(&card, &DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("ling33/weights"))?)
     })?;
-    let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
-        arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
+    // A push names a card's arena by the card's number, which the plan's layout has only for the cards 0 and 1 in order.
+    let arenas = devices.iter().zip(&checked).map(|(&device, card)| arrived(device,
+        &rank_arena_layout(device.id, "fitq2", &card.layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?, &card.layers)).collect::<Result<_>>()?;
     let experts = experts::adopt_cards(&devices, &view, &launch.bank, checked, arenas)?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
@@ -273,19 +274,27 @@ fn server(gpus: usize, flags: &[&str]) -> Result<()> {
 /// The server with the drafter: whole on the only card, and on the second of two behind the bridge. Every buffer of
 /// the drafter is the plan's, and the cards hold the plan's bytes. Without `--draft` the same launch has none of it.
 #[test]
-fn the_server_with_a_drafter_on_one_card_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8") }
+fn the_server_with_a_drafter_on_one_card_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &[]) }
 #[test]
-fn the_server_with_a_drafter_on_two_cards_holds_what_its_plan_says() -> Result<()> { drafting(2, "fp8") }
+fn the_server_with_a_drafter_on_two_cards_holds_what_its_plan_says() -> Result<()> { drafting(2, "fp8", &[]) }
 #[test]
-fn the_server_with_a_drafter_and_bms_pages_holds_what_its_plan_says() -> Result<()> { drafting(2, "i8") }
+fn the_server_with_a_drafter_and_bms_pages_holds_what_its_plan_says() -> Result<()> { drafting(2, "i8", &[]) }
+/// The plan counts the cards from 0 and the arena of the drafter's weights has its card's number in its name.
+#[test]
+fn the_server_with_a_drafter_on_card_1_alone_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &["--device", "1"]) }
+#[test]
+fn the_server_with_a_drafter_on_two_cards_in_reverse_order_holds_what_its_plan_says() -> Result<()> {
+    drafting(2, "fp8", &["--device", "1", "--split-device", "0"])
+}
 
-fn drafting(gpus: usize, rings: &str) -> Result<()> {
+fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir()?;
     crate::families::ling33::draft::tests::snapshot(dir.path())?;
-    let (path, what) = (dir.path().display().to_string(), format!("{gpus} GPUs, rings in {rings}"));
+    let (path, what) = (dir.path().display().to_string(), format!("{gpus} GPUs {cards:?}, rings in {rings}"));
     let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072", "--draft", &path, "--draft-kv-cache", rings];
     if rings == "i8" { flags.extend(["--mla-kv-cache", "i4m"]); }
+    flags.extend(cards);
     started(mounted()?, gpus, &flags, |args, runtime, allocated| {
         let (planned, backend) = (runtime.planned, &runtime.backend);
         let drafter = backend.drafter()?;
@@ -315,7 +324,8 @@ fn drafting(gpus: usize, rings: &str) -> Result<()> {
             }
         }
         // And the plan names nothing of the drafter that it has not allocated.
-        let facts = &planned.admitted.solved.facts;
+        // The arena of the weights has its card's number in its name, as the comparison maps it.
+        let facts = &CoordinatorDevices::new(&memory.devices)?.remap_plan_weight_arenas(&memory.plan)?.facts;
         let named = facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.") || owner.id.starts_with("ling33/draft/"))
             .filter(|owner| owner.view.is_none() && owner.lifetime.contains(Phase::Ready, facts.phase_order)).map(|owner| owner.id.clone()).collect::<BTreeSet<_>>();
         let found = receipts.iter().filter(|receipt| receipt.allocation.view.is_none()).map(|receipt| receipt.allocation.id.clone()).collect::<BTreeSet<_>>();

@@ -198,3 +198,27 @@ fn without_sparks_the_plan_says_what_the_drafter_displaces() {
         }
     }
 }
+
+/// The drafter's thirteen programs are code of its home card, and of no card in a launch that does not draft: in the
+/// set a start loads before it measures, and in what the plan allows the card for code.
+#[test]
+fn the_drafters_programs_are_code_of_its_home_card_alone() -> anyhow::Result<()> {
+    let case = Case::new(false);
+    for gpus in [1, 2] {
+        let (launch, plain) = case.inputs(gpus, 4, None)?;
+        let base = launch.program_set();
+        for rings in [MlaKvLayout::Fp8, MlaKvLayout::I8] {
+            let drafter = cuteafd_ffi::ling33_draft::names(rings)?;
+            let (_, drafting) = case.inputs(gpus, 4, Some(rings))?;
+            for gpu in 0..gpus {
+                let (set, home) = (launch.program_set_on(gpu, Some(rings))?, gpu == gpus - 1);
+                assert_eq!(launch.program_set_on(gpu, None)?, base, "{gpus} cards, card {gpu}: a launch that does not draft");
+                let more = set.names.iter().filter(|name| !base.names.contains(name)).cloned().collect::<Vec<_>>();
+                assert_eq!(more, if home { drafter.to_vec() } else { Vec::new() }, "{gpus} cards, card {gpu}, rings {rings}");
+                assert_eq!(set.names.len(), base.names.len() + more.len());
+                assert_eq!(drafting.code[gpu] - plain.code[gpu], set.module_bytes() - base.module_bytes(), "{gpus} cards, card {gpu}: the plan's code");
+            }
+        }
+    }
+    Ok(())
+}

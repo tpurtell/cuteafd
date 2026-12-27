@@ -63,6 +63,8 @@ pub struct Drafter<'a> {
     library: &'a NativeLibrary,
     /// Bytes that the plan has for the library's upload bank.
     uploads: u64,
+    /// Rows of the longest sequence the rings are laid out for.
+    context: usize,
     /// The rows of the last prefill call of one sequence that are staged: its slot, the first row and how many.
     prefilled: Cell<Option<(usize, usize, usize)>>,
 }
@@ -101,7 +103,8 @@ impl<'a> Drafter<'a> {
         })?.into_inner();
         let common = home.settle(common, &admitted.bridge)?;
         let uploads = admitted.layout.owners().iter().find(|owner| owner.id == UPLOADS).context("the drafter's layout has no upload bank")?.bytes as u64;
-        Ok(Self { taps: admitted.taps.clone(), common, library, uploads, prefilled: Cell::new(None) })
+        let context = admitted.layout.cache().layers.first().context("the drafter's layout has no rings")?.context();
+        Ok(Self { taps: admitted.taps.clone(), common, library, uploads, context, prefilled: Cell::new(None) })
     }
 
     /// What the drafter and, on GPU 1, its bridge have allocated, under the plan's names, and the bank that the library
@@ -187,7 +190,9 @@ impl<'a> Drafter<'a> {
         self.common.update_rotary(&rows, &rotary)
     }
 
-    /// One block of proposals for every sequence that asks for some, cut to its depth.
+    /// One block of proposals for every sequence that asks for some, cut to its depth. The drafter computes whole
+    /// blocks only, so a sequence with less than a block's rows left before the end of the context gets none, whatever
+    /// it asks for: the others' batch would be refused with it.
     pub fn draft(&self, engine: &Engine<'a>, host: &Host<'a>, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming)
         -> Result<Vec<Vec<u32>>> {
         let started = std::time::Instant::now();
@@ -195,7 +200,7 @@ impl<'a> Drafter<'a> {
         let mut wanted = Vec::new();
         for (n, seq) in sequences.iter_mut().enumerate() {
             seq.seq.confidence.clear();
-            if seq.depth == 0 { continue; }
+            if seq.depth == 0 || seq.placement.len + block > self.context { continue; }
             ensure!(seq.seq.ready, "Ling-3.3 drafts for slot {} without a context", seq.placement.slot);
             wanted.push((n, DflashSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("no token to draft from")?,
                 position: seq.placement.len, valid_from: seq.seq.valid_from }, block_shift(seq.placement, block)?));
