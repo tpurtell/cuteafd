@@ -158,6 +158,8 @@ pub struct Exl3Worker<'a> {
     layer_ids: Vec<usize>,
     layer: usize,
     executor_id: u64,
+    /// The first of the model's experts that this worker's group holds (`Self::for_rank`).
+    first_expert: i32,
     /// Mapped requests return queued; the owner emits each reply after its unit fence.
     deferred: bool,
     /// A deferred request whose expert timing publishes at [`Self::complete`]:
@@ -340,7 +342,15 @@ impl Exl3Banks {
 }
 
 /// EXL3's pinned per-unit route staging as wave-staging route planes.
-struct Exl3Routes<'s, 'a> { staging: &'s [HostAllocation<'a>], weights_offset: usize, library: &'a NativeLibrary }
+struct Exl3Routes<'s, 'a> { staging: &'s [HostAllocation<'a>], weights_offset: usize, first_expert: i32,
+    library: &'a NativeLibrary }
+/// `request`'s routes for the programs of a group whose experts start at `first_expert`: they count the group's own experts
+/// from 0 and skip every number outside their range, so the routes of the other groups' experts add nothing here.
+fn copy_group_routes(request: &BackboneRequest<'_>, first_expert: i32, ids: &mut [i32], weights: &mut [f32]) -> Result<()> {
+    request.copy_routes_into(ids, weights)?;
+    if first_expert != 0 { ids.iter_mut().for_each(|id| *id -= first_expert); }
+    Ok(())
+}
 impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
     fn pack(&mut self, slot: usize, request: &BackboneRequest<'_>) -> Result<()> {
         let routes = request.rows() as usize * cuteafd_core::expert_geometry().topk as usize;
@@ -348,7 +358,7 @@ impl<'a> super::super::execution::waves::UnitRoutes<'a> for Exl3Routes<'_, 'a> {
         let base = self.staging.get(slot).context("EXL3 route staging slot")?.buffer.ptr.cast::<u8>();
         // SAFETY: two disjoint typed planes inside the exclusively owned pinned slot.
         unsafe {
-            request.copy_routes_into(std::slice::from_raw_parts_mut(base.cast::<i32>(), routes),
+            copy_group_routes(request, self.first_expert, std::slice::from_raw_parts_mut(base.cast::<i32>(), routes),
                 std::slice::from_raw_parts_mut(base.add(self.weights_offset).cast::<f32>(), routes))
         }
     }
@@ -970,6 +980,24 @@ impl<'a> Exl3Worker<'a> {
         )
     }
 
+    /// This worker as `rank` of all the Sparks in `world`. They may be several groups that hold different experts, with the
+    /// layout's TP ranks in each (Ling-3.3-flash on 4 Sparks: two groups of two). A new worker counts as its group alone.
+    pub fn for_rank(mut self, world: cuteafd_transport::expert::SparkWorld, rank: usize) -> Result<Self> {
+        let layout = &self.weights.first().context("EXL3 worker has no layers")?.layout;
+        let (sparks, experts) = (world.topology().world_size(), cuteafd_core::expert_geometry().experts as usize);
+        ensure!(rank < sparks && sparks % layout.world == 0 && rank % layout.world == layout.rank,
+            "Spark rank {rank} of {sparks} doesn't hold rank {} of a group of {}", layout.rank, layout.world);
+        let (groups, group) = (sparks / layout.world, rank / layout.world);
+        if groups == 1 { return Ok(self) }
+        ensure!(layout.experts * groups == experts,
+            "{groups} Spark groups with {} experts each don't hold the model's {experts}", layout.experts);
+        self.first_expert = i32::try_from(group * layout.experts)?;
+        self.executor_id = world.topology().executor_id(rank)?;
+        self.route_dump = RouteDump::from_env(self.executor_id)?;
+        self.worker_timing = super::super::execution::timing::WorkerTiming::from_env(self.library, rank)?;
+        Ok(self)
+    }
+
     /// Load once at rank inventory, before any execution workspace is charged.
     pub fn warm_banks(library: &'a NativeLibrary, banks: &cuteafd_loader_ling3::plan::experts::ling::LingRankBanks,
         store: &crate::shared::experts::ling_banks::LingBankStore) -> Result<BankModules<'a>> {
@@ -1182,6 +1210,7 @@ impl<'a> Exl3Worker<'a> {
             layer_ids,
             layer: 0,
             executor_id,
+            first_expert: 0,
             deferred: false,
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
             epilogue,
@@ -1354,7 +1383,8 @@ impl<'a> Exl3Worker<'a> {
 
     pub fn flush_staged(&mut self) -> Result<()> {
         let Some(waves) = &mut self.waves else { return Ok(()) };
-        let routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
+        let routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset,
+            first_expert: self.first_expert, library: self.library };
         let (executions, segments, partial, reply, selection, timing, timing_units) = (&mut self.executions,
             &mut self.segments, &mut self.partial, &self.reply_fused, &self.selection,
             &self.worker_timing, &mut self.timing_units);
@@ -1392,7 +1422,8 @@ impl<'a> Exl3Worker<'a> {
             waves.bypass(request.rows(), Bypass::Ingress);
             return Ok(false)
         }
-        let mut routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset, library: self.library };
+        let mut routes = Exl3Routes { staging: &self.staging, weights_offset: self.weights_offset,
+            first_expert: self.first_expert, library: self.library };
         let (executions, segments, partial, reply, selection, timing, timing_units) = (&mut self.executions,
             &mut self.segments, &mut self.partial, &self.reply_fused, &self.selection,
             &self.worker_timing, &mut self.timing_units);
@@ -1640,8 +1671,9 @@ impl<'a> Exl3Worker<'a> {
         let slot = self.pending.next_slot()?;
         let routes = request.rows() as usize * Self::topk();
         {
+            let first_expert = self.first_expert;
             let (ids, weights) = self.staged(slot, routes);
-            request.copy_routes_into(ids, weights)?;
+            copy_group_routes(request, first_expert, ids, weights)?;
         }
         ensure!(
             cfg!(target_endian = "little"),
