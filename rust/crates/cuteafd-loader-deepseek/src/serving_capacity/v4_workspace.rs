@@ -38,22 +38,31 @@ pub fn compiled_c128_width(manifest: &Value, family: &str) -> Result<u64, CacheG
     width.ok_or_else(unsupported)
 }
 
-/// Four peer slots per admitted prefill lane, release flags, and
-/// the local TP2 pair's persistent abort word.
-pub fn deepseek_v4_peer_exchange_bytes(hidden: u64, prefill_rows: u64, decode_rows: u64,
-    tp2: bool, exchange_f32: bool, waves: u64) -> Result<u64, CacheGeometryError> {
+/// One end of PeerExchange::new_abortable, including the separate abort publisher.
+fn exchange_requests(slots: u64, slot: u64, diagnostics: bool) -> Result<Vec<u64>, CacheGeometryError> {
+    use cuteafd_loader_placement::serving_capacity::peer_storage::peer_exchange_requests;
+    product("V4 peer receives", &[slots, slot])?;
+    let mut requests = peer_exchange_requests(&vec![slot as usize; slots as usize], diagnostics)
+        .map_err(|_| CacheGeometryError::Unsupported { family: "deepseek_v4", what: "invalid peer slots" })?;
+    requests.push(256);
+    Ok(requests)
+}
+
+/// Four slots per wave. The head split always owns an abort word, even
+/// without TP2 experts. Only a live TP2 arena widens BF16 decode storage.
+pub(crate) fn deepseek_v4_peer_exchange_requests(hidden: u64, prefill_rows: u64, decode_rows: u64,
+    tp2: bool, exchange_f32: bool, waves: u64, diagnostics: bool) -> Result<Vec<u64>, CacheGeometryError> {
     let slot = if exchange_f32 { product("V4 F32 peer slot", &[prefill_rows.max(decode_rows), hidden, 4])? }
         else { product("V4 prefill peer slot", &[prefill_rows, hidden, 2])?
             .max(product("V4 decode peer slot", &[decode_rows, hidden, if tp2 { 4 } else { 2 }])?) };
-    sum("V4 peer exchange", &[product("V4 peer slots", &[4 * waves, slot])?, 256, if tp2 { 256 } else { 0 }])
+    exchange_requests(product("V4 head slot count", &[4, waves])?, slot, diagnostics)
 }
 
-/// TP2 route-broadcast fallback: admitted lanes, two parities, per GPU. No
-/// hidden/shared packing buffer, peer wire, or direction multiplier.
-pub fn deepseek_v4_expert_exchange_bytes(_hidden: u64, topk: u64, prefill: u64, decode: u64, _rank: usize, waves: u64)
-    -> Result<u64, CacheGeometryError> {
+/// Route broadcast fallback for a live TP2 expert arena, two parities per wave.
+pub(crate) fn deepseek_v4_expert_exchange_requests(topk: u64, prefill: u64, decode: u64, waves: u64,
+    diagnostics: bool) -> Result<Vec<u64>, CacheGeometryError> {
     let payload = sum("V4 route payload", &[product("V4 route rows", &[prefill.max(decode), topk, 8])?, 16])?;
-    sum("V4 route exchange", &[product("V4 route slots", &[2 * waves, payload])?, 256, 256])
+    exchange_requests(product("V4 route slot count", &[2, waves])?, payload, diagnostics)
 }
 
 /// Payload exists only when the solver places a TP2 expert layer. Charge it
@@ -351,16 +360,19 @@ mod expert_exchange_tests {
         for h in [4096, 7168] {
             for (prefill, decode) in [(4096, 64), (16, 64)] {
                 let payload = prefill.max(decode) * 6 * 8 + 16;
-                let lead = 4 * payload + 512;
-                let peer = lead;
-                assert_eq!(deepseek_v4_peer_exchange_bytes(h, prefill, decode, true, false, 2).unwrap(),
-                    8 * (prefill * h * 2).max(decode * h * 4) + 512);
-                assert_eq!(deepseek_v4_peer_exchange_bytes(h, prefill, decode, true, true, 2).unwrap(),
-                    8 * prefill.max(decode) * h * 4 + 512);
-                assert_eq!(deepseek_v4_peer_exchange_bytes(h, prefill, decode, false, false, 2).unwrap(),
-                    8 * prefill.max(decode) * h * 2 + 256);
-                assert_eq!(deepseek_v4_expert_exchange_bytes(h, 6, prefill, decode, 0, 2).unwrap(), lead);
-                assert_eq!(deepseek_v4_expert_exchange_bytes(h, 6, prefill, decode, 1, 2).unwrap(), peer);
+                let expected = |slot, count| {
+                    let mut requests = vec![slot; count];
+                    requests.extend([256, 256]);
+                    requests
+                };
+                assert_eq!(deepseek_v4_peer_exchange_requests(h, prefill, decode, true, false, 2, false).unwrap(),
+                    expected((prefill * h * 2).max(decode * h * 4), 8));
+                assert_eq!(deepseek_v4_peer_exchange_requests(h, prefill, decode, true, true, 2, false).unwrap(),
+                    expected(prefill.max(decode) * h * 4, 8));
+                assert_eq!(deepseek_v4_peer_exchange_requests(h, prefill, decode, false, false, 2, false).unwrap(),
+                    expected(prefill.max(decode) * h * 2, 8));
+                assert_eq!(deepseek_v4_expert_exchange_requests(6, prefill, decode, 2, false).unwrap(),
+                    expected(payload, 4));
             }
         }
     }

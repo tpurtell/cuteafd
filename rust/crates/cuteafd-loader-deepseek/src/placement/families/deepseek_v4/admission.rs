@@ -1,6 +1,6 @@
 //! V4's physical component contract: the cache geometry, workspace formulas,
-//! exchange slots and expert arenas measured by `fixed_demands`, composed once
-//! into a [`Contract`] the shared solver prices. Plan and serve build the same
+//! exchange slots and expert arenas composed once into a [`Contract`] the
+//! shared solver prices. Plan and serve build the same
 //! [`V4Inputs`], so an admitted layout is identical on both sides.
 //!
 //! The experts' ordered arenas are the one structural fact this file adds: a
@@ -527,9 +527,8 @@ impl Owners {
         self.components.push(component);
     }
 
-    /// A pool-independent owner whose exact cudaMalloc requests are known
-    /// here. Its single 2 MiB backing tail is charged as a separate named
-    /// owner; requests that are already aligned add nothing.
+    /// Keep one raw owner for the runtime ledger. Large requests round
+    /// independently and the small ones share the GPU's driver blocks.
     fn physical(
         &mut self,
         id: String,
@@ -545,22 +544,28 @@ impl Owners {
         if bytes == 0 {
             return Ok(());
         }
-        let location = Location::coordinator(gpu);
-        let mut component = Component::allocation(
-            Allocation::buffer(id.clone(), location, bytes, STEADY, category, group),
-            ByteCurve::fixed(bytes, self.maximum), false, self.maximum);
-        component.activation = activation;
-        self.components.push(component);
-        // Requests at or below 1 MiB share driver blocks; their rounding is a
-        // pool-level fact, not this owner's. One request above 1 MiB already
-        // forces the whole extent into its own cudaMalloc, so a mixed list
-        // prices its backing exactly like an all-large one.
-        if requests.iter().any(|&bytes| bytes > (1 << 20)) {
-            let granularity = AllocationGranularity { id: format!("{id}.tail"), location,
-                lifetime: STEADY, evidence: GranularityEvidence::Forecast,
-                backings: vec![GranularityBacking { backing: id, requests }] };
-            if granularity.bytes()? > 0 {
-                self.components.push(allocation_granularity_component(granularity, self.maximum)?);
+        let tail = request_list_tail(&id, Location::coordinator(gpu), STEADY, requests, self.maximum)?;
+        self.owner(id, gpu, bytes, category, group, activation.clone());
+        if let Some(tail) = tail {
+            self.components.push(Component { activation, ..tail });
+        }
+        Ok(())
+    }
+
+    fn exchanges(&mut self, inputs: &V4Inputs, tp2: bool, activation: Activation) -> Result<(), Refusal> {
+        use crate::serving_capacity::{deepseek_v4_expert_exchange_requests, deepseek_v4_peer_exchange_requests};
+        let diagnostics = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
+        let (prefill, decode, waves) = (inputs.prefill_rows, inputs.decode_rows, inputs.prefill_waves);
+        let head = deepseek_v4_peer_exchange_requests(inputs.cfg.dim as u64, prefill, decode,
+            tp2, inputs.exchange_f32, waves, diagnostics).map_err(invalid)?;
+        let routes = tp2.then(|| deepseek_v4_expert_exchange_requests(inputs.cfg.n_activated_experts as u64,
+            prefill, decode, waves, diagnostics)).transpose().map_err(invalid)?;
+        for gpu in 0..2 {
+            self.physical(format!("v4.peer.{gpu}"), gpu, head.clone(), Category::Transport,
+                "peer exchange", activation.clone())?;
+            if let Some(routes) = &routes {
+                self.physical(format!("v4.routes.{gpu}"), gpu, routes.clone(), Category::Transport,
+                    "expert peer exchange", activation.clone())?;
             }
         }
         Ok(())
@@ -1169,9 +1174,18 @@ impl Recipe for PreparedV4<'_> {
         if self.graphs.bucketed.is_none() {
             owners.graphs(&self.graphs.exact, Activation::always())?;
         }
+        // Engine::attach_peer takes placement.tp2.is_some(), and install_tp2
+        // allocates routes only in that case. Split draft stages alone suffice.
+        let conditional_tp2 = self.tp2 && inputs.draft_half.is_empty();
+        if gpus == 2 && !conditional_tp2 {
+            owners.exchanges(inputs, self.tp2, Activation::always())?;
+        }
         if let Some(variable) = onboard_variable {
             for (option, &count) in self.counts.iter().enumerate() {
                 let activation = Activation::choice(variable, option);
+                if conditional_tp2 {
+                    owners.exchanges(inputs, count > 0, activation.clone())?;
+                }
                 if self.graphs.bucketed.is_some() {
                     owners.graphs(self.graphs.for_onboard(count), activation.clone())?;
                 }
@@ -1217,7 +1231,7 @@ impl Recipe for PreparedV4<'_> {
             owners.components.extend(super::host::components(inputs, host, self.prefix.owners, self.page_rows,
                 self.attention == AttentionPlacement::Context, self.maximum_pages)?);
         }
-        Ok(Contract {
+        let mut contract = Contract {
             phase_order: PhaseOrder::TARGET_THEN_DRAFT,
             spark_reply_formats: None,
             resident_weight_limit: request.resident_weight_limit,
@@ -1228,6 +1242,10 @@ impl Recipe for PreparedV4<'_> {
             variables,
             requires: Vec::new(),
             components: owners.components,
-        })
+        };
+        // Route slots and peer words share driver blocks with small step
+        // requests. Round their combined live bytes once for each selection.
+        contract.add_small_request_pool();
+        Ok(contract)
     }
 }
