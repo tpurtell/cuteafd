@@ -352,19 +352,6 @@ impl CoreInventory {
         let base = exchange_recv_bytes(rows)?;
         Ok(if self.needs_f32_peer_receive(ranks) { base * 2 } else { base })
     }
-
-    pub fn native_attention_receive_demand(&self, rows: usize, rank: u8, ranks: usize)
-        -> Result<cuteafd_loader_placement::placement::Demand> {
-        use cuteafd_core::memory_layout::{Basis, Category};
-        let bytes = self.attention_receive_bytes(rows, ranks)? - exchange_recv_bytes(rows)?;
-        let group = if self.native_attention_split(ranks) {
-            "Kimi native attention F32 peer receive"
-        } else {
-            "Kimi shared K2 F32 peer receive"
-        };
-        Ok(cuteafd_loader_placement::placement::Demand::new(rank, Category::Workspace,
-            group, bytes as u64, Basis::Exact))
-    }
 }
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -418,7 +405,7 @@ impl CoreCharges {
         Ok(Self {
             projection: projection_scratch_for_ranks_rows(cfg,core,unit,&manifest["families"]["dense_trellis_k6"],ranks,decode_rows)?,
             stages, stage_bytes, native_stage_bytes,
-            receive: if ranks == 2 { exchange_recv_bytes(unit)? } else { 0 },
+            receive: if ranks == 2 { core.attention_receive_bytes(unit, ranks)? } else { 0 },
         })
     }
     pub fn demands(&self) -> Result<Vec<cuteafd_loader_placement::placement::Demand>> {
@@ -436,8 +423,8 @@ impl CoreCharges {
                 }
             }
             if self.receive != 0 {
-                demands.push(cuteafd_loader_placement::placement::Demand::new(gpu as u8,Category::Workspace,
-                    "Kimi K6 peer receive",self.receive as u64,Basis::Exact));
+                demands.push(cuteafd_loader_placement::placement::Demand::new(gpu as u8,Category::Transport,
+                    "Kimi peer receive",self.receive as u64,Basis::Exact));
             }
         }
         Ok(demands)
