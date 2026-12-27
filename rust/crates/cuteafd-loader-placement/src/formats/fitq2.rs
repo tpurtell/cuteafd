@@ -1396,6 +1396,20 @@ pub fn plan_fitq2_static_startup_fill(
         );
         staged.push((layer.layer_id, plan));
     }
+    let staged_bytes = staged.iter().try_fold(0u64, |total, (_, plan)| {
+        total
+            .checked_add(plan.arena_bytes)
+            .context("FITQ 2.0 static startup fill arena overflow")
+    })?;
+    let charged_bytes = fill_plan
+        .ledger
+        .cache_arena_bytes
+        .checked_add(fill_plan.ledger.rotations_bytes)
+        .context("FITQ 2.0 static startup fill ledger overflow")?;
+    ensure!(
+        staged_bytes <= charged_bytes,
+        "FITQ 2.0 static startup fill stages {staged_bytes} bytes but the ledger charges {charged_bytes}"
+    );
     Ok(staged)
 }
 

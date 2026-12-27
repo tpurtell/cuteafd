@@ -2501,14 +2501,42 @@ pub mod test_support {
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
+            let _ = slots
+                .checked_mul(unit_rows)
+                .and_then(|rows| rows.checked_mul(reply_row_bytes))
+                .context("mock Spark intake byte extent overflow")?;
+            let staging_bytes = RouteStaging::with_masks(unit_rows, topk, wire_row_bytes)?.bytes;
+            Self::new_with_staging_bytes(
+                library,
+                device_id,
+                slots,
+                unit_rows,
+                reply_row_bytes,
+                staging_bytes,
+                sends_device,
+                reply_reduce,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_staging_bytes(
+            library: &'a Arc<NativeLibrary>,
+            device_id: i32,
+            slots: usize,
+            unit_rows: usize,
+            reply_row_bytes: usize,
+            staging_bytes: usize,
+            sends_device: bool,
+            reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
+        ) -> Result<Self> {
             let geometry = SlotGeometry::new(slots, unit_rows)?;
             let intake_bytes = slots.checked_mul(unit_rows)
                 .and_then(|rows| rows.checked_mul(reply_row_bytes))
                 .context("mock Spark intake byte extent overflow")?;
             let captured = Arc::new(Mutex::new(Vec::new()));
-            let max_layout = RouteStaging::with_masks(unit_rows, topk, wire_row_bytes)?;
+            let arena_bytes = staging_bytes.max(256);
             let arenas: Vec<_> = (0..slots)
-                .map(|_| StagingArena::with_library(Arc::clone(library), max_layout.bytes))
+                .map(|_| StagingArena::with_library(Arc::clone(library), arena_bytes))
                 .collect::<Result<_>>()?;
             let arena_alias: Vec<usize> = arenas
                 .iter()
@@ -2554,7 +2582,7 @@ pub mod test_support {
                 arenas: arenas.clone(),
                 unstaged_rows: bytes::Bytes::from(vec![
                     0u8;
-                    if sends_device { max_layout.bytes } else { 0 }
+                    if sends_device { arena_bytes } else { 0 }
                 ]),
                 words,
                 pulls: Pulls { base: 0 },

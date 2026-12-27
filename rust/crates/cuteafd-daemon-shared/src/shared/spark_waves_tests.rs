@@ -3771,6 +3771,211 @@ fn spark_waves_masked_routes_dual_zero_staged_and_in_place() -> Result<()> {
     Ok(())
 }
 
+/// #1520 §5.4: exercise production `spark_intake::bootstrap_staging_bytes` with full-capacity
+/// masked decode waves (including odd `rows = 3` needing 16-byte wire alignment padding).
+/// Masked sizing succeeds end-to-end while default unmasked sizing fails closed in `submit`.
+#[test]
+fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Result<()> {
+    use crate::shared::memory::{device::Device, weight_arena::DeviceArena};
+    use cuteafd_core::{memory_layout::ArenaTag, ExpertGeometry};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+    use cuteafd_transport::{
+        EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, ExpertProtocolV2RowDescriptor, ExpertV2Dtype,
+        ExpertV2SourceKind, SparkSessionShape,
+    };
+
+    let _ = cuteafd_core::set_expert_geometry(ExpertGeometry::DEEPSEEK_V41);
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let topk = geometry.topk as usize;
+    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+    let wire_row = dtype.row_bytes(hidden)?;
+    let reply_row = geometry.reply_row_bytes().context("reply_row_bytes")?;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+    let device0 = Device { library: &library, id: 0 };
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.cuda_stream_destroy(self.1) };
+        }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    for rows in [3usize, 64] {
+        let shape_req = ExpertProtocolV2Request::new(
+            0,
+            1,
+            0,
+            hidden as u32,
+            dtype,
+            (0..rows as u32)
+                .map(|r| ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r),
+                    source_kind: ExpertV2SourceKind::Decode,
+                    source_request_id: 1,
+                    token_position: u64::from(r),
+                    route_offset: r * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect(),
+            (0..rows as u32)
+                .flat_map(|r| {
+                    (0..topk as u32).map(move |slot| cuteafd_transport::ExpertProtocolV2RouteEntry {
+                        row_index: r,
+                        expert_id: slot,
+                        gate_weight: 0.0,
+                    })
+                })
+                .collect(),
+            vec![0u8; rows * wire_row],
+        )?;
+        let shape = SparkSessionShape::from_request(&shape_req)?;
+        let unmasked_bytes = crate::shared::spark_intake::bootstrap_staging_bytes(&shape, false)?;
+        let masked_bytes = crate::shared::spark_intake::bootstrap_staging_bytes(&shape, true)?;
+        let expected_layout = RouteStaging::with_masks(rows, topk, wire_row)?;
+        assert_eq!(masked_bytes, expected_layout.bytes);
+        assert_eq!(expected_layout.route_meta_bytes() % 16, 0);
+        assert!(masked_bytes > unmasked_bytes);
+
+        let arena = DeviceArena::new(
+            device0,
+            WeightArenaLayout::new_aligned_64k(
+                format!("test.prod_masked.{rows}"),
+                [
+                    ("wire".into(), rows * wire_row, 256),
+                    ("route_ids".into(), rows * topk * 4, 256),
+                    ("route_weights".into(), rows * topk * 4, 256),
+                    ("cold_masks".into(), rows * 4, 256),
+                    ("page_pad".into(), 4096, 256),
+                ],
+            )?,
+            ArenaTag::workspace("test/prod_masked"),
+        )?;
+        let view_of = |name: &str| -> Result<CuteafdDeviceBuffer> {
+            let v = arena.layout().view(name).context("view")?;
+            crate::shared::prefix::view(arena.allocation().buffer, v.offset(), v.bytes())
+        };
+        let wire_buf = view_of("wire")?;
+        let ids_buf = view_of("route_ids")?;
+        let weights_buf = view_of("route_weights")?;
+        let masks_buf = view_of("cold_masks")?;
+        let wire_payload: Vec<u8> = (0..rows * wire_row).map(|i| (i * 31 % 251) as u8).collect();
+        let masks: Vec<u32> = (0..rows).map(|r| (r as u32 + 1) & ((1u32 << topk) - 1)).collect();
+        library.copy_h2d(wire_buf, &wire_payload)?;
+        library.copy_h2d(ids_buf, &vec![0u8; rows * topk * 4])?;
+        library.copy_h2d(weights_buf, &vec![0u8; rows * topk * 4])?;
+        library.copy_h2d(
+            masks_buf,
+            &masks.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+        )?;
+
+        let make_build = |id: u64| -> BuildRequest {
+            Box::new(move |routes, wire| {
+                let descriptors = (0..rows as u32)
+                    .map(|r| ExpertProtocolV2RowDescriptor {
+                        row_id: u64::from(r),
+                        source_kind: ExpertV2SourceKind::Decode,
+                        source_request_id: 1,
+                        token_position: u64::from(r),
+                        route_offset: r * topk as u32,
+                        route_count: topk as u32,
+                    })
+                    .collect();
+                ExpertProtocolV2Request::new_bytes(
+                    id,
+                    1,
+                    0,
+                    hidden as u32,
+                    dtype,
+                    descriptors,
+                    routes,
+                    wire,
+                )
+            })
+        };
+
+        let arenas = [arena];
+        let planes = unsafe { PrefillRequestPlanes::from_arenas(&arenas, "wire") }?;
+
+        // Default unmasked production staging MUST reject a full-capacity masked wave!
+        let mut unmasked_mock = test_support::MockExchange::new_with_staging_bytes(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            unmasked_bytes,
+            false,
+            None,
+        )?;
+        let err = unsafe {
+            planes.send(
+                &mut unmasked_mock.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds its"), "unexpected error: {err:#}");
+
+        // Masked production staging MUST accept the full-capacity masked wave cleanly!
+        let mut masked_mock = test_support::MockExchange::new_with_staging_bytes(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            masked_bytes,
+            false,
+            None,
+        )?;
+        let ticket = unsafe {
+            planes.send(
+                &mut masked_mock.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(2),
+            )?
+        };
+        masked_mock.wait_landed(&ticket)?;
+        let slot = ticket.slot();
+        masked_mock.waves.land(ticket, stream)?;
+        masked_mock.waves.consumed(slot, stream)?;
+        let cap = masked_mock.take_captured();
+        assert_eq!(cap.len(), 1);
+        assert_ne!(cap[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+        assert_eq!(cap[0].route_masks.as_deref(), Some(masks.as_slice()));
+        assert_eq!(cap[0].hidden_payload, wire_payload);
+    }
+    Ok(())
+}
+
 /// The card reads a block of zeros as zeros, and tiny blocks as their values: the bytes and values are written out by hand.
 #[test]
 #[ignore = "requires a CUDA GPU and CUTEAFD_PLANE_UPLOAD_LIBRARY of a build with expert_reply_reduce"]

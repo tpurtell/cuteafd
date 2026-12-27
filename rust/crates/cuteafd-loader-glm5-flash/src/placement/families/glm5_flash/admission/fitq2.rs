@@ -1739,14 +1739,155 @@ mod tests {
         assert!(!off_plan.ledger.charges_exec_workspace);
         Ok(())
     }
+
+    #[test]
+    fn glm5_flash_static_startup_fill_resolves_long_form_layer_prefixes() -> Result<()> {
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            plan::checkpoint::CoreView,
+        };
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+
+        // Rewrite `model.layers.` -> `model.language_model.layers.` in metadata and shard headers.
+        let rewrite = |s: &str| s.replace("model.layers.", "model.language_model.layers.");
+        for name in ["model.safetensors.index.json", "cuteafd.json"] {
+            let path = dir.path().join(name);
+            let text = std::fs::read_to_string(&path)?;
+            std::fs::write(&path, rewrite(&text))?;
+        }
+        let manifest_path = dir.path().join("fitq_manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&rewrite(&std::fs::read_to_string(&manifest_path)?))?;
+        if let Some(shards) = manifest["meta"]["shards"].as_array_mut() {
+            for shard in shards {
+                let file = shard["file"].as_str().unwrap().to_owned();
+                let shard_path = dir.path().join(&file);
+                let raw = std::fs::read(&shard_path)?;
+                let old_hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+                let old_header = std::str::from_utf8(&raw[8..8 + old_hlen])?;
+                let mut header_val: serde_json::Value =
+                    serde_json::from_str(&rewrite(old_header.trim_end_matches(' ')))?;
+                let payload = &raw[8 + old_hlen..];
+                let serialize_header = |val: &serde_json::Value| -> Result<String> {
+                    let obj = val.as_object().context("FITQ shard header is not an object")?;
+                    let mut entries: Vec<(&String, &serde_json::Value)> = obj.iter().collect();
+                    entries.sort_by_key(|(k, v)| {
+                        if k.as_str() == "__metadata__" {
+                            (0u8, 0u64)
+                        } else {
+                            (1u8, v["data_offsets"][0].as_u64().unwrap_or(0))
+                        }
+                    });
+                    let mut out = String::from("{");
+                    for (idx, (k, v)) in entries.into_iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(k)?);
+                        out.push(':');
+                        out.push_str(&serde_json::to_string(v)?);
+                    }
+                    out.push('}');
+                    Ok(out)
+                };
+                let (new_data_offset, new_total, json) = if let Some(pad_entry) = header_val
+                    .get("__fitq_shard_pad")
+                    .cloned()
+                {
+                    let pad_start = pad_entry["data_offsets"][0].as_u64().unwrap() as usize;
+                    let mut data_off = (8 + serialize_header(&header_val)?.len()).next_multiple_of(256);
+                    loop {
+                        let total = (data_off + pad_start).next_multiple_of(16384);
+                        let new_pad_len = total - data_off - pad_start;
+                        let obj = header_val.as_object_mut().unwrap();
+                        if new_pad_len == 0 {
+                            obj.remove("__fitq_shard_pad");
+                        } else {
+                            let mut entry = pad_entry.clone();
+                            entry["data_offsets"] =
+                                serde_json::json!([pad_start as u64, (pad_start + new_pad_len) as u64]);
+                            entry["shape"] = serde_json::json!([new_pad_len as u64]);
+                            obj.insert("__fitq_shard_pad".into(), entry);
+                        }
+                        let s = serialize_header(&header_val)?;
+                        let next_off = (8 + s.len()).next_multiple_of(256);
+                        if next_off == data_off {
+                            break (data_off, total, s);
+                        }
+                        data_off = next_off;
+                    }
+                } else {
+                    let s = serialize_header(&header_val)?;
+                    let data_off = (8 + s.len()).next_multiple_of(256);
+                    let total = (data_off + payload.len()).next_multiple_of(16384);
+                    (data_off, total, s)
+                };
+                let new_hlen = new_data_offset - 8;
+                let mut rebuilt = Vec::with_capacity(new_total);
+                rebuilt.extend_from_slice(&(new_hlen as u64).to_le_bytes());
+                rebuilt.extend_from_slice(json.as_bytes());
+                rebuilt.resize(new_data_offset, b' ');
+                let copy_len = payload.len().min(new_total - new_data_offset);
+                rebuilt.extend_from_slice(&payload[..copy_len]);
+                rebuilt.resize(new_total, 0);
+                std::fs::write(&shard_path, &rebuilt)?;
+                shard["data_offset"] = serde_json::json!(new_data_offset as u64);
+                shard["bytes"] = serde_json::json!(new_total as u64);
+            }
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 4 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 1 << 20,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let (plan, staged) = plan_static_startup_fill(
+            &view,
+            &[0, 1, 2],
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(plan.fill_order, vec![0, 1, 2]);
+        assert!(!staged.is_empty());
+        let staged_bytes: u64 = staged.iter().map(|(_, p)| p.arena_bytes).sum();
+        assert!(
+            staged_bytes <= plan.ledger.cache_arena_bytes + plan.ledger.rotations_bytes,
+            "staged_bytes ({staged_bytes}) exceeded ledger charge"
+        );
+        for (_, layer) in &staged {
+            assert!(
+                layer.layer_prefix.starts_with("model.language_model.layers."),
+                "expected long-form prefix, got {}",
+                layer.layer_prefix
+            );
+            layer.verify_accounting()?;
+        }
+        Ok(())
+    }
 }
 
-/// Opt-in `#1520` Step 2 deterministic static startup fill for GLM-5-Flash (`EXPERT_SWAP_BOUNDARY=static`).
+/// Library-only `#1520` Step 2a deterministic static startup fill helper for GLM-5-Flash.
 ///
-/// Keeps the first `pinned_layers` routed layers whole-pinned in `P` and fills remaining routed
-/// layers bottom-up inside `budget.cache_bytes`, charging `budget.exec_workspace_bytes` cleanly
-/// whenever `P == 0 && S > 0`. When `budget.boundary == ExpertSwapBoundary::Off`, returns an empty
-/// staged list and zero cache charge (leaving v10 default admission 100% untouched).
+/// `EXPERT_SWAP_BOUNDARY` is not yet parsed or wired into serving/CLI (waits for Gate 0 + serving
+/// hookup). Keeps the first `pinned_layers` routed layers whole-pinned in `P` and fills remaining
+/// routed layers bottom-up inside `budget.cache_bytes`, charging `budget.exec_workspace_bytes`
+/// cleanly whenever `P == 0 && S > 0`. When `budget.boundary == ExpertSwapBoundary::Off`, returns
+/// an empty staged list and zero cache charge (leaving v10 default admission 100% untouched).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_static_startup_fill(
     view: &CheckpointView,
@@ -1784,12 +1925,20 @@ pub fn plan_static_startup_fill(
         .iter()
         .enumerate()
         .map(|(idx, &layer_id)| {
-            (
-                layer_id,
-                format!("model.layers.{layer_id}.mlp"),
-                PRIORITY_TIER_STANDARD,
-                idx < pinned_layers,
-            )
+            let short = format!("model.layers.{layer_id}.mlp");
+            let long = format!("model.language_model.layers.{layer_id}.mlp");
+            let long_experts = format!("{long}.experts.");
+            let prefix = if view.fitq2().is_some_and(|manifest| {
+                manifest
+                    .records
+                    .keys()
+                    .any(|name| name.starts_with(&long_experts))
+            }) {
+                long
+            } else {
+                short
+            };
+            (layer_id, prefix, PRIORITY_TIER_STANDARD, idx < pinned_layers)
         })
         .collect();
     let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;

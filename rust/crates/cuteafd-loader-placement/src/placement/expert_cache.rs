@@ -366,21 +366,47 @@ pub fn fitq2_startup_layer_specs(
             .context("FITQ 2.0 rotation_bytes overflow")?;
 
         // Descriptor tables (`descriptor_map` 3*E, `global_to_combined` E, `dummy_scales` 1,
-        // `unit_scales` E) + Q-tier headers and empty-tier guards across active layer codes.
-        let desc_words = (total_experts as u64)
-            .checked_mul(5)
-            .and_then(|v| v.checked_add(1))
-            .context("FITQ 2.0 descriptor words overflow")?;
-        let descriptor_bytes = desc_words
+        // `unit_scales` E) + Q-tier headers, empty-tier guards, and 256-byte region alignment
+        // matching `WeightArenaLayout::new` in `plan_routed_layer_staging_inner`.
+        let align256 = |n: u64| {
+            n.checked_next_multiple_of(256)
+                .context("FITQ 2.0 256-byte arena alignment overflow")
+        };
+        let experts_u64 = total_experts as u64;
+        let descriptor_map_bytes = experts_u64
+            .checked_mul(3)
+            .and_then(|v| v.checked_mul(4))
+            .context("FITQ 2.0 descriptor_map bytes overflow")?;
+        let g2c_bytes = experts_u64
             .checked_mul(4)
+            .context("FITQ 2.0 global_to_combined bytes overflow")?;
+        let dummy_bytes = 4u64;
+        let unit_bytes = experts_u64
+            .checked_mul(4)
+            .context("FITQ 2.0 unit_scales bytes overflow")?;
+        let descriptor_map_aligned = align256(descriptor_map_bytes)?;
+        let g2c_aligned = align256(g2c_bytes)?;
+        let dummy_aligned = align256(dummy_bytes)?;
+        let unit_aligned = align256(unit_bytes)?;
+        let descriptor_bytes = descriptor_map_aligned
+            .checked_add(g2c_aligned)
+            .and_then(|v| v.checked_add(dummy_aligned))
+            .and_then(|v| v.checked_add(unit_aligned))
             .context("FITQ 2.0 descriptor bytes overflow")?;
         let mut tier_headers_and_guards = 0u64;
         for &code in &codes_seen {
             let hdr = fitq_srow_header_bytes(code as usize) as u64;
-            // Two srow tables (w13_srow, w2_srow) + up to 4 16-byte empty-tier guards per tier.
-            let per_tier = hdr
+            // Each tier emits four separately 256B-aligned regions: `w13` and `w2` (each needs
+            // at most one 256B unit for its empty-tier guard or alignment rounding), plus
+            // `w13_srow` and `w2_srow` (header + optional 16B empty-tier guard, rounded to 256B;
+            // row-scale payloads are multiples of 512B because `check_slice` enforces multiples of 128).
+            let srow_overhead = hdr
+                .checked_add(16)
+                .context("FITQ 2.0 srow header overhead overflow")
+                .and_then(align256)?;
+            let per_tier = srow_overhead
                 .checked_mul(2)
-                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(512))
                 .context("FITQ 2.0 tier header overhead overflow")?;
             tier_headers_and_guards = tier_headers_and_guards
                 .checked_add(per_tier)
@@ -482,6 +508,95 @@ mod tests {
         }
         assert_eq!(gpu_sum, plan.ledger.total_card_bytes);
         assert_eq!(pinned_sum, plan.ledger.host_lane_meta_stage_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_fitq2_arena_bytes_fit_ledger_on_tight_near_full_budget() -> Result<()> {
+        use crate::formats::fitq2::{plan_fitq2_static_startup_fill, ExpertTileOrder};
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let layers = vec![
+            (0usize, "model.layers.0.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (1usize, "model.layers.1.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (2usize, "model.layers.2.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+        ];
+        let specs = fitq2_startup_layer_specs(&view, &layers, 1, 0)?;
+
+        // First compute exact card charge for all 3 layers (layer 0 has 3 populated Q tiers,
+        // layer 1 has 2, layer 2 has 1), then re-plan at ZERO slack (`arena_alignment_bytes: 256`).
+        let base_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 64 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let full_plan = plan_deterministic_startup_fill(&specs, &base_budget)?;
+        let tight_plan = plan_deterministic_startup_fill(
+            &specs,
+            &StartupFillBudget {
+                cache_bytes: full_plan.ledger.total_card_bytes,
+                ..base_budget
+            },
+        )?;
+        assert_eq!(tight_plan.cached_expert_count, full_plan.cached_expert_count);
+        assert_eq!(tight_plan.ledger.cache_arena_alignment_bytes, 0);
+
+        let prefixes: BTreeMap<usize, String> = layers
+            .iter()
+            .map(|(id, prefix, _, _)| (*id, prefix.clone()))
+            .collect();
+        let staged = plan_fitq2_static_startup_fill(
+            &view,
+            &tight_plan,
+            &prefixes,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(staged.len(), 3);
+        let staged_bytes: u64 = staged.iter().map(|(_, p)| p.arena_bytes).sum();
+        let charged_bytes =
+            tight_plan.ledger.cache_arena_bytes + tight_plan.ledger.rotations_bytes;
+        assert!(
+            staged_bytes <= charged_bytes,
+            "staged_bytes ({staged_bytes}) > charged_bytes ({charged_bytes})"
+        );
+
+        // Also test a partial single-expert slice on layer 0 (leaves empty tiers inside a 3-tier
+        // layer, exercising every empty-tier guard + 256B rounding simultaneously) at zero slack!
+        let partial_budget = StartupFillBudget {
+            cache_bytes: specs[0].per_layer_fixed_bytes
+                + specs[0].rotation_bytes
+                + specs[0].experts[0].projections.iter().map(|p| p.slot_bytes).sum::<u64>()
+                + cuteafd_core::expert_cache::lane_meta_table_bytes(specs[0].experts.len()).unwrap(),
+            ..base_budget
+        };
+        let partial_plan = plan_deterministic_startup_fill(&specs[..1], &partial_budget)?;
+        assert_eq!(partial_plan.cached_expert_count, 1);
+        let partial_staged = plan_fitq2_static_startup_fill(
+            &view,
+            &partial_plan,
+            &prefixes,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(partial_staged.len(), 1);
+        let partial_bytes = partial_staged[0].1.arena_bytes;
+        let partial_charged =
+            partial_plan.ledger.cache_arena_bytes + partial_plan.ledger.rotations_bytes;
+        assert!(
+            partial_bytes <= partial_charged,
+            "partial staged ({partial_bytes}) > charged ({partial_charged})"
+        );
         Ok(())
     }
 }

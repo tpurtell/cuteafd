@@ -12,6 +12,9 @@ pub struct RouteStaging {
     pub route_bytes: usize,
     /// Per-row `u32` cold-route bitmask bytes (`0` when unmasked, `rows * 4` when masked).
     pub mask_bytes: usize,
+    /// Alignment padding (`0..15` bytes) immediately after `masks` so `wire` stays
+    /// 16-byte aligned for `cuteafd_sm_copy_regions` on every row/top-k count (`0` when unmasked).
+    pub mask_pad_bytes: usize,
     pub wire_bytes: usize,
     pub bytes: usize,
 }
@@ -22,7 +25,8 @@ impl RouteStaging {
     }
 
     /// Staging layout carrying an extra `rows * 4`-byte per-row `u32` cold-route mask
-    /// buffer immediately after `(route_ids, route_weights)` and before `wire` (#1520 §5.4).
+    /// buffer immediately after `(route_ids, route_weights)` and padded up to a 16-byte
+    /// boundary before `wire` so `wire` stays vector-copy aligned (#1520 §5.4).
     pub fn with_masks(rows: usize, topk: usize, row_bytes: usize) -> Result<Self> {
         Self::new_inner(rows, topk, row_bytes, true)
     }
@@ -34,23 +38,29 @@ impl RouteStaging {
         let routes = rows.checked_mul(topk).context("Spark staging route count overflow")?;
         ensure!(u32::try_from(routes).is_ok(), "Spark staging route offsets exceed protocol fields");
         let route_bytes = routes.checked_mul(4).context("Spark staging route size overflow")?;
-        let mask_bytes = if masked {
-            rows.checked_mul(4).context("Spark staging mask size overflow")?
+        let routes_meta = route_bytes.checked_mul(2).context("Spark staging route metadata overflow")?;
+        let (mask_bytes, mask_pad_bytes, meta_bytes) = if masked {
+            let mask_bytes = rows.checked_mul(4).context("Spark staging mask size overflow")?;
+            let unpadded = routes_meta
+                .checked_add(mask_bytes)
+                .context("Spark staging masked metadata overflow")?;
+            let aligned = unpadded
+                .checked_next_multiple_of(16)
+                .context("Spark staging masked metadata alignment overflow")?;
+            (mask_bytes, aligned - unpadded, aligned)
         } else {
-            0
+            (0, 0, routes_meta)
         };
         let wire_bytes = rows.checked_mul(row_bytes).context("Spark staging wire size overflow")?;
-        let bytes = route_bytes
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(mask_bytes))
-            .and_then(|n| n.checked_add(wire_bytes))
+        let bytes = meta_bytes
+            .checked_add(wire_bytes)
             .context("Spark staging size overflow")?;
-        Ok(Self { rows, topk, route_bytes, mask_bytes, wire_bytes, bytes })
+        Ok(Self { rows, topk, route_bytes, mask_bytes, mask_pad_bytes, wire_bytes, bytes })
     }
 
-    /// Bytes of staged routing metadata before `wire` (`2 * route_bytes + mask_bytes`).
+    /// Bytes of staged routing metadata before `wire` (`2 * route_bytes + mask_bytes + mask_pad_bytes`).
     pub fn route_meta_bytes(&self) -> usize {
-        2 * self.route_bytes + self.mask_bytes
+        2 * self.route_bytes + self.mask_bytes + self.mask_pad_bytes
     }
 
     /// Whether this staging layout carries per-row cold-route bitmasks.
@@ -106,14 +116,14 @@ impl RouteStaging {
         }).collect())
     }
 
-    /// Per-row `u32` cold-route bitmasks at `2 * route_bytes .. route_meta_bytes`,
+    /// Per-row `u32` cold-route bitmasks at `2 * route_bytes .. 2 * route_bytes + mask_bytes`,
     /// or `Ok(None)` when this layout is unmasked.
     pub fn masks(&self, staged: &[u8]) -> Result<Option<Vec<u32>>> {
         if self.mask_bytes == 0 {
             return Ok(None);
         }
         let start = 2 * self.route_bytes;
-        let end = self.route_meta_bytes();
+        let end = start + self.mask_bytes;
         ensure!(staged.len() >= end, "staged route masks are short");
         Ok(Some(
             (0..self.rows)
@@ -253,6 +263,40 @@ mod tests {
         assert!(masked.masks(&staged[..masked.route_meta_bytes() - 1]).is_err());
         assert_eq!(masked.wire(&staged)?, wire.as_slice());
         assert_eq!(unmasked.masks(&staged)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_route_staging_keeps_wire_16_byte_aligned_for_all_row_counts() -> Result<()> {
+        for topk in [7usize, 8] {
+            for rows in [1usize, 2, 3, 4, 8] {
+                let row_bytes = 64;
+                let unmasked = RouteStaging::new(rows, topk, row_bytes)?;
+                let masked = RouteStaging::with_masks(rows, topk, row_bytes)?;
+                assert_eq!(unmasked.mask_bytes, 0);
+                assert_eq!(unmasked.mask_pad_bytes, 0);
+                assert_eq!(masked.mask_bytes, rows * 4);
+                assert_eq!(masked.route_meta_bytes() % 16, 0, "wire offset must stay 16B aligned for rows={rows}, topk={topk}");
+                let mask_end = 2 * masked.route_bytes + masked.mask_bytes;
+                assert_eq!(masked.route_meta_bytes(), mask_end.next_multiple_of(16));
+                assert_eq!(masked.mask_pad_bytes, masked.route_meta_bytes() - mask_end);
+                assert_eq!(masked.bytes, masked.route_meta_bytes() + masked.wire_bytes);
+                assert_eq!(masked.bytes, unmasked.bytes + masked.mask_bytes + masked.mask_pad_bytes);
+
+                let mut staged = vec![0u8; masked.bytes];
+                let masks: Vec<u32> = (0..rows).map(|r| 0x100u32 + r as u32).collect();
+                for (r, &m) in masks.iter().enumerate() {
+                    let off = 2 * masked.route_bytes + r * 4;
+                    staged[off..off + 4].copy_from_slice(&m.to_le_bytes());
+                }
+                let wire: Vec<u8> = (0..rows * row_bytes).map(|i| (i * 13 % 251) as u8).collect();
+                staged[masked.route_meta_bytes()..].copy_from_slice(&wire);
+
+                assert_eq!(masked.masks(&staged[..mask_end])?, Some(masks.clone()));
+                assert!(masked.masks(&staged[..mask_end - 1]).is_err());
+                assert_eq!(masked.wire(&staged)?, wire.as_slice());
+            }
+        }
         Ok(())
     }
 }

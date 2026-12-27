@@ -800,3 +800,83 @@ fn glm54_static_expert_cache_charges_p0_workspace_and_prioritizes_looped_layers(
     );
     Ok(())
 }
+
+#[test]
+fn glm54_static_expert_cache_locks_onboard_auto_and_rejects_mismatched_pinned_layers() -> anyhow::Result<()> {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        plan_deterministic_startup_fill,
+    };
+    use cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge;
+
+    let package = package("fq4");
+    let launch = CASE.launch()?;
+    let view = package.checkpoint.view.as_ref().unwrap();
+    let exec_ws: u64 = launch.card_experts()?.workspace.iter().sum();
+    let budget = StartupFillBudget {
+        boundary: ExpertSwapBoundary::Static,
+        cache_bytes: 8 * GIB,
+        per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        arena_alignment_bytes: 2 << 20,
+        exec_workspace_bytes: exec_ws,
+        decode_lanes: 1,
+        split_work_bytes: 4 << 20,
+    };
+
+    // 1) Pin the first looped layer `routed[0]` (layer 26) and solve with `Onboard::Auto`:
+    //    without the `requires` lock, `Auto` could choose `held == 0` and drop the cache.
+    let base_inputs = CASE.gather();
+    let base_auto = admit(&base_inputs)?;
+    let pinned_layer = base_inputs.routed[0];
+    let pinned_set = std::collections::BTreeSet::from([pinned_layer]);
+    let pinned_specs = crate::families::glm54::routed::startup_fill_specs(
+        view,
+        &launch.catalog,
+        &launch.plan,
+        &pinned_set,
+        1,
+        0,
+    )?;
+    let pinned_plan = plan_deterministic_startup_fill(&pinned_specs, &budget)?;
+    assert_eq!(pinned_plan.pinned_layer_count, 1);
+    assert!(pinned_plan.has_cached_experts());
+
+    let mut locked_inputs = base_inputs.clone();
+    locked_inputs.static_expert_cache = Some(StaticExpertCacheCharge { plan: pinned_plan.clone() });
+    let locked_auto = admit(&locked_inputs)?;
+    assert_eq!(locked_auto.placement.onboard_layers, 1);
+    assert_ne!(
+        base_auto.placement.onboard_layers, 1,
+        "test expects uncached Onboard::Auto to prefer a different held count"
+    );
+    let locked_owners = owners(&locked_auto.solved);
+    assert_eq!(
+        locked_owners.get("glm54.expert_cache.0.arena").copied(),
+        Some(pinned_plan.ledger.cache_arena_bytes)
+    );
+    assert_eq!(
+        locked_owners.get("glm54.expert_cache.0.rotations").copied(),
+        Some(pinned_plan.ledger.rotations_bytes)
+    );
+
+    // 2) Pin a non-prefix layer (layer 3 instead of looped layer 26) -> `check()` fails closed!
+    let wrong_layer = base_inputs.routed.last().copied().unwrap();
+    assert_ne!(wrong_layer, pinned_layer);
+    let wrong_specs = crate::families::glm54::routed::startup_fill_specs(
+        view,
+        &launch.catalog,
+        &launch.plan,
+        &std::collections::BTreeSet::from([wrong_layer]),
+        1,
+        0,
+    )?;
+    let wrong_plan = plan_deterministic_startup_fill(&wrong_specs, &budget)?;
+    let mut wrong_inputs = base_inputs;
+    wrong_inputs.static_expert_cache = Some(StaticExpertCacheCharge { plan: wrong_plan });
+    let err = admit(&wrong_inputs).unwrap_err().to_string();
+    assert!(
+        err.contains("do not match onboard order prefix"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}

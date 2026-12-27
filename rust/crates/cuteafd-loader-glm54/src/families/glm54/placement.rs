@@ -15,6 +15,7 @@ use super::{
 };
 use anyhow::Context as _;
 use cuteafd_core::memory_layout::{Category, HostLayout, MemoryKind};
+use std::collections::BTreeSet;
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::executor_modes::GLM54;
 use cuteafd_loader_placement::placement::planner::*;
@@ -539,6 +540,32 @@ impl Glm54Inputs {
         if self.draft.as_ref().is_some_and(|draft| draft.drafter.home == DraftHome::Gpu1) && gpus == 1 {
             return Err(invalid("the drafter is on a second card, and there is one"));
         }
+        if let Some(cache) = self
+            .static_expert_cache
+            .as_ref()
+            .filter(|cache| cache.plan.has_cached_experts())
+        {
+            let pinned = cache.plan.pinned_layer_count;
+            if pinned > self.routed.len() {
+                return Err(invalid(format!(
+                    "static expert cache pins {pinned} layers, exceeding {} routed layers",
+                    self.routed.len()
+                )));
+            }
+            let expected_pinned: BTreeSet<usize> = self.routed[..pinned].iter().copied().collect();
+            let actual_pinned: BTreeSet<usize> = cache
+                .plan
+                .layers
+                .iter()
+                .filter(|layer| layer.pinned_whole)
+                .map(|layer| layer.layer_id)
+                .collect();
+            if actual_pinned != expected_pinned {
+                return Err(invalid(format!(
+                    "static expert cache pinned layers {actual_pinned:?} do not match onboard order prefix {expected_pinned:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -589,7 +616,11 @@ impl Recipe for Glm54Inputs {
         let mut requires = Vec::new();
         for held in 0..=self.routed.len() {
             // Sparks hold what the cards don't. With every layer on the cards there must be no Sparks in the launch.
-            if (held == self.routed.len()) != (self.sparks == 0) {
+            // When a static expert cache is active, lock `onboard` to `pinned_layer_count` so `Onboard::Auto`
+            // cannot silently choose a different `held` that omits the staged cache arena.
+            if (held == self.routed.len()) != (self.sparks == 0)
+                || active_static_cache.is_some_and(|cache| cache.plan.pinned_layer_count != held)
+            {
                 requires.push(Requires { when: Choice { variable: onboard, option: held }, any_of: vec![] });
                 continue;
             }

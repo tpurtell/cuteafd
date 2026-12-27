@@ -285,14 +285,45 @@ impl PreparedSparkLink {
         waves: usize, prefill: bool, registered_egress: bool, modes: SparkIntakeCandidates,
         reply: cuteafd_core::SparkReplyFormat, lifetime: super::planner::Lifetime)
         -> Result<Self, super::planner::Refusal> {
+        Self::endpoint_inner(prefix, gpu, endpoints, waves, prefill, registered_egress, false, modes, reply, lifetime)
+    }
+
+    /// Like [`Self::endpoint`], reserving per-row `u32` cold-route mask staging
+    /// padded to a 16-byte boundary before `wire` for links that may dispatch
+    /// masked decode waves (#1520 §5.4). Default [`Self::endpoint`] stays
+    /// unmasked and bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn endpoint_with_masks(prefix: &str, gpu: u8, endpoints: SparkEndpointOwners,
+        waves: usize, prefill: bool, registered_egress: bool, modes: SparkIntakeCandidates,
+        reply: cuteafd_core::SparkReplyFormat, lifetime: super::planner::Lifetime)
+        -> Result<Self, super::planner::Refusal> {
+        Self::endpoint_inner(prefix, gpu, endpoints, waves, prefill, registered_egress, true, modes, reply, lifetime)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn endpoint_inner(prefix: &str, gpu: u8, endpoints: SparkEndpointOwners,
+        waves: usize, prefill: bool, registered_egress: bool, masked_routes: bool,
+        modes: SparkIntakeCandidates, reply: cuteafd_core::SparkReplyFormat,
+        lifetime: super::planner::Lifetime)
+        -> Result<Self, super::planner::Refusal> {
         use super::planner::Refusal;
         let endpoint = endpoints.endpoint;
         let geometry = endpoints.geometry;
         let rows = u64::from(endpoint.capacity);
         let request_row = endpoint.ingress.request_row_bytes(geometry.hidden as usize);
         let row_bytes = request_row as u64;
-        let staging = rows.checked_mul(u64::from(geometry.topk)).and_then(|bytes| bytes.checked_mul(8))
-            .and_then(|bytes| bytes.checked_add(rows.checked_mul(row_bytes)?))
+        let route_meta = rows.checked_mul(u64::from(geometry.topk)).and_then(|bytes| bytes.checked_mul(8))
+            .ok_or(Refusal::Overflow("Spark request staging"))?;
+        let meta_bytes = if masked_routes {
+            let masks = rows.checked_mul(4).ok_or(Refusal::Overflow("Spark request staging masks"))?;
+            route_meta.checked_add(masks)
+                .and_then(|bytes| bytes.checked_next_multiple_of(16))
+                .ok_or(Refusal::Overflow("Spark request staging alignment"))?
+        } else {
+            route_meta
+        };
+        let staging = meta_bytes
+            .checked_add(rows.checked_mul(row_bytes).ok_or(Refusal::Overflow("Spark request wire staging"))?)
             .ok_or(Refusal::Overflow("Spark request staging"))?.max(256);
         let egress = if registered_egress {
             Some(geometry.compact_wire_bytes_for(endpoint.capacity, request_row)

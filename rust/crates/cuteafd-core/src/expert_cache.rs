@@ -137,6 +137,42 @@ pub struct PlanarPoolKey {
     pub code_marker: u32,
 }
 
+mod planar_pool_map {
+    use super::PlanarPoolKey;
+    use serde::{de::DeserializeOwned, de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry<V> {
+        key: PlanarPoolKey,
+        value: V,
+    }
+
+    pub fn serialize<V: Serialize, S: Serializer>(
+        map: &BTreeMap<PlanarPoolKey, V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let entries: Vec<Entry<&V>> = map.iter().map(|(&key, value)| Entry { key, value }).collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, V: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<PlanarPoolKey, V>, D::Error> {
+        let entries = Vec::<Entry<V>>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            if map.insert(entry.key, entry.value).is_some() {
+                return Err(D::Error::custom(format!(
+                    "duplicate planar pool key ({:?}, {})",
+                    entry.key.projection, entry.key.code_marker
+                )));
+            }
+        }
+        Ok(map)
+    }
+}
+
 /// Exact checked byte size of one expert's weight tiles + row scales in a planar pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanarProjectionCost {
@@ -281,8 +317,10 @@ pub struct LayerStartupFill {
     /// `true` whenever `resident_count == total_experts` (whether in `P` or `S`).
     pub skip_spark_wave: bool,
     /// Per-`(projection, code_marker)` slot count resident in this layer (for remote cached layers).
+    #[serde(with = "planar_pool_map")]
     pub planar_pool_counts: BTreeMap<PlanarPoolKey, usize>,
     /// Per-`(projection, code_marker)` raw byte total resident in this layer.
+    #[serde(with = "planar_pool_map")]
     pub planar_pool_bytes: BTreeMap<PlanarPoolKey, u64>,
     /// Rotation bytes charged to `experts/rotations` for this layer (`0` if pinned or cold).
     pub rotation_bytes: u64,
@@ -396,6 +434,7 @@ pub struct StartupFillPlan {
     /// Per-layer residency outcomes, sorted by ascending `layer_id`.
     pub layers: Vec<LayerStartupFill>,
     /// Aggregated planar `(projection, code_marker)` pool totals across `S`.
+    #[serde(with = "planar_pool_map")]
     pub planar_pools: BTreeMap<PlanarPoolKey, PlanarPoolBudget>,
     /// Exact named ledger accounting (`other_bytes == 0`).
     pub ledger: StartupCacheLedger,
@@ -613,6 +652,7 @@ pub fn plan_deterministic_startup_fill(
     let mut exec_workspace_charged = 0u64;
     let mut cached_remote_layer_count = 0usize;
     let mut cached_expert_count = 0usize;
+    let mut prior_has_partial = false;
     let mut planar_pools = BTreeMap::<PlanarPoolKey, PlanarPoolBudget>::new();
 
     for &idx in &remote_indices {
@@ -667,7 +707,12 @@ pub fn plan_deterministic_startup_fill(
             let next_meta = lane_meta_bytes
                 .checked_add(open_meta)
                 .ok_or(ExpertCacheError::Overflow("lane_meta_bytes"))?;
-            let next_split = budget.split_work_bytes;
+            let next_has_partial = prior_has_partial || layer_resident.len() + 1 < total;
+            let next_split = if next_has_partial {
+                budget.split_work_bytes
+            } else {
+                0
+            };
             let next_exec = if pinned_layer_count == 0 {
                 budget.exec_workspace_bytes
             } else {
@@ -683,11 +728,7 @@ pub fn plan_deterministic_startup_fill(
                 next_exec,
             )?;
             if next_total > budget.cache_bytes {
-                if !layer_started {
-                    // Cannot fit even the opening overhead + this expert; check if a smaller
-                    // mixed-code expert in this layer fits before giving up on the layer.
-                    continue;
-                }
+                // A smaller mixed-code expert later in this layer may still fit.
                 continue;
             }
 
@@ -723,6 +764,9 @@ pub fn plan_deterministic_startup_fill(
 
         if layer_started {
             cached_remote_layer_count += 1;
+            if layer_resident.len() < total {
+                prior_has_partial = true;
+            }
         }
         let resident_count = layer_resident.len();
         let resident_bitset = build_resident_bitset(total, &layer_resident)?;
@@ -1030,5 +1074,63 @@ mod tests {
             ..budget
         };
         assert!(plan_deterministic_startup_fill(&layers, &bad).is_err());
+    }
+
+    #[test]
+    fn split_work_bytes_charged_only_when_a_layer_is_partial() {
+        let layers = vec![uniform_layer(0, PRIORITY_TIER_STANDARD, false, 4, 4, 4, 1 << 20, 0)];
+        // Exact budget for 4 full experts (12 MiB) + lane meta, with ZERO room for split scratch:
+        // completing expert 3 turns the layer full (skip_spark_wave == true), dropping split_work to 0.
+        let meta = lane_meta_table_bytes(4).unwrap();
+        let full_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: (12 << 20) + meta,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 1,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 1 << 20,
+        };
+        let full = plan_deterministic_startup_fill(&layers, &full_budget).unwrap();
+        assert_eq!(full.layer(0).unwrap().resident_count, 4);
+        assert!(full.layer(0).unwrap().skip_spark_wave);
+        assert!(!full.layer(0).unwrap().is_partial());
+        assert_eq!(full.ledger.split_work_bytes, 0);
+
+        // One expert short -> partial layer MUST charge split_work_bytes.
+        let partial_budget = StartupFillBudget {
+            cache_bytes: (11 << 20) + meta,
+            ..full_budget
+        };
+        let partial = plan_deterministic_startup_fill(&layers, &partial_budget).unwrap();
+        assert_eq!(partial.layer(0).unwrap().resident_count, 3);
+        assert!(partial.layer(0).unwrap().is_partial());
+        assert_eq!(partial.ledger.split_work_bytes, 1 << 20);
+        partial.ledger.verify_reconciled().unwrap();
+    }
+
+    #[test]
+    fn startup_fill_plan_roundtrips_through_serde_json_with_nonempty_pools() {
+        let layers = vec![
+            uniform_layer(0, PRIORITY_TIER_HIGH, false, 4, 4, 1046, 1024, 256),
+            uniform_layer(1, PRIORITY_TIER_STANDARD, false, 4, 4, 4, 1024, 256),
+        ];
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 1 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 4096,
+            exec_workspace_bytes: 4096,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let plan = plan_deterministic_startup_fill(&layers, &budget).unwrap();
+        assert!(!plan.planar_pools.is_empty());
+        assert!(!plan.layer(0).unwrap().planar_pool_counts.is_empty());
+        assert!(!plan.layer(0).unwrap().planar_pool_bytes.is_empty());
+        let json = serde_json::to_string(&plan).expect("StartupFillPlan must serialize to JSON");
+        let roundtrip: StartupFillPlan =
+            serde_json::from_str(&json).expect("StartupFillPlan must deserialize from JSON");
+        assert_eq!(roundtrip, plan);
     }
 }
