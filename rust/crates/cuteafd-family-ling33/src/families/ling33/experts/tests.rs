@@ -428,9 +428,10 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
                 Exl3Epilogue::Sum, None, Exl3InputFormat::Fp8K32, extent)?.for_rank(world, rank)?;
             let mut exchange = HostExpertExchange::new(ROWS as u32)?;
             let mut indices = vec![0u32; ROWS];
-            let slot = crate::shared::memory::DeviceAllocation::new(&library, 4096 + 64 * GEOMETRY.hidden as usize * 2, crate::shared::memory::TEST)?;
-            let calls: [(&str, u32, &dyn Fn(u32) -> u32, bool); 6] = [("all", 64, &spread, false), ("all", 64, &spread, true),
-                ("first half", 1, &first, false), ("first half", 1, &first, true), ("second half", 1, &second, false), ("second half", 1, &second, true)];
+            let slot = crate::shared::memory::DeviceAllocation::new(&library, 4096 + 100 * GEOMETRY.hidden as usize * 2, crate::shared::memory::TEST)?;
+            let calls: [(&str, u32, &dyn Fn(u32) -> u32, bool); 8] = [("all", 64, &spread, false), ("all", 64, &spread, true),
+                ("first half", 1, &first, false), ("first half", 1, &first, true), ("second half", 1, &second, false), ("second half", 1, &second, true),
+                ("first half", 100, &first, true), ("second half", 100, &second, true)];
             for ((resident, (layer, held)), (name, rows, expert, mapped)) in [(63usize, 0usize), (64, 1)].into_iter().enumerate()
                 .flat_map(|layer| calls.map(|call| (layer, call))) {
                 for module in modules.iter().flatten() { Fixture::take_exl3_launches(module)?; }
@@ -465,6 +466,8 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     let mut asked = vec![0; GEOMETRY.experts as usize];
     for route in 0..64 * TOPK { asked[spread(route) as usize] += 16; }
     for route in 0..TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 16; } }
+    // The calls of 100 rows only asked for replies in the slot.
+    for route in 0..100 * TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 8; } }
     assert_eq!(served, asked);
     Ok(())
 }
