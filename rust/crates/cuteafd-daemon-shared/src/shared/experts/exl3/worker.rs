@@ -1856,10 +1856,11 @@ impl<'a> Exl3Worker<'a> {
             // This interval overlaps host enqueue/wait and includes all stream work,
             // including routing and output reduction, not just the expert kernel.
             let gpu_us = unsafe { self.library.cuda_event_elapsed_ms(start.raw, end.raw)? } * 1000.;
-            let mut seen = vec![false; cuteafd_core::expert_geometry().experts as usize];
+            // The staged numbers count this group's experts; those of other groups lie outside.
+            let mut seen = vec![false; self.weights.first().map_or(0, |weights| weights.layout.experts)];
             let (ids, _) = self.staged_view(slot, routes);
             for &id in ids {
-                if let Some(value) = seen.get_mut(id as usize) { *value = true; }
+                if let Some(value) = usize::try_from(id).ok().and_then(|id| seen.get_mut(id)) { *value = true; }
             }
             tracing::info!(target: "cuteafd::worker_timing", executor_id, layer=request.layer(), rows=request.rows(),
                 distinct_experts=seen.iter().filter(|&&v| v).count(), mapped=destination.is_some(),

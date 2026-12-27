@@ -365,6 +365,7 @@ fn a_spark_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
 
 /// Two pairs of Sparks, each pair with half of the experts: every Spark answers under its own name among the four, and
 /// its programs get the numbers of its own half. Experts of the other half have to be out of their range: they skip those.
+/// Also a call that has no expert for one pair, and replies into a mapped slot, as the service asks for them.
 #[test]
 fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     use crate::shared::experts::{execution::HostExpertExchange, exl3::{
@@ -388,10 +389,12 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
     let bank = bank(package(), build.path(), 1, SPARKS)?;
     let exports = Exl3Exports { prefill: bank.programs.prefill.into(), int8_decode: bank.programs.decode == Policy::Int8, ..Default::default() };
     let capacities = exports.capacities(ROWS as u32)?;
-    // Rows whose routes go through all experts, so that both halves get some in every row.
     const TOPK: u32 = GEOMETRY.topk;
-    let expert = |route: u32| (route * 67) % GEOMETRY.experts;
-    let request = |layer: usize, rows: u32| -> Result<Vec<u8>> {
+    // Rows whose routes go through all experts, so that both halves get some in every row; or through one half only.
+    let spread = |route: u32| (route * 67) % GEOMETRY.experts;
+    let first = |route: u32| (route * 67) % HALF;
+    let second = |route: u32| HALF + (route * 67) % HALF;
+    let request = |layer: usize, rows: u32, expert: &dyn Fn(u32) -> u32| -> Result<Vec<u8>> {
         let mut request = ExpertProtocolV2Request::new(layer as u64, 1, layer as u32, GEOMETRY.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
             (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: ExpertV2SourceKind::Prefill,
                 source_request_id: layer as u64, token_position: row.into(), route_offset: row * TOPK, route_count: TOPK }).collect(),
@@ -425,19 +428,30 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
                 Exl3Epilogue::Sum, None, Exl3InputFormat::Fp8K32, extent)?.for_rank(world, rank)?;
             let mut exchange = HostExpertExchange::new(ROWS as u32)?;
             let mut indices = vec![0u32; ROWS];
-            for (resident, (layer, held)) in [(63usize, 0usize), (64, 1)].into_iter().enumerate() {
+            let slot = crate::shared::memory::DeviceAllocation::new(&library, 4096 + 64 * GEOMETRY.hidden as usize * 2, crate::shared::memory::TEST)?;
+            let calls: [(&str, u32, &dyn Fn(u32) -> u32, bool); 6] = [("all", 64, &spread, false), ("all", 64, &spread, true),
+                ("first half", 1, &first, false), ("first half", 1, &first, true), ("second half", 1, &second, false), ("second half", 1, &second, true)];
+            for ((resident, (layer, held)), (name, rows, expert, mapped)) in [(63usize, 0usize), (64, 1)].into_iter().enumerate()
+                .flat_map(|layer| calls.map(|call| (layer, call))) {
                 for module in modules.iter().flatten() { Fixture::take_exl3_launches(module)?; }
-                let frame = request(layer, 64)?;
+                let frame = request(layer, rows, expert)?;
+                let request = BackboneRequest::parse(&frame, ROWS as u32)?;
+                let executor = world.topology().executor_id(rank)?;
                 worker.bind_layer(resident)?;
-                worker.execute_host_chunks(&BackboneRequest::parse(&frame, ROWS as u32)?, world.topology().executor_id(rank)?,
-                    &mut exchange, &mut indices, 64 << 20, |_| Ok(()))?;
+                let case = format!("rank {rank}, layer {layer}, prefill owner {}, experts {name}, mapped {mapped}", extent.is_some());
+                if mapped {
+                    // SAFETY: the slot and the request live through `synchronize`.
+                    let reply = unsafe { worker.execute_mapped_request(&request, executor, &mut exchange, slot.buffer, None)? };
+                    assert!(reply.is_some(), "{case}: no reply in the slot");
+                } else {
+                    worker.execute_host_chunks(&request, executor, &mut exchange, &mut indices, 64 << 20, |_| Ok(()))?;
+                }
                 worker.synchronize()?;
-                let routed: Vec<_> = modules[held].iter().flat_map(|module| Fixture::take_exl3_launches(module).unwrap())
-                    .filter(|launch| launch.kind == 'r').collect();
-                let case = format!("rank {rank}, layer {layer}, prefill owner {}", extent.is_some());
-                assert_eq!(routed.iter().map(|launch| launch.rows).sum::<usize>(), 64, "{case}: {routed:?}");
+                let launches: Vec<_> = modules[held].iter().flat_map(|module| Fixture::take_exl3_launches(module).unwrap()).collect();
+                let routed: Vec<_> = launches.iter().filter(|launch| launch.kind == 'r').collect();
+                assert_eq!(routed.iter().map(|launch| launch.rows).sum::<usize>(), rows as usize, "{case}: {routed:?}");
                 // SAFETY: the stand-in's device memory is host memory; the worker keeps these numbers until its next request.
-                let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, 64 * TOPK as usize) };
+                let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, (rows * TOPK) as usize) };
                 for (route, &id) in ids.iter().enumerate() {
                     let asked = expert(route as u32);
                     let own = asked / HALF == rank as u32 / 2;
@@ -447,9 +461,10 @@ fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
             }
         }
     }
-    // Two owners, two layers and the two Sparks of a pair: every expert that was asked for was run eight times a route.
+    // Two owners, two layers, the two Sparks of a pair and both kinds of reply: every route was run 16 times.
     let mut asked = vec![0; GEOMETRY.experts as usize];
-    for route in 0..64 * TOPK { asked[expert(route) as usize] += 8; }
+    for route in 0..64 * TOPK { asked[spread(route) as usize] += 16; }
+    for route in 0..TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 16; } }
     assert_eq!(served, asked);
     Ok(())
 }
