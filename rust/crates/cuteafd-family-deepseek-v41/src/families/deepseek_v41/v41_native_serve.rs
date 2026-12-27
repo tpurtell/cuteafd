@@ -1133,7 +1133,6 @@ fn worker(
         staged_prefix,
         shared_remote_ctx,
     )?;
-    scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     vision.connect()?;
     // Every other Ready owner is priced by now: weights, workspaces, KV,
     // transports, BLAS handles, page tables and arena tails. Report the two

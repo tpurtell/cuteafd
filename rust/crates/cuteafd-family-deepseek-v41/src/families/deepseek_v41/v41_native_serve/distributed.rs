@@ -708,7 +708,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         staged_prefix,
         shared_remote_ctx,
     )?;
-    scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);
     tracing::info!(elapsed_ms=started.elapsed().as_millis(), "dual RTX serving owners ready");
     vision.connect()?;
     // Same Ready-boundary verification as the single-rank worker: both GPUs'

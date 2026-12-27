@@ -746,6 +746,15 @@ pub(super) struct Admitted {
 }
 
 impl Admitted {
+    /// Report the final logical pool. Physical groups also cover private
+    /// request and snapshot tails, which count toward bytes but not capacity.
+    pub(super) fn publish_capacity(&self, host_bytes: u64) {
+        let tokens = self.placement.pool_tokens;
+        let pages = tokens.div_ceil(self.solved.pool_page_rows);
+        cuteafd_bench::context::set_kv(tokens, self.placement.max_pool_tokens_no_onboard, pages,
+            "FP4 compressed (CSA/HCA) + FP8 window", host_bytes);
+    }
+
     pub(super) fn spark_host_cache_active(&self) -> bool {
         self.host_cache_decision.resolved
             == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark
@@ -2476,6 +2485,47 @@ mod admission_tests {
                 let untracked = families::deepseek_v41::admission::untracked_ready_owners(&overridden.solved.facts, gpu)?;
                 assert!(untracked >= occupied[gpu as usize] + expected.0 + expected.1,
                     "gpu{gpu} GPU_RESERVE={reserve}: untracked_ready_owners ({untracked}) must include sampled base + BLAS occupancy");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn published_pool_excludes_private_tails_on_single_and_dual_rtx() -> Result<()> {
+        use cuteafd_bench::context;
+        let dir = tempfile::tempdir()?;
+        for ranks in [1usize, 2] {
+            let mut args = args(dir.path());
+            args.rtx_gpus = ranks as u32;
+            args.rtx_expert_layers = LocalLayers::Count(10);
+            args.concurrency = 16;
+            args.prefix.prefix_cache_entries = 48;
+            let memory = vec![(80usize << 30, 96usize << 30); ranks];
+            for requested in [None, Some(2_220_031)] {
+                args.pool_tokens = requested;
+                let (pool, settings) = context::capture_resolved(|| -> Result<_> {
+                    let pool = resolve(&args, &memory, no_experts(), 0, &vec![0; ranks], usize::from(ranks == 2), None)?;
+                    pool.publish_capacity(pool.host.prefix_bytes);
+                    Ok(pool)
+                });
+                let pool = pool?;
+                let tokens = pool.placement.pool_tokens;
+                if requested.is_some() {
+                    // Round the explicit request once to 4336 pages, plus 112 physical tails.
+                    assert_eq!(tokens, 2_220_032);
+                    assert_eq!(pool.global_bytes, 2_026_864_640);
+                }
+                let pages = tokens / 512;
+                assert_eq!(pool.pages[0] as u64, pages + 112);
+                let mut status = context::ServerContext::default();
+                settings.apply(&mut status);
+                let value = |name: &str| status.settings.iter().find(|s| s.name == name).and_then(|s| s.value.clone());
+                assert_eq!(value("pool-tokens"), Some(tokens.to_string()));
+                assert_eq!(value("kv-pool-size"), Some(pool.global_bytes.to_string()));
+                let kv = context::kv().context("missing KV capacity")?;
+                assert_eq!((kv.tokens, kv.pages), (Some(tokens), Some(pages)));
+                assert_eq!(kv.host_bytes, Some(pool.host.prefix_bytes));
+                assert_eq!(kv.max_tokens, pool.placement.max_pool_tokens_no_onboard);
             }
         }
         Ok(())
