@@ -18,11 +18,7 @@ use crate::shared::{
 };
 
 /// The checked experts of one card.
-#[derive(Debug, Clone)]
-pub struct CardExperts {
-    pub layers: Vec<(usize, RoutedLayerStaging)>,
-    pub check: RtxRoutedPreflight,
-}
+pub use crate::shared::experts::rtx::exl3::fitq2::CardExperts;
 
 /// Check physical `layers` on every card, whose experts may take `budgets` bytes.
 pub fn check_cards(view: &CheckpointView, bank: &RoutedBank, layers: &[usize], devices: &[i32], budgets: &[usize])
@@ -35,9 +31,9 @@ pub fn check_cards(view: &CheckpointView, bank: &RoutedBank, layers: &[usize], d
         let layers = bank.card_layers(view, rank, layers)?;
         let check = RtxRoutedPreflight::check(view, GEOMETRY, [rank, bank.cards], device, bank.card_dir(), bank.rows,
             PROGRAMS, bank.tile_order, &layers, budget)?;
-        ensure!(check.workspace.requests == planned,
-            "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", check.workspace.requests);
-        Ok(CardExperts { layers, check })
+        let card = CardExperts { layers, check };
+        card.check_workspace(rank, planned)?;
+        Ok(card)
     }).collect()
 }
 
@@ -47,9 +43,9 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
     ensure!(devices.len() == bank.cards, "{} cards for expert programs of {}", devices.len(), bank.cards);
     if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
     ensure!(cards.len() == bank.cards, "{} checked cards of {}", cards.len(), bank.cards);
-    devices.iter().zip(cards).enumerate().map(|(rank, (&device, CardExperts { layers, check }))| {
-        let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
-        check.verify_mount(rank, bank.rows, PROGRAMS, &ids)?;
+    devices.iter().zip(cards).enumerate().map(|(rank, (&device, card))| {
+        card.verify_mount(rank, bank.rows, PROGRAMS)?;
+        let CardExperts { layers, check } = card;
         let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
         let shard = if bank.cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
         let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, check.package()?, shard, plans, check.workspace,
