@@ -1570,6 +1570,15 @@ Golden's expert-layer hint must cover the planner-selected Spark layers under
 `auto`; explicit `all` or `N` requires an exact list. Only the admitted list is
 sent to workers and loaded. Golden receipts record the chosen coordinator count,
 Spark layer IDs and inactive hinted/loaded counts.
+
+For Kimi K3 and K3.1, `cuteafd kimi-golden --nll --bms-prefill i4m` or
+`--bms-prefill i4m:i8` scores all 93 layers on the published eight-window
+quick panel. Use two SM120 RTX GPUs with Context placement, real Spark peers,
+and `--decode-rows 64`. This runs eager prefill only. The runner writes the
+generated-row verdict to `fidelity.json` under `--save-logits` and exits with
+an error on failure. Omit `--mla-kv-cache` and `--window`. Serving, decode
+and speculative verification still refuse these BMS layouts.
+
 `cuteafd kimi-golden --skip-routed-experts --nll` instead runs the router and
 shared experts with zero routed contribution, no Spark peers, no expert catalog
 or RTX onboarding. It accepts only a matching `cuteafd.kimi.skipped-routed/1`

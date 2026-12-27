@@ -266,7 +266,7 @@ fn checked_pmul(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, manifes
 }
 
 /// Starts from a table its caller opened itself, for tests: its manifest is checked here. Serve
-/// and golden can only use [`load_opened`].
+/// and ordinary golden launches use [`load_opened`].
 #[cfg(test)]
 pub fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
     programs: &'a cuteafd_ffi::programs::Programs<'a>,
@@ -277,21 +277,27 @@ pub fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>
     load_formats(library, programs, checkpoint, full, cfg, options, formats, checked.as_ref(), None)
 }
 
-/// Private paired cache diagnostic only. The stock projection and index
-/// programs are cache-independent. The checked candidate owns every MLA
-/// read and write, including the physical gathered page stride.
-#[cfg(test)]
-pub(super) fn load_bms_prefill<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+/// Only golden prefill can bind the paired BMS readers and writers. The
+/// ordinary projection and index programs are independent of the MLA pages.
+pub(super) fn load_bms_prefill<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
     programs: &'a cuteafd_ffi::programs::Programs<'a>,
     checkpoint: &cuteafd_loader_placement::plan::Checkpoint, full: &KimiK3Config,
-    cfg: &KimiK3Config, options: Options<'_, 2>) -> Result<Loaded<'a>> {
+    cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
     use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
-    ensure!(options.cache_format.is_bms() && options.role.skip_routed_experts()
-        && options.attention == Some(cuteafd_loader_placement::placement::AttentionPlacement::Context)
-        && options.draft.is_none() && options.peers.is_empty() && !options.graphs && !options.decode_graphs
-        && !options.prove_serve_admission && options.verify_rows == 0 && options.decode_rows == 64
+    use cuteafd_loader_placement::placement::AttentionPlacement;
+    let routed = options.role == (Role::Golden { skip_routed_experts: false })
+        && !options.peers.is_empty() && options.hosted_layers.is_some() && cfg.layers == full.layers;
+    // The existing eight-layer restore test alone can omit the routed experts.
+    let diagnostic = cfg!(test) && options.role.skip_routed_experts() && options.peers.is_empty();
+    #[cfg(test)]
+    ensure!(!options.prove_serve_admission, "Kimi BMS cannot prove serving admission");
+    ensure!(RANKS == 2 && (routed || diagnostic) && options.cache_format.is_bms()
+        && cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(options.attention, RANKS)
+            == AttentionPlacement::Context
+        && options.draft.is_none() && !options.graphs && !options.decode_graphs
+        && options.verify_rows == 0 && options.decode_rows == 64
         && options.media.is_none() && options.marks > 0 && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
-        "Kimi private BMS requires eager skipped-routed TP2 Context prefill and exact marks");
+        "Kimi BMS requires eager TP2 Context golden prefill and exact marks");
     let manifest = serde_json::from_slice(&std::fs::read(options.manifest)?)?;
     let pin: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     let role = KimiBmsCandidateRole::check_canonical(&manifest,
