@@ -154,6 +154,12 @@ graphs, no prefix cache.** These are first numbers of one run with few and short
 
 The speed says little about the finished model: the drafter is missing, and decode graphs were off.
 
+### Distance from an FP32 reference
+
+On a 21-token prompt with exact prefill, Ling-3.3-flash's hidden states differ from an FP32 reference by 3.8e-3 after layer 0 and
+about 0.19 after the last layer (mean KL 0.026). FP32 with independent noise of 3.8e-3 per layer ends at a similar distance (0.18,
+mean KL 0.027), and no single layer stands out.
+
 ### What is tested
 
 As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX:
