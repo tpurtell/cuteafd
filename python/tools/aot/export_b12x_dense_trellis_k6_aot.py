@@ -341,6 +341,8 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_flash_dense_up_tp2", 5632, 11264, 1),
     ("nemochonk_flash_dense_down", 22528, 5632, 1),
     ("nemochonk_flash_dense_down_tp2", 11264, 5632, 2),
+    # Quantized MTP envelopes use whole [d, 2d] weights even with two trunk ranks.
+    ("nemochonk_flash_mtp_linear", 11264, 5632, 1),
     ("nemochonk_flash_shared_up", 5632, 7168, 1),
     ("nemochonk_flash_shared_up_tp2", 5632, 3584, 1),
     ("nemochonk_flash_shared_down", 7168, 5632, 1),
@@ -363,6 +365,7 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_nano_dense_up_tp2", 3072, 6144, 1),
     ("nemochonk_nano_dense_down", 12288, 3072, 1),
     ("nemochonk_nano_dense_down_tp2", 6144, 3072, 2),
+    ("nemochonk_nano_mtp_linear", 6144, 3072, 1),
     ("nemochonk_nano_shared_up_tp2", 3072, 2048, 1),
     ("nemochonk_nano_shared_down_tp2", 2048, 3072, 2),
     ("nemochonk_nano_lm_head", 3072, 262144, 1),

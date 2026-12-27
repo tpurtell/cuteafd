@@ -4801,15 +4801,13 @@ pub(super) mod tests {
             args: options::Args,
         }
 
-        // Minimal 2-block Nano-geometry FITQ 2.0 checkpoint (`M-*E`: block 0 = GDP + Dense FFN,
-        // block 1 = Full DSA + indexer + 1 MoE so `Fitq2Catalog::open` accepts the checkpoint,
-        // plus full MTP layer 0) with small vocab so `NemoChonkExecution::new` + `MtpPrograms::bind`
-        // run in milliseconds on CPU.
+        // Keep GDP + dense FFN and full DSA + MoE, then add a second homogeneous GDP
+        // code and a mixed ingress block. Small vocab keeps the CPU launch fixture cheap.
         let mut params = nano_params_json();
         params["vocab_size"] = json!(512);
-        params["n_layers"] = json!(4);
-        params["hybrid_layer_pattern"] = json!("M-*E");
-        params["dsa"]["sharing"] = json!("off,off,full,off");
+        params["n_layers"] = json!(6);
+        params["hybrid_layer_pattern"] = json!("M-*EMM");
+        params["dsa"]["sharing"] = json!("off,off,full,off,off,off");
 
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let fixture = Fixture::build_for_tests()?;
@@ -4826,6 +4824,11 @@ pub(super) mod tests {
             &params,
             &Fitq2FixtureOpts {
                 core_code: "fq6",
+                core_code_overrides: ["wq", "wk", "wv", "wo_gate"]
+                    .into_iter()
+                    .map(|leaf| (format!("layers.4.attention.{leaf}"), "fq4p5"))
+                    .chain(std::iter::once(("layers.5.attention.wq".into(), "fq1p5")))
+                    .collect(),
                 include_mtp: true,
                 populate_payloads: false,
                 ..Default::default()
@@ -4842,7 +4845,7 @@ pub(super) mod tests {
         }
         let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let checkpoint = Checkpoint::open_view(&cp_view)?;
-        let mode = CoreNumericsMode::Fitq2Native { uniform_width: Some(6) };
+        let mode = CoreNumericsMode::Fitq2Native { uniform_width: None };
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
@@ -5137,6 +5140,35 @@ pub(super) mod tests {
                         &row_src[qkv_pitch..total_pitch],
                         "rows={rows} row={r}: gate column slice mismatch"
                     );
+                }
+            }
+
+            // A second stack shares the geometry but must select its own codebook.
+            // A mixed ingress falls back to four separate projections even at one row.
+            for block in [2, 3] {
+                let state = rank.gdp.layer(block)?;
+                let batch = GdpBatch {
+                    state: state.state,
+                    conv_state: state.conv,
+                    replay: state.replay,
+                    ..gdp_batch
+                };
+                fixture.record_program_launches(&library)?;
+                // SAFETY: buffers and rank-local layer state remain live on this stream.
+                unsafe { ctx.run_gdp_body(block, batch, out_view, false)? };
+                let launches = fixture.program_launches(&library)?;
+                let names: Vec<_> = launches.iter().map(|l| prog_name(l.index)).collect();
+                let stripes = rows.div_ceil(64);
+                let cores = |kind: &str, book: &str| {
+                    names.iter().filter(|n| n.contains(kind) && n.ends_with(book)).count()
+                };
+                if block == 2 {
+                    assert_eq!(cores("trellis_nemochonk_gdp_", "_fitq_q3k4p5_a8_decode"), stripes, "{names:?}");
+                } else {
+                    assert!(!names.iter().any(|n| n.contains("trellis_nemochonk_gdp_")), "{names:?}");
+                    assert_eq!(cores("trellis_nemochonk_k", "_fitq_fq1p5_a8_decode"), stripes, "{names:?}");
+                    // wk, wv, wo_gate and the output projection wo still use fq6.
+                    assert_eq!(cores("trellis_nemochonk_k", "_fitq_q4k6_a8_decode"), 4 * stripes, "{names:?}");
                 }
             }
         }

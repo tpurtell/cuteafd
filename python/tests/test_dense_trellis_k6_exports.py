@@ -2076,8 +2076,8 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
 
     shapes = plain["NEMOCHONK_SHAPES"]
-    assert len(shapes) == 40
-    assert len(plain["shapes_for"](("nemochonk",))) == 80
+    assert len(shapes) == 42
+    assert len(plain["shapes_for"](("nemochonk",))) == 84
     assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "f32") == [
         "nemochonk_flash_lm_head",
         "nemochonk_flash_lm_head_tp2",
@@ -2602,7 +2602,7 @@ def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
     assert plain["FITQ_A8_DECODE_DEFAULT_FAMILIES"] == plain["FITQ_A8_DECODE_FAMILIES"]
 
     # 1. Explicit narrowing to qwen4moe leaves a nemochonk-only export untouched,
-    #    while default (a8_families=None) exports NemoChonk's 122 exact-row INT8 programs (#1221).
+    #    while default (a8_families=None) exports NemoChonk's 126 exact-row INT8 programs (#1221).
     base_progs = plain["programs"](families=("nemochonk",), input_dtype="bf16")
     work_narrow = [("dense_trellis_k6", *item) for item in base_progs]
     manifest_narrow = {"row_policies": plain["row_policies"](("nemochonk",))}
@@ -2615,11 +2615,11 @@ def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
     work_default = [("dense_trellis_k6", *item) for item in base_progs]
     manifest_default = {"row_policies": plain["row_policies"](("nemochonk",))}
     plain["add_fitq_a8_decode"](work_default, manifest_default, ("nemochonk",))
-    assert len(work_default) - len(base_progs) == 122
+    assert len(work_default) - len(base_progs) == 126
     assert len(manifest_default["a8_decode_stacks"]) == 8
 
     # 2. Standalone NemoChonk via export_b12x_dsv4_aot's FITQ_A8_DECODE_LIVE_CONSUMERS filter
-    #    exports ONLY the 122 active exact-row INT8 programs (zero unused *_live twins).
+    #    exports ONLY the 126 active exact-row INT8 programs (zero unused *_live twins).
     live_for_dsv4 = tuple(f for f in ("nemochonk",) if f in plain["FITQ_A8_DECODE_LIVE_CONSUMERS"])
     assert live_for_dsv4 == ()
     work_exact = [("dense_trellis_k6", *item) for item in base_progs]
@@ -2628,9 +2628,9 @@ def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):
         work_exact, manifest_exact, ("nemochonk",), a8_families=("nemochonk",), live_families=live_for_dsv4,
     )
     added_exact = work_exact[len(base_progs):]
-    # 15 distinct K * 2 books = 30 single inputs; 36 body shapes * 2 books = 72 single cores;
-    # 4 GDP stacks * (2 inputs + 2 cores + 1 output) = 20 stack programs => 122 exact total.
-    assert len(added_exact) == 122
+    # 15 distinct K * 2 books = 30 single inputs; 38 body shapes * 2 books = 76 single cores;
+    # 4 GDP stacks * (2 inputs + 2 cores + 1 output) = 20 stack programs => 126 exact total.
+    assert len(added_exact) == 126
     assert not any(suf.endswith("_live") for _, suf, *_ in added_exact)
     assert not any("qwen4moe_shared_act_joined" in suf for _, suf, *_ in added_exact)
     full_names = [f"{fam}_{suf}" for fam, suf, *_ in work_exact]

@@ -3536,7 +3536,7 @@ pub struct Fitq2FixtureOpts {
     /// Core code for every keep-list projection (`"fq6"` default or `"plain8"`).
     pub core_code: &'static str,
     /// Optional per-stem core code override (e.g. mixed core refusal tests).
-    pub core_code_override: Option<(String, &'static str)>,
+    pub core_code_overrides: Vec<(String, &'static str)>,
     /// Optional core keep-list stem forced to `Kind::Exact` BF16 (zero-fallback refusal test).
     pub exact_core_stem: Option<String>,
     /// Routed expert code list assigned round-robin across experts (e.g. `vec!["fq2p5", "fq3p5"]`).
@@ -3579,7 +3579,7 @@ impl Default for Fitq2FixtureOpts {
     fn default() -> Self {
         Self {
             core_code: "fq6",
-            core_code_override: None,
+            core_code_overrides: Vec::new(),
             exact_core_stem: None,
             routed_codes: vec!["fq2p5", "fq3p5"],
             layer_routed_codes: Vec::new(),
@@ -4052,9 +4052,9 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 continue;
             }
             let code = opts
-                .core_code_override
-                .as_ref()
-                .filter(|(s, _)| s == stem)
+                .core_code_overrides
+                .iter()
+                .find(|(s, _)| s == stem)
                 .map(|(_, c)| *c)
                 .unwrap_or(opts.core_code);
             let rot = if !applied_rot_override {
@@ -4997,7 +4997,7 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
             extra_progs.push(spec);
         }
     };
-    let mut core_book: Option<(usize, String)> = None;
+    let mut core_books = BTreeSet::new();
     for row in doc["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
         let out_prog = row["output_program"].as_str().unwrap();
         if out_prog.ends_with("_f32") {
@@ -5008,9 +5008,7 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
         let side = row["sharded_side"].as_u64().unwrap() as usize;
         let bits = row.get("bits").and_then(Value::as_u64).unwrap_or(6) as usize;
         let book = row["codebook"].as_str().unwrap().to_owned();
-        if core_book.is_none() {
-            core_book = Some((bits, book.clone()));
-        }
+        core_books.insert((bits, book.clone()));
         let owner = k_owners[&k];
         let a8_in = format!("trellis_input_k{k}_{book}_a8_decode");
         let a8_core = format!("{}_a8_decode", row["native_program"].as_str().unwrap());
@@ -5046,10 +5044,10 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
             },
         }));
     }
-    let (bits, book) = core_book.unwrap();
     let mut stacks = Vec::new();
-    for &ranks in worlds {
-        if let Some(sk) = gdp_stack_key(cfg, ranks, bits, &book) {
+    for (bits, book) in core_books {
+        for &ranks in worlds {
+            let Some(sk) = gdp_stack_key(cfg, ranks, bits, &book) else { continue };
             let k = sk.input();
             let widths = sk.widths();
             let total_n = sk.output();
@@ -5943,7 +5941,7 @@ mod fitq2_native_tests {
         let dir = tempfile::tempdir()?;
         let cfg = write_fitq2(dir.path(), &nano_params_json(), &Fitq2FixtureOpts {
             core_code: "fq4p5",
-            core_code_override: Some(("layers.0.attention.wq".into(), "fq1p5")),
+            core_code_overrides: vec![("layers.0.attention.wq".into(), "fq1p5")],
             quantized_mtp_linear: true,
             ..Default::default()
         });
@@ -5959,12 +5957,30 @@ mod fitq2_native_tests {
             bank.path(), &cfg, &cat,
             &Fitq2BankFixtureOpts { rtx_worlds: vec![1, 2], ..Default::default() },
         );
-        let req = fitq2::Fitq2ProgramBankRequest {
+        let mut req = fitq2::Fitq2ProgramBankRequest {
             manifest_path: &path, rtx_gpus: 2, sparks: 0, onboard_layers: cfg.moe_blocks().len(),
             mtp: true, decode_rows: 64, prefill_rows: 4096, prefill_waves: 1,
             fitq_prefill: fitq_prefill::Request::Auto, fitq_decode: Default::default(),
         };
         fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
+        augment_dense_a8(&path, &cfg, &[1, 2]);
+        req.fitq_decode = "core:int8".parse::<cuteafd_loader_placement::plan::fitq_decode::Request>().unwrap().opt_in();
+        for ranks in [1, 2] {
+            req.rtx_gpus = ranks;
+            fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
+        }
+
+        let mut signs = cat.core_sign_in.clone();
+        let marker = |stem: &str| cat.core_projections.get(stem).map(|p| p.bits);
+        signs.insert("layers.0.attention.wq".into(), "independent".into());
+        fitq2::check_stack_signs(&cfg, &signs, marker)?;
+        let other = cfg.blocks.iter()
+            .find(|b| b.mixer_sublayer != 0 && matches!(b.mixer, BlockMixer::Gdp))
+            .unwrap().mixer_sublayer;
+        signs.insert(format!("layers.{other}.attention.wq"), "independent".into());
+        let err = fitq2::check_stack_signs(&cfg, &signs, marker).unwrap_err();
+        assert!(format!("{err:#}").contains("one shared sign_in"), "{err:#}");
+
         for rank in 0..2 {
             let plans = fitq2::plan_core_dense_staging(&cfg, &cat, manifest, rank, 2, false)?;
             let q = plans.iter().find(|p| p.stem == "layers.0.attention.wq").unwrap();
@@ -6038,7 +6054,7 @@ mod fitq2_native_tests {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts {
                 core_code: "fq6",
-                core_code_override: Some(("output".into(), "plain8")),
+                core_code_overrides: vec![("output".into(), "plain8")],
                 ..Default::default()
             };
             let cfg = write_fitq2(dir.path(), &tiny_params_json(), &opts);

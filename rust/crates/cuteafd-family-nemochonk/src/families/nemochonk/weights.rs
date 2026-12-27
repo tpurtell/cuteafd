@@ -2568,7 +2568,7 @@ mod tests {
                 &tiny_params_json(),
                 &Fitq2FixtureOpts {
                     core_code,
-                    core_code_override: uniform_width.is_none().then(|| ("output".into(), "fq1p5")),
+                    core_code_overrides: uniform_width.is_none().then(|| ("output".into(), "fq1p5")).into_iter().collect(),
                     include_mtp: true,
                     populate_payloads: true,
                     ..Default::default()

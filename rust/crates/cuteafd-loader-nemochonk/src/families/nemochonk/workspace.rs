@@ -899,7 +899,7 @@ pub fn trellis_scratch_bytes_for_decode(
             None => *slot = Some(layout),
         }
     }
-    if dense_a8_decode {
+    if dense_a8_decode && compact_core.values().any(|p| p.codebook.is_fitq()) {
         if let Some(body_layout) = body.as_mut() {
             let stacks = super::fitq2::gdp_stacks(cfg, ranks, |stem| compact_core.get(stem).map(|p| p.bits))?;
             for stack_key in stacks.into_values() {

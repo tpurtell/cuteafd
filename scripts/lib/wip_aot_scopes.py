@@ -976,11 +976,16 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
         draft = draft_prefix is not None and name.startswith(draft_prefix)
-        if kind == 'signs' or (not draft and _is_mtp_tensor(name, backbone_layers)):
+        if kind == 'signs':
+            continue
+        # NemoChonk binds the drafter's dense projections from this same bank.
+        # Keep its routed MTP experts out of trunk package selection.
+        routed = is_routed_tensor(name)
+        dense_mtp = family == 'nemochonk' and name.startswith('mtp_layers.') and not routed
+        if not draft and not dense_mtp and _is_mtp_tensor(name, backbone_layers):
             continue
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
-        routed = is_routed_tensor(name)
         # Stock fitq v2.0.1 Forms::decoded tensors for Ling-3.3-flash (#1404):
         # kv_a (plain8 rot_in=128 rot_out=64) and all 111 vision matrices (fq6 rot_in in {16,128} rot_out=1).
         if family == 'ling33' and not routed and kind in ('packed', 'plain8'):

@@ -874,7 +874,7 @@ def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) ->
         assert set(routed) <= set(kernels["a16_decode generic"][name]), code
 
 
-def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
+def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
 
     for variant, geom, even_worlds, bad_worlds in (
@@ -896,6 +896,22 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+        path = snap / "fitq_manifest.json"
+        manifest = json.loads(path.read_text())
+        dim, shared = (5632, 7168) if variant == "flash" else (3072, 4096)
+        for suffix, n in (("attention.wq", 8192 if variant == "flash" else 4096), ("shared_experts.w1", shared)):
+            name = f"mtp_layers.0.{suffix}.weight"
+            manifest["tensors"][name] = _fitq2_packed_record(name, "fq5", [n, dim], 6, "mtp", f"L6.in.mtp.k{dim}")
+            path.write_text(json.dumps(manifest))
+            with monkeypatch.context() as env:
+                env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+                with pytest.raises(ValueError, match=f"NemoChonk core linear {name} .*fq5.*CUTEAFD_WIP_FITQ_DENSE_CODES"):
+                    wip.config_scopes({"MODEL_ID": str(snap)})
+                env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq5")
+                assert wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}) == (fam0, local)
+            del manifest["tensors"][name]
+        path.write_text(json.dumps(manifest))
 
         for tp in even_worlds:
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})

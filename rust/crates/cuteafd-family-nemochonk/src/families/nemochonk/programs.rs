@@ -2783,7 +2783,6 @@ pub(super) mod tests {
         cfg: &NemoChonkConfig,
         view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         ranks: usize,
-        want_bits: usize,
         include_a8_decode: bool,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
         use cuteafd_ffi::dense_trellis::{
@@ -2794,7 +2793,8 @@ pub(super) mod tests {
         use serde_json::json;
 
         let projs = fitq2::core_projections(cfg, view, true, ranks)?;
-        let mut shapes = BTreeSet::<(usize, usize, usize, bool)>::new();
+        let mode = fitq2::core_mode(cfg, view.fitq2().unwrap())?;
+        let mut shapes = BTreeSet::new();
         let mut k_owners = BTreeMap::<usize, usize>::new();
         for (stem, proj) in &projs {
             let p = weights::part(cfg, &format!("{stem}.weight")).unwrap();
@@ -2803,13 +2803,7 @@ pub(super) mod tests {
             let (k, n, side) = if is_mtp {
                 (proj.shape[1], proj.stored_outputs, 1usize)
             } else {
-                match weights::share_for_mode(
-                    cfg,
-                    p,
-                    ranks,
-                    CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits) },
-                )
-                .unwrap()
+                match weights::share_for_mode(cfg, p, ranks, mode).unwrap()
                 {
                     weights::Share::Split => {
                         let wl = core::weight_layout(proj, 0, ranks)?;
@@ -2821,7 +2815,7 @@ pub(super) mod tests {
                     }
                 }
             };
-            shapes.insert((k, n, side, is_head));
+            shapes.insert((k, n, side, is_head, proj.width(), proj.codebook.native_name(proj.bits)));
             if !is_head {
                 k_owners
                     .entry(k)
@@ -2854,7 +2848,7 @@ pub(super) mod tests {
             }
         }
 
-        let book = if want_bits == 6 { "fitq_q4k6" } else { Exl3Codebook::FitqF32.native_name(want_bits) };
+        let mut books = BTreeSet::new();
         let mut row_policies = Vec::new();
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
@@ -2865,7 +2859,10 @@ pub(super) mod tests {
             }
         };
 
-        for &(k, n, side, is_head) in &shapes {
+        for &(k, n, side, is_head, want_bits, book) in &shapes {
+            if !is_head {
+                books.insert((want_bits, book));
+            }
             let out_dt = if is_head { "f32" } else { "bf16" };
             let native = format!("trellis_nemochonk_k{k}_n{n}_s{side}_{book}");
             let native_input = format!("trellis_input_k{k}_bf16_fitq2");
@@ -2997,7 +2994,8 @@ pub(super) mod tests {
 
         let mut stacks = Vec::new();
         if include_a8_decode {
-            if let Some(stack_key) = fitq2::gdp_stack_key(cfg, ranks, want_bits, book) {
+            for (want_bits, book) in books {
+                let Some(stack_key) = fitq2::gdp_stack_key(cfg, ranks, want_bits, book) else { continue };
                 let k = stack_key.input();
                 let widths = stack_key.widths();
                 let total_n = stack_key.output();
@@ -3095,7 +3093,7 @@ pub(super) mod tests {
         use serde_json::json;
 
         let (mut manifest, mut entries) =
-            build_fitq2_a8_decode_manifest(cfg, view, 1, 6, include_a8_decode)?;
+            build_fitq2_a8_decode_manifest(cfg, view, 1, include_a8_decode)?;
         let geom = geometry(cfg, 1)?;
         let gdp = NemoChonkGdpDescriptor::from_geometry(geom);
         let wr = NemoChonkWideResidualDescriptor::from_geometry(geom);
@@ -3482,13 +3480,15 @@ pub(super) mod tests {
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
         };
 
-        for (label, params, core_code, want_bits, ranks) in [
-            ("Nano fq6 TP1", nano_params_json(), "fq6", 6usize, 1usize),
-            ("Nano fq6 TP2", nano_params_json(), "fq6", 6usize, 2usize),
-            ("Flash fq6 TP1", flash_params_json(), "fq6", 6usize, 1usize),
-            ("Flash fq6 TP2", flash_params_json(), "fq6", 6usize, 2usize),
-            ("Nano plain8 TP2", nano_params_json(), "plain8", 8usize, 2usize),
-            ("Nano fq4p5 TP2", nano_params_json(), "fq4p5", FITQ_Q3K4P5, 2usize),
+        for (label, params, core_code, mixed, ranks) in [
+            ("Nano fq6 TP1", nano_params_json(), "fq6", false, 1usize),
+            ("Nano fq6 TP2", nano_params_json(), "fq6", false, 2usize),
+            ("Flash fq6 TP1", flash_params_json(), "fq6", false, 1usize),
+            ("Flash fq6 TP2", flash_params_json(), "fq6", false, 2usize),
+            ("Nano plain8 TP2", nano_params_json(), "plain8", false, 2usize),
+            ("Nano fq4p5 TP2", nano_params_json(), "fq4p5", false, 2usize),
+            ("Nano mixed TP1", nano_params_json(), "fq6", true, 1usize),
+            ("Nano mixed TP2", nano_params_json(), "fq6", true, 2usize),
         ] {
             let dir = tempfile::tempdir()?;
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(
@@ -3496,6 +3496,8 @@ pub(super) mod tests {
                 &params,
                 &Fitq2FixtureOpts {
                     core_code,
+                    core_code_overrides: mixed.then(|| ("layers.0.attention.wq".into(), "fq4p5")).into_iter().collect(),
+                    quantized_mtp_linear: mixed,
                     include_mtp: true,
                     ..Default::default()
                 },
@@ -3505,7 +3507,7 @@ pub(super) mod tests {
             let checkpoint = Checkpoint::open_view(&view)?;
             let compact = fitq2::core_projections(&cfg, &view, true, ranks)?;
             let (manifest, entries) =
-                build_fitq2_a8_decode_manifest(&cfg, &view, ranks, want_bits, true)?;
+                build_fitq2_a8_decode_manifest(&cfg, &view, ranks, true)?;
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.register_programs(&library, &entries)?;
@@ -3549,6 +3551,9 @@ pub(super) mod tests {
                         rank,
                         true,
                     )?;
+                    if mixed {
+                        assert!(names.iter().any(|n| n.ends_with("_fitq_q3k4p5_a8_decode")));
+                    }
                     let scratch = scratch.expect("dense a8_decode scratch");
                     let expected = workspace::trellis_scratch_bytes_for_decode(
                         &cfg,
@@ -3734,7 +3739,7 @@ pub(super) mod tests {
             let rw = RankWeights::load(device, &checkpoint, &cfg, mode, 0, ranks)?;
             let compact = fitq2::core_projections(&cfg, &cp_view, true, ranks)?;
             let (manifest, entries) =
-                build_fitq2_a8_decode_manifest(&cfg, &cp_view, ranks, 6, true)?;
+                build_fitq2_a8_decode_manifest(&cfg, &cp_view, ranks, true)?;
             fixture.register_programs(&library, &entries)?;
             let programs = library.programs()?.with_manifest_value(manifest.clone())?;
             let prog_name = |idx: u32| entries[idx as usize]["name"].as_str().unwrap().to_owned();
