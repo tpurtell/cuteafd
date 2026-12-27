@@ -337,14 +337,14 @@ fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
 }
 
 /// The plan's admission. It makes the server's decisions with the server's functions, for the programs installed here.
-pub(crate) fn admit(
+pub fn admit(
     view: &CheckpointView,
     mut input: crate::placement::families::glm5_flash::GlmfInputs<'_>,
     sms: usize,
     options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
     process: crate::placement::families::glm5_flash::admission::ProcessOwners,
 ) -> Result<crate::placement::families::glm5_flash::admission::AdmittedGlmf> {
-    use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, plan_rtx_push, plan_workers};
+    use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, admit_rtx_push, plan_push, plan_workers};
 
     validate_geometry(input.cfg)?;
     ensure!(input.gpus.len() == 2 && options.head_split, "GLM Flash FITQ admission requires two RTX ranks");
@@ -357,14 +357,22 @@ pub(crate) fn admit(
     if let Split::Cards(why) = split {
         input.spark_ranks = 0;
         let rtx = rtx(view, &input, &package, policy, true)?;
-        let admitted = if process.push_required { plan_rtx_push(view, input, sms, rtx, process) }
+        let admitted = if process.push_required {
+            plan_push(view, input, process, |input, process, price|
+                Ok(admit_rtx_push(view, input, sms, rtx.clone(), process, price)?.0))
+        }
             else { admit_rtx(view, input, sms, rtx, process).map(|(admitted, _)| admitted) };
         return match why { Some(why) => admitted.context(why), None => admitted };
     }
     let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
     let programs = policy.for_sparks();
     let workspace = spark_workspace(routing.programs, input.spark_ranks, &spark_executions(&input, programs)?, programs)?;
-    plan_workers(view, input, sms, rtx, process, |link| Ok(vec![workspace; link.ranks]))
+    let quote = |link: cuteafd_loader_placement::placement::SparkEndpointOwners| Ok(vec![workspace; link.ranks]);
+    if process.push_required {
+        return plan_push(view, input, process, |input, process, price|
+            plan_workers(view, input, sms, rtx.clone(), process, Some(price), quote));
+    }
+    plan_workers(view, input, sms, rtx, process, None, quote)
 }
 
 /// The cards' part of the experts, priced from the installed programs. The planner numbers the two visible ranks locally;

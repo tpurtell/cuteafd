@@ -3011,6 +3011,9 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         use crate::shared::experts::rtx::push::PushPolicy;
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
             "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
+        ensure!(args.peers.is_none() || PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
+            "GLM Flash FITQ has no push loading with Sparks yet, and this namespace requires it: load the package from a \
+             mounted copy, or start without Sparks");
     }
     let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
@@ -4018,6 +4021,8 @@ impl Opened {
         };
         let mut native_push = None;
         let mut coordinator_push = None;
+        // Pushed Sparks start in the one group with the cards.
+        let mut fitq_sparks = None;
         let admission = if let Some(pending) = fitq_pending.as_mut() {
             ensure!(pending.push.is_some() == (push_policy == PushPolicy::Required),
                 "GLM Flash FITQ delivery policy changed after admission");
@@ -4029,7 +4034,10 @@ impl Opened {
                 cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(args.fitq_prefill,
                     Some(cuteafd_loader_io::Exl3Codebook::FitqF32), true,
                     cuteafd_core::spark_reply::requested().prefill(false))?;
-                Some(workers.start_with(&peers, None)?)
+                if push_policy == PushPolicy::Required {
+                    fitq_sparks = Some((workers, peers));
+                    None
+                } else { Some(workers.start_with(&peers, None)?) }
             } else {
                 ensure!(spark_layers.is_empty(), "missing GLM Flash FITQ Spark admission");
                 None
@@ -4148,7 +4156,7 @@ impl Opened {
         let mut fitq_lanes = None;
         let (embedding, ((model, mut shares), tp2)) = if let Some(pending) = fitq_pending {
             let loaded = crate::shared::placement::load_while_admitting(admission, ||
-                pending.mount(&self.cfg, &admitted, &devices, media))?;
+                pending.mount(&self.cfg, &admitted, &devices, media, fitq_sparks.take()))?;
             fitq_lanes = loaded.lanes;
             (loaded.embedding, ((loaded.model, vec![loaded.peer]), None))
         } else if let Some(native) = &native_admission {

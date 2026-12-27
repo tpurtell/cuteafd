@@ -571,6 +571,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         }
         let selected = if let Some((view, _)) = fitq {
             anyhow::ensure!(!process.push_required, "GLM Flash FITQ has no push loading yet: load the package from a mounted copy");
+            anyhow::ensure!(!process.push_required || expert_world == 0, "GLM Flash FITQ has no push loading with Sparks yet: \
+                load the package from a mounted copy, or set SPARK_COUNT=0");
             fitq2::admit(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?

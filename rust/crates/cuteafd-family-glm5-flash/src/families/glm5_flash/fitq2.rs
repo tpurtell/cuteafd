@@ -153,6 +153,7 @@ pub fn admit_split<'a>(
         split,
         policy,
         process,
+        None,
         count > 0,
     )?;
     Ok((
@@ -196,6 +197,7 @@ pub fn admit_auto<'a>(
         split,
         policy,
         process,
+        None,
         true,
     )
 }
@@ -217,6 +219,7 @@ fn solve_split<'a>(
     split: Split,
     policy: RoutedPrograms,
     process: ProcessOwners,
+    push: Option<&push::group::Price<'_>>,
     needs_rtx: bool,
 ) -> Result<(
     AdmittedGlmf,
@@ -224,7 +227,7 @@ fn solve_split<'a>(
     Option<crate::shared::placement::SparkAdmission>,
 )> {
     use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{admit_rtx_push, admit_workers};
     use cuteafd_transport::worker_selection::ModelAdmission;
     if let SparkBank::Installed(packages) = bank {
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
@@ -232,7 +235,12 @@ fn solve_split<'a>(
     let programs = policy.for_sparks();
     if let Split::Cards(why) = split {
         input.spark_ranks = 0;
-        let admitted = admit_local(view, input, sms, devices, rtx_package.context("missing RTX package")?, policy, process);
+        let package = rtx_package.context("missing RTX package")?;
+        let admitted = match push {
+            Some(price) => local_rtx(view, &input, devices, package, policy)
+                .and_then(|rtx| admit_rtx_push(view, input, sms, rtx, process, price)),
+            None => admit_local(view, input, sms, devices, package, policy, process),
+        };
         let (admitted, plans) = match why {
             Some(why) => {
                 let admitted = admitted.with_context(|| why.clone())?;
@@ -285,6 +293,7 @@ fn solve_split<'a>(
             policy,
         },
         process,
+        push.map(|price| price as _),
         |link| {
             let model = model(link)?;
             if let Some(bytes) = recipe { return Ok(vec![bytes; link.ranks]); }

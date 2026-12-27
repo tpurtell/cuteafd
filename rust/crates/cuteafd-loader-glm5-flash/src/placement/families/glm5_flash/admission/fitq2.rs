@@ -33,7 +33,8 @@ pub struct Rtx<'a> {
     pub int8_codes: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The default is a card without expert layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoutedReceiver {
     pub tail: usize,
     pub coverage: usize,
@@ -45,6 +46,8 @@ pub trait PushPricing {
     fn receivers(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>],
         routed: &[RoutedReceiver; 2]) -> Result<Vec<p::Allocation>>;
     fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
+    /// What a Spark holds besides its arena while it receives `layers`.
+    fn spark(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<u64>;
 }
 
 /// Prices the push group of a view, with the one encoder placement or none.
@@ -258,11 +261,11 @@ impl<'a> Profile<'a> {
             homes.push(plans);
         }
         let receivers = push.map(|price| {
-            // A local push has one full expert prefix. Each alternative here
-            // selects only the embedding home, both cards still receive.
-            let prefix = routed.prefixes.get(&input.experts.len()).context("missing full FITQ prefix")?;
-            let experts = prefix.receivers.as_slice().try_into()?;
-            homes.iter().map(|plans| price.receivers(input.attention.mode, plans, experts))
+            // Each alternative here selects only the embedding home, both cards still receive. If the split with the
+            // Sparks is open, every candidate is charged for the most layers the cards may take.
+            let (count, prefix) = routed.prefixes.last_key_value().context("missing FITQ push prefix")?;
+            let experts = if *count == 0 { Default::default() } else { prefix.receivers.as_slice().try_into()? };
+            homes.iter().map(|plans| price.receivers(input.attention.mode, plans, &experts))
                 .collect::<Result<Vec<_>>>()
         }).transpose()?;
         Ok(Self {
@@ -442,23 +445,22 @@ pub fn admit_rtx_push<'a>(
     admit_target(view, input, sms, rtx, process, Rc::default(), Some(price))
 }
 
-/// [`admit_rtx_push`] for `cuteafd plan`, whose vision encoder may still have several candidate homes. The receivers
-/// depend on the chosen one, so it is solved first and then priced alone, as the start does.
-pub fn plan_rtx_push(
+/// An admission with push receivers for `cuteafd plan`, whose vision encoder may still have several candidate homes. The
+/// receivers depend on the chosen one, so it is solved first and then priced alone, as the start does.
+pub fn plan_push<'i>(
     view: &CheckpointView,
-    input: GlmfInputs<'_>,
-    sms: usize,
-    rtx: Rtx<'_>,
+    input: GlmfInputs<'i>,
     mut process: ProcessOwners,
+    admit: impl Fn(GlmfInputs<'i>, ProcessOwners, &dyn PushPricing) -> Result<AdmittedGlmf>,
 ) -> Result<AdmittedGlmf> {
     let pricer = PUSH_PRICER.get().context("GLM Flash FITQ push loading requires the daemon's planner")?;
     if process.encoders.len() > 1 {
         let price = pricer(view, &[])?;
-        let (chosen, _) = admit_rtx_push(view, input.clone(), sms, rtx.clone(), process.clone(), &*price)?;
+        let chosen = admit(input.clone(), process.clone(), &*price)?;
         process.encoders = chosen.encoder.into_iter().collect();
     }
     let price = pricer(view, &process.encoders)?;
-    Ok(admit_rtx_push(view, input, sms, rtx, process, &*price)?.0)
+    admit(input, process, &*price)
 }
 
 /// Admit a local RTX target and a whole, separately mounted native prediction

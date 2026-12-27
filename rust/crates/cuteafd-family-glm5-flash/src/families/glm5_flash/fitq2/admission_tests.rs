@@ -1472,7 +1472,7 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
                     (local > 0).then_some(package.path()), SparkBank::Remote, Split::Shared,
                     programs.rtx(Policy::Exact, Policy::Exact),
                     ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
-                        .with_spark_capacities(vec![96 << 30; 2]), local > 0,
+                        .with_spark_capacities(vec![96 << 30; 2]), None, local > 0,
                 )?;
                 let remote = remote.unwrap();
                 assert!(remote.execution_owners_are_upper_bounds());
@@ -1661,7 +1661,7 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
             let policy = routed_programs(&view)?.context("no experts")?.rtx(prefill, decode);
             let sparks = match bank { SparkBank::Installed(packages) => Some(packages), SparkBank::Remote => None };
             let split = split_experts(&view, &input, sparks, policy)?;
-            solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, split, policy, process, local)
+            solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, split, policy, process, None, local)
                 .map(|(admitted, _, workers)| (admitted.working, workers))
         };
         let admit = |onboard, bank: SparkBank<'_>, prefill, decode| admit_on(inventory::PRO_TOTAL_BYTES, 1, onboard, bank, prefill, decode);
@@ -1773,7 +1773,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
             }
         }
         pools.push(admitted.placement.pool_tokens);
-        let mounted = pending.mount(&cfg, &admitted, &devices, Default::default())?;
+        let mounted = pending.mount(&cfg, &admitted, &devices, Default::default(), None)?;
         for layers in [&mounted.model.layers, &mounted.peer] {
             assert_eq!(layers.len(), cfg.layers);
             assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
@@ -1800,7 +1800,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         let scratch = |rank| admitted.solved.facts.allocations.iter().any(|a| a.id == format!("glmf.draft.push.scratch.{rank}"));
         assert_eq!([0, 1].map(scratch), [true, split]);
         assert!(pending.push.is_none());
-        pending.mount(&cfg, &admitted, &devices, Default::default())?;
+        pending.mount(&cfg, &admitted, &devices, Default::default(), None)?;
     }
     // So does a pushed target: a drafter that is pushed too, or one from a mount.
     push::mark_namespace(dir.path())?;
@@ -1814,6 +1814,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
     };
     push::register_push_pricer();
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2 as admission;
     for (split, from) in [(None, &draft), (Some(true), &draft), (Some(false), &draft), (Some(true), &local), (Some(false), &local)] {
         args.draft = split.map(|_| from.path().to_owned());
         args.tp2_dflash = split == Some(true);
@@ -1852,7 +1853,8 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         for homes in [vec![on_card(0), on_card(1), off.clone()], vec![on_card(1), off.clone()], vec![off]] {
             process.encoders = homes;
             let rtx = local_rtx(&view, &input, &[0, 1], &package, Policy::Exact.into())?;
-            let planned = cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::plan_rtx_push(&view, input.clone(), 188, rtx, process.clone())?;
+            let planned = admission::plan_push(&view, input.clone(), process.clone(), |input, process, price|
+                Ok(admission::admit_rtx_push(&view, input, 188, rtx.clone(), process, price)?.0))?;
             process.encoders = vec![planned.encoder.clone().context("no encoder home")?];
             let (started, _) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
             assert_eq!(planned.solved.facts.allocations, started.solved.facts.allocations, "{split:?} {:?}", planned.encoder);
@@ -1939,7 +1941,7 @@ fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
             let (mut input, process) = with_drafter(&args, tp2_input(&cfg), draft.path(), Some(true))?;
             input.blas_head = runtime::blas_head(&args, &opened.view);
             let (admitted, pending) = runtime::prepare_tp2(&args, &opened.view, input, 188, process)?;
-            Ok(matches!(pending.mount(&cfg, &admitted, &devices, Default::default())?.model.head, super::super::head::GlmfHead::Bf16(_)))
+            Ok(matches!(pending.mount(&cfg, &admitted, &devices, Default::default(), None)?.model.head, super::super::head::GlmfHead::Bf16(_)))
         };
         match (start(), refusal) {
             (Ok(bf16), None) => assert!(bf16, "{head:?}"),
@@ -2359,6 +2361,77 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         }
         std::fs::remove_dir_all(ranks[world - 1].join("m16-a8-decode"))?;
         assert_eq!(both(world, "auto")?, (4, 1, 0), "{world} Sparks without one program");
+    }
+    Ok(())
+}
+
+/// #1437: a pushed package goes to both cards and the Sparks as one group. The plan and the start charge the same for it,
+/// only the load differs from a mounted start, and until push with Sparks is opened both refuse it for that.
+#[test]
+fn glmf_fitq2_cards_and_sparks_receive_in_one_push_group() -> Result<()> {
+    use cuteafd_loader_placement::placement::Onboard;
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
+    use cuteafd_loader_placement::placement::planner as p;
+    if receipt_child("glmf_fitq2_cards_and_sparks_receive_in_one_push_group")? { return Ok(()); }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::new()?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    push::mark_namespace(view.snapshot())?;
+    push::register_push_pricer();
+    let capacity = 110u64 << 30;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    for world in [1usize, 2, 4] {
+        for (onboard, cards) in [(Onboard::Layers(0), 0), (Onboard::Layers(1), 1), (Onboard::Auto, 4)] {
+            for drafter in [None, Some(true)] {
+                let at = format!("{world} Sparks, {onboard:?}, drafter {drafter:?}");
+                let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--exl3-prefill", "exact",
+                    "--peers", &vec!["127.0.0.1:1"; world].join(",")]);
+                args.native_lib = kit.kit.path().join("libcuteafd_native.so");
+                args.manifest = kit.manifest();
+                args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+                (args.draft, args.tp2_dflash) = (drafter.map(|_| kit.draft.path().to_owned()), drafter.is_some());
+                let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+                let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+                args.prefill_rows = 256;
+                (input.spark_ranks, input.prefill_lanes, input.prefill_rows, input.onboard) = (world, 1, 256, onboard);
+                input.decode_rows = args.program_decode_rows() as u64;
+                (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
+                (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
+                let (input, process) = with_drafter(&args, input, kit.draft.path(), drafter)?;
+                let mut process = process.with_spark_capacities(vec![capacity; world]);
+                let (mounted, _) = runtime::prepare_tp2(&args, view, input.clone(), 188, process.clone())?;
+                process.push_required = true;
+                let (pushed, pending) = runtime::prepare_tp2(&args, view, input.clone(), 188, process.clone()).with_context(|| at.clone())?;
+                assert!(pending.push.is_some() && pending.workers.is_some() == (cards < 4), "{at}");
+                assert_eq!((pushed.working.rtx_layers.len(), &pushed.working.spark_layers), (cards, &mounted.working.spark_layers), "{at}");
+                assert_eq!(pushed.placement.pool_tokens, mounted.placement.pool_tokens, "{at}");
+                let charged = |admitted: &AdmittedGlmf, load: bool| admitted.solved.facts.allocations.iter()
+                    .filter(|a| (a.category == Category::Staging && a.lifetime.last == p::Phase::Load) == load).cloned().collect::<Vec<_>>();
+                assert_eq!(charged(&pushed, false), charged(&mounted, false), "{at}");
+                let receivers = charged(&pushed, true);
+                assert!(!receivers.iter().any(|a| ["FITQ target reader", "FITQ Spark expert reader"].contains(&a.group.as_str())), "{at}");
+                let sparks = receivers.iter().filter(|a| a.group == "FITQ Spark push receiver").count();
+                assert_eq!(sparks, if cards < 4 { world } else { 0 }, "{at}");
+                runtime::resolve_activations(&mut args, view)?; // The plan too resolves `auto` before its admission.
+                let options = LayoutOptions { rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true,
+                    workspace_manifest: Some(kit.manifest()), decode_rows: 64, fitq_prefill: args.fitq_prefill,
+                    fitq_decode: args.fitq_decode, ..Default::default() };
+                let planned = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::admit(view, input, 188, &options, process)
+                    .with_context(|| at.clone())?;
+                let [plan, start] = [&planned, &pushed].map(|admitted| &admitted.solved.facts.allocations);
+                let differ = plan.iter().filter(|a| !start.contains(a)).chain(start.iter().filter(|a| !plan.contains(a)))
+                    .map(|a| (&a.id, a.bytes)).collect::<Vec<_>>();
+                assert!(differ.is_empty(), "{at}: {differ:?}");
+            }
+        }
+        let report = kit.input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(world),
+            draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64), layout: Some(LayoutOptions {
+                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true, glmf_drafter_disabled: true,
+                spark_bytes: capacity, workspace_manifest: Some(kit.manifest()), decode_rows: 64, onboard: "0".parse().ok(),
+                fitq_prefill: "exact".parse().unwrap(), ..Default::default() }), ..Default::default() })?;
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("push loading")), "{:?}", report.hints);
     }
     Ok(())
 }

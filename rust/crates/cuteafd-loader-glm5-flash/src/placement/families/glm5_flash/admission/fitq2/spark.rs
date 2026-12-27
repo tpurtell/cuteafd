@@ -8,7 +8,9 @@ pub(super) struct Rank {
     resident: u64,
     io: SparkIoBytes,
     workspace: SparkWorkspaceBytes,
+    /// Host memory of the load: the mounted reader's, or the push receiver's.
     staging: u64,
+    pushed: bool,
 }
 
 impl Rank {
@@ -81,7 +83,7 @@ impl Rank {
                 self.staging,
                 load,
                 Category::Staging,
-                "FITQ Spark expert reader",
+                if self.pushed { "FITQ Spark push receiver" } else { "FITQ Spark expert reader" },
             ),
             (
                 "execution",
@@ -179,6 +181,7 @@ pub fn admit_workers<'a, T>(
     sms: usize,
     rtx: Rtx<'_>,
     process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
     bind: impl FnOnce(
         &GlmfWorkingSet,
@@ -187,7 +190,7 @@ pub fn admit_workers<'a, T>(
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
-    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } = solve(view, input, sms, rtx, process, quote)?;
+    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } = solve(view, input, sms, rtx, process, push, quote)?;
     if admitted.working.spark_layers.is_empty() {
         return Ok((admitted, plans, None));
     }
@@ -217,9 +220,10 @@ pub(crate) fn plan_workers(
     sms: usize,
     rtx: Rtx<'_>,
     process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
 ) -> Result<AdmittedGlmf> {
-    Ok(solve(view, input, sms, rtx, process, quote)?.admitted)
+    Ok(solve(view, input, sms, rtx, process, push, quote)?.admitted)
 }
 
 /// The solved split. `ranks` holds each Spark's staged layers of the selected suffix.
@@ -239,6 +243,7 @@ fn solve<'a>(
     sms: usize,
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
 ) -> Result<Solved<'a>> {
     let first = match input.onboard {
@@ -301,9 +306,9 @@ fn solve<'a>(
         )?;
         io.validate_workspace(workspace)?;
         let layout = routed_arena(layers, input.cfg.experts, true, world, rank, 0)?;
-        let mut staging = 0;
+        let mut staging = push.map(|price| price.spark(layers)).transpose()?.unwrap_or(0);
         for (at, layer) in layers.iter().enumerate().rev() {
-            staging = staging.max(layer.transient_expert_staging_bytes);
+            if push.is_none() { staging = staging.max(layer.transient_expert_staging_bytes); }
             if input.onboard != Onboard::Auto && at != 0 {
                 continue;
             }
@@ -329,6 +334,7 @@ fn solve<'a>(
                 io,
                 workspace,
                 staging,
+                pushed: push.is_some(),
             });
         }
         let names = layers
@@ -347,7 +353,7 @@ fn solve<'a>(
         );
     }
     let candidates = Rc::new(candidates);
-    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), None)?;
+    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), push)?;
     let count = admitted.working.rtx_layers.len();
     let expected = candidates
         .get(&count)

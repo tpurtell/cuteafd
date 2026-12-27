@@ -1,4 +1,4 @@
-//! The complete local TP2 group. All owners are checked before any card joins.
+//! The one group of both cards and the Sparks. All owners are checked before any card joins.
 use super::*;
 use crate::shared::{
     experts::rtx::{
@@ -98,6 +98,11 @@ impl PushPricing for Price<'_> {
         })
     }
 
+    fn spark(&self, layers: &[&RoutedLayerStaging]) -> Result<u64> {
+        let push = RoutedPush::new(layers, 0)?;
+        Ok((push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(self.view.snapshot())?).try_into()?)
+    }
+
     fn routed(&self, layers: &[&RoutedLayerStaging]) -> Result<RoutedReceiver> {
         let push = RoutedPush::new(layers, 0)?;
         Ok(RoutedReceiver {
@@ -144,7 +149,8 @@ pub(crate) struct Group<'v> {
     attention: AttentionPlacement,
     specs: Vec<routed::Rank>,
     deliveries: Vec<RoutedDelivery<'v>>,
-    sets: [RtxSet; 2],
+    /// None if the Sparks hold every expert layer.
+    sets: Vec<[RtxSet; 2]>,
     dense: [DenseHostDemand; 2],
     tower: Option<Tower>,
     routed: [RoutedReceiver; 2],
@@ -159,51 +165,51 @@ pub(crate) fn prepare<'v>(
     attention: AttentionPlacement,
 ) -> Result<Group<'v>> {
     let plans: &[DenseRank<'_>; 2] = plans.try_into()?;
-    let (workspace, specs) = routed::prepare(admitted, &ordinals, package)?;
-    ensure!(
-        specs.len() == 2 && admitted.working.spark_layers.is_empty(),
-        "GLM Flash FITQ push loading takes two cards, without Sparks"
-    );
     let price = Price::new(view, admitted.encoder.as_slice())?;
     let dense = planned(view, attention, plans, |_, d| Ok(d))?;
     let mut routed = Vec::new();
     let mut deliveries = Vec::new();
     let mut sets = Vec::new();
+    let (workspace, specs) = if admitted.working.rtx_layers.is_empty() { (None, Vec::new()) } else {
+        let (workspace, specs) = routed::prepare(admitted, &ordinals, package)?;
+        (Some(workspace), specs)
+    };
     for (rank, spec) in specs.iter().enumerate() {
         let delivery = spec.delivery(
             view,
             ordinals[rank],
             package,
             &admitted.working.rtx_layers,
-            workspace,
+            workspace.context("missing GLM Flash expert workspace")?,
         )?;
         let cost = price.routed(&delivery.layers())?;
         sets.push(delivery.set(cost.tail, cost.pinned)?);
         routed.push(cost);
         deliveries.push(delivery);
     }
+    if specs.is_empty() { routed = vec![RoutedReceiver::default(); 2]; }
     let routed = routed
         .try_into()
         .map_err(|_| anyhow::anyhow!("missing GLM Flash routed demand"))?;
-    let mut expected = price.charges(&dense, &routed)?;
-    let mut ledger: Vec<_> = admitted
+    let expected = price.charges(&dense, &routed)?;
+    let ledger: Vec<_> = admitted
         .solved
         .facts
         .allocations
         .iter()
         .filter(|a| a.group == RECEIVER_GROUP)
-        .cloned()
         .collect();
-    for owners in [&mut ledger, &mut expected] {
-        owners.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    }
+    // An open split with the Sparks is charged for the most layers the cards may take. Without Sparks it is exact.
+    let open = !admitted.working.spark_layers.is_empty();
     ensure!(
-        ledger == expected,
+        (open || ledger.len() == expected.len()) && expected.iter().all(|owner| ledger.iter().any(|charged|
+            charged.id == owner.id && charged.location == owner.location
+                && if open { charged.bytes >= owner.bytes } else { charged.bytes == owner.bytes })),
         "GLM Flash receiver demand differs from admission"
     );
-    let sets = sets
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 expert set"))?;
+    let sets = if specs.is_empty() { Vec::new() } else {
+        vec![sets.try_into().map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 expert set"))?]
+    };
     Ok(Group {
         view,
         attention,
@@ -222,6 +228,7 @@ impl Group<'_> {
         devices: &[Device<'d>],
         media: Records,
         plans: &[DenseRank<'_>],
+        sparks: Option<(crate::shared::placement::SparkAdmission, Vec<std::net::SocketAddr>)>,
     ) -> Result<(Vec<Exl3Tp2<'d>>, Vec<DenseWeights<'d>>)> {
         let Self {
             view,
@@ -239,7 +246,7 @@ impl Group<'_> {
         let mapping = p::CoordinatorDevices::new(&ordinals)?;
         planned(view, attention, plans, |contract, demand| {
             ensure!(
-                demand == dense && deliveries.len() == routed.len(),
+                demand == dense && deliveries.len() == 2 * sets.len(),
                 "GLM Flash dense receivers changed after admission"
             );
             for (rank, delivery) in deliveries.iter().enumerate() {
@@ -251,19 +258,26 @@ impl Group<'_> {
             let layouts = plans.each_ref().map(|p| p.layout().clone());
             let budgets = [demand[0].staging.bytes()?, demand[1].staging.bytes()?];
             Tower::validate(tower, &devices, &media)?;
-            let owners = load_fitq2_alone(view, devices, layouts, contract, budgets, vec![sets])?;
+            let count = sets.len();
+            let owners = match sparks {
+                Some((admission, peers)) => admission.load_fitq2_core_routed(&peers, devices, layouts, Some(contract), None,
+                    budgets, sets, cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor)?,
+                None => load_fitq2_alone(view, devices, layouts, contract, budgets, sets)?,
+            };
             ensure!(owners.len() == 2, "missing GLM Flash push rank");
             if let Some(tower) = tower {
                 tower.land(view, devices[tower.rank], media)?;
             }
             let mut routed = Vec::new();
             let mut target = Vec::new();
-            for (rank, (delivery, mut owner)) in deliveries.into_iter().zip(owners).enumerate() {
+            let mut deliveries = deliveries.into_iter();
+            for (rank, mut owner) in owners.into_iter().enumerate() {
                 ensure!(
-                    owner.exact.is_none() && owner.routed.len() == 1,
+                    owner.exact.is_none() && owner.routed.len() == count,
                     "unexpected GLM Flash pushed owners"
                 );
                 target.push(adopt(&plans[rank], devices[rank], &owner.core)?);
+                let Some(delivery) = deliveries.next() else { continue };
                 let ready = owner
                     .routed
                     .pop()
@@ -329,7 +343,7 @@ impl Group<'_> {
         // The delivery demand would shrink by one byte relative to the recorded plan.
         self.dense[0].staging.table_bytes += 1;
         let err = self
-            .deliver(devices, Records::default(), plans)
+            .deliver(devices, Records::default(), plans, None)
             .err()
             .context("accepted changed dense demand")?;
         ensure!(

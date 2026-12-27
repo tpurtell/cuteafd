@@ -175,7 +175,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let draft_home = whole_draft.then_some(0);
 
     let push_mode = process.push_required.then_some(input.attention.mode);
-    ensure!(push_mode.is_none() || world == 0, "GLM Flash FITQ push loading requires a target without Sparks");
+    let price = push_mode.map(|_| push::group::Price::new(view, &process.encoders)).transpose()?;
     #[cfg(any(test, feature = "dev-glmf-fitq2"))]
     ensure!(push_mode.is_none() || args.nextn.is_none(), "GLM Flash FITQ push loading does not take the bundled NextN drafter");
     let (admitted, plans, workers) = if world == 0 {
@@ -192,11 +192,10 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
                     embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
             }
-            if push_mode.is_some() {
+            if let Some(price) = &price {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_push;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
-                let price = push::group::Price::new(view, &process.encoders)?;
-                return admit_rtx_push(view, input, sms, rtx, process, &price);
+                return admit_rtx_push(view, input, sms, rtx, process, price);
             }
             admit_local(view, input, sms, &devices, &package, policy, process)
         };
@@ -214,6 +213,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             split,
             policy,
             process,
+            price.as_ref(),
             needs_rtx,
         )?
     };
@@ -361,6 +361,7 @@ impl Pending<'_> {
         admitted: &AdmittedGlmf,
         devices: &[Device<'a>],
         media: crate::shared::experts::rtx::dense::Records,
+        sparks: Option<(crate::shared::placement::SparkAdmission, Vec<std::net::SocketAddr>)>,
     ) -> Result<LocalTp2<'a>> {
         let Self {
             view,
@@ -378,7 +379,7 @@ impl Pending<'_> {
         );
         let pushed = push.is_some();
         let (routed, target) = match push {
-            Some(group) => group.deliver(devices, media, &plans)?,
+            Some(group) => group.deliver(devices, media, &plans, sparks)?,
             None => mount_selected(view, admitted, devices, Some(&package), &plans)?,
         };
         let placement = &admitted.placement;
