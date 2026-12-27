@@ -105,6 +105,11 @@ The DFlash2 drafter runs by default, split over both cards, as with the other GL
 parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
 4,416,512 to 4,082,688 tokens. Only the package itself has to be mounted, the drafter may load by push.
 `SPECULATOR=dspark` is accepted for FITQ 2.0 packages too, but has not been tested with them.
+With the drafter and exact-row graphs the server records about 5 decode graphs per round, mostly by rewriting graphs it
+already holds. On two cards with FITQ2-4bpw (card job 39036, `#1472`) an unexplained time difference with one request comes to
+about 2% of a round if all of it is put down to recording. With 16 requests, step times at equal row counts differed by at
+most 0.3% between 10 and 15 to 17 recordings per round. No run had recording switched off. That does not justify an
+estimated 350 MiB per card for a larger graph reserve (`GPU_GRAPH_RESERVE`) in this setup.
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At

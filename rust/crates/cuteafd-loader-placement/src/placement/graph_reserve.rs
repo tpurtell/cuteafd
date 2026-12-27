@@ -161,8 +161,9 @@ const MIB: u64 = 1 << 20;
 ///   1× and 2× RTX layouts (`nemochonk_graphs`).
 /// - Muse-Glimmer: 1× RTX SM120 bucketed D64 census (#1085, 2026-12-22: FITQ2-K6
 ///   W1=46 MiB, 7 execs / 14,476 nodes -> soft 142 MiB / hard 158 MiB; BF16 W1=14 MiB,
-///   7 execs / 5,740 nodes -> soft 110 MiB / hard 114 MiB); 2× RTX provisional
-///   segmented-capture envelope (104 MiB BF16, 158 MiB FITQ2 floor until TP2 census).
+///   7 execs / 5,740 nodes -> soft 110 MiB / hard 114 MiB). On 2× RTX the BF16
+///   D64 census (#1086) sets the maximum per rank at 192 MiB (88 MiB resident,
+///   184 MiB soft, 8 MiB headroom), above the provisional 158 MiB FITQ2 floor.
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -203,7 +204,7 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::NemoChonk, 1, &[592 * MIB]),
     (GraphFamily::NemoChonk, 2, &[750 * MIB, 700 * MIB]),
     (GraphFamily::MuseGlimmer, 1, &[158 * MIB]),
-    (GraphFamily::MuseGlimmer, 2, &[158 * MIB, 158 * MIB]),
+    (GraphFamily::MuseGlimmer, 2, &[192 * MIB, 192 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,

@@ -48,8 +48,8 @@ type LaunchFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> i32;
 pub struct V41Fp8Kernel<'a> {
-    _library: &'a NativeLibrary,
-    handle: NonNull<c_void>,
+    pub(super) _library: &'a NativeLibrary,
+    pub(super) handle: NonNull<c_void>,
     info: V41Fp8Info,
     scratch: ScratchFn,
     pack: PackFn,
@@ -418,7 +418,7 @@ impl V41SharedSwiGlu<'_> {
 }
 
 // The official WO-A projection is block diagonal over eight head groups.
-fn groups(input: u32, output: u32) -> u64 {
+pub(super) fn groups(input: u32, output: u32) -> u64 {
     if (input, output) == (32768, 8192) { 8 } else { 1 }
 }
 

@@ -79,6 +79,19 @@ pub fn slot_bytes(channel: Channel, hidden: usize, expert: usize, topk: usize, r
     rows.checked_mul(channel.row_bytes(hidden, expert, topk)).ok_or_else(|| anyhow::anyhow!("Muse TP2 slot overflow"))
 }
 
+/// Per-slot receive bytes of the pair, in slot order. `Partials` is sized only
+/// when a layer onboards; otherwise its slots are 16 bytes, keeping every
+/// channel's indices (and flags) fixed.
+pub fn slot_sizes(hidden: usize, expert: usize, topk: usize, rows: usize, onboarded: bool) -> Result<Vec<usize>> {
+    let mut sizes = Vec::new();
+    for &channel in &Channel::ALL {
+        let bytes = if channel == Channel::Partials && !onboarded { 16 }
+            else { slot_bytes(channel, hidden, expert, topk, rows)? };
+        sizes.extend(std::iter::repeat(bytes).take(receive_slots(channel)));
+    }
+    Ok(sizes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3956,8 +3956,8 @@ mod tests {
         let tp2_bucketed_default = default_graph_reserve_bytes(2, 52, true, 64, false)?;
         assert_eq!(
             tp2_bucketed_default,
-            104 << 20,
-            "expected TP2 BF16 bucketed reserve == 104 MiB, got {tp2_bucketed_default}"
+            192 << 20,
+            "expected TP2 BF16 bucketed reserve == 192 MiB, got {tp2_bucketed_default}"
         );
         assert_eq!(default_graph_reserve_bytes(2, 52, true, 64, true)?, 158 << 20);
         assert_eq!(default_graph_reserve_bytes(2, 52, true, 128, true)?, 204 << 20);

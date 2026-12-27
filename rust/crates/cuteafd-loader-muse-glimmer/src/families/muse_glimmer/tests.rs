@@ -2335,7 +2335,7 @@ fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
         let (tp1_fitq_b128, a_fitq_b128) = graph_policy(1, 0, 52, true, true, 128, true, 96 << 30)?;
         assert_eq!((tp1_fitq_b128.base_bytes, tp1_fitq_b128.bytes, a_fitq_b128), (188 << 20, 204 << 20, true));
 
-        // TP2 unbucketed (16 MiB) and bucketed (104 MiB BF16, 158 MiB FITQ2 floor @ D64), symmetric across ranks.
+        // TP2 unbucketed (16 MiB) and bucketed (192 MiB BF16, 158 MiB FITQ2 floor @ D64), symmetric across ranks.
         let (tp2_fixed0, a2_fixed0) = graph_policy(2, 0, 52, true, false, 64, false, 96 << 30)?;
         let (tp2_fixed1, a2_fixed1) = graph_policy(2, 1, 52, true, false, 64, false, 96 << 30)?;
         assert_eq!((tp2_fixed0.bytes, a2_fixed0), (16 << 20, true));
@@ -2343,8 +2343,33 @@ fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
 
         let (tp2_b0, a2_b0) = graph_policy(2, 0, 52, true, true, 64, false, 96 << 30)?;
         let (tp2_b1, a2_b1) = graph_policy(2, 1, 52, true, true, 64, false, 96 << 30)?;
-        assert_eq!((tp2_b0.bytes, a2_b0), (104 << 20, true));
-        assert_eq!((tp2_b1.bytes, a2_b1), (104 << 20, true));
+        assert_eq!((tp2_b0.bytes, a2_b0), (192 << 20, false));
+        assert_eq!((tp2_b1.bytes, a2_b1), (192 << 20, false));
+
+        assert_eq!(tp2_b0.base_bytes, 184 << 20);
+        assert_eq!(tp2_b1.growth_headroom, Some(8 << 20));
+        for (rank, d64) in [tp2_b0, tp2_b1].iter().enumerate() {
+            let (wide, assumed) = graph_policy(2, rank, 52, true, true, 128, false, 96 << 30)?;
+            assert!(wide.bytes >= d64.bytes);
+            assert_eq!((wide.bytes, assumed), (280 << 20, true));
+        }
+        let wide_override = |total| {
+            resolve_graph_plan_with(
+                Some(total), None, None, BucketsMode::On, 2, 52, true, 128, false, &[96 << 30; 2],
+            )
+        };
+        assert!(wide_override("gpu1=132MiB").is_err());
+        let wide = wide_override("gpu1=134MiB")?;
+        let (default, default_assumed) = wide.policies[0];
+        let (explicit, explicit_assumed) = wide.policies[1];
+        assert_eq!((default.bytes, default_assumed), (280 << 20, true));
+        assert_eq!((explicit.bytes, explicit_assumed), (134 << 20, false));
+        for (total, accepted) in [("88MiB", false), ("104MiB", true)] {
+            let plan = resolve_graph_plan_with(
+                Some(total), None, None, BucketsMode::On, 2, 52, true, 64, false, &[96 << 30; 2],
+            );
+            assert_eq!(plan.is_ok(), accepted, "{total}");
+        }
 
         let (tp2_fitq0, a2_fitq0) = graph_policy(2, 0, 52, true, true, 64, true, 96 << 30)?;
         assert_eq!((tp2_fitq0.bytes, a2_fitq0), (158 << 20, true));

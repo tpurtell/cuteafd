@@ -169,16 +169,6 @@ pub fn rope_tables(cfg: &MuseSparkConfig, context: u64) -> Result<cuteafd_loader
         [cuteafd_loader_plan::plan::rope::Recipe::new(cfg.head_dim, cfg.rope_theta, None)?])
 }
 
-/// Per GPU of a TP2 pair: the receive slots of every channel but `Partials`
-/// (attention and post-expert cores, the expert-input and combined halves).
-pub fn tp2_exchange_bytes(cfg: &MuseSparkConfig, unit_rows: usize) -> Result<usize> {
-    use crate::{families::muse_spark::tp2::receive_slots, families::muse_spark::tp2::slot_bytes, families::muse_spark::tp2::Channel};
-    Channel::ALL.iter().filter(|&&c| c != Channel::Partials).try_fold(0usize, |sum, &channel| {
-        let bytes = slot_bytes(channel, cfg.hidden, cfg.expert_hidden, cfg.topk, unit_rows)? * receive_slots(channel);
-        sum.checked_add(bytes).context("Muse TP2 exchange overflow")
-    })
-}
-
 /// Per GPU under TP2 onboarding: its own BF16 partials and the `Partials`
 /// receive slot holding its peer's for one unit (`rows x topk x E` each).
 pub fn tp2_partial_bytes(cfg: &MuseSparkConfig, unit_rows: usize) -> usize {
