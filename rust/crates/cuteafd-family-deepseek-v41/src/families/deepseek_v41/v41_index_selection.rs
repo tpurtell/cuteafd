@@ -483,12 +483,6 @@ impl<'a> IndexSelectionWave<'a> {
             return unsafe { self.storage.top.causal(self.b(1), self.b(9),
                 source.then(|| self.b(12)), rows, stream) };
         }
-        #[cfg(feature = "private-top512")]
-        if !self.audit && self.async_audit.is_none() {
-            // SAFETY: same stream, live leases and scratch guard as the scored path.
-            return unsafe { self.enqueue_fused(&self.storage.fused, query, sources, groups, shared, rows,
-                tiles, width, use_candidates, stream) };
-        }
         let passes = if follower { 1 } else { tiles };
         for tile in 0..passes {
             unsafe {
@@ -743,22 +737,46 @@ impl<'a> IndexSelectionWave<'a> {
             unsafe {
                 crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
                 self.acquire_scratch()?;
+            }
+        }
+        let fused = cfg!(feature = "private-top512") && !self.audit && self.async_audit.is_none()
+            && !causal_only(width, tiles, use_candidates, false);
+        if !fused && defer {
+            // SAFETY: this layer owns its staging region until the stream drains.
+            unsafe {
                 self.storage.stream.library.copy_host_buffer_h2d_async(self.b(0), host, rows * 48, self.storage.stream.raw)?;
                 let mut lengths = host;
                 lengths.ptr = host.ptr.cast::<u8>().add(rows * 48).cast(); lengths.bytes = rows * 8;
                 self.storage.stream.library.copy_host_buffer_h2d_async(self.b(1), lengths, rows * 8, self.storage.stream.raw)?;
             }
-        } else {
+        } else if !fused {
             let (metadata, lengths) = (self.b(0), self.b(1));
             let (_, staged) = self.staging.region(query.layer);
             self.storage.stream.library.copy_h2d(metadata, &staged[..rows * 48])?;
             self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56])?;
         }
+        let enqueue = |wave: &Self| {
+            #[cfg(feature = "private-top512")]
+            if fused {
+                // Fold the upload into the token graph (base clear + kernel). Fused
+                // scoring reads lengths from metadata, never the separate plane.
+                // SAFETY: the bank belongs to this wave, the key fixes layer and
+                // rows, and the pinned region is rewritten before every replay.
+                let stream = wave.storage.stream.raw;
+                unsafe {
+                    wave.storage.stream.library.copy_host_buffer_h2d_async(wave.b(0), host, rows * 48, stream)?;
+                    return wave.enqueue_fused(&wave.storage.fused, &geometry, &sources, &groups,
+                        shared_blocks, rows, tiles, width, use_candidates, stream);
+                }
+            }
+            // SAFETY: the query and proposal leases cover this wave's launches.
+            unsafe { wave.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates) }
+        };
         if capture && self.graph.is_none() {
             let mut ticket = ticket.context("index capture ticket missing")?;
             // SAFETY: recording queues this wave's own work on its stream and runs nothing.
             let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket,
-                || self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates)) }?;
+                || enqueue(self)) }?;
             if let Some((graph, nodes, parallel_width, spans, _)) = captured {
                 if let Err(error) = self.insert_graph(graph, fingerprint, ticket, nodes as u64, parallel_width, spans) {
                     // SAFETY: insertion failed before taking executable ownership.
@@ -771,7 +789,7 @@ impl<'a> IndexSelectionWave<'a> {
             if capture {
                 let g = self.graph.as_ref().context("selection graph missing")?.0;
                 crate::shared::decode_graph::launch(&self.storage.stream.library, g, self.storage.stream.raw, self.graphs.launch_tally())
-            } else { self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates) }
+            } else { enqueue(self) }
         };
         let launched = if crate::shared::decode_graph::census::enabled() {
             unsafe { self.storage.stream.library.cuda_graph_census_call(self.storage.stream.raw, c"index", rows, capture,
