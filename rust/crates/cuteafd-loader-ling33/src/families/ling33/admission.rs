@@ -54,6 +54,8 @@ pub struct DraftFacts<'a> {
     pub kv_cache: cuteafd_core::MlaKvLayout,
     /// SMs of each card, as the launch has them.
     pub sms: &'a [u32],
+    /// The installed `PROGRAMS.json`: it has to list the programs of these rings.
+    pub programs: &'a std::path::Path,
 }
 
 pub struct FactsRequest<'a> {
@@ -156,6 +158,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
 
     // Whole on one card: the first of one, the second of two. Every request keeps a ring.
     let draft = request.draft.map(|facts| {
+        // Here, and not when the drafter is loaded: by then the whole target is on the cards.
+        let list = std::fs::read(facts.programs).with_context(|| format!("reading {}", facts.programs.display()))?;
+        cuteafd_ffi::ling33_draft::validate_list(&serde_json::from_slice(&list)?, facts.kv_cache)
+            .with_context(|| format!("{} lacks a program for {} rings", facts.programs.display(), facts.kv_cache.program_tag()))?;
         let home = DraftHome::of(gpus);
         let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
         let drafter = Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,

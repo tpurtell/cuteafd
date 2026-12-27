@@ -101,7 +101,8 @@ impl Planned {
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()),
             // Only a launch that names a drafter has one in its plan.
-            draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms }) })?;
+            draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
+                programs: &args.manifest })  })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
@@ -396,6 +397,8 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     // By card: the drafter's programs are code of its home card.
     let rings = args.draft.as_ref().map(|_| args.draft_kv_cache);
+    // The library's own entries of the drafter, before a weight is read: `load_matching` passes over a missing one.
+    if let Some(rings) = rings { cuteafd_ffi::ling33_draft::Ling33Draft::validate(&programs, rings).context("the drafter's programs")?; }
     let wanted = (0..ids.len()).map(|gpu| launch.program_set_on(gpu, rings)).collect::<Result<Vec<_>>>()?;
     let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
         let wanted = &ids.iter().zip(&wanted).find(|(&card, _)| card == id).context("programs for a card that is not the launch's")?.1.names;

@@ -61,8 +61,6 @@ pub struct Drafter<'a> {
     pub taps: DraftTaps,
     pub common: GlmDrafter<'a>,
     library: &'a NativeLibrary,
-    /// Bytes that the plan has for the library's upload bank.
-    uploads: u64,
     /// Rows of the longest sequence the rings are laid out for.
     context: usize,
     /// The rows of the last prefill call of one sequence that are staged: its slot, the first row and how many.
@@ -108,14 +106,14 @@ impl<'a> Drafter<'a> {
             Ok(drafter)
         })?.into_inner();
         let common = home.settle(common, &admitted.bridge)?;
-        let uploads = admitted.layout.owners().iter().find(|owner| owner.id == UPLOADS).context("the drafter's layout has no upload bank")?.bytes as u64;
         let context = admitted.layout.cache().layers.first().context("the drafter's layout has no rings")?.context();
-        Ok(Self { taps: admitted.taps.clone(), common, library, uploads, context, prefilled: Cell::new(None) })
+        Ok(Self { taps: admitted.taps.clone(), common, library, context, prefilled: Cell::new(None) })
     }
 
     /// What the drafter and, on GPU 1, its bridge have allocated, under the plan's names, and the bank that the library
-    /// keeps for uploads like those of its mounted load. Nothing else of a launch uploads that way once the target's
-    /// weights are on the cards, and the bank grows with what is uploaded, up to what the plan has for it.
+    /// keeps for synchronous uploads, as large as it is: the plan has the largest upload of a mounted load or of a push
+    /// for it, and the comparison names a bank of another size. Nothing else of a launch uploads that way once the
+    /// target's weights are on the cards.
     pub fn allocation_receipts(&self, devices: CoordinatorDevices<'_>) -> Result<Vec<Receipt>> {
         let mut receipts = self.common.allocation_receipts(devices, OWNERS)?;
         let bridge = format!("{OWNERS}.bridge.");
@@ -127,8 +125,7 @@ impl<'a> Drafter<'a> {
             if allocation.location == Location::PINNED { allocation.category = Category::Staging; }
         }
         if let Some(bank) = self.library.sync_h2d_staging_buffer()? {
-            ensure!(bank.bytes as u64 <= self.uploads, "the upload bank has {} bytes, and the plan {} for it", bank.bytes, self.uploads);
-            receipts.push(Receipt { allocation: Allocation::buffer(format!("{OWNERS}.{UPLOADS}"), Location::PINNED, self.uploads,
+            receipts.push(Receipt { allocation: Allocation::buffer(format!("{OWNERS}.{UPLOADS}"), Location::PINNED, bank.bytes as u64,
                 Lifetime { first: Phase::DraftLoad, last: Phase::Growth }, Category::Staging, GROUP), address: bank.ptr as u64 });
         }
         Ok(receipts)

@@ -340,7 +340,12 @@ impl Draft {
                 MlaDraftDomain::Device => (location, Category::Drafter),
                 MlaDraftDomain::HostPinned => (Location::PINNED, Category::Staging),
             };
-            out.extend(buffer(format!("ling33.draft.{}", owner.id), at, owner.bytes as u64, lifetime, category,
+            // The library's bank is as large as the largest upload of the way the drafter is loaded.
+            let bytes = match (owner.id.as_str(), self.push) {
+                ("host.sync_h2d", Some(_)) => layout.ling33_upload_bytes(true).map_err(refusal)?,
+                _ => owner.bytes,
+            };
+            out.extend(buffer(format!("ling33.draft.{}", owner.id), at, bytes as u64, lifetime, category,
                 "the dSpark drafter", maximum));
         }
         // The drafter loads when the target's staging is gone, so its own is beside nothing of that.

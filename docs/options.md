@@ -1151,7 +1151,7 @@ CPU only, with stand-in kernels; no speed and no acceptance has been measured.**
   2,011,392 tokens instead of 4,649,472, because the experts stay divided evenly and the second card has less room
   left. With `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 2,968,832 instead of 6,868,480.
 - With decode graphs a launch that drafts makes more of them: steps whose rows may be rejected have graphs of their
-  own. On one card that is 145 graphs a step instead of 77, with nearly twice the launches in them. The graph
+  own. On one card that is 145 graphs a bucket instead of 77, with nearly twice the launches in them. The graph
   reserve is the same as without a drafter, and whether it is enough has not been measured.
 - A drafter from SparkNest is pushed. The plan then counts a receive ring for each card and the push's staging in
   main memory while the drafter loads (about 0.3 GiB on two cards).

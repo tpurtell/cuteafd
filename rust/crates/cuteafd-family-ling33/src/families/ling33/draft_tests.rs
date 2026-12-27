@@ -302,6 +302,16 @@ fn a_snapshot_carries_the_rings_into_another_slot() -> Result<()> {
             assert_eq!((bench.frontier(1)?, bench.frontier(0)?, second.len), ((0, 303), (0, 303), first.len));
             assert_eq!((resumed.valid_from, resumed.ready, resumed.anchor), (draft.valid_from, draft.ready, draft.anchor));
             assert!(bench.rings(1)? == bench.rings(0)?, "the two requests' rings differ");
+
+            // A mark that says its rings end at another row, and not that it has none: they are not this request's.
+            let (gpu, _) = bench.ring_buffers(2)?;
+            crate::families::ling33::prefix::tests::write(&bench.rig, gpu, bench.family.draft_mark_row(MarkSlot(1))?, &255u64.to_le_bytes())?;
+            let (mut third, mut cold) = (bench.admit(2, 600)?, DraftState::default());
+            bench.fill_rings(2, 3)?;
+            bench.family.restore(Some(MarkSlot(1)), &mut third, 256).map_err(boxed)?;
+            bench.rig.backend.restore_draft(&third, 256, &[], &mut cold)?;
+            assert_eq!((bench.frontier(2)?, cold.valid_from, cold.ready), ((256, 256), 256, false));
+            assert!(bench.rings(2)? != written, "the rings of another row were copied into the slot");
             Ok(())
         }).with_context(|| format!("{gpus} GPUs, records {kv}, rings {rings}"))?;
     }
@@ -407,11 +417,20 @@ fn a_push_of_the_drafter_is_priced_from_its_headers() -> Result<()> {
             let dir = tempfile::tempdir()?;
             let admitted = admitted(dir.path(), rig.cfg(), gpus, MlaKvLayout::Fp8, CONTEXT)?;
             let found = std::cell::RefCell::new(None);
-            Drafter::start(library, rig.programs, &admitted, rig.backend.engine(), &rig.backend.host(), |load| {
+            library.release_sync_h2d_staging()?;
+            let drafter = Drafter::start(library, rig.programs, &admitted, rig.backend.engine(), &rig.backend.host(), |load| {
                 let (drafter, records) = recording(load)?;
                 found.replace(Some(records));
                 Ok(drafter)
             })?;
+            // The library's upload bank after a push holds the rotary table and no window of a mounted load, and the
+            // receipt has the bank as it is: the plan of a push prices exactly that.
+            let devices = rig.backend.memory().devices.clone();
+            let receipts = drafter.allocation_receipts(cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&devices)?)?;
+            let bank = receipts.iter().find(|receipt| receipt.allocation.id == "ling33.draft.host.sync_h2d").context("no receipt of the upload bank")?;
+            let real = library.sync_h2d_staging_buffer()?.context("no upload bank")?;
+            assert_eq!((bank.allocation.bytes, bank.address), (real.bytes as u64, real.ptr as u64));
+            assert_eq!((real.bytes, admitted.layout.ling33_upload_bytes(false)?), (admitted.layout.ling33_upload_bytes(true)?, 32 << 20), "{gpus} GPUs");
             let records = found.take().context("the load recorded nothing")?;
             let mut cards = records.steps.iter().map(|step| step.device).collect::<Vec<_>>();
             cards.dedup();

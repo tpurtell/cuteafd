@@ -40,7 +40,18 @@ impl Case {
         let programs = if two_bit { write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw) }
             else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
         let drafter = drafter_snapshot(dir.path());
-        Self { dir, programs, drafter }
+        let case = Self { dir, programs, drafter };
+        // A build lists the drafter's programs for every ring format.
+        case.edit_programs(|list| for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
+            list.extend(cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096).unwrap());
+        });
+        case
+    }
+
+    fn edit_programs(&self, edit: impl FnOnce(&mut Vec<serde_json::Value>)) {
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.programs).unwrap()).unwrap();
+        edit(list["programs"].as_array_mut().unwrap());
+        std::fs::write(&self.programs, serde_json::to_vec(&list).unwrap()).unwrap();
     }
 
     fn inputs(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Launch, Ling33Inputs)> {
@@ -62,7 +73,7 @@ impl Case {
             vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,
             prefix_mark_budget: 0, prefix_slots: (marks > 0).then_some(marks), replies: Default::default(), decode_graphs: true,
             expert_usage: false, resident_weight_limit: None,
-            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms }) })?;
+            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms, programs: &self.programs }) })?;
         Ok((launch, inputs))
     }
 
@@ -228,8 +239,31 @@ fn the_drafters_programs_are_code_of_its_home_card_alone() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A list that lacks one of the programs that the chosen rings select ends the plan, by that program's name: the load
+/// of the drafter would find it missing only when the whole target is on the cards. The programs of other rings
+/// are not asked for.
+#[test]
+fn a_plan_names_a_selected_program_that_the_list_lacks() -> anyhow::Result<()> {
+    let case = Case::new(false);
+    let lost = "ling33_dspark_attn_h64_i8_m64";
+    case.edit_programs(|list| list.retain(|entry| entry["name"] != lost));
+    for gpus in [1, 2] {
+        assert!(case.inputs(gpus, 4, None).is_ok() && case.inputs(gpus, 4, Some(MlaKvLayout::Fp8)).is_ok(), "{gpus} cards");
+        let error = case.inputs(gpus, 4, Some(MlaKvLayout::I8)).err().expect("a plan with i8 rings and no i8 attention");
+        assert!(format!("{error:#}").contains(&format!("no {lost}")), "{error:#}");
+    }
+    // An entry that is there and is not the export the engine binds is refused as well.
+    case.edit_programs(|list| {
+        let fuse = list.iter_mut().find(|entry| entry["name"] == "ling33_dspark_target_fuse_m64").unwrap();
+        fuse["capacity_rows"] = 32.into();
+    });
+    let error = case.inputs(1, 4, Some(MlaKvLayout::Fp8)).err().expect("a plan with another target fuse");
+    assert!(format!("{error:#}").contains("ling33_dspark_target_fuse_m64"), "{error:#}");
+    Ok(())
+}
+
 /// While the drafter loads, the plan has the bank of its mounted reader, or, for a pushed snapshot, what its push
-/// takes in main memory in place of that.
+/// takes in main memory in place of that. The library's upload bank is as large as the largest upload of that way.
 #[test]
 fn the_plan_has_the_staging_of_a_mounted_or_a_pushed_drafter() -> anyhow::Result<()> {
     use cuteafd_loader_placement::placement::planner::{Lifetime, Phase};
@@ -237,14 +271,21 @@ fn the_plan_has_the_staging_of_a_mounted_or_a_pushed_drafter() -> anyhow::Result
     let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
     for gpus in [1, 2] {
         let (launch, mut inputs) = case.inputs(gpus, 4, Some(MlaKvLayout::Fp8))?;
+        let layout = inputs.draft.as_ref().unwrap().drafter.layout.clone();
+        // The staging while it loads, and the library's upload bank that stays behind.
         let mut loads = |push: Option<u64>| -> anyhow::Result<_> {
             inputs.draft.as_mut().unwrap().push = push;
-            Ok(admission::admit(&launch, &inputs, Default::default(), Default::default())?.solved.facts.allocations.iter()
-                .filter(|a| a.id.starts_with("ling33.draft.load.")).map(|a| (a.id.clone(), a.location, a.bytes, a.lifetime)).collect::<Vec<_>>())
+            let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+            let bank = on(&admitted, Location::PINNED, "ling33.draft.host.sync_h2d");
+            Ok((admitted.solved.facts.allocations.iter().filter(|a| a.id.starts_with("ling33.draft.load."))
+                .map(|a| (a.id.clone(), a.location, a.bytes, a.lifetime)).collect::<Vec<_>>(), bank[0].1))
         };
-        let mounted = loads(None)?;
+        let (mounted, bank) = loads(None)?;
         assert!(matches!(&mounted[..], [(id, Location::PINNED, bytes, lifetime)] if id == "ling33.draft.load.mount" && *bytes > 0 && *lifetime == only), "{mounted:?}");
-        assert_eq!(loads(Some(777 << 20))?, [("ling33.draft.load.push".to_owned(), Location::PINNED, 777 << 20, only)], "{gpus} cards");
+        assert_eq!(bank, 32 << 20, "the bank of a mounted load is its largest window");
+        // A push uploads only the rotary table through the bank: 32 frequencies, not a window of the mount.
+        assert_eq!(loads(Some(777 << 20))?, (vec![("ling33.draft.load.push".to_owned(), Location::PINNED, 777 << 20, only)], 128), "{gpus} cards");
+        assert_eq!((layout.ling33_upload_bytes(false)?, layout.ling33_upload_bytes(true)?), (32 << 20, 128));
     }
     Ok(())
 }

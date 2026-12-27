@@ -150,6 +150,24 @@ fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
     Ok(())
 }
 
+/// A launch that drafts and whose list lacks one of the drafter's programs has no plan: the drafter is loaded last,
+/// and the start would end only there.
+#[test]
+fn a_drafting_launch_without_one_of_its_programs_has_no_plan() -> Result<()> {
+    registered();
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let fixture = Fixture::on(1, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
+    let lost = "ling33_dspark_router_m64";
+    let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
+    list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?
+        .into_iter().filter(|entry| entry["name"] != lost));
+    std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+    let error = fixture.planned().err().context("a plan without the drafter's router")?;
+    assert!(format!("{error:#}").contains(&format!("no {lost}")), "{error:#}");
+    Ok(())
+}
+
 /// A push that cannot run ends the start. The mount is not tried instead.
 #[test]
 fn a_push_that_cannot_be_planned_is_no_mounted_launch() -> Result<()> {

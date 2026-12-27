@@ -491,10 +491,6 @@ pub fn drafter_residency(snapshot: &std::path::Path, slots: usize, sequences: us
         .ok_or_else(|| anyhow::anyhow!("GLM draft storage overflow"))?, residency.weights))
 }
 
-/// Largest transient BF16 source retained while packing one draft projection.
-/// Mistral Large 4's bundled mtp_dspark on the shared MLA block-draft path: its
-/// immutable runtime layout from the checkpoint's own params.json and text
-/// config (every draft layer windowed, so the target pool does not size it).
 /// The records in a saved memory figure's layout: the target's, and ML4's drafter ring's. FP8
 /// adds nothing, so FP8 figures keep their identities.
 pub fn figure_records(target: cuteafd_core::MlaKvLayout, ml4_draft: Option<cuteafd_core::MlaKvLayout>) -> String {
@@ -536,6 +532,9 @@ pub fn ml4_draft_resident_bytes(layout: &cuteafd_loader_plan::formats::dflash::M
     layout.resident_bytes()?.checked_add(windows).ok_or_else(|| anyhow::anyhow!("drafter bytes overflow"))
 }
 
+/// Mistral Large 4's bundled mtp_dspark on the shared MLA block-draft path: its
+/// immutable runtime layout from the checkpoint's own params.json and text
+/// config (every draft layer windowed, so the target pool does not size it).
 pub fn ml4_draft_layout(snapshot: &std::path::Path, slots: usize, sequences: usize, compiled_context: usize,
     sms: usize, cache_format: cuteafd_core::MlaKvLayout) -> anyhow::Result<cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout> {
     use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};

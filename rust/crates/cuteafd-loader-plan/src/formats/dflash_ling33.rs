@@ -208,17 +208,25 @@ impl MlaDraftRuntimeLayout {
             target_vocab: cfg.vocab_size, target_taps: cfg.taps.clone(), capacity, weights, cache, paged_cache, program,
             fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
             weight_arena_requests: Vec::new(), context_split: false };
-        // The mounted load reads a source in windows into its pinned staging and uploads each window synchronously.
-        // The library keeps one bank as large as the largest such upload, shared by everything that loads this way;
-        // the rotary table goes the same way. The mount's own staging is `mount_bank_bytes`, during the load only.
-        let upload = layout.mount_step_bytes().map_err(|_| unsupported("Ling-3.3 dSpark mounted load geometry"))?
-            .max(layout.owners.iter().find(|o| o.id == "inverse_frequencies").map_or(0, |o| o.bytes));
+        // The owner is the bank of a mounted load; a plan for a push takes `ling33_upload_bytes(true)` in its place.
+        // The mount's own staging is `mount_bank_bytes`, during the load only.
+        let upload = layout.ling33_upload_bytes(false).map_err(|_| unsupported("Ling-3.3 dSpark mounted load geometry"))?;
         layout.owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
             resident_weights: ResidentWeights::default(), bytes: upload, alignment: 1, dtype: Bytes,
             shape: vec![upload], lifetime: MlaDraftLifetime::Library, shared_key: Some("library/sync-h2d".into()),
             staging_for: None, on_use: false });
         layout.resident_bytes()?;
         Ok(layout)
+    }
+
+    /// What the library's bank for synchronous uploads holds once Ling-3.3's drafter is loaded: the largest such upload.
+    /// A mounted load reads a source in windows into its pinned staging and uploads each window that way. A push
+    /// lands the weights on the card itself, and only the rotary table goes through the bank.
+    pub fn ling33_upload_bytes(&self, pushed: bool) -> anyhow::Result<usize> {
+        use anyhow::Context;
+        let rotary = self.owners.iter().find(|owner| owner.id == "inverse_frequencies")
+            .context("the drafter's layout has no rotary table")?.shape.iter().product::<usize>() * 4;
+        Ok(if pushed { rotary } else { self.mount_step_bytes()?.max(rotary) })
     }
 }
 
@@ -534,6 +542,8 @@ mod tests {
         let step = cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
         assert_eq!((step, layout.mount_step_bytes().unwrap(), layout.mount_bank_bytes().unwrap()), (32 << 20, step, step));
         assert_eq!((owner("host.sync_h2d").bytes, owner("host.sync_h2d").shared_key.as_deref()), (step, Some("library/sync-h2d")));
+        // A push uploads only the rotary table that way: 32 frequencies.
+        assert_eq!((layout.ling33_upload_bytes(false).unwrap(), layout.ling33_upload_bytes(true).unwrap()), (step, 128));
         assert_eq!(owner("host.ordered.context_positions").bytes, 2048 * 3 * 8);
         assert!(owner("host.ordered.taps").on_use && !owner("host.ordered.native_positions").on_use);
     }

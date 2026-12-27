@@ -295,6 +295,12 @@ impl<'a> Kept<'a> {
     /// The arenas of the marks, and what the drafter's part of them needs, under the plan's names.
     pub fn owners(&self) -> Vec<Owner> { self.cards.owners().into_iter().chain(self.rings.iter().flat_map(Rings::owners)).collect() }
 
+    /// The row that the drafter's part of `mark` says its rings end at, for a test to write another one there.
+    #[cfg(test)]
+    pub(super) fn draft_mark_row(&self, mark: MarkSlot) -> Result<Buffer> {
+        view(self.rings.as_ref().context("no marks of a drafter")?.mark(mark)?, 0, 8)
+    }
+
     /// The rings of the request's slot start empty at row `origin`.
     pub(super) fn reset_drafter(&self, placement: &Placement, origin: usize) -> Result<()> {
         self.drafter.as_ref().map_or(Ok(()), |drafter| drafter.common.reset_context(placement.slot, origin))
