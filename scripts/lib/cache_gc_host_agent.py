@@ -178,11 +178,22 @@ WORK_DATA_PROTECTED_TOP_DIRS = frozenset({
 })
 _WORK_DATA_YEAR_OR_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}(?:-[0-9]{2}-[0-9]{2})?$')
 _WORK_DATA_RECEIPT_SUFFIXES = (
-    '.json', '.jsonl', '.log', '.md', '.txt', '.csv', '.tsv', '.parquet',
-    '.png', '.jpg', '.jpeg', '.svg', '.pdf', '.sh',
-    '.exit', '.exit.ephemeral', '.exit.tmp', '.patch', '.bundle', '.id',
-    '.yaml', '.yml', '.toml',
+    '.out', '.err', '.log', '.txt', '.md',
+    '.json', '.jsonl', '.csv', '.tsv',
+    '.py', '.sh',
+    '.sqlite', '.sqlite3', '.db',
+    '.sqlite-wal', '.sqlite-shm', '.sqlite3-wal', '.sqlite3-shm', '.db-wal', '.db-shm',
+    '.npz', '.npy', '.parquet',
+    '.tar', '.tgz', '.tbz2', '.txz', '.tzst', '.zip',
+    '.toml', '.yaml', '.yml', '.cfg', '.conf',
+    '.patch', '.diff', '.bundle',
+    '.html', '.svg', '.png', '.jpg', '.jpeg', '.pdf',
+    '.exit', '.exit.ephemeral', '.exit.tmp', '.id',
 )
+_WORK_DATA_ROTATION_WRAPPER_SUFFIXES = (
+    '.gz', '.zst', '.zstd', '.xz', '.bz2', '.lz4', '.old', '.bak',
+)
+_WORK_DATA_NUMERIC_ROTATION_RE = re.compile(r'\.[0-9]+$')
 REMOTE_TMP_ALLOWED_RE = re.compile(
     r'^(?:duel(?:[-_0-9][A-Za-z0-9._-]*)?'
     r'|fitq[A-Za-z0-9._-]+'
@@ -232,6 +243,8 @@ _SPARKNEST_SEAL_NAMES = frozenset({
 _TASK_JOB_ARTIFACT_SUFFIXES = ('.exit', '.exit.ephemeral')
 _CONTENT_MARKER_SCAN_MAX_DEPTH = 4
 _CONTENT_MARKER_SCAN_MAX_ENTRIES = 200_000
+_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH = 16
+_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_ENTRIES = 500_000
 KEPT_MEASURE_BUDGET_SECS = 20.0
 KEPT_MEASURE_MAX_ENTRIES = 200_000
 BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
@@ -6978,14 +6991,27 @@ def _scan_protected_content_markers(
     entry: Path,
     *,
     kind: str,
-    max_depth: int = _CONTENT_MARKER_SCAN_MAX_DEPTH,
-    max_entries: int = _CONTENT_MARKER_SCAN_MAX_ENTRIES,
+    max_depth: int | None = None,
+    max_entries: int | None = None,
 ) -> str:
     """Refuse directories holding nested .git metadata, model weights/cards, SparkNest seals, venvs, or active job artifacts.
 
     Uses ``O_NOFOLLOW`` descriptor-bound traversal bounded to ``entry``'s ``st_dev`` and fails
     closed on unreadable directories or entry-cap overflow so nested repos/checkpoints/seals are never missed.
     """
+    is_build_cache = kind == 'work_data_build_cache'
+    if max_depth is None:
+        max_depth = (
+            _BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH
+            if is_build_cache
+            else _CONTENT_MARKER_SCAN_MAX_DEPTH
+        )
+    if max_entries is None:
+        max_entries = (
+            _BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_ENTRIES
+            if is_build_cache
+            else _CONTENT_MARKER_SCAN_MAX_ENTRIES
+        )
     try:
         top_st = os.lstat(entry)
     except OSError as error:
@@ -7025,8 +7051,8 @@ def _scan_protected_content_markers(
                     # Weights / checkpoints at any scanned depth.
                     if low.endswith(_WEIGHT_FILE_SUFFIXES) or (low.startswith('pytorch_model') and low.endswith('.bin')):
                         return f'protected: model_weight_file:{name}'
-                    # SparkNest seals (depth <= 3).
-                    if depth <= 3 and (low.startswith('.sparknest') or name in _SPARKNEST_SEAL_NAMES):
+                    # SparkNest seals (depth <= 3, or any scanned depth for anchored build caches).
+                    if (is_build_cache or depth <= 3) and (low.startswith('.sparknest') or name in _SPARKNEST_SEAL_NAMES):
                         return f'protected: sparknest_seal:{name}'
                     # Python venvs (depth <= 2).
                     if depth <= 2 and name == 'pyvenv.cfg':
@@ -7042,6 +7068,13 @@ def _scan_protected_content_markers(
                         low.endswith(_TASK_JOB_ARTIFACT_SUFFIXES)
                         or low.startswith(('.peerswarm-active', '.peerswarm-job'))
                         or (low.startswith('job-') and low.endswith(('.log', '.sh')))
+                    ):
+                        return f'protected: active_job_artifact:{name}'
+                    # PeerSwarm job/receipt exit markers at any scanned depth inside anchored build caches.
+                    if is_build_cache and (
+                        low.endswith(('.exit', '.exit.ephemeral', '.exit.tmp'))
+                        or '.exit.ephemeral.tmp.' in low
+                        or low.startswith(('.peerswarm-active', '.peerswarm-job'))
                     ):
                         return f'protected: active_job_artifact:{name}'
                     try:
@@ -7076,13 +7109,39 @@ def _scan_protected_content_markers(
     return ''
 
 
+def _normalize_work_data_receipt_name(name: str) -> str:
+    """Lowercase a filename and strip chained compression/rotation extensions."""
+    cur = name.lower()
+    while True:
+        stripped = cur
+        for ext in _WORK_DATA_ROTATION_WRAPPER_SUFFIXES:
+            if stripped.endswith(ext) and len(stripped) > len(ext):
+                stripped = stripped[:-len(ext)]
+                break
+        else:
+            m = _WORK_DATA_NUMERIC_ROTATION_RE.search(stripped)
+            if m is not None and m.start() > 0:
+                stripped = stripped[:m.start()]
+        if stripped == cur:
+            return cur
+        cur = stripped
+
+
+def _is_work_data_receipt_name(name: str) -> bool:
+    """True when ``name`` (or its decompressed/unrotated base) matches a protected receipt/log/script/data/archive suffix."""
+    low = name.lower()
+    if '.exit.ephemeral.tmp.' in low or low.endswith(_WORK_DATA_RECEIPT_SUFFIXES):
+        return True
+    return _normalize_work_data_receipt_name(low).endswith(_WORK_DATA_RECEIPT_SUFFIXES)
+
+
 def _scan_work_data_receipt_markers(
     entry: Path,
     *,
     max_depth: int = _CONTENT_MARKER_SCAN_MAX_DEPTH,
     max_entries: int = _CONTENT_MARKER_SCAN_MAX_ENTRIES,
 ) -> str:
-    """Fail-closed scan refusing any receipts, JSON/JSONL, logs, scripts, or report files under work/data/scratch."""
+    """Fail-closed scan refusing any receipts, JSON/JSONL, logs, scripts, data, archives, or report files under work/data/scratch."""
     try:
         top_st = os.lstat(entry)
     except OSError as error:
@@ -7113,8 +7172,7 @@ def _scan_work_data_receipt_markers(
                     if visited > max_entries:
                         return 'protected: work_data_receipt_scan_limit_exceeded'
                     name = de.name
-                    low = name.lower()
-                    if low.endswith(_WORK_DATA_RECEIPT_SUFFIXES) or '.exit.ephemeral.tmp.' in low:
+                    if _is_work_data_receipt_name(name):
                         return f'protected: work_data_receipt_or_log ({name})'
                     try:
                         is_link = de.is_symlink()
@@ -13111,7 +13169,15 @@ def _plan_host_filesystem(
             ignore_pids=ignore_busy_pids,
         ))
         if kind in ('remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra', 'work_data_scratch', 'work_data_build_cache') and not cand.reasons:
-            cm_r = _scan_protected_content_markers(entry, kind=kind)
+            if kind == 'work_data_build_cache':
+                cm_r = _scan_protected_content_markers(
+                    entry,
+                    kind=kind,
+                    max_depth=_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH,
+                    max_entries=_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_ENTRIES,
+                )
+            else:
+                cm_r = _scan_protected_content_markers(entry, kind=kind)
             if cm_r:
                 cand.reasons.append(cm_r)
         if kind == 'work_data_scratch' and not cand.reasons:
@@ -16690,7 +16756,15 @@ def run_host_agent(payload: dict) -> dict:
                                 elif re_ids & active_item_ids:
                                     re_extra_reason = f'active_item:#{sorted(re_ids & active_item_ids)[0]}'
                             if not re_extra_reason:
-                                re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
+                                if cand.kind == 'work_data_build_cache':
+                                    re_extra_reason = _scan_protected_content_markers(
+                                        cand.path,
+                                        kind=cand.kind,
+                                        max_depth=_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH,
+                                        max_entries=_BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_ENTRIES,
+                                    )
+                                else:
+                                    re_extra_reason = _scan_protected_content_markers(cand.path, kind=cand.kind)
                             if not re_extra_reason and cand.kind == 'work_data_scratch':
                                 re_extra_reason = _scan_work_data_receipt_markers(cand.path)
                         elif cand.kind == 'wip_slot_meta':

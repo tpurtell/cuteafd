@@ -17109,3 +17109,223 @@ def test_work_data_scratch_and_anchored_cargo_targets_preserve_receipts_and_open
     assert 'rechecked_protected_work_data_receipt_or_log' in kept_a['state/work/data/scratch/old-midapply-444']['reason_keys']
 
 
+def test_work_data_build_cache_deep_cargo_target_reclaimed_and_fails_closed_on_deep_markers(cluster, monkeypatch):
+    raptor_cache = cluster['raptor_cache']
+    state_dir = raptor_cache.parent
+    work_data = state_dir / 'work' / 'data'
+    age_96h = FIXED_NOW.timestamp() - 96 * 3600
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, branch, worktree_path) VALUES (444, 'closed work', 'done', '', '')")
+    conn.commit()
+    conn.close()
+
+    parent = work_data / 'duel-444-deep'
+
+    def _seed_realistic_cargo_target(target_dir: Path) -> Path:
+        _make_file(target_dir / 'CACHEDIR.TAG', age=age_96h, content=b'Signature: 8a477f597d28d172789f06886806bc55\n')
+        _make_file(target_dir / '.rustc_info.json', age=age_96h, content=b'{"rustflags":[]}\n')
+        _make_file(
+            target_dir / 'x86_64-unknown-linux-gnu/release/.fingerprint/foo-123/lib-foo.json',
+            age=age_96h,
+            content=b'{"rustc":1}\n',
+        )
+        out_sub = target_dir / 'x86_64-unknown-linux-gnu/release/build/foo-123/out/subdir'
+        _make_file(out_sub / 'generated.rs', age=age_96h, content=b'pub const X: u32 = 1;\n')
+        return out_sub
+
+    # 1. Realistic deep anchored Cargo target (depth 6+) -> MUST be planned AND reclaimed!
+    clean_target = parent / 'target'
+    _seed_realistic_cargo_target(clean_target)
+
+    # 2. Clean at plan, then deep .git injected before apply recheck -> MUST be kept by apply recheck!
+    midapply_target = parent / 'target-midapply-git'
+    midapply_sub = _seed_realistic_cargo_target(midapply_target)
+
+    # 3. Same realistic deep layout with deep .git -> KEPT!
+    deep_git_target = parent / 'target-deep-git'
+    deep_git_sub = _seed_realistic_cargo_target(deep_git_target)
+    _make_file(deep_git_sub / '.git', age=age_96h, content=b'gitdir: /tmp/repo\n')
+
+    # 4. Same realistic deep layout with deep model weight file -> KEPT!
+    deep_weight_target = parent / 'target-deep-weight'
+    deep_weight_sub = _seed_realistic_cargo_target(deep_weight_target)
+    _make_file(deep_weight_sub / 'model.safetensors', age=age_96h, content=b'weights')
+
+    # 5. Same realistic deep layout with deep SparkNest seal -> KEPT!
+    deep_seal_target = parent / 'target-deep-seal'
+    deep_seal_sub = _seed_realistic_cargo_target(deep_seal_target)
+    _make_file(deep_seal_sub / 'PROGRAMS.json', age=age_96h, content=b'{"sealed":true}\n')
+
+    # 6. Same realistic deep layout with deep PeerSwarm receipt/exit marker -> KEPT!
+    deep_receipt_target = parent / 'target-deep-receipt'
+    deep_receipt_sub = _seed_realistic_cargo_target(deep_receipt_target)
+    _make_file(deep_receipt_sub / 'job-444.exit', age=age_96h, content=b'0\n')
+
+    # 7. Pathologically deep anchored target (> _BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH = 16) -> KEPT!
+    too_deep_target = parent / 'target-too-deep'
+    _seed_realistic_cargo_target(too_deep_target)
+    nested = too_deep_target
+    for i in range(agent._BUILD_CACHE_CONTENT_MARKER_SCAN_MAX_DEPTH + 2):
+        nested = nested / f'd{i}'
+    _make_file(nested / 'leaf.o', age=age_96h)
+
+    _backdate_tree(parent, age=age_96h)
+
+    # Verify entry-cap overflow still fails closed for work_data_build_cache.
+    assert agent._scan_protected_content_markers(
+        clean_target, kind='work_data_build_cache', max_entries=3,
+    ) == 'protected: content_marker_scan_limit_exceeded'
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_wd_deep', cluster['tmp'] / 'dk_wd_deep.json', [])
+    plan_file = cluster['tmp'] / 'wd_deep_plan.json'
+
+    def run_raptor(payload: dict) -> dict:
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert cand_rels == {
+        'state/work/data/duel-444-deep/target',
+        'state/work/data/duel-444-deep/target-midapply-git',
+    }, cand_rels
+
+    kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+    assert 'protected_nested_git_metadata_git' in kept_by_rel['state/work/data/duel-444-deep/target-deep-git']['reason_keys']
+    assert any(
+        rk.startswith('protected_model_weight_file')
+        for rk in kept_by_rel['state/work/data/duel-444-deep/target-deep-weight']['reason_keys']
+    ), kept_by_rel['state/work/data/duel-444-deep/target-deep-weight']
+    assert any(
+        rk.startswith('protected_sparknest_seal')
+        for rk in kept_by_rel['state/work/data/duel-444-deep/target-deep-seal']['reason_keys']
+    ), kept_by_rel['state/work/data/duel-444-deep/target-deep-seal']
+    assert any(
+        rk.startswith('protected_active_job_artifact')
+        for rk in kept_by_rel['state/work/data/duel-444-deep/target-deep-receipt']['reason_keys']
+    ), kept_by_rel['state/work/data/duel-444-deep/target-deep-receipt']
+    assert 'protected_content_marker_scan_depth_exceeded' in kept_by_rel['state/work/data/duel-444-deep/target-too-deep']['reason_keys']
+
+    # Mid-apply TOCTOU injection of a deep .git inside target-midapply-git right before delete recheck.
+    orig_cm_scan = agent._scan_protected_content_markers
+    mid_calls = {'n': 0}
+
+    def _inject_deep_git(entry: Path, **kwargs):
+        if entry == midapply_target:
+            mid_calls['n'] += 1
+            if mid_calls['n'] >= 2:
+                _make_file(midapply_sub / '.git', age=age_96h, content=b'gitdir: /tmp/late\n')
+                _backdate_tree(midapply_target, age=age_96h)
+        return orig_cm_scan(entry, **kwargs)
+
+    monkeypatch.setattr(agent, '_scan_protected_content_markers', _inject_deep_git)
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not clean_target.exists(), 'deep anchored Cargo target must be reclaimed at both plan and apply'
+    assert (midapply_sub / '.git').is_file(), 'deep mid-apply .git injection must be caught by apply recheck'
+    assert (deep_git_sub / '.git').is_file()
+    assert (deep_weight_sub / 'model.safetensors').is_file()
+    assert (deep_seal_sub / 'PROGRAMS.json').is_file()
+    assert (deep_receipt_sub / 'job-444.exit').is_file()
+    assert (nested / 'leaf.o').is_file()
+    kept_a = {k['rel']: k for k in rep_a['hosts'][0]['kept']}
+    assert 'rechecked_protected_nested_git_metadata_git' in kept_a['state/work/data/duel-444-deep/target-midapply-git']['reason_keys']
+
+
+def test_work_data_scratch_protects_expanded_receipt_log_script_data_and_rotated_suffixes(cluster):
+    raptor_cache = cluster['raptor_cache']
+    state_dir = raptor_cache.parent
+    work_data = state_dir / 'work' / 'data'
+    age_96h = FIXED_NOW.timestamp() - 96 * 3600
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("INSERT INTO items (id, title, status, branch, worktree_path) VALUES (444, 'closed work', 'done', '', '')")
+    conn.commit()
+    conn.close()
+
+    protected_cases = {
+        'nohup-out-444': 'nohup.out',
+        'stderr-err-444': 'stderr.err',
+        'run-log-gz-444': 'run.log.gz',
+        'results-jsonl-zst-444': 'results.jsonl.zst',
+        'worker-log-1-444': 'worker.log.1',
+        'worker-log-chain-444': 'worker.log.2.old.bz2',
+        'notes-txt-xz-444': 'notes.txt.xz',
+        'trace-out-bak-lz4-444': 'trace.out.bak.lz4',
+        'eval-py-444': 'eval.py',
+        'metrics-sqlite-444': 'metrics.sqlite',
+        'metrics-sqlite3-444': 'metrics.sqlite3',
+        'metrics-db-444': 'metrics.db',
+        'arrays-npz-444': 'arrays.npz',
+        'tensor-npy-444': 'tensor.npy',
+        'bundle-tar-gz-444': 'bundle.tar.gz',
+        'archive-tgz-444': 'archive.tgz',
+        'pack-zip-444': 'pack.zip',
+        'changes-diff-444': 'changes.diff',
+        'report-html-444': 'report.html',
+        'settings-cfg-444': 'settings.cfg',
+        'daemon-conf-444': 'daemon.conf',
+    }
+    protected_files: list[Path] = []
+    for dirname, filename in protected_cases.items():
+        d = work_data / 'scratch' / dirname
+        f = d / 'nested' / filename
+        _make_file(f, age=age_96h, content=b'important\n')
+        _backdate_tree(d, age=age_96h)
+        protected_files.append(f)
+
+    # Disposable binary/object scratch (including numeric-suffixed shared lib / chunk) remains reclaimable.
+    disposable = work_data / 'scratch' / 'disposable-obj-444'
+    _make_file(disposable / 'obj/kernel.o', age=age_96h)
+    _make_file(disposable / 'obj/libfoo.so.1', age=age_96h)
+    _make_file(disposable / 'obj/chunk.0', age=age_96h)
+    _backdate_tree(disposable, age=age_96h)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_wd_sfx', cluster['tmp'] / 'dk_wd_sfx.json', [])
+    plan_file = cluster['tmp'] / 'wd_sfx_plan.json'
+
+    def run_raptor(payload: dict) -> dict:
+        return agent.run_host_agent({**payload, 'docker_bin': str(fake_dk)})
+
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=False, plan_out=plan_file, now_utc=FIXED_NOW,
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    cand_rels = {c['rel'] for c in rep_p['hosts'][0]['candidates']}
+    assert cand_rels == {'state/work/data/scratch/disposable-obj-444'}, cand_rels
+
+    kept_by_rel = {k['rel']: k for k in rep_p['hosts'][0]['kept']}
+    for dirname, filename in protected_cases.items():
+        rel = f'state/work/data/scratch/{dirname}'
+        assert rel in kept_by_rel, f'{filename} missing from kept'
+        assert 'protected_work_data_receipt_or_log' in kept_by_rel[rel]['reason_keys'], (filename, kept_by_rel[rel])
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        older_than_hours=3.0, allow_busy=True, apply=True, actor='agy', plan_in=plan_file,
+        now_utc=FIXED_NOW + dt.timedelta(minutes=1),
+        local_runner=run_raptor,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+    assert not disposable.exists()
+    for f in protected_files:
+        assert f.is_file(), f'protected file must survive apply: {f}'

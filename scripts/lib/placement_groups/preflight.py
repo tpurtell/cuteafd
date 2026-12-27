@@ -75,7 +75,7 @@ GC_SCRIPTS = {
     GC_CLI: 'fbe388b0778e60299a1380346c925c86f6a1a58e531700fef5ea65713cafbe82',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
     GC_MULTIHOST: '7e5d889839c0832b894743300b197bcdbdf5a8ed93942d18b7877c9423bb5ca6',
-    GC_AGENT: '701a0f10b61da0b34e657fc63a7d42f97b81bb10dc7587a726ef5eda266abc87',
+    GC_AGENT: 'eef708381b4f070e9b47183da29ab6bcd3693e5b924c46c11c2c87a2c299a021',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
