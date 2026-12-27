@@ -3929,7 +3929,7 @@ case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
 esac
-if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 ]]; then
+if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 || $family == ling33 ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) family_args+=(--expert-usage) ;;
     off) family_args+=(--expert-usage=false) ;;
@@ -5450,10 +5450,11 @@ audio_encoder_hash=""
       release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$glm_mla_kv"
     [[ "$planned_mla_kv" == fp8 ]] || family_args+=(--mla-kv-cache "$planned_mla_kv")
   fi
-  if [[ "$family" == hy4 ]]; then
+  if [[ "$family" == hy4 || "$family" == ling33 ]]; then
+    if [[ "$family" == hy4 ]]; then served_mla_kv="$hy4_kv"; else served_mla_kv="$ling_kv"; fi
     planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
-    [[ "$planned_mla_kv" == "$hy4_kv" ]] ||
-      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$hy4_kv"
+    [[ "$planned_mla_kv" == "$served_mla_kv" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$served_mla_kv"
   fi
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"

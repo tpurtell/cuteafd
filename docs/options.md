@@ -1090,13 +1090,13 @@ until it has one.
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
 | `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact` only the core |
 | `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact,rtx:int8` only the core |
-| `--mla-kv-cache` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` are refused |
+| `--mla-kv-cache` (`MLA_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` are refused |
 | `--kda-state` | `f32` | `f32`, `bf16` |
 | `--max-sequences` | 16 | see [Concurrency and serving](#concurrency-and-serving) |
 | `--decode-rows` | `auto` | see [Concurrency and serving](#concurrency-and-serving) |
 | `--prefill-waves` | set by the plan | 1 to 4 |
 | `--decode-graphs` (`DECODE_GRAPHS`) | `false` (`off`) | `false`, `true`, `auto` (`off`, `on`, `auto`): see below |
-| `--expert-usage` | `true` | `true`, `false` |
+| `--expert-usage` (`EXPERT_USAGE`) | `true` (`on`) | `true`, `false` (`on`, `off`) |
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--prefix-cache-entries` (`PREFIX_CACHE_ENTRIES`) | `auto` | `auto`, a number; `0` keeps no snapshots and plans no marks and no main memory for them |
@@ -2473,7 +2473,7 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `ELASTIC_VMM_MIN_DWELL_MS` | `5000` | `500`–`300000` | Minimum residency dwell time in milliseconds before idle/LRU eviction can reclaim a resident sidecar (`--elastic-vmm-min-dwell-ms`); urgent primary KV demand always overrides dwell. |
 | `ELASTIC_VMM_IDLE_EVICT_MS` | `60000` | `0` or `>= 1000` | Idle timeout in milliseconds after a sidecar's last completed request before proactively returning its borrowed slabs to the primary KV pool (`--elastic-vmm-idle-evict-ms`; `0` holds slabs until primary KV pressure). |
 | `USAGE` | `on` | `on`, `off` | Usage history tier. |
-| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, GLM-5.4, Hy4-flash, Hy4 and MiniMax by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
+| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, GLM-5.4, Hy4-flash, Hy4, MiniMax and Ling-3.3 by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
 | `CONSOLE_ASSETS` | `off` | `on`, `off` | Serve console pages from a checkout; `on` needs `--wip`. The `/memory` dashboard uses the same admin console cookie as `/experts`; its read-only `/console/memory` snapshot combines all accepted Growth owner forms (including deferred owners), reconciled worker workspace and future-ring owners, background allocation inventory and published KV/prefix/graph counters. Named-owner bars use exact capacity scales; the domain selector expands non-weight/non-KV owners on a subtotal scale. It polls each second and retains five minutes only while open. Allocation inventory refreshes every 10 s; reconciliation remains stage-sampled, with Spark launch-relative figures diagnostic only. Missing fields are unavailable, never zero. |
 | `CONSOLE_TEXT` | `on` | `on`, `off` | Live console token text for unlocked viewers. |
 | `HOST_WAIT` | `block` | `spin`, `block` | Serving host-thread wait mode. |
@@ -2707,7 +2707,7 @@ requires its embedding on the GPU entry owner. The launch-key table records
 whether a key is accepted at all, not whether all its values are supported.
 
 `EXPERT_USAGE` has a live adapter only for V4.1, V4, GLM 5.3 / ML4, GLM-5.4, MiMo,
-Kimi, Hy4-flash, Hy4 and MiniMax. Other families reject an explicit key instead of accepting a no-op;
+Kimi, Hy4-flash, Hy4, MiniMax and Ling-3.3. Other families reject an explicit key instead of accepting a no-op;
 the `/experts` placeholder remains available without telemetry.
 
 Speculator (`SPECULATOR`):
@@ -3214,7 +3214,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `ELASTIC_VMM_MIN_DWELL_MS` | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) |
 | `ELASTIC_VMM_IDLE_EVICT_MS` | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) |
 | `USAGE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `EXPERT_USAGE` | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXPERT_USAGE` | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | `CONSOLE_ASSETS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `CONSOLE_TEXT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `HOST_WAIT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
