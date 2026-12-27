@@ -136,7 +136,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let programs = fitq2::installed_programs(options);
             let decision = fitq2::resolve_decode(view, &fitq2::DecodeLaunch {
                 manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
-                spark_layers: physical_sparks > 0,
                 bucketed_graphs: options.decode_graph_buckets == BucketsMode::On,
             }, options.fitq_decode)?;
             options.fitq_decode = decision.decode.into();
@@ -262,7 +261,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                     cuteafd_loader_placement::plan::fitq_decode::KEY,
                     options.fitq_decode
                 );
-                crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?, false)?;
+                crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
                 // The installed programs answer for a slot package's codes ([`glmf::expert_workspace_for_decode`]).
                 if let Some(exl3) = catalog.exl3().filter(|exl3| exl3.fitq2_abi.is_paired()) {
                     options.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
@@ -592,7 +591,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         // The engine refuses these at startup; the plan must not report them as placeable.
         cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.and_then(|c| c.exl3()).map(|exl3| exl3.codebook()),
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
-        crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?, !working.spark_layers.is_empty())?;
+        crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
+        // The Sparks decode native FITQ 2.0 packages alone in INT8.
+        if fitq.is_none() { options.fitq_decode.opt_in().check_spark_layers(!working.spark_layers.is_empty())?; }
         Ok((placed, working))
     })();
     let mut selected = None;

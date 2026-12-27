@@ -20,7 +20,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, layer_leaf, routed_programs,
+    DenseRank, HEAD, cards_only, check_spark_decode_layers, layer_leaf, routed_programs, spark_decode_refusal, spark_workspace,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -199,12 +199,13 @@ pub fn admit_auto<'a>(
 #[derive(Clone, Copy)]
 enum SparkBank<'a> {
     Installed(&'a [&'a std::path::Path]),
-    Remote(cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms),
+    /// This build holds no layouts of the Sparks.
+    Remote,
 }
 
 fn solve_split<'a>(
     view: &'a CheckpointView,
-    input: GlmfInputs<'_>,
+    mut input: GlmfInputs<'_>,
     sms: usize,
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
@@ -219,17 +220,45 @@ fn solve_split<'a>(
 )> {
     use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
+    use cuteafd_loader_placement::placement::Onboard;
     use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
     use cuteafd_transport::worker_selection::ModelAdmission;
     if let SparkBank::Installed(packages) = bank {
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
+    }
+    let programs = policy.for_sparks();
+    let refusal = match bank {
+        SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
+        SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
+    };
+    let layers = input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count();
+    if let Onboard::Layers(count) = input.onboard {
+        check_spark_decode_layers(view, refusal.as_deref(), layers.saturating_sub(count))?;
+    }
+    // Decided before the solver: it fills the KV pool first and gives the Sparks layers that the cards could hold, and with
+    // several prefill waves it has no candidate without Spark layers.
+    if refusal.is_some() || input.onboard == Onboard::Layers(layers) {
+        input.spark_ranks = 0;
+        let admitted = admit_local(view, input, sms, devices, rtx_package.context("missing RTX package")?, policy, process);
+        let (admitted, plans) = match refusal {
+            Some(why) => {
+                let why = cards_only(view, &why)?;
+                let admitted = admitted.with_context(|| why.clone())?;
+                tracing::warn!("{why}");
+                admitted
+            }
+            None => admitted?,
+        };
+        return Ok((admitted, plans, None));
     }
     let (requests, int8_codes) = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
-        Default::default()
+        // The Sparks hold every layer, and their programs answer for the codes.
+        let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
+        (Vec::new(), codes.into_values().flatten().collect())
     } else {
         rtx_requests(
             view,
@@ -239,10 +268,11 @@ fn solve_split<'a>(
         )?
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let backend = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry));
+    let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let backend = SparkBackend::Exl3(ladder);
     let executions = admit_family(
         "glm5_flash",
-        &backend.exports(),
+        &programs.capacities(ladder, 4096)?,
         Some(backend.decode_handoff_rows(u32::try_from(input.decode_rows)?)),
         input.prefill_rows,
         input.prefill_lanes,
@@ -253,26 +283,11 @@ fn solve_split<'a>(
     // A coordinator-only build has no SM121 manifests. Price the same
     // exporter recipe for each TP rank and check the worker's actual owners
     // against that bound in the shared handshake.
-    let remote = match bank {
+    let recipe = match bank {
         SparkBank::Installed(_) => None,
-        SparkBank::Remote(programs) => {
-            use cuteafd_loader_plan::plan::fitq_bank::{
-                OfflineRecipe, offline_capacity_manifest, spark_workspace_bound,
-            };
-            let width = geometry.intermediate as usize;
-            let world = input.spark_ranks;
-            ensure!(matches!(world, 1 | 2 | 4 | 8) && width % world == 0, "invalid GLM Flash FITQ Spark TP width");
-            let recipe = if programs.abi().is_paired() {
-                OfflineRecipe::SparkPair
-            } else {
-                OfflineRecipe::Slots { spark: true }
-            };
-            Some(spark_workspace_bound(geometry, &executions, |caps| {
-                Ok(caps.iter().map(|&cap| offline_capacity_manifest(
-                    geometry, recipe, width / world, geometry.experts as usize,
-                    cap, policy.prefill.routed_a8(cap),
-                )).collect())
-            })?)
+        SparkBank::Remote => {
+            let routed = routed_programs(view)?.context("missing FITQ routed programs")?;
+            Some(spark_workspace(routed, input.spark_ranks, &executions, programs)?)
         }
     };
     admit_workers(
@@ -288,9 +303,8 @@ fn solve_split<'a>(
         process,
         |link| {
             let model = model(link)?;
-            let SparkBank::Installed(spark_packages) = bank else {
-                return Ok(vec![remote.context("missing Spark workspace bound")?; link.ranks]);
-            };
+            if let Some(bytes) = recipe { return Ok(vec![bytes; link.ranks]); }
+            let SparkBank::Installed(spark_packages) = bank else { unreachable!("a remote bank is priced by the recipe") };
             spark_packages
                 .iter()
                 .enumerate()
@@ -301,7 +315,7 @@ fn solve_split<'a>(
                         link.ranks,
                         rank,
                         package,
-                        policy.prefill,
+                        programs,
                         cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                     )
                 })
@@ -317,18 +331,18 @@ fn solve_split<'a>(
                         })
                     }).collect::<Result<Vec<_>>>()?;
                     SparkAdmission::plan_fitq2(
-                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                        view, geometry, working, link.ranks, model, programs, &inputs,
                     )?
                 }
-                SparkBank::Remote(_) => {
-                    let workspace_bound = remote.context("missing Spark workspace bound")?;
+                SparkBank::Remote => {
+                    let workspace_bound = recipe.context("missing Spark workspace bound")?;
                     let inputs = ranks.iter().enumerate().map(|(rank, plans)| {
                         Ok(Fitq2RemoteSparkRankInput {
                             plans, workspace_bound, device_budget: usize::try_from(caps[rank])?,
                         })
                     }).collect::<Result<Vec<_>>>()?;
                     SparkAdmission::plan_fitq2_remote_workers(
-                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                        view, geometry, working, link.ranks, model, programs, &inputs,
                     )?
                 }
             };
