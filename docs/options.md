@@ -479,7 +479,7 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 ## Optional performance levers
 
 For GLM 5.3 Flash FITQ 2.0, use a mounted checkpoint with `RTX_GPUS=2`,
-`SPARK_COUNT=0`, `SPECULATOR=off`, GPU embeddings and decode graphs enabled.
+`SPARK_COUNT=0`, GPU embeddings and decode graphs enabled.
 The standard server checks the installed routed programs and both cards’
 memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. SparkNest namespaces that require push delivery cannot
