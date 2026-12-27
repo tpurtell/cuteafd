@@ -20,7 +20,8 @@ const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
 
 /// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
 pub(super) fn machine(args: &EngineArgs) -> Machine {
-    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30) }
+    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30),
+        sms: vec![188; args.devices().len()] }
 }
 
 impl Fixture {

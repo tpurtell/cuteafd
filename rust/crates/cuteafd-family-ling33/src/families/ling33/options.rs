@@ -14,8 +14,13 @@ use cuteafd_loader_placement::{
     plan::{fitq_decode, fitq_prefill},
     serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
 };
-use cuteafd_loader_plan::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows};
+use cuteafd_loader_plan::{formats::ling33_dspark::validate_ling33_dspark_kv_layout, plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows}};
 use std::{net::SocketAddr, path::PathBuf};
+
+fn parse_draft_kv(raw: &str) -> Result<MlaKvLayout, String> {
+    raw.parse::<MlaKvLayout>().ok().filter(|&rings| validate_ling33_dspark_kv_layout(rings).is_ok())
+        .ok_or_else(|| format!("DRAFT_KV_CACHE must be fp8, bf16 or i8, not {raw}"))
+}
 
 fn parse_kda_state(raw: &str) -> Result<KdaState, String> {
     match raw {
@@ -95,9 +100,12 @@ pub struct EngineArgs {
     /// What the console and `/v1/stats` read the counters from.
     #[arg(skip)]
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
-    /// Snapshot of the dSpark drafter.
+    /// Snapshot of the dSpark drafter. Without it the launch has no drafter and nothing of one.
     #[arg(long)]
     pub draft: Option<PathBuf>,
+    /// `DRAFT_KV_CACHE`: how the drafter keeps its rings, `fp8`, `bf16` or `i8`, whatever the target's records are.
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: MlaKvLayout,
     #[command(flatten)]
     pub media: still::Options,
     #[command(flatten)]
@@ -143,7 +151,6 @@ impl EngineArgs {
         launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
-        ensure!(self.draft.is_none(), "--draft: serve-ling33 runs without a drafter until Ling-3.3-flash-dspark is built in; leave it out");
         // The plan and the cache count with the same number of snapshots.
         prefix::check_partial(&self.prefix)?;
         self.prefix.resolve_entries(self.max_sequences);
@@ -230,11 +237,23 @@ mod tests {
         Ok(())
     }
 
+    /// A launch drafts only if it names a drafter. Its rings have formats of their own.
+    #[test]
+    fn a_drafter_is_asked_for_by_name() -> Result<()> {
+        assert!(checked(&[])?.draft.is_none());
+        let args = checked(&["--draft", "/d", "--mla-kv-cache", "i4m"])?;
+        assert_eq!((args.draft.as_deref(), args.draft_kv_cache), (Some(std::path::Path::new("/d")), MlaKvLayout::Fp8));
+        for rings in ["bf16", "i8"] { assert_eq!(parsed(&["--draft-kv-cache", rings])?.draft_kv_cache.label(), rings); }
+        for rings in ["i4", "i4m", "f32"] {
+            assert!(parsed(&["--draft-kv-cache", rings]).unwrap_err().to_string().contains("fp8, bf16 or i8"), "{rings}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn what_ling33_cannot_run_is_refused_by_name() {
         for (flags, message) in [
-            (&["--draft", "/d"][..], "--draft"),
-            (&["--prefix-partial", "on"], "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states"),
+            (&["--prefix-partial", "on"][..], "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states"),
             (&["--max-sequences", "65"], "requested concurrency 65"),
             (&["--max-sequences", "0"], "requested concurrency 0"),
             (&["--max-sequences", "64", "--decode-rows", "129"], "cover up to 128 rows"),

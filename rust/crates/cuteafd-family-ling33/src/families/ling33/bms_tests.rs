@@ -182,6 +182,15 @@ impl<'r, 'a> Memory<'r, 'a> {
     /// A step over `parts` in units of `pool`, of which each sequence keeps the first rows, and what the scheduler does behind it.
     fn step(&mut self, pool: &RefPagePool, parts: &mut [(&mut Placement, &[u32], usize)], spec: bool) -> Result<()> {
         self.rig.backend.host().taps = spec.then(|| Box::new(NoTaps) as Box<dyn Taps>);
+        self.stepped(pool, parts, spec, |rig, parts|
+            rig.accept_all(&mut parts.iter_mut().map(|(request, tokens, kept)| (&mut **request, *tokens, Some(*kept), false)).collect::<Vec<_>>(), spec))?;
+        Ok(())
+    }
+
+    /// [`Self::step`] with the host's taps as they are. `accept` tells the backend what became of the rows. Returns how
+    /// many seals were launched behind it.
+    fn stepped(&mut self, pool: &RefPagePool, parts: &mut [(&mut Placement, &[u32], usize)], spec: bool,
+        accept: impl FnOnce(&Rig<'a>, &mut [(&mut Placement, &[u32], usize)]) -> Result<()>) -> Result<usize> {
         self.step.clear();
         for (request, tokens, _) in parts.iter() {
             let end = request.len + tokens.len();
@@ -192,11 +201,14 @@ impl<'r, 'a> Memory<'r, 'a> {
         self.rig.record()?;
         self.rig.step_in(pool, &parts.iter_mut().map(|(request, tokens, _)| (&mut **request, *tokens)).collect::<Vec<_>>(), spec)?;
         self.run_all()?;
-        self.rig.accept_all(&mut parts.iter_mut().map(|(request, tokens, kept)| (&mut **request, *tokens, Some(*kept), false)).collect::<Vec<_>>(), spec)?;
-        seal_appends(&self.rig.backend, UNIT_ROWS, parts.iter().map(|(request, _, kept)| (&**request, request.len - kept..request.len)))?;
+        let starts = parts.iter().map(|(request, ..)| request.len).collect::<Vec<_>>();
+        accept(self.rig, parts)?;
+        // As the scheduler does: the rows that were kept, behind where the step began.
+        seal_appends(&self.rig.backend, UNIT_ROWS, parts.iter().zip(starts).map(|((request, _, kept), start)| (&**request, start..start + kept)))?;
+        let seals = self.rig.all_launched()?.iter().filter(|launch| self.names.contains(&launch.name)).count();
         self.run_all()?;
         for (request, ..) in parts { self.texts[request.slot].truncate(request.len); }
-        Ok(())
+        Ok(seals)
     }
 
     /// All that `request` goes on from is the model's: its full pages sealed, and the open one with its rows in BF16.
@@ -286,6 +298,47 @@ fn runs(rig: &mut Rig<'_>) -> Result<()> {
     // No step goes on behind the end of a page.
     let error = format!("{:#}", rig.step_in(&pool, &[(&mut *first, &tokens[..64])], false).err().context("a step over two pages")?);
     ensure!(error.contains("past the end of a page"), "{error}");
+    Ok(())
+}
+
+/// Test 5 of the plan: BMS records beside the drafter's FP8 rings. Rows that are kept go into both, a page is sealed
+/// when kept rows fill it, and a draft that is rejected seals nothing and leaves the rings as they were, even where
+/// its rows reach the end of a page. Planted mistake: every row of a step counts as kept.
+#[test]
+fn a_rejected_draft_seals_no_page_beside_the_drafters_rings() -> Result<()> {
+    use crate::families::ling33::draft::tests::{drafting, Bench};
+    use crate::shared::qwen::scheduler::{Backend as _, DraftSeq, DraftTiming};
+    for gpus in [1, 2] {
+        drafting(gpus, MlaKvLayout::I4m, MlaKvLayout::Fp8, |mut bench| {
+            let mut request = bench.admit(0, 1000)?;
+            let Bench { mut rig, mut selector, .. } = bench;
+            let pool = std::mem::replace(&mut rig.pages, RefPagePool::new(1, UNIT_ROWS));
+            let (rig, mut draft) = (&rig, DraftState::default());
+            let (mut memory, drafter) = (Memory::new(rig), rig.backend.drafter()?);
+            // Six rows short of the end of the first page, with the drafter's part of a prefill call.
+            let tokens = prompt(58, 1);
+            drafter.prefill_taps(0, 0, tokens.len());
+            memory.prefill(&mut [(&mut request, &tokens)])?;
+            drafter.prefill(&request, 0, Some(9), &mut draft)?;
+            memory.check(&request)?;
+            // A draft up to the page's end that is rejected, one of which three rows are kept, the three rows that
+            // fill the page, a rejected one behind it and one that is kept whole.
+            for (depth, kept, sealed) in [(5, 0, false), (5, 3, false), (2, 3, true), (5, 0, false), (5, 6, false)] {
+                let (start, anchor) = (request.len, draft.anchor.context("no anchor")?);
+                let drafted = rig.backend.draft(&mut [DraftSeq { placement: &request, seq: &mut draft, depth }], &mut DraftTiming::default(), &mut selector)?;
+                let rows = [vec![anchor], drafted[0].clone()].concat();
+                let seals = memory.stepped(&pool, &mut [(&mut request, &rows, kept)], true, |rig, parts| {
+                    let (request, rows, kept) = &mut parts[0];
+                    rig.backend.accept(&mut [Verified { placement: &mut **request, seq: &mut draft, start, history: (), rows, first_row: 0,
+                        kept: Some((*kept, 7)), finished: false, neural: true }], true)
+                }).with_context(|| format!("{kept} of {} rows behind {start}", depth + 1))?;
+                assert_eq!(seals > 0, sealed, "{gpus} GPUs: {seals} seals for {kept} of {} rows behind {start}", depth + 1);
+                memory.check(&request).with_context(|| format!("{kept} of {} rows behind {start}", depth + 1))?;
+                assert_eq!((request.len, drafter.common.mla_frontier(0)?), (start + kept, (0, start + kept)), "{gpus} GPUs: the rings behind row {start}");
+            }
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
     Ok(())
 }
 

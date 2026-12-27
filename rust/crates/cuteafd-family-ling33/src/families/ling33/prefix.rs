@@ -3,7 +3,7 @@
 //! mark, so a request goes on only where a snapshot ends, and from there as if it had computed every row itself. With BMS
 //! records the mark also has the BF16 rows of the open page, which only become records with the page's last row. Units and
 //! marks have copies in pinned main memory if the plan admitted some. A plan without marks keeps no snapshots.
-use super::{engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
+use super::{draft::Drafter, engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
     bms_kernels::copy_open_page,
     bms_mla::open_pages::page_parts,
@@ -214,6 +214,8 @@ pub struct Kept<'a> {
     context: usize,
     /// Main memory for copies of snapshots, as the plan admitted it.
     host_bytes: u64,
+    /// Its rings are no part of a snapshot yet: a request that goes on from one starts them anew at that row.
+    drafter: Option<Rc<Drafter<'a>>>,
 }
 
 /// What a snapshot's bytes are. Another engine reads them back only with the same records, the same precision of the
@@ -226,13 +228,13 @@ fn identity(cfg: &Ling33Config, states: &StateLayout) -> PrefixIdentity {
 
 impl<'a> Kept<'a> {
     /// Over the units of `engine`, with the marks that `sizes` has from the plan. `table` is the one the steps upload.
-    pub fn new(engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes) -> Result<Self> {
+    pub fn new(engine: &Engine<'a>, drafter: Option<Rc<Drafter<'a>>>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes) -> Result<Self> {
         let cards = Cards::new(engine, sizes.marks)?;
         let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes: cards.mark_bytes()?,
             draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform,
             open_page: cuteafd_core::prefix::OpenPageRows::of(engine.bms_pages(), true) };
         Ok(Self { cards, layout, identity: identity(&engine.cfg, &engine.lead().states.layout), table, state_rows: engine.state_rows(),
-            context: sizes.context, host_bytes: sizes.host_bytes })
+            context: sizes.context, host_bytes: sizes.host_bytes, drafter })
     }
 
     /// The shared cache over these units and marks, with the copies in main memory that the plan admitted. `args` have
@@ -257,6 +259,11 @@ impl<'a> Kept<'a> {
 
     /// The arenas of the marks under the plan's names.
     pub fn owners(&self) -> Vec<Owner> { self.cards.owners() }
+
+    /// The rings of the request's slot start empty at row `origin`.
+    pub(super) fn reset_drafter(&self, placement: &Placement, origin: usize) -> Result<()> {
+        self.drafter.as_ref().map_or(Ok(()), |drafter| drafter.common.reset_context(placement.slot, origin))
+    }
 
     fn check(&self, placement: &Placement, len: usize) -> Result<()> {
         ensure!(placement.slot < self.state_rows.len() && len <= self.context && pools::units(len) <= placement.pages.len(),
@@ -295,11 +302,13 @@ impl PrefixFamily for Kept<'_> {
     /// The first step of a sequence zeroes the slot's states, so a new placement needs nothing but its length.
     fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
         self.check(placement, 0)?;
+        self.reset_drafter(placement, 0)?;
         placement.len = 0;
         Ok(())
     }
 
     fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        if let Some(drafter) = &self.drafter { drafter.common.discard_context(placement.slot)?; }
         placement.len = 0;
         Ok(())
     }
@@ -324,6 +333,7 @@ impl PrefixFamily for Kept<'_> {
             None if len == 0 => {}
             _ => return Err(format!("a Ling-3.3 request goes on at {len} only from a snapshot's mark").into()),
         }
+        self.reset_drafter(placement, len)?;
         placement.len = len;
         Ok(())
     }
@@ -340,9 +350,9 @@ pub struct Keep;
 impl<'a> Snapshots<'a> for Keep {
     type Family = Kept<'a>;
 
-    fn open(&self, engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
+    fn open(&self, engine: &Engine<'a>, drafter: Option<Rc<Drafter<'a>>>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
         -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
-        let family = Kept::new(engine, table, sizes)?;
+        let family = Kept::new(engine, drafter, table, sizes)?;
         let (cache, owners) = (family.cache(args)?, family.owners());
         Ok((family, cache, owners))
     }

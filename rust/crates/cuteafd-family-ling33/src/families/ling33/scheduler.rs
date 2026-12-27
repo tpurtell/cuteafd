@@ -1,5 +1,6 @@
 //! Ling-3.3-flash under the shared scheduler, which owns admission, batching, token selection and acceptance.
 use super::{
+    draft::Drafter,
     engine::{Engine, Frame},
     host::{Call, Host, Job, Rows, Taps},
     layers::Schedule,
@@ -18,13 +19,14 @@ use crate::shared::{
     probe::{ProbeRef, ScoreLogits, ScoringRows},
     qwen::scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified},
     spark_waves,
+    speculation::dflash::TAP_ROWS,
     token_io::{DeviceLogits, TokenSelector},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{round_frontier, EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::{CoordinatorDevices, Receipt, ResolvedPlan}};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc};
 
 /// How the chat template opens a message.
@@ -92,7 +94,7 @@ pub struct Placement {
 }
 
 impl Placement {
-    fn positions(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
+    pub(super) fn positions(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
         match &self.positions { Some(positions) => positions.rows(start, rows), None => Ok(text_positions(start, rows)) }
     }
 }
@@ -110,8 +112,9 @@ impl scheduler::Placement for Placement {
 pub trait Snapshots<'a> {
     type Family: PrefixFamily<(), Placement = Placement>;
     /// The family and its cache for `lanes` lanes, and what it has allocated on the cards under the plan's names. `table`
-    /// is the one the steps upload: units that a request gets later are bound there.
-    fn open(&self, engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, lanes: usize)
+    /// is the one the steps upload: units that a request gets later are bound there. `drafter`'s rings begin and end with
+    /// the requests.
+    fn open(&self, engine: &Engine<'a>, drafter: Option<Rc<Drafter<'a>>>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, lanes: usize)
         -> Result<(Self::Family, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)>;
 }
 
@@ -197,6 +200,8 @@ pub struct Memory {
 
 pub struct Backend<'a, M, X> {
     host: RefCell<Host<'a>>,
+    /// The host's taps are a second handle on it.
+    drafter: Option<Rc<Drafter<'a>>>,
     engine: Engine<'a>,
     table: Rc<RefCell<IndexTable>>,
     media: M,
@@ -233,13 +238,27 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// `table` is [`Engine::index_table`]'s.
     #[allow(clippy::too_many_arguments)]
     pub fn new(engine: Engine<'a>, host: Host<'a>, table: IndexTable, media: M, snapshots: X, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
-        Self { host: RefCell::new(host), engine, table: Rc::new(RefCell::new(table)), media, snapshots, sizes, memory, marks: RefCell::default(),
+        Self { host: RefCell::new(host), drafter: None, engine, table: Rc::new(RefCell::new(table)), media, snapshots, sizes, memory, marks: RefCell::default(),
             packing, pending: Cell::new(0), profile: RefCell::default(), failed: Cell::new(false) }
     }
 
     pub fn engine(&self) -> &Engine<'a> { &self.engine }
     pub fn sizes(&self) -> Sizes { self.sizes }
     pub fn memory(&self) -> &Memory { &self.memory }
+
+    /// From now on the steps hand `drafter` the states it reads, and requests draft with it. The engine's list has its taps.
+    pub fn attach_drafter(&mut self, drafter: Drafter<'a>) {
+        let drafter = Rc::new(drafter);
+        self.host.borrow_mut().taps = Some(Box::new(drafter.clone()));
+        self.drafter = Some(drafter);
+    }
+
+    pub fn drafter(&self) -> Result<&Drafter<'a>> { self.drafter.as_deref().context("Ling-3.3 has no drafter") }
+
+    /// What the drafter has allocated, under the plan's names.
+    pub fn draft_receipts(&self) -> Result<Vec<Receipt>> {
+        self.drafter.as_ref().map_or(Ok(Vec::new()), |drafter| drafter.allocation_receipts(CoordinatorDevices::new(&self.memory.devices)?))
+    }
 
     /// The host's side, for the memory report and for whoever adds a drafter.
     pub fn host(&self) -> std::cell::RefMut<'_, Host<'a>> { self.host.borrow_mut() }
@@ -249,13 +268,15 @@ impl<'a, M, X> Backend<'a, M, X> {
         Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
     }
 
-    /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
+    /// Stops the Sparks and the drafter, waits for the GPUs and gives the link back. Nothing runs afterwards.
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
         let mut host = self.host.borrow_mut();
         // A stream may wait for a reply that never comes; this releases it.
         let mut spark = host.spark.take();
-        let others = host.pairs().map(|pair| &pair.routes as &dyn TerminalOwner).collect::<Vec<_>>();
+        // A drafter on GPU 1 and the stream of GPU 0 wait for each other, too.
+        let drafter = self.drafter.as_ref().map(|drafter| &drafter.common as &dyn TerminalOwner);
+        let others = host.pairs().map(|pair| &pair.routes as &dyn TerminalOwner).chain(drafter).collect::<Vec<_>>();
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "Ling-3.3");
@@ -271,6 +292,7 @@ impl<'a, M, X> Backend<'a, M, X> {
         ensure!(!self.failed.get(), "Ling-3.3 has stopped after an error");
         if let Some(halves) = &self.engine.halves { halves.require_live()?; }
         self.host.borrow().pairs().try_for_each(|pair| pair.routes.require_live())?;
+        if let Some(drafter) = &self.drafter { drafter.common.require_live()?; }
         spark_waves::healthy()
     }
 
@@ -358,7 +380,10 @@ impl<'a, M, X> Backend<'a, M, X> {
     pub fn record_graphs(&mut self, reserves: &[Resolved]) -> Result<()> {
         self.engine.at_start(|| self.first_step())?;
         let on_cards = self.host.borrow().onboard.clone();
-        self.engine.record_graphs(reserves, &on_cards)
+        self.engine.record_graphs(reserves, &on_cards)?;
+        // With a drafter a step's rows may be rejected, and such steps have graphs of their own.
+        if self.drafter.is_some() && crate::shared::decode_graph::prewarm_enabled() { self.engine.warm_buckets(true)?; }
+        Ok(())
     }
 
     /// Everything allocated for the engine, the head, the counters of the routes and the snapshots of the prefix cache. The
@@ -417,7 +442,7 @@ impl<'a, M: Media, X: Snapshots<'a>> Backend<'a, M, X> {
     }
 
     fn open_cache(&self, sizes: &Sizes, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), sizes, args, lanes)?;
+        let (family, cache, marks) = self.snapshots.open(&self.engine, self.drafter.clone(), self.table.clone(), sizes, args, lanes)?;
         self.marks.replace(marks);
         Ok((family, cache))
     }
@@ -488,7 +513,8 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
             "Ling-3.3 gives the logits of the last row or of a whole call of up to {} rows, not of {logit_rows} from {}",
             self.sizes.prefill.logit_rows, tokens.len());
         if tokens.is_empty() { return Ok(None); }
-        self.prefill(&mut [(placement, tokens)], logit_rows, Vec::new(), pool)?;
+        let taps = self.drafter.iter().map(|drafter| drafter.prefill_taps(placement.slot, placement.len, tokens.len())).collect();
+        self.prefill(&mut [(placement, tokens)], logit_rows, taps, pool)?;
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
     }
     fn streamed_prefill_scoring(&self) -> bool { true }
@@ -503,16 +529,18 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
     fn packed_limits(&self) -> Option<Limits> {
         let rows = self.sizes.prefill.rows;
-        Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: None })
+        Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.drafter.as_ref().map(|_| TAP_ROWS) })
     }
     /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
     fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
         let limits = self.checked_packed_limits()?.context("Ling-3.3 packs no prompts")?;
         ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed Ling-3.3 prompt does not start at its end");
-        prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
+        let segments = prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
+        let taps = if self.drafter.is_some() { Drafter::packed_taps(&segments, |n| sequences[n].neural) } else { Vec::new() };
         let members = sequences.len();
-        self.prefill(&mut sequences.iter_mut().map(|seq| (&mut *seq.placement, seq.tokens)).collect::<Vec<_>>(), 1, Vec::new(), pool)?;
+        self.prefill(&mut sequences.iter_mut().map(|seq| (&mut *seq.placement, seq.tokens)).collect::<Vec<_>>(), 1, taps, pool)?;
+        if let Some(drafter) = &self.drafter { drafter.prefill_packed(&segments, sequences)?; }
         let logits = self.logits(members)?;
         prefill_packing::finish_members(members,
             |n| Ok(DeviceLogits { ptr: logits.ptr.wrapping_byte_add(n * logits.stride * 4), rows: 1, ..logits }), on_logits)
@@ -536,12 +564,19 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
             serde_json::json!({"kind": "ling33_csa512x4", "rows": rows, "contexts": contexts}))
     }
 
-    fn prefill_draft(&self, _: &Placement, _: usize, _: &[u32], _: Option<u32>, _: &mut DraftState) -> Result<()> {
-        bail!("Ling-3.3 has no drafter")
+    fn prefill_draft(&self, placement: &Placement, start: usize, _: &[u32], next: Option<u32>, draft: &mut DraftState) -> Result<()> {
+        self.drafter()?.prefill(placement, start, next, draft)
     }
-    fn draft(&self, _: &mut [DraftSeq<'_, Placement, DraftState>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
-        bail!("Ling-3.3 has no drafter")
+    fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+        self.drafter()?.draft(&self.engine, &self.host.borrow(), sequences, timing)
     }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        self.drafter.as_ref().map_or(cuteafd_core::HeadScore::None, |drafter| drafter.common.score_source())
+    }
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(drafter) = &self.drafter { drafter.common.set_selector_readback(traced, scored); }
+    }
+    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> { Some(&draft.confidence) }
 
     fn accept(&self, verified: &mut [Verified<'_, Placement, DraftState, ()>], speculative: bool) -> Result<()> {
         let rows = self.pending.take();
@@ -555,8 +590,8 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
             kept.push(Kept { slot: seq.placement.slot, first_row: seq.first_row, rows: seq.rows.len(), kept: keep });
         }
         if speculative { self.guarded(|_| self.engine.commit(&kept, rows))?; }
-        for seq in verified { seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows); }
-        Ok(())
+        for seq in verified.iter_mut() { seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows); }
+        self.drafter.as_ref().map_or(Ok(()), |drafter| drafter.accept(verified))
     }
 }
 
