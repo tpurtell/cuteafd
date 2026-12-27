@@ -649,3 +649,479 @@ def test_batch_failure_across_more_than_two_batches_blocks_seal_and_retains_reco
         # Original primary records remain untouched on disk after SM170 batch failure.
         primary_records = json.loads((tmp_path / "stage/programs/program-records.json").read_text())
         assert primary_records == {f"{name}.o": {"object_sha256": f"primary-{name}"} for name in "abcd"}
+
+
+def test_program_shard_container_admission_bounds_and_clamping(tmp_path, monkeypatch):
+    receipt_w2 = publisher.placement_host_plan(128*G, 128*G, 2, 16)
+    receipt_w1 = publisher.placement_host_plan(128*G, 128*G, 1, 16)
+    assert (receipt_w2["cap_bytes"] // G, receipt_w2["workers"]) == (68, 2)
+    assert (receipt_w1["cap_bytes"] // G, receipt_w1["workers"]) == (36, 1)
+
+    # 68 GiB W2 cap (64 GiB usable): up to 8 program shard workers, heavy stays 2.
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, None, 16) == 8
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, None, 16, requested_heavy=2) == 8
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, 6, 16) == 6
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, 16, 16) == 8
+    # Explicit --workers 1 without --program-workers keeps serial mode; explicit --program-workers overrides.
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, None, 16, requested_heavy=1) == 1
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, 6, 16, requested_heavy=1) == 6
+
+    # 36 GiB W1 cap (32 GiB usable): 32 // 6 = 5 program shard workers, heavy stays 1.
+    assert publisher.placement_program_container_plan(receipt_w1, 36*G, 32*G, None, 16) == 5
+    assert publisher.placement_program_container_plan(receipt_w1, 36*G, 32*G, 8, 16) == 5
+    assert publisher.placement_program_container_plan(receipt_w1, 36*G, 32*G, 4, 16) == 4
+    assert publisher.placement_program_container_plan(receipt_w1, 36*G, 32*G, None, 16, requested_heavy=1) == 1
+
+    # Shrinks smoothly under tighter headroom or tighter CPU/host availability.
+    assert publisher.placement_container_plan(receipt_w2, 68*G, 36*G, None, 16) == 1
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 36*G, None, 16) == 6
+    assert publisher.placement_program_container_plan(receipt_w2, 68*G, 64*G, None, 4) == 4
+
+    # Fails closed on bad receipts, over-cap limits, insufficient RAM, or non-positive requests.
+    for limit, headroom, req in (
+        (69*G, 64*G, None), (68*G, 5*G, None), (68*G, 64*G, 0), (68*G, 64*G, -2), (68*G, 64*G, True),
+    ):
+        with pytest.raises(ValueError):
+            publisher.placement_program_container_plan(receipt_w2, limit, headroom, req, 16)
+    with pytest.raises(ValueError):
+        publisher.placement_program_container_plan({**receipt_w2, "policy_workers": 1}, 68*G, 64*G, None, 16)
+
+    # Cgroup v2 cpu.max bounds usable CPU count cleanly.
+    cg_root = tmp_path / "cgroup"
+    cg_member = cg_root / "slice"
+    cg_member.mkdir(parents=True)
+    membership = tmp_path / "membership"
+    membership.write_text("0::/slice\n")
+    (cg_member / "cpu.max").write_text("400000 100000\n")
+    assert publisher.placement_cpu_limit(membership, cg_root) <= 4
+
+    # Parent-only env vars are stripped from compiler children; malformed env fails closed.
+    monkeypatch.setenv(publisher.ADMISSION_ENV, json.dumps(receipt_w2))
+    monkeypatch.setenv(publisher.PROGRAM_WORKERS_ENV, "6")
+    child_env = publisher.pinned_worker_env(export_jobs=6)
+    assert publisher.ADMISSION_ENV not in child_env
+    assert publisher.PROGRAM_WORKERS_ENV not in child_env
+    assert child_env["CUTEAFD_EXPORT_JOBS"] == "6"
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    for bad in ("0", "-1", "abc", "6.0"):
+        monkeypatch.setenv(publisher.PROGRAM_WORKERS_ENV, bad)
+        with pytest.raises(ValueError, match="CUTEAFD_PLACEMENT_PROGRAM_WORKERS"):
+            publisher.admitted_placement_workers(None)
+
+    # Tighter env cap is never widened by CLI --program-workers, and CLI flags fail closed on non-positive / target-only.
+    monkeypatch.setenv(publisher.PROGRAM_WORKERS_ENV, "4")
+    monkeypatch.setenv("CUTEAFD_EXPORT_JOBS", "2")
+    monkeypatch.setenv("CUTEAFD_EXPORT_HOST_WORKERS", "16")
+    monkeypatch.setattr(publisher, "placement_container_limits", lambda: 68*G)
+    monkeypatch.setattr(publisher, "placement_cpu_limit", lambda: 16)
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    import allocatable_memory
+    monkeypatch.setattr(allocatable_memory, "host_allocatable_memory", lambda: 64*G)
+    assert publisher.admitted_placement_budgets(2, 8) == (2, 4)
+    assert publisher.admitted_placement_budgets(2, 3) == (2, 3)
+    assert publisher.admitted_placement_budgets(2, None) == (2, 4)
+    for bad_argv in (
+        ["export-placement-inputs.py", "--output", str(tmp_path / "o"), "--staging", str(tmp_path / "s"), "--program-workers", "0"],
+        ["export-placement-inputs.py", "--ernie55f-target", "--staging", str(tmp_path / "s"), "--program-workers", "4"],
+    ):
+        monkeypatch.setattr(sys, "argv", bad_argv)
+        with pytest.raises(SystemExit) as exc:
+            publisher.main()
+        assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("prog_env,expected_rc", [("6", 0), ("0", 2), ("-2", 2), ("bad", 2)])
+def test_wrapper_program_workers_env_validation_and_forwarding(tmp_path, prog_env, expected_rc):
+    import shutil
+    import subprocess
+    repo = tmp_path / "repo"
+    for relative in ("scripts/build/cuteafd-dev.sh", "scripts/lib/peerswarm-ephemeral.sh"):
+        dst = repo / relative
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, dst)
+    (repo / "scripts/lib/release-common.sh").write_text(
+        'release_ensure_dev_image() { printf "image\\n" >> "$EVENTS"; }\n')
+    (repo / "scripts/lib/peerswarm.sh").write_text(
+        'cuteafd_cache_root() { printf "%s/cache\\n" "$HOME"; }\n'
+        'peerswarm_repo_root() { printf "%s\\n" "$HOME"; }\n')
+    (repo / "scripts/build/compiler-cache.sh").write_text('')
+    (repo / "scripts/build/build-caches.sh").write_text(
+        'cuteafd_build_cache_defaults() { :; }\n'
+        'cuteafd_build_cache_docker_args() { printf "%s\\n" "-e" "CUTEAFD_EXPORT_JOBS=12"; }\n')
+    fakebin = tmp_path / "bin"
+    fakebin.mkdir()
+    py = fakebin / "python3"
+    py.write_text(f"#!{sys.executable}\n" + '''
+import importlib.util, json, os, sys
+from pathlib import Path
+name = Path(sys.argv[1]).name
+args = sys.argv[2:]
+def load(path):
+    spec = importlib.util.spec_from_file_location("fixture", Path(os.environ["ORIGINAL"]) / path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+if name == "peerswarm-ephemeral-memory.py":
+    m = load("scripts/lib/peerswarm-ephemeral-memory.py")
+    print(m.resolve_cap(args[0], "MemAvailable: 134217728 kB\\n"))
+elif name == "export-placement-inputs.py":
+    m = load("scripts/build/export-placement-inputs.py")
+    receipt = m.placement_host_plan(128*m.GIB, int(args[2]), int(args[4]), 12)
+    print(f"{receipt['cap_bytes']}|{receipt['workers']}|{json.dumps(receipt)}")
+elif name in ("verify-sparkinfer-source.py", "assert-build-filesystem.py"):
+    pass
+elif name == "dev-toolchain.py":
+    print("fixture-toolchain")
+else:
+    raise AssertionError(name)
+''')
+    docker = fakebin / "docker"
+    docker.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["DOCKER_CALLS"], "a") as out:
+    out.write(json.dumps(args) + "\\n")
+if args[:2] == ["image", "inspect"]:
+    print("sha256:fixture")
+''')
+    for command in (py, docker):
+        command.chmod(0o755)
+    gen = "d" * 32
+    env = {
+        "PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(tmp_path),
+        "CUTEAFD_PLACEMENT_EXPORT": "1", "CUTEAFD_PLACEMENT_POLICY_WORKERS": "2",
+        "CUTEAFD_PLACEMENT_PROGRAM_WORKERS": prog_env,
+        "PEERSWARM_JOB_GEN": gen, "PEERSWARM_JOB_ID": "91",
+        "PEERSWARM_JOB_WORKSPACE": "b" * 64,
+        "PEERSWARM_JOB_UNIT": f"peerswarm-test-r1-{gen}.service",
+        "PEERSWARM_RESOURCE_TICKET": "77", "PEERSWARM_LOCKS_HELD": "build,export-mem",
+        "EVENTS": str(tmp_path / "events"), "DOCKER_CALLS": str(tmp_path / "docker"),
+        "ORIGINAL": str(ROOT),
+    }
+    result = subprocess.run(["bash", str(repo / "scripts/build/cuteafd-dev.sh"), "cpu", "--", "true"],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode == expected_rc, result.stderr
+    if expected_rc != 0:
+        assert not (tmp_path / "events").exists()
+        assert not (tmp_path / "docker").exists()
+    else:
+        calls = [json.loads(line) for line in (tmp_path / "docker").read_text().splitlines()]
+        argv = calls[1]
+        assert argv[argv.index("--memory") + 1] == str(68 * G)
+        assert f"CUTEAFD_PLACEMENT_PROGRAM_WORKERS={prog_env}" in argv
+        assert [arg for arg in argv if arg.startswith("CUTEAFD_EXPORT_JOBS=")] == [
+            "CUTEAFD_EXPORT_JOBS=12", "CUTEAFD_EXPORT_JOBS=2",
+        ]
+
+
+@pytest.mark.parametrize("policy,cap_g,headroom_g,expected_heavy,expected_prog", [
+    (2, 68, 64, 2, 8),
+    (1, 36, 32, 1, 5),
+])
+def test_publish_two_phase_separates_expanded_program_shards_from_heavy_jobs(
+    tmp_path, monkeypatch, policy, cap_g, headroom_g, expected_heavy, expected_prog,
+):
+    """Real container admission: sharded programs scale to 5..8 while heavy stays 1..2 with zero overlap."""
+    from types import SimpleNamespace
+
+    receipt = publisher.placement_host_plan(128 * G, cap_g * G, policy, 16)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv(publisher.ADMISSION_ENV, json.dumps(receipt))
+    monkeypatch.delenv(publisher.PROGRAM_WORKERS_ENV, raising=False)
+    monkeypatch.setenv("CUTEAFD_EXPORT_JOBS", str(policy))
+    monkeypatch.setenv("CUTEAFD_EXPORT_HOST_WORKERS", "16")
+    monkeypatch.setattr(publisher, "placement_container_limits", lambda: cap_g * G)
+    monkeypatch.setattr(publisher, "placement_cpu_limit", lambda: 16)
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    import allocatable_memory
+    monkeypatch.setattr(allocatable_memory, "host_allocatable_memory", lambda: headroom_g * G)
+
+    jobs = [
+        ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"]),
+        *[(f"exl3/exl3-pkg-{i}", "package_exl3_aot.py", []) for i in range(6)],
+    ]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
+    monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: None)
+
+    manifest = {"schema": 1, "capability": [12, 0], "programs": []}
+    catalog_groups = [{"name": f"g{i}", "labels": [f"g{i}"]} for i in range(12)]
+    lock = threading.Lock()
+    active_primary = 0
+    active_sm170 = 0
+    active_heavy = 0
+    max_primary = 0
+    max_sm170 = 0
+    max_heavy = 0
+    overlap_detected = False
+    max_budget_bytes = 0
+    primary_env_jobs = set()
+    sm170_env_jobs = set()
+    heavy_env_jobs = set()
+    primary_barrier = threading.Barrier(expected_prog, timeout=5)
+    sm170_barrier = threading.Barrier(expected_prog, timeout=5)
+    primary_barrier_passed = 0
+    sm170_barrier_passed = 0
+
+    def check_envelope():
+        nonlocal overlap_detected, max_budget_bytes
+        active_prog = active_primary + active_sm170
+        if active_heavy > 0 and active_prog > 0:
+            overlap_detected = True
+        budget = (publisher.PLACEMENT_OVERHEAD
+                  + active_heavy * publisher.PLACEMENT_WORKER_BYTES
+                  + active_prog * publisher.PROGRAM_SHARD_WORKER_BYTES)
+        if budget > max_budget_bytes:
+            max_budget_bytes = budget
+
+    def fake_worker(payload, staging, timeout, env, log, runs):
+        nonlocal active_primary, active_sm170, active_heavy, max_primary, max_sm170, max_heavy
+        nonlocal primary_barrier_passed, sm170_barrier_passed
+        output = Path(payload["output"])
+        if payload.get("catalog_only"):
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": manifest, "programs": catalog_groups}))
+            return
+        if payload["exporter"] == "export_b12x_dsv4_aot.py":
+            labels = list(payload["selected_objects"])
+            if payload["sms"] == 188:
+                with lock:
+                    active_primary += 1
+                    max_primary = max(max_primary, active_primary)
+                    primary_env_jobs.add(env.get("CUTEAFD_EXPORT_JOBS"))
+                    use_barrier = primary_barrier_passed < expected_prog
+                    if use_barrier:
+                        primary_barrier_passed += 1
+                    check_envelope()
+                if use_barrier:
+                    primary_barrier.wait()
+                time.sleep(0.01)
+                group_objs = [{"name": lbl, "capacity_rows": 1, "family": "test"} for lbl in labels]
+                (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": group_objs}))
+                (output / "program-records.json").write_text(json.dumps({
+                    lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+                (output / "comparison-plans.json").write_text(json.dumps({lbl: {} for lbl in labels}))
+                (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
+                for lbl in labels:
+                    (output / (lbl + ".o")).write_bytes(lbl.encode())
+                    (output / (lbl + ".h")).write_text(lbl)
+                with lock:
+                    active_primary -= 1
+            else:
+                with lock:
+                    active_sm170 += 1
+                    max_sm170 = max(max_sm170, active_sm170)
+                    sm170_env_jobs.add(env.get("CUTEAFD_EXPORT_JOBS"))
+                    use_barrier = sm170_barrier_passed < expected_prog
+                    if use_barrier:
+                        sm170_barrier_passed += 1
+                    check_envelope()
+                if use_barrier:
+                    sm170_barrier.wait()
+                time.sleep(0.01)
+                (output / "program-records.json").write_text(json.dumps({
+                    lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+                with lock:
+                    active_sm170 -= 1
+        else:
+            with lock:
+                active_heavy += 1
+                max_heavy = max(max_heavy, active_heavy)
+                heavy_env_jobs.add(env.get("CUTEAFD_EXPORT_JOBS"))
+                check_envelope()
+            time.sleep(0.02)
+            (output / "comparison-context.json").write_text(json.dumps({"seconds": 1, "source_reads_sha256": {}}))
+            with lock:
+                active_heavy -= 1
+
+    monkeypatch.setattr(publisher, "run_worker", fake_worker)
+    publisher.publish(tmp_path / "out", tmp_path / "stage", 20, None if policy == 1 else 2)
+
+    assert not overlap_detected
+    assert max_primary == expected_prog
+    assert max_sm170 == expected_prog
+    assert max_heavy <= expected_heavy
+    assert primary_env_jobs == {str(expected_prog)}
+    assert sm170_env_jobs == {str(expected_prog)}
+    assert heavy_env_jobs == {str(expected_heavy)}
+    assert max_budget_bytes <= cap_g * G
+
+
+def test_publish_expanded_program_phase_failure_cancels_siblings_and_skips_heavy(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    class ShardBoom(RuntimeError):
+        pass
+
+    jobs = [
+        ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"]),
+        ("exl3/heavy", "package_exl3_aot.py", []),
+    ]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 1)
+    monkeypatch.setattr(publisher, "admitted_placement_budgets", lambda w, pw=None: (2, 6))
+    monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: pytest.fail("failed publication sealed"))
+
+    catalog_groups = [{"name": f"g{i}", "labels": [f"g{i}"]} for i in range(8)]
+    heavy_called = []
+
+    def fake_worker(payload, staging, timeout, env, log, runs):
+        output = Path(payload["output"])
+        if payload.get("catalog_only"):
+            (output / "program-catalog.json").write_text(json.dumps({
+                "manifest": {"schema": 1, "capability": [12, 0], "programs": []},
+                "programs": catalog_groups,
+            }))
+            return
+        if payload["exporter"] != "export_b12x_dsv4_aot.py":
+            heavy_called.append(payload["exporter"])
+            return
+        if payload["selected_objects"] == ["g1"]:
+            raise ShardBoom("expanded shard failure")
+        time.sleep(0.05)
+        runs.check()
+
+    monkeypatch.setattr(publisher, "run_worker", fake_worker)
+    with pytest.raises(ShardBoom, match="expanded shard failure"):
+        publisher.publish(tmp_path / "out", tmp_path / "stage", 20, 2)
+    assert not heavy_called
+    assert not (tmp_path / "out/INPUTS.json").exists()
+
+
+def test_cache_keys_and_outputs_identical_across_program_worker_counts(tmp_path, monkeypatch):
+    """Invocation keys, backend identity, manifests, and INPUTS.json stay identical across program_workers=2 vs 8."""
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    import _export_cache as cache
+    export_cache_spec = importlib.util.spec_from_file_location("export_cache_cli", ROOT / "scripts/build/export-cache.py")
+    export_cache_cli = importlib.util.module_from_spec(export_cache_spec)
+    export_cache_spec.loader.exec_module(export_cache_cli)
+
+    lock_data = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
+    jobs = [("programs", "export_b12x_dsv4_aot.py", ["--geometry", "x"])]
+    manifest = {
+        "schema": 1, "role": "coordinator", "capability": [12, 0],
+        "sparkinfer_revision": lock_data["revision"], "programs": [],
+    }
+    catalog_groups = [
+        {"name": "g0", "labels": ["g0_sm170", "g0_sm188"]},
+        *[{"name": f"g{i}", "labels": [f"g{i}"]} for i in range(1, 10)],
+    ]
+    monkeypatch.setattr(publisher, "PROGRAM_BATCH_MAX_GROUPS", 2)
+    monkeypatch.setattr(publisher, "source_hashes", lambda *_: {
+        "engine_sources_sha256": {}, "selection_sources_sha256": {}})
+    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
+    monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
+    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
+    monkeypatch.setattr(publisher, "verified_generic", lambda directory, *args: (
+        json.loads((directory / "dsv4_programs.json").read_text()), "receipt-sha"))
+    monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(tmp_path / "store"))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "1" * 64)
+
+    # Check env-level backend & invocation cache invariance across CUTEAFD_EXPORT_JOBS=2 vs 8.
+    assert "CUTEAFD_EXPORT_JOBS" in cache.PLACEMENT_ENV
+    assert "CUTEAFD_EXPORT_JOBS" in publisher.kernel_records.PROVENANCE_ENVIRONMENT_NAMES
+    monkeypatch.setenv("CUTEAFD_EXPORT_JOBS", "2")
+    env_w2 = publisher.kernel_records.export_environment()
+    static_w2 = cache.static_environment()
+    monkeypatch.setenv("CUTEAFD_EXPORT_JOBS", "8")
+    env_w8 = publisher.kernel_records.export_environment()
+    static_w8 = cache.static_environment()
+    assert env_w2 == env_w8
+    assert static_w2 == static_w8
+
+    def strip_timings(doc):
+        if isinstance(doc, dict):
+            return {k: strip_timings(v) for k, v in doc.items()
+                    if k not in ("seconds", "wall_seconds", "catalog_seconds", "sm170_seconds")}
+        if isinstance(doc, list):
+            return [strip_timings(item) for item in doc]
+        return doc
+
+    results = {}
+    for pw in (2, 8):
+        monkeypatch.setattr(publisher, "admitted_placement_budgets", lambda w, _pw=None, pw=pw: (2, pw))
+        observed_keys = {}
+        staging_root = tmp_path / f"stage_{pw}"
+        out_root = tmp_path / f"out_{pw}"
+
+        def fake_run_worker(payload, staging, timeout, env, log, runs):
+            cmd = publisher.worker_command(payload, staging)
+            worker_cmd = cmd[cmd.index("--") + 1:]
+            roots = cache.Roots(publisher.ROOT, staging)
+            identity = {
+                "schema": cache.SCHEMA, "layer": "invocation",
+                "toolchain": cache.toolchain_identity(), "outputs": [],
+                "argv": [export_cache_cli.normalized(arg, roots, previous=worker_cmd[i - 1] if i else "")
+                         for i, arg in enumerate(worker_cmd)],
+            }
+            req_path = Path(worker_cmd[-1])
+            rel_out = Path(payload["output"]).relative_to(staging).as_posix()
+            observed_keys[rel_out] = (cache.stable(identity), identity["argv"], req_path.read_bytes())
+
+            output = Path(payload["output"])
+            if payload.get("catalog_only"):
+                (output / "program-catalog.json").write_text(json.dumps({
+                    "manifest": manifest, "programs": catalog_groups}))
+                return
+            labels = list(payload["selected_objects"])
+            if payload["sms"] == 188:
+                group_objs = [
+                    {"name": g["name"], "capacity_rows": 1, "family": "test",
+                     **({"card_plans": [{"label": lbl} for lbl in g["labels"]]} if len(g["labels"]) > 1 else {})}
+                    for g in catalog_groups if set(g["labels"]) <= set(labels)
+                ]
+                (output / "dsv4_programs.json").write_text(json.dumps({**manifest, "programs": group_objs}))
+                (output / "program-records.json").write_text(json.dumps({
+                    lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+                (output / "comparison-plans.json").write_text(json.dumps({lbl: {"abi": []} for lbl in labels}))
+                (output / "comparison-context.json").write_text(json.dumps({
+                    "sparkinfer_revision": lock_data["revision"],
+                    "source_tree_sha256": lock_data["source_tree_sha256"],
+                    "cuda_initialized": False, "exporter": payload["exporter"],
+                    "args": payload["args"], "capability": [12, 0], "sms": 188,
+                    "seconds": 1, "source_reads_sha256": {},
+                }))
+                for lbl in labels:
+                    (output / (lbl + ".o")).write_bytes(lbl.encode())
+                    (output / (lbl + ".h")).write_text(lbl)
+            else:
+                (output / "program-records.json").write_text(json.dumps({
+                    lbl + ".o": {"object_sha256": "sha-" + lbl} for lbl in labels}, sort_keys=True))
+
+        monkeypatch.setattr(publisher, "run_worker", fake_run_worker)
+        publisher.publish(out_root, staging_root, 20, 2, program_workers=pw)
+        results[pw] = {
+            "keys": observed_keys,
+            "programs": (out_root / "share/PROGRAMS.json").read_bytes(),
+            "dsv4": (staging_root / "programs/dsv4_programs.json").read_bytes(),
+            "records": (staging_root / "programs/program-records.json").read_bytes(),
+            "inputs": strip_timings(json.loads((out_root / "INPUTS.json").read_text())),
+        }
+
+    assert results[2]["keys"] == results[8]["keys"]
+    assert results[2]["programs"] == results[8]["programs"]
+    assert results[2]["dsv4"] == results[8]["dsv4"]
+    assert results[2]["records"] == results[8]["records"]
+    assert results[2]["inputs"] == results[8]["inputs"]
+
+
+def test_cpu_gate_export_command_includes_cold_export_max_run():
+    import re
+    text = (ROOT / "scripts/dev/cpu-gate").read_text()
+    match = re.search(r"EXPORT_COMMANDS\s*=\s*\{.*?'all':\s*\((.*?)\)", text, re.S)
+    assert match is not None
+    cmd = match.group(1)
+    max_run = re.search(r"--max-run\s+(\d+)", cmd)
+    assert max_run is not None and int(max_run.group(1)) >= 14400

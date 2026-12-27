@@ -81,6 +81,9 @@ export miss (30 GiB/worker + 32 GiB host reserve, fail-closed < 36 GiB host
 allocatable RAM or < 34 GiB effective container cap, default cap 2, explicit
 values clamped to safe host and container bounds) and acquires build,export-mem
 when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml defines export-mem.
+CUTEAFD_WIP_EXPORT_WAIT_S sets how long WIP build/export-mem/seed lease waits
+queue before giving up (default 14400 s = 4 h; raise when queueing behind a
+longer cold placement export).
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
