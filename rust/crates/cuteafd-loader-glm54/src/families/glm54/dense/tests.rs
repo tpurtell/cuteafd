@@ -188,3 +188,93 @@ fn stock_2bpw_sub2_dense_codes_resolve_stack_and_hint_when_missing() {
         assert!(!exact.programs.iter().any(|p| p.contains("_a8")));
     }
 }
+
+#[test]
+fn stock_fitq2_325bpw_and_200bpw_resolve_on_tp1_and_tp2_including_standalone_build() {
+    let full = crate::families::glm54::GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    let protect_auto = |name: &str, recon_guard_2bpw: bool| -> bool {
+        if name.contains(".layers.78.") { return false; }
+        name.ends_with(".self_attn.q_a_proj.weight")
+            || (name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") && !name.contains(".layers.0."))
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+            || (recon_guard_2bpw && (name.ends_with(".layers.0.self_attn.q_b_proj.weight")
+                || name.ends_with(".layers.2.self_attn.q_b_proj.weight")))
+    };
+    let core_200 = |name: &str| match name {
+        n if n.ends_with("layers.1.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.2.self_attn.o_proj.weight")
+            || n.ends_with("layers.0.mlp.gate_proj.weight")
+            || n.ends_with("layers.0.mlp.up_proj.weight") => "fq1p5",
+        n if n.ends_with("layers.4.self_attn.q_b_proj.weight") => "fq0p75",
+        _ => "fq6",
+    };
+    let extra = ["fq0p75", "fq1p5", "fq4"];
+    let union_programs = testing::dense_programs_with(&extra);
+    // Standalone `glm54` build: has base `draft_bf16_k1024_n6144` & `draft_bf16_k8192_n6144`,
+    // lacks their `_live` twins (those come from `live_programs/glm.py` in union builds).
+    let mut standalone_programs = union_programs.clone();
+    standalone_programs["programs"].as_array_mut().unwrap().retain(|p| {
+        !matches!(p["name"].as_str(), Some("draft_bf16_k1024_n6144_live" | "draft_bf16_k8192_n6144_live"))
+    });
+
+    for (label, is_2bpw, core_fn) in [
+        ("3.25bpw", false, (|n: &str| if n.ends_with("o_proj.weight") { "fq4" } else { "fq6" }) as fn(&str) -> &'static str),
+        ("2.00bpw", true, core_200 as fn(&str) -> &'static str),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep L0 kv_a decoded (rot_out=64) to exercise decoded trunk kv_a alongside --head fq6 and --protect auto!
+        testing::write_stock_fitq2(&full, dir.path(), |n| protect_auto(n, is_2bpw), core_fn, testing::expert_code, false, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let pkg = Package { catalog: Catalog::open(&view).unwrap(), view, _dir: dir };
+        let head_host = Bf16Rows::host_bytes(&pkg.view.fitq2().unwrap().records[catalog::HEAD].kind, [154_880, 6144]).unwrap();
+        let kva_host = Bf16Rows::host_bytes(
+            &pkg.view.fitq2().unwrap().records["model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight"].kind,
+            [576, 6144],
+        ).unwrap();
+
+        for gpus in [1, 2] {
+            for (build, programs) in [("union", &union_programs), ("standalone", &standalone_programs)] {
+                let core = pkg.resolve(gpus, INT8, programs).unwrap();
+                assert_eq!(core.cards.len(), gpus, "{label} TP{gpus} {build}");
+                assert!(core.cards[0].head_scratch.is_none(), "{label} TP{gpus} {build}: fq6 rot_out=1 head decodes to BF16");
+                assert_eq!(
+                    core.cards[0].arena.view(catalog::HEAD).unwrap().bytes(),
+                    154_880 * 6144 * 2,
+                    "{label} TP{gpus} {build}"
+                );
+                assert_eq!(core.cards[0].decoded_host_bytes, head_host.max(kva_host), "{label} TP{gpus} {build}");
+                if gpus == 2 {
+                    assert!(core.cards[1].arena.view(catalog::HEAD).is_none());
+                    assert_eq!(core.cards[1].decoded_host_bytes, kva_host, "{label} TP2 card 1 decodes L0 kv_a only");
+                    assert!(core.programs.contains("draft_bf16_k1024_n6144"), "{label} TP2 {build}");
+                    assert_eq!(core.programs.contains("draft_bf16_k1024_n6144_live"), build == "union", "{label} TP2 {build}");
+                    assert!(core.programs.contains("draft_bf16_k6144_n1024") && core.programs.contains("draft_bf16_k6144_n1024_live"));
+                    for card in &core.cards {
+                        assert_eq!(
+                            card.arena.view("model.language_model.layers.3.mlp.shared_experts.down_proj.weight").unwrap().bytes(),
+                            6144 * 1024 * 2
+                        );
+                        assert_eq!(
+                            card.arena.view("model.language_model.layers.3.mlp.shared_experts.gate_proj.weight").unwrap().bytes(),
+                            1024 * 6144 * 2
+                        );
+                    }
+                } else {
+                    assert!(core.programs.contains("draft_bf16_k2048_n6144") && core.programs.contains("draft_bf16_k2048_n6144_live"));
+                }
+            }
+        }
+
+        // Negative controls on TP2: missing base `draft_bf16_k1024_n6144` or missing required `draft_bf16_k6144_n1024_live` fail closed.
+        let mut no_base = standalone_programs.clone();
+        no_base["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "draft_bf16_k1024_n6144");
+        let err = pkg.resolve(2, INT8, &no_base).unwrap_err().to_string();
+        assert!(err.contains("shared_experts.down_proj") && err.contains("BF16 K1024 N6144"), "{err}");
+
+        let mut no_gate_live = standalone_programs.clone();
+        no_gate_live["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "draft_bf16_k6144_n1024_live");
+        let err = pkg.resolve(2, INT8, &no_gate_live).unwrap_err().to_string();
+        assert!(err.contains("shared_experts.gate_proj") && err.contains("draft_bf16_k6144_n1024_live"), "{err}");
+    }
+}

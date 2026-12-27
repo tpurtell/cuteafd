@@ -40,6 +40,8 @@ def main() -> int:
     parser.add_argument("--k4-snapshot", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    from cpu_reference import disable_thp
+    disable_thp()
     sys.path.insert(0, str(args.fork))
     import torch
     from safetensors.torch import save_file

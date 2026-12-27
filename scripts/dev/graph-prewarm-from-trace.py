@@ -667,7 +667,7 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     if (ranks not in (1, 2) or len(traces) != ranks or spark_ranks is None
             or onboard_layers is None or min(spark_ranks, onboard_layers) < 0):
         raise ValueError("GLM-5.4 needs --ranks 1 or 2, one trace per rank, --spark-ranks and --onboard-layers")
-    devices, hits = {}, {}
+    devices, hits, captures = {}, {}, {}
     for trace in traces:
         cache = trace["cache"]
         device = cache["device"]
@@ -688,6 +688,13 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
             replays = glm_request_replays(graph)
             if columns and replays > 0:
                 hits[geometry] = hits.get(geometry, 0) + replays
+            # A single decode can allocate a page without ever replaying
+            # the key. Count captures only for request-only histories so a
+            # cold startup key (Other) cannot justify another stride.
+            cycles = graph["cycles"]
+            requests = cycles["decode"] + cycles["verify"]
+            if columns and requests == graph["count"] and requests > 0 and graph["captures"] > 0:
+                captures[geometry] = captures.get(geometry, 0) + graph["captures"]
         if not any(columns for _, columns in shares):
             raise ValueError("missing GLM-5.4 table readers")
         devices[device] = cache, shares
@@ -695,7 +702,10 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
         raise ValueError("no GLM-5.4 table reader request replays")
     entries = [dict(rows=r, columns=c, replay_hits=hits[r, c])
                for r, c in sorted(hits, key=lambda key: (-hits[key], key))]
-    selected = set(hits) | {(rows, 0) for rows, _ in hits}
+    entries.extend(dict(rows=r, columns=c, replay_hits=0, unreplayed_captures=captures[r, c])
+                   for r, c in sorted(captures.keys() - hits.keys()))
+    selected = hits.keys() | captures.keys()
+    selected |= {(rows, 0) for rows, _ in selected}
     arenas = []
     for device, (cache, shares) in sorted(devices.items()):
         # Key histories can expire. Use cumulative site counters for churn,

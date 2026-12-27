@@ -169,7 +169,7 @@ def fake_resolved_settings(args, family, sparks):
             result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
         if value("--swa-kv-cache", "i8") != "i8":
             result["swa_kv_cache"] = {"value": value("--swa-kv-cache"), "provenance": "explicit"}
-    if family == "hy4" and value("--mla-kv-cache", "fp8") != "fp8":
+    if family in ("hy4", "ling33") and value("--mla-kv-cache", "fp8") != "fp8":
         result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
     if family in ("glm5", "glm54", "mistral_large4"):
         if value("--mla-kv-cache", "fp8") != "fp8":
@@ -297,6 +297,10 @@ DOCKER_STARTED_CONTAINER = """
 if [[ $1 == run && $2 == -d && $3 == --cidfile ]]; then
     printf %s abcdef012345 > "$4" || exit 1
     echo abcdef012345
+    exit 0
+fi
+if [[ $1 == exec && $2 == abcdef012345 && $3 == ss ]]; then
+    echo 'LISTEN 0 128 0.0.0.0:8000 0.0.0.0:* users:(("cuteafd",pid=7,fd=8))'
     exit 0
 fi
 if [[ $1 == inspect && $* == *State.Status* ]]; then

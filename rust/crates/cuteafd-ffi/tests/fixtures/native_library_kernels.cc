@@ -108,6 +108,31 @@ extern "C" int32_t cuteafd_ml4_dspark_markov_norms(const void* source, void* out
   return markov_norms(source, output, rows, cols, true);
 }
 
+// The block drafter's draft pass (Mistral Large 4) only has to run here, for the tests that pin what it launches:
+// these three check their operands and compute nothing.
+extern "C" int32_t cuteafd_glmf_dspark_add_rmsnorm(const void* residual, const void* delta, const void* w,
+                                                 void* residual_out, void* normalized, int32_t rows,
+                                                 int32_t width, float eps, void* stream) {
+  (void)eps; (void)stream;
+  return !residual || !delta || !w || !residual_out || !normalized || rows < 1 || width < 1;
+}
+
+extern "C" int32_t cuteafd_cuda_logits_softcap_f32_async(float* logits, size_t rows, size_t vocab, size_t stride,
+                                                       float cap, void* stream) {
+  (void)stream;
+  return !logits || rows < 1 || vocab < 1 || stride < vocab || !(cap > 0.0f);
+}
+
+extern "C" int32_t cuteafd_ml4_dspark_markov(const void* logits, const void* hidden, const void* embedding,
+                                           const void* joint_w, const void* joint_b, const void* output,
+                                           const void* norms, const void* anchors, void* drafts, void* workspace,
+                                           int32_t sequences, int32_t block, int32_t vocab, int32_t rank,
+                                           int32_t hidden_width, void* stream) {
+  (void)stream;
+  return !logits || !hidden || !embedding || !joint_w || !joint_b || !output || !norms || !anchors || !drafts ||
+      !workspace || sequences < 1 || block < 1 || vocab < 1 || rank < 1 || hidden_width < 1;
+}
+
 extern "C" int32_t cuteafd_fp8_load_quant(const void* jobs, int32_t count, void* stream) {
   (void)stream;
   if (count < 0) return 1;

@@ -193,11 +193,14 @@ impl Launch {
     }
 
     /// Host bytes of the lanes that load any card from a mounted package, with every expert layer on the cards.
+    /// Includes the sequential `Bf16Rows` host decode peak for `embed_tokens`, input-rotated `lm_head`, or decoded `kv_a`.
     pub fn card_staging_bytes(&self) -> Result<u64> {
         let order = self.order();
         self.dense.cards.iter().enumerate().try_fold(0, |most, (rank, card)| {
             let staged = self.bank.card_layers(&self.view, rank, &order)?;
-            Ok(most.max(resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes))
+            Ok(most
+                .max(resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes)
+                .max(card.decoded_host_bytes as u64))
         })
     }
 

@@ -3028,10 +3028,11 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         family_image_cap.or(initial_image_cap).map(|cap| cap as usize),
         family_fetch.or(initial_fetch).unwrap_or(cuteafd_api::openai::media::ImageUrlFetch::Public))?;
     let memory = family_budget.or(initial_budget);
-    let policy = memory.policy();
+    let mut policy = memory.policy();
     policy.validate()?;
     if let Commands::Plan(args) = &mut command {
         args.memory = memory;
+        policy.unsampled_cards = args.card_memory_sample.is_none();
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
             | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)

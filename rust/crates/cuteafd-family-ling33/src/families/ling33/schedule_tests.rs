@@ -11,6 +11,7 @@ use crate::shared::{
     token_io::SelectPlacement,
 };
 use cuteafd_api::openai::{InferenceChunk, NativeFailure, PrefixCacheSource};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_engine::media::MediaAdmission;
 use crate::shared::qwen::Encoder;
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
@@ -213,7 +214,7 @@ fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
 fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
-    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST, points: None }, entries, client)
+    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 }, entries, client)
 }
 
 /// What the plan of a launch has: the cards, the marks on each, and the main memory for snapshots.
@@ -223,6 +224,7 @@ struct Planned {
     host: u64,
     /// `--prefix-point-boundaries`, if the launch has it.
     points: Option<PointBoundaries>,
+    kv: MlaKvLayout,
 }
 
 fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
@@ -232,12 +234,12 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
 fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl FnOnce(&Client<'_>) + Send)
     -> Result<(Trace, (usize, usize))> {
     let mut counts = (0, 0);
-    let Planned { gpus, marks, host, points } = planned;
+    let Planned { gpus, marks, host, points, kv } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
     let watched = move |cfg: &Ling33Config| Watched { text: RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
-    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[] }, watched, |rig: Rig<'_, Watched>| {
+    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[], kv }, watched, |rig: Rig<'_, Watched>| {
         let rig = rig.with_host(host).with_selector()?;
         let (backend, sizes) = (&rig.backend, rig.backend.sizes());
         let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);
@@ -339,6 +341,32 @@ fn requests_go_on_from_the_snapshots_that_the_loop_takes() -> Result<()> {
     Ok(())
 }
 
+/// The same with BMS records, on one GPU and on two: a turn goes on inside an open page, the prompt comes back whole, and two
+/// requests share steps while their pages fill up.
+#[test]
+fn requests_go_on_inside_open_pages_of_bms_records() -> Result<()> {
+    let first = text(300, 0);
+    for (gpus, kv) in [(1, MlaKvLayout::I4m), (2, MlaKvLayout::I4mRopeI8)] {
+        let calls = serve_on(Planned { gpus, marks: MARKS, host: HOST, points: None, kv }, 8, |client| {
+            let cold = client.ask(&first, 30);
+            assert_eq!((cold.prompt, cold.hit, cold.tokens), (300, 0, 30));
+            let turn = client.ask(&format!("{first}{}{}", cold.text, text(100, 1)), 8);
+            assert_eq!((turn.prompt, turn.hit, turn.tokens), (430, 329, 8));
+            let again = client.ask(&first, 8);
+            assert_eq!((again.prompt, again.hit, again.tokens), (300, 300, 8));
+            let (warm, new) = (client.send(&format!("{first}{}", text(150, 2)), 80), client.send(&text(200, 3), 80));
+            let (warm, new) = (warm.reply(), new.reply());
+            assert_eq!((warm.prompt, warm.hit, warm.tokens, new.prompt, new.hit, new.tokens), (450, 300, 80, 200, 0, 80));
+            let cache = client.rest(5, 0);
+            assert_eq!(numbers(&cache, ["hits", "restore_failures", "capture_skips"]), [3, 0, 0], "{cache}");
+        })?;
+        // The call behind a snapshot begins inside a page, and its first unit ends with it.
+        assert_eq!(calls, [[vec![(0, 256), (256, 44)], steps(300, 30)].concat(), [vec![(329, 101)], steps(430, 8)].concat(), steps(300, 8),
+            [vec![(300, 150)], steps(450, 80)].concat(), [vec![(0, 200)], steps(200, 80)].concat()], "{kv} on {gpus} GPUs");
+    }
+    Ok(())
+}
+
 /// With one snapshot of each kind on the card, a second prompt takes the place of the first one's. The first one is still
 /// in main memory, and the client that repeats it gets all of it back from there.
 #[test]
@@ -369,7 +397,7 @@ fn a_snapshot_that_the_card_gave_up_comes_back_from_main_memory() -> Result<()> 
 fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
     for gpus in [1, 2] {
         let prompt = text(300, 7);
-        let calls = serve_on(Planned { gpus, marks: 0, host: 0, points: None }, 0, |client| {
+        let calls = serve_on(Planned { gpus, marks: 0, host: 0, points: None, kv: MlaKvLayout::Fp8 }, 0, |client| {
             for _ in 0..2 {
                 let reply = client.ask(&prompt, 4);
                 assert_eq!((reply.prompt, reply.hit, reply.source, reply.tokens), (300, 0, "miss", 4), "{gpus} GPUs");
@@ -493,7 +521,7 @@ fn stills_restore_before_and_after_the_grid() -> Result<()> {
     let prefix = text(300, 1);
     let prompt = format!("{prefix}[:]{}", text(80, 2));
     let n = prompt.len() + first.tokens - 1;
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         let cold = c.picture(&prompt, &first).reply();
         assert_eq!((cold.hit, cold.prompt), (0, n));
@@ -519,7 +547,7 @@ fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
     let [image, _] = pictures()?;
     let plain = text(300, 5);
     let off = serve(8, |c| { assert_eq!(c.ask(&plain, 4).text, "AAAA"); })?;
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (on, counts) = serve_media(plan, 8, tower(usize::MAX), |c| {
         let pending = c.picture("[:]what", &image);
         // The same loop can serve the text to completion while the encoder is still pending.
@@ -535,7 +563,7 @@ fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
 fn a_still_crosses_a_prefill_unit_cold_and_after_a_text_restore() -> Result<()> {
     let [image, _] = ramps(640, 512)?;
     assert_eq!(image.tokens, 320);
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         let prompt = |prefix: &str| format!("{prefix}[:]{}", text(36, 2));
         let cold = c.picture(&prompt(&text(128, 1)), &image).reply();
@@ -557,7 +585,7 @@ fn a_turn_continues_after_a_still_only_if_the_image_matches() -> Result<()> {
     let [first, other] = pictures()?;
     let prompt = format!("{}[:]{}", text(300, 1), text(80, 2));
     let turn = format!("{prompt}{}", text(150, 4));
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         assert_eq!(c.picture(&prompt, &first).reply().prompt, 388);
         let same = c.picture(&turn, &first).reply();
@@ -636,7 +664,7 @@ fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
 /// kind: two in flight with main memory, and without it one for every snapshot and two more.
 fn shared(host: u64, points: Option<PointBoundaries>) -> Planned {
     let marks = cuteafd_core::prefix::mark_slots_with_host(4, 8, 1, u64::MAX, host > 0) as usize;
-    Planned { gpus: 2, marks, host, points }
+    Planned { gpus: 2, marks, host, points, kv: MlaKvLayout::Fp8 }
 }
 
 /// The prefill calls of `rows` rows from row `from` on, in units, and what is left in a last call.
@@ -827,7 +855,7 @@ fn a_client_that_leaves_inside_an_image_leaves_no_snapshot() -> Result<()> {
     assert_eq!(image.tokens, 320);
     // The opening marker is row 128, the image is rows 129 to 448, and the units end at rows 256 and 512.
     let (inside, behind, rows) = (format!("{}[:]{}", text(128, 1), text(300, 2)), format!("{}[:]{}", text(128, 5), text(300, 6)), 128 + 2 + 320 + 300);
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, _) = serve_media(plan, 8, tower(0), |client| {
         let leave = |prompt: &str, at: usize| {
             let (mut request, events) = native_request(prompt, 4);

@@ -659,6 +659,7 @@ fn build_still_encoder(
                 shortfall: 0,
             }],
             media_cache: media_cache_bytes,
+            load_host: 0,
         }));
     }
     Ok(Some(StillEncoder::new(

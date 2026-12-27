@@ -28,7 +28,7 @@ use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 /// The tower's side of a request.
@@ -179,6 +179,13 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
+    /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
+    /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
+    pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
+        self.first_step().context("GLM-5.4's first step")?;
+        self.engine.record_graphs(reserves, placement)
+    }
+
     /// Runs `steps` without graphs.
     pub(super) fn eagerly<T>(&self, steps: impl FnOnce() -> Result<T>) -> Result<T> {
         let Some(graphs) = &self.engine.graphs else { return steps() };
@@ -197,6 +204,9 @@ impl<'a, M> Backend<'a, M> {
     #[cfg(test)]
     pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }
 
+    #[cfg(test)]
+    pub(super) fn host(&self) -> std::cell::RefMut<'_, Host<'a>> { self.host.borrow_mut() }
+
     /// A buffer of GPU `gpu`, once every step that is queued there has run.
     pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
         Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
@@ -206,9 +216,10 @@ impl<'a, M> Backend<'a, M> {
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
         let mut host = self.host.borrow_mut();
-        let Host { spark, .. } = &mut *host;
         // A stream may wait for a reply that never comes; this releases it.
-        let mut spark = spark.take();
+        let mut spark = host.spark.take();
+        #[cfg(test)]
+        let test_exchange = host.test_exchange.take();
         let experts = host.pair().map(|pair| &pair.routes as &dyn TerminalOwner);
         // A drafter on GPU 1 and the stream of GPU 0 wait for each other, too.
         let drafter = host.drafter.as_ref().map(|drafter| &drafter.common as &dyn TerminalOwner);
@@ -216,10 +227,19 @@ impl<'a, M> Backend<'a, M> {
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
-        if let Some(spark) = &mut spark {
-            let _ = spark.terminal_drain_copies();
-            let _ = spark.terminal_release();
-        }
+        // Deregister all Spark RDMA MRs (including prefill RequestPlanes over `gpu.waves`)
+        // before `spark` drops and before `engine` can free `gpu.waves`.
+        let released = spark.as_mut().map_or(Ok(()), |spark| {
+            self.engine.lead().stream.device.run(|| {
+                spark.terminal_drain_copies()?;
+                spark.terminal_release()
+            })
+        });
+        if released.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
+        crate::shared::decode_graph::fatal_drain(released, "GLM-5.4");
+        drop(spark);
+        #[cfg(test)]
+        drop(test_exchange);
     }
 
     /// An error if anything that a step waits for has stopped. The scheduler asks before every round, and every step before it

@@ -449,14 +449,7 @@ fn glm_flash_vision_shape(stem: &str) -> Option<Vec<usize>> {
 pub fn glm_flash_vision_headers(checkpoint: &Checkpoint)
     -> Result<std::collections::BTreeMap<&str, (&str, &cuteafd_loader_io::SafetensorsTensorMetadata)>, String> {
     if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
-        return manifest.records.iter().filter(|(name, _)| name.starts_with("model.visual."))
-            .map(|(name, record)| {
-                if record.kind != cuteafd_loader_io::formats::fitq2::Kind::Exact {
-                    return Err(format!("{name} needs an exact BF16 tower tensor"));
-                }
-                let data = record.parts.get("data").ok_or_else(|| format!("{name} missing exact data"))?;
-                Ok((name.as_str(), (record.shard.as_str(), data)))
-            }).collect();
+        return manifest.exact_tensors("model.visual.").map_err(|error| error.to_string());
     }
     Ok(checkpoint.tensors.iter().filter(|t| t.meta.name.starts_with("model.visual."))
         .map(|t| (t.meta.name.as_str(), (t.shard.as_str(), &t.meta))).collect())

@@ -30,8 +30,10 @@ impl DflashDrafter<'_> {
             inventory.receipts.extend(scratch.receipts);
         }
         inventory.host("mask_row", &self.mask_row)?;
+        for (name, owner) in self.steps.iter().flat_map(|steps| steps.owners()) { owner.inventory(&mut inventory, &name)?; }
         match &self.head_ops {
             DraftHeadOps::Peer => {}
+            DraftHeadOps::Steps => {}
             DraftHeadOps::Selector { projection, predecessor, successor } => {
                 projection.allocation_receipts(&mut inventory, "head.projection")?;
                 predecessor.inventory(&mut inventory, "head.predecessor")?;

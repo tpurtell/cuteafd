@@ -46,7 +46,7 @@ use cuteafd_loader_placement::{
     },
     plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode},
 };
-use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
+use cuteafd_loader_plan::plan::{encoder::EncoderKind, fitq_bank::package_root_beside};
 use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
@@ -777,6 +777,30 @@ pub fn sample_fitq2_rtx_live_memory(
     Ok(samples)
 }
 
+/// This start runs the vision tower on one of its RTX cards.
+pub(super) fn check_tower_home(args: &EngineArgs) -> Result<()> {
+    let rtx = 1 + usize::from(args.split_device.is_some());
+    let on = match args.serving_encoder.as_ref().map(|encoder| &encoder.kind) {
+        None | Some(EncoderKind::Off) => false,
+        Some(EncoderKind::Rtx { gpu }) if *gpu < rtx => true,
+        Some(kind) => anyhow::bail!("Qwen4 MoE native FITQ 2.0 cannot run its vision tower on {kind:?} with {rtx} RTX"),
+    };
+    ensure!(args.planner_media_weights.is_none() && (on || args.planner_media_cache_bytes == 0),
+        "Qwen4 MoE media weights/cache require a planned serving_encoder");
+    Ok(())
+}
+
+/// Host memory the tower's own push takes: nothing without a tower on a card or for a mounted snapshot.
+fn tower_push_bytes(args: &EngineArgs, cfg: &Qwen4Config) -> Result<u64> {
+    use crate::shared::experts::rtx::push::{alone_host_bytes, PushPolicy};
+    let Some(EncoderKind::Rtx { gpu }) = args.serving_encoder.as_ref().map(|encoder| &encoder.kind) else { return Ok(0) };
+    if PushPolicy::for_snapshot(&args.snapshot)? == PushPolicy::Mount { return Ok(0); }
+    let home = cuteafd_loader_plan::plan::MediaMode::Rtx(Some(*gpu));
+    let (spec, _) = super::media::validated_tower_spec(&args.snapshot, cfg.architecture, home)?
+        .context("the planned vision tower is not in the package")?;
+    alone_host_bytes(1 + usize::from(args.split_device.is_some()), spec.push_host_staging()?)
+}
+
 /// Solve and enforce Qwen4 MoE native FITQ 2.0 live per-rank memory admission from
 /// post-program-load RTX `(free_bytes, total_bytes)` samples (and optional live Spark
 /// samples), strictly BEFORE any weight upload or KV allocation.
@@ -894,6 +918,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
             spark: spark_samples,
         },
         draft,
+        args.serving_encoder.as_ref(),
     )?;
     if !fits {
         let mut reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
@@ -1069,12 +1094,7 @@ fn assess_fitq2_host(
         args.draft.is_some() == external_dflash.is_some(),
         "Qwen4 MoE native FITQ 2.0 host admission requires matching external DFlash2 draft"
     );
-    ensure!(
-        args.serving_encoder.is_none()
-            && args.planner_media_weights.is_none()
-            && args.planner_media_cache_bytes == 0,
-        "Qwen4 MoE native FITQ 2.0 does not enable bundled vision serving"
-    );
+    check_tower_home(args)?;
     ensure!(
         args.token_io.embed_placement == EmbedPlacement::Gpu,
         "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
@@ -1116,7 +1136,7 @@ fn assess_fitq2_host(
         _ => (Some(0), 0, args.slots.max(1) as u64),
     };
 
-    let host = build_fitq2_qwen_host(
+    let mut host = build_fitq2_qwen_host(
         cfg,
         topology,
         memory,
@@ -1128,12 +1148,15 @@ fn assess_fitq2_host(
         concurrency,
         native_mtp.is_some(),
     )?;
+    host.loaded_media_cache = args.planner_media_cache_bytes;
 
     let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);
     let mut host_budget = host.budget("qwen4_moe")?;
+    // The prefix cache's headroom also holds the media cache, which is an owner of its own here (`loaded_media_cache`).
     let host_floor = args.planner_host_prefix.as_ref().map_or(
         reserve::DEFAULT_HOST_FLOOR,
-        |(prefix, _)| prefix.host_cache_headroom_bytes.max(reserve::DEFAULT_HOST_FLOOR),
+        |(prefix, _)| prefix.host_cache_headroom_bytes.saturating_sub(args.planner_media_cache_bytes)
+            .max(reserve::DEFAULT_HOST_FLOOR),
     );
     host_budget.headroom = reserve::host(memory.total, host_floor);
     let budget_available_bytes = host_budget.available().with_context(|| {
@@ -1186,12 +1209,12 @@ fn assess_fitq2_host(
 
     // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
     // before target KV / warmup / ready).
-    // Mounted uploads are serial. Both push ranks receive concurrently.
+    // Mounted uploads are serial. Both push ranks receive concurrently. The tower's push ends before either.
     let load_staging_peak_bytes = match push {
         Some(group) => group.staging_bytes()?,
         None => live_fitq2.staging.rtx_accounting.iter()
             .map(|a| a.peak_transient_staging_bytes).max().unwrap_or(0),
-    };
+    }.max(tower_push_bytes(args, cfg)?);
     if load_staging_peak_bytes > 0 {
         facts.allocations.push(Allocation::buffer(
             "qwen.host.fitq2.load_staging",
@@ -2985,6 +3008,89 @@ pub(super) mod tests {
             err.contains("FitqF32") && !err.contains("program-bank checks passed"),
             "expected pre-C5/C6 routed bank refusal, got: {err}"
         );
+        Ok(())
+    }
+
+    /// The start prices the tower from the package's headers and charges it on its card and its embeddings on the host.
+    #[test]
+    fn fitq2_start_admits_the_tower_and_its_embedding_cache() -> Result<()> {
+        use cuteafd_loader_plan::plan::{encoder::EncoderPlacement, MediaMode};
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder::{
+            qwen_vision_scratch_bytes, qwen_vision_weight_bytes, QWEN4_MOE_VISION_OUTPUT_WIDTH};
+        let (dir, bank) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) })?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let cfg = Qwen4Config::read(dir.path())?;
+        let (spec, _) = super::super::media::validated_tower_spec(dir.path(), cfg.architecture, MediaMode::Rtx(Some(0)))?
+            .context("the package has a tower")?;
+        let weights = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        assert_eq!(spec.native.weight_bytes, weights);
+
+        let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1", "--max-context-tokens", "32768",
+            "--pool-tokens", "0"])?;
+        let live = prepare_fitq2_execution_gate(&args, &cfg, CheckpointView::select(dir.path(), CoreView::Original)?,
+            MountMode::DirectMount, &[188, 188])?;
+        let table = Qwen4Fitq2MemoryTable::build(&live.catalog, &live.topology, None, args.fitq_prefill, Some(&args.manifest),
+            live.spark_reply)?;
+        let total = 96u64 << 30;
+        let host = HostMemory { total: 256 << 30, available: 200 << 30 };
+        let checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
+        let admit = |args: &EngineArgs| -> Result<_> {
+            let sample = Fitq2LiveRtxSample::with_startup_measurements(total - (1 << 30), total, 0, 512 << 20);
+            let memory = admit_fitq2_live_memory_with_host_memory(args, &live, &table, &[sample; 2], None, host, None)?;
+            let host = admit_fitq2_host_memory_with_sample(args, &cfg, &checkpoint, &live, 131_072, 65_536, host, None)?;
+            Ok((memory, host))
+        };
+        let (text, text_host) = admit(&args)?;
+        let tower = |kind| Some(EncoderPlacement { kind, weights, scratch: qwen_vision_scratch_bytes(
+            u64::from(spec.native.max_tokens), QWEN4_MOE_VISION_OUTPUT_WIDTH), replicas: vec![], reason: "test".into(), shortfall: 0 });
+        args.planner_media_cache_bytes = 8 << 30;
+        assert!(admit(&args).err().context("a cache without a tower")?.to_string().contains("require a planned serving_encoder"));
+        let mut pools = Vec::new();
+        for home in 0..2 {
+            args.serving_encoder = tower(EncoderKind::Rtx { gpu: home });
+            let (memory, host) = admit(&args)?;
+            pools.push(memory.pool_tokens);
+            for (rank, card) in memory.devices.iter().enumerate() {
+                let charged = card.items.iter().filter(|item| item.format == "vision").map(|item| item.bytes).sum::<u64>();
+                let expected = args.serving_encoder.as_ref().unwrap().admitted_bytes() + (66 << 20);
+                assert_eq!(charged, if rank == home { expected } else { 0 }, "tower on {home}, card {rank}");
+                assert!(card.free_bytes() >= 0);
+            }
+            assert_eq!(host.host.loaded_media_cache, 8 << 30);
+            assert!(host.peak_required_bytes > text_host.peak_required_bytes);
+        }
+        // The server's own prefix settings, whose headroom holds the embedding cache too. It counts once.
+        let sample = |available| HostMemory { total: host.total, available };
+        let (prefix, cache) = make_prefix_args(&["--host-cache-bytes", "2GiB"])?.media_headroom(Some(8 << 30),
+            crate::shared::prefix::budget::HostMemory { total: host.total, available: host.available })?;
+        assert_eq!(cache as u64, args.planner_media_cache_bytes);
+        let mut serving = args.clone();
+        serving.planner_host_prefix = Some((prefix, 4));
+        let admit_host = |available| admit_fitq2_host_memory_with_sample(&serving, &cfg, &checkpoint, &live, 131_072, 65_536,
+            sample(available), None);
+        let exact = host.reserve() + admit_host(host.available)?.peak_required_bytes;
+        admit_host(exact)?;
+        assert!(admit_host(exact - 1).is_err());
+
+        // A SparkNest package pushes its tower before the weights load: a ring on each card and what the tower converts.
+        let converted = spec.push_host_staging()?.bytes()?;
+        let push = (2 * crate::shared::experts::rtx::push::ring_bytes()? + converted) as u64;
+        assert!(converted > 0 && text_host.load_staging_peak_bytes < push);
+        let mounted = admit(&args)?.1;
+        assert_eq!(mounted.load_staging_peak_bytes, text_host.load_staging_peak_bytes);
+        crate::shared::placement::fitq2_fixture::mark_namespace(dir.path())?;
+        assert_eq!(admit(&args)?.1.load_staging_peak_bytes, push);
+        args.serving_encoder = None;
+        args.planner_media_cache_bytes = 0;
+        assert_eq!(admit(&args)?.1.load_staging_peak_bytes, text_host.load_staging_peak_bytes);
+        // Card 0 limits the pool of this pair, and card 1 has room for the tower.
+        assert!(pools[0] < text.pool_tokens && pools[1] == text.pool_tokens, "{pools:?} against {}", text.pool_tokens);
+        for kind in [EncoderKind::Rtx { gpu: 2 }, EncoderKind::Spark { rank: 0 }] {
+            args.serving_encoder = tower(kind);
+            assert!(check_tower_home(&args).unwrap_err().to_string().contains("cannot run its vision tower"));
+        }
         Ok(())
     }
 
