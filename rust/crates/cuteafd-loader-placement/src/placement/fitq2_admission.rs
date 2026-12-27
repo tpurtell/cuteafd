@@ -1,5 +1,11 @@
 //! Physical budgets for FITQ 2.0 launches with SM120 coordinators and optional Spark workers.
+use crate::{
+    formats::fitq2::{rank_arena_layout, resident_accounting, DenseProjectionStaging, ResidentAccounting, RoutedLayerStaging},
+    serving_capacity::WeightArenaLayout,
+};
+use anyhow::{Context, Result};
 use super::{
+    SparkWorkingSet,
     inventory::loaded_code_allowance,
     planner::{serving::spark_location, Baseline, Budget, Location, Phase, Refusal},
     reserve, ArchContext, ProgramSet,
@@ -78,4 +84,57 @@ pub fn budgets_and_code(family: &str, display: &str, cards_by_gpu: &Cards, spark
 pub fn lacks_memory(refusal: &Refusal) -> bool {
     matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
         | Refusal::ResidentWeightLimit { .. })
+}
+
+/// What one Spark allocates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SparkCharge {
+    pub experts: u64,
+    pub owners: u64,
+    pub runtime: u64,
+}
+
+fn sorted(layers: &[usize]) -> Vec<usize> {
+    let mut layers = layers.to_vec();
+    layers.sort_unstable();
+    layers
+}
+
+/// An arena holds its layers in rising order, whichever went first.
+pub fn rising(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
+    let mut staged = staged.iter().collect::<Vec<_>>();
+    staged.sort_by_key(|(layer, _)| *layer);
+    staged.into_iter().map(|(_, plan)| plan).collect()
+}
+
+/// The first held layers live on the cards. Each device packs its layers in model order.
+pub fn working_set(order: &[usize], held: usize, sparks: usize) -> SparkWorkingSet {
+    SparkWorkingSet { rtx_layers: sorted(&order[..held]), spark_layers: sorted(&order[held..]),
+        spark_ranks: sparks, prefill_lanes: 1 }
+}
+
+/// One physical layout for each nonempty prefix in onboarding order.
+pub fn card_arenas(gpu: usize, staged: &[(usize, RoutedLayerStaging)]) -> Result<Vec<WeightArenaLayout>> {
+    (1..=staged.len()).map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held]))).collect()
+}
+
+/// Average bits per routed weight in the three projections, excluding signs and scales.
+pub fn expert_bits(staged: &[(usize, RoutedLayerStaging)], cards: usize, experts: usize,
+    hidden: usize, intermediate: usize) -> Result<f64> {
+    let tiles = resident_accounting(&[], &[], &rising(staged))?.routed_matrix_bytes.tiles * cards as u64;
+    Ok((tiles * 8) as f64 / (staged.len() * experts * 3 * hidden * intermediate) as f64)
+}
+
+/// Use the packed arena's actual payload and padding, including the unencoded dense weights.
+pub fn card_accounting(arena: &WeightArenaLayout, dense: &[DenseProjectionStaging],
+    staged: &[(usize, RoutedLayerStaging)], undersized: &'static str) -> Result<ResidentAccounting> {
+    let mut accounting = resident_accounting(&[], dense, &rising(staged))?;
+    let plain = (arena.payload_bytes() as u64).checked_sub(accounting.dense_matrix_bytes.total()?)
+        .context(undersized)?;
+    let padding = arena.padding_bytes() as u64;
+    accounting.total_resident_bytes += plain + padding - accounting.dense_arena_alignment_bytes;
+    accounting.exact_bytes = plain;
+    accounting.dense_arena_alignment_bytes = padding;
+    accounting.validate()?;
+    Ok(accounting)
 }
