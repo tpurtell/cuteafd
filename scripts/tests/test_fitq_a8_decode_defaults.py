@@ -397,13 +397,41 @@ def test_ling33_tp_and_whole_mla_dense_ladder(monkeypatch):
         assert all("a8_decode_program" in row for row in projections.values())
         assert {(4096, 8192, 1), (4096, 4096, 1), (4096, 4096, 2), (1536, 12288, 1), (4096, 1536, 1)} <= projections.keys()
         assert {tuple(stack["output_widths"]) for stack in header["a8_decode_stacks"] if stack["codebook"] == code} == {
-            (10240,) * 2, (5120,) * 2, (1280,) * 2, (640,) * 2}
+            (8192,) * 2, (4096,) * 2, (10240,) * 2, (5120,) * 2, (1280,) * 2, (640,) * 2}
     assert all(params["max_rows"] == 64 for _, _, op, params, _ in work if "a8_decode" in op)
     names = {suffix for _, suffix, *_ in work}
     assert len(names) == len(work)
     for row in rows:
         if "a8_decode_program" in row:
             assert {row["a8_decode_program"] + "_live", row["a8_decode_input"] + "_live"} <= names
+    for stack in header["a8_decode_stacks"]:
+        assert {stack[key] + "_live" for key in ("input_program", "core_program", "output_program")} <= names
+
+
+@pytest.mark.parametrize("families", [("glmf", "ling33"), ("ling33", "glmf")])
+def test_shared_kda_pair_has_one_record_and_the_owners_live_twins(monkeypatch, families):
+    dense = _load_module("shared_kda_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    for name in ("trellis_linear", "trellis_transform"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    header = {"row_policies": dense.row_policies(families)}
+    work = []
+    dense.add_fitq_extra_codes(work, header, families, ("fq2p5",))
+    dense.add_fitq_a8_decode(work, header, families, live_families=("ling33",))
+    programs = {name: params for _, name, _, params, _ in work}
+    assert len(programs) == len(work)
+    stacks = header["a8_decode_stacks"]
+    # The engine rejects duplicate keys, including duplicates under different names.
+    assert len({(s["input_features"], tuple(s["output_widths"]), s["bits"], s["codebook"]) for s in stacks}) == len(stacks)
+    for width in (8192, 4096):
+        pairs = [s for s in stacks if s["output_widths"] == [width, width]]
+        assert {s["codebook"] for s in pairs} == {"fitq_q4k6", "fitq_plain8", "fitq_q3k2p5"}
+        for pair in pairs:
+            assert pair["core_program"].startswith(f"trellis_{families[0]}_kda_qk_stack")
+            assert programs[pair["core_program"]]["counter_owner"] is False
+            assert programs[pair["input_program"]]["output_features"] == pair["input_owner"]
+            for key in ("input_program", "core_program", "output_program"):
+                name = pair[key]
+                assert programs[name + "_live"] == {**programs[name], "live_rows": True}
 
 
 def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_build(tmp_path, monkeypatch):
@@ -418,7 +446,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
     assert needs == dense.fitq_a8_decode_needs(), "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 8)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (72, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 12)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()
