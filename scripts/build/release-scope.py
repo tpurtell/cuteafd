@@ -567,11 +567,15 @@ def requirements(repo, matrix, scope):
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling33':
-            programs = {'ling33', 'ling332', 'ling3', 'ling32', 'dense_trellis_k6'}
-            slots = fitq_slot_packages(repo, experts)
-            require({p['geometry'] for p in slots.values()} == set(LING33_EXPERTS)
-                    and len(slots) == 2 and len({tuple(p['bits']) for p in slots.values()}) == 1,
-                    'Ling-3.3 requires both activation packages with the same FITQ 2.0 slot class')
+            programs = {'ling33', 'ling332', 'ling3', 'ling32'}
+            if experts == {f'{g}:fp8' for g in packages.LING33_FP8_GEOMETRIES}:
+                programs.add('native_attention')
+            else:
+                programs.add('dense_trellis_k6')
+                slots = fitq_slot_packages(repo, experts)
+                require({p['geometry'] for p in slots.values()} == set(LING33_EXPERTS)
+                        and len(slots) == 2 and len({tuple(p['bits']) for p in slots.values()}) == 1,
+                        'Ling-3.3 requires both activation packages with the same FITQ 2.0 slot class')
         elif family == 'ling3':
             rtx_gpus = values.get('RTX_GPUS', '1')
             require(rtx_gpus in ('1', '2', 'auto') and (count == 0 or count in LING_WORLDS),
@@ -590,8 +594,9 @@ def requirements(repo, matrix, scope):
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
         if family == 'ling33' and count:
-            require(set(spark_experts) == experts and count in FITQ_ENGINE_WORLDS['ling33_unclamped'],
-                    'Ling-3.3 Spark experts require both coordinator packages on 1, 2 or 4 Sparks')
+            require(set(spark_experts) == experts
+                    and ('ling33:fp8' in experts or count in FITQ_ENGINE_WORLDS['ling33_unclamped']),
+                    'Ling-3.3 Spark experts require both coordinator packages at a supported TP degree')
         spark_layouts = {item: [layout.removesuffix('/m1') for layout in scopes_module(repo).exl3_spark_layouts(item, tp)]
                          for item in spark_experts if ':exl3-' in item}
         native_spark_symbols = {}
@@ -1107,6 +1112,9 @@ def check_inventory(root, role, wanted, symbols=None):
                         kit = packager['verify_rtx'](share / 'PROGRAMS.json')
                         check_ling_bank_symbols(share / 'ling3', kit, 'RTX')
                     check_ling_coordinator(manifest, ling_symbols, dual=entry['dual'])
+                if entry['family'] == 'ling33' and 'ling33:fp8' in entry['experts']:
+                    missing = scopes_module(Path(__file__).resolve().parents[2]).ling33_missing_fp8_programs(manifest)
+                    require(not missing, f'PROGRAMS.json lacks Ling-3.3 FP8 programs {missing}')
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')

@@ -121,6 +121,27 @@ def test_glmf_package_witness_is_the_live_mc_checkpoint():
         assert entries[key]['checkpoints'][1] == expected
 
 
+def test_ling33_fp8_entries_cover_tp1_to_tp8_in_whole_blocks():
+    packages = module('ling33_spark_package_coverage', ROOT / 'python/tools/lib/spark_packages.py')
+    native = module('ling33_native_widths', ROOT / 'python/tools/aot/package_fp8_moe_aot.py')
+    entries = [packages.package_entry(geometry, 'fp8') for geometry in packages.LING33_FP8_GEOMETRIES]
+    # Both activations take the same rows of the same checkpoint, so one worker can run both packages.
+    assert [entry['basis'] for entry in entries] == ['lower_bound', 'companion']
+    assert len({json.dumps({k: v for k, v in entry.items() if k not in ('basis', 'provenance_note')}) for entry in entries}) == 1
+    assert entries[0]['checkpoints'] == [{
+        'model': 'inclusionAI/Ling-3.3-flash',
+        'revision': 'dc830a57e4d00d675978946b7a48f33115a6af6c',
+        'routed_expert_bytes': 68 * 512 * 3 * (1280 * 4096 + 10 * 32 * 4),
+    }]
+    # minimum is provenance (no layer on a card): the main layout has 4 Sparks, and worlds decides what is built.
+    assert entries[0]['minimum'] == entries[0]['checkpoints'][0]['routed_expert_bytes'] // (100 << 30) == 5
+    for geometry in packages.LING33_FP8_GEOMETRIES:
+        assert packages.geometry_worlds(geometry) == list(range(1, 9))
+        for world, widths in {4: [384, 384, 256, 256], 5: [256] * 5, 8: [256, 256] + [128] * 6}.items():
+            assert sorted(native.exact_widths(1280, world), reverse=True) == widths
+            assert packages.width_keys(1280, 128, world) == {(False, width) for width in widths}
+
+
 def test_hy4f_exl3_spark_range_and_profiles_cover_tp1_to_tp6():
     packages = module('hy4f_spark_package_coverage', ROOT / 'python/tools/lib/spark_packages.py')
     assert pack.GEOMETRIES['hy4f'] == (1536, 1536, 512, 16)

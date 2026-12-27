@@ -995,7 +995,11 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
         module["add_fitq_a8_decode"]([], manifest, families)
         matrices = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"])
                     for p in manifest["row_policies"] if "a8_decode_program" in p}
-        return matrices, {stack["core_program"] for stack in manifest["a8_decode_stacks"]}
+        # GLM Flash and Ling share the KDA pair. The runtime looks up stacks by geometry and code.
+        stacks = {(s["input_features"], tuple(s["output_widths"]), s["bits"], s["codebook"])
+                  for s in manifest["a8_decode_stacks"]}
+        assert len(stacks) == len(manifest["a8_decode_stacks"])
+        return matrices, stacks
 
     # The order of `CUTEAFD_DENSE_TRELLIS_FAMILIES`, and the reverse.
     order = ("glm54", "glmf", "hy4f", "ling33", "qwen4moe", "nemochonk", "glimmer")
@@ -1007,6 +1011,7 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
             assert own and own <= matrices, (family, sorted(own - matrices))
             assert own_stacks <= stacks, (family, sorted(own_stacks - stacks))
         assert matrices == set().union(*(own for own, _ in alone.values()))
+        assert stacks == set().union(*(own for _, own in alone.values()))
 
 
 def test_a_later_family_changes_no_int8_decode_program_of_the_earlier_ones(monkeypatch):

@@ -26,6 +26,11 @@ def a8_decode_families(args):
     return tuple(_option(args, "--fitq-a8-decode-families").split(","))
 
 
+def fitq_dense_codes(args):
+    """The FITQ codes besides fq6 and plain8 that this catalog has dense core programs of."""
+    return tuple(_option(args, "--fitq-dense-codes").split(",")) if "--fitq-dense-codes" in args else ()
+
+
 def _generic(trees, scope, manifest, dense):
     command = recipes.invocation(trees, scope)
     args = command["args"]

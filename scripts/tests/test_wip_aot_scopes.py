@@ -1742,7 +1742,7 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
 
-def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path) -> None:
+def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_ling33_manifest", SCRIPT)
     base_names = [
         "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
@@ -1790,6 +1790,42 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     path.write_text(json.dumps(manifest), encoding="utf-8")
     wip.check_programs("ling33", path)
 
+    # A build whose scope has the official FP8 checkpoint seals only with each of its dense programs, and the
+    # release check wants the same ones. A build with FITQ alone needs none of them.
+    release = _load_module("ling33_fp8_inventory", ROOT / "scripts/build/release-scope.py")
+    monkeypatch.setattr(release, "check_package", lambda *_, **__: None)  # the expert packages have their own check
+    names = [f"native_attention_n{n}_k{k}_{stage}" for n, k, out in (
+        (1536, 4096, ""), (576, 4096, ""), (12288, 1536, ""), (4096, 8192, ""), (8192, 4096, ""), (10240, 4096, ""),
+        (4096, 10240, ""), (1280, 4096, ""), (4096, 1280, ""), (4096, 4096, ""), (4096, 4096, "_f32"),
+        (5120, 4096, ""), (4096, 5120, "_f32"), (640, 4096, ""), (4096, 640, "_f32"),
+    ) for stage in (f"m64{out}", f"m64{out}_live", f"m128{out}", f"m128{out}_live", f"m4096{out}_static")]
+    fitq = "ling33_unclamped:k4fq2-fitq;ling33_post10:k4fq2-fitq"
+    mixed = f"{fitq};ling33:fp8;ling33_post10:fp8"
+
+    def both_checks(present, scope):
+        path.write_text(json.dumps({"programs": [*programs, *({"family": "native_attention", "name": n} for n in present)]}))
+        share = tmp_path / "root/share"
+        share.mkdir(parents=True, exist_ok=True)
+        (share / "PROGRAMS.json").write_bytes(path.read_bytes())
+        experts = [item for item in scope.split(";") if item.endswith(":fp8")]
+        entry = dict(name="official", family="ling33", programs=["ling33", *(["native_attention"] if experts else [])],
+                     experts=experts, spark_experts=[], spark_count=0, context_split=False, audio=False, dual=True)
+        with monkeypatch.context() as patch:
+            patch.setenv("CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES", scope)
+            yield lambda: wip.check_programs("ling33", path)
+            yield lambda: release.check_inventory(tmp_path / "root", "coordinator", [entry], symbols=set())
+
+    assert len(names) == 75
+    for check in both_checks(names, mixed):
+        check()
+    for check in both_checks((), fitq):
+        check()
+    for missing in ("_n576_k4096_", "_n576_k4096_m4096_static", "_n4096_k5120_m128_f32_live"):
+        for check in both_checks([n for n in names if missing not in n], mixed):
+            with pytest.raises(ValueError, match=f"FP8 programs .*{missing}"):
+                check()
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
     # Sealing via check_programs refuses builds missing m128 KDA/CSA/Sparse-MLA programs (#4984).
     for missing in (
         "ling33_kda_core_m128_live",
@@ -1830,3 +1866,86 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     path.write_text(json.dumps({"programs": bad_m128}), encoding="utf-8")
     with pytest.raises(ValueError, match="m128 INT8 decode"):
         wip.check_programs("ling33", path)
+
+
+@pytest.mark.parametrize('arch,count', [(120, 0), (121, 4), (121, 6), (121, 8)])
+def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
+    finalize = (ROOT / "wip.sh").read_text().split("/wip/source/scripts/build/finalize-wip-slot.sh")[0].rsplit("docker exec", 1)[1]
+    assert '-e "CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=$wip_coordinator_expert_families"' in finalize
+    wip = _load_module("ling33_fp8_scopes", SCRIPT)
+    pkg = _load_module("ling33_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    values = dict(FAMILY="ling33", MODEL_ID="inclusionAI/Ling-3.3-flash", SPARK_COUNT=str(count))
+    _, env = wip.config_scopes(values)
+    entries = "ling33:fp8;ling33_post10:fp8"
+    assert env["CUTEAFD_WIP_LING33_AOT"] == "ON"
+    assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == entries
+    assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (entries if count else "")
+    counts = env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"]
+    assert counts == (f"ling33:fp8={count};ling33_post10:fp8={count}" if count else "")
+    release = _load_module("ling33_fp8_release", ROOT / "scripts/build/release-scope.py")
+    config = tmp_path / "official.config"
+    config.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [{"name": "official", "config": str(config)}]}))
+    requirement, = release.requirements(ROOT, matrix, "official")
+    assert requirement["experts"] == entries.split(";")
+    assert requirement["spark_experts"] == (entries.split(";") if count else [])
+    assert "fitq_slot_packages" not in requirement
+    assert "native_attention" in requirement["programs"] and "dense_trellis_k6" not in requirement["programs"]
+    registry = tmp_path / "python/tools/lib/spark_packages.py"
+    registry.parent.mkdir(parents=True)
+    registry.write_text((ROOT / "python/tools/lib/spark_packages.py").read_text())
+    (tmp_path / "native").mkdir()
+    (tmp_path / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(ling33_fp8 NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES {arch})
+set(CUTEAFD_EXPERT_FAMILIES "{entries};glmf:fp8")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{counts}")
+set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
+set(Python3_EXECUTABLE "{sys.executable}")
+add_library(CUDA::cudart SHARED IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION /unused/libcudart.so)
+set(CMAKE_CURRENT_SOURCE_DIR "{tmp_path / 'native'}")
+include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
+""")
+    build = tmp_path / "build"
+    subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), "-G", "Ninja"], check=True)
+    commands = (build / "build.ninja").read_text().splitlines()
+    for geometry in ("ling33", "ling33_post10", "glmf"):
+        line = next(c for c in commands if f"--geometry {geometry} " in c)
+        expected = "1,16,80,128,256,1024,4096" if geometry == "glmf" else "1,16,64,128,256,1024,2752,4096"
+        assert f"--capacities {expected} --exact-slices" in line
+        if geometry == "glmf":
+            continue
+        assert (f"--layouts tp{count} " in line if count else "--layouts" not in line)
+        role = "spark" if count else "coordinator"
+        args = pkg.command_line().parse_args(["build", "--role", role, "--geometry", geometry,
+            "--exact-slices", "--build-dir", ".", "--output", ".", "--cuda-include", ".",
+            "--cuda-libdir", ".", "--runtime", "."])
+        if count:
+            from types import SimpleNamespace
+
+            base = SimpleNamespace(weights="fp8", intermediate=1280,
+                                   with_tp=lambda tp: SimpleNamespace(slice=((10 + tp - 1) // tp) * 128))
+            layouts = set(pkg.package_layouts(base, args))
+            assert wip.spark_packages.geometry_worlds(geometry) == list(range(1, 9))
+            for tp in range(1, 9):
+                widths = pkg.exact_widths(base.intermediate, tp)
+                assert len(widths) == tp and sum(widths) == base.intermediate
+                assert all(w > 0 and w % 128 == 0 for w in widths)
+                assert f"tp{tp}" in layouts
+                if len(set(widths)) > 1:
+                    assert {f"tp{tp}-w{w}" for w in widths} <= layouts
+            assert pkg.segmented_forms(base, True, True) == ("auto", "w8a16", "w8a8")
+    # A registry edit alone must regenerate the stamps and Ninja commands.
+    before = "1,16,64,128,256,1024,2752,4096"
+    after = "1,16,64,128,512,1024,2752,4096"
+    registry.write_text(registry.read_text().replace(before, after))
+    subprocess.run(["ninja", "-C", str(build), "build.ninja"], check=True)
+    commands = (build / "build.ninja").read_text().splitlines()
+    for geometry in ("ling33", "ling33_post10"):
+        assert f"capacities={after}|" in (build / f"fp8_moe_{geometry}.stamp").read_text()
+        assert any(f"--geometry {geometry} --capacities {after} " in line for line in commands)
