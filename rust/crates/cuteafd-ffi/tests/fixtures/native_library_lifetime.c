@@ -466,6 +466,11 @@ int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
     output[0] = (float)input[0];
     return 0;
 }
+/* The tensor-core head of a BF16 weight: the same operands and the same marker. */
+int cuteafd_vocabulary_head_launch_tensor_op(void *head, const uint16_t *input,
+        const uint16_t *weight, float *output, int rows, void *stream) {
+    return cuteafd_vocabulary_head_launch_width(head, input, weight, output, rows, stream);
+}
 int cuteafd_v41_vocabulary_head_create(void *workspace, uint64_t bytes, int mode, void **out) {
     return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, 129280, mode, out);
 }

@@ -14,7 +14,7 @@ use crate::families::ling33::{
     pools::UNIT_PAGES,
     prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mounted, package_of, package_with_head, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
 use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
@@ -214,9 +214,13 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
     let Setup { gpus, waves, plan: alter, marks, sparks, kv } = setup;
     // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
     // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
-    let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 { 384 } else { 256 }, ..config() };
-    let package = if gpus == 1 && !precision.decode.dense() { package_of(small, BPW4, |name| !name.contains(".experts.")) }
-        else { package_of(small, BPW2, |_| false) };
+    // The drafter is the official one in every size and takes a BF16 head only in its own shape, [157184, 4096], which
+    // the small model's is not. Beside a drafter the small model's head therefore stays encoded, and the drafter's
+    // rows go through the target's launch, as with any package whose head is encoded.
+    let head = if extra.programs.is_empty() { [128, 1] } else { [128; 2] };
+    let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 || head == [128; 2] { 384 } else { 256 }, ..config() };
+    let package = if gpus == 1 && !precision.decode.dense() { package_with_head(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head) }
+        else { package_with_head(small, BPW2, |_| false, head) };
     let cfg = package.cfg.clone();
     let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: extra.context, sequences: SLOTS })
         .collect::<Vec<_>>();

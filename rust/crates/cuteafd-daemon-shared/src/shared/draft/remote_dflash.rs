@@ -112,13 +112,7 @@ impl<'a> RemoteDflash<'a> {
             // The target's BF16 head, by its owner or as a view of the target's weights on this card.
             let weight = match head {
                 TargetHead::Bf16(weight) => weight.buffer.ptr,
-                TargetHead::Bf16Buffer(buffer) => {
-                    let c = &self.draft.cfg;
-                    ensure!(buffer.device_id == self.target.device.id && !buffer.ptr.is_null() && buffer.bytes == c.vocab * c.hidden * 2,
-                        "the bridge's head is borrowed from device {} with {} bytes, not from the target's card with [{}, {}] in BF16",
-                        buffer.device_id, buffer.bytes, c.vocab, c.hidden);
-                    buffer.ptr
-                }
+                TargetHead::Bf16Buffer(buffer) => borrowed_head(buffer, self.target.device.id, self.draft.cfg.vocab, self.draft.cfg.hidden)?,
                 TargetHead::Launch(launch) => return launch(hidden, logits.cast(), rows, stream),
             };
             self.draft.cfg.require_bf16_head_supported()?;
@@ -305,8 +299,27 @@ impl Drop for RemoteDflash<'_> {
     }
 }
 
+/// The weight of a head borrowed from the target: it must be the whole BF16 `[vocab, hidden]` on the card that launches it.
+fn borrowed_head(buffer: &CuteafdDeviceBuffer, device: i32, vocab: usize, hidden: usize) -> Result<*mut c_void> {
+    ensure!(buffer.device_id == device && !buffer.ptr.is_null() && buffer.bytes == vocab * hidden * 2,
+        "the bridge's head is borrowed from device {} with {} bytes, not from the target's card with [{vocab}, {hidden}] in BF16",
+        buffer.device_id, buffer.bytes);
+    Ok(buffer.ptr)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_borrowed_head_is_the_whole_bf16_matrix_on_the_targets_card() {
+        let (vocab, hidden) = (157_184, 4096);
+        let head = CuteafdDeviceBuffer { ptr: 64 as *mut c_void, bytes: vocab * hidden * 2, device_id: 0, flags: 0 };
+        assert_eq!(borrowed_head(&head, 0, vocab, hidden).unwrap(), head.ptr);
+        for wrong in [CuteafdDeviceBuffer { device_id: 1, ..head }, CuteafdDeviceBuffer { bytes: 384 * 512 * 2, ..head },
+            CuteafdDeviceBuffer { ptr: std::ptr::null_mut(), ..head }] {
+            assert!(borrowed_head(&wrong, 0, vocab, hidden).unwrap_err().to_string().contains("[157184, 4096] in BF16"));
+        }
+    }
+
     use super::*;
     use crate::shared::draft::remote::{HIDDEN, INPUT};
     use crate::shared::memory::device::Stream;

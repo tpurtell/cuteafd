@@ -44,6 +44,12 @@ pub(crate) fn package(codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
 
 /// As [`package`], for a model of another size.
 pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
+    package_with_head(cfg, codes, exact, [128, 1])
+}
+
+/// As [`package_of`], with the head's rotations: `[128, 1]` is the stock package's, decoded to BF16 at load; with
+/// `[128; 2]` the head stays encoded.
+pub(crate) fn package_with_head(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool, head: [usize; 2]) -> Package {
     let mut records: Vec<Item> = Vec::new();
     let mut seed = 1;
     let plain = |seed: u32, dtype: &'static str, shape: &[usize]| {
@@ -119,7 +125,7 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
         }
     }
     put("model.norm.weight".into(), -1, None, "BF16", &[hidden]);
-    put(HEAD.into(), -1, Some(("plain8", [cfg.vocab, hidden], [128, 1], "HEAD.in")), "BF16", &[cfg.vocab, hidden]);
+    put(HEAD.into(), -1, Some(("plain8", [cfg.vocab, hidden], head, "HEAD.in")), "BF16", &[cfg.vocab, hidden]);
     if exact(EMBEDDING) { put(EMBEDDING.into(), -1, None, "BF16", &[cfg.vocab, hidden]); }
     // The signs the matrices ask for.
     let mut inputs = BTreeMap::new();
