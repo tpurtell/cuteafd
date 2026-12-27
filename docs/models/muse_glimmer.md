@@ -145,7 +145,9 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   soft 110 MiB] and **158 MiB** on 1× RTX FITQ2-K6 [`W1=46 MiB`, soft 142 MiB],
   scaling to 128 / 204 MiB at D128. At D64 with explicit bucketing, TP2 reserves
   192 MiB per rank for BF16 (184 MiB soft cap plus 8 MiB headroom), with a
-  104 MiB minimum for explicit overrides. The TP2 FITQ2 floor at D64 remains
+  104 MiB minimum for explicit overrides. Wider TP2 BF16 buckets use the scaled
+  D64 working set as a floor for the provisional default (280 MiB per rank at
+  D128, with a 134 MiB override minimum). The TP2 FITQ2 floor at D64 remains
   provisional at 158 MiB. `off` keeps the single fixed-width body graph with 4 MiB
   BF16 / 16 MiB FITQ2 on 1× RTX and 16 MiB/rank on TP2; the vocabulary head
   `lm_head` + softcap always runs outside capture at exact `live_rows`), one

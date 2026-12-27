@@ -317,16 +317,16 @@ pub fn graph_policy_with(
         Ok((policy, false))
     } else if world == 2 {
         let mut estimate =
-            tp2_graph_reserve_estimate_bytes(layers, bucketed, decode_rows, rtx_bytes)?;
-        if is_fitq && bucketed {
-            let tp1_fitq = graph_reserve::resolve_working_set(
-                None,
-                None,
-                None,
-                rank,
-                graph_reserve::scale_working_set_for_rows(TP1_BUCKETED_FITQ2_WORKING_SET, rows_u32),
-            )?;
-            estimate = estimate.max(tp1_fitq.bytes);
+            min_graph_reserve_bytes(world, layers, bucketed, decode_rows, is_fitq, rtx_bytes)?;
+        if layers == 52 && bucketed && decode_rows > 64 && !is_fitq {
+            // Wider BF16 ladders include all D64 rungs. Scale the measured working
+            // set only for the provisional default, keeping the override minimum.
+            let scaled = graph_reserve::scale_working_set_for_rows(
+                TP2_BUCKETED_BF16_WORKING_SET,
+                rows_u32,
+            );
+            let floor = graph_reserve::resolve_working_set(None, None, None, rank, scaled)?;
+            estimate = estimate.max(floor.bytes);
         }
         let policy = graph_reserve::resolve_envelope(text, extra, cap, rank, estimate)?;
         Ok((policy, !policy.is_user_total()))

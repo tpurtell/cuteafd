@@ -2348,8 +2348,22 @@ fn bucketed_decode_graphs_admission_reserves_and_tp_parity() -> Result<()> {
 
         assert_eq!(tp2_b0.base_bytes, 184 << 20);
         assert_eq!(tp2_b1.growth_headroom, Some(8 << 20));
-        let (_, wide_assumed) = graph_policy(2, 0, 52, true, true, 128, false, 96 << 30)?;
-        assert!(wide_assumed);
+        for (rank, d64) in [tp2_b0, tp2_b1].iter().enumerate() {
+            let (wide, assumed) = graph_policy(2, rank, 52, true, true, 128, false, 96 << 30)?;
+            assert!(wide.bytes >= d64.bytes);
+            assert_eq!((wide.bytes, assumed), (280 << 20, true));
+        }
+        let wide_override = |total| {
+            resolve_graph_plan_with(
+                Some(total), None, None, BucketsMode::On, 2, 52, true, 128, false, &[96 << 30; 2],
+            )
+        };
+        assert!(wide_override("gpu1=132MiB").is_err());
+        let wide = wide_override("gpu1=134MiB")?;
+        let (default, default_assumed) = wide.policies[0];
+        let (explicit, explicit_assumed) = wide.policies[1];
+        assert_eq!((default.bytes, default_assumed), (280 << 20, true));
+        assert_eq!((explicit.bytes, explicit_assumed), (134 << 20, false));
         for (total, accepted) in [("88MiB", false), ("104MiB", true)] {
             let plan = resolve_graph_plan_with(
                 Some(total), None, None, BucketsMode::On, 2, 52, true, 64, false, &[96 << 30; 2],

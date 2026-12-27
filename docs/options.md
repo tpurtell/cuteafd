@@ -100,6 +100,9 @@ Fixed-width mode (`DECODE_GRAPH_BUCKETS=off`) uses 4 MiB on BF16 (measured) and
 resident, 184 MiB soft cap, 8 MiB capture headroom). The override minimum
 remains 104 MiB per rank because both ranks reached 88 MiB before prewarm
 finished. Use `GPU_GRAPH_RESERVE` alone to override this working-set policy.
+For wider TP2 BF16 buckets, the scaled D64 working set sets a floor on the
+provisional default. At `DECODE_ROWS=128` the default is **280 MiB** per rank
+and explicit overrides still require at least 134 MiB per rank.
 TP2 fixed-width and seven-bucket FITQ2 estimates remain provisional at
 16 MiB and 158 MiB per rank respectively. The
 vocabulary head (`lm_head` + softcap) always executes outside capture at exact
