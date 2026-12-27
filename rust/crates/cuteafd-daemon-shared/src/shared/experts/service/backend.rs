@@ -52,6 +52,14 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// Probe 0-B (#1490): the device memory the native experts lie in.
+    pub(super) fn probe_planes(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
+        match self {
+            Self::Full(weights) => weights.iter().flat_map(|w| w.buffers.iter().map(|plane| plane.buffer)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(weights) => weights.len(),

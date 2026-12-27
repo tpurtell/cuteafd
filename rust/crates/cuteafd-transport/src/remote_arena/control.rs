@@ -863,9 +863,19 @@ pub struct SparkRemoteArenaHost<D: RemoteArenaResponderDriver> {
     state: Mutex<HostState<D>>,
     next_mr_generation: AtomicU64,
     timeout: Duration,
+    /// Probe 0-B (#1490): the KV arena is in use by the worker and must stay mapped.
+    kv_pinned: std::sync::atomic::AtomicBool,
 }
 
 impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
+    /// Probe 0-B (#1490): the committed KV arena's address and length. From then on its memory stays
+    /// mapped and registered until the process ends, also after a release.
+    pub fn pin_kv(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let OwnerSlot::Committed(slot) = &state.kv else { return None };
+        self.kv_pinned.store(true, Ordering::Release);
+        Some((slot._arena.ptr(), slot._arena.bytes()))
+    }
     pub fn new(
         rank: usize,
         worker_session_id: u64,
@@ -884,6 +894,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 reply_ref: OwnerSlot::Empty,
             }),
             next_mr_generation: AtomicU64::new(0),
+            kv_pinned: Default::default(),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
         }
     }
@@ -1796,7 +1807,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena }) => {
                 // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
                 drop(_kv_qps);
-                _arena.release()
+                if self.kv_pinned.load(Ordering::Acquire) {
+                    std::mem::forget(_arena);
+                    Ok(())
+                } else {
+                    _arena.release()
+                }
             }
             TakenSlot::Engram(CommittedEngramSlot {
                 _decode_qps,

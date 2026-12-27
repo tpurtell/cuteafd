@@ -2,12 +2,13 @@
 //!
 //! Reads Spark memory into gpu0 at chosen points of the decode waves. Runs only when
 //! `CUTEAFD_DIAG_WAVE_PULLS` names a control directory. `control` holds one line
-//! `id arm chunk_kib stagger_us readers quota_kib`; a new id is taken over when no wave has moved
+//! `id arm chunk_kib stagger_us readers quota_kib [copies verify pause_us]`; a new id is taken over when no wave has moved
 //! for 20 ms. The finished cell goes to `cell-ID.json`, and `ack` then holds the new id.
 //! Arms: 1 no reads, 2 only in the gap, 3 from the landing until the quota is read, 4 only
-//! between post and landing. Every reader has one chunk in flight.
+//! between post and landing. Every reader has one chunk in flight. Arms 5 to 8: `wave_ring`.
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::remote_arena_session::{collect_peer_control_peers, resolve_coordinator_rdma_selection};
+use crate::shared::wave_ring;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{remote_arena::RemoteArenaOpcode, CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_transport::remote_arena::{ArenaRegistrar, EngineConfig, NativeArenaContext, NativeArenaRegistrar,
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 pub const ENV: &str = "CUTEAFD_DIAG_WAVE_PULLS";
 const ARENA: usize = 1 << 30;
+/// Arms 2 to 4 read the upper half; the ring of `wave_ring` is in the lower one.
+const POOL: usize = ARENA / 2;
 /// Landing bytes per Spark on the GPU, used in turn.
 const LANDING: usize = 2 << 20;
 /// Waves with more rows are prefill.
@@ -54,14 +57,18 @@ impl Stamps {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cell { pub id: u64, pub arm: u8, pub chunk: usize, pub stagger_ns: u64, pub readers: usize, pub quota: u64 }
+pub struct Cell { pub id: u64, pub arm: u8, pub chunk: usize, pub stagger_ns: u64, pub readers: usize, pub quota: u64,
+    pub copies: usize, pub verify: bool, pub pause_ns: u64 }
 impl Cell {
     pub fn parse(line: &str) -> Result<Self> {
         let v = line.split_whitespace().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>()?;
-        ensure!(v.len() == 6 && (1..=4).contains(&v[1]) && v[2].is_power_of_two() && (4..=2048).contains(&v[2]) && v[4] >= 1,
+        ensure!((6..=9).contains(&v.len()) && (1..=8).contains(&v[1]) && v[2].is_power_of_two() && (4..=2048).contains(&v[2]) && v[4] >= 1,
             "bad wave pull cell {line:?}");
+        let more = |i: usize, default: u64| v.get(i).copied().unwrap_or(default);
+        ensure!(v[1] < 5 || (v[2] >= 128 && (1..=8).contains(&more(6, 3)) && more(6, 3) * v[2] <= 2048), "bad wave ring cell {line:?}");
         Ok(Self { id: v[0], arm: v[1] as u8, chunk: (v[2] as usize) << 10, stagger_ns: v[3] * 1000,
-            readers: v[4] as usize, quota: v[5] << 10 })
+            readers: v[4] as usize, quota: v[5] << 10,
+            copies: more(6, 3) as usize, verify: more(7, 0) != 0, pause_ns: more(8, 0) * 1000 })
     }
 }
 
@@ -93,12 +100,12 @@ struct Flight { issued: u64, posts: u64, in_gap: bool }
 pub struct Pulls {
     pub cell: Cell, flights: Vec<Option<Flight>>, next: Vec<u64>, first: View, seen: View,
     /// Bytes issued since the landing (arms 2, 3) or the post (arm 4) counted by `turn`.
-    turn: u64, issued: u64, gap_ns: u64, chunk_ns: u64,
+    turn: u64, issued: u64, pub gap_ns: u64, pub chunk_ns: u64,
     gaps: Vec<u64>, chunks: Vec<u64>, pub bytes: u64, pub in_gap: u64, pub late: u64, pub in_wave: u64,
     /// Bytes that arrived in the current gap; per finished gap (without the first 32).
     here: u64, pub carried: Vec<u64>,
 }
-fn quantile(values: &[u64], q: f64) -> u64 {
+pub fn quantile(values: &[u64], q: f64) -> u64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     sorted.get(((sorted.len() as f64 * q) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0)
@@ -125,8 +132,15 @@ impl Pulls {
             _ => false,
         }
     }
-    /// One pass: takes in completions, then issues what the arm allows now.
-    pub fn step(&mut self, stamps: &Stamps, reader: &mut impl Reader, stop: bool) -> Result<()> {
+    pub fn seen(&self) -> View { self.seen }
+    /// A chunk landed after `took`, before the next post or not.
+    pub fn arrived(&mut self, took: u64, in_gap: bool) {
+        self.chunks.push(took);
+        self.bytes += self.cell.chunk as u64;
+        if in_gap { self.in_gap += 1; self.here += self.cell.chunk as u64 } else { self.late += 1 }
+    }
+    /// Takes in the wave stamps and the finished gap.
+    pub fn observe(&mut self, stamps: &Stamps) -> View {
         let v = stamps.view();
         if v.posts == self.seen.posts + 1 && self.seen.gap() && self.seen.lands > self.first.lands {
             self.gaps.push(v.post_ns.saturating_sub(self.seen.land_ns));
@@ -136,15 +150,18 @@ impl Pulls {
         }
         if v.posts != self.seen.posts { self.here = 0; }
         self.seen = v;
+        v
+    }
+    /// One pass: takes in completions, then issues what the arm allows now.
+    pub fn step(&mut self, stamps: &Stamps, reader: &mut impl Reader, stop: bool) -> Result<()> {
+        let v = self.observe(stamps);
         for rank in 0..self.flights.len() {
             let Some(flight) = self.flights[rank] else { continue };
             if !reader.done(rank)? { continue; }
             self.flights[rank] = None;
-            self.chunks.push(now_ns() - flight.issued);
-            self.bytes += self.cell.chunk as u64;
-            if !flight.in_gap { self.in_wave += 1 }
-            else if stamps.view().posts == flight.posts { self.in_gap += 1; self.here += self.cell.chunk as u64 }
-            else { self.late += 1 }
+            let took = now_ns() - flight.issued;
+            if flight.in_gap { self.arrived(took, stamps.view().posts == flight.posts); }
+            else { self.chunks.push(took); self.bytes += self.cell.chunk as u64; self.in_wave += 1 }
         }
         if stop || self.cell.arm == 1 { return Ok(()); }
         let turn = if self.cell.arm == 4 { v.posts } else { v.lands };
@@ -164,7 +181,7 @@ impl Pulls {
         }
         Ok(())
     }
-    fn report(&self, compared: usize) -> serde_json::Value {
+    pub fn report(&self, compared: usize) -> serde_json::Value {
         let c = &self.cell;
         serde_json::json!({ "id": c.id, "arm": c.arm, "chunk": c.chunk, "stagger_ns": c.stagger_ns, "readers": c.readers,
             "quota": c.quota, "waves": self.seen.lands - self.first.lands, "bytes": self.bytes, "chunks": self.chunks.len(),
@@ -176,13 +193,16 @@ impl Pulls {
 }
 
 struct Rank { engine: RemoteArenaEngine<NativeRemoteArenaBackend>, rkey: u32, open: Option<TransferId>, last: Option<(usize, usize, usize)> }
-struct Native { library: Arc<NativeLibrary>, landing: CuteafdDeviceBuffer, region: u32, ranks: Vec<Rank> }
+/// `heads`: `HEAD` bytes per rank for ring status, slot numbers and orders; `sums`: each rank's checksums.
+struct Native { library: Arc<NativeLibrary>, landing: CuteafdDeviceBuffer, region: u32, ranks: Vec<Rank>,
+    heads: RegisteredHostBuffer, sums: Vec<Vec<u64>> }
+const HEAD: usize = 64 << 10;
 // SAFETY: the landing pointer is only passed to verbs and CUDA copies; `Probe` owns the buffer and joins this thread first.
 unsafe impl Send for Native {}
 impl Reader for Native {
     fn ranks(&self) -> usize { self.ranks.len() }
     fn read(&mut self, rank: usize, n: u64, bytes: usize) -> Result<()> {
-        let remote = chunk_index(rank, n, (ARENA / bytes) as u64) as usize * bytes;
+        let remote = POOL + chunk_index(rank, n, (POOL / bytes) as u64) as usize * bytes;
         let local = rank * LANDING + (n as usize % (LANDING / bytes)) * bytes;
         let target = &mut self.ranks[rank];
         target.open = Some(target.engine.submit(RemoteArenaOpcode::Read, vec![TransferOp { local_region: self.region,
@@ -195,13 +215,90 @@ impl Reader for Native {
         match target.open { Some(id) => target.engine.completed(id).map_err(Into::into), None => Ok(true) }
     }
 }
+impl wave_ring::Link for Native {
+    fn ranks(&self) -> usize { self.ranks.len() }
+    fn head(&mut self, rank: usize, slot: usize, copies: usize) -> Result<()> {
+        self.word_ops(rank, RemoteArenaOpcode::Read, &[(0, wave_ring::STATUS, 24), (64, wave_ring::NUMBERS + slot * 8, copies * 8)])
+    }
+    fn data(&mut self, rank: usize, from: usize, place: usize, bytes: usize) -> Result<()> {
+        let (region, target) = (self.region, &mut self.ranks[rank]);
+        target.open = Some(target.engine.submit(RemoteArenaOpcode::Read, vec![TransferOp { local_region: region,
+            local_offset: (rank * LANDING + place) as u64, remote_offset: from as u64, rkey: target.rkey, bytes: bytes as u32 }], None)?);
+        Ok(())
+    }
+    fn done(&mut self, rank: usize) -> Result<bool> { Reader::done(self, rank) }
+    fn heard(&self, rank: usize) -> (u64, Vec<u64>) { (self.word(rank, 1), (8..16).map(|i| self.word(rank, i)).collect()) }
+    fn genuine(&mut self, rank: usize, place: usize, bytes: usize, unit: usize, at: usize) -> Result<bool> {
+        let mut host = vec![0u8; bytes];
+        // SAFETY: in bounds of the landing buffer; this rank has no read open.
+        let source = CuteafdDeviceBuffer { ptr: unsafe { self.landing.ptr.cast::<u8>().add(rank * LANDING + place) }.cast(), bytes, ..self.landing };
+        Device { library: &self.library, id: self.landing.device_id }.run(|| self.library.copy_d2h_quiescent(&mut host, source))?;
+        let first = (unit * wave_ring::UNIT + at) / wave_ring::GRAIN;
+        Ok(host.chunks_exact(wave_ring::GRAIN).enumerate().all(|(i, grain)| wave_ring::checksum(grain) == self.sums[rank][first + i]))
+    }
+}
 impl Native {
+    /// Word `i` of the rank's host page, written by the network card.
+    fn word(&self, rank: usize, i: usize) -> u64 {
+        // SAFETY: in bounds and aligned; the card writes whole words.
+        unsafe { self.heads.as_ptr().add(rank * HEAD + i * 8).cast::<u64>().read_volatile() }
+    }
+    /// Transfers `(host offset, arena offset, bytes)` between the rank's host page and its arena.
+    fn word_ops(&mut self, rank: usize, opcode: RemoteArenaOpcode, ops: &[(usize, usize, usize)]) -> Result<()> {
+        let (region, target) = (self.heads.region(), &mut self.ranks[rank]);
+        let ops = ops.iter().map(|&(local, remote, bytes)| TransferOp { local_region: region, local_offset: (rank * HEAD + local) as u64,
+            remote_offset: remote as u64, rkey: target.rkey, bytes: bytes as u32 }).collect();
+        target.open = Some(target.engine.submit(opcode, ops, None)?);
+        Ok(())
+    }
+    fn finish(&mut self, rank: usize) -> Result<()> {
+        let since = Instant::now();
+        while !Reader::done(self, rank)? { ensure!(since.elapsed() < WAIT, "wave ring transfer timed out"); }
+        Ok(())
+    }
+    /// Reads the checksums once every Spark has published them.
+    fn learn(&mut self) -> Result<()> {
+        for rank in 0..self.ranks.len() {
+            let since = Instant::now();
+            loop {
+                self.word_ops(rank, RemoteArenaOpcode::Read, &[(0, wave_ring::STATUS + 64, 8)])?;
+                self.finish(rank)?;
+                if self.word(rank, 0) == wave_ring::SUM_WORDS as u64 { break; }
+                ensure!(since.elapsed() < WAIT, "Spark rank {rank} published no wave ring");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.word_ops(rank, RemoteArenaOpcode::Read, &[(0, wave_ring::SUMS, wave_ring::SUM_WORDS * 8)])?;
+            self.finish(rank)?;
+            self.sums.push((0..wave_ring::SUM_WORDS).map(|i| self.word(rank, i)).collect());
+        }
+        Ok(())
+    }
+    /// Hands the orders to every Spark, the generation in a write of its own, and waits for them.
+    fn order(&mut self, orders: &wave_ring::Orders) -> Result<()> {
+        for rank in 0..self.ranks.len() {
+            for (i, word) in orders.words().iter().enumerate() {
+                self.heads.as_mut_slice()[rank * HEAD + i * 8..][..8].copy_from_slice(&word.to_ne_bytes());
+            }
+            self.word_ops(rank, RemoteArenaOpcode::Write, &[(8, wave_ring::CONTROL + 8, 40)])?;
+            self.finish(rank)?;
+            self.word_ops(rank, RemoteArenaOpcode::Write, &[(0, wave_ring::CONTROL, 8)])?;
+            self.finish(rank)?;
+            let since = Instant::now();
+            loop {
+                self.word_ops(rank, RemoteArenaOpcode::Read, &[(0, wave_ring::STATUS, 24)])?;
+                self.finish(rank)?;
+                if self.word(rank, 0) == orders.generation { break; }
+                ensure!(since.elapsed() < WAIT, "Spark rank {rank} did not take the wave ring orders");
+            }
+        }
+        Ok(())
+    }
     /// Fills every arena once with its pattern.
     fn fill(&mut self, registrar: Arc<NativeArenaRegistrar>) -> Result<()> {
         const PART: usize = 16 << 20;
         let mut source = RegisteredHostBuffer::allocate_and_register(PART, registrar)?;
         for (rank, target) in self.ranks.iter_mut().enumerate() {
-            for base in (0..ARENA).step_by(PART) {
+            for base in (POOL..ARENA).step_by(PART) {
                 for (word, bytes) in source.as_mut_slice().chunks_exact_mut(8).enumerate() {
                     bytes.copy_from_slice(&pattern(rank, base + word * 8).to_le_bytes());
                 }
@@ -235,15 +332,19 @@ impl Native {
 }
 
 fn run(mut native: Native, dir: &Path, stamps: &Stamps, stop: &AtomicBool) -> Result<()> {
-    let start = Cell { id: 0, arm: 1, chunk: 512 << 10, stagger_ns: 0, readers: 1, quota: 0 };
-    let mut pulls = Pulls::new(start, stamps.view(), vec![0; native.ranks()]);
+    let start = Cell::parse("0 1 512 0 1 0")?;
+    let mut pulls = Pulls::new(start, stamps.view(), vec![0; native.ranks.len()]);
+    let mut ring: Option<wave_ring::RingPulls> = None;
     let mut checked = now_ns();
     loop {
         let stopping = stop.load(Relaxed);
-        pulls.step(stamps, &mut native, stopping)?;
-        if stopping && pulls.idle() { return Ok(()); }
+        let idle = match &mut ring {
+            Some(ring) => { ring.step(stamps, &mut native, stopping)?; ring.idle() }
+            None => { pulls.step(stamps, &mut native, stopping)?; pulls.idle() }
+        };
+        if stopping && idle { return Ok(()); }
         let (now, v) = (now_ns(), stamps.view());
-        if now.saturating_sub(checked.max(v.post_ns).max(v.land_ns)) < 20_000_000 || !v.gap() || !pulls.idle() {
+        if now.saturating_sub(checked.max(v.post_ns).max(v.land_ns)) < 20_000_000 || !v.gap() || !idle {
             std::hint::spin_loop();
             continue;
         }
@@ -251,11 +352,15 @@ fn run(mut native: Native, dir: &Path, stamps: &Stamps, stop: &AtomicBool) -> Re
         let Ok(line) = std::fs::read_to_string(dir.join("control")) else { continue };
         let Ok(cell) = Cell::parse(&line) else { continue };
         if cell.id == pulls.cell.id { continue; }
-        let report = pulls.report(native.compare()?);
+        let compared = native.compare()?;
+        let report = ring.as_ref().map_or_else(|| pulls.report(compared), wave_ring::RingPulls::report);
         for rank in &mut native.ranks { rank.last = None; }
         tracing::info!(target: "cuteafd::timing", %report, "wave pull cell end");
         std::fs::write(dir.join(format!("cell-{}.json", pulls.cell.id)), report.to_string())?;
         pulls = Pulls::new(cell, v, pulls.next);
+        let orders = wave_ring::Orders::of(&cell, cell.id + 1);
+        native.order(&orders)?;
+        ring = (cell.arm >= 5).then(|| wave_ring::RingPulls::new(Pulls::new(cell, stamps.view(), Vec::new()), orders, native.ranks.len()));
         tracing::info!(target: "cuteafd::timing", id = cell.id, "wave pull cell begin");
         std::fs::write(dir.join("ack"), cell.id.to_string())?;
     }
@@ -291,11 +396,13 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
         _landing: std::mem::ManuallyDrop::new(landing) };
     let ranks = client.attach_kv(&collect_peer_control_peers(peers)?, ARENA, EngineConfig::default())?.into_iter()
         .map(|rank| Rank { engine: rank.engine, rkey: rank.rkey, open: None, last: None }).collect();
-    let mut native = Native { library: Arc::clone(library), landing: buffer, region, ranks };
+    let heads = RegisteredHostBuffer::allocate_and_register(peers.len() * HEAD, Arc::clone(&registrar))?;
+    let mut native = Native { library: Arc::clone(library), landing: buffer, region, ranks, heads, sums: Vec::new() };
     native.fill(registrar)?;
+    native.learn()?;
     let mut compared = 0;
     for n in 0..4 {
-        for rank in 0..native.ranks() {
+        for rank in 0..native.ranks.len() {
             native.read(rank, n, 512 << 10)?;
             let since = Instant::now();
             while !native.done(rank)? { ensure!(since.elapsed() < WAIT, "wave pull check read timed out"); }
@@ -303,7 +410,7 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
         compared += native.compare()?;
     }
     let stamps = STAMPS.get_or_init(Stamps::default);
-    tracing::info!(ranks = native.ranks(), arena_bytes = ARENA, chunks_compared_equal = compared, "wave pull probe attached");
+    tracing::info!(ranks = native.ranks.len(), arena_bytes = ARENA, chunks_compared_equal = compared, "wave pull probe attached");
     let stop = Arc::clone(&probe.stop);
     probe.thread = Some(std::thread::Builder::new().name("wave-pulls".into()).spawn(move || {
         if let Err(error) = run(native, &dir, stamps, &stop) {

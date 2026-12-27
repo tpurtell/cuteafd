@@ -3543,7 +3543,7 @@ mod wave_pulls {
         }
     }
     const WAVES: u32 = 300;
-    fn cell(arm: u8, readers: usize, quota: u64) -> Cell { Cell { id: 1, arm, chunk: 512 << 10, stagger_ns: 0, readers, quota } }
+    fn cell(arm: u8, readers: usize, quota: u64) -> Cell { Cell { id: 1, arm, chunk: 512 << 10, stagger_ns: 0, readers, quota, copies: 3, verify: false, pause_ns: 0 } }
     fn play(cell: Cell, chunk_ns: u64) -> (Pulls, Link) {
         let (world, stamps, stop) = (World::new(1), Arc::new(Stamps::default()), AtomicBool::new(false));
         let (jobs, inbox) = mpsc::channel();
@@ -3618,7 +3618,163 @@ mod wave_pulls {
             assert_eq!(order, (0..2048).collect::<Vec<_>>());
         }
         assert_eq!(Cell::parse("7 2 512 5 3 0").unwrap(),
-            Cell { id: 7, arm: 2, chunk: 512 << 10, stagger_ns: 5000, readers: 3, quota: 0 });
-        assert!(Cell::parse("7 5 512 5 3 0").is_err() && Cell::parse("7 2 500 5 3 0").is_err() && Cell::parse("").is_err());
+            Cell { id: 7, arm: 2, chunk: 512 << 10, stagger_ns: 5000, readers: 3, quota: 0, copies: 3, verify: false, pause_ns: 0 });
+        assert!(Cell::parse("7 9 512 5 3 0").is_err() && Cell::parse("7 5 1024 0 3 0 3").is_err() && Cell::parse("7 2 500 5 3 0").is_err() && Cell::parse("").is_err());
+    }
+}
+
+/// Probe 0-B, part 2: the Spark's and the coordinator's side over one shared memory.
+mod wave_ring {
+    use super::*;
+    use crate::shared::wave_pull_probe::{Cell, Pulls, Stamps};
+    use crate::shared::wave_ring::{checksum, unit_of, Copier, Link, Orders, Producer, RingPulls, CONTROL, GRAIN, NUMBERS, RING,
+        STATUS, SUMS, SUM_WORDS, UNIT, UNITS};
+    use std::sync::atomic::AtomicU64;
+
+    const TOTAL: usize = SUMS + SUM_WORDS * 8;
+    /// The arena; copies and reads move it word by word, so a read can see a half-written slot.
+    struct Shared(Vec<AtomicU64>);
+    impl Shared {
+        fn base(&self) -> *mut u8 { self.0.as_ptr() as *mut u8 }
+        fn at(&self, offset: usize) -> &AtomicU64 { &self.0[offset / 8] }
+    }
+    fn weight(unit: usize, word: usize) -> u64 { ((unit as u64 + 1) << 32 | word as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+    fn sums() -> Vec<u64> {
+        (0..UNITS).flat_map(|unit| {
+            let bytes: Vec<u8> = (0..UNIT / 8).flat_map(|word| weight(unit, word).to_le_bytes()).collect();
+            bytes.chunks_exact(GRAIN).map(checksum).collect::<Vec<_>>()
+        }).collect()
+    }
+    /// Finishes a copy after `ns`, advancing with every query.
+    struct Slow<'a> { memory: &'a Shared, ns: u64, open: Option<(usize, usize, usize, usize, Instant)> }
+    impl Copier for Slow<'_> {
+        fn begin(&mut self, unit: usize, to: usize, bytes: usize) -> Result<()> {
+            assert!(self.open.replace((unit, to, bytes, 0, Instant::now())).is_none(), "two copies open");
+            Ok(())
+        }
+        fn done(&mut self) -> Result<bool> {
+            let Some((unit, to, bytes, from, since)) = self.open else { return Ok(true) };
+            let words = bytes / 8;
+            let until = (words as u64 * (since.elapsed().as_nanos() as u64).min(self.ns) / self.ns) as usize;
+            for word in from..until { self.memory.at(to + word * 8).store(weight(unit, word), Ordering::Relaxed); }
+            self.open = (until < words).then_some((unit, to, bytes, until, since));
+            Ok(until == words)
+        }
+    }
+    enum Open { Head(usize, usize), Data(usize, usize, usize) }
+    /// Three ranks reading the same memory; a read samples it when it completes.
+    struct Wire<'a> { memory: &'a Shared, ns: u64, open: Vec<Option<(Open, Instant)>>, heard: Vec<(u64, Vec<u64>)>, landed: Vec<Vec<u8>>, sums: &'a [u64] }
+    impl Link for Wire<'_> {
+        fn ranks(&self) -> usize { self.open.len() }
+        fn head(&mut self, rank: usize, slot: usize, copies: usize) -> Result<()> {
+            assert!(self.open[rank].replace((Open::Head(slot, copies), Instant::now())).is_none());
+            Ok(())
+        }
+        fn data(&mut self, rank: usize, from: usize, place: usize, bytes: usize) -> Result<()> {
+            assert!(from + bytes <= RING && place + bytes <= UNIT);
+            assert!(self.open[rank].replace((Open::Data(from, place, bytes), Instant::now())).is_none());
+            Ok(())
+        }
+        fn done(&mut self, rank: usize) -> Result<bool> {
+            let Some((open, since)) = &self.open[rank] else { return Ok(true) };
+            match *open {
+                Open::Head(slot, copies) => {
+                    if since.elapsed().as_nanos() < 2_000 { return Ok(false); }
+                    self.heard[rank] = (self.memory.at(STATUS + 8).load(Ordering::Acquire),
+                        (0..copies).map(|j| self.memory.at(NUMBERS + (slot + j) * 8).load(Ordering::Acquire)).collect());
+                }
+                Open::Data(from, place, bytes) => {
+                    if (since.elapsed().as_nanos() as u64) < self.ns { return Ok(false); }
+                    for word in 0..bytes / 8 {
+                        self.landed[rank][place + word * 8..][..8].copy_from_slice(&self.memory.at(from + word * 8).load(Ordering::Relaxed).to_le_bytes());
+                    }
+                }
+            }
+            self.open[rank] = None;
+            Ok(true)
+        }
+        fn heard(&self, rank: usize) -> (u64, Vec<u64>) { self.heard[rank].clone() }
+        fn genuine(&mut self, rank: usize, place: usize, bytes: usize, unit: usize, at: usize) -> Result<bool> {
+            Ok(self.landed[rank][place..place + bytes].chunks_exact(GRAIN).enumerate()
+                .all(|(i, grain)| checksum(grain) == self.sums[(unit * UNIT + at) / GRAIN + i]))
+        }
+    }
+    /// 200 waves with 3 ms gaps; the Spark's loop, the waves and the reader on a thread each.
+    fn play(line: &str, copy_ns: u64) -> RingPulls {
+        static SUMS_ONCE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        let sums = SUMS_ONCE.get_or_init(sums);
+        let memory = Shared((0..TOTAL / 8).map(|_| AtomicU64::new(0)).collect());
+        let (cell, stamps, stop) = (Cell::parse(line).unwrap(), Stamps::default(), AtomicBool::new(false));
+        let orders = Orders::of(&cell, 9);
+        for (i, word) in orders.words().iter().enumerate().rev() { memory.at(CONTROL + i * 8).store(*word, Ordering::Release); }
+        let replies = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: `memory` is aligned, large enough and outlives this thread.
+                let mut spark = unsafe { Producer::new(memory.base(), Slow { memory: &memory, ns: copy_ns, open: None }, sums) };
+                let mut answered = 0;
+                while !stop.load(Ordering::Acquire) {
+                    spark.poll().unwrap();
+                    if replies.load(Ordering::Acquire) > answered { answered += 1; spark.replied().unwrap(); }
+                }
+            });
+            wait_for(|| memory.at(STATUS).load(Ordering::Acquire) == 9);
+            let reader = scope.spawn(|| {
+                let base = Pulls::new(cell, stamps.view(), Vec::new());
+                let mut pulls = RingPulls::new(base, orders, 3);
+                let mut wire = Wire { memory: &memory, ns: 60_000, open: vec![None, None, None], heard: vec![(0, Vec::new()); 3],
+                    landed: vec![vec![0; UNIT]; 3], sums };
+                loop {
+                    let stopping = stop.load(Ordering::Acquire);
+                    pulls.step(&stamps, &mut wire, stopping).unwrap();
+                    if stopping && pulls.idle() { return pulls; }
+                }
+            });
+            for _ in 0..200 {
+                stamps.posting(8);
+                spin(Duration::from_micros(300));
+                replies.fetch_add(1, Ordering::Release);
+                stamps.landed(8);
+                spin(Duration::from_millis(3));
+            }
+            stop.store(true, Ordering::Release);
+            reader.join().unwrap()
+        })
+    }
+    fn spin(time: Duration) { let since = Instant::now(); while since.elapsed() < time { std::hint::spin_loop(); } }
+    fn wait_for(ready: impl Fn() -> bool) { let since = Instant::now(); while !ready() { assert!(since.elapsed() < HANG); std::thread::yield_now(); } }
+
+    #[test]
+    fn copied_slots_arrive_whole_in_the_same_gap_and_from_earlier_gaps() {
+        for (line, copy_ns) in [("1 5 128 0 3 0 2 1", 100_000), ("1 6 128 0 3 0 2 1", 100_000)] {
+            let pulls = play(line, copy_ns);
+            assert!(pulls.confirmed > 300, "{line}: {}", pulls.report());
+            assert_eq!((pulls.wrong_confirmed, pulls.caught, pulls.wrong_caught), (0, 0, 0), "{line}: {}", pulls.report());
+            assert_eq!(pulls.checked, pulls.confirmed);
+        }
+        let copies_only = play("1 7 128 0 3 0 2 0", 100_000);
+        assert_eq!((copies_only.confirmed, copies_only.base.bytes), (0, 0));
+    }
+    #[test]
+    fn a_slot_overwritten_while_it_is_read_is_caught_by_the_second_number() {
+        // One slot, rewritten 3 ms after every copy; a read takes about 1 ms in a debug build.
+        let pulls = play("1 8 128 0 3 0 1 1 3000", 50_000);
+        assert!(pulls.caught > 20 && pulls.confirmed > 20, "{}", pulls.report());
+        assert!(pulls.wrong_caught > 0, "some caught slots really held other bytes: {}", pulls.report());
+        assert_eq!(pulls.wrong_confirmed, 0, "{}", pulls.report());
+    }
+    #[test]
+    fn orders_and_checksums() {
+        let orders = |line: &str| Orders::of(&Cell::parse(line).unwrap(), 3).words();
+        assert_eq!(orders("4 5 512 0 3 0 3"), [3, 1, 512 << 10, 3, 256, 0]);
+        assert_eq!(orders("4 8 512 0 3 0 1 1 100"), [3, 2, 512 << 10, 1, 1, 100_000]);
+        assert_eq!(orders("4 1 512 0 3 0")[1], 0);
+        assert_eq!((0..UNITS as u64).map(unit_of).collect::<std::collections::BTreeSet<_>>().len(), UNITS);
+        let mut bytes = vec![7u8; GRAIN];
+        let whole = checksum(&bytes);
+        bytes.swap(0, 1);
+        assert_eq!(checksum(&bytes), whole);
+        bytes[GRAIN - 1] = 8;
+        assert_ne!(checksum(&bytes), whole);
     }
 }

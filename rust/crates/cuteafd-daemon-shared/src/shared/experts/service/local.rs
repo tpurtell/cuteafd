@@ -1744,9 +1744,18 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let mut pending_steady_log = false;
     let profile_queue = std::env::var("CUTEAFD_EXPERT_TIMING").is_ok_and(|value| value == "1");
     let mut prefill_overlap_high_water = 1usize;
+    // Probe 0-B (#1490): only with the expert timing profile and once a KV arena is attached.
+    let ring_planes = if profile_queue { weights.probe_planes() } else { Vec::new() };
+    let mut ring: Option<crate::shared::wave_ring::Producer<crate::shared::wave_ring::CudaCopier<'_>>> = None;
     let result = (|| -> Result<()> { loop {
         fatal_wake.check_fatal()?;
         let mut progressed = false;
+        if let Some(ring) = &mut ring { ring.poll()?; }
+        else if !ring_planes.is_empty() {
+            if let Some((base, bytes)) = _retained_remote_arenas.pin_kv() {
+                ring = Some(crate::shared::wave_ring::open(&library, base, bytes, &ring_planes)?);
+            }
+        }
         for (owner, execution) in executions.iter_mut().enumerate() {
             progressed |= queues.complete_ready(owner, execution)?;
         }
@@ -1801,6 +1810,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             let mut executed = false;
             let mut intake_blocked = false;
             let mut received = false;
+            let mut decode_replied = false;
             let wait = (intake == 0 && !executions.iter().any(Execution::has_staged)
                 && wait_index == Some(index)).then_some(idle_wait);
             let mut serve = Serve { config: &config, executor_id, resident: &resident,
@@ -1818,6 +1828,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         holding[index].pop_front();
                         queues.release(unit)?;
                         executed = true;
+                        decode_replied = unit.owner < owners.decode.len();
                         Ok(true)
                     }),
                     _ => Ok(false),
@@ -1899,6 +1910,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     }
                 })
             };
+            if let Some(ring) = ring.as_mut().filter(|_| decode_replied) { ring.replied()?; }
             match result {
                 Ok(processed) => {
                     progressed |= processed;

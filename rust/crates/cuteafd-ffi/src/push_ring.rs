@@ -182,6 +182,22 @@ fn release_push_ring_mapping(
     rc
 }
 
+/// Probe 0-B (#1490): page-locks a live mapping for CUDA until the process ends.
+///
+/// # Safety
+/// `ptr..ptr + bytes` stays mapped for the rest of the process.
+pub unsafe fn register_for_process(library: &NativeLibrary, ptr: *mut c_void, bytes: usize) -> Result<()> {
+    type Register = unsafe extern "C" fn(*mut c_void, usize, u32, *const std::ffi::c_char) -> i32;
+    let tag = crate::memory_ledger::Tag::prefix("probe/wave-ring");
+    let owner = CString::new(tag.owner).context("owner contains NUL")?;
+    // SAFETY: the caller's contract; the owner string lives through the call.
+    let status = unsafe {
+        let register: Symbol<Register> = library.lib.get(b"cuteafd_register_host_mapping")?;
+        register(ptr, bytes, tag.kind.as_raw(), owner.as_ptr())
+    };
+    library.status_to_result("cuteafd_register_host_mapping", status)
+}
+
 impl Drop for RegisteredRing<'_> {
     fn drop(&mut self) {
         if self.library.is_quarantined_after_failed_drain() {
