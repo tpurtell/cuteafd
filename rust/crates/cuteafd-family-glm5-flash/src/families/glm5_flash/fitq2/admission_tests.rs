@@ -113,6 +113,8 @@ fn generate_target(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextC
                 sign_in: match shape[1] { 4096 => "hidden", 2048 => "intermediate", 256 => "mla", _ => unreachable!() }.into(),
             });
         }
+        tensors.extend(cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_tensors()
+            .into_iter().map(|(name, shape)| (format!("model.visual.{name}"), "BF16", shape, -1)));
         tensors.push(("model.language_model.norm.weight".into(), "BF16", vec![cfg.hidden], -1));
         for layer in 0..cfg.layers {
             runtime::raw_operands(cfg, layer, |_, name, shape, _| {
@@ -162,6 +164,18 @@ fn generate_target(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextC
         "index_head_dim":128,"index_n_heads":2,"index_kpool":4,
         "linear_attn_config":{"num_heads":16,"head_dim":128,"short_conv_kernel_size":4,"gate_lower_bound":-5.0}
     });
+    let config = if full.is_some() {
+        json!({
+            "architectures": config["architectures"], "model_type":"glm5_next",
+            "quantization_config": config["quantization_config"], "text_config": config,
+            "vision_config": {
+                "depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,
+                "out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
+                "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,
+                "hidden_act":"silu","rms_norm_eps":1e-5,"swiglu_limit":10.0
+            }
+        })
+    } else { config };
     std::fs::write(path, serde_json::to_vec(&config)?)?;
     Ok(())
 }
@@ -1633,13 +1647,44 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     input.expert_workspace = 0;
     input.tp2_workspace = [0; 2];
     let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
     assert_eq!(pending.reported_prefill(&args, true)?, ("exact".into(), "core:int8,rtx:exact".into()));
-    let mounted = pending.mount(&cfg, &admitted, &devices)?;
+    let mounted = pending.mount(&cfg, &admitted, &devices, Default::default())?;
     for layers in [&mounted.model.layers, &mounted.peer] {
         assert_eq!(layers.len(), cfg.layers);
         assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
     }
+    drop(mounted);
+    push::mark_namespace(dir.path())?;
+    let mut process = process;
+    process.push_required = true;
+    let tower = crate::shared::vision::TowerSpec::glm_flash_view(&view, 4096)?;
+    process.encoders.push(cuteafd_loader_plan::plan::encoder::EncoderPlacement {
+        kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: 1 },
+        weights: tower.native.weight_bytes,
+        scratch: cuteafd_loader_glm5_flash::plan::layout::glm5_flash::GLM_FLASH_ENCODER_SCRATCH_BYTES,
+        replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
+    });
+    let (mut pushed, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    assert!(pending.push.is_some() && pending.workers.is_none());
+    let owners = &pushed.solved.facts.allocations;
+    assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
+    // Both cards receive together. Their transforms fit inside each card's
+    // ring footprint and start only after that ring has been unregistered.
+    let ring = crate::shared::experts::rtx::push::ring_bytes()? as u64;
+    for rank in 0..2 {
+        for name in ["pinned_peak", "tables", "routed_tail", "routed_coverage"] {
+            let id = format!("glmf.fitq2.push.{rank}.{name}");
+            let mut matches = owners.iter().filter(|a| a.id == id);
+            let owner = matches.next().with_context(|| id.clone())?;
+            assert!(matches.next().is_none() && owner.bytes > 0, "{id}");
+            if name == "pinned_peak" {
+                assert_eq!(owner.bytes, ring);
+                assert_eq!(owner.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+            }
+        }
+    }
+    pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
     Ok(())
 }
 

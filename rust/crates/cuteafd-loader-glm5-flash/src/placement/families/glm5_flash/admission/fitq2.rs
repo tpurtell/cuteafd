@@ -30,10 +30,25 @@ pub struct Rtx<'a> {
     pub int8_codes: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedReceiver {
+    pub tail: usize,
+    pub coverage: usize,
+    pub pinned: usize,
+}
+
+/// The daemon owns receiver recipes. The loader owns placement and the load ledger.
+pub trait PushPricing {
+    fn receivers(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>],
+        routed: &[RoutedReceiver; 2]) -> Result<Vec<p::Allocation>>;
+    fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
+}
+
 #[derive(Default)]
 struct Prefix {
     layouts: Vec<WeightArenaLayout>,
     staging: u64,
+    receivers: Vec<RoutedReceiver>,
 }
 
 struct Routed {
@@ -70,7 +85,7 @@ pub(crate) fn routed_arena(
 }
 
 impl Routed {
-    fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>) -> Result<Self> {
+    fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>, push: Option<&dyn PushPricing>) -> Result<Self> {
         let ranks = input.gpus.len();
         ensure!(
             rtx.devices.len() == ranks
@@ -146,6 +161,10 @@ impl Routed {
                 .context("missing GLM Flash FITQ routed layers")?;
             let layers = &layers[..count];
             let layout = routed_arena(layers, input.cfg.experts, false, ranks, rank, device)?;
+            if let Some(price) = push {
+                prefixes.get_mut(&count).context("missing FITQ push prefix")?
+                    .receivers.push(price.routed(layers)?);
+            }
             let mut end = 0;
             let mut staging = 0;
             for (index, (layer, cost)) in layers.iter().zip(&mut input.experts).enumerate() {
@@ -196,10 +215,11 @@ pub(super) struct Profile<'a> {
     routed: Rc<Routed>,
     modes: Vec<LayerMode>,
     homes: Vec<Vec<DenseRank<'a>>>,
+    receivers: Option<Vec<Vec<p::Allocation>>>,
 }
 
 impl<'a> Profile<'a> {
-    fn new(view: &'a CheckpointView, input: &GlmfInputs<'_>, routed: Rc<Routed>) -> Result<Self> {
+    fn new(view: &'a CheckpointView, input: &GlmfInputs<'_>, routed: Rc<Routed>, push: Option<&dyn PushPricing>) -> Result<Self> {
         let ranks = input.gpus.len();
         let modes = modes(input);
         let owners = (input.attention.mode == AttentionPlacement::Layers).then(|| {
@@ -225,7 +245,16 @@ impl<'a> Profile<'a> {
             }
             homes.push(plans);
         }
+        let receivers = push.map(|price| {
+            // A local push has one full expert prefix. Each alternative here
+            // selects only the embedding home, both cards still receive.
+            let prefix = routed.prefixes.get(&input.experts.len()).context("missing full FITQ prefix")?;
+            let experts = prefix.receivers.as_slice().try_into()?;
+            homes.iter().map(|plans| price.receivers(input.attention.mode, plans, experts))
+                .collect::<Result<Vec<_>>>()
+        }).transpose()?;
         Ok(Self {
+            receivers,
             modes,
             homes,
             routed,
@@ -316,26 +345,32 @@ impl<'a> Profile<'a> {
 
     // The serial mount reuses host RAM across ranks and between ordinary
     // transform scratch and the pinned MLA reader. Charge only the highest use.
-    pub(super) fn staging<'b>(
+    pub(super) fn staging(
         &self,
         home: usize,
         count: usize,
         maximum: u64,
-        activation: &'b p::Activation,
-    ) -> Result<impl Iterator<Item = p::Component> + 'b, p::Refusal> {
+        activation: &p::Activation,
+    ) -> Result<Vec<p::Component>, p::Refusal> {
+        let component = |owner: p::Allocation| {
+            let curve = p::ByteCurve::fixed(owner.bytes, maximum);
+            let mut component = p::Component::allocation(owner, curve, false, maximum);
+            component.activation = activation.clone();
+            component
+        };
+        let prefix = self.routed.prefixes.get(&count)
+            .ok_or_else(|| invalid("missing FITQ staging candidate"))?;
+        if let Some(receivers) = &self.receivers {
+            // No mounted reader, mount transient or MLA absorb buffer is created.
+            return Ok(receivers[home].iter().cloned().map(component).collect());
+        }
         let plans = &self.homes[home];
         let bytes = plans
             .iter()
             .map(DenseRank::peak_transient_bytes)
             .max()
             .unwrap()
-            .max(
-                self.routed
-                    .prefixes
-                    .get(&count)
-                    .ok_or_else(|| invalid("missing FITQ staging candidate"))?
-                    .staging,
-            );
+            .max(prefix.staging);
         let pinned = plans
             .iter()
             .flat_map(|plan| plan.absorptions())
@@ -363,11 +398,8 @@ impl<'a> Profile<'a> {
                 Category::Staging,
                 "FITQ target reader",
             );
-            let mut component =
-                p::Component::allocation(owner, p::ByteCurve::fixed(size, maximum), false, maximum);
-            component.activation = activation.clone();
-            component
-        }))
+            component(owner)
+        }).collect())
     }
 }
 
@@ -380,7 +412,26 @@ pub fn admit_rtx<'a>(
     rtx: Rtx<'_>,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    admit_target(view, input, sms, rtx, process, Rc::default())
+    admit_target(view, input, sms, rtx, process, Rc::default(), None)
+}
+
+/// Required delivery of one complete, target-only TP2 group. No mounted readers.
+pub fn admit_rtx_push<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    process: ProcessOwners,
+    price: &dyn PushPricing,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
+    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && !input.speculation
+        && input.drafter_bytes == 0 && input.drafter_weights.0 == 0
+        && input.drafter_scratch.iter().all(|&bytes| bytes == 0)
+        && input.drafter_requests.is_none() && input.drafter_bridge.is_none()
+        && process.draft_push.is_none() && process.draft_arenas.is_empty() && process.draft_tp2.is_empty()
+        && input.cfg.dense.iter().any(|&dense| !dense),
+        "GLM Flash push requires a local TP2 target with routed experts and no draft");
+    admit_target(view, input, sms, rtx, process, Rc::default(), Some(price))
 }
 
 /// Admit a local RTX target and a whole, separately mounted native prediction
@@ -473,6 +524,7 @@ fn admit_target<'a>(
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
     spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
+    push: Option<&dyn PushPricing>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let ranks = input.gpus.len();
     let mut cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -489,7 +541,7 @@ fn admit_target<'a>(
             && process.native_load.is_none()
             && process.mount_load.is_none()
             && process.retained_expert_metadata.is_empty()
-            && !process.push_required,
+            && process.push_required == push.is_some(),
         "conflicting GLM Flash target owners"
     );
     ensure!(
@@ -540,10 +592,10 @@ fn admit_target<'a>(
         (spark.is_empty() == (input.spark_ranks == 0)) && process.spark_candidates.is_empty(),
         "conflicting Spark inventory"
     );
-    let mut routed = Routed::new(view, &mut input, rtx)?;
+    let mut routed = Routed::new(view, &mut input, rtx, push)?;
     routed.spark = spark;
     let routed = Rc::new(routed);
-    let primary = Profile::new(view, &input, routed.clone())?;
+    let primary = Profile::new(view, &input, routed.clone(), push)?;
     input.resident = primary.resident();
     process.target_arenas = primary.layouts();
     let mut profiles = vec![primary];
@@ -552,18 +604,19 @@ fn admit_target<'a>(
     {
         let mut alternate = input.clone();
         alternate.attention.first_owner ^= 1;
-        let profile = Profile::new(view, &alternate, routed)?;
+        let profile = Profile::new(view, &alternate, routed, push)?;
         process.alternate_resident = Some(profile.resident());
         process.alternate_target_arenas = profile.layouts();
         profiles.push(profile);
     }
-    if view
+    if push.is_none() && view
         .fitq2()
         .and_then(|m| m.records.get(EMBEDDING))
         .is_some_and(|r| r.kind == Kind::Int8Row)
     {
-        // Load staging covers the temporary decoder. After mounting, the host
-        // row reader retains one FP32 scale per row, independent of the table's rank.
+        // Only mounted_fitq2 keeps a host row decoder and its FP32 scales.
+        // Push decodes once using the load-time tables, then pushed_bf16
+        // gathers directly from the committed device table (DeviceOnly).
         process.allocations.push(p::Allocation::buffer(
             "glmf.fitq2.embedding.scales",
             p::Location::HOST,
@@ -667,6 +720,7 @@ mod tests {
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
                 int8_codes: vec![],
             },
+            None,
         )
         .err()
         .context("accepted duplicate physical devices")?;
@@ -692,6 +746,7 @@ mod tests {
                 requests: vec![("scratch".into(), 256), ("output".into(), 256)],
                 int8_codes: vec![],
             },
+            None,
         )
         .err()
         .context("accepted legacy workspace")?;
