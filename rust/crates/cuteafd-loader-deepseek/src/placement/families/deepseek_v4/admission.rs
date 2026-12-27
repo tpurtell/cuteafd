@@ -947,6 +947,13 @@ impl Recipe for PreparedV4<'_> {
                     }) });
                 continue;
             }
+            if demand.category == Category::Runtime {
+                // The forecast context and any code still to load occupy the card.
+                let owner = Allocation::buffer(id, Location::coordinator(demand.gpu), demand.bytes,
+                    STEADY, demand.category, &demand.group);
+                owners.components.push(Component::fixed_occupancy(owner, self.maximum_pages));
+                continue;
+            }
             // The daemon's own builders report their exact cudaMalloc request
             // lists for the step workspaces, Spark intake planes and route
             // probe; the prefix mark arena is one request. Both thereby price

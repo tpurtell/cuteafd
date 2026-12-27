@@ -1793,10 +1793,12 @@ One memory policy covers every family
 Each device has one cap, and weights, KV, workspaces and the reserve all live inside it.
 The planner fixes the layout (layer placement, onboarding, buffers) for `KV_TARGET_TOKENS`;
 the pool then grows into what the fixed layout leaves, up to `KV_MAX_TOKENS`, and the launch
-is refused below `KV_MIN_TOKENS`. The reserve is the sum of named, measured components
+is refused below `KV_MIN_TOKENS`. The reserve breakdown includes named, measured components
 (CUDA context and cuBLAS, loaded code, graphs, runtime growth, Spark worker process residency)
-plus `FAMILY_RESERVE` and the explicit per-coordinator-GPU `release padding` allowance; `GPU_RESERVE` / `SPARK_RESERVE` replace the reserve components,
-not physical driver page tables or startup graph owners (including node padding).
+plus `FAMILY_RESERVE` and the explicit per-coordinator-GPU `release padding` allowance.
+`GPU_RESERVE` and `SPARK_RESERVE` replace policy reserves. Physical occupancy and startup graph owners
+(including node padding) remain charged. On coordinator GPUs this includes the CUDA context and
+program code, whether the planner estimates them or the server samples them.
 Startup and `cuteafd plan` print one line per device with the cap,
 weights, workspaces, every reserve component and the KV target, min, max and pool.
 A server samples what its cards hold before the weights. `cuteafd plan` cannot: that needs a CUDA context and
@@ -1885,7 +1887,7 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 | `KV_MAX_TOKENS` | unbounded (all remaining memory) | positive count, at least the target | After the target-sized layout and expert onboarding are fixed, the pool takes the remaining admitted memory, bounded by native encoding limits. An explicit value caps this growth. A pinned `RTX_EXPERT_LAYERS` already makes the pool the output (it fills what is left). |
 | `GPU_MEMORY_CAP` | full device | size | Total per-GPU ceiling for plan, serve and golden; leaves SM count and L2 unchanged. |
 | `SPARK_MEMORY_CAP` | each host's measured idle `MemAvailable` | size | Explicit total per-Spark engine ceiling overrides measured capacities, including worker process residency and routed weights. No extra margin. |
-| `GPU_RESERVE` | auto | size | Sets the total GPU reserve; built-in reserve components (including release padding) become 0, but physical driver page tables, named sampled pre-weight occupancy and the bounded graph-cache reserve stay charged. Still inside the cap. |
+| `GPU_RESERVE` | auto | size | Replaces the GPU policy reserve, including release padding. The planned or sampled card baseline, pending program code, driver page tables and bounded graph-cache reserve stay charged inside the cap, even at zero. |
 | `SPARK_RESERVE` | auto | size | Replaces Spark reserve components, not arena driver metadata or actual ring/workspace/staging owners; these survive even a zero override. |
 | `SPARK_CARVEOUT` | `auto` | `auto`, `off` | Spark routed-expert weights in the GB10 display carveout lent by a validated [spark-attic](https://github.com/bertholomus/spark-attic) `atticd` (#2546), about 2,044 MiB per Spark on driver 580.178.04. `auto` uses it where present and runs exactly as without it otherwise, logging one line why (not installed, root-only install, refusing, unknown version). Stock interface only: socket `/run/spark-attic/attic.sock`, key `/etc/spark-attic/key`, or the project's own `SPARK_ATTIC_SOCK` / `SPARK_ATTIC_KEY_FILE`. Non-root serving containers need the project's documented step (spark-attic INSTALL.md §6): atticd `--socket-group <group>` plus the key `chgrp <group>`, mode 0640; the launcher mounts the socket directory and key read-only and adds the socket's gid. The idle probe credits each rank's `largest_mib` (outside `MemAvailable`) only when the daemon is ready, validated, fresh, unlent and reachable; the worker maps it carveout-first into its routed-expert arena (one range, carveout then ordinary tail, owner `experts/spark-carveout`, charged once against the lendable bytes). Offline planning uses the measured idle census and its carveout allowance only on expert ranks; live startup samples supersede the census. `off` never connects and plans without it. Global flag: `--spark-carveout`. |
 | `MEMORY_PADDING` | `100MiB` | size | Explicit per-coordinator-GPU release padding, inside the cap; `0` disables only padding. `GPU_RESERVE` replaces it. Global flag: `--memory-padding`. |

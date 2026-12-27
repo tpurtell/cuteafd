@@ -487,8 +487,8 @@ impl Recipe for QwenSingle<'_> {
             }
         }
         if inputs.pending_code_bytes > 0 {
-            components.push(owner("qwen.loaded.code", gpu, inputs.pending_code_bytes,
-                Category::Runtime, "loaded code", PlanLifetime::RESIDENT, self.maximum_pages));
+            components.push(Component::fixed_occupancy(Allocation::buffer("qwen.loaded.code", gpu,
+                inputs.pending_code_bytes, PlanLifetime::RESIDENT, Category::Runtime, "loaded code"), self.maximum_pages));
         }
         let single_owners = vec![0usize; a.layers];
         let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
@@ -1433,9 +1433,9 @@ impl Recipe for QwenDual<'_> {
             components.push(owner(format!("qwen.owner{gpu}.commit"), location,
                 3 * decode_cap * 4, Category::Kv, "owner commit tables",
                 PlanLifetime::RESIDENT, self.maximum_pages));
-            components.push(owner(format!("qwen.owner{gpu}.code"), location,
-                inputs.pending_code_bytes[gpu], Category::Runtime, "loaded code",
-                PlanLifetime::RESIDENT, self.maximum_pages));
+            components.push(Component::fixed_occupancy(Allocation::buffer(format!("qwen.owner{gpu}.code"),
+                location, inputs.pending_code_bytes[gpu], PlanLifetime::RESIDENT, Category::Runtime, "loaded code"),
+                self.maximum_pages));
             let (transport_id, group, requests) = match &self.hop_layout {
                 Some(hops) => (format!("qwen.owner{gpu}.hops"), "residual hops", hops.receive[gpu].clone()),
                 None => {
@@ -2590,9 +2590,12 @@ mod tests {
         cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }.scoped(|| {
             let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(4)).unwrap();
             let occupied = 686_424_064;
-            let inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: (96 << 30) - occupied },
+            let mut inputs = single_inputs(&cfg, Baseline::Measured { free_bytes: (96 << 30) - occupied },
                 1, Some(131072), ResidentWeights(0), None);
+            inputs.pending_code_bytes = 32 << 20;
             let solved = admitted(&inputs).unwrap().1;
+            assert_eq!(solved.items(Location::coordinator(0)).unwrap().iter()
+                .filter(|item| item.group == "loaded code").map(|item| item.bytes).sum::<u64>(), inputs.pending_code_bytes);
             let owners: Vec<_> = solved.facts.allowances.iter().filter(|owner|
                 cuteafd_loader_placement::placement::sampled_baseline::is_source(&owner.source)).collect();
             assert_eq!(owners.len(), 1);

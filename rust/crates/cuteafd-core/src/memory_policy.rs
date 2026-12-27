@@ -5,10 +5,10 @@
 //! grows into what the fixed layout leaves, up to a KV max, and a launch is
 //! refused below the KV min.
 //!
-//! The reserve is a sum of named components. Families supply their measured
-//! components (CUDA context, loaded code, graphs, runtime growth), release padding and a
-//! `FAMILY_RESERVE` constant; the operator may replace the whole reserve with
-//! `GPU_RESERVE` / `SPARK_RESERVE`, which zeroes every built-in component.
+//! The reserve breakdown includes physical occupancy and policy reserves.
+//! `GPU_RESERVE` / `SPARK_RESERVE` replace policy reserves, including release
+//! padding. The planned or sampled CUDA context, program code and bounded
+//! graph cache remain charged.
 //! Installed once per process before planning or allocation, like the Spark
 //! reply formats.
 use serde::{Deserialize, Serialize};

@@ -875,8 +875,11 @@ impl Recipe for KimiRecipe {
                     ResidentWeight::from_allocation(&owner, ResidentWeights(fixed.weights)),
                     ByteCurve::fixed(fixed.weights, self.maximum_pages)));
             }
-            contract.components.push(Component::allocation(owner,
-                ByteCurve::fixed(fixed.bytes, self.maximum_pages), false, self.maximum_pages));
+            contract.components.push(if fixed.group == allocation::CONTEXT_ESTIMATE {
+                Component::fixed_occupancy(owner, self.maximum_pages)
+            } else {
+                Component::allocation(owner, ByteCurve::fixed(fixed.bytes, self.maximum_pages), false, self.maximum_pages)
+            });
         }
         if self.hop_spec.row_bytes > 0 {
             for (option, modes) in profiles.iter().enumerate() {
@@ -1430,6 +1433,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn planned_context_survives_gpu_reserve() {
+        let bytes = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
+        cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), unsampled_cards: true,
+            ..Default::default() }.scoped(|| {
+            let mut recipe = recipe();
+            recipe.fixed.push(FixedOwner { rank: 0, category: Category::Runtime,
+                group: allocation::CONTEXT_ESTIMATE.into(), bytes, weights: 0,
+                lifetime: Lifetime::RESIDENT, basis: Basis::Estimated });
+            let admitted = recipe.admit(single(), budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[]).unwrap()).unwrap();
+            assert_eq!(admitted.solved.items(Location::coordinator(0)).unwrap().iter()
+                .filter(|item| item.group == allocation::CONTEXT_ESTIMATE).map(|item| item.bytes).sum::<u64>(), bytes);
+        });
     }
 
     #[test]
