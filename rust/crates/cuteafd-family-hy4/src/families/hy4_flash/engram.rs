@@ -673,6 +673,7 @@ mod tests {
                     experts: 0,
                     owners: 0,
                     runtime: 0,
+                    load: 0,
                 }];
                 routed.len() + 1
             ],

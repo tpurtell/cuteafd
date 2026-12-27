@@ -63,6 +63,27 @@ pub fn required_namespace(snapshot: &Path, namespace: io::Result<(std::path::Pat
     }
 }
 
+/// Prices what a Spark holds besides its arena while it receives FITQ 2.0 layers.
+type Fitq2SparkReceiver = fn(&Path, &[&crate::formats::fitq2::RoutedLayerStaging]) -> anyhow::Result<u64>;
+static FITQ2_SPARK_RECEIVER: std::sync::OnceLock<Fitq2SparkReceiver> = std::sync::OnceLock::new();
+
+/// The receiver lives in a crate that depends on this one. The daemon installs its price at startup.
+pub fn register_fitq2_spark_receiver(price: Fitq2SparkReceiver) {
+    FITQ2_SPARK_RECEIVER.get_or_init(|| price);
+}
+
+/// What a Spark takes besides its arena while it loads the FITQ 2.0 `layers`, and has given back when it serves: the
+/// push receiver's memory for a snapshot in SparkNest, else the mounted reader's.
+pub fn fitq2_spark_load_bytes(snapshot: &Path, layers: &[&crate::formats::fitq2::RoutedLayerStaging])
+    -> anyhow::Result<u64> {
+    use anyhow::Context;
+    if layers.is_empty() { return Ok(0); }
+    if required_namespace(snapshot, namespace(snapshot))?.is_none() {
+        return Ok(crate::formats::fitq2::resident_accounting(&[], &[], layers)?.peak_transient_staging_bytes);
+    }
+    FITQ2_SPARK_RECEIVER.get().context("a plan of FITQ push loading to Sparks requires the daemon's receiver")?(snapshot, layers)
+}
+
 /// Concurrent H2D streams per push destination; admission shares this count.
 pub const COPY_STREAMS: usize = 4;
 

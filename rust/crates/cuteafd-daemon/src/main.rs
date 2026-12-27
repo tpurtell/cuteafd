@@ -2873,6 +2873,7 @@ fn main() -> Result<()> {
     }
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
+    shared::memory::push_fitq2::register_spark_receiver();
     families::glm5_flash::fitq2::push::register_push_pricer();
     families::glm54::startup::register_push_planner();
     families::ling33::startup::register_push_planner();

@@ -145,6 +145,8 @@ pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
     pub runtime: u64,
+    /// Held only while the experts load. The owners come after it.
+    pub load: u64,
 }
 
 /// What the encoded dense part of a FITQ 2.0 package needs on one card besides its weights.
@@ -1153,17 +1155,19 @@ impl Recipe for Hy4Inputs {
             if count < self.routed.len() {
                 for (rank, charge) in self.spark[count].iter().enumerate() {
                     let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                    for (kind, group, bytes, category) in [
-                        ("experts", "routed experts (header-exact intermediate slices)", charge.experts, Category::Experts),
-                        ("owners", "Spark rank I/O and execution owners", charge.owners, Category::Workspace),
-                        ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), charge.runtime, Category::Runtime),
+                    let load = Lifetime { first: Phase::Load, last: Phase::Load };
+                    for (kind, group, bytes, category, lifetime) in [
+                        ("experts", "routed experts (header-exact intermediate slices)", charge.experts, Category::Experts, Lifetime::RESIDENT),
+                        ("load", "Spark expert loading", charge.load, Category::Staging, load),
+                        ("owners", "Spark rank I/O and execution owners", charge.owners, Category::Workspace, Lifetime::TARGET),
+                        ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), charge.runtime, Category::Runtime, Lifetime::RESIDENT),
                     ] {
                         components.extend(
                             buffer(
                                 format!("hy4_flash.spark.{rank}.{kind}.{count}"),
                                 location,
                                 bytes,
-                                Lifetime::RESIDENT,
+                                lifetime,
                                 category,
                                 group,
                                 maximum,

@@ -11,6 +11,7 @@ use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes,
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{Mode, Policy, Request}};
+use cuteafd_loader_placement::push_load::fitq2_spark_load_bytes;
 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 
 use super::dense::{DenseModes, DensePrograms, DenseRows};
@@ -142,6 +143,12 @@ impl Launch {
             if n == 0 { return Ok(0); }
             Ok(rank_arena_layout(0, "spark-fitq2", &plans(&staged[staged.len() - n..]))?.bytes() as u64)
         }).collect()
+    }
+
+    /// What Spark `rank` takes only while it loads the last `n` routed layers, by `n`.
+    pub fn spark_loading(&self, rank: usize) -> Result<Vec<u64>> {
+        let staged = self.bank.spark_layers(&self.view, &self.catalog, rank, &self.catalog.cfg.routed_layers())?;
+        (0..=staged.len()).map(|n| fitq2_spark_load_bytes(self.view.snapshot(), &plans(&staged[staged.len() - n..]))).collect()
     }
 
     /// What the executions of Spark `rank` allocate.

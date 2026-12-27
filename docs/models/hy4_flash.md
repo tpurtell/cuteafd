@@ -49,6 +49,13 @@ native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. It
 Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
 4 Sparks, or with 2 RTX and Sparks, it is not tested yet.
 
+With a package in SparkNest the Sparks receive their experts by push, on 1, 2 or 4 Sparks beside one RTX or two (#1507);
+from any other folder they read them from the mount. This holds for `Hy4-flash-FITQ2-4bpw` and `Hy4.1-flash-FITQ2-4bpw`,
+which run the same code. The cards still read their encoded core and experts from the mount (#1509). The plan counts what
+a Spark holds only while it loads: the push receiver's buffers, or the mounted reader's. The execution buffers come after
+the load. Loading by push is checked without cards so far. `Hy4-flash-FITQ2-4bpw` is not planned to be run by push here,
+because its weights are no longer kept on the test machines.
+
 Prefill runs in INT8 on the RTX cards and on Sparks (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Where the experts prefill at 16 bits, a prompt's short last step does too, unless `PREFILL_ROWS` is 64: then the Sparks prefill in INT8, and so do the cards if `DECODE_ROWS` is at most 64. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts, on the RTX cards and on Sparks. INT8 experts on Sparks need a build with #1246; an older one is refused if the launch puts expert layers there, and starts with all of them on the RTX cards. With `DECODE_ROWS` above 64 the experts run a wider step as two launches of at most 64 rows, as the dense core does. Measured on 1 RTX PRO 6000 and 2 Sparks with Hy4-flash-FITQ2-4bpw: see [INT8 experts on Sparks](#int8-experts-on-sparks). `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
 Packages with one or two expert widths, such as `fq4` for all experts, run the same programs as packages with mixed widths.
 

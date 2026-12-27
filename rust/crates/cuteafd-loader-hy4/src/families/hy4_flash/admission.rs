@@ -213,7 +213,8 @@ pub fn build_spark_charges(
                     .collect::<Result<Vec<_>, _>>()?,
             )?
             .bytes as u64)
-        })
+        },
+        |_, _| Ok(0))
 }
 
 /// [`build_spark_charges`] of a FITQ 2.0 package.
@@ -226,13 +227,15 @@ fn fitq2_spark_charges(
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     let ranks = launch.bank.sparks;
     let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
+    let loading = (0..ranks).map(|rank| launch.spark_loading(rank)).collect::<anyhow::Result<Vec<_>>>()?;
     spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &launch.bank.spark_exports()?,
         |_, rank, executions| launch.spark_workspace(rank, executions),
-        |working, rank| Ok(arenas[rank][working.spark_layers.len()]))
+        |working, rank| Ok(arenas[rank][working.spark_layers.len()]),
+        |working, rank| Ok(loading[rank][working.spark_layers.len()]))
 }
 
 /// The charges of every Spark by the number of routed layers the cards hold. `workspace` is what a Spark's
-/// executions allocate, `arena` what its experts take.
+/// executions allocate, `arena` what its experts take, `load` what it holds beside them only while they load.
 #[allow(clippy::too_many_arguments)]
 fn spark_charges(
     routed: &[usize],
@@ -243,6 +246,7 @@ fn spark_charges(
     exports: &[u32],
     workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<u64>,
     arena: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
+    load: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
         return Ok(vec![Vec::new(); routed.len() + 1]);
@@ -276,7 +280,7 @@ fn spark_charges(
             (0..ranks)
                 .map(|rank| {
                     if count == routed.len() {
-                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 });
+                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0, load: 0 });
                     }
                     let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
                     let owner_ws = workspace(&working, rank, &executions)?;
@@ -292,7 +296,7 @@ fn spark_charges(
                     .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
                     .context("Hy4-flash Spark owners overflow")?;
                     let resident = arena(&working, rank)?;
-                    Ok(SparkCharge { experts: resident, owners, runtime })
+                    Ok(SparkCharge { experts: resident, owners, runtime, load: load(&working, rank)? })
                 })
                 .collect()
         })

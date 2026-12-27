@@ -1011,7 +1011,8 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
                         let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
-                        super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets)?
+                        let loading: Vec<u64> = inputs.spark[onboard_count].iter().map(|charge| charge.load).collect();
+                        super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets, &loading)?
                     }
                     None => SparkAdmission::plan_view(
                         &view,
@@ -1849,7 +1850,7 @@ mod tests {
             routed: routed.clone(),
             expert_usage: None,
             local: LocalPackage::Missing("synthetic".into()),
-            spark: vec![vec![SparkCharge { experts: 1 << 30, owners: 1 << 28, runtime: 1 << 28 }]; routed.len() + 1],
+            spark: vec![vec![SparkCharge { experts: 1 << 30, owners: 1 << 28, runtime: 1 << 28, load: 0 }]; routed.len() + 1],
             links: hy4_place::spark_link(0, 1, prefill, replies)?,
             budgets: vec![
                 hy4_place::planned_budget(0, 96u64 << 30, 96u64 << 30, 1u64 << 30),

@@ -668,3 +668,56 @@ fn a_report_without_a_layout_is_checked_as_well() -> Result<()> {
     }
     Ok(())
 }
+
+/// #1507: what only loading takes on a Spark is counted while the weights load, and a Spark without room for it is refused
+/// by name. A package in SparkNest has no plan without the daemon, which knows the receiver.
+#[test]
+fn a_spark_needs_room_to_load() -> Result<()> {
+    use cuteafd_loader_placement::placement::planner::Phase;
+    let dir = tempfile::tempdir()?;
+    let view = package_with_source(dir.path(), codes, true);
+    let report = plan(&view, [1, 2], |_, _| {})?;
+    let ledger = report.phase_ledger.as_ref().context("no ledger")?;
+    let owned = |phase| ledger.phases.iter().find(|row| row.budget == "spark1" && row.phase == phase).unwrap().owned;
+    assert!(owned(Phase::Load) < owned(Phase::Ready), "the execution buffers come after the load");
+
+    let checkpoint = Checkpoint::open_view(&view)?;
+    let model = crate::plan::families::hy4_flash::Model::open(&checkpoint)?;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let launch = Launch::open(&checkpoint, model.fitq2.clone().context("no catalog")?, &LaunchRequest { programs: &installed().programs,
+        gpus: 1, attention: AttentionPlacement::Heads, sparks: 2, rows: DenseRows { prefill: 4096, decode: 64 },
+        prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: replies.prefill(false) })?;
+    let prefill = PrefillShape { rows: 4096, waves: 1 };
+    let mut inputs = admission::gather(&FactsRequest {
+        checkpoint: &checkpoint, experts: Experts::Fitq2(&launch), cfg: &model.cfg, model_core: &model.core,
+        kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, dfly2: true, tp2_dflash: false,
+        manifest_path: Some(&installed().programs), coordinator: Coordinator::Planned { rtx_bytes: vec![SimulatedHost::raptor().gpu_bytes] },
+        attention: AttentionPlacement::Heads, spark_ranks: 2, spark_bytes: vec![110 << 30; 2], prefill, decode_rows: 64,
+        context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30),
+        host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true,
+        decode_graph_buckets: Default::default(), expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto,
+        vision_replicas: 1, media_cache_bytes: None,
+    })?;
+    let request = place::request(inputs.context, None, Onboard::Layers(20), prefill, Operation::Serving, None, replies);
+    let row = inputs.admit(request.clone())?.solved.phases.iter().find(|row| row.budget == "spark1" && row.phase == Phase::Load)
+        .cloned().context("no row")?;
+    let left = row.available - row.owned - row.opaque;
+    inputs.spark[20][1].load += left;
+    inputs.admit(request.clone())?;
+    inputs.spark[20][1].load += 1;
+    let error = inputs.admit(request).err().context("one byte too many was admitted")?.to_string();
+    assert!(error.contains("spark1") && error.contains("checkpoint loading"), "{error}");
+
+    rustix::fs::setxattr(view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, rustix::fs::XattrFlags::empty())?;
+    let held = |options: &mut LayoutOptions| options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(20));
+    let error = why(plan(&view, [1, 2], |_, options| held(options)));
+    assert!(error.contains("requires the daemon's receiver"), "{error}");
+    // With the number of layers left open the cards take them all, and the plan says why.
+    let cards = plan(&view, [1, 2], |_, _| {})?;
+    let notes = cards.memory_layout.as_ref().context("no layout")?.notes.join("\n");
+    assert!(cards.fits && notes.contains("requires the daemon's receiver"), "{notes}");
+    // Without Sparks nothing is received there.
+    let alone = plan(&view, [1, 0], |_, _| {})?;
+    assert!(alone.fits, "{:?}", alone.hints);
+    Ok(())
+}

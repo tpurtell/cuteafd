@@ -9,14 +9,14 @@ use cuteafd_loader_hy4::families::hy4_flash::fitq2::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{Fitq2RoutedPrograms, RoutedLayerStaging}, placement::SparkWorkingSet, plan::checkpoint::{CheckpointView, CoreView},
-    V41Exl3Layer,
+    push_load::fitq2_spark_load_bytes, V41Exl3Layer,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 
 use crate::shared::{
     experts::rtx::{
         exl3::{fitq2::RtxRoutedPreflight, Exl3Tp2, Exl3Tp2Weights},
-        RtxShard,
+        push::PushPolicy, RtxShard,
     },
     memory::device::Device,
     placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
@@ -69,10 +69,11 @@ fn shard(cards: usize, rank: usize) -> RtxShard {
 /// The admission of the Sparks that hold `working.spark_layers`, each inside its budget. Every Spark derives the same
 /// package, sizes and layers from its own copy of the checkpoint, and knows no second one: the admission names the package
 /// as a Spark opens it, not `view`, whose fingerprint also names the source of the Engram tables and the vision tower.
+/// A package in SparkNest is pushed to them. `loading` is what the plan counted on each Spark for the loading alone.
 pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank, working: &SparkWorkingSet,
-    model: ModelAdmission, budgets: &[usize]) -> Result<SparkAdmission> {
+    model: ModelAdmission, budgets: &[usize], loading: &[u64]) -> Result<SparkAdmission> {
     let world = bank.sparks;
-    ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world,
+    ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world && loading.len() == world,
         "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());
     bank.check_spark_layers(working.spark_layers.len())?;
     ensure!(model.executions.capacity() as usize == bank.rows,
@@ -81,16 +82,24 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         let layers = bank.spark_layers(view, catalog, rank, &working.spark_layers)?;
         Ok(layers.into_iter().map(|(_, plan)| plan).collect())
     }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
+    for (rank, (plans, &planned)) in plans.iter().zip(loading).enumerate() {
+        let bytes = fitq2_spark_load_bytes(view.snapshot(), &plans.iter().collect::<Vec<_>>())?;
+        ensure!(bytes == planned, "Spark {rank} takes {bytes} bytes to load its experts, and the plan counted {planned}");
+    }
     let own = CheckpointView::select(view.snapshot(), CoreView::Original)?;
     let packages: Vec<_> = (0..world).map(|rank| bank.spark_dir(rank)).collect();
     let Fitq2RoutedPrograms::Slots(slots) = bank.routed else { bail!("Hy4-flash has slot programs only") };
-    let seal = |admission: SparkAdmission| admission.with_fitq_slot_class(slots.class);
+    let push = !working.spark_layers.is_empty() && PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Required;
+    let seal = |admission: SparkAdmission| {
+        let admission = admission.with_fitq_slot_class(slots.class);
+        if push { admission.push_fitq2(bank.tile_order) } else { Ok(admission) }
+    };
     if bank.sparks_installed {
         let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
             plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],
         }).collect();
         return SparkAdmission::plan_fitq2(&own, GEOMETRY, working, world, model, bank.spark_programs(), &ranks)
-            .map(seal).context("Hy4-flash FITQ 2.0 experts on Sparks");
+            .and_then(seal).context("Hy4-flash FITQ 2.0 experts on Sparks");
     }
     let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
         plans: &plans[rank],
@@ -98,7 +107,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         device_budget: budgets[rank],
     })).collect::<Result<Vec<_>>>()?;
     SparkAdmission::plan_fitq2_remote_workers(&own, GEOMETRY, working, world, model, bank.spark_programs(), &ranks)
-        .map(seal).context("Hy4-flash FITQ 2.0 experts on Sparks")
+        .and_then(seal).context("Hy4-flash FITQ 2.0 experts on Sparks")
 }
 
 #[cfg(test)]

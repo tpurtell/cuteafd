@@ -84,6 +84,8 @@ pub struct SparkAdmission {
     execution_owners: Option<SparkExecutionOwners>,
     push_snapshot: Option<std::path::PathBuf>,
     push_manifest: Option<String>,
+    /// How the Sparks of a push group stage their FITQ 2.0 layers ([`Self::push_fitq2`]).
+    push_fitq2: Option<(&'static str, RoutedPrograms, cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)>,
     /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
     qwen4moe: Option<std::ops::Range<usize>>,
     /// Optional Remote Engram load plan (SparkNest bulk host-push or Spark-local parallel mount read).
@@ -161,6 +163,7 @@ impl SparkAdmission {
             execution_owners: None,
             push_snapshot: None,
             push_manifest: None,
+            push_fitq2: None,
             qwen4moe: None,
             engram_load: None,
             engram_prepopulated_map: None,
@@ -286,7 +289,7 @@ impl SparkAdmission {
         let push_view = catalog.and_then(|catalog| catalog.selected_view()).filter(|own| own.companion().is_some()).unwrap_or(view);
         ensure!(push_view.snapshot() == snapshot, "Spark admission catalog is another checkpoint than its workers'");
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
-            qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
+            push_fitq2: None, qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
     }
 
     /// The FITQ 2.0 slot class every rank runs. A Spark whose build lacks it refuses before it allocates.
@@ -329,7 +332,7 @@ impl SparkAdmission {
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
-            qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: view.clone() })
+            push_fitq2: None, qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: view.clone() })
     }
 
     /// Native FITQ 2.0 Spark rank admission built directly from `#1061`
@@ -501,6 +504,7 @@ impl SparkAdmission {
                 execution_owners: None,
                 push_snapshot: None,
                 push_manifest: None,
+                push_fitq2: None,
                 qwen4moe: None,
                 engram_load: None,
                 engram_prepopulated_map: None,
@@ -724,6 +728,7 @@ impl SparkAdmission {
             execution_owners,
             push_snapshot: None,
             push_manifest: None,
+            push_fitq2: None,
             qwen4moe: None,
             engram_load: None,
             engram_prepopulated_map: None,
@@ -1186,13 +1191,33 @@ impl SparkAdmission {
     pub fn start_with(self, peers: &[SocketAddr],
         coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>)
         -> Result<PendingSparkAdmission> {
-        self.start_group(peers, coordinator, None)
+        self.start_group(peers, coordinator)
+    }
+
+    /// Have the Sparks receive their admitted FITQ 2.0 layers in one push group. The cards can join it
+    /// ([`Self::load_fitq2_core_routed`]) or load on their own ([`Self::start`]).
+    pub fn push_fitq2(mut self, tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> Result<Self> {
+        use super::experts::rtx::push::PushPolicy;
+        ensure!(!self.selection.layers().is_empty() && self.execution_owners.is_some()
+            && self.push_view.fitq2().is_some() && !self.pushes(),
+            "FITQ push requires active FITQ Spark admission");
+        let snapshot = self.push_view.snapshot();
+        ensure!(PushPolicy::for_snapshot(snapshot)? == PushPolicy::Required, "FITQ push requires SparkNest");
+        let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&self.push_view)?;
+        let family = cuteafd_loader::plan::family_registry::detect(&inventory)
+            .context("unknown FITQ push family")?.id();
+        // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
+        let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
+        self.push_snapshot = Some(snapshot.to_owned());
+        self.push_fitq2 = Some((family, programs, tile_order));
+        self.selection = self.selection.with_push_weights();
+        Ok(self)
     }
 
     /// One provisional core arena, an optional packed exact arena and separately retired routed sets per GPU.
     /// Without a contract every view must be an exact record. Host budgets
     /// cover each rank’s recipe, packed tail, expected coverage and transform scratch.
-    pub fn load_fitq2_core_routed<'d, const N: usize>(mut self, peers: &[SocketAddr],
+    pub fn load_fitq2_core_routed<'d, const N: usize>(self, peers: &[SocketAddr],
         devices: [super::memory::device::Device<'d>; N],
         layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
         contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
@@ -1201,39 +1226,28 @@ impl SparkAdmission {
         sets: Vec<[super::memory::push_fitq2::RtxSet; N]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
         -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy};
+        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush};
         use super::memory::{push_fitq2_exact::CoordinatorWeights, push_fitq2_dense};
         let sparks = self.assignments.len();
-        ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
-            && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
-            && self.engram_load.is_none() && !self.pushes(),
-            "mixed FITQ push requires active FITQ Spark admission");
+        ensure!(sparks > 0 && sparks == peers.len() && self.engram_load.is_none(),
+            "mixed FITQ push requires one peer per admitted Spark and no remote tables");
         ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d|
             d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
             "FITQ needs one or two distinct coordinator devices in one library");
-        let snapshot = self.push_view.snapshot();
-        ensure!(PushPolicy::for_snapshot(snapshot)? == PushPolicy::Required,
-            "mixed FITQ push requires SparkNest");
-        let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&self.push_view)?;
-        let family = cuteafd_loader::plan::family_registry::detect(&inventory)
-            .context("unknown FITQ push family")?.id();
-        // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
-        let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
+        let this = self.push_fitq2(tile_order)?;
         let experts = CoordinatorExperts::fitq2_sets(sets);
-        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, N, experts)?;
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&this.push_view, None, N, experts)?;
         let mut core = std::array::from_fn(|_| None);
         let mut exact = std::array::from_fn(|_| None);
         let has_exact = packed.is_some();
         enum Arenas<P, S> { Packed(P), Single(S) }
         let dense = match packed {
-            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&self.push_view, layouts, plans,
+            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&this.push_view, layouts, plans,
                 devices, contract, dense_host_bytes, &mut core, &mut exact)?),
-            None => Arenas::Single(push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract,
+            None => Arenas::Single(push_fitq2_dense::prepare(&this.push_view, layouts, devices, contract,
                 dense_host_bytes, &mut core)?),
         };
-        self.push_snapshot = Some(snapshot.to_owned());
-        self.selection = self.selection.with_push_weights();
-        let pending = self.start_group(peers, Some((streams, ranks)), Some((family, programs, tile_order)))?;
+        let pending = this.start_group(peers, Some((streams, ranks)))?;
         let received = load_while_admitting(Some(pending), || {
             let (received, ()) = match dense {
                 Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
@@ -1246,9 +1260,7 @@ impl SparkAdmission {
     }
 
     fn start_group(mut self, peers: &[SocketAddr],
-        coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>,
-        fitq: Option<(&'static str, RoutedPrograms,
-            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)>)
+        coordinator: Option<(Vec<std::net::TcpStream>, super::memory::push_exl3::CoordinatorRanks)>)
         -> Result<PendingSparkAdmission> {
         ensure!(coordinator.is_none() || self.pushes(),
             "coordinator push ranks without a Spark push group");
@@ -1276,6 +1288,7 @@ impl SparkAdmission {
             let assignments = self.assignments.clone();
             let layers = self.selection.layers();
             let manifest = self.push_manifest.clone();
+            let fitq2 = self.push_fitq2;
             let view = self.push_view.clone();
             let cancel = pending.cancellation_handle();
             let (streams, ranks) = match coordinator {
@@ -1286,7 +1299,7 @@ impl SparkAdmission {
                 let mut pending = pending;
                 if let Some(snapshot) = snapshot {
                     if let Err(err) = pending.push_weights(streams, |offers| {
-                        if let Some((family, programs, tile_order)) = fitq {
+                        if let Some((family, programs, tile_order)) = fitq2 {
                             return super::experts::service::Fitq2SparkGroup {
                                 view: &view, family, layers: &layers, assignments: &assignments, programs, tile_order,
                             }.prepare(offers, ranks.as_ref(), &cuteafd_loader_placement::push_load::PushClient::default());
