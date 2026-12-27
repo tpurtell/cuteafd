@@ -99,7 +99,9 @@ def test_dense_union_and_package_owners():
     glm = [name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")]
     assert [assigned[name] for name in glm] == ["glm", "glm"]
     slots = hy4f + glm
-    assert len(assigned) == 30 + len(packages) + len(slots)
+    ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
+    assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
+    assert len(assigned) == 30 + len(packages) + len(slots) + len(ling_fp8)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
@@ -671,8 +673,9 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")
+    package_owners = {catalog.package_owner(job) for job in JOBS["all"][1:]}
     for owner in ("ling3", "ling33", "ergo", "glm54"):
-        if set(catalog.FAMILIES[owner]).isdisjoint(PROGRAM_GEOMETRIES):
+        if owner not in package_owners and set(catalog.FAMILIES[owner]).isdisjoint(PROGRAM_GEOMETRIES):
             expected_owners.remove(owner)
     assert {g.job.owner for g in groups} == expected_owners
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,

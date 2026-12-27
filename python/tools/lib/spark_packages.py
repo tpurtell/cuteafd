@@ -9,6 +9,10 @@ from pathlib import Path
 RANGES_PATH = Path(__file__).resolve().parents[3] / 'scripts/build/spark-package-ranges.json'
 
 
+LING33_FP8_GEOMETRIES = ('ling33', 'ling33_post10')
+LING33_FP8_CAPACITIES = '1,16,64,128,256,1024,2752,4096'
+
+
 def layout_policy():
     spec = importlib.util.spec_from_file_location(
         "spark_mxfp4_layouts", Path(__file__).with_name("mxfp4_layouts.py"))
@@ -120,6 +124,10 @@ def width_keys(intermediate: int, unit: int, world: int, *, exl3: bool = False,
 
 
 def package_worlds(family: str, format: str) -> list[int]:
+    # Ling-3.3's two activation packages share all ten H128 blocks. Emit
+    # every TP alias while the checkpoint launch range is being integrated.
+    if family in LING33_FP8_GEOMETRIES and format == 'fp8':
+        return list(range(1, 9))
     entry = package_entry(family, format)
     if entry.get('deprecated'):
         return entry['worlds']

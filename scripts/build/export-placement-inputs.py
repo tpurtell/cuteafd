@@ -169,6 +169,7 @@ def export_jobs(ernie55f_target=False):
     # The Mistral Large 4 examples retired (#1370), but release images still serve this package.
     experts.add("ml4:exl3-k45")
     experts.add("nemochonk_nano:mxfp4")
+    experts.update(f"{geometry}:fp8" for geometry in compare.LING33_FP8_GEOMETRIES)
     # Inkling 2 has no live example config yet; its MXFP8 W8A8, native dynamic-amax
     # NVFP4 W4A4 and K4 MC EXL3 expert packages are registered here.
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
@@ -229,7 +230,8 @@ def export_jobs(ernie55f_target=False):
             geometry = family + ("_bf16" if kind == "bf16" else "")
             suffix = "-bf16-weights" if kind == "bf16" else ""
             jobs.append((f"fp8/fp8-{family}{suffix}", "package_fp8_moe_aot.py", [
-                "--geometry", geometry, "--capacities", native_capacities,
+                "--geometry", geometry, "--capacities",
+                compare.routed_capacities(geometry, native_capacities),
                 "--layouts", "tp1" if family == "nemochonk_nano" else "tp1,tp2", "--role", "coordinator"]))
         elif family in ("inkling2", "inkling2_mini") and kind in ("mxfp8", "nvfp4a4"):
             jobs.append((f"fp8/fp8-{family}-{kind}", "package_fp8_moe_aot.py", [

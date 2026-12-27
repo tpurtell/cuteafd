@@ -1830,3 +1830,62 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     path.write_text(json.dumps({"programs": bad_m128}), encoding="utf-8")
     with pytest.raises(ValueError, match="m128 INT8 decode"):
         wip.check_programs("ling33", path)
+
+
+@pytest.mark.parametrize('arch,count', [(120, 0), (121, 6)])
+def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
+    wip = _load_module("ling33_fp8_scopes", SCRIPT)
+    pkg = _load_module("ling33_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    values = dict(FAMILY="ling33", MODEL_ID="inclusionAI/Ling-3.3-flash", SPARK_COUNT=str(count))
+    _, env = wip.config_scopes(values)
+    entries = "ling33:fp8;ling33_post10:fp8"
+    assert env["CUTEAFD_WIP_LING33_AOT"] == "ON"
+    assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == entries
+    assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (entries if count else "")
+    counts = env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"]
+    assert counts == ("ling33:fp8=6;ling33_post10:fp8=6" if count else "")
+    release = _load_module("ling33_fp8_release", ROOT / "scripts/build/release-scope.py")
+    config = tmp_path / "official.config"
+    config.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [{"name": "official", "config": str(config)}]}))
+    requirement, = release.requirements(ROOT, matrix, "official")
+    assert requirement["experts"] == entries.split(";")
+    assert requirement["spark_experts"] == (entries.split(";") if count else [])
+    assert "fitq_slot_packages" not in requirement
+    (tmp_path / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(ling33_fp8 NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES {arch})
+set(CUTEAFD_EXPERT_FAMILIES "{entries};glmf:fp8")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{counts}")
+set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
+set(Python3_EXECUTABLE "{sys.executable}")
+add_library(CUDA::cudart SHARED IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION /unused/libcudart.so)
+set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
+""")
+    build = tmp_path / "build"
+    subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), "-G", "Ninja"], check=True)
+    commands = (build / "build.ninja").read_text().splitlines()
+    for geometry in ("ling33", "ling33_post10", "glmf"):
+        line = next(c for c in commands if f"--geometry {geometry} " in c)
+        expected = "1,16,80,128,256,1024,4096" if geometry == "glmf" else "1,16,64,128,256,1024,2752,4096"
+        assert f"--capacities {expected} --exact-slices" in line
+        if geometry == "glmf":
+            continue
+        assert ("--layouts tp6" in line) == bool(count)
+        role = "spark" if count else "coordinator"
+        args = pkg.command_line().parse_args(["build", "--role", role, "--geometry", geometry,
+            "--exact-slices", "--build-dir", ".", "--output", ".", "--cuda-include", ".",
+            "--cuda-libdir", ".", "--runtime", "."])
+        if count:
+            from types import SimpleNamespace
+
+            base = SimpleNamespace(weights="fp8", intermediate=1280,
+                                   with_tp=lambda tp: SimpleNamespace(slice=((10 + tp - 1) // tp) * 128))
+            assert {"tp6", "tp6-w128", "tp6-w256"} <= set(pkg.package_layouts(base, args))
+            assert pkg.segmented_forms(base, True, True) == ("auto", "w8a16", "w8a8")
