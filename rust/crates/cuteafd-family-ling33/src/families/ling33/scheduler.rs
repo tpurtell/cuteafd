@@ -24,7 +24,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{round_frontier, EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc};
 
 /// How the chat template opens a message.
@@ -362,6 +362,14 @@ impl<'a, M, X> Backend<'a, M, X> {
         let mut placement = Placement { pages, ..Default::default() };
         self.step(&[(&mut placement, &[0])], &pool, false, true)?;
         self.guarded(|_| self.engine.drain())
+    }
+
+    /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
+    /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
+    pub fn record_graphs(&mut self, reserves: &[Resolved]) -> Result<()> {
+        self.engine.at_start(|| self.first_step())?;
+        let on_cards = self.host.borrow().onboard.clone();
+        self.engine.record_graphs(reserves, &on_cards)
     }
 
     /// Everything allocated for the engine, the head, the counters of the routes and the snapshots of the prefix cache. The

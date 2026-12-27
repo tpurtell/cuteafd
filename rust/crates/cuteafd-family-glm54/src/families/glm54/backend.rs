@@ -28,7 +28,7 @@ use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 /// The tower's side of a request.
@@ -199,6 +199,13 @@ impl<'a, M> Backend<'a, M> {
     pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
         Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, memory, marks: RefCell::default(), packing,
             profile: RefCell::default(), failed: Cell::new(false) }
+    }
+
+    /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
+    /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
+    pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
+        self.first_step().context("GLM-5.4's first step")?;
+        self.engine.record_graphs(reserves, placement)
     }
 
     /// Runs `steps` without graphs.
