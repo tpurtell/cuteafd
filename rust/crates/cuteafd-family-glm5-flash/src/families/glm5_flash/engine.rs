@@ -70,7 +70,7 @@ use cuteafd_transport::{
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
 };
 use std::cell::{Cell, RefCell};
-use crate::shared::experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard,
+use crate::shared::experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard, prime_programs,
     ExchangeDtype, FusedCombine, RouteCheck, RouteIdentity, RouteSource};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -2451,9 +2451,8 @@ impl<'a> GlmfEngine<'a> {
             let lanes = self.prefill_slots_of(rank, lanes)?;
             let w = if self.prefill_rows >= self.decode_rows { &lanes[0] }
                 else { decode.as_ref().context("TP2 priming decode workspace")? };
-            let layer = tp2.layers[0];
             self.on(rank, || {
-                self.prime_lane(rank, layer, tp2.ranks[rank].borrow_mut().as_mut(), &tp2.combine, w)?;
+                self.prime_lane(rank, tp2.ranks[rank].borrow_mut().as_mut(), &tp2.combine, w)?;
                 // SAFETY: the engine owns this stream.
                 unsafe { self.library.cuda_stream_synchronize(self.stream_of(rank)) }
             })?;
@@ -2461,8 +2460,8 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
-    /// One card's lane at every capacity, after its router and shared expert ran on `w`.
-    fn prime_lane(&self, rank: usize, layer: usize, experts: &mut (dyn RtxExpertLayer + 'a), combine: &FusedCombine<'a>,
+    /// Every program of one card's lane, after its router and shared expert ran on `w`.
+    fn prime_lane(&self, rank: usize, experts: &mut (dyn RtxExpertLayer + 'a), combine: &FusedCombine<'a>,
         w: &Workspace<'_>) -> Result<()> {
         let rows = w.rows;
         if experts.uses_fp8_input() {
@@ -2477,14 +2476,7 @@ impl<'a> GlmfEngine<'a> {
         let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
         // SAFETY: the caller keeps the maximum-capacity startup input/routes live until it has synchronized the stream.
         unsafe {
-            experts.prime(input, routes, self.stream_of(rank))?;
-            if experts.partial() == PartialDtype::F32 {
-                for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                    if capacity <= rows || capacity == 4096 {
-                        experts.enqueue(layer, capacity.min(rows), input, routes, self.stream_of(rank), &mut || {})?;
-                    }
-                }
-            }
+            prime_programs(experts, input, routes, rows, self.stream_of(rank))?;
         }
         self.add_shared(rank, experts, combine, w, rows, w.delta.buffer.ptr)
     }
@@ -2504,7 +2496,7 @@ impl<'a> GlmfEngine<'a> {
         self.router_on(0, w, weights, rows, &[Span { first: 0, rows }])?;
         self.ffn(w, weights, self.cfg.moe_intermediate, if wide { PREFILL_CAP } else { decode_cap(rows) },
             w.shared.buffer.ptr, Scalar::I32(rows as i32))?;
-        self.prime_lane(0, layer, local.experts.borrow_mut().as_mut(), &local.combine, w)?;
+        self.prime_lane(0, local.experts.borrow_mut().as_mut(), &local.combine, w)?;
         // SAFETY: the engine owns this stream.
         unsafe { self.library.cuda_stream_synchronize(self.stream) }
     }
@@ -5796,6 +5788,10 @@ impl Drop for LiveRowsScope<'_, '_> {
 #[cfg(test)]
 #[path = "engine/warm_exchange_tests.rs"]
 mod warm_exchange_tests;
+
+#[cfg(test)]
+#[path = "engine/prime_tests.rs"]
+mod prime_tests;
 
 #[cfg(test)]
 mod tp2_tests {

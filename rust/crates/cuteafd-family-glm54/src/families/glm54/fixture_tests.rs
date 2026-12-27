@@ -405,6 +405,7 @@ impl StepHost for Routed<'_, '_> {
             done => done,
         }
     }
+    fn on_card(&self, physical: usize) -> bool { self.call.on_card(physical) }
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> { if self.call.engine.gpus.len() == 2 { self.call.land(call, stream) } else { Ok(()) } }
     fn tap(&mut self, _: usize, _: Buffer, _: usize, _: *mut c_void) -> Result<()> { self.taps += 1; Ok(()) }
     fn head(&mut self, input: Buffer, rows: usize, stream: *mut c_void) -> Result<()> { self.call.head(input, rows, stream) }

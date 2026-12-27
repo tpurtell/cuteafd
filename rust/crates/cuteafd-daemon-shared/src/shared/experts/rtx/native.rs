@@ -7,7 +7,7 @@ use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event, Stre
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry, ExpertGeometry};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41ExpertOutputKind,
+    expert_usage::UsagePhase, CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41ExpertOutputKind,
     V41Tp2ExpertReducer,
 };
 use std::{ffi::c_void, rc::Rc};
@@ -863,6 +863,9 @@ impl RtxExpertLayer for NativeTp2<'_> {
     }
     fn device(&self) -> i32 {
         self.device.id
+    }
+    fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
+        self.states.iter().map(|state| (UsagePhase::Prefill, rows.min(state.kernel.info().capacity_rows as usize))).collect()
     }
     fn workspace_bytes(&self) -> usize {
         self.workspace_bytes
