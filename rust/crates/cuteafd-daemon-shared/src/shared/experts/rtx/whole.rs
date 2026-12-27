@@ -158,6 +158,7 @@ impl RtxExpertLayer for Whole<'_> {
     fn group_rows(&self, rows: usize) -> Result<usize> { Ok(self.experts.weight_read_group(rows, !self.experts.wire_input())?.0) }
     fn weight_read_bytes(&self) -> Result<usize> { Ok(self.experts.weight_read_bytes()) }
 
+    fn prime_rows(&self) -> usize { self.max_rows }
     unsafe fn prime(&mut self, input: ExpertInput, routes: Routes, stream: *mut c_void) -> Result<()> {
         let top = self.experts.module.info().capacity_for(self.max_rows).context("whole priming capacity")?;
         let capacities = self.experts.module.info().capacities.iter().copied()

@@ -156,6 +156,11 @@ pub trait RtxExpertLayer {
     fn prime_layers(&self) -> Vec<usize> {
         self.layers().first().copied().into_iter().collect()
     }
+    /// Steps of up to `rows` rows that between them launch every program this rank binds for one layer. One full step
+    /// serves a backend of one program, and one whose [`Self::prime`] launches them all.
+    fn prime_steps(&self, rows: usize) -> Vec<(cuteafd_ffi::expert_usage::UsagePhase, usize)> {
+        vec![(cuteafd_ffi::expert_usage::UsagePhase::Prefill, rows)]
+    }
     /// The device this rank executes on.
     fn device(&self) -> i32;
     /// Exact device bytes of the execution workspace (scratch and the routed
@@ -177,6 +182,9 @@ pub trait RtxExpertLayer {
     /// valid after the last [`Self::enqueue`] completes on its stream and
     /// until the next one.
     fn output(&self) -> *mut c_void;
+    /// Rows of its input and routes that [`Self::prime`] reads, whatever a step's rows. A backend with a `prime` of its
+    /// own names them here, and [`prime_programs`] refuses operands of fewer rows.
+    fn prime_rows(&self) -> usize { 0 }
     /// Initialize first-use kernels before queuing any peer waits. Native and
     /// EXL3 callers already prewarm their step packages; FP8 primes capacities.
     ///
@@ -225,9 +233,62 @@ pub trait RtxExpertLayer {
 
 }
 
+/// Launches every program `experts` binds for steps of up to `rows` rows: the [`RtxExpertLayer::prime_steps`] of one layer
+/// of each set of programs ([`RtxExpertLayer::prime_layers`]). CUDA may load a program at its first launch, which must not
+/// happen inside a graph capture or while the other GPU waits.
+///
+/// `rows` are the most the backend is admitted for: with fewer, its wider programs stay unlaunched, or it is an error where
+/// the backend's own `prime` would read past the operands.
+///
+/// # Safety
+/// `input` and `routes` hold `rows` initialized rows on the backend's device. No peer wait is queued on `stream`, which the
+/// caller drains before it changes them.
+pub unsafe fn prime_programs(experts: &mut dyn RtxExpertLayer, input: ExpertInput, routes: Routes, rows: usize,
+    stream: *mut c_void) -> Result<()> {
+    anyhow::ensure!(experts.prime_rows() <= rows, "the routed experts' warm-up reads {} rows, and its operands hold {rows}",
+        experts.prime_rows());
+    // SAFETY: forwarded caller obligations, and `prime` reads no row past `rows`; without a peer wait a failed launch has
+    // nothing to abort.
+    unsafe {
+        experts.prime(input, routes, stream)?;
+        for layer in experts.prime_layers() {
+            for (phase, rows) in experts.prime_steps(rows) {
+                experts.enqueue_phase(phase, layer, rows, input, routes, stream, &mut || {})?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    /// A backend whose `prime` reads more rows than the operands hold is refused before it launches anything.
+    #[test]
+    fn a_warm_up_never_reads_past_its_operands() {
+        struct Lane(Vec<usize>);
+        impl RtxExpertLayer for Lane {
+            fn shard(&self) -> RtxShard { RtxShard::Whole }
+            fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+            fn uses_fp8_input(&self) -> bool { false }
+            fn layers(&self) -> &[usize] { &[3] }
+            fn device(&self) -> i32 { 0 }
+            fn workspace_bytes(&self) -> usize { 0 }
+            fn output(&self) -> *mut c_void { std::ptr::null_mut() }
+            fn prime_rows(&self) -> usize { 128 }
+            unsafe fn prime(&mut self, _: ExpertInput, _: Routes, _: *mut c_void) -> Result<()> { self.0.push(128); Ok(()) }
+            unsafe fn enqueue(&mut self, _: usize, rows: usize, _: ExpertInput, _: Routes, _: *mut c_void,
+                _: &mut dyn FnMut()) -> Result<()> { self.0.push(rows); Ok(()) }
+        }
+        let null = std::ptr::null_mut();
+        for (rows, ran) in [(64, vec![]), (127, vec![]), (128, vec![128, 128]), (4096, vec![128, 4096])] {
+            let mut lane = Lane(Vec::new());
+            // SAFETY: the lane reads none of its operands.
+            let primed = unsafe { prime_programs(&mut lane, ExpertInput::Bf16(null), Routes { ids: null, weights: null }, rows, null) };
+            assert_eq!((primed.is_ok(), lane.0), (!ran.is_empty(), ran), "{rows} rows");
+        }
+    }
 
     #[test]
     fn sparse_inventory_maps_absolute_ids_without_filling_gaps() -> Result<()> {
