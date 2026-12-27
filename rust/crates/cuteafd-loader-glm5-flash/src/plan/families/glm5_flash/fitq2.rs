@@ -333,14 +333,14 @@ fn check_int8_core(view: &CheckpointView, launch: &DecodeLaunch<'_>) -> Result<(
 /// Whether the installed programs decode every expert of the target in INT8. A program that can't be read or belongs to
 /// another layout is an error of its own, like a build with only some of them.
 ///
-/// With `RTX_EXPERT_LAYERS=0` the cards run no expert and each Spark checks its own programs. The cards' package then
-/// only tells `auto` whether this build decodes experts in INT8, so it isn't asked if INT8 is `named` or if there is none.
+/// With `RTX_EXPERT_LAYERS=0` the cards run no expert and each Spark checks its own programs, so INT8 by name needs none
+/// here. `auto` still goes by the cards' programs: the Sparks' aren't known yet, and may be 16 bits only.
 fn check_int8_experts(view: &CheckpointView, launch: &DecodeLaunch<'_>, named: bool) -> Result<()> {
     let cards = launch.cards;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let package = rtx_package(programs, launch.experts, cards)?;
     let sparks_alone = launch.sparks > 0 && launch.onboard == Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
-    if sparks_alone && (named || !package.try_exists()?) { return Ok(()); }
+    if named && sparks_alone { return Ok(()); }
     fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
     rank_layout(programs, cards, false)?.check_int8_decode(&package, fitq_decode::MAX_ROWS as usize,

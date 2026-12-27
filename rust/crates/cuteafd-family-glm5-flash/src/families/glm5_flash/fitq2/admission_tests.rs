@@ -2649,7 +2649,7 @@ fn glmf_fitq2_plan_places_and_charges_the_tower() -> Result<()> {
 }
 
 /// With every expert layer on the Sparks, INT8 by name asks nothing of the cards' package: each Spark checks its own
-/// programs. `auto` goes by the cards' package if there is one, because it comes from the same build.
+/// programs. `auto` goes by the cards' package, and without its INT8 programs, or without all of it, stays at 16 bits.
 #[test]
 fn glmf_fitq2_experts_on_sparks_alone_decode_in_int8_without_the_cards_programs() -> Result<()> {
     let kit = DecodeKit::on(1)?;
@@ -2661,7 +2661,8 @@ fn glmf_fitq2_experts_on_sparks_alone_decode_in_int8_without_the_cards_programs(
     kit.falls_back(&[("auto", CORE)], &[], &alone, &named)?;
     kit.falls_back(&[("auto", CORE)], &["int8", "rtx:int8"], &["--rtx-expert-layers", "1"], &named)?;
     std::fs::remove_dir_all(&kit.package)?;
-    kit.runs(&all, &alone)?;
+    kit.runs(&all[1..], &alone)?;
+    kit.falls_back(&[("auto", CORE)], &[], &alone, &named)?;
     kit.falls_back(&[("auto", CORE)], &["int8", "rtx:int8"], &[], &named)
 }
 

@@ -2196,8 +2196,9 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     experts with a code that the installed programs (`m1`, `m16` and `m64-a8-decode`) lack, for a core whose joined
     matrices have different `sign_in` records, and for the core with `DECODE_GRAPH_BUCKETS=on`, because it has live-row
     programs at 16 bits only; INT8 experts run with bucketed graphs. A build with only some of a part's programs is
-    refused, with the names of the missing ones. At 64 rows the INT8 core takes 6 MB more scratch per card than at 16
-    bits, or 9 to 11 MB with whole MLA layers on one card. The bundled NextN drafter (developer builds) stays at 16 bits
+    refused, with the names of the missing ones. With `RTX_EXPERT_LAYERS=0`, `auto` still goes by the cards' programs;
+    if only the Sparks have INT8 ones, name `int8` or `rtx:int8` to use them. At 64 rows the INT8 core takes 6 MB more
+    scratch per card than at 16 bits, or 9 to 11 MB with whole MLA layers on one card. The bundled NextN drafter (developer builds) stays at 16 bits
     under `auto`. `int8` or `rtx:int8` by name reaches its experts too, but its dense core always decodes at 16 bits.
     Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter, build `82520dbdb3`), INT8 in core and
     experts against 16 bits on 7,500 generated positions of Standard-v2 (2026-12-27): KL 0.0244 against 0.0245, and
