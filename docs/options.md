@@ -883,7 +883,8 @@ programs of slot class X, which holds every expert code. A package runs on the s
 its codes, and the plan names it. In a slot, `./wip.sh --config CONFIG` picks the programs from
 the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
 ([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
-Sparks and always decode in 16 bits.
+Sparks and decode in INT8 by default ([`EXL3_DECODE`](#fitq-int8-decode)). From a package in SparkNest the Sparks
+receive their experts by push, from any other folder they read them from the mount.
 `EXPERT_USAGE=on` (default) counts the canonical rank-0 routes, including Spark
 routes but excluding graph startup and TP2 replicas; `off` omits its owners.
 `CONSOLE_TEXT=off` disables console token text even for unlocked viewers.
