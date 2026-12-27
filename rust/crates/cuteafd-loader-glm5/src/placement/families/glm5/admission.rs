@@ -726,13 +726,8 @@ impl DraftFacts {
         use cuteafd_loader_placement::shared::dense_read::MountLoad;
         let mut mount = MountLoad::default();
         for layout in layouts {
-            let upload = match storage {
-                LocalStorage::Push => layout.ml4_upload_bytes(true)?,
-                LocalStorage::Mount => {
-                    mount.merge(layout.mount_staging()?);
-                    layout.host_owner("host.sync_h2d")?.bytes
-                }
-            };
+            if storage == LocalStorage::Mount { mount.merge(layout.mount_staging()?); }
+            let upload = layout.ml4_upload_bytes(storage == LocalStorage::Push)?;
             self.sync_upload_bytes = self.sync_upload_bytes.max(upload as u64);
         }
         let (pinned, row_cache) = (mount.pinned_source, mount.full_row_cache);

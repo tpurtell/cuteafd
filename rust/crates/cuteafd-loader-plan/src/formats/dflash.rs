@@ -638,7 +638,7 @@ impl MlaDraftRuntimeLayout {
                 ensure!(total > 0 && shape.len() == 2 && shape[0] % total == 0, "draft absorption source geometry");
                 let head = (shape[0] / total).checked_mul(shape[1]).and_then(|n| n.checked_mul(element))
                     .context("draft absorption head overflow")?;
-                let per = STEP_BYTES / head;
+                let per = STEP_BYTES.checked_div(head).context("empty draft absorption head")?;
                 ensure!(per > 0, "draft absorption head exceeds the mount's bank");
                 step = step.max(per.min(heads) * head);
             } else {
@@ -646,11 +646,19 @@ impl MlaDraftRuntimeLayout {
                     let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
                     let row = columns.iter().try_fold(element, |bytes, &n| bytes.checked_mul(n))
                         .context("draft read row overflow")?;
-                    let (rows, width) = match weight.shard {
-                        Some(MlaDraftShard { axis: MlaDraftShardAxis::Rows, ranks, .. }) => (rows / ranks, row),
-                        Some(MlaDraftShard { axis: MlaDraftShardAxis::Columns, ranks, .. }) => (rows, row / ranks),
-                        None => (rows, row),
-                    };
+                    let (rows, width) = if let Some(MlaDraftShard { axis, rank, ranks }) = weight.shard {
+                        ensure!(ranks > 0 && rank < ranks && shape.len() == 2, "invalid draft matrix shard");
+                        match axis {
+                            MlaDraftShardAxis::Rows => {
+                                ensure!(rows % ranks == 0, "draft shard cuts a row group");
+                                (rows / ranks, row)
+                            }
+                            MlaDraftShardAxis::Columns => {
+                                ensure!(shape[1] % ranks == 0, "draft shard cuts a column group");
+                                (rows, row / ranks)
+                            }
+                        }
+                    } else { (rows, row) };
                     let batch = ReadBatch::new(rows, row, width, STEP_BYTES)?;
                     step = step.max(batch.packed_bytes);
                     cached = cached.max(batch.cached_bytes);
@@ -665,9 +673,14 @@ impl MlaDraftRuntimeLayout {
     pub fn ml4_upload_bytes(&self, pushed: bool) -> anyhow::Result<usize> {
         use anyhow::Context;
         let rotary = self.owners.iter().find(|owner| owner.id == "inverse_frequencies")
-            .context("ML4 draft rotary table missing")?.shape.iter().product::<usize>() * 4;
-        let scales = self.weight_destinations.iter().filter(|w| w.packing == MlaDraftPacking::UnitScale)
-            .map(|w| w.shape.iter().product::<usize>() * 2).max().unwrap_or(0);
+            .context("ML4 draft rotary table missing")?.shape.iter().try_fold(4usize, |n, &dim| n.checked_mul(dim))
+            .context("ML4 draft rotary table overflow")?;
+        let mut scales = 0;
+        for weight in self.weight_destinations.iter().filter(|w| w.packing == MlaDraftPacking::UnitScale) {
+            let bytes = weight.shape.iter().try_fold(2usize, |n, &dim| n.checked_mul(dim))
+                .context("ML4 draft unit scale overflow")?;
+            scales = scales.max(bytes);
+        }
         let checkpoint = if pushed { 0 } else { self.mount_step_bytes()? };
         Ok(rotary.max(scales).max(checkpoint).min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES))
     }
@@ -2401,6 +2414,7 @@ mod tests {
                 3, "n", 3, 0, false, false),
         ];
         for (layout, block, input, drafts, top_k, norms, own_requests) in cases {
+            if layout.tp2_rank() == Some(0) { check_ml4_load_geometry(&layout); }
             let label = format!("{:?} rank {:?}", layout.kind(), layout.tp2_rank());
             let sequences = layout.capacity().max_batch_sequences;
             assert_eq!(layout.block_views(0, block)?[0].backing, input, "{label}");
@@ -2440,6 +2454,29 @@ mod tests {
         assert!(draft_selector_workspace_bytes(usize::MAX / 256, 1).is_err());
         assert!(draft_selector_workspace_bytes(usize::MAX / 1024, 3).is_err());
         assert_eq!(draft_selector_workspace_bytes(usize::MAX / 512, 0).unwrap(), 256);
+    }
+
+    fn check_ml4_load_geometry(pair: &MlaDraftRuntimeLayout) {
+        for axis in [MlaDraftShardAxis::Rows, MlaDraftShardAxis::Columns] {
+            for ranks in [0, 2] {
+                let mut bad = pair.clone();
+                let weight = bad.weight_destinations.iter_mut().find(|w| w.packing == MlaDraftPacking::Direct
+                    && w.shard.is_some_and(|s| s.axis == axis)).unwrap();
+                weight.shard.as_mut().unwrap().ranks = ranks;
+                weight.sources[0].1[usize::from(axis == MlaDraftShardAxis::Columns)] += 1;
+                assert!(bad.mount_windows().is_err(), "{axis:?}, ranks={ranks}");
+            }
+        }
+        for scales in [false, true] {
+            let mut bad = pair.clone();
+            let shape = if scales {
+                &mut bad.weight_destinations.iter_mut().find(|w| w.packing == MlaDraftPacking::UnitScale).unwrap().shape
+            } else {
+                &mut bad.owners.iter_mut().find(|o| o.id == "inverse_frequencies").unwrap().shape
+            };
+            shape[0] = usize::MAX;
+            assert!(bad.ml4_upload_bytes(true).is_err());
+        }
     }
 
     #[test]
