@@ -2,6 +2,7 @@
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_compressor::{IndexBinding, IndexProposal, IndexScoreGeometry};
 use crate::families::deepseek_v41::v41_index_query::{IndexQueryOutput, IndexQueryGeometry};
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LayerStaging, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -181,7 +182,7 @@ impl IndexSelectionOutput<'_> {
 pub struct IndexSelectionStorage<'a> {
     // Drop the binding after the storage drain but before its borrowed stream.
     #[cfg(feature = "private-top512")]
-    fused: Rc<cuteafd_ffi::v41_selection::Binding<'a>>,
+    fused: Option<Rc<cuteafd_ffi::v41_selection::Binding<'a>>>,
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
     stream: Rc<LoadStream<'a>>,
@@ -268,7 +269,8 @@ impl<'a> IndexSelectionWave<'a> {
         Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
             rows as u64, unit as u64)?[1] as usize)
     }
-    pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32]) -> Result<Rc<IndexSelectionStorage<'a>>> {
+    pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32],
+        _step: Step) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
         let sizes = Self::sizes(unit)?;
         let stream = Rc::new(LoadStream { library, raw: library.cuda_stream_create()? });
@@ -276,7 +278,13 @@ impl<'a> IndexSelectionWave<'a> {
             #[cfg(feature = "private-top512")]
             // SAFETY: every storage retains this writer until after binding drop.
             // The library owns the module and stays ready through graph teardown.
-            fused: Rc::new(unsafe { library.v41_selector()?.bind(stream.raw)? }),
+            fused: match _step {
+                // One CTA per query trades parallelism for less score traffic.
+                // Keep the parallel scorer for decode and speculative verify,
+                // independent of the live batch width and graph bucket.
+                Step::Decode => None,
+                Step::Prefill => Some(Rc::new(unsafe { library.v41_selector()?.bind(stream.raw)? })),
+            },
             guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true,
             stream,
             buffers: sizes.into_iter().enumerate().map(|(i, bytes)| {
@@ -308,7 +316,7 @@ impl<'a> IndexSelectionWave<'a> {
     }
     pub fn new(library: &'a NativeLibrary, capacity: usize, budget: usize) -> Result<Self> {
         ensure!(Self::device_bytes(capacity)? <= budget, "index selection exceeds budget");
-        Self::on_storage(Self::storage(library, capacity, capacity, &[library.cuda_get_device()?])?)
+        Self::on_storage(Self::storage(library, capacity, capacity, &[library.cuda_get_device()?], Step::Decode)?)
     }
     /// Only selected IDs and source candidate blocks survive another stage.
     pub fn shared_device_bytes(capacity: usize) -> Result<usize> {
@@ -739,8 +747,15 @@ impl<'a> IndexSelectionWave<'a> {
                 self.acquire_scratch()?;
             }
         }
-        let fused = cfg!(feature = "private-top512") && !self.audit && self.async_audit.is_none()
-            && !causal_only(width, tiles, use_candidates, false);
+        #[cfg(feature = "private-top512")]
+        let binding = self.storage.fused.as_ref().filter(|_| {
+            fused::eligible(width, tiles, use_candidates, self.audit || self.async_audit.is_some(),
+                forced_eager, groups.len())
+        }).cloned();
+        #[cfg(feature = "private-top512")]
+        let fused = binding.is_some();
+        #[cfg(not(feature = "private-top512"))]
+        let fused = false;
         if !fused && defer {
             // SAFETY: this layer owns its staging region until the stream drains.
             unsafe {
@@ -757,7 +772,7 @@ impl<'a> IndexSelectionWave<'a> {
         }
         let enqueue = |wave: &Self| {
             #[cfg(feature = "private-top512")]
-            if fused {
+            if let Some(binding) = binding.as_deref() {
                 // Fold the upload into the token graph (base clear + kernel). Fused
                 // scoring reads lengths from metadata, never the separate plane.
                 // SAFETY: the bank belongs to this wave, the key fixes layer and
@@ -765,7 +780,7 @@ impl<'a> IndexSelectionWave<'a> {
                 let stream = wave.storage.stream.raw;
                 unsafe {
                     wave.storage.stream.library.copy_host_buffer_h2d_async(wave.b(0), host, rows * 48, stream)?;
-                    return wave.enqueue_fused(&wave.storage.fused, &geometry, &sources, &groups,
+                    return wave.enqueue_fused(binding, &geometry, &sources, &groups,
                         shared_blocks, rows, tiles, width, use_candidates, stream);
                 }
             }

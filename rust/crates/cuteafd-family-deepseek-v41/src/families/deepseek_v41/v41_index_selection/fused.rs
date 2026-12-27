@@ -4,6 +4,35 @@ use super::*;
 use cuteafd_ffi::v41_selection::Module;
 use cuteafd_ffi::v41_selection::{Binding, Mode, Plan};
 
+/// Call only on prefill storage. A single follower launch plus the upload
+/// falls below graph admission's three-node minimum. Keep the existing
+/// graph for that shape, including its first eager invocation.
+pub(super) fn eligible(
+    width: usize,
+    tiles: usize,
+    follower: bool,
+    audit: bool,
+    forced_eager: bool,
+    groups: usize,
+) -> bool {
+    !audit
+        && !causal_only(width, tiles, follower, false)
+        && (!follower || forced_eager || groups > 1)
+}
+
+#[test]
+fn prefill_preserves_audits_causal_bypass_and_follower_graphs() {
+    for eager in [false, true] {
+        assert!(!eligible(512, 1, false, false, eager, 1));
+        assert!(!eligible(1024, 1, false, true, eager, 1));
+        assert!(eligible(1024, 1, false, false, eager, 1));
+        assert!(eligible(WIDTH, 2, false, false, eager, 1));
+        assert_eq!(eligible(WIDTH, 2, true, false, eager, 1), eager);
+        assert!(eligible(WIDTH, 2, true, false, eager, 2));
+        assert!(!eligible(WIDTH, 2, true, true, eager, 2));
+    }
+}
+
 fn window(
     mut b: CuteafdDeviceBuffer,
     group: &ScoreGroup,

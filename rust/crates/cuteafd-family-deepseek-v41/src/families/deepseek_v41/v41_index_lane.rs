@@ -165,7 +165,7 @@ impl<'w, 'a> IndexLane<'w, 'a> {
             "index storage weight placement differs");
         let first = Self::next_owned(weights, device, 0);
         ensure!(first < LAYERS.len(), "GPU has no index producers");
-        let source = IndexSelectionWave::storage(weights.library, rows as usize, unit as usize, readers)?;
+        let source = IndexSelectionWave::storage(weights.library, rows as usize, unit as usize, readers, step)?;
         let reindex = if device.is_none_or(|gpu| weights.placement.is_some_and(|p| p.attention(20).ok() == Some(gpu as usize))) {
             Some(IndexSelectionWave::follower_storage(&source)?)
         } else { None };
