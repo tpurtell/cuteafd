@@ -44,17 +44,11 @@ is a static, CPU-only descriptor. It is registered in `REGISTRY` (`:162`).
   rows of one decode/verify request to a Spark. `None` means the family has
   no Spark experts.
 - **`prefill_limits() -> PrefillLimits`**
-  ([loader/serving_capacity/prefill_waves.rs:58](../../rust/crates/cuteafd-loader/src/serving_capacity/prefill_waves.rs#L58)).
-  Three parts:
-  - `estimate: PrefillEstimate` (`:22`), which is one of:
-    - `Timing { spark_ms, turnaround_ms, reference_ranks, reference_unit_rows, source }`:
-      measured S and T.
-    - `MeasuredWaves { waves, reference_ranks, larger_topology_waves, source }`:
-      a measured best k, used when there is no independent S/T.
-    - `Unmeasured`: two waves.
-  - `initial_unit_rows`: a measured starting unit (Step-5: 2048).
-  - Hard executor caps: `max_waves` (Qwen4: 2, because its mapped-PLE ring
-    has two slots), `max_unit_rows`, `capacities`.
+  ([serving_capacity/prefill_waves.rs](../../rust/crates/cuteafd-loader-placement/src/serving_capacity/prefill_waves.rs)):
+  what the family's executor can hold, not a preference: `max_waves`, `min_unit_rows`, `max_unit_rows`,
+  `max_span_rows` and `capacities`. The depth is the same for every family: a fixed `DEPTH` = 3 with Sparks and
+  one unit without. `max_waves` lowers it only where the executor holds fewer units (Ling-3.3-flash and
+  GLM-5.4: 1 with BMS key/value records). See "Waves and the 8192-row reserve" in section 3.
 - **`open() -> FamilyModel`** (`family.rs:55`), which carries the tensor
   contract (`accepts`, `experts`) and `placement()` (`:70`). `placement()` is
   the family's adapter over the shared solver (section 5).
@@ -62,28 +56,28 @@ is a static, CPU-only descriptor. It is registered in `REGISTRY` (`:162`).
 Worked examples:
 
 - GLM 5.3 / GLM Flash: [loader/plan/families/glm.rs:28](../../rust/crates/cuteafd-loader/src/plan/families/glm.rs#L28)
-  (`GLM5`: `Timing`; `GLM5_FLASH`: `MeasuredWaves`).
+  (`GLM5`, `GLM5_FLASH`).
 - DeepSeek: [deepseek.rs:25](../../rust/crates/cuteafd-loader/src/plan/families/deepseek.rs#L25).
 - Step-5: [step5.rs:339](../../rust/crates/cuteafd-loader/src/plan/families/step5.rs#L339).
 - Kimi: [kimi/mod.rs:254](../../rust/crates/cuteafd-loader/src/plan/families/kimi/mod.rs#L254).
 
-Every `source` string links the measurement it came from. Never put a family
+Every `One` reason names the measurement or issue it came from. Never put a family
 name, Spark-count threshold or per-family row cap in shared code: add a
 descriptor field instead.
 
 Current entries:
 
-| Family | LaneSupport | Prefill estimate |
-|---|---|---|
-| V4.1 | FixedTwo (C8 1.17×, C16 1.19×, #723) | MeasuredWaves k2 (`max_waves` 2: one target pass per slot), initial unit 2048 |
-| V4 | One (V4 Flash two-lane A/B pending) | MeasuredWaves k3 @ 6 |
-| GLM 5.3 | One (second graph set ≈3 GiB/GPU) | Timing S 13 ms, T 19.5 ms @ 6, 2752 rows |
-| GLM Flash | One (min-card two-lane A/B pending) | MeasuredWaves k2 @ 4, k3 above |
-| MiMo | One (measured 0.66–0.93×) | legacy (private prefill, below) |
-| Kimi K3 | One (predicted loss) | MeasuredWaves k3 @ 6 |
-| Step-5 | One (needs its own decode link) | MeasuredWaves k4 @ 6, initial unit 2048 |
-| Qwen4, dense Qwen | One (no Spark round trip) | Unmeasured, `max_waves: 2` |
-| Qwen4 MoE (`qwen4_moe`, Planned) | One (one retained 64-row decode slot; second slot schedule unmeasured, #744) | One wave (`max_waves: 1`), max unit 4096, capacities 64/128/4096; multi-wave qualification pending #326 |
+| Family | LaneSupport |
+|---|---|
+| V4.1 | FixedTwo (C8 1.17×, C16 1.19×, #723) |
+| V4 | One (V4 Flash two-lane A/B pending) |
+| GLM 5.3 | One (second graph set ≈3 GiB/GPU) |
+| GLM Flash | One (min-card two-lane A/B pending) |
+| MiMo | One (measured 0.66–0.93×) |
+| Kimi K3 | One (predicted loss) |
+| Step-5 | One (needs its own decode link) |
+| Qwen4, dense Qwen | One (no Spark round trip) |
+| Qwen4 MoE (`qwen4_moe`, Planned) | One (one retained 64-row decode slot; second slot schedule unmeasured, #744) |
 
 ### What a family must not do
 
@@ -659,8 +653,8 @@ the operator before cutting release cards.
    - `decode_lanes`: `One { reason }` until a two-lane A/B wins, and the reason
      must cite the issue;
    - `spark_decode` rows;
-   - `prefill_limits`: `MeasuredWaves`, `Timing` or `Unmeasured`, with
-     `source`;
+   - `prefill_limits`: only the capacity of the executor; the depth is the
+     fixed 3 for every family;
 3. Write the placement adapter: a `PlacementRequest` builder over the shared
    solver (`loader/placement/families/`). Charge every owner with a category
    and group before allocation, and don't run a private pool or onboard policy.
