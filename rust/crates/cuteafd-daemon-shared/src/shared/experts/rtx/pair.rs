@@ -375,14 +375,7 @@ impl<'a> Whole<'a> {
         let mut backend = self.backend.try_borrow_mut()?;
         // SAFETY: startup operands are initialized and exclusively owned on this serialized stream.
         unsafe {
-            backend.prime(input, routes, stream)?;
-            for layer in backend.prime_layers() {
-                for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                    if capacity <= rows || capacity == 4096 {
-                        backend.enqueue(layer, capacity.min(rows), input, routes, stream, &mut || {})?;
-                    }
-                }
-            }
+            super::prime_programs(&mut **backend, input, routes, rows, stream)?;
             let count = rows.checked_mul(self.hidden).context("whole routed prime output extent")?;
             match &self.add {
                 WholeCombine::Bf16(add) => add.launch(CuteafdDeviceBuffer {
@@ -843,21 +836,7 @@ impl<'a> Pair<'a> {
             let stream = self.devices[rank].stream;
             // SAFETY: caller owns initialized startup buffers; no peer waits exist.
             unsafe {
-                backend.prime(input, routes, stream)?;
-                for layer in backend.prime_layers() {
-                    for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                        if capacity <= rows || capacity == 4096 {
-                            backend.enqueue(
-                                layer,
-                                capacity.min(rows),
-                                input,
-                                routes,
-                                stream,
-                                &mut || {},
-                            )?;
-                        }
-                    }
-                }
+                super::prime_programs(&mut **backend, input, routes, rows, stream)?;
                 self.combine_output(&**backend, shared, out, rows, stream)?;
                 self.library.cuda_stream_synchronize(stream)
             }
@@ -1867,8 +1846,8 @@ mod tests {
         }
     }
 
-    /// A host half that binds one set of programs for each of `sets` and notes the layers it runs.
-    struct TwoSets<'a> { half: HostHalf<'a>, sets: Vec<usize>, ran: std::rc::Rc<std::cell::RefCell<Vec<usize>>> }
+    /// A host half that binds one set of programs for each of `sets`, of two capacities each, and notes the steps it runs.
+    struct TwoSets<'a> { half: HostHalf<'a>, sets: Vec<usize>, ran: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>> }
 
     impl super::RtxExpertLayer for TwoSets<'_> {
         fn shard(&self) -> super::RtxShard { self.half.shard() }
@@ -1876,12 +1855,15 @@ mod tests {
         fn uses_fp8_input(&self) -> bool { self.half.uses_fp8_input() }
         fn layers(&self) -> &[usize] { self.half.layers() }
         fn prime_layers(&self) -> Vec<usize> { self.sets.clone() }
+        fn prime_steps(&self, rows: usize) -> Vec<(super::UsagePhase, usize)> {
+            vec![(super::UsagePhase::Decode, 3), (super::UsagePhase::Prefill, rows)]
+        }
         fn device(&self) -> i32 { self.half.device() }
         fn workspace_bytes(&self) -> usize { self.half.workspace_bytes() }
         fn output(&self) -> *mut std::ffi::c_void { self.half.output() }
         unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: super::ExpertInput, routes: super::Routes,
             stream: *mut std::ffi::c_void, abort: &mut dyn FnMut()) -> anyhow::Result<()> {
-            self.ran.borrow_mut().push(layer);
+            self.ran.borrow_mut().push((layer, rows));
             // SAFETY: the caller's contract, forwarded.
             unsafe { self.half.enqueue(layer, rows, input, routes, stream, abort) }
         }
@@ -1918,8 +1900,7 @@ mod tests {
                 // SAFETY: initialized maximum-row planes on idle streams.
                 unsafe { pair.prime(rank, ExpertInput::Bf16(at(0)), Routes { ids: at(1), weights: at(2) }, ROWS,
                     SharedHalf::F32 { half: planes[rank][3].buffer, sum: planes[rank][4].buffer }, at(5))?; }
-                let once = [1, 16, 80, 128, 256, 1024, 4096].into_iter().filter(|&capacity| capacity <= ROWS || capacity == 4096).count();
-                let expected: Vec<usize> = sets.iter().flat_map(|&layer| vec![layer; once]).collect();
+                let expected: Vec<_> = sets.iter().flat_map(|&layer| [(layer, 3), (layer, ROWS)]).collect();
                 assert_eq!(*ran[rank].borrow(), expected, "rank {rank} with sets {sets:?}");
             }
         }

@@ -156,6 +156,11 @@ pub trait RtxExpertLayer {
     fn prime_layers(&self) -> Vec<usize> {
         self.layers().first().copied().into_iter().collect()
     }
+    /// Steps of up to `rows` rows that between them launch every program this rank binds for one layer. One full step
+    /// serves a backend of one program, and one whose [`Self::prime`] launches them all.
+    fn prime_steps(&self, rows: usize) -> Vec<(cuteafd_ffi::expert_usage::UsagePhase, usize)> {
+        vec![(cuteafd_ffi::expert_usage::UsagePhase::Prefill, rows)]
+    }
     /// The device this rank executes on.
     fn device(&self) -> i32;
     /// Exact device bytes of the execution workspace (scratch and the routed
@@ -223,6 +228,27 @@ pub trait RtxExpertLayer {
         unsafe { self.enqueue(layer, rows, input, routes, stream, abort) }
     }
 
+}
+
+/// Launches every program `experts` binds for steps of up to `rows` rows: the [`RtxExpertLayer::prime_steps`] of one layer
+/// of each set of programs ([`RtxExpertLayer::prime_layers`]). CUDA may load a program at its first launch, which must not
+/// happen inside a graph capture or while the other GPU waits.
+///
+/// # Safety
+/// `input` and `routes` hold `rows` initialized rows on the backend's device. No peer wait is queued on `stream`, which the
+/// caller drains before it changes them.
+pub unsafe fn prime_programs(experts: &mut dyn RtxExpertLayer, input: ExpertInput, routes: Routes, rows: usize,
+    stream: *mut c_void) -> Result<()> {
+    // SAFETY: forwarded caller obligations; without a peer wait a failed launch has nothing to abort.
+    unsafe {
+        experts.prime(input, routes, stream)?;
+        for layer in experts.prime_layers() {
+            for (phase, rows) in experts.prime_steps(rows) {
+                experts.enqueue_phase(phase, layer, rows, input, routes, stream, &mut || {})?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
