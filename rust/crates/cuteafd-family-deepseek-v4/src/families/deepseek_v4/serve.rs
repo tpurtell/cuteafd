@@ -504,6 +504,20 @@ fn action_rooms(limits: &[usize], width: usize, rows: usize, start: usize) -> Ve
     rooms
 }
 
+/// Choose the narrowest installed width covering the plan. Even a short
+/// grant runs the entire block, so exclude tails before rotating workspace
+/// slots. Their zero room leaves the anchor in its original verifier row order.
+fn draft_rooms(mut depths: Vec<usize>, starts: &[usize], native: usize, max_context: usize,
+    rows: usize, round: usize) -> (usize, Vec<usize>) {
+    let longest = depths.iter().copied().max().unwrap_or(0);
+    let block = draft_widths(native).into_iter().find(|&width| width >= longest).unwrap_or(native);
+    if longest == 0 { return (block, depths); }
+    for (depth, &start) in depths.iter_mut().zip(starts) {
+        if !super::engine::draft_fits(start, block, max_context) { *depth = 0; }
+    }
+    (block, action_rooms(&depths, block, rows, round))
+}
+
 /// One global verifier budget, including requests that did not draft.
 #[allow(clippy::too_many_arguments)]
 fn speculative_step(
@@ -528,12 +542,8 @@ fn speculative_step(
     let round_started = Instant::now();
     let requests: Vec<_> = active.iter().zip(&limits).map(|(request, &room)| (request.ticket.id(), room)).collect();
     let depths = shared.plan(&requests, engine.verify_rows);
-    // The narrowest installed block that covers the longest planned draft; the drafter's
-    // workspace fits `rows / block` participants, rotated so none is starved.
-    let longest = depths.iter().copied().max().unwrap_or(0);
-    let block = draft_widths(native).into_iter().find(|&width| width >= longest).unwrap_or(native);
-    let wanted: Vec<usize> = depths.iter().map(|&depth| depth.min(block)).collect();
-    let rooms = if longest == 0 { vec![0; active.len()] } else { action_rooms(&wanted, block, engine.verify_rows, *round as usize) };
+    let starts: Vec<usize> = active.iter().map(|a| a.placement.len).collect();
+    let (block, rooms) = draft_rooms(depths, &starts, native, engine.max_context, engine.verify_rows, *round as usize);
     *round += 1;
     let noise = engine.cfg.dspark_noise_token_id as u32;
     let draft_indices: Vec<usize> = rooms.iter().enumerate().filter_map(|(i, &room)|
@@ -574,7 +584,6 @@ fn speculative_step(
     let total_rows: usize = sequences.iter().map(Vec::len).sum();
     ensure!(total_rows <= engine.verify_rows, "shared V4 verifier budget exceeded");
     let lengths: Vec<_> = sequences.iter().map(|rows| rows.len() - 1).collect();
-    let starts: Vec<usize> = active.iter().map(|a| a.placement.len).collect();
     let before: Vec<usize> = active.iter().map(|a| a.history.len()).collect();
     let round_starts = starts.clone();
     let trace = history::replay_trace();
@@ -1423,6 +1432,25 @@ mod tests {
             .split_once("} else if rows > 1 {").unwrap().0;
         assert!(decode.contains("engine.verify_device("));
         assert!(!decode.contains("engine.prefill_device("));
+    }
+
+    #[test]
+    fn dspark_skips_only_tails_that_cannot_run_the_selected_block() {
+        use crate::shared::draft::length::DraftLength;
+
+        // Three positions left allow one verified draft after the anchor
+        // and final output. A longer peer forces the full five-row block.
+        let length = DraftLength { draft_length: Some(4), ..Default::default() };
+        let mut policy = DraftPolicy::new(length, 5, cuteafd_core::HeadScore::None);
+        let depths = policy.plan(&[(1, 1), (2, 62)], 64);
+        assert_eq!(depths, [1, 4]);
+        assert_eq!(draft_rooms(depths, &[4093, 512], 5, 4096, 64, 0), (5, vec![0, 4]));
+        // The same tail fits the narrow block exactly.
+        assert_eq!(draft_rooms(vec![1], &[4093], 5, 4096, 64, 0), (3, vec![1]));
+        // Rotation starts at the ineligible member. Both eligible requests
+        // keep their positions, including the exact fit with a short grant.
+        assert_eq!(draft_rooms(vec![4, 1, 2], &[512, 4092, 4091], 5, 4096, 10, 1),
+            (5, vec![4, 0, 2]));
     }
 
     #[test]
