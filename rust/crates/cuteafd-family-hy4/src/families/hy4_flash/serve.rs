@@ -323,6 +323,14 @@ fn select_source(args: &ServeArgs, view: cuteafd_loader_placement::plan::checkpo
     Ok((view, no_vision))
 }
 
+/// The checkpoint that must push `view`'s tower on its own: a mounted package may take its tower from SparkNest.
+fn tower_pushed_alone(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Option<&std::path::Path>> {
+    use crate::shared::experts::rtx::push::PushPolicy;
+    let tower = second_source::tower_snapshot(view)?;
+    Ok((PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount
+        && PushPolicy::for_snapshot(tower)? == PushPolicy::Required).then_some(tower))
+}
+
 /// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for programs of the capacities
 /// `exports`.
 pub(super) fn spark_model(
@@ -1113,7 +1121,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 &worker_args.native_lib, &library, &device_ids, vision_placement,
                 cuteafd_loader_io::media::ImageFamily::Hy4Flash,
                 inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
-            let media_push = std::mem::take(&mut media.push);
+            let mut media_push = std::mem::take(&mut media.push);
+            if let Some(tower) = tower_pushed_alone(&view)? {
+                crate::shared::experts::rtx::push::load_alone_with_media(tower, &devices, std::mem::take(&mut media_push), || Ok(()))?;
+            }
             library.cuda_set_device(worker_args.device)?;
 
             // Use the same ordered reduction on singleton decode and multi-row verify.
@@ -1391,6 +1402,27 @@ mod tests {
         assert_eq!(reason(&["--requested-vision", "auto"])?, Some(NO_TOWER));
         assert_eq!(reason(&["--requested-vision", "off"])?, None);
         assert_eq!(reason(&[])?, None);
+        Ok(())
+    }
+
+    /// Package and tower may lie in different places. Only a mounted package leaves the tower's push to a group of its own.
+    #[test]
+    fn a_mounted_package_pushes_a_sparknest_tower_alone() -> anyhow::Result<()> {
+        use crate::shared::placement::fitq2_fixture::mark_namespace;
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::{test_fixture::{package, source, tower_shapes, Vit}, with_source};
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        for (vit, package_pushed, source_pushed) in [(Vit::Encoded, false, false), (Vit::Encoded, false, true),
+            (Vit::Encoded, true, false), (Vit::Encoded, true, true), (Vit::Plain, false, true)] {
+            let (dir, tables) = (tempfile::tempdir()?, tempfile::tempdir()?);
+            package(dir.path(), vit);
+            source(tables.path(), &tower_shapes());
+            if package_pushed { mark_namespace(dir.path())?; }
+            if source_pushed { mark_namespace(tables.path())?; }
+            let view = with_source(CheckpointView::select(dir.path(), CoreView::Original)?, Some(tables.path()),
+                cuteafd_loader_plan::plan::MediaMode::Auto)?;
+            let alone = matches!(vit, Vit::Encoded) && !package_pushed && source_pushed;
+            assert_eq!(super::tower_pushed_alone(&view)?, alone.then_some(tables.path()));
+        }
         Ok(())
     }
 

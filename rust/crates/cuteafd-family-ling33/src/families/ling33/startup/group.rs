@@ -5,7 +5,7 @@
 //! its own before the engine's weights, so the plan charges the larger of the two groups ([`admit_transfer`]).
 use crate::families::ling33::weights_push::{Delivered, Group, Peers};
 use crate::shared::{
-    experts::rtx::{dense::HostStaging, push::{ring_bytes, PushPolicy}},
+    experts::rtx::{dense::HostStaging, push::{alone_host_bytes, ring_bytes, PushPolicy}},
     memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}},
     vision::TowerSpec,
 };
@@ -103,13 +103,6 @@ impl<const N: usize> Receivers<N> {
     }
 }
 
-/// The coordinator push registers one ring per card even if only one card holds the tower.
-fn tower_host_bytes(cards: usize, staging: HostStaging) -> Result<u64> {
-    let payload = staging.bytes()?;
-    Ok(ring_bytes()?.checked_mul(cards).and_then(|rings| rings.checked_add(payload))
-        .context("Ling-3.3 tower push staging overflow")?.try_into()?)
-}
-
 /// The receivers of one card or two.
 pub enum Transfer {
     Single(Receivers<1>),
@@ -140,7 +133,7 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
-            let tower = tower_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
+            let tower = alone_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
             let engine = receivers.charges.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
                 .map(|owner| owner.bytes).sum::<u64>();
             if tower > engine {

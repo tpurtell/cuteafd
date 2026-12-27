@@ -5926,7 +5926,8 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     config = _qwen4_moe_config()
     config["vision_config"] = {"model_type": "qwen4_vision"}
     plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024,
-            "encoder_plan_hash": "ab" * 32, "encoder": {"kind": {"kind": "off"}, "replicas": []}}
+            "encoder_plan_hash": "ab" * 32,
+            "encoder": {"kind": {"kind": "off"}, "replicas": [], "reason": "no room for the tower"}}
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "DECODE_GRAPHS=on\nVISION=auto\nPREFILL_PACKING=exact\n")
     result = _family_launch_result(tmp_path / "auto", config, "Qwen/Qwen4-35B-A3B-FP8",
@@ -5939,6 +5940,7 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     assert _kv_flag(serve, "--decode-graph-buckets") == bucket_mode
     assert _kv_flag(serve, "--vision") == "off"
     assert _kv_flag(serve, "--requested-vision") == "auto"
+    assert "vision auto disabled: no room for the tower" in result.stderr.splitlines()
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr

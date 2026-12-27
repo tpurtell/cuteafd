@@ -486,6 +486,23 @@ pub mod tests {
         drop(contribution);
         assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
     }
+    /// Publishing a tower whose weights no push delivered would serve images from zeros.
+    #[test]
+    fn a_mounted_checkpoint_refuses_a_deferred_tower() {
+        let root = tempfile::tempdir().unwrap();
+        let (commit, committed) = mpsc::channel();
+        let (_ack, acknowledgement) = mpsc::sync_channel(1);
+        let (cancel, _) = mpsc::channel();
+        let thread = std::thread::spawn(move || assert_eq!(committed.recv(), Ok(false)));
+        let owner = Arc::new(OwnerThread::new(thread, cancel));
+        let mut media = Contribution::prepare(0, None, None, None, Some((commit, acknowledgement, owner))).unwrap();
+        let metadata = cuteafd_loader_io::SafetensorsTensorMetadata { name: "patch".into(), dtype: cuteafd_core::DType::Bf16,
+            shape: vec![8], byte_offset: 0, byte_length: 16 };
+        append(&mut media.records, 0, 4096, 16, &root.path().join("weights"), &metadata, 0, ReadTransform::Direct).unwrap();
+        let error = crate::shared::experts::rtx::push::load_alone_with_media(root.path(), &[], media,
+            || -> Result<()> { panic!("loaded") }).unwrap_err();
+        assert!(error.to_string().contains("a mounted checkpoint has no push records"), "{error:#}");
+    }
     #[cfg(test)]
     #[test]
     fn commit_waits_for_owner_ack_and_propagates_failure() {

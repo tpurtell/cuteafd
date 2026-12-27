@@ -5524,9 +5524,11 @@ if kind=="spark":
     assert len(ranks)==len(set(ranks)) and all(r in json.loads(sys.argv[2]) for r in ranks)
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)),cap)
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-",cap)
-elif kind=="off": print("off",h,"-",cap)
+elif kind=="off":
+    if sys.argv[3]=="auto" and e and e.get("reason"): print("vision auto disabled: "+e["reason"],file=sys.stderr)
+    print("off",h,"-",cap)
 else: raise ValueError("idle-host launch needs an explicit inventory")
-' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$deployment_json")"
+' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" "$vision" <<<"$deployment_json")"
   read -r vision encoder_hash rank_csv encoder_max_tokens <<<"$selected"
   if [[ "$vision" == spark:* ]]; then
     IFS=, read -r -a encoder_ranks <<<"$rank_csv"

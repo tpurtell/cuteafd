@@ -64,6 +64,13 @@ pub fn ring_bytes() -> Result<usize> {
     RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
 }
 
+/// Host memory of a [`load_alone`] group. Every card registers a ring, even one that receives nothing.
+pub fn alone_host_bytes(cards: usize, staging: super::dense::HostStaging) -> Result<u64> {
+    let payload = staging.bytes()?;
+    Ok(ring_bytes()?.checked_mul(cards).and_then(|rings| rings.checked_add(payload))
+        .context("standalone push staging overflow")?.try_into()?)
+}
+
 /// The group of `SparkAdmission::load_fitq2_core_routed` for a layout without Sparks: the cards hold every expert.
 pub fn load_fitq2_alone<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     devices: [crate::shared::memory::device::Device<'d>; N],

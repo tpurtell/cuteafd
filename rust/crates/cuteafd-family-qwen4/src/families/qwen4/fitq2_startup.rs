@@ -790,6 +790,17 @@ pub(super) fn check_tower_home(args: &EngineArgs) -> Result<()> {
     Ok(())
 }
 
+/// Host memory the tower's own push takes: nothing without a tower on a card or for a mounted snapshot.
+fn tower_push_bytes(args: &EngineArgs, cfg: &Qwen4Config) -> Result<u64> {
+    use crate::shared::experts::rtx::push::{alone_host_bytes, PushPolicy};
+    let Some(EncoderKind::Rtx { gpu }) = args.serving_encoder.as_ref().map(|encoder| &encoder.kind) else { return Ok(0) };
+    if PushPolicy::for_snapshot(&args.snapshot)? == PushPolicy::Mount { return Ok(0); }
+    let home = cuteafd_loader_plan::plan::MediaMode::Rtx(Some(*gpu));
+    let (spec, _) = super::media::validated_tower_spec(&args.snapshot, cfg.architecture, home)?
+        .context("the planned vision tower is not in the package")?;
+    alone_host_bytes(1 + usize::from(args.split_device.is_some()), spec.push_host_staging()?)
+}
+
 /// Solve and enforce Qwen4 MoE native FITQ 2.0 live per-rank memory admission from
 /// post-program-load RTX `(free_bytes, total_bytes)` samples (and optional live Spark
 /// samples), strictly BEFORE any weight upload or KV allocation.
@@ -1196,12 +1207,12 @@ fn assess_fitq2_host(
 
     // Charge #1061 transient coordinator weight-staging peak during Phase::Load (released
     // before target KV / warmup / ready).
-    // Mounted uploads are serial. Both push ranks receive concurrently.
+    // Mounted uploads are serial. Both push ranks receive concurrently. The tower's push ends before either.
     let load_staging_peak_bytes = match push {
         Some(group) => group.staging_bytes()?,
         None => live_fitq2.staging.rtx_accounting.iter()
             .map(|a| a.peak_transient_staging_bytes).max().unwrap_or(0),
-    };
+    }.max(tower_push_bytes(args, cfg)?);
     if load_staging_peak_bytes > 0 {
         facts.allocations.push(Allocation::buffer(
             "qwen.host.fitq2.load_staging",
@@ -3048,6 +3059,17 @@ pub(super) mod tests {
             assert_eq!(host.host.loaded_media_cache, 8 << 30);
             assert!(host.peak_required_bytes > text_host.peak_required_bytes);
         }
+        // A SparkNest package pushes its tower before the weights load: a ring on each card and what the tower converts.
+        let converted = spec.push_host_staging()?.bytes()?;
+        let push = (2 * crate::shared::experts::rtx::push::ring_bytes()? + converted) as u64;
+        assert!(converted > 0 && text_host.load_staging_peak_bytes < push);
+        let mounted = admit(&args)?.1;
+        assert_eq!(mounted.load_staging_peak_bytes, text_host.load_staging_peak_bytes);
+        crate::shared::placement::fitq2_fixture::mark_namespace(dir.path())?;
+        assert_eq!(admit(&args)?.1.load_staging_peak_bytes, push);
+        args.serving_encoder = None;
+        args.planner_media_cache_bytes = 0;
+        assert_eq!(admit(&args)?.1.load_staging_peak_bytes, text_host.load_staging_peak_bytes);
         // Card 0 limits the pool of this pair, and card 1 has room for the tower.
         assert!(pools[0] < text.pool_tokens && pools[1] == text.pool_tokens, "{pools:?} against {}", text.pool_tokens);
         for kind in [EncoderKind::Rtx { gpu: 2 }, EncoderKind::Spark { rank: 0 }] {
