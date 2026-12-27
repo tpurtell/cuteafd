@@ -28,6 +28,7 @@ mod mtp;
 /// `sparks` hold expert layers.
 pub fn serving_warning(
     manifest: &Manifest,
+    cards: usize,
     sparks: usize,
     decode_rows: u32,
     prefill: Request,
@@ -36,7 +37,7 @@ pub fn serving_warning(
     cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "fitq2_serving",
         "glm5_flash",
-        format!("2xRTX+{sparks}xSpark/weights={}/rows={decode_rows}/prefill={prefill}/decode={decode}", manifest.weights_sha256),
+        format!("{cards}xRTX+{sparks}xSpark/weights={}/rows={decode_rows}/prefill={prefill}/decode={decode}", manifest.weights_sha256),
         "Public GLM Flash FITQ 2.0 serving awaits generated-row verification for this configuration",
     )
 }
@@ -60,11 +61,11 @@ pub(crate) fn installed_programs(options: &cuteafd_loader_plan::plan::layout::La
     options.workspace_manifest.as_deref().unwrap_or_else(|| Path::new("/opt/cuteafd/share/PROGRAMS.json"))
 }
 
-/// What the experts run on each of two cards, installed beside `installed` (the program manifest or the native library).
-fn tp2_package(programs: Fitq2RoutedPrograms, installed: &Path) -> Result<PathBuf> {
+/// What the experts run on each of `cards`, installed beside `installed` (the program manifest or the native library).
+fn rtx_package(programs: Fitq2RoutedPrograms, installed: &Path, cards: usize) -> Result<PathBuf> {
     let family = cuteafd_core::ExpertGeometry::GLM5_FLASH.family().context("GLM Flash family")?;
     let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(family, programs.bits());
-    Ok(fitq_bank::package_root_beside(installed, &name)?.join("rtx-tp2"))
+    Ok(fitq_bank::package_root_beside(installed, &name)?.join(format!("rtx-tp{cards}")))
 }
 
 /// One of `world` cards or Sparks that share each expert layer.
@@ -171,10 +172,10 @@ pub struct InstalledExperts {
 
 impl InstalledExperts {
     /// `needs_rtx`: the cards may hold expert layers ([`needs_rtx`]).
-    pub fn find(view: &CheckpointView, installed: &Path, sparks: usize, needs_rtx: bool) -> Result<Self> {
+    pub fn find(view: &CheckpointView, installed: &Path, cards: usize, sparks: usize, needs_rtx: bool) -> Result<Self> {
         use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
         let programs = routed_programs(view)?.context("missing FITQ routed programs")?;
-        let rtx = tp2_package(programs, installed)?;
+        let rtx = rtx_package(programs, installed, cards)?;
         let root = rtx.parent().context("missing FITQ package root")?;
         let packages = (sparks > 0 && root.try_exists()? && fitq_bank::pkg_root_has_spark_layouts(root, sparks)?)
             .then(|| (0..sparks).map(|rank| root.join(format!("tp{sparks}-rank{rank}"))).collect::<Vec<_>>());
@@ -272,9 +273,10 @@ pub fn spark_executions(input: &crate::placement::families::glm5_flash::GlmfInpu
     admit_family("glm5_flash", &programs.capacities(ladder, 4096)?, Some(handoff), input.prefill_rows, input.prefill_lanes)
 }
 
-/// What a launch on two cards has for INT8 decode.
+/// What a launch has for INT8 decode.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeLaunch<'a> {
+    pub cards: usize,
     /// `PROGRAMS.json` with the dense programs.
     pub manifest: &'a Path,
     /// The packages of the experts lie beside it: the program manifest or the native library.
@@ -284,7 +286,7 @@ pub struct DecodeLaunch<'a> {
     pub bucketed_graphs: bool,
 }
 
-/// The one decision on `EXL3_DECODE` for a launch on two cards. Experts on Sparks decode as those on the cards do; what the
+/// The one decision on `EXL3_DECODE` for a launch. Experts on Sparks decode as those on the cards do; what the
 /// Sparks' programs lack is no reason for 16 bits, but refuses expert layers there ([`check_spark_decode_layers`]). Plan and server ask it before they price or bind anything,
 /// each with its own installed programs, and use only its answer from there on. `auto` decodes the dense core and the
 /// experts in INT8. Each part goes back to 16 bits by itself if this launch can't run it, if none of its programs is
@@ -303,7 +305,7 @@ pub fn resolve_decode(view: &CheckpointView, launch: &DecodeLaunch<'_>, request:
         }
         if decode.routed == Policy::Int8 {
             decode.check_routed_rows(launch.decode_rows)?;
-            check_int8_experts(view, launch.experts)?;
+            check_int8_experts(view, launch.experts, launch.cards)?;
         }
         Ok(decode)
     })?;
@@ -322,17 +324,17 @@ fn check_int8_core(view: &CheckpointView, launch: &DecodeLaunch<'_>) -> Result<(
     let bytes = std::fs::read(launch.manifest).with_context(|| format!("reading {}", launch.manifest.display()))?;
     let manifest = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", launch.manifest.display()))?;
     let rows = crate::serving_capacity::glmf_program_decode_rows(launch.decode_rows.try_into()?);
-    core.check_int8_decode(&cfg, 2, rows.try_into()?, &manifest)
+    core.check_int8_decode(&cfg, launch.cards, rows.try_into()?, &manifest)
 }
 
 /// Whether the installed programs decode every expert of the target in INT8. A program that can't be read or belongs to
 /// another layout is an error of its own, like a build with only some of them.
-fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
+fn check_int8_experts(view: &CheckpointView, installed: &Path, cards: usize) -> Result<()> {
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
-    let package = tp2_package(programs, installed)?;
+    let package = rtx_package(programs, installed, cards)?;
     fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
-    rank_layout(programs, 2, false)?.check_int8_decode(&package, fitq_decode::MAX_ROWS as usize,
+    rank_layout(programs, cards, false)?.check_int8_decode(&package, fitq_decode::MAX_ROWS as usize,
         programs.rtx(Policy::Exact, Policy::Int8), &codes, &mut fitq_bank::TileOrder::default())
 }
 
@@ -347,10 +349,11 @@ pub fn admit(
     use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, admit_rtx_push, plan_push, plan_workers};
 
     validate_geometry(input.cfg)?;
-    ensure!(input.gpus.len() == 2 && options.head_split, "GLM Flash FITQ admission requires two RTX ranks");
+    let cards = input.gpus.len();
+    ensure!(cards == 1 || options.head_split, "GLM Flash FITQ on two cards splits its layers between them");
     let needs_rtx = needs_rtx(&input);
     let InstalledExperts { rtx: package, sparks, routing } =
-        InstalledExperts::find(view, installed_programs(options), input.spark_ranks, needs_rtx)?;
+        InstalledExperts::find(view, installed_programs(options), cards, input.spark_ranks, needs_rtx)?;
     let sparks: Option<Vec<_>> = sparks.as_ref().map(|dirs| dirs.iter().map(PathBuf::as_path).collect());
     let Placed { split, programs: policy, routing } = place_experts(view, &input, routing, sparks.as_deref(),
         options.fitq_prefill, options.fitq_decode.opt_in())?;
@@ -375,7 +378,7 @@ pub fn admit(
     plan_workers(view, input, sms, rtx, process, None, quote)
 }
 
-/// The cards' part of the experts, priced from the installed programs. The planner numbers the two visible ranks locally;
+/// The cards' part of the experts, priced from the installed programs. The planner numbers the visible ranks locally;
 /// the server binds physical devices.
 fn rtx(
     view: &CheckpointView,
@@ -389,12 +392,14 @@ fn rtx(
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
+    let cards = input.gpus.len();
+    let devices = [0, 1].as_slice().get(..cards).context("GLM Flash FITQ runs on one or two cards")?;
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
     if !needs_rtx {
-        return Ok(Rtx { devices: &[0, 1], policy, requests: Vec::new(), int8_codes: codes.into_iter().collect() });
+        return Ok(Rtx { devices, policy, requests: Vec::new(), int8_codes: codes.into_iter().collect() });
     }
-    let layout = rank_layout(programs, 2, false)?;
+    let layout = rank_layout(programs, cards, false)?;
     let mut order = fitq_bank::TileOrder::default();
     let mut manifests = Vec::new();
     for &capacity in &capacities {
@@ -414,7 +419,7 @@ fn rtx(
     )?;
     requests.push(("output".into(), exl3_rtx_output_bytes(rows, input.cfg.hidden as u64)?));
     Ok(Rtx {
-        devices: &[0, 1],
+        devices,
         policy,
         requests: requests.into_iter().map(|(name, n)| Ok((name, usize::try_from(n)?))).collect::<Result<_>>()?,
         int8_codes: codes.into_iter().collect(),
@@ -459,14 +464,13 @@ fn dense_slices(
     ranks: usize,
     attention: AttentionPlacement,
 ) -> Result<Vec<DenseProjectionStaging>> {
-    plan_dense_staging(view, &core::expected(cfg), core::NATIVE_CORE_WIDTHS, rank, ranks, |stem| {
-        // An unsplit input projection has no cross-rank reduction before egress.
-        if ranks == 1 {
-            core::split(cfg, stem).map(|_| CoreSplit::Whole)
-        } else {
-            split(cfg, stem, attention)
-        }
-    })
+    plan_dense_staging(view, &core::expected(cfg), core::NATIVE_CORE_WIDTHS, rank, ranks, |stem| rank_split(cfg, stem, attention, ranks))
+}
+
+/// How `ranks` cards hold a core matrix: one card holds it whole, also an input projection, which has no cross-rank
+/// reduction before egress there.
+pub fn rank_split(cfg: &GlmNextConfig, stem: &str, attention: AttentionPlacement, ranks: usize) -> Option<CoreSplit> {
+    if ranks == 1 { core::split(cfg, stem).map(|_| CoreSplit::Whole) } else { split(cfg, stem, attention) }
 }
 
 /// Only whole-row pieces occur in packed exact operands.

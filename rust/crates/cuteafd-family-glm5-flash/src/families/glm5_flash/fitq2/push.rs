@@ -1,4 +1,4 @@
-//! TP2 backbone delivery uses exactly the mounted dense ranks and their solved MLA placement.
+//! Backbone delivery uses exactly the mounted dense ranks and their solved MLA placement.
 use super::*;
 pub(super) mod group;
 pub use group::register_push_pricer;
@@ -134,37 +134,35 @@ fn select(plan: &DenseRank<'_>) -> Result<BTreeMap<String, Selection>> {
 }
 
 #[cfg(test)]
-fn with_contract<T>(
+fn with_contract<T, const N: usize>(
     view: &CheckpointView,
     mla_owners: Option<&[u8]>,
     embedding_rank: usize,
-    use_plan: impl FnOnce(&[DenseRank<'_>; 2], DenseContract<'_>, [DenseHostDemand; 2]) -> Result<T>,
+    use_plan: impl FnOnce(&[DenseRank<'_>; N], DenseContract<'_>, [DenseHostDemand; N]) -> Result<T>,
 ) -> Result<T> {
     let attention = if mla_owners.is_some() {
         AttentionPlacement::Layers
     } else {
         AttentionPlacement::Heads
     };
-    let rank = |n| {
-        DenseRank::prepared(view, n, 2, mla_owners, embedding_rank)?
-            .context("empty GLM Flash FITQ rank")
-    };
-    let plans = [rank(0)?, rank(1)?];
+    let plans = (0..N).map(|n| DenseRank::prepared(view, n, N, mla_owners, embedding_rank)?
+        .context("empty GLM Flash FITQ rank")).collect::<Result<Vec<_>>>()?;
+    let plans: [DenseRank<'_>; N] = plans.try_into().ok().context("GLM Flash FITQ ranks")?;
     planned(view, attention, &plans, |contract, demand| {
         use_plan(&plans, contract, demand)
     })
 }
 
-fn planned<T>(
+fn planned<T, const N: usize>(
     view: &CheckpointView,
     attention: AttentionPlacement,
-    plans: &[DenseRank<'_>; 2],
-    use_plan: impl FnOnce(DenseContract<'_>, [DenseHostDemand; 2]) -> Result<T>,
+    plans: &[DenseRank<'_>; N],
+    use_plan: impl FnOnce(DenseContract<'_>, [DenseHostDemand; N]) -> Result<T>,
 ) -> Result<T> {
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
     let mut expected = core::expected(&cfg);
     expected.insert(EMBEDDING.into(), vec![cfg.vocab_size, cfg.hidden]);
-    let split = |stem: &str| fitq2::split(&cfg, stem, attention);
+    let split = |stem: &str| fitq2::rank_split(&cfg, stem, attention, N);
     let selection = |source: &CheckpointView, n: usize, staging: &[DenseProjectionStaging]| {
         let plan = plans.get(n).context("invalid GLM Flash push rank")?;
         ensure!(
@@ -187,6 +185,15 @@ fn planned<T>(
         Some(&contract),
     )?;
     use_plan(contract, demand)
+}
+
+/// Host memory of each card's receiver.
+fn host_demand(view: &CheckpointView, attention: AttentionPlacement, plans: &[DenseRank<'_>]) -> Result<Vec<DenseHostDemand>> {
+    match plans {
+        [card] => planned(view, attention, std::array::from_ref(card), |_, demand| Ok(demand.into())),
+        [_, _] => planned::<_, 2>(view, attention, plans.try_into()?, |_, demand| Ok(demand.into())),
+        _ => anyhow::bail!("GLM Flash pushes to one or two cards, not {}", plans.len()),
+    }
 }
 
 #[cfg(test)]
@@ -258,61 +265,80 @@ fn glmf_dense_push_matches_mount() -> Result<()> {
                     "{err:#}"
                 );
             }
-            with_contract(&view, owners, embedding, |plans, contract, [a, b]| {
-                let budgets = [a.staging.bytes()?, b.staging.bytes()?];
-                let layouts = plans.each_ref().map(|p| p.layout().clone());
-                use crate::shared::memory::push_fitq2::{RoutedPush, RtxSet};
-                let experts = layers.each_ref().map(|layer| vec![layer.clone()]);
-                let set = |n: usize| {
-                    let refs = experts[n].iter().collect::<Vec<_>>();
-                    let push = RoutedPush::new(&refs, 0)?;
-                    RtxSet::new(
-                        view.snapshot(),
-                        experts[n].clone().into(),
-                        push.device_bytes(),
-                        push.tail_bytes(),
-                        push.pinned_bytes(),
-                    )
-                };
-                crate::shared::experts::rtx::push::tests::check_fitq2_alone(
-                    &view,
-                    layouts,
-                    contract,
-                    budgets,
-                    vec![[set(0)?, set(1)?]],
-                    &experts,
-                    |n| {
-                        let plan = &plans[n];
-                        let device = Device {
-                            library: &library,
-                            id: 0,
-                        };
-                        let arena = DeviceWeightArena::new(
-                            device,
-                            plan.layout().clone(),
-                            crate::shared::memory::TEST_ARENA,
-                        )?;
-                        let _mounted = load_dense(plan, device, &arena)?;
-                        let mut sink = HostArenaSink::new(plan.layout().clone());
-                        for (name, target) in plan.layout().views() {
-                            let mut data = vec![0; target.bytes()];
-                            library.copy_d2h_quiescent(
-                                &mut data,
-                                arena.view(name, target.bytes())?.buffer,
-                            )?;
-                            sink.write_view(name, 0, &data)?;
-                        }
-                        Ok(sink)
-                    },
-                    |rank, arena| {
-                        let weights = group::adopt(&plans[rank], arena.allocation().device, arena)?;
-                        assert_eq!(weights.exact.contains_key(EMBEDDING), rank == embedding);
-                        assert_eq!(weights.head.is_some(), rank == 0);
-                        Ok(())
-                    },
-                )
-            })?;
+            check_group(&view, &library, owners, embedding, &layers)?;
         }
+        // One card holds everything whole.
+        let whole = plan_routed_layer_staging(&view, "model.layers.0.mlp", 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        check_group(&view, &library, None, 0, &[whole])?;
+    }
+    Ok(())
+}
+
+/// The bytes of `plan`'s rank as the mount leaves them on the card.
+#[cfg(test)]
+fn mounted(library: &cuteafd_ffi::NativeLibrary, plan: &DenseRank<'_>) -> Result<crate::shared::fitq2_staging::HostArenaSink> {
+    let device = Device { library, id: 0 };
+    let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
+    let _mounted = load_dense(plan, device, &arena)?;
+    let mut sink = crate::shared::fitq2_staging::HostArenaSink::new(plan.layout().clone());
+    for (name, target) in plan.layout().views() {
+        let mut data = vec![0; target.bytes()];
+        library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+        sink.write_view(name, 0, &data)?;
+    }
+    Ok(sink)
+}
+
+/// Push the dense ranks and one expert layer to `N` cards and compare every arena with the mount's.
+#[cfg(test)]
+fn check_group<const N: usize>(view: &CheckpointView, library: &cuteafd_ffi::NativeLibrary, owners: Option<&[u8]>, embedding: usize,
+    layers: &[cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging; N]) -> Result<()> {
+    use crate::shared::memory::push_fitq2::{RoutedPush, RtxSet};
+    with_contract::<_, N>(view, owners, embedding, |plans, contract, demand| {
+        let budgets = demand.iter().map(|d| d.staging.bytes()).collect::<Result<Vec<_>>>()?.try_into().ok().context("budgets")?;
+        let layouts = plans.each_ref().map(|p| p.layout().clone());
+        let experts = layers.each_ref().map(|layer| vec![layer.clone()]);
+        let sets = experts.iter().map(|experts| {
+            let refs: Vec<_> = experts.iter().collect();
+            let push = RoutedPush::new(&refs, 0)?;
+            RtxSet::new(view.snapshot(), experts.clone().into(), push.device_bytes(), push.tail_bytes(), push.pinned_bytes())
+        }).collect::<Result<Vec<_>>>()?;
+        crate::shared::experts::rtx::push::tests::check_fitq2_alone(view, layouts, contract, budgets,
+            vec![sets.try_into().ok().context("one set per card")?], &experts, |n| mounted(library, &plans[n]),
+            |rank, arena| {
+                let weights = group::adopt(&plans[rank], arena.allocation().device, arena)?;
+                assert_eq!(weights.exact.contains_key(EMBEDDING), rank == embedding);
+                assert_eq!(weights.head.is_some(), rank == 0);
+                Ok(())
+            })
+    })
+}
+
+/// #1437: the whole target of the published package and one expert layer of each code mix, pushed to one card and read
+/// through the mount.
+#[test]
+#[ignore = "requires the GLM Flash FITQ 2.0 package on SparkNest and 40 GB of host memory"]
+fn real_one_card_push_matches_mount() -> Result<()> {
+    use cuteafd_loader_placement::{
+        formats::fitq2::{ExpertTileOrder, fitq2_layer_codes, plan_routed_layer_staging},
+        plan::checkpoint::CoreView,
+    };
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
+    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 64 << 30)?;
+    fixture.immediate_copies(&library)?;
+    // The INT8 decode default stages the experts for INT8.
+    let layer = |prefix: &str| plan_routed_layer_staging(&view, prefix, 1, 0, false, true, ExpertTileOrder::InputMajor);
+    let codes = fitq2_layer_codes(&view)?;
+    let mut mixes = BTreeMap::new();
+    for (prefix, codes) in &codes { mixes.entry(codes.clone()).or_insert(prefix); }
+    for (at, (mix, prefix)) in mixes.iter().enumerate() {
+        let layer = [layer(prefix)?];
+        eprintln!("codes {mix:?}: {prefix}, {} bytes", layer[0].arena_bytes);
+        // The dense target is the same each time: with its bytes once, afterwards the experts alone.
+        if at == 0 { check_group(&view, &library, None, 0, &layer)?; } else { crate::shared::memory::push_fitq2::check_landing(&snapshot, &layer)?; }
     }
     Ok(())
 }

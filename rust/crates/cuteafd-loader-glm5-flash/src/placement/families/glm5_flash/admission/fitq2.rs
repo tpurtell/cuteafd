@@ -44,7 +44,7 @@ pub struct RoutedReceiver {
 /// The daemon owns receiver recipes. The loader owns placement and the load ledger.
 pub trait PushPricing {
     fn receivers(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>],
-        routed: &[RoutedReceiver; 2]) -> Result<Vec<p::Allocation>>;
+        routed: &[RoutedReceiver]) -> Result<Vec<p::Allocation>>;
     fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
     /// What a Spark holds besides its arena while it receives `layers`.
     fn spark(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<u64>;
@@ -261,10 +261,10 @@ impl<'a> Profile<'a> {
             homes.push(plans);
         }
         let receivers = push.map(|price| {
-            // Each alternative here selects only the embedding home, both cards still receive. If the split with the
+            // Each alternative here selects only the embedding home, every card still receives. If the split with the
             // Sparks is open, every candidate is charged for the most layers the cards may take.
             let (count, prefix) = routed.prefixes.last_key_value().context("missing FITQ push prefix")?;
-            let experts = if *count == 0 { Default::default() } else { prefix.receivers.as_slice().try_into()? };
+            let experts = if *count == 0 { vec![RoutedReceiver::default(); ranks] } else { prefix.receivers.clone() };
             homes.iter().map(|plans| price.receivers(input.attention.mode, plans, &experts))
                 .collect::<Result<Vec<_>>>()
         }).transpose()?;
@@ -430,7 +430,7 @@ pub fn admit_rtx<'a>(
     admit_target(view, input, sms, rtx, process, Rc::default(), None)
 }
 
-/// Required delivery of one complete TP2 target group. No mounted readers. The drafter loads after it in a group of its
+/// Required delivery of one complete target group. No mounted readers. The drafter loads after it in a group of its
 /// own, or from a mount, and is charged as for a mounted target.
 pub fn admit_rtx_push<'a>(
     view: &'a CheckpointView,
@@ -440,8 +440,8 @@ pub fn admit_rtx_push<'a>(
     process: ProcessOwners,
     price: &dyn PushPricing,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && input.cfg.dense.iter().any(|&dense| !dense),
-        "GLM Flash FITQ push loading requires a local TP2 target with routed experts");
+    ensure!(input.spark_ranks == 0 && input.cfg.dense.iter().any(|&dense| !dense),
+        "GLM Flash FITQ push loading without Sparks requires a local target with routed experts");
     admit_target(view, input, sms, rtx, process, Rc::default(), Some(price))
 }
 

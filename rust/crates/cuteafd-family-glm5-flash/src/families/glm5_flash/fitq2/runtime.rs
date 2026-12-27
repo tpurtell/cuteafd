@@ -13,13 +13,15 @@ use cuteafd_loader_glm5_flash::{
 use cuteafd_loader_placement::{placement::{LayerMode, Placement}, plan::fitq_decode};
 use std::collections::HashMap;
 
-/// Same owners consumed by GlmfEngine::new, its peer and install_tp2. The
+/// Same owners consumed by GlmfEngine::new, its peer and the expert install. The
 /// routed lanes already own their admitted scratch. Never call execution twice.
-pub struct LocalTp2<'a> {
+pub struct LocalTarget<'a> {
     pub model: GlmfWeights<'a>,
+    /// The second card's layers. Empty on one card.
     pub peer: Vec<GlmfLayer<'a>>,
     pub embedding: TokenEmbedding<'a>,
-    pub lanes: Option<[Box<dyn RtxExpertLayer + 'a>; 2]>,
+    /// One per card, or none if the Sparks hold every expert layer.
+    pub lanes: Vec<Box<dyn RtxExpertLayer + 'a>>,
 }
 
 pub(in crate::families::glm5_flash) struct Pending<'a> {
@@ -28,7 +30,7 @@ pub(in crate::families::glm5_flash) struct Pending<'a> {
     inventory: CoreInventory,
     package: std::path::PathBuf,
     table_bytes: u64,
-    devices: [i32; 2],
+    devices: Vec<i32>,
     pub workers: Option<crate::shared::placement::SparkAdmission>,
     routing: Routing,
     pub(in crate::families::glm5_flash) push: Option<push::group::Group<'a>>,
@@ -43,6 +45,7 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
     resolve_prefill_activations(args, view.fitq2().context("missing FITQ manifest")?.a8)?;
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{resolve_decode, DecodeLaunch};
     let decision = resolve_decode(view, &DecodeLaunch {
+        cards: 1 + usize::from(args.split_device.is_some()),
         manifest: &args.manifest,
         experts: &args.native_lib,
         decode_rows: args.resolved_decode_rows(),
@@ -124,11 +127,10 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     resolve_activations(&mut resolved, view)?;
     let args = &resolved;
     super::super::check_options(args)?;
-    let peer = args
-        .split_device
-        .context("GLM Flash FITQ target needs a second coordinator")?;
+    let devices: Vec<i32> = std::iter::once(args.device).chain(args.split_device).collect();
     ensure!(
-        args.peers.as_deref().map_or(0, |p| p.split(',').count()) == input.spark_ranks
+        devices.len() == input.gpus.len()
+            && args.peers.as_deref().map_or(0, |p| p.split(',').count()) == input.spark_ranks
             && !args.skip_experts
             && args.expert_window.is_none()
             && args.experts_snapshot.as_deref().is_none_or(|p| p == view.snapshot())
@@ -136,9 +138,9 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             && args.layers.unwrap_or(input.cfg.layers) == input.layers
             && args.prefill_rows as u64 == input.prefill_rows
             && args.program_decode_rows() as u64 == input.decode_rows,
-        "GLM Flash FITQ TP2 requires target experts, GPU embedding and matching startup dimensions"
+        "GLM Flash FITQ startup requires target experts, GPU embedding and matching startup dimensions"
     );
-    ensure!(input.layers == input.cfg.layers, "GLM Flash FITQ TP2 startup requires a full target");
+    ensure!(input.layers == input.cfg.layers, "GLM Flash FITQ startup requires a full target");
     // A split drafter has fixed owners on both cards. A whole one is movable in the solver, with card 0 as its only home.
     let split_draft = args.draft.is_some() && args.tp2_dflash;
     let whole_draft = args.draft.is_some() && !args.tp2_dflash;
@@ -147,7 +149,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             && process.draft_arenas.is_empty() == args.draft.is_none()
             && process.draft_tp2.is_empty() != split_draft
             && (input.drafter_bytes > 0) == whole_draft,
-        "GLM Flash FITQ TP2 startup: the admitted drafter owners differ from the launch"
+        "GLM Flash FITQ startup: the admitted drafter owners differ from the launch"
     );
     let cfg = input.cfg;
     let selected = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
@@ -155,7 +157,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     validate_geometry(&input)?;
     let world = input.spark_ranks;
     let needs_rtx = needs_rtx(&input);
-    let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, world, needs_rtx)?;
+    let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, devices.len(), world, needs_rtx)?;
     let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
     let decode = args.fitq_decode.opt_in();
     let Placed { split, programs: policy, routing } =
@@ -169,7 +171,6 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let table_bytes = cuteafd_loader_glm5_flash::families::glm5_flash::resident::embedding_bytes(&headers, cfg)?;
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
-    let devices = [args.device, peer];
     #[cfg(any(test, feature = "dev-glmf-fitq2"))]
     let whole_draft = whole_draft || args.nextn.is_some();
     let draft_home = whole_draft.then_some(0);
@@ -222,12 +223,12 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         workers.is_some() == !admitted.working.spark_layers.is_empty()
             && admitted.solved.decisions.draft_home == draft_home
             && admitted.placement.layers.len() == cfg.layers
-            && admitted.placement.tp2.is_some() == !admitted.working.rtx_layers.is_empty()
+            && admitted.placement.tp2.is_some() == (devices.len() == 2 && !admitted.working.rtx_layers.is_empty())
             && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
-        "expected GLM Flash FITQ TP2 target"
+        "GLM Flash FITQ placement differs from the launch"
     );
     let push_group = push_mode
-        .map(|mode| push::group::prepare(view, &admitted, devices, &package, &plans, mode))
+        .map(|mode| push::group::prepare(view, &admitted, &devices, &package, &plans, mode))
         .transpose()?;
     Ok((
         admitted,
@@ -276,7 +277,7 @@ pub(super) fn validate_exact(view: &CheckpointView, cfg: &GlmNextConfig, plans: 
             if f32 && manifest.records[name].parts["data"].dtype == Bf16 {
                 let bytes = shape.iter().product::<usize>() * 4;
                 ensure!(
-                    plans.len() == 2
+                    !plans.is_empty()
                         && plans.iter().all(|plan| plan.packed().iter().any(|packed| {
                             let [part] = packed.parts.as_slice() else { return false };
                             packed.name == name
@@ -289,7 +290,7 @@ pub(super) fn validate_exact(view: &CheckpointView, cfg: &GlmNextConfig, plans: 
                                 && part.source.dtype == Bf16
                                 && part.source.shape == shape
                         })),
-                    "{name}: both FITQ ranks must widen the BF16 operand to FP32 before binding"
+                    "{name}: every FITQ rank must widen the BF16 operand to FP32 before binding"
                 );
             }
             Ok(())
@@ -362,7 +363,7 @@ impl Pending<'_> {
         devices: &[Device<'a>],
         media: crate::shared::experts::rtx::dense::Records,
         sparks: Option<(crate::shared::placement::SparkAdmission, Vec<std::net::SocketAddr>)>,
-    ) -> Result<LocalTp2<'a>> {
+    ) -> Result<LocalTarget<'a>> {
         let Self {
             view,
             plans,
@@ -387,34 +388,34 @@ impl Pending<'_> {
             target.iter().all(|rank| rank.mtp_routed.is_none()),
             "unexpected FITQ MTP rank"
         );
-        let lanes: Option<[Box<dyn RtxExpertLayer + 'a>; 2]> = if admitted.working.rtx_layers.is_empty() {
-            ensure!(routed.is_empty(), "unexpected GLM Flash TP2 lanes");
-            None
-        } else {
-            let [left, right] = routed
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 lanes"))?;
-            Some([Box::new(left), Box::new(right)])
-        };
-        let mut ranks: [DenseWeights<'a>; 2] = target
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 ranks"))?;
+        let lanes = if admitted.working.rtx_layers.is_empty() { 0 } else { devices.len() };
+        ensure!(routed.len() == lanes, "{} GLM Flash expert lanes, expected {lanes}", routed.len());
+        let lanes = routed.into_iter().map(|lane| Box::new(lane) as Box<dyn RtxExpertLayer + 'a>).collect();
+        let mut ranks: Vec<DenseWeights<'a>> = target;
+        ensure!(ranks.len() == devices.len(), "missing GLM Flash dense ranks");
         let home = usize::from(embedding_home(placement));
         let embedding = if pushed {
-            ensure!(!ranks[1 - home].exact.contains_key(EMBEDDING), "duplicate pushed embedding");
+            ensure!(sole_embedding(&ranks, home), "duplicate pushed embedding");
             let table = ranks[home].exact.remove(EMBEDDING).context("missing pushed embedding")?;
             TokenEmbedding::pushed_bf16(cfg.vocab_size, cfg.hidden, table)?
         } else {
             take_embedding(view, cfg, placement, &mut ranks)?
         };
         embedding.validate_residency(devices[home].id, table_bytes)?;
-        let [mut lead, mut peer] = ranks;
+        let cards = ranks.len();
+        let mut ranks = ranks.into_iter();
+        let mut lead = ranks.next().context("missing GLM Flash lead rank")?;
         let norm = take(&mut lead, "model.language_model.norm.weight", Some(cfg.hidden * 2))?;
         let head = lead.head.take().context("missing FITQ target head")?;
-        ensure!(peer.head.is_none(), "unexpected peer head");
-        let body = layers(cfg, placement, &inventory, &mut lead, 0)?;
-        let peer = layers(cfg, placement, &inventory, &mut peer, 1)?;
-        Ok(LocalTp2 {
+        let body = layers(cfg, placement, &inventory, &mut lead, [0, cards])?;
+        let peer = match ranks.next() {
+            Some(mut peer) => {
+                ensure!(peer.head.is_none(), "unexpected peer head");
+                layers(cfg, placement, &inventory, &mut peer, [1, cards])?
+            }
+            None => Vec::new(),
+        };
+        Ok(LocalTarget {
             model: GlmfWeights {
                 layers: body,
                 norm,
@@ -427,15 +428,20 @@ impl Pending<'_> {
     }
 }
 
+/// Whether no card but `home` holds a token embedding.
+fn sole_embedding(ranks: &[DenseWeights<'_>], home: usize) -> bool {
+    ranks.iter().enumerate().all(|(rank, weights)| rank == home || !weights.exact.contains_key(EMBEDDING))
+}
+
 pub(super) fn take_embedding<'a>(
     view: &CheckpointView,
     cfg: &GlmNextConfig,
     placement: &Placement,
-    ranks: &mut [DenseWeights<'a>; 2],
+    ranks: &mut [DenseWeights<'a>],
 ) -> Result<TokenEmbedding<'a>> {
     let rank = usize::from(embedding_home(placement));
     ensure!(
-        !ranks[1 - rank].exact.contains_key(EMBEDDING),
+        sole_embedding(ranks, rank),
         "duplicate FITQ embedding"
     );
     ranks[rank]
@@ -469,15 +475,15 @@ fn layers<'a>(
     placement: &Placement,
     inventory: &CoreInventory,
     rank: &mut DenseWeights<'a>,
-    index: usize,
+    [index, cards]: [usize; 2],
 ) -> Result<Vec<GlmfLayer<'a>>> {
     let mut result = Vec::with_capacity(cfg.layers);
     for (layer, assignment) in placement.layers.iter().enumerate() {
         let attention = cfg.attention[layer];
         let dense = cfg.dense[layer];
-        let share = AttentionShare::bind(assignment.mode, 2)?[index];
+        let share = AttentionShare::bind(assignment.mode, cards)?[index];
         let owner = match assignment.mode {
-            LayerMode::Whole { gpu, .. } => Some(gpu),
+            LayerMode::Whole { gpu, .. } if cards == 2 => Some(gpu),
             _ => None,
         };
         let prefix = format!("model.language_model.layers.{layer}");
@@ -511,7 +517,7 @@ fn layers<'a>(
             .layers
             .remove(&layer)
             .with_context(|| format!("missing FITQ core {prefix}"))?;
-        let expected = inventory.layer_weights(cfg, layer, 2, owner)?.swap_remove(index);
+        let expected = inventory.layer_weights(cfg, layer, cards, owner)?.swap_remove(index);
         ensure!(
             expected.len() == core.len()
                 && expected
@@ -523,7 +529,7 @@ fn layers<'a>(
             "{prefix}: FITQ weights differ from rank {index} core inventory"
         );
         let mut attention_native = BTreeMap::new();
-        for (leaf, layout) in inventory.layer_native(cfg, layer, 2, owner)?.swap_remove(index) {
+        for (leaf, layout) in inventory.layer_native(cfg, layer, cards, owner)?.swap_remove(index) {
             ensure!(
                 !layout.fp8 && matches!(leaf.as_str(), "self_attn.q_a_proj" | "self_attn.kv_a_proj_with_mqa"),
                 "{prefix}: unsupported native FITQ operand {leaf}"
@@ -549,7 +555,7 @@ fn layers<'a>(
         result.push(GlmfLayer {
             attention,
             dense,
-            split: true,
+            split: cards == 2,
             attention_share: share,
             kda_channel: false,
             core,
@@ -603,7 +609,7 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             ("auto", "auto"), ("exact", "exact"), ("int8", "exact"), ("core:int8", "exact"),
             ("core:exact,rtx:int8", "exact"), ("exact", "core:int8"), ("exact", "rtx:int8"), ("exact", "int8"),
         ] {
-            let mut args = parse(&["--exl3-prefill", prefill, "--exl3-decode", decode]);
+            let mut args = parse(&["--split-device", "1", "--exl3-prefill", prefill, "--exl3-decode", decode]);
             args.native_lib = kit.path().join("native.so");
             if !allowed && (prefill.contains("int8") || decode.contains("int8")) {
                 // Direct admission must reject before it even looks for a second GPU or installed programs.

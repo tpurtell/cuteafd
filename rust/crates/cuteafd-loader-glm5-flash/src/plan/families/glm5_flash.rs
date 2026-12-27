@@ -54,7 +54,7 @@ impl Family for GlmFlash {
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         use crate::families::glm5_flash::core::{expected, NATIVE_CORE_WIDTHS};
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::split(&cfg, stem, attention)).map(Some)
+        dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::rank_split(&cfg, stem, attention, ranks)).map(Some)
     }
 
     fn fitq2_staged_layout(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>) -> bool {
