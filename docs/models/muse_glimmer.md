@@ -169,6 +169,13 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   `PREFIX_CACHE_ENTRIES=auto`, `HOST_CACHE_BYTES=auto`),
   `ATTENTION_PLACEMENT=auto|heads`.
 
+The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with FITQ2-K6 on
+1 RTX, DFlash2 and INT8 KV, prompts of about 11,700 tokens with 9,400 in front of the first user message: a second
+conversation started in 21% of the cold time (0.5 instead of 2.4 s), with the same results as a cold run. The first one
+with a new beginning took 0.7% (16 ms) longer; both are medians of 5 pairs. BF16, two RTX and prompts with images take
+the same path but have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns it off.
+
 ## KV formats
 
 On 1× RTX TP1 (Stage B `#1085` with SparkInfer `MimoGqaAttention` D128, full
