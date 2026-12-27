@@ -3763,6 +3763,46 @@ mod wave_ring {
         assert!(pulls.wrong_caught > 0, "some caught slots really held other bytes: {}", pulls.report());
         assert_eq!(pulls.wrong_confirmed, 0, "{}", pulls.report());
     }
+    /// The two faults of job #39613: a forced cell that never rests, and a cell that stops reading for good.
+    #[test]
+    fn a_forced_cell_rests_once_the_waves_stop() {
+        let memory = Shared((0..TOTAL / 8).map(|_| AtomicU64::new(0)).collect());
+        let (cell, stamps) = (Cell::parse("1 8 128 0 3 0 1 0 100").unwrap(), Stamps::default());
+        stamps.posting(8);
+        stamps.landed(8);
+        let mut pulls = RingPulls::new(Pulls::new(cell, stamps.view(), Vec::new()), Orders::of(&cell, 9), 3);
+        let mut wire = Wire { memory: &memory, ns: 60_000, open: vec![None, None, None], heard: vec![(0, Vec::new()); 3],
+            landed: vec![vec![0; UNIT]; 3], sums: &[] };
+        let since = Instant::now();
+        let mut rested = false;
+        while since.elapsed() < Duration::from_millis(60) {
+            pulls.step(&stamps, &mut wire, false).unwrap();
+            rested |= since.elapsed() > Duration::from_millis(30) && pulls.idle();
+        }
+        assert!(pulls.polls > 0, "it read while the waves were fresh");
+        assert!(rested, "never idle, so no other cell can start");
+    }
+    #[test]
+    fn one_slow_spell_does_not_end_the_reads() {
+        let stamps = Stamps::default();
+        let mut pulls = Pulls::new(Cell::parse("1 2 512 0 3 0").unwrap(), stamps.view(), vec![0; 3]);
+        let mut wave = |pulls: &mut Pulls| {
+            stamps.posting(8);
+            pulls.observe(&stamps);
+            stamps.landed(8);
+            pulls.observe(&stamps);
+        };
+        for _ in 0..40 { wave(&mut pulls); }
+        for _ in 0..64 { pulls.arrived(2_000_000, false); }
+        wave(&mut pulls);
+        assert!(pulls.chunk_ns >= 2_000_000 || pulls.chunk_ns < 100_000);
+        for _ in 0..17 { wave(&mut pulls); }
+        assert!(pulls.chunk_ns < 100_000, "still expects {} ns after gaps without a read", pulls.chunk_ns);
+        // Only the new times count from here on.
+        pulls.arrived(50_000, true);
+        wave(&mut pulls);
+        assert_eq!(pulls.chunk_ns, 50_000);
+    }
     #[test]
     fn orders_and_checksums() {
         let orders = |line: &str| Orders::of(&Cell::parse(line).unwrap(), 3).words();

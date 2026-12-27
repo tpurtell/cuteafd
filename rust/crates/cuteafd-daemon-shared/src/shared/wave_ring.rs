@@ -200,8 +200,8 @@ pub trait Link {
     fn genuine(&mut self, rank: usize, place: usize, bytes: usize, unit: usize, at: usize) -> Result<bool>;
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Phase { Idle, Before, Data(usize), After(usize) }
-struct Lane { phase: Phase, open: bool, since: u64, posts: u64, next: u64, synced: bool, lands: u64, finished: bool, seen: Vec<u64> }
+enum Phase { Idle, Before, Data(usize), After(usize), Check(usize) }
+struct Lane { phase: Phase, open: bool, since: u64, posts: u64, next: u64, synced: bool, lands: u64, finished: bool, seen: Vec<u64>, same: Vec<bool> }
 /// The coordinator's side of one cell.
 pub struct RingPulls {
     pub base: Pulls, orders: Orders, lanes: Vec<Lane>, heads: Vec<u64>,
@@ -212,7 +212,7 @@ impl RingPulls {
     pub fn new(base: Pulls, orders: Orders, ranks: usize) -> Self {
         let lands = base.seen().lands;
         let lanes = (0..ranks).map(|_| Lane { phase: Phase::Idle, open: false, since: 0, posts: 0, next: 0, synced: false, lands,
-            finished: true, seen: Vec::new() }).collect();
+            finished: true, seen: Vec::new(), same: Vec::new() }).collect();
         Self { base, orders, lanes, heads: Vec::with_capacity(1 << 18), confirmed: 0, caught: 0, checked: 0, wrong_confirmed: 0,
             wrong_caught: 0, dropped: 0, polls: 0, resyncs: 0 }
     }
@@ -233,7 +233,7 @@ impl RingPulls {
             lane.open = false;
             let took = now_ns() - lane.since;
             match lane.phase {
-                Phase::Idle => unreachable!("a read without a phase"),
+                Phase::Idle | Phase::Check(_) => unreachable!("a read without a phase"),
                 Phase::Before => {
                     self.heads.push(took);
                     let (done, mut words) = link.heard(rank);
@@ -260,24 +260,30 @@ impl RingPulls {
                 Phase::After(got) => {
                     self.heads.push(took);
                     let (_, words) = link.heard(rank);
-                    let check = cell.verify || lane.next % 2048 == 7;
-                    for j in 0..got {
-                        let same = words[j] == lane.seen[j];
-                        if same { self.confirmed += 1 } else { self.caught += 1 }
-                        if check {
-                            self.checked += 1;
-                            if !link.genuine(rank, j * cell.chunk, cell.chunk, unit_of(lane.next), j * cell.chunk)? {
-                                if same { self.wrong_confirmed += 1 } else { self.wrong_caught += 1 }
-                            }
-                        }
-                    }
-                    (lane.phase, lane.finished) = (Phase::Idle, true);
+                    lane.same = (0..got).map(|j| words[j] == lane.seen[j]).collect();
+                    let same = lane.same.iter().filter(|&&same| same).count() as u64;
+                    self.confirmed += same;
+                    self.caught += got as u64 - same;
+                    lane.finished = true;
+                    lane.phase = if cell.verify || lane.next % 2048 == 7 { Phase::Check(got) } else { Phase::Idle };
                 }
             }
         }
         let (v, now) = (stamps.view(), now_ns());
         let fits = |ns: u64| self.base.gap_ns > 0 && v.gap() && now + ns <= v.land_ns + self.base.gap_ns;
         let lane = &mut self.lanes[rank];
+        if let Phase::Check(got) = lane.phase {
+            // After the gap: copying from the card and summing takes longer than a read.
+            if !forced && !stop && v.gap() && v.lands == lane.lands { return Ok(()); }
+            for j in 0..got {
+                self.checked += 1;
+                if !link.genuine(rank, j * cell.chunk, cell.chunk, unit_of(lane.next), j * cell.chunk)? {
+                    if lane.same[j] { self.wrong_confirmed += 1 } else { self.wrong_caught += 1 }
+                }
+            }
+            lane.phase = Phase::Idle;
+            return Ok(());
+        }
         if let Phase::Data(j) = lane.phase {
             if !forced && !(v.lands == lane.lands && fits(self.base.chunk_ns)) {
                 self.dropped += (copies - j) as u64;
@@ -291,13 +297,15 @@ impl RingPulls {
                     lane.next += v.lands - lane.lands;
                     (lane.lands, lane.finished) = (v.lands, false);
                 }
+                // The forced case rests once the waves have stopped, so that the next cell can start.
+                if forced && now.saturating_sub(v.post_ns.max(v.land_ns)) > 10_000_000 { return Ok(()); }
                 if stop || !(forced || (!lane.finished && fits(HEAD_NS + self.base.chunk_ns))) { return Ok(()); }
                 link.head(rank, if forced { 0 } else { first(lane.next) }, copies)?;
                 lane.phase = Phase::Before;
             }
             Phase::Data(j) => link.data(rank, (first(lane.next) + j) * cell.chunk, j * cell.chunk, cell.chunk)?,
             Phase::After(_) => link.head(rank, first(lane.next), copies)?,
-            Phase::Before => unreachable!("handled on completion"),
+            Phase::Before | Phase::Check(_) => unreachable!("handled above"),
         }
         (lane.open, lane.since, lane.posts) = (true, now, v.posts);
         Ok(())

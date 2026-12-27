@@ -104,21 +104,24 @@ pub struct Pulls {
     gaps: Vec<u64>, chunks: Vec<u64>, pub bytes: u64, pub in_gap: u64, pub late: u64, pub in_wave: u64,
     /// Bytes that arrived in the current gap; per finished gap (without the first 32).
     here: u64, pub carried: Vec<u64>,
+    /// Chunk times known at the last gap, gaps since a new one, and the first one that counts.
+    timed: usize, dry: u32, since: usize,
 }
 pub fn quantile(values: &[u64], q: f64) -> u64 {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     sorted.get(((sorted.len() as f64 * q) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0)
 }
+/// 11.7 GB/s on one Spark link (#460), until enough chunks were timed.
+fn first_chunk_ns(cell: &Cell) -> u64 { (cell.chunk as f64 / 11.7) as u64 + 10_000 }
 fn recent(values: &[u64]) -> &[u64] { &values[values.len().saturating_sub(64)..] }
 
 impl Pulls {
     pub fn new(cell: Cell, view: View, next: Vec<u64>) -> Self {
-        // 11.7 GB/s on one Spark link (#460) until enough chunks were timed.
-        let chunk_ns = (cell.chunk as f64 / 11.7) as u64 + 10_000;
+let chunk_ns = first_chunk_ns(&cell);
         Self { cell, flights: vec![None; next.len()], next, first: view, seen: view, turn: 0, issued: 0, gap_ns: 0, chunk_ns,
             gaps: Vec::with_capacity(1 << 16), chunks: Vec::with_capacity(1 << 18), bytes: 0, in_gap: 0, late: 0, in_wave: 0,
-            here: 0, carried: Vec::with_capacity(1 << 16) }
+            here: 0, carried: Vec::with_capacity(1 << 16), timed: 0, dry: 0, since: 0 }
     }
     pub fn idle(&self) -> bool { self.flights.iter().all(Option::is_none) }
     fn may_issue(&self, now: u64, v: &View, place: usize) -> bool {
@@ -146,7 +149,12 @@ impl Pulls {
             self.gaps.push(v.post_ns.saturating_sub(self.seen.land_ns));
             if self.gaps.len() > 32 { self.carried.push(self.here); }
             if self.gaps.len() >= 32 { self.gap_ns = quantile(recent(&self.gaps), 0.05); }
-            if self.chunks.len() >= 32 { self.chunk_ns = quantile(recent(&self.chunks), 0.9); }
+            // Without reads there are no new chunk times: after 16 such gaps try again and judge by
+            // the times from then on, or one slow spell would end the reads for good.
+            if self.chunks.len() > self.timed { (self.timed, self.dry) = (self.chunks.len(), 0); } else { self.dry += 1; }
+            if self.dry >= 16 { (self.since, self.dry, self.chunk_ns) = (self.chunks.len(), 0, first_chunk_ns(&self.cell)); }
+            let fresh = &self.chunks[self.since..];
+            if fresh.len() >= if self.since == 0 { 32 } else { 1 } { self.chunk_ns = quantile(recent(fresh), 0.9); }
         }
         if v.posts != self.seen.posts { self.here = 0; }
         self.seen = v;
