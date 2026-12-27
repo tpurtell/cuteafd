@@ -1179,9 +1179,10 @@ right. A launch that names the older revision is refused.
   `bf16`), and a snapshot in main memory as much. A launch with a drafter doesn't read the snapshots in main memory
   of one without, nor the other way round.
 - Planned with the 2-bit test package on two RTX without Sparks, 16 requests at once: the second card holds 12.24 GiB
-  for the drafter (12.29 GiB with `bf16` rings), the first 0.10 GiB for the exchange with it. The KV pool is
-  2,011,392 tokens instead of 4,649,472, because the experts stay divided evenly and the second card has less room
-  left. With `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 2,968,832 instead of 6,868,480.
+  for the drafter (12.29 GiB with `bf16` rings), the first 0.10 GiB for the exchange with it. The first card then has 7
+  of the 9 MLA layers, not 5, and the KV pool is 3,249,664 tokens instead of 4,628,224 without a drafter. With
+  `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 4,801,024 instead of 6,837,504. With Sparks the first card keeps
+  5 of the layers. Snapshots from a launch with another division of the layers are not read.
 - With decode graphs a launch that drafts makes more of them: steps whose rows may be rejected have graphs of their
   own. On one card that is 145 graphs a bucket instead of 77, with nearly twice the launches in them. The graph
   reserve is the same as without a drafter, and whether it is enough has not been measured.

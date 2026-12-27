@@ -65,7 +65,7 @@ pub struct FactsRequest<'a> {
 ///
 /// It is the same with a drafter, and nothing has shown that it is enough then (#1396). A launch that drafts makes a
 /// second graph for every section with a launch that is told of rows that may be rejected: for one bucket 68 more
-/// beside 77 on one card, with 994 launches beside 1,093, and 68 beside 145 on the first of two cards
+/// beside 77 on one card, with 994 launches beside 1,093, and 70 beside 149 on the first of two cards
 /// (`the_graphs_of_the_official_launch_are_counted` in the family's start tests). What they take only a card
 /// measures. Until one has, the start logs each bucket the reserve has no room for and runs its other sections as
 /// single launches, at the same results.

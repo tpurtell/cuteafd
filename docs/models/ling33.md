@@ -61,7 +61,8 @@ Two cards hold this package without a Spark. The package with 4 bits has no numb
 - 4 Sparks work as two groups with half of the experts each, and the two Sparks of a group have half of every expert. 2 Sparks
   have half of every expert each.
 - With two cards, both share the KDA heads and the MLPs, and each MLA layer lies whole on one of them (`ATTENTION_PLACEMENT=layers`,
-  the only placement there). The first card has 5 of the 9, the embedding and the head.
+  the only placement there). The first card has 5 of the 9, the embedding and the head. With the drafter and without Sparks it has 7
+  of the 9, because the drafter takes room on the second card: [the drafter](#the-drafter).
 - `RTX_EXPERT_LAYERS=auto` puts as many expert layers on the cards as fit, from layer 4 upwards. With `all` no Spark is started.
 
 ## Memory
@@ -106,17 +107,21 @@ for no drafter unless `SPECULATOR=dspark` is set.
 stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 
-Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (27 December 2026, with the list of
-programs of the build that ran the card test of `i4m`):
+Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (28 December 2026; the published
+2-bit package gives the same with the drafter and 512 tokens less without it):
 
 | | Without drafter | With drafter, `fp8` rings |
 | --- | --- | --- |
-| First card when ready | 94.33 GiB | 85.96 GiB, 0.10 of it for the exchange with the drafter |
-| Second card when ready | 88.84 GiB | 94.33 GiB, 12.24 of it for the drafter |
-| KV pool | 4,649,472 tokens | 2,011,392 tokens |
+| First card when ready | 94.26 GiB | 94.26 GiB, 0.10 of it for the exchange with the drafter |
+| Second card when ready | 88.79 GiB | 93.19 GiB, 12.24 of it for the drafter |
+| MLA layers on the cards | 5 and 4 | 7 and 2 |
+| KV pool | 4,628,224 tokens | 3,249,664 tokens |
 
-The experts stay divided evenly between the cards, so the second card's room decides the pool and about 9 GiB of the
-first stay unused. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
+The experts stay divided evenly between the cards. The pool ends where one card is full, so the second card keeps only the
+MLA layers 15 and 47 with their part of the pool. With 5 and 4 layers the pool would be 1,983,488 tokens, and 8.9 GiB of
+the first card would stay unused. From the code this takes no more time, because the cards run an MLA layer one after the
+other in either case; it has not been measured. A launch with Sparks keeps 5 and 4 with a drafter too: several prefill
+units are in flight there, and what 7 and 2 would cost them has not been measured either. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
 71.6 GiB are missing while it loads).
 
 ## Check of a launch
