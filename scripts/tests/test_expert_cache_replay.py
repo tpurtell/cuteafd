@@ -522,6 +522,358 @@ class TestPolicyAndArenaInvariants(unittest.TestCase):
         )
         self.assertEqual(r_np.total_swaps, 0)
 
+    def test_zero_staging_slot_rejected_and_stalls_reported_in_text(self) -> None:
+        trace = sim.generate_zipf_domain_shift_trace(
+            num_layers=4, num_experts=64, topk=4, batch_rows=4, num_steps=120, num_phases=2, seed=56
+        )
+        exp_b = 4 * sim.MIB
+        budget = 64 * exp_b
+        cm = sim.CostModel()
+
+        for arm in ("adaptive_per_layer", "adaptive_global"):
+            with self.assertRaisesRegex(ValueError, "0 free staging slots"):
+                sim.simulate_arm(
+                    trace,
+                    arm=arm,
+                    vram_budget_bytes=budget,
+                    cost_model=cm,
+                    policy=sim.PolicyConfig(k_stage=0, pull_mib_per_wave=4.0),
+                    expert_bytes_default=exp_b,
+                )
+
+        # Even with k_stage=2, a pool of capacity 1 leaves 0 free staging slots.
+        with self.assertRaisesRegex(ValueError, "0 free staging slots"):
+            sim.simulate_arm(
+                trace,
+                arm="adaptive_global",
+                vram_budget_bytes=exp_b,
+                cost_model=cm,
+                policy=sim.PolicyConfig(k_stage=2, pull_mib_per_wave=4.0),
+                expert_bytes_default=exp_b,
+            )
+
+        with self.assertRaisesRegex(ValueError, "0 free staging slots"):
+            sim.simulate_arm(
+                trace,
+                arm="adaptive_per_layer",
+                vram_budget_bytes=4 * exp_b,
+                cost_model=cm,
+                policy=sim.PolicyConfig(k_stage=2, pull_mib_per_wave=4.0),
+                expert_bytes_default=exp_b,
+            )
+
+        rep = sim.run_four_arm_replay(
+            trace,
+            vram_budget_bytes=budget,
+            small_vram_budget_bytes=None,
+            cost_model=cm,
+            policy=sim.PolicyConfig(
+                k_stage=1, retire_delay_steps=8, hold_steps=2, tau_short_steps=10, pull_mib_per_wave=16.0
+            ),
+            expert_bytes_default=exp_b,
+        )
+        self.assertGreater(rep["arms"]["adaptive_global"].k_stage_stalls, 0)
+        text_with_stalls = sim.format_report_text(rep)
+        self.assertIn("k_stage_stalls", text_with_stalls)
+
+        rep_clean = sim.run_four_arm_replay(
+            trace,
+            vram_budget_bytes=budget,
+            small_vram_budget_bytes=None,
+            cost_model=cm,
+            policy=sim.PolicyConfig(k_stage=0, pull_mib_per_wave=0.0),
+            expert_bytes_default=exp_b,
+        )
+        self.assertNotIn("k_stage_stalls", sim.format_report_text(rep_clean))
+
+    def test_preset_exact_whole_layer_budgets(self) -> None:
+        expected_whole_layers = {
+            "glm53_flash": 19,
+            "glm53_flash_2x2": 19,
+            "v41_1x3": 9,
+            "v41_2x6": 23,
+        }
+        for preset_name, want_layers in expected_whole_layers.items():
+            preset = sim.PRESETS[preset_name]
+            card_b = (preset.expert_bytes + preset.default_cards - 1) // preset.default_cards
+            layer_b = card_b * preset.num_experts
+            budget_b = int(round(preset.default_vram_budget_gib * sim.GIB))
+            self.assertEqual(budget_b, want_layers * layer_b, msg=preset_name)
+            self.assertEqual(budget_b // layer_b, want_layers, msg=preset_name)
+
+            raw_waves = [
+                sim._RawWave(0, l, 1, 0.0, sim.Counter([0]), 1, 1, "decode", 1)
+                for l in preset.routed_layers
+            ]
+            tr = sim._finalize_trace(
+                raw_waves,
+                name=preset_name,
+                source_path="mem",
+                format_name="synthetic",
+                preset=preset,
+                dedup_repeat_half=False,
+                max_steps=None,
+                kinds_seen={"decode": len(raw_waves)},
+                skipped_records=0,
+            )
+            res = sim.simulate_arm(
+                tr,
+                arm="static_max",
+                vram_budget_bytes=budget_b,
+                cost_model=preset.cost_model,
+                policy=sim.PolicyConfig(),
+                preset=preset,
+                cards=preset.default_cards,
+            )
+            full_layers = sum(1 for c in res.final_layer_resident_counts.values() if c == preset.num_experts)
+            partial_layers = sum(
+                1 for c in res.final_layer_resident_counts.values() if 0 < c < preset.num_experts
+            )
+            self.assertEqual(full_layers, want_layers, msg=preset_name)
+            self.assertEqual(partial_layers, 0, msg=preset_name)
+
+        # glm54_1x2_k3 default budget must hold at least its mandatory P_min=9 whole layers.
+        k3 = sim.PRESETS["glm54_1x2_k3"]
+        k3_card_b = (k3.expert_bytes + k3.default_cards - 1) // k3.default_cards
+        k3_layer_b = k3_card_b * k3.num_experts
+        self.assertGreaterEqual(int(round(k3.default_vram_budget_gib * sim.GIB)) // k3_layer_b, k3.default_p_min)
+
+    def test_mandatory_p_min_enforced_and_diagnostic_override_forces_fail(self) -> None:
+        preset = sim.PRESETS["glm54_1x2_k3"]
+        self.assertEqual(preset.default_p_min, 9)
+        base = sim.generate_zipf_domain_shift_trace(
+            num_layers=12, num_experts=preset.num_experts, topk=8, batch_rows=4, num_steps=300, num_phases=3, seed=1520
+        )
+        # Remap layer ids to valid routed layers of glm54_1x2_k3 (include looped layers 26..37)
+        layer_map = {i: 26 + i for i in range(12)}
+        steps = [
+            [
+                sim.WaveRecord(
+                    step_idx=w.step_idx,
+                    layer_id=layer_map[w.layer_id],
+                    batch_rows=w.batch_rows,
+                    ts_s=w.ts_s,
+                    distinct_experts=w.distinct_experts,
+                    route_counts=w.route_counts,
+                    total_routes=w.total_routes,
+                    kind=w.kind,
+                    num_requests=w.num_requests,
+                )
+                for w in st
+            ]
+            for st in base.steps
+        ]
+        trace = sim.RouteTrace(
+            name="glm54_k3_pmin",
+            source_path="mem",
+            format_name="jsonl",
+            steps=steps,
+            layers=[layer_map[i] for i in range(12)],
+            num_experts=preset.num_experts,
+            topk=8,
+            has_timestamps=base.has_timestamps,
+            recording_duration_s=base.recording_duration_s,
+            duplicate_half_detected=False,
+            duplicate_half_deduped=False,
+            observed_visits_per_step={layer_map[k]: v for k, v in base.observed_visits_per_step.items()},
+        )
+        layer_b = preset.expert_bytes * preset.num_experts
+        budget_ok = 10 * layer_b  # fits 10 >= 9 layers
+        budget_small = 5 * layer_b  # fits 5 < 9 layers
+        pol = sim.PolicyConfig(
+            clock_mode="steps", tau_short_steps=30, tau_long_steps=200, hold_steps=10, pull_mib_per_wave=16.0
+        )
+
+        # Direct simulate_arm rejects below P_min (requested or budget-limited).
+        with self.assertRaisesRegex(ValueError, "P_min=9"):
+            sim.simulate_arm(
+                trace,
+                arm="adaptive_per_layer",
+                vram_budget_bytes=budget_ok,
+                cost_model=preset.cost_model,
+                policy=pol,
+                preset=preset,
+                pinned_whole_layers=0,
+            )
+        with self.assertRaisesRegex(ValueError, "P_min=9"):
+            sim.simulate_arm(
+                trace,
+                arm="adaptive_global",
+                vram_budget_bytes=budget_small,
+                cost_model=preset.cost_model,
+                policy=pol,
+                preset=preset,
+                pinned_whole_layers=9,
+            )
+
+        # run_four_arm_replay rejects P below P_min and undersized budgets.
+        with self.assertRaisesRegex(ValueError, "P_min"):
+            sim.run_four_arm_replay(
+                trace,
+                vram_budget_bytes=budget_ok,
+                small_vram_budget_bytes=None,
+                cost_model=preset.cost_model,
+                policy=pol,
+                preset=preset,
+                p_values=[0],
+            )
+        with self.assertRaisesRegex(ValueError, "P_min"):
+            sim.run_four_arm_replay(
+                trace,
+                vram_budget_bytes=budget_small,
+                small_vram_budget_bytes=None,
+                cost_model=preset.cost_model,
+                policy=pol,
+                preset=preset,
+                p_values=[9],
+            )
+
+        # Diagnostic override allows execution, emits prominent warning, and forces gate FAIL
+        # even when adaptive improvement exceeds the 3% bar.
+        rep_diag = sim.run_four_arm_replay(
+            trace,
+            vram_budget_bytes=budget_ok,
+            small_vram_budget_bytes=None,
+            cost_model=preset.cost_model,
+            policy=pol,
+            preset=preset,
+            p_values=[0],
+            allow_below_p_min=True,
+        )
+        self.assertGreaterEqual(rep_diag["arms"]["adaptive_global"].net_improvement_vs_static_max_pct, 3.0)
+        self.assertFalse(rep_diag["gate"]["p_min_satisfied"])
+        self.assertFalse(rep_diag["gate"]["arm3_passes"])
+        self.assertFalse(rep_diag["gate"]["arm4_passes"])
+        self.assertFalse(rep_diag["arms"]["adaptive_global"].passes_bar)
+        self.assertTrue(any("BELOW MANDATORY P_min=9" in w for w in rep_diag["warnings"]))
+        diag_text = sim.format_report_text(rep_diag)
+        self.assertIn("[below P_min=9]", diag_text)
+        self.assertIn("Arm3=FAIL | Arm4=FAIL", diag_text)
+
+        # Undersized budget with allow_below_p_min also warns and forces FAIL instead of clamping to PASS.
+        rep_small = sim.run_four_arm_replay(
+            trace,
+            vram_budget_bytes=budget_small,
+            small_vram_budget_bytes=None,
+            cost_model=preset.cost_model,
+            policy=pol,
+            preset=preset,
+            allow_below_p_min=True,
+        )
+        self.assertEqual(rep_small["arms"]["adaptive_global"].pinned_whole_layers, 5)
+        self.assertFalse(rep_small["gate"]["p_min_satisfied"])
+        self.assertFalse(rep_small["gate"]["arm3_passes"])
+        self.assertFalse(rep_small["gate"]["arm4_passes"])
+
+        # Mixed P sweep [0, 9] with allow_below_p_min still forces overall deployment gate to FAIL.
+        rep_mixed = sim.run_four_arm_replay(
+            trace,
+            vram_budget_bytes=budget_ok,
+            small_vram_budget_bytes=None,
+            cost_model=preset.cost_model,
+            policy=pol,
+            preset=preset,
+            p_values=[0, 9],
+            allow_below_p_min=True,
+        )
+        self.assertFalse(rep_mixed["gate"]["p_min_satisfied"])
+        self.assertFalse(rep_mixed["gate"]["arm3_passes"])
+        self.assertFalse(rep_mixed["gate"]["arm4_passes"])
+
+        # CLI enforcement & --allow-below-p-min.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "k3.jsonl"
+            lines = [
+                json.dumps({"step": w.step_idx, "layer": w.layer_id, "rows": w.batch_rows, "kind": "decode", "expert_ids": [e for e, c in w.route_counts for _ in range(c)]})
+                for st in trace.steps[:20]
+                for w in st
+            ]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            budget_ok_gib = budget_ok / sim.GIB
+            budget_small_gib = budget_small / sim.GIB
+
+            for bad_args in (
+                ["--preset", "glm54_1x2_k3", "--vram-budget-gib", str(budget_ok_gib), "--p-min", "0", str(p)],
+                ["--preset", "glm54_1x2_k3", "--vram-budget-gib", str(budget_ok_gib), "--p-values", "0", str(p)],
+                ["--preset", "glm54_1x2_k3", "--vram-budget-gib", str(budget_small_gib), str(p)],
+                ["--preset", "glm54_1x2_k3", "--vram-budget-gib", str(budget_ok_gib), "--sweep-p", "--p-max", "5", str(p)],
+            ):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+                    sim.main(bad_args)
+                self.assertEqual(ctx.exception.code, 2, msg=bad_args)
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = sim.main(
+                    [
+                        "--preset",
+                        "glm54_1x2_k3",
+                        "--vram-budget-gib",
+                        str(budget_small_gib),
+                        "--sweep-p",
+                        "--allow-below-p-min",
+                        str(p),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("BELOW MANDATORY P_min=9", out_buf.getvalue())
+            self.assertIn("[below P_min=9]", out_buf.getvalue())
+
+    def test_write_binary_trace_rejects_ragged_wave(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "ragged.bin"
+            with self.assertRaisesRegex(ValueError, "ragged binary wave"):
+                sim.write_binary_trace(out, [(0, 0, 2, 1.0, [0, 1, 2])])
+            self.assertFalse(out.exists())
+
+    def test_cli_default_kinds_includes_benchmark_and_include_prefill_as_decode(self) -> None:
+        parser = sim.build_arg_parser()
+        default_kinds = {k.strip() for k in parser.parse_args([]).kinds.split(",")}
+        self.assertIn("benchmark", default_kinds)
+
+        with tempfile.TemporaryDirectory() as td:
+            bench_path = Path(td) / "bench.jsonl"
+            bench_lines = [
+                json.dumps({"step": s, "layer": l, "rows": 2, "kind": "benchmark", "expert_ids": [0, 1, 2, 3]})
+                for s in range(4)
+                for l in (0, 1)
+            ]
+            bench_path.write_text("\n".join(bench_lines) + "\n", encoding="utf-8")
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = sim.main(["--preset", "custom", "--slots-budget", "8", "--expert-mib", "4", str(bench_path)])
+            self.assertEqual(rc, 0)
+            self.assertIn("steps=4 waves=8", out_buf.getvalue())
+
+            prefill_path = Path(td) / "prefill_only.jsonl"
+            prefill_lines = [
+                json.dumps({"step": s, "layer": l, "rows": 4, "kind": "prefill", "expert_ids": [0, 1, 2, 3]})
+                for s in range(4)
+                for l in (0, 1)
+            ]
+            prefill_path.write_text("\n".join(prefill_lines) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--include-prefill-as-decode"):
+                sim.main(["--preset", "custom", "--slots-budget", "8", "--expert-mib", "4", str(prefill_path)])
+
+            pf_buf = io.StringIO()
+            with contextlib.redirect_stdout(pf_buf):
+                rc = sim.main(
+                    [
+                        "--preset",
+                        "custom",
+                        "--slots-budget",
+                        "8",
+                        "--expert-mib",
+                        "4",
+                        "--include-prefill-as-decode",
+                        str(prefill_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("steps=4 waves=8", pf_buf.getvalue())
+            self.assertNotIn("prefill_waves=", pf_buf.getvalue())
+
     def test_heterogeneous_expert_bytes_utility_preference(self) -> None:
         # Two cold candidates (e=10 small 4 MiB, e=11 large 16 MiB) get identical hits;
         # utility = rate * visits / slot_bytes must strictly prefer the smaller expert e=10!

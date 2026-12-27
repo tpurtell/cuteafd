@@ -138,6 +138,7 @@ class FamilyPreset:
 def _build_presets() -> Dict[str, FamilyPreset]:
     glm53_layers = tuple(range(3, 45))  # 42 routed layers (expert_geometry.rs:446)
     glm53_expert_bytes = int(round((3478.0 * MIB) / 288))  # 3,478 MiB/layer RTX (PROPOSAL.md Appendix A)
+    glm53_card_bytes = (glm53_expert_bytes + 1) // 2
 
     glm54_layers = tuple(range(3, 78))  # 75 routed layers (expert_geometry.rs:440, glm54/routed.rs)
     glm54_loop_layers = tuple(range(26, 54))  # 28 looped layers (2x visits/step)
@@ -147,6 +148,7 @@ def _build_presets() -> Dict[str, FamilyPreset]:
     v41_layers = tuple(range(0, 40))  # 40 routed layers (expert_geometry.rs:436)
     v41_encoder_layers = tuple(range(0, 20))  # CED encoder priority layers (admission.rs:1387)
     v41_expert_bytes = 18_257_408  # exact MXFP4 whole expert bytes (PROPOSAL.md Appendix A)
+    v41_card_bytes = (v41_expert_bytes + 1) // 2
 
     presets: Dict[str, FamilyPreset] = {
         "glm53_flash": FamilyPreset(
@@ -158,7 +160,7 @@ def _build_presets() -> Dict[str, FamilyPreset]:
             expert_bytes=glm53_expert_bytes,
             priority_layers=(),
             layer_visits={l: 1 for l in glm53_layers},
-            default_vram_budget_gib=64.53,  # 19/42 whole layers = 66,082 MiB
+            default_vram_budget_gib=19 * 288 * glm53_expert_bytes / GIB,  # exact 19/42 whole layers = 66,082 MiB
             default_cards=1,
             default_p_min=0,
             cost_model=CostModel(
@@ -182,7 +184,7 @@ def _build_presets() -> Dict[str, FamilyPreset]:
             expert_bytes=glm53_expert_bytes,
             priority_layers=(),
             layer_visits={l: 1 for l in glm53_layers},
-            default_vram_budget_gib=32.27,  # per-card expert VRAM (TP2 halves expert size per card)
+            default_vram_budget_gib=19 * 288 * glm53_card_bytes / GIB,  # exact 19/42 whole layers/card (TP2)
             default_cards=2,
             default_p_min=0,
             cost_model=CostModel(
@@ -278,7 +280,7 @@ def _build_presets() -> Dict[str, FamilyPreset]:
             expert_bytes=v41_expert_bytes,
             priority_layers=v41_encoder_layers,
             layer_visits={l: 1 for l in v41_layers},
-            default_vram_budget_gib=58.76,  # 9/40 whole layers = 63.10 GB = 58.76 GiB
+            default_vram_budget_gib=9 * 384 * v41_expert_bytes / GIB,  # exact 9/40 whole layers = 63.10 GB
             default_cards=1,
             default_p_min=0,
             cost_model=CostModel(
@@ -302,7 +304,7 @@ def _build_presets() -> Dict[str, FamilyPreset]:
             expert_bytes=v41_expert_bytes,
             priority_layers=v41_encoder_layers,
             layer_visits={l: 1 for l in v41_layers},
-            default_vram_budget_gib=75.0,
+            default_vram_budget_gib=23 * 384 * v41_card_bytes / GIB,  # exact 23/40 whole layers/card (TP2)
             default_cards=2,
             default_p_min=0,
             cost_model=CostModel(
@@ -647,13 +649,21 @@ def write_binary_trace(
                 if e > mx:
                     mx = e
         inferred_e = mx + 1 if mx >= 0 else 0
+    for idx, (_s, _l, r, _t_ms, ids) in enumerate(waves):
+        r_int = int(r)
+        n_ids = len(ids)
+        if r_int > 1 and n_ids % r_int != 0:
+            raise ValueError(
+                f"Cannot encode ragged binary wave {idx}: batch_rows={r_int} does not divide len(ids)={n_ids}"
+            )
     with path.open("wb") as fh:
         fh.write(BINARY_HEADER_STRUCT.pack(BINARY_MAGIC, 1, len(waves), inferred_e, inferred_k))
         for s, l, r, t_ms, ids in waves:
+            r_int = int(r)
             n_ids = len(ids)
-            k_wave = (n_ids // r) if (r > 0 and n_ids % r == 0) else n_ids
+            k_wave = (n_ids // r_int) if r_int > 0 else n_ids
             ts_val = float(t_ms) if t_ms is not None else math.nan
-            fh.write(BINARY_WAVE_STRUCT.pack(int(s), int(l), int(r), int(k_wave), ts_val))
+            fh.write(BINARY_WAVE_STRUCT.pack(int(s), int(l), r_int, int(k_wave), ts_val))
             if ids:
                 fh.write(struct.pack(f"<{n_ids}H", *(int(e) for e in ids)))
 
@@ -1410,6 +1420,7 @@ def simulate_arm(
     non_promotable: Optional[Set[Tuple[int, int]]] = None,
     static_init_mode: str = "bottom_up",
     ref_step_s: Optional[float] = None,
+    allow_below_p_min: bool = False,
 ) -> ArmResult:
     """Run one simulation arm on `trace`.
 
@@ -1459,6 +1470,14 @@ def simulate_arm(
                 pinned_bytes += layer_b
             else:
                 break
+        required_p_min = preset.default_p_min if preset is not None else 0
+        if required_p_min > 0 and len(pinned_l_idxs) < required_p_min and not allow_below_p_min:
+            raise ValueError(
+                f"Preset {preset.name!r} requires at least P_min={required_p_min} immutable whole-pinned layers, "
+                f"but arm {arm!r} pinned only {len(pinned_l_idxs)} "
+                f"(requested={pinned_whole_layers}, budget={vram_budget_bytes / GIB:.2f} GiB, layers={n_layers}). "
+                "Increase VRAM budget/P or pass allow_below_p_min=True (--allow-below-p-min) for diagnostics only."
+            )
     pinned_set: Set[int] = set(pinned_l_idxs)
     remote_l_idxs: List[int] = [l_idx for l_idx in priority_l_idxs if l_idx not in pinned_set]
 
@@ -1481,6 +1500,7 @@ def simulate_arm(
     pool_staging_count: List[int] = []
     pool_retiring_count: List[int] = []
     k_stage_total = 0
+    needs_staging = False
     layer_slot_caps = [0] * n_layers
     for l_idx in pinned_l_idxs:
         layer_slot_caps[l_idx] = num_experts
@@ -1598,6 +1618,8 @@ def simulate_arm(
                         continue
                     pid = pool_key_to_id[(l_idx, cc)]
                     pool_total_slots[pid] = c_cap
+                    if c_cap < len(cc_counts[cc]):
+                        needs_staging = True
                     ks = min(policy.k_stage, max(0, c_cap - 1)) if (policy.k_stage > 0 and c_cap >= 2) else 0
                     init_active = c_cap - ks
                     pool_free_slots[pid] = ks
@@ -1647,6 +1669,8 @@ def simulate_arm(
                     continue
                 pid = pool_key_to_id[(-1, cc)]
                 pool_total_slots[pid] = c_cap
+                if c_cap < len(cc_cells[cc]):
+                    needs_staging = True
                 ks = min(policy.k_stage, max(0, c_cap - 1)) if (policy.k_stage > 0 and c_cap >= 2) else 0
                 init_active = c_cap - ks
                 pool_free_slots[pid] = ks
@@ -1684,6 +1708,14 @@ def simulate_arm(
     if is_per_layer:
         for l_idx in remote_l_idxs:
             assert res_counts[l_idx] <= MAX_V1_LOCAL_SLOTS
+
+    if is_adaptive and policy.pull_mib_per_wave > 0.0 and needs_staging and k_stage_total == 0:
+        raise ValueError(
+            f"Adaptive arm {arm!r} has 0 free staging slots (k_stage={policy.k_stage}, "
+            f"max_pool_capacity={max(pool_total_slots)}) while pull_mib_per_wave={policy.pull_mib_per_wave} > 0; "
+            "every promotion requires at least 1 staging slot (set k_stage >= 1 with pool capacity >= 2, "
+            "or set pull_mib_per_wave=0.0 for static comparison)."
+        )
 
     # Clock setup:
     # - `steps`: clock unit = decode steps (`step_ord`, 1.0 per step).
@@ -2476,6 +2508,7 @@ def run_four_arm_replay(
     expert_bytes_override: Optional[Dict[Tuple[int, int], int]] = None,
     expert_code_override: Optional[Dict[Tuple[int, int], int]] = None,
     non_promotable: Optional[Set[Tuple[int, int]]] = None,
+    allow_below_p_min: bool = False,
 ) -> Dict[str, Any]:
     """Run all 4 #1520 R2.1 arms (plus optional P sweep for Arms 3 & 4) on one trace."""
     exp_b = expert_bytes_default
@@ -2492,11 +2525,31 @@ def run_four_arm_replay(
             max(0, vram_budget_bytes - k_stage_reserve),
         )
 
-    if not p_values:
-        default_p = min(p_max_fit, preset.default_p_min if preset is not None else 0)
-        p_list = [default_p]
-    else:
-        p_list = sorted({max(0, min(p_max_fit, int(p))) for p in p_values})
+    required_p_min = preset.default_p_min if preset is not None else 0
+    raw_p_values = [int(p) for p in p_values] if p_values else [required_p_min]
+    if any(p < 0 for p in raw_p_values):
+        raise ValueError(f"p_values must be non-negative, got {raw_p_values}")
+
+    p_min_violations: List[str] = []
+    if required_p_min > 0:
+        below_req = sorted({p for p in raw_p_values if p < required_p_min})
+        if below_req:
+            p_min_violations.append(
+                f"requested P={below_req} below preset {preset.name!r} mandatory P_min={required_p_min}"
+            )
+        if p_max_fit < required_p_min:
+            p_min_violations.append(
+                f"budget {vram_budget_bytes / GIB:.2f} GiB / {len(trace.layers)} layers fits at most "
+                f"P_max_fit={p_max_fit} whole layers, below preset {preset.name!r} mandatory P_min={required_p_min}"
+            )
+        if p_min_violations and not allow_below_p_min:
+            raise ValueError(
+                "Mandatory P_min floor violated: "
+                + "; ".join(p_min_violations)
+                + ". Increase P/--vram-budget-gib or pass --allow-below-p-min for diagnostics only."
+            )
+
+    p_list = sorted({max(0, min(p_max_fit, p)) for p in raw_p_values})
 
     common_kwargs = dict(
         cost_model=cost_model,
@@ -2507,6 +2560,7 @@ def run_four_arm_replay(
         expert_bytes_override=expert_bytes_override,
         expert_code_override=expert_code_override,
         non_promotable=non_promotable,
+        allow_below_p_min=allow_below_p_min,
     )
 
     arm1 = simulate_arm(trace, arm="static_max", vram_budget_bytes=vram_budget_bytes, **common_kwargs)
@@ -2549,8 +2603,25 @@ def run_four_arm_replay(
         _attach_baseline_comparison(r4, arm1, pass_bar_pct)
         arm4_sweep.append(r4)
 
+    if required_p_min > 0:
+        short_arms = [
+            f"{r.arm}(P={r.pinned_whole_layers})"
+            for r in (*arm3_sweep, *arm4_sweep)
+            if r.pinned_whole_layers < required_p_min
+        ]
+        if short_arms:
+            p_min_violations.append(
+                f"actual pinned whole layers below P_min={required_p_min}: {', '.join(short_arms)}"
+            )
+            for r in (*arm3_sweep, *arm4_sweep):
+                if r.pinned_whole_layers < required_p_min:
+                    r.passes_bar = False
+    p_min_violated = bool(p_min_violations)
+
     best_arm3 = min(arm3_sweep, key=lambda r: r.predicted_step_us)
     best_arm4 = min(arm4_sweep, key=lambda r: r.predicted_step_us)
+    arm3_passes = best_arm3.passes_bar and not p_min_violated
+    arm4_passes = best_arm4.passes_bar and not p_min_violated
 
     all_distinct = [len(w.distinct_experts) for st in trace.steps for w in st]
     mean_distinct = sum(all_distinct) / max(1, len(all_distinct))
@@ -2588,6 +2659,12 @@ def run_four_arm_replay(
             warnings.append(
                 "EXACT DUPLICATE HALF detected (waves[:N/2] == waves[N/2:]); pass --dedup-repeat-half for unique steps."
             )
+    if p_min_violated:
+        warnings.append(
+            f"BELOW MANDATORY P_min={required_p_min} (diagnostic --allow-below-p-min override active): "
+            + "; ".join(p_min_violations)
+            + ". Deployment gate verdict forced to FAIL."
+        )
     if preset is not None and len(trace.layers) < len(preset.routed_layers):
         warnings.append(
             f"PARTIAL LAYER TRACE: trace observed {len(trace.layers)}/{len(preset.routed_layers)} routed layers "
@@ -2624,6 +2701,8 @@ def run_four_arm_replay(
             "vram_budget_gib": vram_budget_bytes / GIB,
             "small_vram_budget_gib": small_vram_budget_bytes / GIB,
             "p_max_fit": p_max_fit,
+            "p_min_required": required_p_min,
+            "allow_below_p_min": allow_below_p_min,
             "p_values": p_list,
             "pass_bar_pct": pass_bar_pct,
             "clock_mode": best_arm3.clock_mode,
@@ -2648,8 +2727,10 @@ def run_four_arm_replay(
         },
         "gate": {
             "pass_bar_pct": pass_bar_pct,
-            "arm3_passes": best_arm3.passes_bar,
-            "arm4_passes": best_arm4.passes_bar,
+            "arm3_passes": arm3_passes,
+            "arm4_passes": arm4_passes,
+            "p_min_required": required_p_min,
+            "p_min_satisfied": not p_min_violated,
             "global_advantage_over_per_layer_pct": (
                 best_arm4.net_improvement_vs_static_max_pct - best_arm3.net_improvement_vs_static_max_pct
             ),
@@ -2953,9 +3034,17 @@ def format_report_text(report: Dict[str, Any]) -> str:
     )
     lines.append(header)
     lines.append("-" * len(header))
+    gate = report["gate"]
     for key in ("static_max", "static_small", "adaptive_per_layer", "adaptive_global"):
         r: ArmResult = report["arms"][key]
-        gate_str = "BASE" if key == "static_max" else ("-" if key == "static_small" else ("PASS" if r.passes_bar else "FAIL"))
+        if key == "static_max":
+            gate_str = "BASE"
+        elif key == "static_small":
+            gate_str = "-"
+        elif key == "adaptive_per_layer":
+            gate_str = "PASS" if gate["arm3_passes"] else "FAIL"
+        else:
+            gate_str = "PASS" if gate["arm4_passes"] else "FAIL"
         lines.append(
             f"{r.arm:<20} {r.pinned_whole_layers:>3} {r.active_slots:>6} "
             f"{r.distinct_hit_rate_pct:>6.2f} {r.all_resident_wave_skip_pct:>6.2f} "
@@ -2972,6 +3061,14 @@ def format_report_text(report: Dict[str, Any]) -> str:
 
     sweep3: List[ArmResult] = report["p_sweep"]["adaptive_per_layer"]
     sweep4: List[ArmResult] = report["p_sweep"]["adaptive_global"]
+    stall_parts = [
+        f"{r.arm}(P={r.pinned_whole_layers})={r.k_stage_stalls}"
+        for r in (*sweep3, *sweep4)
+        if r.k_stage_stalls > 0
+    ]
+    if stall_parts:
+        lines.append("Staging stalls (k_stage_stalls): " + ", ".join(stall_parts))
+
     if len(sweep3) > 1 or len(sweep4) > 1:
         lines.append("")
         lines.append("P-Sweep (immutable whole layers vs dynamic cache slots):")
@@ -2988,12 +3085,16 @@ def format_report_text(report: Dict[str, Any]) -> str:
                 f"{r.net_improvement_vs_static_max_pct:>+8.2f} {gate_str:>6}"
             )
 
-    gate = report["gate"]
+    p_min_suffix = (
+        f" [below P_min={gate['p_min_required']}]"
+        if not gate.get("p_min_satisfied", True)
+        else ""
+    )
     lines.append(
         f"Gate (>={gate['pass_bar_pct']:.1f}% vs static_max): "
         f"Arm3={'PASS' if gate['arm3_passes'] else 'FAIL'} | "
         f"Arm4={'PASS' if gate['arm4_passes'] else 'FAIL'} | "
-        f"Global-vs-PerLayer={gate['global_advantage_over_per_layer_pct']:+.2f}%"
+        f"Global-vs-PerLayer={gate['global_advantage_over_per_layer_pct']:+.2f}%{p_min_suffix}"
     )
     return "\n".join(lines)
 
@@ -3011,12 +3112,22 @@ def report_to_jsonable(report: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _parse_p_values(args: argparse.Namespace, p_max_fit: int, default_p_min: int) -> List[int]:
+def _parse_p_values(
+    args: argparse.Namespace,
+    p_max_fit: int,
+    default_p_min: int,
+    *,
+    allow_below_p_min: bool = False,
+) -> List[int]:
     if args.p_values:
         return [int(x.strip()) for x in args.p_values.split(",") if x.strip()]
     if args.sweep_p:
         p_lo = args.p_min if args.p_min is not None else default_p_min
         p_hi = args.p_max if args.p_max is not None else p_max_fit
+        if args.p_max is None and allow_below_p_min and args.p_min is None and p_hi < p_lo:
+            return [p_hi]
+        if p_hi < p_lo:
+            raise ValueError(f"Invalid P sweep range: p_max ({p_hi}) < p_min ({p_lo})")
         step = max(1, args.p_step)
         vals = list(range(p_lo, p_hi + 1, step))
         if p_hi not in vals and p_hi >= p_lo:
@@ -3049,8 +3160,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=("auto", "jsonl", "npz", "bin"), default="auto", help="Trace file format.")
     p.add_argument(
         "--kinds",
-        default="decode,mtp_verify,verify,prefill",
+        default="decode,mtp_verify,verify,benchmark,prefill",
         help="Comma-separated JSONL kinds to load (prefill is handled as v1 unmasked separately from decode).",
+    )
+    p.add_argument(
+        "--include-prefill-as-decode",
+        action="store_true",
+        help="Treat prefill waves as decode/verify waves instead of routing them through the v1 unmasked prefill handler.",
     )
     p.add_argument("--dedup-repeat-half", action="store_true", help="Deduplicate exact repeated second half (e.g. #1407).")
     p.add_argument("--max-steps", type=int, default=None, help="Cap decode steps loaded per trace.")
@@ -3069,6 +3185,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--p-step", type=int, default=1, help="Step size for --sweep-p.")
     p.add_argument("--p-values", default=None, help="Explicit comma-separated P values (e.g. 0,4,8,12,16).")
     p.add_argument("--sweep-p", action="store_true", help="Sweep P from p-min to p-max in Arms 3 and 4.")
+    p.add_argument(
+        "--allow-below-p-min",
+        action="store_true",
+        help="Diagnostic override: allow P or VRAM budget below preset mandatory P_min (warns and forces gate FAIL).",
+    )
 
     # Clock, online policy & pull transport knobs
     p.add_argument(
@@ -3183,6 +3304,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 allowed_kinds=allowed_kinds,
                 dedup_repeat_half=args.dedup_repeat_half,
                 max_steps=args.max_steps,
+                treat_prefill_as_decode=args.include_prefill_as_decode,
             )
         )
 
@@ -3220,21 +3342,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         layer_bytes = card_exp_bytes * tr.num_experts
         p_max_fit = min(len(tr.layers), budget_bytes // max(1, layer_bytes))
         default_p = preset.default_p_min if (preset is not None and tr.format_name != "synthetic") else 0
-        p_vals = _parse_p_values(args, p_max_fit, min(p_max_fit, default_p))
-
-        rep = run_four_arm_replay(
-            tr,
-            vram_budget_bytes=budget_bytes,
-            small_vram_budget_bytes=small_bytes,
-            small_budget_fraction=args.small_budget_fraction,
-            cost_model=cost_model,
-            policy=policy,
-            preset=preset if tr.format_name != "synthetic" else None,
-            cards=cards,
-            p_values=p_vals,
-            pass_bar_pct=args.pass_bar_pct,
-            expert_bytes_default=exp_bytes,
-        )
+        try:
+            p_vals = _parse_p_values(
+                args,
+                p_max_fit,
+                default_p,
+                allow_below_p_min=args.allow_below_p_min,
+            )
+            rep = run_four_arm_replay(
+                tr,
+                vram_budget_bytes=budget_bytes,
+                small_vram_budget_bytes=small_bytes,
+                small_budget_fraction=args.small_budget_fraction,
+                cost_model=cost_model,
+                policy=policy,
+                preset=preset if tr.format_name != "synthetic" else None,
+                cards=cards,
+                p_values=p_vals,
+                pass_bar_pct=args.pass_bar_pct,
+                expert_bytes_default=exp_bytes,
+                allow_below_p_min=args.allow_below_p_min,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         reports.append(rep)
         print(format_report_text(rep))
         print()
