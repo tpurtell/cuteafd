@@ -14,7 +14,7 @@ use cuteafd_loader_placement::{
     plan::{fitq_decode, fitq_prefill},
     serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides, PrefillPlan},
 };
-use cuteafd_loader_plan::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows, MediaMode};
+use cuteafd_loader_plan::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows};
 use std::{net::SocketAddr, path::PathBuf};
 
 /// `MLA_KV_CACHE` as the server and `cuteafd plan` both read it. BMS pages have open-page seals and tails of their own,
@@ -73,10 +73,10 @@ pub struct EngineArgs {
     /// `KDA_STATE`: the recurrent state of the KDA layers, `f32` or `bf16`.
     #[arg(long, default_value = "f32", value_parser = parse_kda_state)]
     pub kda_state: KdaState,
-    /// `EXL3_PREFILL`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact`).
+    /// `EXL3_PREFILL`. `auto` is INT8. `exact` is 16 bits, `core:exact` only in the dense core.
     #[arg(long, env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact,rtx:int8`).
+    /// `EXL3_DECODE`. `auto` is INT8. `exact` is 16 bits, `core:exact,rtx:int8` only in the dense core.
     #[arg(long, env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub exl3_decode: fitq_decode::Request,
     /// Expert layers on the cards: `auto`, a number, or `all`.
@@ -95,8 +95,12 @@ pub struct EngineArgs {
     pub prefill_span_rows: Option<u64>,
     #[arg(long, value_enum, default_value_t)]
     pub prefill_packing: PackingMode,
-    /// Runs decode steps as CUDA graphs. They are not built yet, so only `false` is taken.
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Runs decode steps as CUDA graphs. Off until a run on the cards has shown what they gain. `auto` turns them on where the
+    /// KV records have programs for row buckets.
+    #[arg(long = "decode-graphs", value_enum, default_value_t)]
+    pub graphs: Graphs,
+    /// What `--decode-graphs` comes to, once [`Self::check`] has settled it.
+    #[arg(skip)]
     pub decode_graphs: bool,
     /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -117,6 +121,15 @@ pub struct EngineArgs {
     pub token_io: TokenIoArgs,
 }
 
+/// `--decode-graphs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Graphs {
+    #[default]
+    False,
+    Auto,
+    True,
+}
+
 impl EngineArgs {
     pub fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
 
@@ -130,20 +143,18 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        ensure!(!self.decode_graphs, "--decode-graphs: Ling-3.3-flash has no decode graphs yet (#1399); leave it out or set DECODE_GRAPHS=off");
+        self.decode_graphs = match self.graphs {
+            Graphs::False => false,
+            Graphs::Auto => !self.mla_kv_cache.is_bms(),
+            Graphs::True => true,
+        };
+        launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
-        // Nothing drafts or encodes images yet, so the plan must not hold room for either.
         ensure!(self.draft.is_none(), "--draft: serve-ling33 runs without a drafter until Ling-3.3-flash-dspark is built in; leave it out");
-        ensure!(matches!(self.media.vision, MediaMode::Auto | MediaMode::Off),
-            "--vision: serve-ling33 serves text until its vision tower is built in; set it to off or auto");
-        if self.media.vision == MediaMode::Auto {
-            tracing::info!("Ling-3.3's vision tower is not wired into this server yet (#1401): VISION=auto serves text only, and requests with images are refused");
-        }
         // The plan and the cache count with the same number of snapshots.
         prefix::check_partial(&self.prefix)?;
         self.prefix.resolve_entries(self.max_sequences);
-        self.media.vision = MediaMode::Off;
         self.resolved_decode_rows()?;
         Ok(())
     }
@@ -205,8 +216,16 @@ mod tests {
         // `auto` leaves INT8 or 16 bits to the resolver that every FITQ family shares.
         assert_eq!((args.exl3_decode, args.exl3_prefill), (fitq_decode::Request::AUTO, "auto".parse().map_err(anyhow::Error::msg)?));
         assert!(!args.decode_graphs && args.expert_usage && args.prefill_span_rows.is_none());
-        // The tower is not built in yet and takes no memory in the plan. The cache keeps the snapshots of 16 requests.
-        assert_eq!((args.media.vision, args.prefix.prefix_cache_entries), (MediaMode::Off, cuteafd_core::concurrency::prefix_entries(16) as usize));
+        use cuteafd_loader_plan::plan::MediaMode;
+        assert_eq!((args.media.vision, args.prefix.prefix_cache_entries), (MediaMode::Auto, cuteafd_core::concurrency::prefix_entries(16) as usize));
+        Ok(())
+    }
+
+    #[test]
+    fn graphs_are_off_until_asked_for() -> Result<()> {
+        for (flags, on) in [(&[][..], false), (&["--decode-graphs", "false"], false), (&["--decode-graphs", "auto"], true), (&["--decode-graphs", "true"], true)] {
+            assert_eq!(checked(flags)?.decode_graphs, on, "{flags:?}");
+        }
         Ok(())
     }
 
@@ -224,8 +243,6 @@ mod tests {
     fn what_ling33_cannot_run_is_refused_by_name() {
         for (flags, message) in [
             (&["--draft", "/d"][..], "--draft"),
-            (&["--vision", "rtx"], "--vision"),
-            (&["--vision", "spark:0"], "--vision"),
             (&["--prefix-partial", "on"], "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states"),
             (&["--max-sequences", "65"], "requested concurrency 65"),
             (&["--max-sequences", "0"], "requested concurrency 0"),
@@ -236,7 +253,7 @@ mod tests {
             (&["--split-device", "1", "--attention-placement", "context"], "cannot run attention placement context"),
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
-            (&["--decode-graphs", "true"], "no decode graphs yet (#1399)"),
+            (&["--decode-graphs", "on"], "--decode-graphs"),
         ] {
             let error = checked(flags).err().unwrap_or_else(|| panic!("{flags:?} was accepted"));
             assert!(format!("{error:#}").contains(message), "{flags:?}: {error:#}");

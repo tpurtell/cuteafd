@@ -292,6 +292,20 @@ def fake_gpus(count=2, total_mib=98304, free_mib=97000, busy=(), apps=()):
              "apps": [[pid, mib] for index, pid, mib in apps if index == i]} for i in range(count)]
 
 
+# Detached runs publish the ID the launcher checks after API readiness.
+DOCKER_STARTED_CONTAINER = """
+if [[ $1 == run && $2 == -d && $3 == --cidfile ]]; then
+    printf %s abcdef012345 > "$4" || exit 1
+    echo abcdef012345
+    exit 0
+fi
+if [[ $1 == inspect && $* == *State.Status* ]]; then
+    echo running
+    exit 0
+fi
+"""
+
+
 def serialized_stub_log(lock_path):
     """Bash snippet logging stub basename + argv to stderr atomically under flock.
 

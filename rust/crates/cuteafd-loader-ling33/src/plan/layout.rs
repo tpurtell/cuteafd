@@ -211,6 +211,10 @@ fn fill(
         ),
         format!("Ling-3.3-flash: activations in prefill {prefill}, in decode {decode}"),
     ];
+    if options.decode_graphs {
+        notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
+            Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());
+    }
     for card in &inputs.dense.cards {
         for note in &card.unstacked_pairs {
             notes.push(format!("Ling-3.3-flash dense stack fallback: {note}"));

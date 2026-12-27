@@ -2181,19 +2181,24 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     (target.speculation, target.drafter_bytes, target.drafter_weights.0) = (false, 0, 0);
     (target.expert_workspace, target.tp2_workspace) = (0, [0; 2]);
     let mut pools = Vec::new();
-    // Last with a drafter that is pushed, for the same mounted target.
-    for (split, pushed) in [(None, false), (Some(true), false), (Some(false), false), (Some(true), true), (Some(false), true)] {
+    push::register_push_pricer();
+    // First everything mounted, then the drafter pushed, then the target too.
+    for (split, pushed, target_pushed) in [(None, false, false), (Some(true), false, false), (Some(false), false, false),
+        (Some(true), true, false), (Some(false), true, false), (None, true, true), (Some(true), true, true), (Some(false), true, true)] {
         if pushed { push::mark_namespace(kit.draft.path())?; }
+        if target_pushed { push::mark_namespace(view.snapshot())?; }
         let report = plan(split, kit.draft.path())?;
         assert!(report.hints.is_empty(), "{split:?}: {:?}", report.hints);
         let layout = report.memory_layout.as_ref().context("no layout")?;
         args.draft = split.map(|_| kit.draft.path().to_owned());
         args.tp2_dflash = split == Some(true);
-        let (input, process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
-        assert_eq!(process.draft_push.is_some(), pushed);
+        let (input, mut process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
+        process.push_required = target_pushed;
+        assert_eq!(process.draft_push.is_some(), split.is_some() && pushed);
         let read = process.allocations.iter().any(|a| a.id == "glmf.load.draft.file");
         assert_eq!(read, split.is_some() && !pushed, "only a mounted drafter is read into host memory");
-        let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process)?;
+        let (admitted, pending) = runtime::prepare_tp2(&args, view, input, 188, process)?;
+        assert_eq!(pending.push.is_some(), target_pushed);
         for (rank, (device, started)) in layout.devices.iter().zip(&admitted.placement.items).enumerate() {
             let drafter = |items: &[cuteafd_core::memory_layout::Item]| {
                 let mut items: Vec<_> = items.iter().filter(|i| i.category == Drafter).map(|i| (i.group.clone(), i.format.clone(), i.bytes)).collect();
@@ -2208,8 +2213,8 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     }
     // The one MLA layer is on the second card, so a whole drafter costs this pool nothing.
     assert!(pools[1] < pools[0] && pools[1] < pools[2], "{pools:?}");
-    // How the drafter loads changes nothing after the load.
-    assert_eq!(pools[1..3], pools[3..], "{pools:?}");
+    // How the drafter and the target load changes nothing after the load.
+    assert_eq!((&pools[1..3], &pools[..3]), (&pools[3..5], &pools[5..]), "{pools:?}");
 
     // A drafter that is missing, or lacks its weights, is refused by its path.
     let bare = kit.kit.path().join("bare-drafter");
@@ -2219,13 +2224,6 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
         let report = plan(Some(true), &snapshot)?;
         let named = format!("drafter {}: No such file", snapshot.display());
         assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(&named)), "{:?}", report.hints);
-    }
-
-    // A pushed target is refused for that, with a drafter or without one.
-    push::mark_namespace(view.snapshot())?;
-    for split in [None, Some(true), Some(false)] {
-        let report = plan(split, kit.draft.path())?;
-        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("push loading")), "{split:?}: {:?}", report.hints);
     }
     Ok(())
 }

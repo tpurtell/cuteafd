@@ -372,3 +372,36 @@ async fn ling33_gateway_routes_render_native_turns() -> Result<()> {
     assert_eq!(reply.status(), axum::http::StatusCode::BAD_REQUEST);
     Ok(())
 }
+
+#[test]
+fn ling33_video_url_preserves_the_native_video_placeholder() {
+    let encoding = with_template(include_str!("fixtures/ling33.jinja"));
+    let render = |part: Value| encoding.render(&json!({"messages":[{"role":"user","content":[part]}]}),
+        &options(false, vec![])).unwrap();
+    let prompt = render(json!({"type":"video_url","video_url":{"url":"file.mp4"}}));
+    assert_eq!(prompt, render(json!({"type":"video"})));
+    assert_eq!(prompt.matches("<|video_start|><|video_pad|><|video_end|>").count(), 1);
+}
+
+#[test]
+fn ling33_video_requires_loaded_opt_in_and_one_unmixed_source() -> Result<()> {
+    use crate::openai::media::{ImageUrlFetch, MediaPreparer};
+    use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
+    let encoding = with_template(include_str!("fixtures/ling33.jinja"));
+    let profile = ModelProfile::new("ling33", ModelEncoding::Ling3(Arc::new(encoding)))
+        .with_loaded_vision(Arc::new(MediaPreparer::new(ProcessorConfig::for_family(ImageFamily::LingStill),
+            EncoderId([1; 32]), ImageUrlFetch::Off, 1)?));
+    let video = json!({"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}});
+    let body = |content: Value| json!({"model":"ling33","messages":[{"role":"user","content":content}]});
+    let request = |p: &ModelProfile, parts| build(p, Default::default(), &Default::default(), body(parts));
+    assert!(request(&profile, json!([video])).is_err());
+    let profile = profile.with_ling_video(|_, _, _| unreachable!("build does not decode media"))?;
+    let built = request(&profile, json!([video, {"type":"text","text":"Describe."}]))
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    assert_eq!(built.work.videos, [0]);
+    assert!(built.prompt.contains("<|video_start|><|video_pad|><|video_end|>"));
+    for second in [video.clone(), json!({"type":"image_url","image_url":{"url":"https://example.com/photo.jpg"}})] {
+        assert!(request(&profile, json!([video, second])).is_err());
+    }
+    Ok(())
+}

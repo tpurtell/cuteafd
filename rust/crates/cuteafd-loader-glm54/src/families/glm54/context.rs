@@ -23,11 +23,19 @@ pub struct ContextLayout {
     pub exchange: ContextBuffers,
 }
 
+// Each member can start at the last row of a page on the same card. The second
+// page on that card then costs another 65 rows, and each further page costs 128.
+fn commit_pages(sequences: usize, rows: usize) -> usize {
+    let first = sequences.min(rows);
+    let second = first.min((rows - first) / (PAGE_ROWS + 1));
+    first + second + (rows - first - second * (PAGE_ROWS + 1)) / (2 * PAGE_ROWS)
+}
+
 impl ContextLayout {
     pub fn new(cfg: &GlmLoopConfig, shape: &StepShape) -> Result<Self> {
-        let &StepShape { gpu, decode_rows, prefill_rows, waves, context, .. } = shape;
+        let &StepShape { gpu, decode_rows, prefill_rows, waves, context, sequences, .. } = shape;
         let pages = context.div_ceil(PAGE_ROWS);
-        let windows = WindowPages::new(cfg, 2).table_width(prefill_rows);
+        let windows = 2 * WindowPages::new(cfg, 2).pool_pages(sequences, prefill_rows);
         let page = cfg.page_bytes();
         let index_page = PAGE_ROWS * super::cache::INDEX_RECORD_BYTES;
         let half_heads = cfg.heads / 2;
@@ -35,7 +43,7 @@ impl ContextLayout {
         let partial = half_heads * (cfg.kv_lora_rank * 2 + 4);
         let candidates = cfg.index_topk * 8;
         // The pages one card owns of a unit, which can begin and end inside a page.
-        let commit = (prefill_rows.div_ceil(PAGE_ROWS) + 1).div_ceil(2);
+        let commit = commit_pages(sequences, prefill_rows);
         let mut tables = vec![
             ("gather".to_owned(), 2 * pages.div_ceil(2) * 4),
         ];
@@ -79,10 +87,11 @@ mod tests {
         let shape = StepShape { gpus: 2, gpu: 1, decode_rows: 64, prefill_rows: 2752, waves: 3, context: 1 << 20, sequences: 16 };
         let layout = ContextLayout::new(&cfg, &shape).unwrap();
         assert_eq!(layout.staging_pages, 16_384);
-        assert_eq!(layout.staging.view("kv").unwrap().bytes(), (16_384 + 46) * 41_984);
+        assert_eq!(layout.staging.view("kv").unwrap().bytes(), (16_384 + 122) * 41_984);
         assert_eq!(layout.staging.view("index").unwrap().bytes(), 16_384 * 8448);
-        // 2752 rows touch 44 pages, 22 of them on one card.
-        assert_eq!(layout.uploads.view("commit.2").unwrap().bytes(), 3 * 4 * 22 * 8);
+        assert_eq!([65, 66, 193, 194].map(|rows| commit_pages(1, rows)), [1, 2, 2, 3]);
+        assert_eq!([2, 67, 132].map(|rows| commit_pages(2, rows)), [2, 3, 4]);
+        assert_eq!(layout.uploads.view("commit.2").unwrap().bytes(), 3 * 4 * 45 * 8);
         assert_eq!(layout.workspace.view("own_partial").unwrap().bytes(), 64 * 32 * 1028);
         // Two slots of queries, candidates and partials, and three flags of 16 bytes each.
         assert_eq!(layout.exchange_bytes, 2 * (64 * (2 * 32 * 576 * 2 + 2 * 2048 * 8 + 32 * 1028) + 48));

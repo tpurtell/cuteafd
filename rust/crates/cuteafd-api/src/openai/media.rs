@@ -135,6 +135,7 @@ pub struct MediaPreparer {
     fetch: ImageUrlFetch,
     agent: ureq::Agent,
     memo: Mutex<VecDeque<MemoEntry>>,
+    video_rgb: Mutex<VideoRgb>,
     memo_hits: std::sync::atomic::AtomicU64,
     /// Bound both running CPU tasks and request preparation waiters at API admission.
     pub slots: Arc<tokio::sync::Semaphore>,
@@ -157,7 +158,44 @@ pub fn set_preparation_policy(max_image_tokens: Option<usize>, fetch: ImageUrlFe
         .set((max_image_tokens, fetch))
         .map_err(|_| anyhow::anyhow!("media preparation policy already installed"))
 }
+#[derive(Debug, thiserror::Error)]
+#[error("video RGB host budget exceeded")]
+pub(super) struct VideoRgbBusy;
+
+// Track the exact allocations cloned into EncodeJob. Weak entries retain
+// storage until the next admission, when they are cleared before charging.
+#[derive(Debug, Default)]
+struct VideoRgb(Vec<(std::sync::Weak<[u8]>, usize)>);
+impl VideoRgb {
+    fn retain_pair(&mut self, pixels: Vec<u8>, budget: usize) -> Result<Arc<[u8]>> {
+        self.0.retain(|(weak, _)| weak.strong_count() > 0);
+        let used = self.0.iter().map(|(_, n)| n).sum::<usize>();
+        ensure!(pixels.len() <= budget.saturating_sub(used), VideoRgbBusy);
+        let rgb: Arc<[u8]> = pixels.into();
+        self.0.push((Arc::downgrade(&rgb), rgb.len()));
+        Ok(rgb)
+    }
+}
+
+#[test]
+fn video_rgb_tracks_shared_jobs_and_releases_cancelled_pairs() {
+    let mut ledger = VideoRgb::default();
+    let job = ledger.retain_pair((0..12).collect(), 18).unwrap();
+    let copy = job.clone();
+    drop(job);
+    let busy = ledger.retain_pair((0..12).collect(), 18).unwrap_err();
+    let response = super::Rejection::visual_media(busy).into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    drop(copy);
+    assert!(ledger.retain_pair((0..12).collect(), 18).is_ok());
+}
+
 impl MediaPreparer {
+    pub fn retain_ling_pair(&self, pixels: Vec<u8>) -> Result<Arc<[u8]>> {
+        self.video_rgb.lock().unwrap().retain_pair(pixels, cuteafd_loader_io::media::LING33_VIDEO_RGB_BYTES)
+    }
+
     pub fn memo_hits(&self) -> u64 {
         self.memo_hits.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -215,6 +253,7 @@ impl MediaPreparer {
             fetch,
             agent,
             memo: Mutex::new(VecDeque::new()),
+            video_rgb: Mutex::default(),
             memo_hits: std::sync::atomic::AtomicU64::new(0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots.clamp(1, 4))),
         })
@@ -497,3 +536,19 @@ fn public_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Decode in the API's bounded blocking pool. Return the timestamped grid
+/// placeholders and their ordered pixel pairs, without starting the tower.
+pub type LingVideo = fn(&MediaPreparer, Vec<u8>, Instant) -> Result<(String, Vec<Arc<PreparedImage>>)>;
+
+impl MediaPreparer {
+    pub(super) fn prepare_ling_video(&self, url: &str, decode: LingVideo) -> Result<(String, Vec<Arc<PreparedImage>>)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let bytes = if url.starts_with("data:") {
+            super::images::media_data_url_bytes(url, self.limits.encoded_bytes, "video/")?
+        } else {
+            self.source_bytes(url, deadline)?
+        };
+        decode(self, bytes, deadline)
+    }
+}

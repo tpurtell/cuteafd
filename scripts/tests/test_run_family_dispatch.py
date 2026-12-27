@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
-from launcher_sandbox import copy_input, serialized_stub_log
+from launcher_sandbox import DOCKER_STARTED_CONTAINER, copy_input, serialized_stub_log
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
@@ -1414,8 +1414,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                 stream.write('case "$*" in *spark_tp_roles*|*"python3 -"*"tp"[1-8]*) echo "${STUB_SPARK_ROLES:-tp2}" ;; *"docker container inspect"*) exit 1 ;; esac\n')
         if tool == "docker":
             stub = (bin_dir / tool).read_text()
-            intercept = ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
-                         'inspect*State.Status*) echo running; exit 0 ;; '
+            intercept = DOCKER_STARTED_CONTAINER + ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
                          'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
                          'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
             if native_fixture is not None and not wip:
@@ -4300,6 +4299,17 @@ def test_ling33_implicit_inventory_can_step_down(tmp_path, rtx, selected):
     assert sum("cuteafd expertd-native" in line for line in lines) == selected
 
 
+@pytest.mark.parametrize("key,serve_value,plan_value", [("", "false", "off"), ("DECODE_GRAPHS=auto\n", "auto", "on"),
+                                                       ("DECODE_GRAPHS=on\n", "true", "on")])
+def test_ling33_graphs_are_off_until_asked_for(tmp_path, key, serve_value, plan_value):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == (serve_value, plan_value)
+
+
 def test_ling33_drafter_as_primary_refused(tmp_path):
     result = _family_launch_result(tmp_path, _ling33_config("-dspark"), "inclusionAI/Ling-3.3-flash-dspark", "")
     assert result.returncode != 0 and "the drafter of Ling-3.3-flash" in result.stderr, result.stderr
@@ -4356,6 +4366,30 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "EXL3_DECODE=auto -> int8" in result.stderr
     assert "CUTEAFD_EXL3_DECODE=int8" in shlex.split(serve)
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
+
+
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+@pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
+    ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("", "off", "false", None),
+    ("DECODE_GRAPHS=off\n", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("DECODE_GRAPHS=auto\n", "on", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "auto", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "off", None, "ling33 records its decode graphs per row bucket"),
+    ("DECODE_GRAPHS=on\n", "on", "true", None),
+    ("DECODE_GRAPHS=on\n", "off", None, "ling33 records its decode graphs per row bucket"),
+])
+def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, buckets, serve_value, refusal):
+    result = _ling33_launch(
+        tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE=i8\n{graphs}DECODE_GRAPH_BUCKETS={buckets}\n")
+    if refusal:
+        assert result.returncode == 2 and refusal in result.stderr, result.stderr
+        assert "serve-ling33 --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(serve, "--mla-kv-cache")) == (serve_value, "i8")
+    assert "--decode-graph-buckets" not in serve
 
 
 @pytest.mark.parametrize("setting,message", [
@@ -5055,6 +5089,7 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
         path, {"model_type": "deepseek_v4"}, "test/dsv4",
         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="deepseek_v4"),
     pytest.param(lambda path, extra: _ergo_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra), id="ergo"),
+    pytest.param(lambda path, extra: _ling33_launch(path, "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\n" + extra), id="ling33"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""

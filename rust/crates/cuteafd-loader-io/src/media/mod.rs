@@ -241,6 +241,8 @@ pub const QWEN_MAX_IMAGE_TOKENS: usize = 1024;
 /// GLM-5.4's processor budget (`max_image_tokens`), all of it admitted by its tower.
 pub const GLM54_MAX_IMAGE_TOKENS: usize = 8000;
 pub const LING_STILL_MAX_IMAGE_TOKENS: usize = 4096;
+/// Aggregate resized video input held across Ling-3.3 requests, including odd tail padding.
+pub const LING33_VIDEO_RGB_BYTES: usize = 512 * 256 * 32 * 32 * 3;
 /// Mistral Large 4's processor `size.longest_edge` (= params.json `max_image_size`).
 pub const MISTRAL_LONGEST_EDGE: u64 = 1540;
 /// Mistral's LM span at the longest edge: 55 merged rows of 55 `[IMG]` plus a
@@ -790,7 +792,7 @@ fn glm_resize(height: u32, width: u32, factor: u32, min: u64, max: u64, pairs: u
     Ok((h as u32, w as u32))
 }
 
-fn glm_canvas(image: &RgbImage, width: u32, height: u32, min_area: u64, resample: Resample) -> RgbImage {
+fn glm_canvas(image: &RgbImage, width: u32, height: u32, min_area: u64, resize: impl FnOnce(&RgbImage, u32, u32) -> RgbImage) -> RgbImage {
     // The pinned PIL path resizes content without distortion and pads
     // the aligned canvas with black before rescaling/normalization.
     let mut scale = (f64::from(height) / f64::from(image.height))
@@ -807,7 +809,7 @@ fn glm_canvas(image: &RgbImage, width: u32, height: u32, min_area: u64, resample
         .floor()
         .max(1.0)
         .min(f64::from(width)) as u32;
-    let content = resize::resize(image, cw, ch, resample);
+    let content = resize(image, cw, ch);
     let mut data = vec![0; width as usize * height as usize * 3];
     for y in 0..ch as usize {
         data[y * width as usize * 3..y * width as usize * 3 + cw as usize * 3]
@@ -869,7 +871,8 @@ impl ImageProcessor for ProcessorConfig {
         }
         let rgb = if self.family.glm() {
             let factor = u64::from(self.patch * self.merge);
-            glm_canvas(&image, width, height, factor * factor * self.min_pixels, self.resample)
+            glm_canvas(&image, width, height, factor * factor * self.min_pixels,
+                |image, w, h| resize::resize(image, w, h, self.resample))
         } else {
             resize::resize(&image, width, height, self.resample)
         };
@@ -929,12 +932,16 @@ impl PreparedImage {
             config.merge as usize,
             config.temporal as usize,
         );
+        let pair = config.family == ImageFamily::Glm54 && self.processor == config.glm54_pair_id();
+        if pair && (t != 2 || self.pixels.canvas != glm_video::pair_canvas(self.grid)?) {
+            return Err(invalid("GLM video pair layout differs from canvas"));
+        }
         if self.grid.t != 1
             || gh == 0
             || gw == 0
             || gh % m != 0
             || gw % m != 0
-            || self.rgb8.len() != gh * gw * p * p * 3
+            || self.rgb8.len() != gh * gw * p * p * 3 * if pair { 2 } else { 1 }
         {
             return Err(invalid("patch grid and RGB byte extent differ"));
         }
@@ -970,10 +977,10 @@ impl PreparedImage {
                 for mh in 0..m {
                     for mw in 0..m {
                         for table in &lut {
-                            for _ in 0..t {
+                            for time in 0..t {
                                 for py in 0..p {
                                     for px in 0..p {
-                                        let y = (bh * m + mh) * p + py;
+                                        let y = (bh * m + mh) * p + py + if pair { time * gh * p } else { 0 };
                                         let x = (bw * m + mw) * p + px;
                                         let c = out.len() / (t * p * p) % 3;
                                         out.push(

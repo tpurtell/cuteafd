@@ -57,7 +57,7 @@ struct Coeffs {
 
 #[cfg(test)]
 fn precompute(in_size: usize, out_size: usize) -> Coeffs {
-    precompute_filter(in_size, out_size, Resample::Bicubic)
+    precompute_filter(in_size, out_size, Resample::Bicubic, false)
 }
 
 /// Pillow resampler codes; omitted in legacy processor identities for bicubic.
@@ -89,7 +89,7 @@ impl Resample {
     }
 }
 
-fn precompute_filter(in_size: usize, out_size: usize, filter: Resample) -> Coeffs {
+fn precompute_filter(in_size: usize, out_size: usize, filter: Resample, torch: bool) -> Coeffs {
     // box = (0, 0, in_w, in_h) as C floats; (in1 - in0) promoted to double.
     let in0 = 0f32;
     let in1 = in_size as f32;
@@ -99,6 +99,7 @@ fn precompute_filter(in_size: usize, out_size: usize, filter: Resample) -> Coeff
     let ksize = support.ceil() as usize * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
     let mut k = vec![0i32; out_size * ksize];
+    let mut taps = if torch { vec![0.0; k.len()] } else { Vec::new() };
     let mut w = vec![0f64; ksize];
     for xx in 0..out_size {
         let center = in0 as f64 + (xx as f64 + 0.5) * scale;
@@ -120,6 +121,10 @@ fn precompute_filter(in_size: usize, out_size: usize, filter: Resample) -> Coeff
             if ww != 0.0 {
                 v /= ww;
             }
+            if torch {
+                taps[xx * ksize + x] = v;
+                continue;
+            }
             *dst = if v < 0.0 {
                 (-0.5 + v * (1u32 << PRECISION_BITS) as f64) as i32
             } else {
@@ -127,6 +132,17 @@ fn precompute_filter(in_size: usize, out_size: usize, filter: Resample) -> Coeff
             };
         }
         bounds.push((xmin as usize, count));
+    }
+    if torch {
+        // ATen's uint8 antialiased CPU kernel fits the largest normalized tap
+        // on each axis in i16. Align back to the shared accumulator's scale.
+        let peak = taps.iter().copied().fold(0.0, f64::max);
+        let bits = (0..PRECISION_BITS)
+            .find(|b| peak * (1u32 << (b + 1)) as f64 + 0.5 >= 32768.0)
+            .unwrap_or(PRECISION_BITS);
+        for (dst, v) in k.iter_mut().zip(taps) {
+            *dst = ((v * (1u32 << bits) as f64).round() as i32) << (PRECISION_BITS - bits);
+        }
     }
     Coeffs { ksize, bounds, k }
 }
@@ -165,6 +181,14 @@ pub fn resize_rgba(data: &[u8], iw:u32, ih:u32, width:u32, height:u32, filter:Re
 }
 
 pub fn resize(img: &RgbImage, width: u32, height: u32, filter: Resample) -> RgbImage {
+    resize_impl(img, width, height, filter, false)
+}
+
+pub(super) fn torch_bicubic(img: &RgbImage, width: u32, height: u32) -> RgbImage {
+    resize_impl(img, width, height, Resample::Bicubic, true)
+}
+
+fn resize_impl(img: &RgbImage, width: u32, height: u32, filter: Resample, torch: bool) -> RgbImage {
     let (iw, ih) = (img.width as usize, img.height as usize);
     let (ow, oh) = (width as usize, height as usize);
     if ow == 0 || oh == 0 {
@@ -201,14 +225,14 @@ pub fn resize(img: &RgbImage, width: u32, height: u32, filter: Resample) -> RgbI
     }
     let need_h = ow != iw;
     let need_v = oh != ih;
-    let cv = precompute_filter(ih, oh, filter);
+    let cv = precompute_filter(ih, oh, filter, torch);
     let ybox_first = cv.bounds[0].0;
     let (lx, lc) = cv.bounds[oh - 1];
     let ybox_last = lx + lc;
 
     // Horizontal pass over input rows [ybox_first, ybox_last).
     let (tmp, tmp_w, row_off) = if need_h {
-        let ch = precompute_filter(iw, ow, filter);
+        let ch = precompute_filter(iw, ow, filter, torch);
         let rows = ybox_last - ybox_first;
         let mut t = vec![0u8; ow * rows * 3];
         for y in 0..rows {

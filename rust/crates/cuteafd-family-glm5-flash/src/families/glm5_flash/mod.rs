@@ -3009,8 +3009,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
             "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, &view)?;
         use crate::shared::experts::rtx::push::PushPolicy;
-        ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
-            "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
         ensure!(args.peers.is_none() || PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
             "GLM Flash FITQ has no push loading with Sparks yet, and this namespace requires it: load the package from a \
              mounted copy, or start without Sparks");

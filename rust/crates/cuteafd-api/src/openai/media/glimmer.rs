@@ -26,16 +26,22 @@ pub(crate) fn strip_adapter_video(body: &mut Value) {
     }
 }
 
-pub(crate) fn expand(
+#[cfg(test)]
+fn expand(prompt: String, literals: LiteralSpans, videos: &[String]) -> Result<(String, LiteralSpans)> {
+    expand_marker(prompt, literals, videos, "<|video|>")
+}
+
+pub(crate) fn expand_marker(
     mut prompt: String,
     mut literals: LiteralSpans,
     videos: &[String],
+    marker: &str,
 ) -> Result<(String, LiteralSpans)> {
     if videos.is_empty() {
         return Ok((prompt, literals));
     }
     let offsets = prompt
-        .match_indices("<|video|>")
+        .match_indices(marker)
         .map(|(i, token)| i..i + token.len())
         .filter(|r| {
             !literals
