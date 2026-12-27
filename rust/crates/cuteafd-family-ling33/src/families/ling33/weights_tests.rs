@@ -67,8 +67,11 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
         let signs = |of: &str| format!("L{layer}.in.{of}");
         for norm in ["input_layernorm", "post_attention_layernorm"] { put(at(&format!("{norm}.weight")), l, None, "BF16", &[hidden]); }
         if cfg.attention[layer] == Kda {
-            for name in ["q_proj", "k_proj", "v_proj"] {
-                put(at(&format!("attention.{name}.weight")), l, Some((code(), [wide, hidden], [128; 2], &signs("attn"))), "BF16", &[wide, hidden]);
+            // Layer 0 can stack Q+K like the stock package. Layer 1 exercises the mixed-code fallback.
+            let q = code();
+            let k = if layer == 0 { q } else { code() };
+            for (name, book) in [("q_proj", q), ("k_proj", k), ("v_proj", code())] {
+                put(at(&format!("attention.{name}.weight")), l, Some((book, [wide, hidden], [128; 2], &signs("attn"))), "BF16", &[wide, hidden]);
             }
             put(at("attention.o_proj.weight"), l, Some((code(), [hidden, wide], [128; 2], &signs("o"))), "BF16", &[hidden, wide]);
             for name in ["f_proj", "g_proj"] { put(at(&format!("attention.{name}.weight")), l, None, "BF16", &[wide, hidden]); }

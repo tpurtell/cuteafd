@@ -222,7 +222,7 @@ const DENSE_CODE_SPECS: [(&str, usize, &str); 10] = [
 ];
 
 /// Generate `PROGRAMS.json` covering every Ling-3.3 dense FITQ (`fq2..fq6 + plain8`, 64-row max INT8 decode,
-/// `q+k+v` & `gate+up` stacks) and BF16 GEMM shape on 1 and 2 cards.
+/// `q+k` & `gate+up` stacks) and BF16 GEMM shape on 1 and 2 cards.
 pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
     use cuteafd_ffi::dense_trellis::{
         fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, fitq_a8_scratch_bytes,
@@ -255,7 +255,7 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
                 (_, Some(CoreSplit::Output)) => {
                     encoded.insert((k, n / gpus, 1), false);
                     exact.insert((k, n / gpus));
-                    if operand == Operand::Gate {
+                    if matches!(operand, Operand::Q | Operand::Gate) {
                         stacks.insert((k, vec![n / gpus, n / gpus]));
                     }
                 }
@@ -1079,8 +1079,12 @@ mod tests {
                     assert!(card.arena.view("model.layers.7.attention.indexer.wk.weight").is_none());
                     assert!(card.arena.view("model.layers.7.attention.w_kc").is_none());
                 }
-                // 2-way gate_proj+up_proj stacks only (SparkInfer dense INT8 stacks support 2-way and 4-way, not 3-way #45805).
-                assert!(!card.stacks.contains_key("model.layers.0.attention.q_proj"));
+                assert_eq!(card.stacks.len(), 63 + 72);
+                for layer in catalog.cfg.kda_layers() {
+                    let pair = &card.stacks[&format!("model.layers.{layer}.attention.q_proj")];
+                    assert_eq!(pair.input(), 4096);
+                    assert_eq!(pair.widths(), &[8192 / gpus; 2]);
+                }
                 assert!(card.stacks.contains_key("model.layers.0.mlp.gate_proj"));
                 assert!(card.stacks.contains_key("model.layers.4.mlp.shared_experts.gate_proj"));
                 // Exact mounted host charge includes exact staging lanes + up-to-4 MiB widen/transpose scratch (#45714).
@@ -1089,7 +1093,41 @@ mod tests {
                     "expected exact_mount_host_bytes > 4 MiB on card {gpu}, got {}",
                     card.exact_mount_host_bytes
                 );
-                assert!(card.unstacked_pairs.is_empty(), "fixture provides all 2-way gate+up stacks");
+                assert!(card.unstacked_pairs.is_empty(), "fixture provides all pairs");
+            }
+
+            // An older union package can have GLM Flash's exact Q+K stack and a shared live input step,
+            // but no live core or output. Keep the individual live projections for that case.
+            let card = &core.cards[0];
+            let staged = |name: &str| card.staging.iter().find(|s| s.stem == name).unwrap().clone();
+            let q = staged("model.layers.0.attention.q_proj");
+            let k = staged("model.layers.0.attention.k_proj");
+            let shape = StepShape { decode_rows: 128, ..shape };
+            let resolve = |pair: &[_], programs: &Value, decode| {
+                DenseCard::resolve_staging(pair, programs, &shape, DensePrecision { decode, ..precision }, Twins::Listed).unwrap()
+            };
+            let pair = [q.clone(), k.clone()];
+            let int8 = resolve(&pair, &programs_json, Policy::Int8);
+            assert_eq!(int8.joined_bytes, 128 * 2 * (8192 / gpus) * 2);
+            let stack = &int8.stacks[&q.stem];
+            let live = cuteafd_ffi::dense_trellis::package_a8_stack_live(&programs_json, stack, 64).unwrap().unwrap();
+            assert!(live.programs.iter().all(|p| int8.programs.contains(p)));
+            let mut old = programs_json.clone();
+            old["programs"].as_array_mut().unwrap().retain(|p| p["name"] != live.programs[1] && p["name"] != live.programs[2]);
+            let fallback = resolve(&pair, &old, Policy::Int8);
+            assert!(fallback.stacks.is_empty() && fallback.joined_bytes == 0);
+            assert!(fallback.unstacked_pairs[0].contains("q_proj+k_proj"));
+            assert!(fallback.programs.iter().any(|p| p.ends_with("_a8_decode_live")));
+            let exact = resolve(&pair, &programs_json, Policy::Exact);
+            assert!(exact.stacks.is_empty() && exact.unstacked_pairs.is_empty() && exact.joined_bytes == 0);
+            let mut other_signs = k.clone();
+            other_signs.sign_in_record.push_str(".other");
+            let mut other_code = k.clone();
+            other_code.marker = staged("model.layers.1.attention.k_proj").marker;
+            assert_ne!(q.marker, other_code.marker);
+            for mixed in [vec![q.clone()], vec![q.clone(), other_signs], vec![q, other_code]] {
+                let single = resolve(&mixed, &programs_json, Policy::Int8);
+                assert!(single.stacks.is_empty() && single.unstacked_pairs.is_empty() && single.joined_bytes == 0);
             }
 
             // Pin exact per-card byte totals for one KDA layer (L0, fq2) and alternating whole MLA layers
@@ -1139,7 +1177,7 @@ mod tests {
             }
         }
 
-        // Missing 2-way `gate_proj+up_proj` stack program falls back cleanly (non-silent: populates
+        // Missing pair programs fall back cleanly (non-silent: populates
         // `unstacked_pairs`, logs via `log_dense_stack_fallback`, and surfaces in `PlanReport::notes`, #4984).
         let mut no_stacks = programs_json.clone();
         no_stacks["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
@@ -1154,15 +1192,11 @@ mod tests {
         };
         let fallback_core = DenseCore::resolve(&catalog, &view, &no_stacks, &shape_fallback, precision).unwrap();
         assert!(fallback_core.cards[0].stacks.is_empty());
-        assert!(
-            !fallback_core.cards[0].unstacked_pairs.is_empty()
-                && fallback_core.cards[0]
-                    .unstacked_pairs
-                    .iter()
-                    .all(|n| n.contains("gate_proj+up_proj") && n.contains("fell back")),
-            "expected gate_proj+up_proj fallback notes, got: {:?}",
-            fallback_core.cards[0].unstacked_pairs
-        );
+        let notes = &fallback_core.cards[0].unstacked_pairs;
+        assert!(notes.iter().all(|n| n.contains("fell back")));
+        for pair in ["q_proj+k_proj", "gate_proj+up_proj"] {
+            assert!(notes.iter().any(|n| n.contains(pair)), "expected {pair} fallback, got {notes:?}");
+        }
         let no_stacks_dir = tempfile::tempdir().unwrap();
         let no_stacks_path = write_routed_packages(
             no_stacks_dir.path(),
@@ -1190,16 +1224,10 @@ mod tests {
             })
             .unwrap();
         assert!(fallback_report.fits);
-        assert!(
-            fallback_report
-                .memory_layout
-                .as_ref()
-                .unwrap()
-                .notes
-                .iter()
-                .any(|n| n.contains("dense stack fallback") && n.contains("gate_proj+up_proj")),
-            "expected PlanReport::notes to mention dense stack fallback"
-        );
+        for pair in ["q_proj+k_proj", "gate_proj+up_proj"] {
+            assert!(fallback_report.memory_layout.as_ref().unwrap().notes.iter()
+                .any(|n| n.contains("dense stack fallback") && n.contains(pair)), "missing {pair} fallback");
+        }
     }
 
     #[test]
