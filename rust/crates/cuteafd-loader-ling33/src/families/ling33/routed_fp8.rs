@@ -29,7 +29,7 @@ pub const CAPACITIES: [u32; 8] = [1, 16, 64, 128, 256, 1024, 2752, 4096];
 /// Most Sparks one layer is shared by.
 pub const MAX_SPARKS: usize = 8;
 /// A rank owns whole scale blocks.
-const SLICING: Slicing = Slicing::Blocks(128);
+pub const SLICING: Slicing = Slicing::Blocks(128);
 
 impl ActivationClass {
     /// The FP8 expert package's name for its geometry.

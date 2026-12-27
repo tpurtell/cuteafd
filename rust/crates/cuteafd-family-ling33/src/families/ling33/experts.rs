@@ -20,6 +20,8 @@ use crate::shared::{
     prefill_pipeline::FfnRoute,
 };
 
+use super::weights_push::Routed;
+
 pub mod fp8;
 
 /// The checked experts of the cards, in the form the checkpoint has them.
@@ -54,12 +56,22 @@ pub fn mount<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, che
     })
 }
 
-/// As [`mount`] for weights that were pushed: `arenas[rank]` is the committed expert arena of card `rank`.
-pub fn adopt<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, checked: Checked, arenas: Vec<ReadyArena<'a>>) -> Result<OnCards<'a>> {
-    match (bank, checked) {
-        (Bank::Fitq(bank), Checked::Fitq(cards)) => Ok(OnCards::Fitq(adopt_cards(devices, view, bank, cards, arenas)?.into_iter().flatten().collect())),
-        _ => bail!("Ling-3.3 pushes only the experts of a FITQ package so far (#1393)"),
+/// As [`mount`] for weights that were pushed: `routed[rank]` arrived on card `rank`.
+pub fn adopt<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, checked: Checked, routed: Vec<Routed<'a>>) -> Result<OnCards<'a>> {
+    let (mut arenas, mut layers) = (Vec::new(), Vec::new());
+    for card in routed {
+        match card {
+            // One set of experts a card, or none on any.
+            Routed::Fitq(sets) => arenas.extend(sets),
+            Routed::Fp8(experts) => layers.push(experts),
+        }
     }
+    Ok(match (bank, checked) {
+        (Bank::Fitq(bank), Checked::Fitq(cards)) if layers.is_empty() =>
+            OnCards::Fitq(adopt_cards(devices, view, bank, cards, arenas)?.into_iter().flatten().collect()),
+        (Bank::Fp8(bank), Checked::Fp8(cards)) if arenas.is_empty() => OnCards::Fp8(fp8::adopt(devices, bank, cards, layers)?),
+        _ => bail!("Ling-3.3's experts were checked for another checkpoint than arrived"),
+    })
 }
 
 /// The checked experts of one card.

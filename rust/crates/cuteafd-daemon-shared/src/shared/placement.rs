@@ -1206,26 +1206,61 @@ impl SparkAdmission {
         sets: Vec<[super::memory::push_fitq2::RtxSet; N]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
         -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy};
-        use super::memory::{push_fitq2_exact::CoordinatorWeights, push_fitq2_dense};
-        let sparks = self.assignments.len();
-        ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
-            && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
-            && self.engram_load.is_none() && !self.pushes(),
-            "mixed FITQ push requires active FITQ Spark admission");
-        ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d|
-            d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
-            "FITQ needs one or two distinct coordinator devices in one library");
-        let snapshot = self.push_view.snapshot();
-        ensure!(PushPolicy::for_snapshot(snapshot)? == PushPolicy::Required,
-            "mixed FITQ push requires SparkNest");
+        ensure!(self.push_view.fitq2().is_some() && !self.pushes(), "mixed FITQ push requires active FITQ Spark admission");
         let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&self.push_view)?;
         let family = cuteafd_loader::plan::family_registry::detect(&inventory)
             .context("unknown FITQ push family")?.id();
         // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
         let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
-        let experts = CoordinatorExperts::fitq2_sets(sets);
-        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, N, experts)?;
+        self.push_snapshot = Some(self.push_view.snapshot().to_owned());
+        self.selection = self.selection.with_push_weights();
+        let experts = super::experts::rtx::push::CoordinatorExperts::fitq2_sets(sets);
+        let (core, exact, received) = self.load_core_routed(peers, devices, layouts, contract, packed, dense_host_bytes, None, experts,
+            Some((family, programs, tile_order)))?;
+        super::memory::push_fitq2_exact::CoordinatorWeights::committed(core, exact, received)
+    }
+
+    /// As [`Self::load_fitq2_core_routed`] for a checkpoint with FP8 experts, which `catalog` describes: every GPU's dense
+    /// arena, and its expert layers in one arena beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fp8_core_routed<'d, const N: usize>(self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; N],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+        contract: super::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        experts: Option<super::experts::rtx::push::CoordinatorExperts>)
+        -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorFp8<'d>>> {
+        ensure!(catalog.fp8().is_some() && self.pushes(), "a push of FP8 experts requires an active FP8 Spark admission from SparkNest");
+        let (core, _, received) = self.load_core_routed(peers, devices, layouts, Some(contract), None, dense_host_bytes, Some(catalog), experts, None)?;
+        super::memory::push_fitq2_exact::CoordinatorFp8::committed(core, received)
+    }
+
+    /// One group of the Sparks and the GPUs. Returns each GPU's dense and packed exact arena and its expert sets.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn load_core_routed<'d, const N: usize>(self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; N],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+        contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
+        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; N]>,
+        dense_host_bytes: [usize; N],
+        catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
+        experts: Option<super::experts::rtx::push::CoordinatorExperts>,
+        fitq: Option<(&'static str, RoutedPrograms,
+            cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)>)
+        -> Result<([Option<super::memory::weight_arena::ReadyArena<'d>>; N], [Option<super::memory::weight_arena::ReadyArena<'d>>; N],
+            Vec<Vec<super::experts::rtx::push::PushedExperts<'d>>>)> {
+        use super::experts::rtx::push::{CoordinatorPush, PushPolicy};
+        use super::memory::push_fitq2_dense;
+        let sparks = self.assignments.len();
+        ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
+            && self.execution_owners.is_some() && self.engram_load.is_none(),
+            "a mixed push requires an active Spark admission");
+        ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d|
+            d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
+            "a mixed push needs one or two distinct coordinator devices in one library");
+        ensure!(PushPolicy::for_snapshot(self.push_view.snapshot())? == PushPolicy::Required,
+            "a mixed push requires SparkNest");
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, catalog, N, experts)?;
         let mut core = std::array::from_fn(|_| None);
         let mut exact = std::array::from_fn(|_| None);
         let has_exact = packed.is_some();
@@ -1236,18 +1271,16 @@ impl SparkAdmission {
             None => Arenas::Single(push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract,
                 dense_host_bytes, &mut core)?),
         };
-        self.push_snapshot = Some(snapshot.to_owned());
-        self.selection = self.selection.with_push_weights();
-        let pending = self.start_group(peers, Some((streams, ranks)), Some((family, programs, tile_order)))?;
+        let pending = self.start_group(peers, Some((streams, ranks)), fitq)?;
         let received = load_while_admitting(Some(pending), || {
             let (received, ()) = match dense {
-                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
-                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(single)), || ()),
+                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), catalog, sparks, Some(Ok(pair)), || ()),
+                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), catalog, sparks, Some(Ok(single)), || ()),
             };
-            received?.context("FITQ group did not commit")
+            received?.context("the push group did not commit")
         })?;
         ensure!(exact.iter().all(|owner| owner.is_some() == has_exact), "missing delivered FITQ exact arena");
-        CoordinatorWeights::committed(core, exact, received)
+        Ok((core, exact, received))
     }
 
     fn start_group(mut self, peers: &[SocketAddr],

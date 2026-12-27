@@ -59,7 +59,8 @@ impl Fixture {
     /// As SparkNest shows a snapshot that it pushes; `complete` if it has the shard too.
     pub(super) fn in_sparknest(&self, complete: bool) -> Result<()> {
         setxattr(self.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
-        if complete { setxattr(self.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
+        let shard = ["model.safetensors", "model-00001-of-00001.safetensors"].map(|name| self.dir.path().join(name)).into_iter().find(|shard| shard.exists());
+        if complete { setxattr(shard.context("no shard")?, "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
         Ok(())
     }
 }

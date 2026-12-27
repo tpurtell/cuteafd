@@ -66,7 +66,7 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
         remote += push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(package.view.snapshot())?;
     }
     assert_eq!(total(|owner| matches!(owner.location.device, Place::Spark(_))), remote);
-    assert_eq!(receivers.sets.len(), usize::from(on_cards > 0));
+    assert!(matches!(&receivers.sets, Sets::Fitq(sets) if sets.len() == usize::from(on_cards > 0)));
     check_budgets(&receivers.charges);
     Ok(())
 }

@@ -175,6 +175,7 @@ impl<'a, const N: usize> Group<'a, N> {
             widths: catalog::CORE_WIDTHS,
             split: &split::<N>,
             selection: Some(selection),
+            headers: None,
         }
     }
 

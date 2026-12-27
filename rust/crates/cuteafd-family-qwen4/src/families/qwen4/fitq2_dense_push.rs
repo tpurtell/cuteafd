@@ -166,6 +166,7 @@ impl<'v> DenseAdmission<'v> {
             widths: core::COMPACT_CORE_WIDTHS,
             selection: None,
             split: &|_| Some(CoreSplit::Whole),
+            headers: None,
         }
     }
 

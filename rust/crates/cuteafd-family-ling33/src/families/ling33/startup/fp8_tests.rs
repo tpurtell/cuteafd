@@ -50,6 +50,58 @@ fn the_fp8_checkpoint_is_planned_checked_and_admitted() -> Result<()> {
     Ok(())
 }
 
+/// A SparkNest snapshot is pushed: the same placement, with the receivers charged in place of the readers. Every byte that the
+/// group sends has a place in what the plan charged, on the cards and on Sparks whose slices rotate with the layer.
+#[test]
+fn a_pushed_fp8_checkpoint_keeps_its_placement() -> Result<()> {
+    use crate::shared::{experts::{layer::ExpertLayer, rtx::push::{CoordinatorExperts, CoordinatorPush, WholeOwner}}, memory::push_fp8::{self, RankPlan}};
+    use cuteafd_loader_ling33::families::ling33::routed_fp8::SLICING;
+    use cuteafd_transport::worker_selection::push::Offer;
+    for (cards, sparks, vision) in [(2, 4, "off"), (2, 4, "rtx"), (1, 5, "off")] {
+        let case = format!("{cards} cards, {sparks} Sparks, vision {vision}");
+        let (list, peers) = peers(sparks);
+        let fixture = Fixture::official(cards, &["--peers", &list, "--vision", vision])?;
+        let mounted = fixture.planned().with_context(|| case.clone())?;
+        fixture.in_sparknest(true)?;
+        let pushed = fixture.planned().with_context(|| case.clone())?;
+        assert_eq!(matches!(pushed.transfer, Some(Transfer::Pair(_))), cards == 2, "{case}");
+        assert_eq!(pushed.admitted.solved.decisions, mounted.admitted.solved.decisions, "{case}");
+        assert_eq!(pushed.admitted.solved.pool_tokens, mounted.admitted.solved.pool_tokens, "{case}");
+        assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")), "{case}");
+        assert!((0..cards).all(|rank| pushed.inputs.weight_load.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"))), "{case}");
+        let admission = pushed.admit_sparks(&peers)?.context("no admission")?;
+        assert!(admission.pushes(), "{case}");
+        if vision != "off" { continue; }
+
+        // The group as its driver plans it, with the offers that the workers make.
+        let view = fixture.view()?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_ling33::FAMILIES)?;
+        let tensors = catalog.fp8().context("no FP8 experts")?;
+        let (on_cards, on_sparks) = (pushed.on_cards(), pushed.on_sparks());
+        let layers = on_sparks.iter().map(|&layer| (layer, SLICING)).collect::<Vec<_>>();
+        let mut offers = Vec::new();
+        for (rank, assignment) in admission.assignments_for_test().iter().enumerate() {
+            let plan = RankPlan::from_tensors(tensors, &layers, sparks, rank, usize::try_from(assignment.resident_bytes)?)?;
+            offers.push(Offer { rank, host: format!("spark{rank}"), arena_bytes: plan.layout.logical_bytes() as u64, placement: plan.placement });
+        }
+        let owners = (0..cards).map(|rank| WholeOwner { rank, budget: pushed.inputs.card_experts.arenas[rank][on_cards.len() - 1].bytes(),
+            selections: on_cards.iter().map(|&layer| if cards == 1 { ExpertLayer::BackboneFull { layer } } else { ExpertLayer::BackboneTp2 { layer, rank } })
+                .collect() }).collect::<Vec<_>>();
+        for owner in &owners { offers.push(Offer { rank: sparks + owner.rank, host: "cards".into(), arena_bytes: owner.budget as u64, placement: Vec::new() }); }
+        let (_push, _streams, ranks) = CoordinatorPush::prepare_view(&view, Some(&catalog), cards, Some(CoordinatorExperts::Native { owners }))?;
+        let checked = push_fp8::checked_plan(view.snapshot(), &catalog, admission.assignments_for_test(), &offers, Some(&ranks))?;
+        let mut arrive = vec![0u64; offers.len()];
+        for entry in &checked.plan.entries {
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            arrive[entry.rank as usize] += pattern.runs().len() as u64 * u64::from(pattern.run);
+        }
+        let expert = 3 * (4096 * 1280 + 32 * 10 * 4) * 512u64;
+        assert_eq!(arrive[..sparks].iter().sum::<u64>(), on_sparks.len() as u64 * expert, "{case}: every expert once on the Sparks");
+        assert_eq!(arrive[sparks..].iter().sum::<u64>(), on_cards.len() as u64 * expert, "{case}: every expert once on the cards");
+    }
+    Ok(())
+}
+
 /// The vendor's checkpoint runs on 1 to 8 Sparks, also where a FITQ package has no programs. Past that the start ends before
 /// a card is touched. Four Sparks with one card hold it not quite, which the start says by name.
 #[test]

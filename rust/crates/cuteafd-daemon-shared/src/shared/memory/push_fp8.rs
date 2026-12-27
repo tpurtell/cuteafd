@@ -182,6 +182,20 @@ impl RankPlan {
         })
     }
 
+    /// Host bytes, without the ring, of a receiver on a card with shard `shard` of `world`: the list of what has to
+    /// arrive, and the scratch of the initialization after it. Refuses a source that SparkNest does not have.
+    pub fn receiver_host_bytes(&self, tensors: &Fp8ExpertTensors, snapshot: &Path, world: usize, shard: usize) -> Result<usize> {
+        let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+        let mut builder = Builder::new(&root, vec![self.layout.logical_bytes() as u64]);
+        self.append_tensors(&mut builder, tensors, 0, world, shard, 0)?;
+        let checked = builder.finish()?;
+        for file in &checked.plan.files {
+            ensure!(cuteafd_loader_placement::push_load::is_push_shard(&root.join(file)), "{file} is not a SparkNest shard");
+        }
+        super::weight_arena::ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
+            .checked_add(self.host_scratch).context("FP8 receiver overflow")
+    }
+
     pub fn append(
         &self,
         builder: &mut Builder,
@@ -382,7 +396,8 @@ fn initialize(
     })
 }
 
-fn checked_plan(
+/// What a whole group receives: every offer against its admission, then every source of every rank.
+pub fn checked_plan(
     root: &Path,
     catalog: &OfficialV41Catalog,
     assignments: &[cuteafd_loader_placement::placement::SparkAssignment],

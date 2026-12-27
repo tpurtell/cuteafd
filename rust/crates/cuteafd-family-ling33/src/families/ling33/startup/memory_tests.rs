@@ -6,7 +6,7 @@
 //! use once everything has run.
 use super::{programs_dev_tests::{read, Build}, tests::Line, *};
 use crate::families::ling33::{experts::tests::install_card_programs, owners::Owner, weights_push};
-use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena}, memory_report::ready, token_io::TokenSelector};
+use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena}, memory_report::ready, token_io::TokenSelector};
 use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::{planner::{Allocation, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
@@ -87,7 +87,7 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     })?;
     let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
         arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
-    let experts = experts::adopt(&devices, &view, &launch.bank, Checked::Fitq(checked), arenas)?;
+    let experts = experts::adopt(&devices, &view, &launch.bank, Checked::Fitq(checked), vec![Routed::Fitq(arenas)])?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 

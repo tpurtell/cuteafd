@@ -302,6 +302,12 @@ impl<'a> Fp8Layer<'a> {
         Ok(())
     }
 
+    /// Weight and scales of each projection, in the reader's order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn planes(&self) -> impl Iterator<Item = Option<cuteafd_ffi::CuteafdDeviceBuffer>> + '_ {
+        self.regions.iter().map(|region| region.as_ref().map(|region| region.buffer))
+    }
+
     pub fn from_push(owner: Rc<ReadyArena<'a>>, region: usize,
         plan: &crate::shared::memory::push_fp8::LayerPlan, base: usize) -> Result<Self> {
         let view = owner.region(region)?;

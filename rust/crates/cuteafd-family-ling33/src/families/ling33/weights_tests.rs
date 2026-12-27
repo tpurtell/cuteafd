@@ -167,7 +167,22 @@ impl Package {
     /// As SparkNest shows a snapshot that it can push.
     pub(crate) fn mark(&self) {
         setxattr(self.view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty()).unwrap();
-        setxattr(self.view.snapshot().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty()).unwrap();
+        let shard = if self.official.is_some() { "model-00001-of-00001.safetensors" } else { "model.safetensors" };
+        setxattr(self.view.snapshot().join(shard), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty()).unwrap();
+    }
+
+    /// Bytes for the experts of the vendor's checkpoint, no two tensors alike.
+    fn fill_experts(&self) {
+        let catalog = self.official.as_ref().unwrap();
+        for (n, (name, tensor)) in catalog.tensors.iter().enumerate().filter(|(_, (name, _))| name.contains(".experts.")) {
+            assert_eq!(tensor.stored, Stored::Fp8);
+            for (k, name) in [name.clone(), scale_name(name)].into_iter().enumerate() {
+                let (part, dtype) = catalog.header(&name).unwrap();
+                let bytes = patterned_bytes((n * 2 + k) as u64 + 1, if dtype == DType::F32 { "F32" } else { "F8_E4M3" }, part.byte_length as usize);
+                let file = std::fs::File::options().write(true).open(self.view.snapshot().join(&part.shard)).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, &bytes, part.byte_offset).unwrap();
+            }
+        }
     }
 
     /// The experts of MoE layers `layers` on one card (`sparks == 0`) or one Spark.
@@ -580,6 +595,105 @@ fn pushed_cards_without_sparks_match_mounted_ones() -> Result<()> {
                 check_bound(&group.cards[rank], &adopt(&group.cards[rank], arena)?, arena.allocation().device.library)
             })?;
         assert_eq!(bound, 2);
+    }
+    Ok(())
+}
+
+/// The vendor's checkpoint over the real protocol: every dense region as mounted, and every expert's bytes and scales, whole on
+/// one card and halved on two, bound by the shared FP8 owners.
+#[test]
+fn pushed_official_cards_have_the_bytes_of_the_checkpoint() -> Result<()> {
+    check_official_group::<1>(&[1, 2, 3])?;
+    check_official_group::<2>(&[1, 2, 3])?;
+    check_official_group::<2>(&[])
+}
+
+fn check_official_group<const N: usize>(layers: &[usize]) -> Result<()> {
+    use crate::families::ling33::{experts::fp8, startup::group::{Fp8Experts, Receivers}, weights_push::Sets};
+    use crate::shared::experts::rtx::push::tests::check_fp8_landing;
+    use cuteafd_loader_ling33::families::ling33::routed_fp8::{shape, Fp8Bank};
+    use cuteafd_loader_placement::{fp8_catalog_with_checkpoint, plan::checkpoint::Checkpoint};
+    let geometry = cuteafd_loader_ling33::families::ling33::routed::GEOMETRY;
+    if let Err(set) = cuteafd_core::set_expert_geometry(geometry) { ensure!(set == geometry, "geometry {set:?}"); }
+    let package = official();
+    package.fill_experts();
+    package.mark();
+    let build = tempfile::tempdir()?;
+    let _modules = fp8::tests::install(build.path(), &package.cfg, N)?;
+    let bank = Fp8Bank::open(&package.view, package.official.as_ref().context("official")?, &build.path().join("PROGRAMS.json"), N, 0, 2752)?;
+    let planned: [Planned; N] = std::array::from_fn(|gpu| plan(&package, gpu, N));
+    let group = Group::new(std::array::from_fn(|gpu| planned[gpu].card(&package)), BTreeMap::new());
+
+    let admitted: [usize; N] = std::array::from_fn(|gpu| {
+        let regions = layers.iter().map(|&layer| bank.regions(layer, N, gpu).unwrap()).collect::<Vec<_>>();
+        if layers.is_empty() { 0 } else { Fp8Bank::arena(gpu as i32, &regions).unwrap().bytes() }
+    });
+    let experts = |admitted: [usize; N]| Fp8Experts { bank: &bank, cards: layers.to_vec(), admitted, sparks: Vec::new() };
+    if !layers.is_empty() { assert!(Receivers::plan_fp8(&group, &experts(admitted.map(|bytes| bytes - 1))).is_err()); }
+    let receivers = Receivers::plan_fp8(&group, &experts(admitted))?;
+    let tables = |rank: usize| receivers.charges.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"));
+    assert!((0..N).all(|rank| tables(rank) != layers.is_empty()));
+    let Sets::Fp8(sets) = receivers.sets else { bail!("FP8 experts were planned as something else") };
+    let budgets = group.demand()?.map(|demand| demand.staging.bytes().unwrap());
+    assert_eq!(receivers.dense, budgets);
+
+    let catalog = fp8_catalog_with_checkpoint(package.view.snapshot(), shape(&package.cfg), Some(&Checkpoint::open_view(&package.view)?))?;
+    let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| group.selection(view, rank, staging);
+    check_fp8_landing(&package.view, &catalog, group.layouts(), group.contract(&selection), budgets, sets, |rank| mounted(&group.cards[rank]), |devices, delivered| {
+        let mut arrived = Vec::new();
+        for (rank, owners) in delivered.into_iter().enumerate() {
+            let library = devices[rank].library;
+            check_bound(&group.cards[rank], &adopt(&group.cards[rank], &owners.core)?, library)?;
+            ensure!(owners.experts.iter().map(|layer| layer.layer).eq(layers.iter().copied()), "card {rank} has other layers");
+            for layer in &owners.experts { check_expert_layer(&package, layer, [rank, N], library)?; }
+            arrived.push(owners.experts);
+        }
+        let ids = devices.iter().map(|device| device.id).collect::<Vec<_>>();
+        let checked = fp8::check(&package.cfg, &bank, layers, &ids, &[1 << 30; N])?;
+        let owners = fp8::adopt(devices, &bank, checked, arrived)?;
+        ensure!(owners.len() == if layers.is_empty() { 0 } else { N } && owners.iter().all(|owner| owner.layers() == layers), "bound to other layers");
+        // A start compares what it holds with the plan, by name and size.
+        for (rank, owner) in owners.iter().enumerate() {
+            let held = crate::families::ling33::owners::experts(&ids[rank..=rank], layers.len(), |inventory| owner.allocation_receipts(inventory, "rank.0"))?;
+            let regions = layers.iter().map(|&layer| bank.regions(layer, N, rank)).collect::<Result<Vec<_>>>()?;
+            let arena = Fp8Bank::arena(rank as i32, &regions)?;
+            ensure!(held.iter().any(|owner| owner.id == arena.id() && owner.bytes == arena.bytes() as u64), "card {rank} of {N} holds {held:?}");
+        }
+        Ok(())
+    })
+}
+
+/// A card's part of every expert: rows of gate and up, columns of down, and the same of their scales.
+fn check_expert_layer(package: &Package, layer: &crate::shared::experts::fp8::Fp8Layer, [rank, cards]: [usize; 2], library: &cuteafd_ffi::NativeLibrary) -> Result<()> {
+    let (hidden, width) = (package.cfg.hidden, package.cfg.moe_intermediate);
+    let planes = layer.planes().map(|plane| {
+        let plane = plane.context("an empty plane")?;
+        let mut data = vec![0; plane.bytes];
+        library.copy_d2h_quiescent(&mut data, plane)?;
+        Ok(data)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut wanted = Vec::new();
+    for (projection, [rows, columns]) in [("gate", [width, hidden]), ("up", [width, hidden]), ("down", [hidden, width])] {
+        for (scales, block, value) in [(false, 1, 1), (true, 128, 4)] {
+            let mut plane = Vec::new();
+            for expert in 0..package.cfg.experts {
+                let name = format!("model.layers.{}.mlp.experts.{expert}.{projection}_proj.weight", layer.layer);
+                let stored = raw(package, &if scales { scale_name(&name) } else { name });
+                let (rows, stride) = (rows / block, columns / block * value);
+                if projection == "down" {
+                    let part = stride / cards;
+                    for row in stored.chunks_exact(stride) { plane.extend_from_slice(&row[rank * part..(rank + 1) * part]); }
+                } else {
+                    let part = rows / cards * stride;
+                    plane.extend_from_slice(&stored[rank * part..(rank + 1) * part]);
+                }
+            }
+            wanted.push((format!("{projection}, scales {scales}"), plane));
+        }
+    }
+    ensure!(planes.len() == wanted.len(), "{} planes", planes.len());
+    for (name, plane) in wanted {
+        ensure!(plane.iter().any(|&byte| byte != 0) && planes.contains(&plane), "layer {} on card {rank} of {cards}: {name}", layer.layer);
     }
     Ok(())
 }

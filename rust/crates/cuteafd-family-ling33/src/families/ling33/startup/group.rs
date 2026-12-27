@@ -3,15 +3,16 @@
 //!
 //! The dSpark drafter is another snapshot, with a route of its own (#1396). A vision tower on a card lands in a group of
 //! its own before the engine's weights, so the plan charges the larger of the two groups ([`admit_transfer`]).
-use crate::families::ling33::weights_push::{Delivered, Group, Peers};
+use crate::families::ling33::weights_push::{Delivered, Group, Peers, Sets};
 use crate::shared::{
-    experts::rtx::{dense::HostStaging, push::{ring_bytes, PushPolicy}},
-    memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}},
+    experts::{layer::ExpertLayer, rtx::{dense::HostStaging, push::{ring_bytes, CoordinatorExperts, PushPolicy, WholeOwner}}},
+    memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}, push_fp8::RankPlan},
     vision::TowerSpec,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
-use cuteafd_loader_ling33::families::ling33::{admission, catalog::VISION_MAX_MERGED_ROWS, launch::Launch, placement::{spark_location, Admitted, Ling33Inputs}};
+use cuteafd_loader_ling33::families::ling33::{admission, catalog::VISION_MAX_MERGED_ROWS, launch::{Bank, Launch}, routed::RoutedBank, placement::{spark_location, Admitted, Ling33Inputs},
+    routed_fp8::{Fp8Bank, SLICING}};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging,
     placement::planner::{Allocation, Lifetime, Location, Phase},
@@ -27,7 +28,7 @@ pub fn route(snapshot: &Path, cards: usize) -> Result<PushPolicy> {
     Ok(policy)
 }
 
-/// The routed layers of a placement, by card and by Spark, each in ascending order.
+/// The routed layers of a placement of a FITQ package, by card and by Spark, each in ascending order.
 pub struct Experts<const N: usize> {
     pub cards: [Vec<RoutedLayerStaging>; N],
     /// The plan's bytes for each card's experts.
@@ -37,10 +38,8 @@ pub struct Experts<const N: usize> {
 
 impl<const N: usize> Experts<N> {
     /// The first `held` routed layers of the launch's order are on the cards.
-    pub fn of(launch: &Launch, inputs: &Ling33Inputs, held: usize) -> Result<Self> {
-        let bank = launch.bank.fitq().context("Ling-3.3 pushes only the experts of a FITQ package so far (#1393)")?;
+    pub fn of(launch: &Launch, bank: &RoutedBank, inputs: &Ling33Inputs, held: usize) -> Result<Self> {
         let (cards, remote) = inputs.routed.split_at_checked(held).context("Ling-3.3 holds more layers than it has")?;
-        let rising = |layers: &[usize]| { let mut layers = layers.to_vec(); layers.sort_unstable(); layers };
         let layers = |staged: Vec<(usize, RoutedLayerStaging)>| staged.into_iter().map(|(_, layer)| layer).collect::<Vec<_>>();
         let (mut on_cards, mut admitted) = (Vec::new(), [0; N]);
         for (gpu, admitted) in admitted.iter_mut().enumerate() {
@@ -52,29 +51,60 @@ impl<const N: usize> Experts<N> {
     }
 }
 
+fn rising(layers: &[usize]) -> Vec<usize> {
+    let mut layers = layers.to_vec();
+    layers.sort_unstable();
+    layers
+}
+
+/// The routed layers of a placement of the vendor's checkpoint, each rising.
+pub struct Fp8Experts<'b, const N: usize> {
+    pub bank: &'b Fp8Bank,
+    pub cards: Vec<usize>,
+    /// The plan's bytes for each card's experts.
+    pub admitted: [usize; N],
+    pub sparks: Vec<usize>,
+}
+
 /// The receivers of a push group: what the plan has to charge for them, and what they were admitted for.
 pub struct Receivers<const N: usize> {
     pub charges: Vec<Allocation>,
-    dense: [usize; N],
-    sets: Vec<[RtxSet; N]>,
+    /// Host bytes of each card's dense receiver.
+    pub dense: [usize; N],
+    pub sets: Sets<N>,
+}
+
+#[derive(Default)]
+struct Charges(Vec<Allocation>);
+
+impl Charges {
+    fn add(&mut self, rank: usize, name: &str, location: Location, bytes: usize) {
+        if bytes > 0 {
+            self.0.push(Allocation::buffer(format!("ling33.push.{rank}.{name}"), location, bytes as u64,
+                Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging, "Ling-3.3 push receiver"));
+        }
+    }
+
+    /// Each card's ring and what its dense weights take on the host, which is returned.
+    fn dense<const N: usize>(&mut self, group: &Group<N>) -> Result<[usize; N]> {
+        let mut dense = [0; N];
+        for (rank, demand) in group.demand()?.iter().enumerate() {
+            self.add(rank, "ring", Location::PINNED, ring_bytes()?);
+            self.add(rank, "transform", Location::PINNED, demand.staging.staging_bytes);
+            self.add(rank, "tables", Location::HOST, demand.staging.table_bytes);
+            dense[rank] = demand.staging.bytes()?;
+        }
+        Ok(dense)
+    }
 }
 
 impl<const N: usize> Receivers<N> {
     /// From the package's headers only.
     pub fn plan(group: &Group<N>, experts: &Experts<N>) -> Result<Self> {
         let snapshot = group.cards[0].view.snapshot();
-        let mut charges = Vec::new();
-        let mut charge = |rank: usize, name: &str, location, bytes: usize| if bytes > 0 {
-            charges.push(Allocation::buffer(format!("ling33.push.{rank}.{name}"), location, bytes as u64,
-                Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging, "Ling-3.3 push receiver"));
-        };
-        let mut dense = [0; N];
-        for (rank, demand) in group.demand()?.iter().enumerate() {
-            charge(rank, "ring", Location::PINNED, ring_bytes()?);
-            charge(rank, "transform", Location::PINNED, demand.staging.staging_bytes);
-            charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
-            dense[rank] = demand.staging.bytes()?;
-        }
+        let mut charges = Charges::default();
+        let dense = charges.dense(group)?;
+        let mut charge = |rank, name, location, bytes| charges.add(rank, name, location, bytes);
 
         let held = experts.cards.iter().filter(|layers| !layers.is_empty()).count();
         ensure!(held == 0 || held == N, "Ling-3.3 push group: {held} of {N} cards hold experts");
@@ -96,7 +126,50 @@ impl<const N: usize> Receivers<N> {
             charge(rank, "spark_coverage", spark_location(rank), push.coverage_bytes(snapshot)?);
         }
         let sets = if held == 0 { vec![] } else { vec![sets.try_into().map_err(|_| anyhow::anyhow!("a card has no experts"))?] };
-        Ok(Self { charges, dense, sets })
+        Ok(Self { charges: charges.0, dense, sets: Sets::Fitq(sets) })
+    }
+
+    /// As [`Self::plan`] for the vendor's checkpoint, whose experts land as they are stored.
+    pub fn plan_fp8(group: &Group<N>, experts: &Fp8Experts<N>) -> Result<Self> {
+        let Fp8Experts { bank, cards, admitted, sparks } = experts;
+        let snapshot = group.cards[0].view.snapshot();
+        let mut charges = Charges::default();
+        let dense = charges.dense(group)?;
+        let sliced = |layers: &[usize]| layers.iter().map(|&layer| (layer, SLICING)).collect::<Vec<_>>();
+
+        let mut owners = Vec::new();
+        for (rank, &budget) in admitted.iter().enumerate().filter(|_| !cards.is_empty()) {
+            let tensors = bank.tensors.for_coordinator();
+            let plan = RankPlan::from_tensors(&tensors, &sliced(cards), N, rank, budget).with_context(|| format!("experts of card {rank}"))?;
+            charges.add(rank, "routed_tables", Location::HOST, plan.receiver_host_bytes(&tensors, snapshot, N, rank)?);
+            let selection = |&layer: &usize| if N == 1 { ExpertLayer::BackboneFull { layer } } else { ExpertLayer::BackboneTp2 { layer, rank } };
+            owners.push(WholeOwner { rank, selections: cards.iter().map(selection).collect(), budget });
+        }
+
+        // The plan charges every Spark for the reader of a mounted checkpoint, which a push does without.
+        for rank in (0..bank.sparks).filter(|_| !sparks.is_empty()) {
+            let plan = RankPlan::from_tensors(&bank.tensors, &sliced(sparks), bank.sparks, rank, usize::MAX)
+                .with_context(|| format!("experts of Spark {rank}"))?;
+            let receiver = ring_bytes()? + plan.receiver_host_bytes(&bank.tensors, snapshot, bank.sparks, rank)?;
+            let mut reader = 0;
+            for &layer in sparks { reader = reader.max(bank.load(layer, bank.sparks, rank)?.total()); }
+            charges.add(rank, "spark_receiver", spark_location(rank), receiver.saturating_sub(reader.try_into()?));
+        }
+        let experts = (!owners.is_empty()).then_some(CoordinatorExperts::Native { owners });
+        Ok(Self { charges: charges.0, dense, sets: Sets::Fp8(experts) })
+    }
+
+    /// The receivers of what the plan `inputs` has with `held` routed layers on the cards.
+    fn of(launch: &Launch, inputs: &Ling33Inputs, held: usize) -> Result<Self> {
+        let group = Group::<N>::of(launch)?;
+        match &launch.bank {
+            Bank::Fitq(bank) => Self::plan(&group, &Experts::of(launch, bank, inputs, held)?),
+            Bank::Fp8(bank) => {
+                let (cards, sparks) = inputs.routed.split_at_checked(held).context("Ling-3.3 holds more layers than it has")?;
+                let admitted = std::array::from_fn(|gpu| if held == 0 { 0 } else { inputs.card_experts.arenas[gpu][held - 1].bytes() });
+                Self::plan_fp8(&group, &Fp8Experts { bank, cards: rising(cards), admitted, sparks: rising(sparks) })
+            }
+        }
     }
 
     pub fn deliver<'d>(self, launch: &Launch, peers: Peers, devices: [Device<'d>; N]) -> Result<Vec<Delivered<'d>>> {
@@ -137,7 +210,7 @@ pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs
 
 fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: impl FnOnce() -> Result<HostStaging>,
     transfer: fn(Receivers<N>) -> Transfer) -> Result<Pushed> {
-    let receivers = Receivers::plan(&Group::<N>::of(launch)?, &Experts::of(launch, inputs, prior.placement.onboard_layers)?)?;
+    let receivers = Receivers::<N>::of(launch, inputs, prior.placement.onboard_layers)?;
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {

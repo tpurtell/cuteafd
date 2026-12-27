@@ -1,7 +1,7 @@
 //! Whole, unchanged FITQ coordinator weights. Every named view must be an
 //! active exact record. Never interpret encoded payloads as resident bytes.
 use super::weight_arena::{DeviceWeightArena, ReadyArena};
-use crate::shared::experts::rtx::{dense::Rect, push::PushedExperts};
+use crate::shared::experts::{fp8::Fp8Layer, rtx::{dense::Rect, push::PushedExperts}};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_loader_placement::{
@@ -36,6 +36,35 @@ impl<'d> CoordinatorWeights<'d> {
                     core: weights(core.context("missing delivered FITQ core")?)?,
                     exact: exact.map(weights).transpose()?,
                     routed: routed.collect::<Result<_>>()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// As [`CoordinatorWeights`] with FP8 experts.
+pub struct CoordinatorFp8<'d> {
+    pub core: DeviceWeightArena<'d>,
+    /// None on a card without experts.
+    pub experts: Vec<Fp8Layer<'d>>,
+}
+
+impl<'d> CoordinatorFp8<'d> {
+    pub(crate) fn committed<const N: usize>(
+        core: [Option<ReadyArena<'d>>; N],
+        received: Vec<Vec<PushedExperts<'d>>>,
+    ) -> Result<Vec<Self>> {
+        ensure!(received.len() == N, "FP8 coordinator rank count changed");
+        core.into_iter()
+            .zip(received)
+            .map(|(core, mut sets)| {
+                ensure!(sets.len() <= 1, "{} expert sets on one card", sets.len());
+                Ok(Self {
+                    // The tag of the dense receiver, whatever it received.
+                    core: core
+                        .context("missing delivered dense core")?
+                        .into_weights(ArenaTag::weights("fitq2/coordinator"))?,
+                    experts: sets.pop().map(PushedExperts::fp8).transpose()?.unwrap_or_default(),
                 })
             })
             .collect()

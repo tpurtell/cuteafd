@@ -12,14 +12,14 @@ use super::{
     prefix::Keep,
     scheduler::{Backend, Media, Memory, Sizes, Snapshots, RequestProcessor},
     weights::{Card, Weights},
-    weights_push::Peers,
+    weights_push::{Peers, Routed},
 };
 use crate::shared::{
     experts::rtx::push,
     qwen::{scheduler::Prompt, Encoder},
     vision::still::Ready,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
-    memory::{budget, device::Device, weight_arena::{DeviceWeightArena, ReadyArena}},
+    memory::{budget, device::Device, weight_arena::DeviceWeightArena},
     memory_report,
     peer_split::probed_device,
     placement::{load_while_admitting, SparkAdmission},
@@ -153,9 +153,9 @@ impl Planned {
     }
 
     /// The engine as planned on `devices`, with everything pushed in one group: the dense weights, and the experts of the
-    /// cards and of `peers`. Returns each card's experts as they arrived, one arena per set.
+    /// cards and of `peers`. Returns each card's experts as they arrived.
     pub fn pushed<'a, const N: usize>(&self, receivers: group::Receivers<N>, peers: Peers, programs: &'a Programs<'a>,
-        devices: [Device<'a>; N]) -> Result<(Engine<'a>, Vec<Vec<ReadyArena<'a>>>)> {
+        devices: [Device<'a>; N]) -> Result<(Engine<'a>, Vec<Routed<'a>>)> {
         let mut delivered = receivers.deliver(&self.launch, peers, devices)?.into_iter();
         let mut experts = Vec::new();
         let engine = self.open_engine(programs, &devices, |gpu, _| {
@@ -328,13 +328,11 @@ fn mounted_with_sparks<T>(admission: Option<SparkAdmission>, peers: &[SocketAddr
         A Spark that was still loading stops and its worker ends; one that was ready keeps its layers until it is stopped (./stop.sh)")
 }
 
-/// The engine with pushed weights, and each card's experts out of the arena that arrived for them.
+/// The engine with pushed weights, and each card's experts out of what arrived for them.
 fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>, peers: Peers, programs: &'a Programs<'a>, devices: &[Device<'a>],
     checked: Checked) -> Result<(Engine<'a>, OnCards<'a>)> {
-    let (engine, arenas) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
-    // One set of experts a card, or none on any.
-    let arenas = arenas.into_iter().flatten().collect();
-    Ok((engine, experts::adopt(devices, &planned.launch.view, &planned.launch.bank, checked, arenas)?))
+    let (engine, routed) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
+    Ok((engine, experts::adopt(devices, &planned.launch.view, &planned.launch.bank, checked, routed)?))
 }
 
 /// Every refusal that needs no card, before the library is loaded and a card is touched. Returns the Sparks that count,

@@ -803,6 +803,17 @@ impl Catalog {
         }
     }
 
+    /// [`Self::part`] and the type of a tensor of the vendor's checkpoint.
+    pub fn header(&self, name: &str) -> Option<(PhysicalPart, DType)> {
+        let part = self.parts.get(name)?.clone();
+        Some((part, match self.tensors.get(name).map(|tensor| &tensor.stored) {
+            Some(Stored::Exact(dtype)) => dtype.clone(),
+            Some(_) => DType::F8E4M3,
+            // The scales of an FP8 matrix.
+            None => DType::F32,
+        }))
+    }
+
     pub fn get(&self, name: &str) -> Result<&Tensor> {
         self.tensors
             .get(name)

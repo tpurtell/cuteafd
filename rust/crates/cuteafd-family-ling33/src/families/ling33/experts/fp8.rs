@@ -2,7 +2,7 @@
 //! cards run the shared FP8 expert owners on BF16 rows, which are the step's own; the Sparks get the FP8 rows.
 use super::{Fp8Bank, SparkAdmission};
 use crate::shared::{
-    experts::rtx::{fp8moe::Fp8MoeTp2, whole::Whole, RtxExpertLayer},
+    experts::{fp8::Fp8Layer, rtx::{fp8moe::Fp8MoeTp2, whole::Whole, RtxExpertLayer}},
     memory::device::Device,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -61,6 +61,23 @@ pub fn mount<'a>(devices: &[Device<'a>], bank: &Fp8Bank, cards: Option<Cards>) -
         // One read of every projection for both halves.
         (&[first, second], &[left, right]) => Fp8MoeTp2::load_pair([first, second], &bank.tensors, &package, layers, bank.rows, [left, right])?
             .into_iter().map(|half| Box::new(half) as Box<dyn RtxExpertLayer + 'a>).collect(),
+        _ => bail!("{} budgets for {} cards", budgets.len(), devices.len()),
+    })
+}
+
+/// As [`mount`] for experts that were pushed: `layers[rank]` arrived on card `rank`.
+pub fn adopt<'a>(devices: &[Device<'a>], bank: &Fp8Bank, cards: Option<Cards>, layers: Vec<Vec<Fp8Layer<'a>>>) -> Result<Vec<Box<dyn RtxExpertLayer + 'a>>> {
+    ensure!(devices.len() == bank.cards && layers.len() == bank.cards, "FP8 experts for {} cards arrived on {} of {}", bank.cards, layers.len(), devices.len());
+    let Some(Cards { layers: ids, package, budgets }) = cards else {
+        ensure!(layers.iter().all(Vec::is_empty), "FP8 experts arrived on cards that hold none");
+        return Ok(Vec::new());
+    };
+    let mut layers = layers.into_iter();
+    let mut next = || layers.next().context("a card has no FP8 experts");
+    Ok(match (devices, &budgets[..]) {
+        (&[device], &[budget]) => vec![Box::new(Whole::from_pushed(device, &bank.tensors, &package, ids, bank.rows, budget, next()?)?)],
+        (&[first, second], &[left, right]) => Fp8MoeTp2::pushed_pair([first, second], &bank.tensors, &package, ids, bank.rows, [left, right],
+            [next()?, next()?])?.into_iter().map(|half| Box::new(half) as Box<dyn RtxExpertLayer + 'a>).collect(),
         _ => bail!("{} budgets for {} cards", budgets.len(), devices.len()),
     })
 }
