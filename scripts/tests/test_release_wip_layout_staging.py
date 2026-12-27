@@ -40,6 +40,7 @@ import time
 import pytest
 
 from launcher_sandbox import (
+    DOCKER_STARTED_CONTAINER,
     copy_input,
     fake_deployment_memory_layout,
     fake_gpus,
@@ -332,13 +333,13 @@ def _setup_launcher_sandbox(
     docker_stub.write_text(
         "#!/usr/bin/env bash\n"
         + stub_log
+        + DOCKER_STARTED_CONTAINER
         + 'case "$*" in\n'
         + '  *" plan "*"--deployment"*|*" plan "*"--resolve-settings-only"*) exec python3 "$STUB_PLAN" "$@" ;;\n'
         + '  *"/opt/cuteafd-serve-probe"*) exit 0 ;;\n'
         + '  "container inspect"*) exit 1 ;;\n'
         + '  "image inspect"*) echo test-pin; exit 0 ;;\n'
         + '  "info"*) exit 0 ;;\n'
-        + '  inspect*State.Status*) echo running; exit 0 ;;\n'
         + '  "inspect "*) exit 1 ;;\n'
         + '  "ps -q"*) echo deadbeef0001; exit 0 ;;\n'
         + '  "ps -aq"*) exit 0 ;;\n'

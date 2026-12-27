@@ -167,7 +167,7 @@ def _pin_snapshots(hf: Path, config: dict[str, str]) -> None:
 
 
 def _stubs(tmp_path: Path) -> Path:
-    from launcher_sandbox import fake_nvidia_smi, serialized_stub_log, stub_cuda_python
+    from launcher_sandbox import DOCKER_STARTED_CONTAINER, fake_nvidia_smi, serialized_stub_log, stub_cuda_python
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Every tool prints its argv to stderr (serialized across parallel workers); the coordinator stub reports ready.
@@ -175,6 +175,7 @@ def _stubs(tmp_path: Path) -> Path:
     for tool in ("docker", "ssh", "nest"):
         body = log
         if tool == "docker":
+            body += DOCKER_STARTED_CONTAINER
             body += 'case "$*" in *"PROGRAMS.json"*) exit 1 ;; esac\n'
             # The launcher makes this file for one check, then deletes it.
             body += ('for arg in "$@"; do case "$arg" in *:/run/cuteafd-*-kv-check.config:ro) file="${arg%%:*}"; '
