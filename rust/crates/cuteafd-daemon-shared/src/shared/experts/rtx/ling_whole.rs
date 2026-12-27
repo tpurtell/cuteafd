@@ -313,6 +313,7 @@ impl RtxExpertLayer for LingWhole<'_> {
     }
     fn weight_read_bytes(&self) -> Result<usize> { Ok(self.weight_read_bytes) }
 
+    fn prime_rows(&self) -> usize { ROWS }
     /// Initialize each class package once at its brick, on one of its own layers.
     unsafe fn prime(&mut self, input: ExpertInput, routes: Routes, stream: *mut c_void) -> Result<()> {
         for bank in 0..self.modules.len() {

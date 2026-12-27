@@ -15,6 +15,7 @@ const CAPACITIES: [usize; 7] = [1, 16, 64, 256, 1024, 2048, ROWS];
 /// A lane whose layers each have a set of programs of their own, as two expert packages on one card.
 struct TwoSets<'a> {
     shard: RtxShard,
+    partial: PartialDtype,
     output: Allocation<'a>,
     ran: Rc<RefCell<Vec<(usize, usize)>>>,
     event: unsafe extern "C" fn(std::ffi::c_char),
@@ -22,7 +23,7 @@ struct TwoSets<'a> {
 
 impl RtxExpertLayer for TwoSets<'_> {
     fn shard(&self) -> RtxShard { self.shard }
-    fn partial(&self) -> PartialDtype { PartialDtype::F32 }
+    fn partial(&self) -> PartialDtype { self.partial }
     fn uses_fp8_input(&self) -> bool { true }
     fn layers(&self) -> &[usize] { &LAYERS }
     fn prime_layers(&self) -> Vec<usize> { LAYERS.to_vec() }
@@ -54,7 +55,8 @@ fn layer<'a>(device: Device<'a>, dense: bool) -> Result<GlmfLayer<'a>> {
 /// cards both shared experts, which may wait for each other, are queued before either card is drained.
 #[test]
 fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result<()> {
-    for cards in [1, 2] {
+    // One card warms up only lanes of FP32 sums, which its decode graphs record.
+    for (cards, partial) in [(1, PartialDtype::F32), (2, PartialDtype::F32), (2, PartialDtype::Bf16)] {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         for id in 0..2 { fixture.configure_memory(&library, id, 1 << 40)?; }
@@ -66,6 +68,7 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         let mut entries = vec![program("router_scores", &["x", "w", "logits"], 1),
             program("expert_input_quant", &["source_ptr", "values_ptr", "scale_rows_ptr", "scale_mma_ptr"], 2),
             program("ffn_i2048_m4096", &["x", "w_gate_up_fp8", "w_gate_up_scale", "w_down_fp8", "w_down_scale", "out", "scratch"], 2)];
+        entries.push(program("add", &["a", "b", "out"], 1));
         // The other step programs a workspace's sizes come from.
         entries.push(program("mhc_pre", &[], 0));
         for (cap, mode) in [("m64", "decode"), ("m4096", "prefill")] {
@@ -103,7 +106,7 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
             ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS, None, None, false, &execution,
             StepExperts { local_fp8: false, spark: false, tp2: cards == 2 })?;
         let ran = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
-        let lane = |card: usize, shard| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(TwoSets { shard,
+        let lane = |card: usize, shard| -> Result<Box<dyn RtxExpertLayer + '_>> { Ok(Box::new(TwoSets { shard, partial,
             output: Allocation::new(devices[card], ROWS * cfg.hidden * 4, TEST)?, ran: ran[card].clone(),
             event: Fixture::event_emitter(&library)? })) };
         // SAFETY: every operand of the sums is the fixture's host memory.
@@ -134,14 +137,16 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         let every: Vec<_> = LAYERS.into_iter().flat_map(|layer| CAPACITIES.map(|rows| (layer, rows))).collect();
         for (card, ran) in ran.iter().enumerate() {
             let expected = if card < cards { &every[..] } else { &[] };
-            assert_eq!(*ran.borrow(), expected, "card {card} of {cards}");
+            assert_eq!(*ran.borrow(), expected, "card {card} of {cards}, {partial:?}");
         }
-        // `k` is a step program: the router and the shared expert, later the input's quantization. `e` is an expert launch,
-        // `s` drains a card.
-        let experts = format!("k{}s", "e".repeat(every.len()));
-        assert_eq!(steps, format!("{}{}", "kk".repeat(cards), experts.repeat(cards)), "{cards} cards");
+        // `k` is a step program: the router and the shared expert, later the input's quantization and the sum of BF16 rows
+        // with the shared expert's. `e` is an expert launch, `s` drains a card.
+        let add = usize::from(partial == PartialDtype::Bf16);
+        let experts = format!("k{}{}s", "e".repeat(every.len()), "k".repeat(add));
+        assert_eq!(steps, format!("{}{}", "kk".repeat(cards), experts.repeat(cards)), "{cards} cards, {partial:?}");
         let devices: Vec<i32> = fixture.program_launches(&library)?.iter().map(|launch| launch.device).collect();
-        assert_eq!(devices, if cards == 1 { vec![0; 3] } else { vec![0, 0, 1, 1, 0, 1] });
+        let expected = if cards == 1 { vec![0; 3] } else { [vec![0, 0, 1, 1], vec![0; 1 + add], vec![1; 1 + add]].concat() };
+        assert_eq!(devices, expected, "{cards} cards, {partial:?}");
     }
     Ok(())
 }

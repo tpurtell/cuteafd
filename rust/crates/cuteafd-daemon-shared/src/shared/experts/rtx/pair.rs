@@ -366,7 +366,8 @@ impl<'a> Whole<'a> {
 
     /// Resolves lazy backend capacities outside CUDA graph capture (#2544 / #2609).
     /// # Safety
-    /// Input, routes, shared and output are live initialized buffers of `rows` rows on `stream`.
+    /// Input, routes, shared and output are live initialized buffers of `rows` rows on `stream`. `rows` are the most the
+    /// backend is admitted for ([`super::prime_programs`]).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn prime_whole(&self, input: ExpertInput, routes: Routes, rows: usize,
         shared: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void,
@@ -820,7 +821,8 @@ impl<'a> Pair<'a> {
     /// `shared` must be the kind of shared half the steps pass (a null BF16 one when the family adds its
     /// shared expert outside the pair), so startup priming loads the same kernels and exercises the same path.
     /// # Safety
-    /// Initialized maximum-capacity input/routes are live on rank's drained startup stream; `shared`,
+    /// Input/routes of `rows` initialized rows, the most the backend is admitted for ([`super::prime_programs`]), are live
+    /// on rank's drained startup stream; `shared`,
     /// its `sum` and `out` as in [`Self::enqueue`].
     pub unsafe fn prime(
         &self,
