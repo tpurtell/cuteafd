@@ -297,9 +297,9 @@ impl<'a> Engine<'a> {
         }).collect::<Result<Vec<_>>>()?;
         let halves = (gpus.len() == 2).then(|| {
             let library = gpus[0].stream.device.library;
-            // The halves go over in BF16.
-            PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * cfg.hidden * 2,
-                plan.decode_rows * cfg.hidden * 2)
+            // The halves go over in BF16, those of FP8 matrices in FP32.
+            let row = cfg.hidden * if gpus.iter().any(|gpu| gpu.weights.has_fp8()) { 4 } else { 2 };
+            PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * row, plan.decode_rows * row)
         }).transpose()?;
         Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, graphs: None, issued: Default::default(), gpus })
     }
@@ -631,8 +631,12 @@ impl<'a> Engine<'a> {
             Op::Join { join, output } => {
                 let halves = halves()?;
                 let turn = gpu.turns.next();
-                let (own, values) = (buffer(Buf::Half)?, count * self.cfg.hidden);
-                halves.push(n, turn, own.ptr, values * 2)?;
+                let (half, values) = (buffer(Buf::Half)?, count * self.cfg.hidden);
+                let (own, value) = match join {
+                    Join::Sum => (half, 2),
+                    Join::Matrix { layer, matrix } => gpu.projections.half_of(&gpu.weights, layer, matrix, sum()?.context("a half on one GPU")?, half)?,
+                };
+                halves.push(n, turn, own.ptr, values * value)?;
                 halves.wait(n, turn)?;
                 let received = halves.recv_buffer(n, turn)?;
                 let parts = if n == 0 { [own, received] } else { [received, own] };

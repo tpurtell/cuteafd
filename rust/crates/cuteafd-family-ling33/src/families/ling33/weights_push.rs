@@ -27,10 +27,10 @@ fn select(card: &Card) -> Result<BTreeMap<String, Selection>> {
             // The shared receiver decodes these itself.
             Fill::Rows => continue,
             Fill::Stored { sources, convert } => Selection {
-                sources: sources.into_iter().map(|source| Slice { part: source.part, columns: 0..source.stride, stride: source.stride,
-                    rows: source.rows }).collect(),
+                sources: sources.into_iter().map(|source| Slice { part: source.part, stride: source.stride, rows: source.rows,
+                    columns: if let Convert::Columns { from, to, .. } = convert { from..to } else { 0..source.stride } }).collect(),
                 initialize: match convert {
-                    Convert::Copy => None,
+                    Convert::Copy | Convert::Columns { .. } => None,
                     Convert::Widen => Some(Initializer::WidenBf16),
                     Convert::Transpose(shape) => Some(Initializer::new(shape[0] * shape[1] * 2, move |_, head, out| {
                         transpose(head, shape, out);

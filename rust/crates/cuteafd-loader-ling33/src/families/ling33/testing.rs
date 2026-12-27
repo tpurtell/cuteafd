@@ -746,9 +746,12 @@ pub const FP8_SHAPES: [(usize, usize, bool); 15] = [
 ];
 
 /// The 75 dense FP8 programs of an export for the official checkpoint.
-pub fn fp8_programs() -> Vec<Value> {
+pub fn fp8_programs() -> Vec<Value> { fp8_programs_of(&FP8_SHAPES) }
+
+/// As [`fp8_programs`], for matrices of `shapes`.
+pub fn fp8_programs_of(shapes: &[(usize, usize, bool)]) -> Vec<Value> {
     let mut out = Vec::new();
-    for (n, k, f32_output) in FP8_SHAPES {
+    for &(n, k, f32_output) in shapes {
         let (tag, dtype) = if f32_output { ("_f32", "torch.float32") } else { ("", "torch.bfloat16") };
         for (rows, suffix) in [(64, ""), (64, "_live"), (128, ""), (128, "_live"), (4096, "_static")] {
             let mut geometry = json!({"input_features": k, "output_features": n, "output_dtype": dtype, "max_rows": rows,
@@ -763,7 +766,8 @@ pub fn fp8_programs() -> Vec<Value> {
             }
             let mut pointers = vec!["x", "weight", "scales", "out", "scratch"];
             if suffix == "_live" {
-                pointers.push("live_rows");
+                pointers.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+                geometry["live_rows"] = json!(true);
             }
             out.push(json!({"name": format!("native_attention_n{n}_k{k}_m{rows}{tag}{suffix}"), "family": "native_attention",
                 "capacity_rows": rows, "geometry": geometry, "scalars": [{"name": "rows", "type": "int32"}],

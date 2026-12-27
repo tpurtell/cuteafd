@@ -124,6 +124,7 @@ impl<'a> Host<'a> {
         let stream = &lead.stream;
         let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
+            Loaded::Fp8(_) => bail!("GLM-5.4 has no FP8 LM head"),
             Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };

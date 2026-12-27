@@ -713,6 +713,12 @@ impl Catalog {
         }
     }
 
+    /// The vendor's checkpoint of a smaller model, which its configuration would refuse.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn small(cfg: Ling33Config, view: &CheckpointView) -> Result<Self> {
+        Self::from_headers(cfg, &Checkpoint::open_view(view)?)
+    }
+
     /// The vendor's checkpoint. Its headers have to hold exactly the tensors of [`official`], with one scale per block.
     fn from_headers(cfg: Ling33Config, checkpoint: &Checkpoint) -> Result<Self> {
         let (mut tensors, mut parts) = (BTreeMap::new(), BTreeMap::new());

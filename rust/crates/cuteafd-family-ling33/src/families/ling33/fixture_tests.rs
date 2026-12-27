@@ -13,18 +13,18 @@ use crate::families::ling33::{
     pools::UNIT_PAGES,
     prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mounted, official_of, package_of, plan as dense_plan, Package, Planned, BPW2, BPW4}, Weights},
 };
 use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_ffi::{dense_trellis::{validate_package_geometry_bits, TrellisDType}, native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
+use cuteafd_ffi::{draft_projection::ProjectionOutput, dense_trellis::{validate_package_geometry_bits, TrellisDType}, native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
     LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::{
     cache::{CacheLayout, KdaState, StateLayout, PAGE_ROWS},
     dense::{DenseCard, DensePrecision},
     programs::StepPrograms,
     step::{StepLayout, StepShape},
-    testing::{dense_programs_of, official_config},
+    testing::{dense_programs_of, fp8_programs_of, official_config},
     Ling33Config,
 };
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
@@ -39,6 +39,8 @@ const CONTEXT: usize = 4096;
 /// Record pages.
 const PAGES: usize = 128;
 const SCRATCH: usize = 1 << 20;
+/// What the dense FP8 programs of [`fp8_programs_of`] take.
+const FP8_SCRATCH: usize = 256;
 /// Prefix marks that the states are laid out for.
 pub(in crate::families::ling33) const MARKS: usize = 3;
 const RANK: Rank = rank(1, 0);
@@ -75,7 +77,7 @@ fn dense_card(manifest: &Value, planned: &Planned, rows: usize, logit_rows: usiz
             none => *none = Some(layout),
         }
     }
-    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), fp8: Vec::new(), fp8_scratch: 0, scratch, head_scratch, stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0,
+    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), fp8: planned.fp8.clone(), fp8_scratch: if planned.fp8.is_empty() { 0 } else { FP8_SCRATCH }, scratch, head_scratch, stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0,
         decoded_host_bytes: 0, exact_mount_host_bytes: 0 })
 }
 
@@ -178,17 +180,32 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
 /// As [`on_cards`], with `media` on the side of the requests' images and positions.
 pub(in crate::families::ling33) fn on_cards_with<M: Media>(setup: Setup, media: impl FnOnce(&Ling33Config) -> M,
     run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
+    let small = small(setup.gpus);
+    let package = if setup.gpus == 1 { package_of(small, BPW4, |name| !name.contains(".experts.")) } else { package_of(small, BPW2, |_| false) };
+    on_package(setup, package, media, run)
+}
+
+/// As [`on_cards`], with the core of the vendor's checkpoint: in FP8 with block scales.
+pub(in crate::families::ling33) fn on_official_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    on_package(setup, official_of(small(setup.gpus)), |cfg| RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
+}
+
+/// A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded matrix
+/// with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
+fn small(gpus: usize) -> Ling33Config { Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 { 384 } else { 256 }, ..config() } }
+
+fn on_package<M: Media>(setup: Setup, package: Package, media: impl FnOnce(&Ling33Config) -> M,
+    run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
     let Setup { gpus, waves, plan: alter, marks, sparks } = setup;
-    // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
-    // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
-    let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 { 384 } else { 256 }, ..config() };
-    let package = if gpus == 1 { package_of(small, BPW4, |name| !name.contains(".experts.")) } else { package_of(small, BPW2, |_| false) };
+    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
     let cfg = package.cfg.clone();
     let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS })
         .collect::<Vec<_>>();
     let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, marks, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
+    let fp8 = planned.iter().flat_map(|planned| &planned.fp8).map(|matrix| (matrix.rows.len(), matrix.columns.len(), matrix.output() == ProjectionOutput::F32));
+    entries.extend(fp8_programs_of(&Vec::from_iter(fp8.collect::<BTreeSet<_>>())));
     for entry in entries.iter_mut() {
         for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
     }
@@ -210,7 +227,6 @@ pub(in crate::families::ling33) fn on_cards_with<M: Media>(setup: Setup, media: 
     fixture.accept_program_launches(&library)?;
     let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
-    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
     let arenas = planned.iter().zip(&devices).map(|(planned, &device)| DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA))
         .collect::<Result<Vec<_>>>()?;
     let dense = planned.iter().map(|planned| dense_card(&manifest, planned, DECODE.max(UNIT), DECODE)).collect::<Result<Vec<_>>>()?;

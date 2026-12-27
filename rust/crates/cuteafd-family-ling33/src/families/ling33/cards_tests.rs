@@ -1,8 +1,8 @@
 //! Two GPUs on the fixture, with the encoded core of the 2 bpw package: which GPU runs what, on whose memory, and what the
 //! two exchange. The first real start is this deployment.
 use super::*;
-use crate::families::ling33::layers::Join;
-use crate::shared::peer_split::order::{self, Step, MAIN_STREAM};
+use crate::families::ling33::{layers::{Join, Matrix}, projections::matrix_shape};
+use crate::shared::{dense_trellis::projections::Loaded, peer_split::order::{self, Step, MAIN_STREAM}};
 use std::collections::VecDeque;
 
 const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[] };
@@ -63,46 +63,119 @@ fn each_gpu_runs_its_part_of_the_list_on_its_own_memory() -> Result<()> {
 /// What one GPU sends the other, in the order of the list: the embedded rows from GPU 0, the output of an MLA layer from the
 /// GPU that has it, and for a matrix shared by its inputs each one's half.
 #[test]
-fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> {
-    on_cards(TWO, |mut rig| {
-        let (fixture, library) = rig.fixture();
-        let mut request = rig.request(0, 600)?;
-        rig.backend.engine.drain()?;
-        fixture.forget_peer_operations(library)?;
-        rig.prefill(&mut request, &text(100))?;
-        rig.backend.engine.drain()?;
-        let bytes = 100 * rig.cfg().hidden * 2;
-        // A copy has bytes; the signal behind it and the other GPU's wait have none.
-        let pushed = fixture.peer_operations(library)?.into_iter().filter(|op| op.bytes > 0).collect::<Vec<_>>();
-        let list = &rig.backend.engine.list;
-        let mut expected = Vec::new();
-        for (at, op) in list.ops.iter().enumerate() {
-            for gpu in (0..2).filter(|&gpu| list.runs_on(at, gpu)) {
-                match *op {
-                    Op::Share if gpu == 0 => expected.push((rig.address_on(0, 1, Buf::Hidden)?, Some(rig.address_on(1, 1, Buf::Hidden)?))),
-                    Op::Hand { owner } if gpu == owner =>
-                        expected.push((rig.address_on(owner, 1, Buf::Delta)?, Some(rig.address_on(1 - owner, 1, Buf::Delta)?))),
-                    // A half goes into the exchange's own memory on the other GPU.
-                    Op::Join { .. } => expected.push((rig.address_on(gpu, 1, Buf::Half)?, None)),
-                    _ => {}
-                }
+fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> { on_cards(TWO, |rig| check_exchange(rig, false)) }
+
+/// The halves of FP8 matrices go over in FP32, from where the launch has left them. The experts' sums stay in BF16.
+#[test]
+fn halves_of_fp8_matrices_go_over_in_fp32() -> Result<()> { on_official_cards(TWO, |rig| check_exchange(rig, true)) }
+
+fn check_exchange(mut rig: Rig<'_>, fp8: bool) -> Result<()> {
+    let (fixture, library) = rig.fixture();
+    let mut request = rig.request(0, 600)?;
+    rig.backend.engine.drain()?;
+    fixture.forget_peer_operations(library)?;
+    rig.record()?;
+    rig.prefill(&mut request, &text(100))?;
+    rig.backend.engine.drain()?;
+    let bytes = 100 * rig.cfg().hidden * 2;
+    // Where the launches of the FP8 parts have written, one place on each GPU.
+    let written = rig.all_launched()?.into_iter().filter(|launch| launch.name.starts_with("native_attention_") && launch.name.contains("_f32")).map(|launch| (launch.gpu, launch.pointers[3]))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(written.iter().map(|&(gpu, _)| gpu).collect::<Vec<_>>(), if fp8 { vec![0, 1] } else { vec![] });
+    let sum = |gpu: usize| written.iter().find(|&&(of, _)| of == gpu).expect("a part on each GPU").1;
+    // A copy has bytes; the signal behind it and the other GPU's wait have none.
+    let pushed = fixture.peer_operations(library)?.into_iter().filter(|op| op.bytes > 0).collect::<Vec<_>>();
+    let list = &rig.backend.engine.list;
+    let mut expected = Vec::new();
+    for (at, op) in list.ops.iter().enumerate() {
+        for gpu in (0..2).filter(|&gpu| list.runs_on(at, gpu)) {
+            match *op {
+                Op::Share if gpu == 0 => expected.push((rig.address_on(0, 1, Buf::Hidden)?, Some(rig.address_on(1, 1, Buf::Hidden)?), bytes)),
+                Op::Hand { owner } if gpu == owner =>
+                    expected.push((rig.address_on(owner, 1, Buf::Delta)?, Some(rig.address_on(1 - owner, 1, Buf::Delta)?), bytes)),
+                // A half goes into the exchange's own memory on the other GPU.
+                Op::Join { join: Join::Matrix { .. }, .. } if fp8 => expected.push((sum(gpu), None, 2 * bytes)),
+                Op::Join { .. } => expected.push((rig.address_on(gpu, 1, Buf::Half)?, None, bytes)),
+                _ => {}
             }
         }
-        assert_eq!(pushed.len(), expected.len(), "{pushed:?}");
-        for (op, (from, to)) in pushed.iter().zip(&expected) {
-            assert_eq!((op.src, op.bytes), (*from, bytes), "{op:?}");
-            let sender = home(&rig, op.src)?.context("a row that is on no GPU")?;
-            assert_eq!(home(&rig, op.dst)?, Some(1 - sender), "{op:?}");
-            if let Some(to) = to { assert_eq!(op.dst, *to); }
-        }
-        // Both hand over, as the MLA layers alternate. Halves are those of matrices and of the experts' sums.
-        let hands = list.ops.iter().filter_map(|op| match op { Op::Hand { owner } => Some(*owner), _ => None }).collect::<Vec<_>>();
-        assert_eq!(hands, [0, 1]);
-        let joins = |matrix: bool| list.ops.iter().filter(|op| matches!(op, Op::Join { join, .. } if matches!(join, Join::Matrix { .. }) == matrix)).count();
-        assert!(joins(true) > 0 && joins(false) > 0);
-        assert_eq!(expected.len(), 1 + hands.len() + 2 * (joins(true) + joins(false)));
-        Ok(())
-    })
+    }
+    assert_eq!(pushed.len(), expected.len(), "{pushed:?}");
+    for (op, (from, to, bytes)) in pushed.iter().zip(&expected) {
+        assert_eq!((op.src, op.bytes), (*from, *bytes), "{op:?}");
+        let sender = home(&rig, op.src)?.context("a row that is on no GPU")?;
+        assert_eq!(home(&rig, op.dst)?, Some(1 - sender), "{op:?}");
+        if let Some(to) = to { assert_eq!(op.dst, *to); }
+    }
+    // Both hand over, as the MLA layers alternate. Halves are those of matrices and of the experts' sums.
+    let hands = list.ops.iter().filter_map(|op| match op { Op::Hand { owner } => Some(*owner), _ => None }).collect::<Vec<_>>();
+    assert_eq!(hands, [0, 1]);
+    let joins = |matrix: bool| list.ops.iter().filter(|op| matches!(op, Op::Join { join, .. } if matches!(join, Join::Matrix { .. }) == matrix)).count();
+    assert!(joins(true) > 0 && joins(false) > 0);
+    assert_eq!(expected.len(), 1 + hands.len() + 2 * (joins(true) + joins(false)));
+    Ok(())
+}
+
+/// Every FP8 matrix of the list in its order: the program of its shape on this card, one for every unit and the counted one
+/// for decode, with the weights and scales of that matrix.
+#[test]
+fn every_fp8_matrix_runs_its_program_on_its_weights_and_scales() -> Result<()> {
+    for gpus in [1, 2] {
+        on_official_cards(Setup { gpus, ..TWO }, |mut rig| {
+            let mut request = rig.request(0, 600)?;
+            for decode in [false, true] {
+                rig.record()?;
+                let rows = if decode { rig.step(&mut request, &[7], false)?; 1 } else { rig.prefill(&mut request, &text(100))?; 100 };
+                let launched = rig.all_launched()?;
+                let engine = &rig.backend.engine;
+                for (n, gpu) in engine.gpus.iter().enumerate() {
+                    let own = launched.iter().filter(|launch| launch.gpu == n && launch.name.starts_with("native_attention_")).collect::<Vec<_>>();
+                    // All parts go to one place, which is no buffer of the list.
+                    let sum = own.iter().find(|launch| launch.name.contains("_f32")).map(|launch| launch.pointers[3]);
+                    let mut expected = Vec::new();
+                    let address = |buf| rig.address_on(n, usize::from(!decode), buf);
+                    let mut parts = 0;
+                    for (at, op) in engine.list.ops.iter().enumerate().filter(|&(at, _)| engine.list.runs_on(at, n)) {
+                        let (layer, matrices) = match *op {
+                            Op::Project { layer, matrix, input, output } | Op::ProjectHalf { layer, matrix, input, output } => (layer, vec![(matrix, input, output)]),
+                            Op::ProjectStack { layer, ref matrices, input, ref outputs } =>
+                                (layer, matrices.iter().zip(outputs).map(|(&matrix, &output)| (matrix, input, output)).collect()),
+                            _ => continue,
+                        };
+                        for (matrix, input, output) in matrices {
+                            let Loaded::Fp8(weights) = gpu.weights.matrix(layer, matrix)? else {
+                                assert!(matches!(matrix, Matrix::Beta | Matrix::HeadGate), "{matrix:?} of layer {layer} is not in FP8");
+                                continue;
+                            };
+                            let [inputs, outputs] = matrix_shape(&engine.cfg, layer, matrix, gpus);
+                            let part = weights.output == ProjectionOutput::F32;
+                            let name = format!("native_attention_n{outputs}_k{inputs}_m{}{}{}", if decode { DECODE } else { 4096 }, if part { "_f32" } else { "" },
+                                if decode { "_live" } else { "_static" });
+                            // A part of the sum lands in FP32, and a half stays there until the join, which comes next on this GPU.
+                            if part { parts += 1; }
+                            if matches!(op, Op::ProjectHalf { .. }) {
+                                assert!(part);
+                                let next = (at + 1..engine.list.ops.len()).find(|&at| engine.list.runs_on(at, n)).unwrap();
+                                assert!(matches!(engine.list.ops[next], Op::Join { join: Join::Matrix { layer: of, matrix: which }, .. } if (of, which) == (layer, matrix)));
+                            }
+                            let (output, sum) = (address(output)?, sum.unwrap_or_default());
+                            assert!(!part || sum != output);
+                            expected.push((name, vec![address(input)?, weights.weight.ptr as usize, weights.scales.ptr as usize, if part { sum } else { output }]));
+                        }
+                    }
+                    let found = own.iter().map(|launch| (launch.name.clone(), launch.pointers[..4].to_vec())).collect::<Vec<_>>();
+                    assert_eq!(found, expected, "GPU {n} of {gpus}, decode {decode}");
+                    let scratch = own.iter().map(|launch| (launch.pointers[4], launch.scalars[0] as usize)).collect::<BTreeSet<_>>();
+                    assert_eq!(scratch.len(), 1, "one scratch and all rows: {scratch:?}");
+                    if !decode { assert_eq!(scratch.first().unwrap().1, rows); }
+                    // `o` of two KDA layers, `down` of the dense layer and of three shared experts.
+                    assert_eq!(parts, if gpus == 2 { 2 + 1 + 3 } else { 0 });
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// The weights on each GPU are those of its own card: its half of what the two share, and the MLA layers it has.
@@ -225,37 +298,40 @@ impl Recorded {
 /// No copy lands on rows that the other GPU still reads or writes, however late that one is: over a prompt of three units with
 /// two in flight, of which the third takes the buffers of the first, and over two decode steps in the same ones.
 #[test]
-fn a_copy_waits_for_the_other_gpu_to_be_done_with_its_rows() -> Result<()> {
-    on_cards(Setup { waves: 2, ..TWO }, |mut rig| {
-        let (fixture, library) = rig.fixture();
-        fixture.trace_program_launches(library)?;
-        let mut request = rig.request(0, 700)?;
-        let mut recorded = Recorded::default();
-        recorded.start(&rig)?;
-        rig.prefill(&mut request, &text(600))?;
-        recorded.take(&rig)?;
-        recorded.start(&rig)?;
-        rig.step(&mut request, &[5], false)?;
-        rig.accept(&mut request, 600, &[5], Some(1), false, false)?;
-        rig.step(&mut request, &[6], false)?;
-        recorded.take(&rig)?;
+fn a_copy_waits_for_the_other_gpu_to_be_done_with_its_rows() -> Result<()> { on_cards(Setup { waves: 2, ..TWO }, check_copies) }
 
-        assert_eq!(order::check(&recorded.pushes), Ok(()));
-        for ahead in 0..2 {
-            let steps = recorded.run(ahead)?;
-            // Every unit and step hands over the output of an MLA layer in both directions, and the model sees who reads it.
-            for gpu in 0..2 {
-                for wave in 0..3 {
-                    let delta = rig.address_on(gpu, wave, Buf::Delta)?;
-                    let written = steps.iter().filter(|step| matches!(step, Step::Write { gpu: by, plane, .. } if *by != gpu && plane.start == delta)).count();
-                    assert_eq!(written, [2, 2, 1][wave], "GPU {gpu}, wave {wave}");
-                    assert!(steps.iter().any(|step| matches!(step, Step::Read { gpu: by, plane, .. } if *by == gpu && plane.start == delta)));
-                }
+#[test]
+fn a_copy_of_fp32_halves_waits_as_well() -> Result<()> { on_official_cards(Setup { waves: 2, ..TWO }, check_copies) }
+
+fn check_copies(mut rig: Rig<'_>) -> Result<()> {
+    let (fixture, library) = rig.fixture();
+    fixture.trace_program_launches(library)?;
+    let mut request = rig.request(0, 700)?;
+    let mut recorded = Recorded::default();
+    recorded.start(&rig)?;
+    rig.prefill(&mut request, &text(600))?;
+    recorded.take(&rig)?;
+    recorded.start(&rig)?;
+    rig.step(&mut request, &[5], false)?;
+    rig.accept(&mut request, 600, &[5], Some(1), false, false)?;
+    rig.step(&mut request, &[6], false)?;
+    recorded.take(&rig)?;
+
+    assert_eq!(order::check(&recorded.pushes), Ok(()));
+    for ahead in 0..2 {
+        let steps = recorded.run(ahead)?;
+        // Every unit and step hands over the output of an MLA layer in both directions, and the model sees who reads it.
+        for gpu in 0..2 {
+            for wave in 0..3 {
+                let delta = rig.address_on(gpu, wave, Buf::Delta)?;
+                let written = steps.iter().filter(|step| matches!(step, Step::Write { gpu: by, plane, .. } if *by != gpu && plane.start == delta)).count();
+                assert_eq!(written, [2, 2, 1][wave], "GPU {gpu}, wave {wave}");
+                assert!(steps.iter().any(|step| matches!(step, Step::Read { gpu: by, plane, .. } if *by == gpu && plane.start == delta)));
             }
-            order::check_reuse(&steps).map_err(|error| anyhow::anyhow!("with GPU {ahead} ahead: {error}"))?;
         }
-        Ok(())
-    })
+        order::check_reuse(&steps).map_err(|error| anyhow::anyhow!("with GPU {ahead} ahead: {error}"))?;
+    }
+    Ok(())
 }
 
 /// The stand-in keeps every operation that two GPUs exchange in a list of 65,536 (`PEER_MODEL_OPS` in the fixture's
