@@ -37,6 +37,67 @@ pub fn assert_trellis_device_staging(facts: &crate::placement::planner::Facts, r
     assert_eq!(actual, ranks);
 }
 
+/// Pinned staging for a rank's push transforms, shared by admission and the receiver.
+/// A step stays open from its first to last source byte, including any holes.
+/// Steps crossing files have no single source window and pay their full size.
+#[derive(Default)]
+pub struct PushWindows {
+    extents: std::collections::BTreeMap<std::path::PathBuf, Vec<(u64, u64, usize)>>,
+    total: usize,
+    fallback: usize,
+    largest: usize,
+}
+
+impl PushWindows {
+    pub fn add(&mut self, file: Option<(&std::path::Path, std::ops::Range<u64>)>, bytes: usize) -> Result<()> {
+        self.total = self.total.checked_add(bytes).context("dense staging footprint overflow")?;
+        self.largest = self.largest.max(bytes);
+        if let Some((path, range)) = file {
+            ensure!(!range.is_empty(), "empty dense staging window");
+            self.extents.entry(path.to_owned()).or_default().push((range.start, range.end, bytes));
+        } else {
+            self.fallback = self.fallback.checked_add(bytes).context("dense fallback staging overflow")?;
+        }
+        Ok(())
+    }
+
+    pub fn largest_step(&self) -> usize { self.largest }
+
+    pub fn staging_bytes(&self) -> Result<usize> {
+        let (mut fanout, mut frontiers) = (0usize, 0usize);
+        for entries in self.extents.values() {
+            // End events precede starts: touching half-open windows do not overlap.
+            let mut events = Vec::with_capacity(entries.len() * 2);
+            for &(first, last, bytes) in entries {
+                events.push((first, true, bytes));
+                events.push((last, false, bytes));
+            }
+            events.sort_unstable();
+            let (mut active, mut bytes, mut peak) = (0usize, 0usize, 0usize);
+            for (_, start, size) in events {
+                if start {
+                    active += 1;
+                    bytes = bytes.checked_add(size).context("dense overlap staging overflow")?;
+                    fanout = fanout.max(active);
+                    peak = peak.max(bytes);
+                } else { active -= 1; bytes -= size; }
+            }
+            frontiers = frontiers.checked_add(peak).context("dense frontier staging overflow")?;
+        }
+        // A delayed ring slot can strand windows on either side of its source
+        // interval for each overlapping recipe. Completed buffers stay in the
+        // pool only while the same bound has room; allocation evicts them first.
+        let largest = self.largest;
+        let window = cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES.checked_add(largest.checked_mul(2)
+            .context("dense boundary staging overflow")?).and_then(|bytes|
+                bytes.checked_mul(cuteafd_ffi::push_ring::DEFAULT_SLOTS)).and_then(|bytes|
+                bytes.checked_mul(fanout)).context("dense ring staging overflow")?;
+        let staging_bytes = self.fallback.checked_add(window).and_then(|bytes| bytes.checked_add(frontiers))
+            .context("dense pinned staging overflow")?.min(self.total);
+        Ok(staging_bytes)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadBatch {
     pub rows: usize,

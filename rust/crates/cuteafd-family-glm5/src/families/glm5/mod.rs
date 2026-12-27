@@ -760,6 +760,7 @@ mod draft_cli_tests {
                         serving::BlasHead::Native
                     } else { opts.bf16_target_head };
                     let admitted = ProductionInput {
+                        storage: glm::local_physical::LocalStorage::Mount,
                         decode_graphs: true,
                         decode_graph_buckets: mode.into(),
                         expert_usage: opts.expert_usage,
@@ -2097,19 +2098,22 @@ impl Opened {
             }
             Ok(scratch)
         };
+        let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?;
+        let storage = match push_policy { crate::shared::experts::rtx::push::PushPolicy::Mount => LocalStorage::Mount,
+            crate::shared::experts::rtx::push::PushPolicy::Required => LocalStorage::Push };
         let draft_facts = match (&ml4_draft, args.draft.as_deref(), &provisional_drafter) {
-            (Some(Ml4DraftLayout::Whole(layout)), _, _) => DraftFacts::ml4(layout)?,
-            (Some(Ml4DraftLayout::Tp2(layouts)), _, _) => DraftFacts::ml4_tp2(layouts)?,
+            (Some(Ml4DraftLayout::Whole(layout)), _, _) => DraftFacts::ml4(layout, storage)?,
+            (Some(Ml4DraftLayout::Tp2(layouts)), _, _) => DraftFacts::ml4_tp2(layouts, storage)?,
             (None, Some(snapshot), Some(draft)) => {
                 let representation = cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8);
                 let capacity = cuteafd_loader_plan::draft_representation::GlmDraftCapacity::new(
                     args.draft_context_slots.unwrap_or(20.max(args.draft_sequences)), args.draft_sequences, draft.block)?;
                 if args.tp2_dflash {
                     DraftFacts::gqa_tp2(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?, storage)?
                 } else {
                     DraftFacts::gqa(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?, storage)?
                 }
             }
             _ => DraftFacts::default(),
@@ -2190,9 +2194,6 @@ impl Opened {
         let maximum_pages = pool.maximum_tokens().div_ceil(page_tokens);
         let prefill = PrefillShape { rows: args.prefill_rows as u64, waves: prefill_lanes as u64 };
         let operation = Operation::Serving;
-        let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?;
-        let storage = match push_policy { crate::shared::experts::rtx::push::PushPolicy::Mount => LocalStorage::Mount,
-            crate::shared::experts::rtx::push::PushPolicy::Required => LocalStorage::Push };
         let target = if let Some(checkpoint) = &checkpoint {
             let embedding_homes = if host_embedding { vec![EmbeddingHome::HostPinned] }
                 else if devices.len() == 2 { vec![EmbeddingHome::Device(0), EmbeddingHome::Device(1)] }
@@ -2297,7 +2298,7 @@ impl Opened {
         let request = production_request(*serving_context, requested_pool,
             if args.skip_routed_experts { cuteafd_loader_placement::placement::Onboard::Layers(0) } else { onboard },
             prefill, operation, crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
-        let admitted = ProductionInput { decode_graphs: args.decode_graphs,
+        let admitted = ProductionInput { storage, decode_graphs: args.decode_graphs,
             decode_graph_buckets: args.decode_graph_buckets.into(),
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
