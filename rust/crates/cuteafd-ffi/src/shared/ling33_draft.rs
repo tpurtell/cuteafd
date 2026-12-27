@@ -359,7 +359,7 @@ impl<'a> Ling33Draft<'a> {
     pub fn attention(&self, b: Attention, rows: usize, requests: usize, page_table_width: usize, attention_scale: f32,
         run: Run) -> Result<()> {
         let count = rows_in("attn", rows, ROWS)?;
-        ensure!(requests > 0 && rows == requests * BLOCK, "attn: {rows} rows are not whole blocks of {requests} requests");
+        ensure!(requests > 0 && rows % BLOCK == 0 && requests == rows / BLOCK, "attn: {rows} rows are not whole blocks of {requests} requests");
         ensure!(page_table_width > 0 && page_table_width <= self.max_context.div_ceil(PAGE) + 1,
             "attn: a page table of {page_table_width} entries for a context of {}", self.max_context);
         ensure!(attention_scale.is_finite() && attention_scale > 0.0, "attn: attention scale {attention_scale}");

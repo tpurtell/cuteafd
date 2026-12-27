@@ -74,8 +74,8 @@ impl<'a> Ling33Steps<'a> {
         run: Run) -> Result<()> {
         let block = drafter.cfg.block;
         let (rows, requests) = (chunk.positions.len(), chunk.lengths.len());
-        ensure!(requests > 0 && rows == requests * block && chunk.slots.len() == rows
-            && chunk.query_offsets.len() == requests + 1 && chunk.page_table.len() == requests * chunk.page_table_width,
+        ensure!(requests > 0 && block > 0 && rows % block == 0 && requests == rows / block && chunk.slots.len() == rows
+            && chunk.query_offsets.len() == requests + 1 && requests.checked_mul(chunk.page_table_width) == Some(chunk.page_table.len()),
             "a draft launch of {rows} rows is not whole blocks of {requests} requests");
         let a = mla(drafter, layer)?;
         let own = self.layers.get(layer).context("draft layer outside Ling-3.3's steps")?;

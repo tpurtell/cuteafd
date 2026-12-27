@@ -392,6 +392,15 @@ mod tests {
         let f32s = MlaDraftWeight { owner: "bias".into(), shape: vec![3], sources: vec![("bias".into(), vec![3])],
             packing: MlaDraftPacking::F32, shard: None };
         assert_eq!(f32s.pack(&mut bias).unwrap(), [0f32, 1.0, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        // A sharded F32 matrix is cut by four bytes an element, by rows and by columns.
+        let mut matrix = |_: &str, shape: &[usize]| -> anyhow::Result<Vec<u8>> {
+            Ok((0..shape.iter().product::<usize>()).flat_map(|i| (i as f32).to_le_bytes()).collect())
+        };
+        let floats = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let shard = |axis, shape: Vec<usize>| MlaDraftWeight { owner: "m".into(), shape, sources: vec![("m".into(), vec![2, 4])],
+            packing: MlaDraftPacking::F32, shard: Some(MlaDraftShard { axis, rank: 1, ranks: 2 }) };
+        assert_eq!(shard(MlaDraftShardAxis::Rows, vec![1, 4]).pack(&mut matrix).unwrap(), floats(&[4.0, 5.0, 6.0, 7.0]));
+        assert_eq!(shard(MlaDraftShardAxis::Columns, vec![2, 2]).pack(&mut matrix).unwrap(), floats(&[2.0, 3.0, 6.0, 7.0]));
         // kv_b_proj of a head: the first rows are the keys' (transposed into `uk`), the last the values' (`uv`).
         let kv_b = |packing| MlaDraftWeight { owner: "kv".into(), shape: if packing == MlaDraftPacking::Uk { vec![2, 3, 2] }
             else { vec![2, 1, 3] }, sources: vec![("a".into(), vec![6, 3])], packing, shard: None };

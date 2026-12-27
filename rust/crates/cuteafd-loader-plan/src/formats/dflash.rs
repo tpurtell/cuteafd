@@ -236,20 +236,21 @@ pub struct MlaDraftWeight {
 }
 
 impl MlaDraftWeight {
-    fn slice_source(bytes: Vec<u8>, shape: &[usize], shard: Option<MlaDraftShard>) -> anyhow::Result<Vec<u8>> {
+    /// `element` bytes an element of the source: 2 for BF16, 4 for F32.
+    fn slice_source(bytes: Vec<u8>, shape: &[usize], shard: Option<MlaDraftShard>, element: usize) -> anyhow::Result<Vec<u8>> {
         let Some(MlaDraftShard { axis, rank, ranks }) = shard else { return Ok(bytes); };
         anyhow::ensure!(ranks > 0 && rank < ranks && shape.len() == 2, "invalid MLA draft shard {shard:?} for {shape:?}");
         let (rows, cols) = (shape[0], shape[1]);
         match axis {
             MlaDraftShardAxis::Rows => {
                 anyhow::ensure!(rows % ranks == 0, "MLA draft row shard {rows} not divisible by {ranks}");
-                let part = (rows / ranks) * cols * 2;
+                let part = (rows / ranks) * cols * element;
                 Ok(bytes[rank * part..(rank + 1) * part].to_vec())
             }
             MlaDraftShardAxis::Columns => {
                 anyhow::ensure!(cols % ranks == 0, "MLA draft column shard {cols} not divisible by {ranks}");
-                let row_bytes = cols * 2;
-                let part = (cols / ranks) * 2;
+                let row_bytes = cols * element;
+                let part = (cols / ranks) * element;
                 let mut out = Vec::with_capacity(rows * part);
                 for row in bytes.chunks_exact(row_bytes) {
                     out.extend_from_slice(&row[rank * part..(rank + 1) * part]);
@@ -268,7 +269,7 @@ impl MlaDraftWeight {
             let expected = shape.iter().try_fold(self.packing.element_bytes(), |n, &d| n.checked_mul(d))
                 .ok_or_else(|| anyhow::anyhow!("draft source extent overflow"))?;
             anyhow::ensure!(bytes.len() == expected, "draft source {name} byte extent differs from header");
-            Self::slice_source(bytes, shape, self.shard)
+            Self::slice_source(bytes, shape, self.shard, self.packing.element_bytes())
         };
         let bytes = match self.packing {
             MlaDraftPacking::Direct | MlaDraftPacking::F32 => source(0, read)?,
