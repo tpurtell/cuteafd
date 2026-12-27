@@ -4,7 +4,7 @@
 `cuteafd serve-ling33`), from FITQ 2.0 packages only.
 
 **Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
-no drafter, no decode graphs, no prefix cache and no Spark: [what has run on hardware](#what-has-run-on-hardware). The quality has
+no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which is tested on the CPU only: [what has run on hardware](#what-has-run-on-hardware). The quality has
 not been measured, and no package has been published. The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
@@ -80,7 +80,7 @@ So this model needs little KV per token, but every request and every snapshot ha
 ## Start it
 
 There is no example config yet, because no package is published. The model runs from a build slot. The launcher asks
-for no drafter unless `SPECULATOR=dspark` is set, which the server refuses until it has one.
+for no drafter unless `SPECULATOR=dspark` is set.
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
 
@@ -88,7 +88,8 @@ for no drafter unless `SPECULATOR=dspark` is set, which the server refuses until
 
 | Setting | Here |
 | --- | --- |
-| `SPECULATOR` | `off`, also for `auto`. The server has no drafter yet |
+| `SPECULATOR` | `off`, also for `auto`. `dspark` loads the drafter, which has not run on a card yet: [the drafter](#the-drafter) |
+| `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have not yet run on hardware. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
@@ -97,6 +98,26 @@ for no drafter unless `SPECULATOR=dspark` is set, which the server refuses until
 | `PREFIX_PARTIAL` | `off`. A request goes on from a stored one only where a snapshot was taken, because the recurrent states exist only there |
 | `EMBEDDING` | `gpu` |
 | `DECODE_ROWS` | 64 by default, up to 128 with enough requests at once |
+
+## The drafter
+
+`inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
+`SPECULATOR=dspark` turns it on. **It has not run on a card: no speed and no acceptance has been measured**, so the default
+stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
+holds of it.
+
+Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (27 December 2026; the list of programs
+is that of an earlier build plus the drafter's 13 entries, because no build has them yet):
+
+| | Without drafter | With drafter, `fp8` rings |
+| --- | --- | --- |
+| First card when ready | 94.33 GiB | 85.96 GiB, 0.10 of it for the exchange with the drafter |
+| Second card when ready | 88.84 GiB | 94.33 GiB, 12.24 of it for the drafter |
+| KV pool | 4,649,472 tokens | 2,011,392 tokens |
+
+The experts stay divided evenly between the cards, so the second card's room decides the pool and about 9 GiB of the
+first stay unused. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
+71.6 GiB are missing while it loads).
 
 ## Check of a launch
 
@@ -173,4 +194,4 @@ As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX
 | Text answers | the chat format | yes, see above |
 | Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | No image or video requests tested on cards yet |
 | Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |
-| Drafter | not built into the server | |
+| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | not yet |

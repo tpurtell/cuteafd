@@ -10,11 +10,11 @@ overrides that default; `--scope` selects families or cards for development buil
 while publication requires `all` and complete image inventories.
 
 Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
-`SPECULATOR` unset or `auto` serves without a drafter, because the server
-cannot run one yet (#1396). `SPECULATOR=dspark` selects
+`SPECULATOR` unset or `auto` serves without a drafter until a run on the
+cards has shown what the drafter gains (#1396). `SPECULATOR=dspark` selects
 `inclusionAI/Ling-3.3-flash-dspark` at
-`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`, which the server refuses until
-then. The launcher accepts `SPECULATOR_MODEL_ID` and
+`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`, and `DRAFT_KV_CACHE` the format
+of its rings. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
 layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the
@@ -1079,9 +1079,8 @@ tokens, and video is refused.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
-with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded. With
-`./run.sh --wip SLOT`, set `SPECULATOR=off`: the launcher's default asks for the dSpark drafter, which the server refuses
-until it has one.
+with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded.
+A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has not run on a card yet.
 
 | Option | Default | Accepted |
 | --- | --- | --- |
@@ -1103,7 +1102,8 @@ until it has one.
 | `--prefix-cache-entries` (`PREFIX_CACHE_ENTRIES`) | `auto` | `auto`, a number; `0` keeps no snapshots and plans no marks and no main memory for them |
 | `--host-cache-bytes` (`HOST_CACHE_BYTES`) | `auto` | `auto`, a size; `0` keeps the snapshots on the cards alone |
 | `--prefix-point-boundaries` (`PREFIX_POINT_BOUNDARIES`) | none; the launcher passes `0` | `auto`, a number: see below |
-| `--draft` | none | refused: no drafter is built in |
+| `--draft` (`SPECULATOR=dspark`) | none | the snapshot of the dSpark drafter: see [below](#the-drafter-of-ling-33-flash) |
+| `--draft-kv-cache` (`DRAFT_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 
@@ -1130,6 +1130,31 @@ for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is 
 20 MiB a card for the driver; both are estimates from Ling-3.2 and GLM-5.4 until Ling-3.3 has run with graphs. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
+
+#### The drafter of Ling-3.3-flash
+
+`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It is tested on the
+CPU only, with stand-in kernels; no speed and no acceptance has been measured.** That is why `auto` means `off`.
+
+- It proposes up to 4 tokens for each request. The model checks them in its next step and keeps those it would have
+  chosen itself, so an answer is the model's own whether a proposal is right or not.
+- It is whole on one card: the only one, or the second of two. It reads the model after layers 56, 64 and 72.
+- It keeps the last 2,048 positions of each request in rings of 2,112 rows on three layers. `DRAFT_KV_CACHE` sets
+  their format, independent of `MLA_KV_CACHE`.
+- A request with fewer than 5 positions left in its context goes on without proposals.
+- A snapshot of the prefix cache keeps its request's rings, so a request that goes on from it drafts with that
+  context. A mark on the drafter's card is 16 bytes and three rings longer for that (4.0 MiB with `fp8`, 7.0 MiB with
+  `bf16`), and a snapshot in main memory as much. A launch with a drafter doesn't read the snapshots in main memory
+  of one without, nor the other way round.
+- Planned with the 2-bit test package on two RTX without Sparks, 16 requests at once: the second card holds 12.24 GiB
+  for the drafter (12.29 GiB with `bf16` rings), the first 0.10 GiB for the exchange with it. The KV pool is
+  2,011,392 tokens instead of 4,649,472, because the experts stay divided evenly and the second card has less room
+  left. With `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 2,968,832 instead of 6,868,480.
+- With decode graphs a launch that drafts makes more of them: steps whose rows may be rejected have graphs of their
+  own. On one card that is 145 graphs a step instead of 77, with nearly twice the launches in them. The graph
+  reserve is the same as without a drafter, and whether it is enough has not been measured.
+- A drafter from SparkNest is pushed. The plan then counts a receive ring for each card and the push's staging in
+  main memory while the drafter loads (about 0.3 GiB on two cards).
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
 packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.
@@ -2765,7 +2790,7 @@ has):
 | `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in), `i4m` (opt-in BMS pages) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages), `i8:i4mr` (opt-in V-only rotated BMS) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1–2× RTX, 0–8 Sparks) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS) | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` (MLA SWA-512 record; RoPE follows `MLA_KV_CACHE`) | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8` | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗; Qwen4 MoE: `fp8` (default), `bf16`, `i8` | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗; Qwen4 MoE: `fp8` (default), `bf16`, `i8` | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ | ✗ | `fp8` (default), `bf16`, `i8` |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
@@ -3105,7 +3130,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `MLA_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ |
 | `PREFIX_CACHE_ENTRIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_CACHE_MARK_MIB` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_PARTIAL` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✓ |
