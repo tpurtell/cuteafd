@@ -199,8 +199,13 @@ impl Fp8Group {
             let tensors = tensors.for_layer(layer)?;
             let layers = vec![layer];
             tensors.slice(config.world)?;
+            // One checkpoint may need two packages, which the process's geometry cannot tell apart.
+            let of_layer = tensors.layer_package_family(layer)?;
+            ensure!(of_layer.is_none() || config.fp8_package.is_none(),
+                "layer {layer} needs the package fp8-{}; one --fp8-package cannot serve a checkpoint with several", of_layer.unwrap_or_default());
+            let geometry_family = of_layer.or(geometry_family);
             let directory = config.fp8_package.clone().unwrap_or_else(||
-                fp8::package_directory(&config.library, config.world, tensors.format()));
+                fp8::package_directory_for(&config.library, config.world, tensors.format(), geometry_family));
             let (mut directory, slicing) = fp8::exact_layout(&directory, &tensors, config.world, config.rank);
             // Exact NVFP4 ingress: the admitted endpoints carry pre-quantized
             // W4A4 rows, so the worker runs the sibling that skips quantization.
@@ -787,6 +792,78 @@ mod tests {
         // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
         config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));
         assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+        Ok(())
+    }
+
+    /// Ling-3.3-flash's own checkpoint (#1393): a rank of four has two widths and two activations, so four packages, picked
+    /// by layer. The process's geometry has no family for them. The class banks of Ling-3.2 are not for it.
+    #[test]
+    fn ling33_official_fp8_layers_pick_their_package_by_activation_and_width() -> anyhow::Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::formats::fp8_experts::Slicing;
+        let sandbox = tempfile::tempdir()?;
+        let snapshot = sandbox.path().join("snapshot");
+        std::fs::create_dir(&snapshot)?;
+        cuteafd_loader::plan::testing::write_ling33_official_snapshot(&snapshot);
+        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        assert!(cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(&catalog).is_none());
+        assert!(!super::requires_programs(&catalog)?);
+
+        let packages = sandbox.path().join("lib/fp8");
+        let mut fixtures = Vec::new();
+        for (family, activation, limit) in [("ling33", 6u32, 0.0f32), ("ling33_post10", 2, 10.0)] {
+            for width in [384u32, 256] {
+                let fixture = Fixture::build_for_tests()?;
+                let library = fixture.load()?;
+                fixture.configure_fp8(&library, &[7 | (1 << 8) | (activation << 16) | (1 << 24), 4096, width, 512, 8, 1280, 4, 7, limit.to_bits(), 8,
+                    1, 16, 64, 128, 256, 1024, 2752, 4096, 1.0f32.to_bits(), 0], &[1024, 1024, 4096, 4096, 4096, 8192, 8192, 16384])?;
+                let directory = packages.join(format!("fp8-{family}/tp4-w{width}"));
+                std::fs::create_dir_all(&directory)?;
+                std::os::unix::fs::symlink(fixture.module_path(), directory.join("libcuteafd_fp8moe.so"))?;
+                fixtures.push((fixture, library));
+            }
+        }
+        let mut config = crate::shared::experts::service::NativeExpertServiceConfig {
+            attention: Default::default(), library: sandbox.path().join("lib/libnative.so"), exl3_aot_dir: None, exl3_schedule: Default::default(),
+            fitq_programs: Default::default(), fp8_package: None, snapshot, exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
+            rank: 0, world: 4, model_admission: None, selected_layers: Some((22..72).collect()), capacity: 4096, device_budget: 1 << 40,
+            max_frame_bytes: 64 << 20, rdma_endpoints: 1, declared_world: crate::shared::spark_topology::world(4)?,
+            native_spark_roles: crate::shared::experts::service::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
+            fitq_slot_class: None, encoder: None, audio_encoder: None, sidecars: None,
+        };
+        let recipe = cuteafd_loader_placement::plan::experts_core::spark_serving_recipe("ling33:fp8 + ling33_post10:fp8", 1280, 4)?;
+        for rank in 0..4 {
+            config.rank = rank;
+            let groups = super::Fp8Group::plan_for_family(&catalog, &config, None)?;
+            assert_eq!(groups.len(), 4, "rank {rank}");
+            let mut held = Vec::new();
+            for group in &groups {
+                assert_eq!(group.slicing, Slicing::Blocks(128));
+                assert_eq!(group.scratch, 16384);
+                for &layer in &group.layers {
+                    let family = if layer < 64 { "ling33" } else { "ling33_post10" };
+                    let width = recipe.widths[recipe.rank_for_layer(rank, layer)];
+                    assert_eq!(group.directory, packages.join(format!("fp8-{family}/tp4-w{width}")), "layer {layer} of rank {rank}");
+                    held.push(layer);
+                }
+            }
+            held.sort_unstable();
+            assert_eq!(held, (22..72).collect::<Vec<_>>());
+        }
+        // One package by hand cannot serve both activations.
+        config.fp8_package = Some(packages.join("fp8-ling33/tp4"));
+        let refused = format!("{:#}", super::Fp8Group::plan_for_family(&catalog, &config, None).err().unwrap());
+        assert!(refused.contains("fp8-ling33;"), "{refused}");
+        // Nor does the clamped layers' package stand in for the other one.
+        config.fp8_package = None;
+        config.selected_layers = Some(vec![64]);
+        // In another place: the loader gives a path it has opened before the library it had then.
+        let wrong = sandbox.path().join("wrong/fp8");
+        std::fs::create_dir_all(&wrong)?;
+        for family in ["ling33", "ling33_post10"] { std::os::unix::fs::symlink(packages.join("fp8-ling33"), wrong.join(format!("fp8-{family}")))?; }
+        config.library = sandbox.path().join("wrong/libnative.so");
+        let refused = format!("{:#}", super::Fp8Group::plan_for_family(&catalog, &config, None).err().unwrap());
+        assert!(refused.contains("expert layer 64") && refused.contains("SiluFp32Once"), "{refused}");
         Ok(())
     }
 
