@@ -310,4 +310,8 @@ impl FamilyModel for Model {
         self.tensor(stem)?;
         Ok(())
     }
+    /// The Sparks are admitted by it from the vendor's checkpoint. A FITQ package has an admission of its own.
+    fn experts(&self, _: &QuantOperand) -> Option<ExpertContract> {
+        (self.catalog.format == Format::Fp8).then(|| Model::experts(self)).flatten()
+    }
 }

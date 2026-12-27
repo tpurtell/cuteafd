@@ -87,7 +87,7 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     })?;
     let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
         arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
-    let experts = experts::adopt_cards(&devices, &view, launch.bank.fitq().unwrap(), checked, arenas)?;
+    let experts = experts::adopt(&devices, &view, &launch.bank, Checked::Fitq(checked), arenas)?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 

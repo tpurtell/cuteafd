@@ -994,6 +994,13 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// As [`Self::with_execution_owners`] with what each rank may allocate at most, where its programs are on the Spark only.
+    pub fn with_execution_owner_bounds(mut self, owners: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>) -> Result<Self> {
+        ensure!(owners.len() == self.assignments.len(), "Spark execution owner count differs from admitted ranks");
+        self.execution_owners = Some(SparkExecutionOwners::UpperBound(owners));
+        Ok(self)
+    }
+
     /// Seal the resolved routed prefill of an EXL3 checkpoint's Spark ranks: always for FITQ, and int8 for any
     /// other codebook (#898). Every other selection keeps the wire bytes it had before the field existed, and
     /// its workers run exact.

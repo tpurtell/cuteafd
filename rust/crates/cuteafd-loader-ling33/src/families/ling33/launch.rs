@@ -133,6 +133,14 @@ impl Bank {
         }
     }
 
+    /// What the experts are stored as.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fitq(_) => "fitq2",
+            Self::Fp8(_) => "fp8",
+        }
+    }
+
     pub fn fitq(&self) -> Option<&RoutedBank> {
         match self {
             Self::Fitq(bank) => Some(bank),

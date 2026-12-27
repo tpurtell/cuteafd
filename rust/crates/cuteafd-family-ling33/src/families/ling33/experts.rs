@@ -2,9 +2,9 @@
 //! programs run; everything here is checked against it before a byte is allocated. Layers 4 to 63 and 64 to 71 differ
 //! in their activation and so in their package: a card loads its layers of both into one arena and runs each layer on
 //! the programs of its own package.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::ExpertPackage;
-use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY}, Ling33Config};
+use cuteafd_loader_ling33::families::ling33::{launch::Bank, routed::{classes_for_layers, RoutedBank, GEOMETRY}, routed_fp8::Fp8Bank, Ling33Config};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
 };
@@ -13,12 +13,54 @@ use cuteafd_transport::worker_selection::ModelAdmission;
 use crate::shared::{
     experts::rtx::{
         exl3::{fitq2::RtxRoutedPreflight, Exl3Tp2, Exl3Tp2Weights},
-        RtxShard,
+        RtxExpertLayer, RtxShard,
     },
     memory::{device::Device, weight_arena::ReadyArena},
     placement::{Fitq2RemoteSparkRankInput, Fitq2SparkPackagesRankInput, SparkAdmission},
     prefill_pipeline::FfnRoute,
 };
+
+pub mod fp8;
+
+/// The checked experts of the cards, in the form the checkpoint has them.
+#[derive(Debug, Clone)]
+pub enum Checked {
+    Fitq(Vec<CardExperts>),
+    Fp8(Option<fp8::Cards>),
+}
+
+/// The loaded experts by card, or none on any.
+pub enum OnCards<'a> {
+    /// They read the FP8 rows that go to the Sparks as well.
+    Fitq(Vec<Exl3Tp2<'a>>),
+    /// They read the step's BF16 rows.
+    Fp8(Vec<Box<dyn RtxExpertLayer + 'a>>),
+}
+
+/// [`check_cards`] and [`fp8::check`], whichever `bank` needs.
+pub fn check(view: &CheckpointView, cfg: &Ling33Config, bank: &Bank, layers: &[usize], devices: &[i32], budgets: &[usize]) -> Result<Checked> {
+    Ok(match bank {
+        Bank::Fitq(bank) => Checked::Fitq(check_cards(view, cfg, bank, layers, devices, budgets)?),
+        Bank::Fp8(bank) => Checked::Fp8(fp8::check(cfg, bank, layers, devices, budgets)?),
+    })
+}
+
+/// Load what was checked through the mount.
+pub fn mount<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, checked: Checked) -> Result<OnCards<'a>> {
+    Ok(match (bank, checked) {
+        (Bank::Fitq(bank), Checked::Fitq(cards)) => OnCards::Fitq(mount_cards(devices, view, bank, cards)?.into_iter().flatten().collect()),
+        (Bank::Fp8(bank), Checked::Fp8(cards)) => OnCards::Fp8(fp8::mount(devices, bank, cards)?),
+        _ => bail!("Ling-3.3's experts were checked for another checkpoint"),
+    })
+}
+
+/// As [`mount`] for weights that were pushed: `arenas[rank]` is the committed expert arena of card `rank`.
+pub fn adopt<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, checked: Checked, arenas: Vec<ReadyArena<'a>>) -> Result<OnCards<'a>> {
+    match (bank, checked) {
+        (Bank::Fitq(bank), Checked::Fitq(cards)) => Ok(OnCards::Fitq(adopt_cards(devices, view, bank, cards, arenas)?.into_iter().flatten().collect())),
+        _ => bail!("Ling-3.3 pushes only the experts of a FITQ package so far (#1393)"),
+    }
+}
 
 /// The checked experts of one card.
 #[derive(Debug, Clone)]

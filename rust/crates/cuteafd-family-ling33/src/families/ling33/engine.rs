@@ -42,6 +42,8 @@ pub struct ExpertCall {
     pub layer: usize,
     pub rows: usize,
     pub input: Buffer,
+    /// The same rows in BF16, as they come out of the norm.
+    pub bf16: Buffer,
     pub route_ids: Buffer,
     pub route_weights: Buffer,
     /// The router's rows, which nobody needs any more.
@@ -675,7 +677,7 @@ impl<'a> Engine<'a> {
     fn call(&self, gpu: &Gpu<'a>, frame: &Frame, layer: usize) -> Result<ExpertCall> {
         let n = gpu.rank.gpu;
         let buffer = |buf| self.buffer(n, frame.wave, buf);
-        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?,
+        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?, bf16: buffer(Buf::Input)?,
             route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?, scratch: buffer(Buf::RouterLogits)?,
             shared: buffer(Buf::Shared)?, out: buffer(if self.gpus.len() == 2 { Buf::Half } else { Buf::Delta })? })
     }

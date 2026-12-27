@@ -2,13 +2,14 @@
 //! drafter's copies and the LM head.
 use super::{
     engine::{Engine, ExpertCall, StepHost},
+    experts::OnCards,
     layers::Buf,
     owners::Owner,
     weights::Loaded,
 };
 use crate::shared::{
     dense_trellis::CoreHead,
-    experts::{rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, pair::Pair, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
+    experts::{rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::Exl3Lane, pair::{Pair, Whole}, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
         staging::RouteStaging},
     memory::{device::{copy_device_ordered, Stream}, Tag},
     peer_split::RankDevice,
@@ -99,10 +100,12 @@ pub trait Taps {
     fn tap(&self, boundary: usize, hidden: Buffer, normed: Option<Buffer>, rows: Rows) -> Result<()>;
 }
 
-/// The experts on one GPU, or a half of each on two. The layers of both activations are in them; the experts pick the
-/// programs by layer.
+/// The experts on one GPU, or a half of each on two. Those of a FITQ package may have layers of both activations, and pick
+/// the programs by layer.
 enum Cards<'a> {
     One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
+    /// From the FP8 checkpoint. The experts drain the stream when they go, so they go first.
+    OneFp8 { experts: Whole<'a>, _stream: Rc<Stream<'a>> },
     Two(Pair<'a>),
     /// Experts that compute nothing: the engine on the CPU fixture runs without a package of them.
     #[cfg(test)]
@@ -131,30 +134,12 @@ pub struct Host<'a> {
 }
 
 impl<'a> Host<'a> {
-    /// `experts`: by GPU what [`super::experts::mount_cards`] gives; none if the Sparks hold every layer.
-    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Vec<Option<Exl3Tp2<'a>>>,
+    /// `experts`: by GPU what [`super::experts::mount`] gives; none if the Sparks hold every layer.
+    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: OnCards<'a>,
         spark: Option<SparkLink<'a>>) -> Result<Self> {
-        let lead = engine.lead();
-        let stream: &Rc<Stream<'a>> = &lead.stream;
-        let experts = experts.into_iter().flatten().collect::<Vec<_>>();
-        ensure!(experts.is_empty() || experts.len() == engine.gpus.len(), "Ling-3.3's experts are on {} of {} GPUs", experts.len(), engine.gpus.len());
-        let onboard = experts.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
+        let (cards, onboard) = Cards::of(engine, experts)?;
         let missing = engine.list.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.layer));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of Ling-3.3's layer {}", layer.layer); }
-        let mut gpus = experts.into_iter();
-        let cards = match (gpus.next(), gpus.next()) {
-            (None, _) => None,
-            (Some(whole), None) => Some(Cards::One { experts: Exl3Lane::new(whole, stream),
-                combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }),
-            (Some(first), Some(second)) => {
-                let rows = engine.prefill_rows.max(engine.layout.decode_rows);
-                let pair = stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
-                    [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?;
-                // Once for the programs of each activation the halves hold.
-                prime(engine, &pair)?;
-                Some(Cards::Two(pair))
-            }
-        };
         let head = Self::head(programs, engine, card, logit_rows)?;
         Ok(Self { experts: cards, onboard, spark, head, taps: None, usage: None, requests: 0, #[cfg(test)] recorded: None })
     }
@@ -178,6 +163,13 @@ impl<'a> Host<'a> {
             recorded: (!on_sparks.is_empty()).then(Recorded::default) })
     }
 
+    /// The same host with `experts` on the GPUs.
+    #[cfg(test)]
+    pub(super) fn put_experts(&mut self, engine: &Engine<'a>, experts: OnCards<'a>) -> Result<()> {
+        (self.experts, self.onboard) = Cards::of(engine, experts)?;
+        Ok(())
+    }
+
     /// Everything allocated for the LM head and the counters of the routes. The experts on the cards report through
     /// [`Self::card_receipts`], and the Sparks' link checks its own owners when it is made.
     pub fn owners(&self) -> Vec<Owner> {
@@ -194,6 +186,7 @@ impl<'a> Host<'a> {
         match &self.experts {
             None => Ok(()),
             Some(Cards::One { experts, .. }) => experts.allocation_receipts(inventory, "rank.0"),
+            Some(Cards::OneFp8 { experts, .. }) => experts.allocation_receipts(inventory, "rank.0"),
             Some(Cards::Two(pair)) => pair.allocation_receipts(inventory, "pair"),
             #[cfg(test)]
             Some(Cards::Nothing) => Ok(()),
@@ -227,8 +220,64 @@ impl<'a> Host<'a> {
     }
 }
 
-/// Runs both halves once on rows of zeros, so that no program is loaded while one GPU waits for the other.
-fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
+impl<'a> Cards<'a> {
+    /// What the GPUs run of `experts`, and its layers.
+    fn of(engine: &Engine<'a>, experts: OnCards<'a>) -> Result<(Option<Self>, BTreeSet<usize>)> {
+        let lead = engine.lead();
+        let stream: &Rc<Stream<'a>> = &lead.stream;
+        let (count, onboard) = match &experts {
+            OnCards::Fitq(gpus) => (gpus.len(), gpus.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>()),
+            OnCards::Fp8(gpus) => (gpus.len(), gpus.iter().flat_map(|experts| experts.layers().iter().copied()).collect()),
+        };
+        ensure!(count == 0 || count == engine.gpus.len(), "Ling-3.3's experts are on {count} of {} GPUs", engine.gpus.len());
+        let rows = engine.prefill_rows.max(engine.layout.decode_rows);
+        let two = |halves: [Box<dyn RtxExpertLayer + 'a>; 2]| -> Result<_> {
+            let cards = Self::Two(stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
+                halves, &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?);
+            // Once for the programs of each activation the halves hold.
+            prime(engine, &cards)?;
+            Ok(cards)
+        };
+        let cards = match experts {
+            OnCards::Fitq(gpus) => match <[_; 2]>::try_from(gpus) {
+                Ok(halves) => Some(two(halves.map(|half| Box::new(half) as _))?),
+                Err(mut whole) => whole.pop().map(|whole| Ok::<_, anyhow::Error>(Self::One { experts: Exl3Lane::new(whole, stream),
+                    combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? })).transpose()?,
+            },
+            OnCards::Fp8(gpus) => match <[_; 2]>::try_from(gpus) {
+                Ok(halves) => Some(two(halves)?),
+                Err(mut whole) => whole.pop().map(|whole| {
+                    let experts = stream.device.run(|| Whole::new(stream.device.library, stream.device.id, whole, engine.cfg.hidden, rows))?;
+                    let cards = Self::OneFp8 { experts, _stream: stream.clone() };
+                    prime(engine, &cards)?;
+                    Ok::<_, anyhow::Error>(cards)
+                }).transpose()?,
+            },
+        };
+        Ok((cards, onboard))
+    }
+}
+
+impl Cards<'_> {
+    /// The rows that the experts read: those for the Sparks in FP8, or those of the norm in BF16.
+    fn rows(&self) -> Buf {
+        let fp8 = match self {
+            Self::One { .. } => true,
+            Self::OneFp8 { experts, .. } => experts.uses_fp8_input(),
+            Self::Two(pair) => pair.uses_fp8_input(),
+            #[cfg(test)]
+            Self::Nothing => true,
+        };
+        if fp8 { Buf::Wire } else { Buf::Input }
+    }
+
+    fn input(&self, wire: Buffer, bf16: Buffer) -> ExpertInput {
+        if self.rows() == Buf::Wire { ExpertInput::Fp8K32(wire.ptr) } else { ExpertInput::Bf16(bf16.ptr) }
+    }
+}
+
+/// Runs the experts once on rows of zeros, so that no program is loaded while one GPU waits for the other.
+fn prime(engine: &Engine<'_>, cards: &Cards<'_>) -> Result<()> {
     let rows = engine.prefill_rows.max(engine.layout.decode_rows);
     // The arena with room for them.
     let wave = usize::from(engine.prefill_rows >= rows);
@@ -236,15 +285,20 @@ fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
         let buffer = |buf| engine.buffer(n, wave, buf);
         let (library, stream) = (gpu.stream.device.library, gpu.stream.raw);
         gpu.stream.device.run(|| {
-            for buf in [Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::Shared] {
+            for buf in [cards.rows(), Buf::RouteIds, Buf::RouteWeights, Buf::Shared] {
                 let buffer = buffer(buf)?;
                 // SAFETY: a live buffer, ordered on the stream that uses it.
                 unsafe { library.cuda_zero_bytes_async(buffer, buffer.bytes, stream)?; }
             }
+            let (input, shared) = (cards.input(buffer(Buf::Wire)?, buffer(Buf::Input)?), buffer(Buf::Shared)?);
+            let routes = Routes { ids: buffer(Buf::RouteIds)?.ptr, weights: buffer(Buf::RouteWeights)?.ptr };
             // SAFETY: the rows are there, and no GPU waits for another one yet.
             unsafe {
-                pair.prime(n, ExpertInput::Fp8K32(buffer(Buf::Wire)?.ptr), Routes { ids: buffer(Buf::RouteIds)?.ptr, weights: buffer(Buf::RouteWeights)?.ptr },
-                    rows, SharedHalf::Bf16(buffer(Buf::Shared)?.ptr.cast()), buffer(Buf::Half)?.ptr)
+                match cards {
+                    Cards::OneFp8 { experts, .. } => experts.prime_whole(input, routes, rows, shared, buffer(Buf::Delta)?, stream, library),
+                    Cards::Two(pair) => pair.prime(n, input, routes, rows, SharedHalf::Bf16(shared.ptr.cast()), buffer(Buf::Half)?.ptr),
+                    _ => Ok(()),
+                }
             }
         })?;
     }
@@ -335,16 +389,19 @@ impl StepHost for Call<'_, '_> {
         let (rows, hidden) = (call.rows, self.engine.cfg.hidden);
         if self.host.on_card(call.layer) {
             if call.gpu == 0 { self.count(&call, stream)?; }
-            let (input, routes) = (ExpertInput::Fp8K32(call.input.ptr), Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr });
+            let routes = Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr };
             let (phase, decode) = (self.job.phase(), self.job.decode);
             // SAFETY: the rows and routes were written on this stream, and nothing else uses the experts' output. The
             // sum is rounded to BF16 once, as the Sparks' replies are. On an error the backend stops both GPUs.
             return unsafe {
-                match self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")? {
+                let cards = self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
+                let input = cards.input(call.input, call.bf16);
+                match cards {
                     Cards::One { experts, combine } => {
                         experts.enqueue_phase(phase, call.layer, rows, input, routes, stream, &mut || ())?;
                         combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
                     }
+                    Cards::OneFp8 { experts, .. } => experts.enqueue_phase(phase, call.layer, rows, input, routes, call.shared, call.out, stream, &mut || ()),
                     Cards::Two(pair) => {
                         let shared = SharedHalf::Bf16(call.shared.ptr.cast());
                         if decode {

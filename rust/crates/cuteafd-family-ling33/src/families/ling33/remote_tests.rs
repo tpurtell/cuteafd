@@ -112,7 +112,7 @@ fn the_host_keeps_one_call_per_step_and_the_second_gpu_copies_its_part() -> Resu
         let engine = &rig.backend.engine;
         let call = |gpu: usize, layer: usize, rows: usize| -> Result<ExpertCall> {
             let buffer = |buf| engine.buffer(gpu, 0, buf);
-            Ok(ExpertCall { gpu, wave: 0, layer, rows, input: buffer(Buf::Wire)?, route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?,
+            Ok(ExpertCall { gpu, wave: 0, layer, rows, input: buffer(Buf::Wire)?, bf16: buffer(Buf::Input)?, route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?,
                 scratch: buffer(Buf::RouterLogits)?, shared: buffer(Buf::Shared)?, out: buffer(Buf::Half)? })
         };
         let streams = [0, 1].map(|gpu| engine.gpus[gpu].stream.raw);

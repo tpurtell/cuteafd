@@ -145,7 +145,11 @@ pub(crate) fn official() -> Package { official_of(config()) }
 pub(crate) fn official_of(cfg: Ling33Config) -> Package {
     let dir = tempfile::tempdir().unwrap();
     let mut json = official_config();
-    json["text_config"]["num_hidden_layers"] = cfg.layers.into();
+    let text = &mut json["text_config"];
+    for (name, value) in [("num_hidden_layers", cfg.layers), ("first_k_dense_replace", cfg.first_dense), ("hidden_size", cfg.hidden),
+        ("num_experts", cfg.experts), ("moe_intermediate_size", cfg.moe_intermediate)] { text[name] = value.into(); }
+    text["expert_swiglu_limit_list"] = json!(cfg.routed_limits);
+    text["share_expert_swiglu_limit_list"] = json!(cfg.shared_limits);
     let tensors = official_tensors(&cfg);
     write_snapshot(dir.path(), &json, &tensors, None);
     let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();

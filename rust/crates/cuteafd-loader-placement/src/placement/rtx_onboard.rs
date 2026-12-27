@@ -75,6 +75,19 @@ fn fp8_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::pat
     fp8_workspace_requests(catalog.fp8().context("fp8moe expert catalog missing")?, manifest, rows, tp, family)
 }
 
+/// The installed RTX package of `fp8`'s format for `family`: beside the program manifest (a WIP slot's share), else in
+/// the image lib. Its layouts are `tp1` and `tp2`.
+pub fn fp8_package(fp8: &crate::formats::fp8_experts::Fp8ExpertTensors, manifest: Option<&std::path::Path>, family: &str)
+    -> Result<std::path::PathBuf> {
+    let name = fp8.format().package_name(family);
+    let parent = manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)).parent()
+        .context("program manifest directory")?;
+    [parent.to_path_buf(), inventory::image_lib(manifest)].into_iter()
+        .map(|lib| lib.join("fp8").join(&name))
+        .find(|package| package.join("manifest.json").is_file())
+        .with_context(|| format!("missing {name} package"))
+}
+
 /// One homogeneous native catalog view, including mixed-format checkpoints.
 /// Returns the same requests as `expert_workspace_requests`, without reopening
 /// the checkpoint or replacing its selected view.
@@ -83,19 +96,14 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX workspace geometry");
     let shape = fp8.shape();
     let name = fp8.format().package_name(family);
-    // Beside the program manifest (a WIP slot's share), else the image lib.
-    let parent = manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)).parent()
-        .context("program manifest directory")?;
-    let lib = [parent.to_path_buf(), inventory::image_lib(manifest)].into_iter()
-        .find(|lib| lib.join("fp8").join(&name).join("manifest.json").is_file())
-        .with_context(|| format!("missing {name} package"))?;
+    let package = fp8_package(fp8, manifest, family)?;
     if fp8.format() == crate::formats::fp8_experts::ExpertFormat::Nvfp4 {
-        ensure!(lib.join("fp8").join(&name).join(format!("tp{tp}")).is_dir(), "missing {name}/tp{tp} package");
+        ensure!(package.join(format!("tp{tp}")).is_dir(), "missing {name}/tp{tp} package");
     }
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(lib.join("fp8").join(&name).join("manifest.json"))?)?;
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("manifest.json"))?)?;
     let scratch = inventory::fp8moe_scratch_bytes(&value, &format!("tp{tp}"), rows)?
         .with_context(|| format!("missing {name} tp{tp} scratch for {rows} rows"))?;
-    let bf16 = lib.join("fp8").join(format!("{name}-bf16"));
+    let bf16 = package.with_file_name(format!("{name}-bf16"));
     let sibling = if bf16.join(format!("tp{tp}")).is_dir() {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(bf16.join("manifest.json"))?)?;
         inventory::fp8moe_scratch_bytes(&manifest, &format!("tp{tp}"), rows)?

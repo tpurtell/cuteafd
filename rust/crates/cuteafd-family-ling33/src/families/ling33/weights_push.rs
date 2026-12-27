@@ -53,7 +53,7 @@ fn select(card: &Card) -> Result<BTreeMap<String, Selection>> {
 
 /// Who receives beside the cards.
 pub enum Peers<'p> {
-    Sparks { admission: SparkAdmission, peers: &'p [SocketAddr], tile_order: ExpertTileOrder },
+    Sparks { admission: SparkAdmission, peers: &'p [SocketAddr] },
     /// The cards hold every expert.
     None,
 }
@@ -68,6 +68,8 @@ pub struct Group<'p, const N: usize> {
     pub cards: [Card<'p>; N],
     /// The shape of every tensor.
     expected: BTreeMap<String, Vec<usize>>,
+    /// Of a FITQ package's experts.
+    tile_order: Option<ExpertTileOrder>,
 }
 
 type Selector<'c> = dyn Fn(&CheckpointView, usize, &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> + 'c;
@@ -75,10 +77,11 @@ type Selector<'c> = dyn Fn(&CheckpointView, usize, &[DenseProjectionStaging]) ->
 impl<'p, const N: usize> Group<'p, N> {
     pub fn of(launch: &'p Launch) -> Result<Self> {
         ensure!(launch.shape.gpus == N && launch.dense.cards.len() == N, "Ling-3.3 push group: {N} cards for a launch on {}", launch.shape.gpus);
-        Ok(Self::new(std::array::from_fn(|gpu| Card::of(launch, gpu)), launch.catalog.dense_shapes()))
+        Ok(Self { tile_order: launch.bank.fitq().map(|bank| bank.tile_order),
+            ..Self::new(std::array::from_fn(|gpu| Card::of(launch, gpu)), launch.catalog.dense_shapes()) })
     }
 
-    pub(super) fn new(cards: [Card<'p>; N], expected: BTreeMap<String, Vec<usize>>) -> Self { Self { cards, expected } }
+    pub(super) fn new(cards: [Card<'p>; N], expected: BTreeMap<String, Vec<usize>>) -> Self { Self { cards, expected, tile_order: None } }
 
     pub(super) fn selection(&self, view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> {
         let card = &self.cards[rank];
@@ -107,8 +110,8 @@ impl<'p, const N: usize> Group<'p, N> {
         let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| self.selection(view, rank, staging);
         let contract = self.contract(&selection);
         let owners = match peers {
-            Peers::Sparks { admission, peers, tile_order } =>
-                admission.load_fitq2_core_routed(peers, devices, self.layouts(), Some(contract), None, admitted, sets, tile_order)?,
+            Peers::Sparks { admission, peers } => admission.load_fitq2_core_routed(peers, devices, self.layouts(), Some(contract), None, admitted, sets,
+                self.tile_order.context("Ling-3.3 pushes FITQ experts of another package")?)?,
             Peers::None => load_fitq2_alone(self.cards[0].view, devices, self.layouts(), contract, admitted, sets)?,
         };
         ensure!(owners.len() == N, "Ling-3.3 push group: {} of {N} cards", owners.len());

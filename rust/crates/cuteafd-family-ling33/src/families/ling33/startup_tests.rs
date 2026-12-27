@@ -28,8 +28,15 @@ impl Fixture {
 
     /// On one card or two.
     pub(super) fn on(cards: usize, expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> {
+        Self::of(cards, flags, |dir| testing::write_planner_inputs(dir, testing::dense_code_4bpw, expert_code))
+    }
+
+    /// The vendor's checkpoint, in FP8.
+    pub(super) fn official(cards: usize, flags: &[&str]) -> Result<Self> { Self::of(cards, flags, testing::write_official_planner_inputs) }
+
+    fn of(cards: usize, flags: &[&str], write: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
+        let programs = write(dir.path());
         let (snapshot, programs) = (dir.path().display().to_string(), programs.display().to_string());
         let line = ["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs,
             "--max-context-tokens", "131072", "--max-sequences", "4", "--media-cache-bytes", "0"];

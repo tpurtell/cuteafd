@@ -364,3 +364,65 @@ fn the_stand_in_refuses_a_push_when_its_list_of_exchanges_is_full() -> Result<()
         Ok(())
     })
 }
+
+/// The experts of the vendor's checkpoint on the cards, mounted and launched by their own owners: they read the rows of the
+/// call's own unit in BF16 as the norm left them, never the FP8 rows of the Sparks, and add their sum to the shared expert's.
+/// Priming runs every size of launch once.
+#[test]
+fn fp8_experts_run_on_the_rows_of_the_norm() -> Result<()> {
+    use crate::families::ling33::experts::{fp8, OnCards};
+    use cuteafd_loader_ling33::families::ling33::{routed::ActivationClass, routed_fp8::Fp8Bank};
+    if let Err(set) = cuteafd_core::set_expert_geometry(cuteafd_loader_ling33::families::ling33::routed::GEOMETRY) {
+        ensure!(set == cuteafd_loader_ling33::families::ling33::routed::GEOMETRY, "geometry {set:?}");
+    }
+    for gpus in [1, 2] {
+        let package = official_of(small(gpus));
+        let build = tempfile::tempdir()?;
+        let modules = fp8::tests::install(build.path(), &package.cfg, gpus)?;
+        let bank = Fp8Bank::open(&package.view, package.official.as_ref().context("official")?, &build.path().join("PROGRAMS.json"), gpus, 0, UNIT)?;
+        on_official_cards(Setup { gpus, waves: 2, ..TWO }, |mut rig| {
+            let (_, library) = rig.fixture();
+            let devices = (0..gpus).map(|id| Device { library, id: id as i32 }).collect::<Vec<_>>();
+            let ids = devices.iter().map(|device| device.id).collect::<Vec<_>>();
+            let layers = package.cfg.routed_layers();
+            let checked = fp8::check(&package.cfg, &bank, &layers, &ids, &vec![4 << 30; gpus])?;
+            let owners = fp8::mount(&devices, &bank, checked)?;
+            assert_eq!(owners.len(), gpus);
+            assert!(owners.iter().all(|owner| !owner.uses_fp8_input() && owner.layers() == layers));
+            let module = modules.iter().find(|module| module.class == ActivationClass::Unclamped).context("no module")?;
+            rig.backend.host().put_experts(&rig.backend.engine, OnCards::Fp8(owners))?;
+            assert_eq!(module.fixture.last_fp8_launch(&module.library)?, (2752, UNIT as i32), "{gpus} GPUs, priming");
+
+            // What they hold has the names and sizes of the plan, which a start compares: one arena, a scratch and an output.
+            let held = crate::families::ling33::owners::experts(&ids, layers.len(), |inventory| rig.backend.host().card_receipts(inventory))?;
+            let workspace = bank.card_workspace(&[ActivationClass::Unclamped])?;
+            for gpu in 0..gpus {
+                let mut found = held.iter().filter(|owner| owner.card == Some(gpu as i32) && !owner.id.contains(".routes."))
+                    .map(|owner| (owner.id.clone(), owner.bytes)).collect::<Vec<_>>();
+                found.sort();
+                let regions = layers.iter().map(|&layer| bank.regions(layer, gpus, gpu)).collect::<Result<Vec<_>>>()?;
+                let arena = Fp8Bank::arena(gpu as i32, &regions)?;
+                let mut planned = vec![(arena.id().to_owned(), arena.bytes() as u64), (format!("ling33.experts.{gpu}.scratch.{}", layers.len()), workspace[0]),
+                    (format!("ling33.experts.{gpu}.output.{}", layers.len()), workspace[1])];
+                planned.sort();
+                assert_eq!(found, planned, "GPU {gpu} of {gpus}");
+            }
+
+            let mut request = rig.request(0, 700)?;
+            for (decode, rows) in [(false, 100usize), (true, 1)] {
+                if decode { rig.step(&mut request, &[7], false)?; } else { rig.prefill(&mut request, &text(rows))?; }
+                rig.backend.engine.drain()?;
+                // The last launch of the step: the last layer's, on the last GPU.
+                let pointers = module.fixture.last_fp8_launch_pointers(&module.library)?;
+                let (gpu, wave) = (gpus - 1, usize::from(!decode));
+                for (n, buf) in [(0, Buf::Input), (1, Buf::RouteIds), (2, Buf::RouteWeights)] {
+                    assert_eq!(pointers[n], rig.address_on(gpu, wave, buf)?, "{gpus} GPUs, decode {decode}: {buf:?}");
+                }
+                assert_ne!(pointers[0], rig.address_on(gpu, wave, Buf::Wire)?);
+                assert_eq!(module.fixture.last_fp8_launch(&module.library)?, (if decode { 1 } else { 128 }, rows as i32), "{gpus} GPUs, decode {decode}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

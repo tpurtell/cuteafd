@@ -21,7 +21,7 @@ use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_plan::plan::fitq2::code_name;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const LAYERS: &str = "model.layers.";
 pub const EMBEDDING: &str = "model.word_embeddings.weight";
@@ -175,6 +175,12 @@ pub enum Format {
     Fitq2,
     /// The vendor's checkpoint in FP8.
     Fp8,
+}
+
+impl Format {
+    pub fn of(view: &CheckpointView) -> Self {
+        if view.fitq2().is_some() { Self::Fitq2 } else { Self::Fp8 }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -700,36 +706,37 @@ impl Catalog {
         let cfg = Ling33Config::from_hf(&view.config()?)?;
         match view.fitq2() {
             Some(manifest) => Self::from_manifest(cfg, manifest),
-            None => Self::from_headers(cfg, &Checkpoint::open_view(view)?),
+            None => Self::from_headers(cfg, &Checkpoint::open_view(view)?, false),
         }
     }
 
-    /// [`Self::open`] for a checkpoint whose headers are read already.
+    /// [`Self::open`] for a checkpoint whose headers are read already. If they were read for one role, it has no [`Self::part`]
+    /// of the tensors that the index lists and the role left out.
     pub fn of(checkpoint: &Checkpoint) -> Result<Self> {
         let cfg = Ling33Config::from_hf(&checkpoint.config)?;
         match checkpoint.view.as_ref().and_then(CheckpointView::fitq2) {
             Some(manifest) => Self::from_manifest(cfg, manifest),
-            None => Self::from_headers(cfg, checkpoint),
+            None => Self::from_headers(cfg, checkpoint, true),
         }
     }
 
     /// The vendor's checkpoint of a smaller model, which its configuration would refuse.
     #[cfg(any(test, feature = "test-support"))]
     pub fn small(cfg: Ling33Config, view: &CheckpointView) -> Result<Self> {
-        Self::from_headers(cfg, &Checkpoint::open_view(view)?)
+        Self::from_headers(cfg, &Checkpoint::open_view(view)?, false)
     }
 
     /// The vendor's checkpoint. Its headers have to hold exactly the tensors of [`official`], with one scale per block.
-    fn from_headers(cfg: Ling33Config, checkpoint: &Checkpoint) -> Result<Self> {
-        let (mut tensors, mut parts) = (BTreeMap::new(), BTreeMap::new());
+    /// `partial`: a tensor that only the index has is taken as expected.
+    fn from_headers(cfg: Ling33Config, checkpoint: &Checkpoint, partial: bool) -> Result<Self> {
+        let (mut tensors, mut parts, mut unread) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let mut take = |name: &str, dtype: DType, shape: &[usize]| -> Result<()> {
-            let at = checkpoint
-                .tensors
-                .binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name))
-                .map_err(|_| match checkpoint.unavailable_tensor(name) {
-                    Some(why) => anyhow::anyhow!("{why}"),
-                    None => anyhow::anyhow!("the checkpoint lacks {name}"),
-                })?;
+            let Ok(at) = checkpoint.tensors.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name)) else {
+                if let Some(why) = checkpoint.unavailable_tensor(name) { bail!("{why}"); }
+                ensure!(partial && checkpoint.weight_map.contains_key(name), "the checkpoint lacks {name}");
+                unread.insert(name.to_owned());
+                return Ok(());
+            };
             let tensor = &checkpoint.tensors[at];
             ensure!(tensor.meta.dtype == dtype, "{name}: expected {dtype:?}, found {:?}", tensor.meta.dtype);
             ensure!(tensor.meta.shape == shape, "{name}: expected {shape:?}, found {:?}", tensor.meta.shape);
@@ -760,7 +767,7 @@ impl Catalog {
             };
             tensors.insert(name, Tensor { role, shape, stored });
         }
-        if let Some(name) = checkpoint.tensor_names().find(|name| !parts.contains_key(*name)) {
+        if let Some(name) = checkpoint.tensor_names().find(|name| !parts.contains_key(*name) && !unread.contains(*name)) {
             bail!("{name} is not a tensor of Ling-3.3-flash");
         }
         Ok(Self { cfg, format: Format::Fp8, tensors, parts })

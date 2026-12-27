@@ -13,7 +13,7 @@ use cuteafd_core::{
 };
 use cuteafd_loader_placement::{
     formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Slicing},
-    placement::rtx_onboard::fp8_workspace_requests,
+    placement::rtx_onboard::{fp8_package, fp8_workspace_requests},
     plan::{
         checkpoint::{Checkpoint, CheckpointView},
         experts_core::{spark_recipe, SparkRecipe},
@@ -158,6 +158,11 @@ impl Fp8Bank {
         let (scratch, output, _) =
             fp8moe_tp2_workspace(widest.try_into()?, self.tensors.shape().hidden, self.rows)?;
         Ok([scratch as u64, output as u64])
+    }
+
+    /// The cards' programs for the layers of `class`, which the workspace above was read from.
+    pub fn card_package(&self, class: ActivationClass) -> Result<PathBuf> {
+        Ok(fp8_package(&self.tensors, Some(&self.programs), class.fp8_family())?.join(format!("tp{}", self.cards)))
     }
 
     /// Weights and scales of `layer` on rank `rank` of `world`, as every loader lays them out.
