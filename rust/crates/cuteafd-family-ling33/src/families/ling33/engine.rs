@@ -35,25 +35,7 @@ use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::SM1
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
 use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc, time::Instant};
 
-/// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
-#[derive(Debug, Clone, Copy)]
-pub struct ExpertCall {
-    /// The GPU it is on. Two GPUs both make every call, with the same rows and routes.
-    pub gpu: usize,
-    /// The arena of the step or unit, 0 for decode.
-    pub wave: usize,
-    pub layer: usize,
-    pub rows: usize,
-    pub input: Buffer,
-    pub route_ids: Buffer,
-    pub route_weights: Buffer,
-    /// The router's rows, which nobody needs any more.
-    pub scratch: Buffer,
-    /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
-    pub shared: Buffer,
-    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
-    pub out: Buffer,
-}
+pub use crate::shared::experts::host::Fp8Call as ExpertCall;
 
 /// The parts of a step outside the launch list. All work is ordered on `stream`, that of the GPU.
 pub trait StepHost {
