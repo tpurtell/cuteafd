@@ -74,7 +74,7 @@ fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()>
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
         ),
-        "ling33" if source.qwen4_catalog.is_none() => {}
+        "glm5_flash" | "ling33" if source.qwen4_catalog.is_none() => {}
         family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
     }
     Ok(())
@@ -256,103 +256,213 @@ pub(super) fn load<'d>(
     Ok((backend::Weights::Exl3(Rc::new(weights)), remaining))
 }
 
+/// A real package on SparkNest, named by an environment variable.
+#[cfg(test)]
+struct RealPackage {
+    root: std::path::PathBuf,
+    view: CheckpointView,
+    source: Fitq2SparkSource,
+    tile_order: ExpertTileOrder,
+}
+
+#[cfg(test)]
+impl RealPackage {
+    fn open(variable: &str, family: &str, tile_order: ExpertTileOrder) -> Result<Self> {
+        let snapshot = std::path::PathBuf::from(std::env::var_os(variable).context("missing snapshot")?);
+        let (root, _) = namespace(&snapshot)?;
+        let view = CheckpointView::select(&snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let source = Fitq2SparkSource::open(&view, family)?;
+        Ok(Self { root, view, source, tile_order })
+    }
+
+    fn qwen4() -> Result<Self> {
+        Self::open("FITQ_QWEN4_SNAPSHOT", "qwen4_moe", ExpertTileOrder::N64Major)
+    }
+
+    fn config(&self, world: usize, rank: usize, layers: &[usize], programs: RoutedPrograms)
+        -> Result<NativeExpertServiceConfig> {
+        let mut cfg = super::fitq2_service_tests::test_service_config(
+            self.view.snapshot().to_owned(), Default::default(), None, world, rank)?;
+        cfg.selected_layers = Some(layers.to_vec());
+        cfg.fitq_programs = Some(programs);
+        // One Spark can't hold all layers of a large package, but its byte ranges are planned all the same.
+        cfg.device_budget = usize::MAX >> 1;
+        Ok(cfg)
+    }
+
+    fn group<'a>(&'a self, layers: &'a [usize], assignments: &'a [SparkAssignment], programs: RoutedPrograms)
+        -> Fitq2SparkGroup<'a> {
+        Fitq2SparkGroup { view: &self.view, family: self.source.family, layers, assignments, programs,
+            tile_order: self.tile_order }
+    }
+
+    /// Land what rank `rank` of `world` receives and compare every view with the mounted loader's.
+    fn check_delivery(&self, world: usize, rank: usize, selected: &[usize], programs: RoutedPrograms) -> Result<()> {
+        use crate::shared::{
+            fitq2_staging::{HostArenaSink, stage_routed_layer},
+            memory::{device::Device, weight_arena::LoadingArena},
+        };
+        let snapshot = self.view.snapshot();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let cfg = self.config(world, rank, selected, programs)?;
+        let (staged, plans) = self.source.plan_rank_staging(&cfg, self.tile_order)?;
+        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let Delivery { routed, layout, expected } = plan(&cfg, &self.source, &layers, &plans, &self.root, 0)?;
+        let bytes = layout.bytes();
+        let mut arenas = vec![0; world];
+        arenas[rank] = layout.logical_bytes() as u64;
+        let mut builder = Builder::new(&self.root, arenas);
+        routed.append(&mut builder, snapshot)?;
+        let checked = builder.finish()?;
+        let image = cuteafd_loader_placement::push_load::builder::test_helpers::land(&checked, &self.root).swap_remove(rank);
+        let mut owner = LoadingArena::new(device, layout, expected, tag())?;
+        device.run(|| library.copy_h2d(owner.destination(0, bytes)?, &image[..bytes]))?;
+        for entry in checked.plan.entries.iter().rev() {
+            assert_eq!(entry.rank as usize, rank);
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            for (_, dst) in pattern.runs() {
+                let at = entry.dst_base + dst;
+                if at < bytes as u64 {
+                    owner.copied(at, pattern.run as u64)?;
+                } else {
+                    owner.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                }
+            }
+        }
+        drop(image);
+        eprintln!("Spark rank {rank}/{world} layers {selected:?} resident={bytes} tail={} pinned={}",
+            routed.tail_bytes(), routed.pinned_bytes());
+        let weights = initialize(owner.done()?, routed, &layers, plans.residencies)?;
+        assert_eq!(weights.len(), layers.len());
+        assert_eq!(weights.iter().map(Exl3Weights::resident_bytes).sum::<usize>(), bytes);
+        for (weight, p) in weights.iter().zip(layers) {
+            assert_eq!(weight.fitq2_tile_order(), Some(p.tile_order));
+            let mut oracle = HostArenaSink::new(p.arena_layout("mounted")?);
+            stage_routed_layer(snapshot, p, &mut oracle)?;
+            oracle.verify_complete()?;
+            for (name, len) in &p.arena_regions {
+                let mut actual = vec![0u8; *len];
+                library.copy_d2h_quiescent(&mut actual, weight.buffer(name)?)?;
+                ensure!(actual == oracle.view_bytes(name)?, "{name} differs from mount");
+            }
+        }
+        Ok(())
+    }
+
+    /// The server's group holds exactly what each Spark plans for itself, and that is what the mounted loader reads:
+    /// every pushed range lies within its reads, and the pushed bytes are the ones the views need.
+    fn check_group(&self, world: usize, selected: &[usize], programs: RoutedPrograms)
+        -> Result<(Vec<Offer>, Vec<SparkAssignment>)> {
+        use cuteafd_loader_placement::formats::fitq2_jobs::{routed_units, staging_jobs};
+        let snapshot = self.view.snapshot();
+        let mut offers = Vec::new();
+        let mut assignments = Vec::new();
+        let mut workers = Vec::new();
+        for rank in 0..world {
+            let cfg = self.config(world, rank, selected, programs)?;
+            let (staged, rp) = self.source.plan_rank_staging(&cfg, self.tile_order)?;
+            let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+            let delivery = plan(&cfg, &self.source, &layers, &rp, &self.root, 0)?;
+            let arena_bytes = delivery.layout.logical_bytes() as u64;
+            assignments.push(rp.spark_assignment(rank, Default::default())?);
+            offers.push(Offer { rank, host: format!("spark{rank}"), arena_bytes, placement: push_placement(&rp, &layers)? });
+            let mut arenas = vec![0; world];
+            arenas[rank] = arena_bytes;
+            let mut builder = Builder::new(&self.root, arenas);
+            delivery.routed.append(&mut builder, snapshot)?;
+            let worker = builder.finish()?;
+
+            let mut reads = std::collections::BTreeMap::<_, Vec<(u64, u64)>>::new();
+            for layer in &layers {
+                for extent in staging_jobs(routed_units(&layer.projections)?).into_iter().flat_map(|job| job.extents) {
+                    let file = std::fs::canonicalize(snapshot.join(extent.shard))?;
+                    reads.entry(file).or_default().push((extent.file.start, extent.file.end));
+                }
+            }
+            for ranges in reads.values_mut() {
+                ranges.sort_unstable();
+                ranges.dedup_by(|next, last| next.0 <= last.1 && { last.1 = last.1.max(next.1); true });
+            }
+            let mut pushed = 0;
+            for entry in &worker.plan.entries {
+                let file = std::fs::canonicalize(self.root.join(&worker.plan.files[entry.file as usize]))?;
+                let ranges = reads.get(&file).with_context(|| format!("the mount does not read {file:?}"))?;
+                let pattern = &worker.plan.patterns[entry.pattern as usize];
+                for (src, _) in pattern.runs() {
+                    let (start, end) = (entry.src_base + src, entry.src_base + src + pattern.run as u64);
+                    let at = ranges.partition_point(|range| range.0 <= start);
+                    ensure!(at > 0 && end <= ranges[at - 1].1, "{file:?} {start}..{end} is not in the mount's reads");
+                    pushed += pattern.run as u64;
+                }
+            }
+            let stored: usize = layers.iter().flat_map(|layer| &layer.projections)
+                .map(|p| p.tiles_bytes + p.row_scales_bytes).sum();
+            assert_eq!(pushed, (stored + delivery.routed.tail_bytes()) as u64);
+            eprintln!("Spark rank {rank}/{world}: {} layers, {} entries, {pushed} bytes", layers.len(), worker.plan.entries.len());
+            workers.push(worker);
+        }
+        let checked = self.group(selected, &assignments, programs).checked(&offers, None)?;
+        for (rank, worker) in workers.iter().enumerate() {
+            assert_eq!(worker.arenas[rank], checked.arenas[rank]);
+            let mut entries = checked.plan.entries.iter().filter(|e| e.rank as usize == rank);
+            assert!(!worker.plan.entries.is_empty());
+            for expected in &worker.plan.entries {
+                let actual = entries.next().context("missing rank entry")?;
+                assert_eq!(checked.plan.files[actual.file as usize], worker.plan.files[expected.file as usize]);
+                assert_eq!((actual.src_base, actual.dst_base), (expected.src_base, expected.dst_base));
+                let a = &checked.plan.patterns[actual.pattern as usize];
+                let b = &worker.plan.patterns[expected.pattern as usize];
+                assert_eq!(a.run, b.run);
+                assert_eq!(a.runs(), b.runs());
+            }
+            assert!(entries.next().is_none());
+        }
+        Ok((offers, assignments))
+    }
+}
+
+/// The programs of `EXL3_PREFILL=exact` with INT8 decode, GLM Flash's default beside Sparks.
+#[cfg(test)]
+fn int8_decode() -> RoutedPrograms {
+    RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() }
+}
+
 #[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint and CPU lifetime fixture"]
 fn real_spark_fitq2_delivery() -> Result<()> {
-    use crate::shared::{
-        fitq2_staging::{HostArenaSink, stage_routed_layer},
-        memory::{device::Device, weight_arena::LoadingArena},
-    };
-    use cuteafd_loader_placement::{
-        formats::fitq2::ExpertTileOrder,
-        plan::{
-            checkpoint::{CheckpointView, CoreView},
-            fitq_prefill::Policy,
-        },
-        push_load::{builder::test_helpers::land, namespace},
-    };
-    let snapshot = std::path::PathBuf::from(
-        std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("missing snapshot")?,
-    );
-    let (root, _) = namespace(&snapshot)?;
-    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
-    let source = Fitq2SparkSource::open(&view, "qwen4_moe")?;
-    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
-    let library = fixture.load()?;
-    let device = Device {
-        library: &library,
-        id: 0,
-    };
-    let mut cfg = super::fitq2_service_tests::test_service_config(
-        snapshot.clone(),
-        Default::default(),
-        None,
-        8,
-        7,
-    )?;
-    cfg.selected_layers = Some(vec![0, 2]);
-    cfg.fitq_programs = Some(Policy::Exact.into());
-    let (staged, rank) = source.plan_rank_staging(&cfg, ExpertTileOrder::N64Major)?;
+    let package = RealPackage::qwen4()?;
+    let mut cfg = package.config(8, 7, &[0, 2], Policy::Exact.into())?;
+    let (staged, rank) = package.source.plan_rank_staging(&cfg, package.tile_order)?;
     let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
     cfg.rank = 3;
-    assert!(plan(&cfg, &source, &layers, &rank, &root, 0).is_err());
+    assert!(plan(&cfg, &package.source, &layers, &rank, &package.root, 0).is_err());
     cfg.rank = 7;
     cfg.selected_layers = Some(vec![0, 1]);
-    assert!(plan(&cfg, &source, &layers, &rank, &root, 0).is_err());
-    cfg.selected_layers = Some(vec![0, 2]);
-    let Delivery {
-        routed,
-        layout,
-        expected,
-    } = plan(&cfg, &source, &layers, &rank, &root, 0)?;
-    let bytes = layout.bytes();
-    let mut arenas = vec![0; 8];
-    arenas[7] = layout.logical_bytes() as u64;
-    let mut builder = Builder::new(&root, arenas);
-    routed.append(&mut builder, &snapshot)?;
-    let checked = builder.finish()?;
-    let image = land(&checked, &root).pop().unwrap();
-    let mut owner = LoadingArena::new(device, layout, expected, tag())?;
-    device.run(|| library.copy_h2d(owner.destination(0, bytes)?, &image[..bytes]))?;
-    for entry in checked.plan.entries.iter().rev() {
-        assert_eq!(entry.rank, 7);
-        let pattern = &checked.plan.patterns[entry.pattern as usize];
-        for (_, dst) in pattern.runs() {
-            let at = entry.dst_base + dst;
-            if at < bytes as u64 {
-                owner.copied(at, pattern.run as u64)?;
-            } else {
-                owner
-                    .copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
-            }
-        }
+    assert!(plan(&cfg, &package.source, &layers, &rank, &package.root, 0).is_err());
+    package.check_delivery(8, 7, &[0, 2], Policy::Exact.into())
+}
+
+/// #1437: 1, 2 and 4 Sparks. The byte ranges of all expert layers, and the real bytes of one layer of each code mix.
+#[test]
+#[ignore = "requires the GLM Flash FITQ 2.0 package on SparkNest"]
+fn real_spark_fitq2_glm_flash() -> Result<()> {
+    let package = RealPackage::open("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE", "glm5_flash", ExpertTileOrder::InputMajor)?;
+    let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(&package.view)?;
+    let layers: Vec<_> = package.source.layer_prefixes.keys().copied().collect();
+    let mut mixes = std::collections::BTreeMap::new();
+    for (&layer, prefix) in &package.source.layer_prefixes {
+        mixes.entry(codes.get(prefix).context("layer without codes")?.clone()).or_insert(layer);
     }
-    eprintln!(
-        "Spark rank 7/8 resident={bytes} tail={} pinned={}",
-        routed.tail_bytes(),
-        routed.pinned_bytes()
-    );
-    let weights = initialize(owner.done()?, routed, &layers, rank.residencies)?;
-    assert_eq!(weights.len(), layers.len());
-    assert_eq!(
-        weights
-            .iter()
-            .map(Exl3Weights::resident_bytes)
-            .sum::<usize>(),
-        bytes
-    );
-    for (weight, p) in weights.iter().zip(layers) {
-        assert_eq!(weight.fitq2_tile_order(), Some(p.tile_order));
-        let mut oracle = HostArenaSink::new(p.arena_layout("mounted")?);
-        stage_routed_layer(&snapshot, p, &mut oracle)?;
-        oracle.verify_complete()?;
-        for (name, len) in &p.arena_regions {
-            let mut actual = vec![0u8; *len];
-            library.copy_d2h_quiescent(&mut actual, weight.buffer(name)?)?;
-            ensure!(
-                actual == oracle.view_bytes(name)?,
-                "{name} differs from mount"
-            );
+    eprintln!("code mixes and their first layers: {mixes:?}");
+    assert!(mixes.keys().any(|mix| mix.contains(&cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5)));
+    for world in [1, 2, 4] {
+        package.check_group(world, &layers, int8_decode())?;
+        for rank in 0..world {
+            for &layer in mixes.values() {
+                package.check_delivery(world, rank, &[layer], int8_decode())?;
+            }
         }
     }
     Ok(())
@@ -481,92 +591,16 @@ fn real_spark_fitq2_group() -> Result<()> {
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
 fn real_spark_fitq2_group_int8_decode() -> Result<()> {
     // Exercise the shared group planner independently of family launch eligibility.
-    check_spark_group(RoutedPrograms {
-        decode: Policy::Int8,
-        ..Policy::Exact.into()
-    })
+    check_spark_group(int8_decode())
 }
 
 #[cfg(test)]
 fn check_spark_group(programs: RoutedPrograms) -> Result<()> {
-    use cuteafd_loader_placement::plan::checkpoint::CoreView;
-    let snapshot = std::path::PathBuf::from(
-        std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("missing snapshot")?,
-    );
-    let (root, _) = namespace(&snapshot)?;
-    let view = CheckpointView::select(&snapshot, CoreView::Original)?;
-    let source = Fitq2SparkSource::open(&view, "qwen4_moe")?;
-    let mut offers = Vec::new();
-    let mut assignments = Vec::new();
-    let mut workers = Vec::new();
+    let package = RealPackage::qwen4()?;
+    let (source, tile_order) = (&package.source, package.tile_order);
     let selected = [0, 2];
-    let tile_order = ExpertTileOrder::N64Major;
-    for rank in 0..8 {
-        let mut cfg = super::fitq2_service_tests::test_service_config(
-            snapshot.clone(),
-            Default::default(),
-            None,
-            8,
-            rank,
-        )?;
-        cfg.selected_layers = Some(selected.to_vec());
-        cfg.fitq_programs = Some(programs);
-        let (staged, rp) = source.plan_rank_staging(&cfg, tile_order)?;
-        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-        let delivery = plan(&cfg, &source, &layers, &rp, &root, 0)?;
-        let arena_bytes = delivery.layout.logical_bytes() as u64;
-        assignments.push(rp.spark_assignment(rank, Default::default())?);
-        offers.push(Offer {
-            rank,
-            host: format!("spark{rank}"),
-            arena_bytes,
-            placement: push_placement(&rp, &layers)?,
-        });
-        let mut arenas = vec![0; 8];
-        arenas[rank] = arena_bytes;
-        let mut builder = Builder::new(&root, arenas);
-        delivery.routed.append(&mut builder, &snapshot)?;
-        workers.push(builder.finish()?);
-    }
-    let group = Fitq2SparkGroup {
-        view: &view,
-        family: "qwen4_moe",
-        layers: &selected,
-        assignments: &assignments,
-        programs,
-        tile_order,
-    };
-    let checked = group.checked(&offers, None)?;
-    for (rank, worker) in workers.iter().enumerate() {
-        assert_eq!(worker.arenas[rank], checked.arenas[rank]);
-        let mut entries = checked
-            .plan
-            .entries
-            .iter()
-            .filter(|e| e.rank as usize == rank);
-        assert!(!worker.plan.entries.is_empty());
-        for expected in &worker.plan.entries {
-            let actual = entries.next().context("missing rank entry")?;
-            assert_eq!(
-                checked.plan.files[actual.file as usize],
-                worker.plan.files[expected.file as usize]
-            );
-            assert_eq!(
-                (actual.src_base, actual.dst_base),
-                (expected.src_base, expected.dst_base)
-            );
-            let a = &checked.plan.patterns[actual.pattern as usize];
-            let b = &worker.plan.patterns[expected.pattern as usize];
-            assert_eq!(a.run, b.run);
-            assert_eq!(a.runs(), b.runs());
-        }
-        assert!(entries.next().is_none());
-    }
-    eprintln!(
-        "FITQ Spark entries={} arenas={:?}",
-        checked.plan.entries.len(),
-        checked.arenas
-    );
+    let (mut offers, assignments) = package.check_group(8, &selected, programs)?;
+    let group = package.group(&selected, &assignments, programs);
     mixed_tp2(&group, &offers)?;
     assert!(group.checked(&offers[..7], None).is_err());
     let (mut staged, rp) =
