@@ -4351,7 +4351,7 @@ impl Opened {
                 expert_args.local_experts = true;
                 expert_args.peers = None;
                 let experts = if let Some(native) = native_local.take() {
-                    engine::Experts::LocalNative(std::cell::RefCell::new(Box::new(native.execution()?)))
+                    engine::Experts::LocalNative(engine::LocalLane::new(&self.library, Box::new(native.execution()?))?)
                 } else {
                     ensure!(native_admission.is_none(), "native whole expert owner missing");
                     let pushed = pushed_whole.take().map(|ranks| {
