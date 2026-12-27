@@ -1,0 +1,267 @@
+//! Expert pull (#1518): the seam to the layer above, and the thread that runs the schedule.
+//!
+//! "Bring expert E of layer L into this card's area, tell me when it is complete, or cancel."
+//! The handle lives on the engine's thread; the thread owns the connections. It blocks on its
+//! command channel while no ticket is open, so a server that fetches nothing does no work.
+use super::pull::{now_ns, Board, ExpertKey, Link, Next, PullError, Puller, Share, Stamps, State, Ticket, CARDS};
+use super::pull_ring::Catalog;
+use anyhow::Result;
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+/// A card's area: its memory and its registration with the network card. Dropping it gives
+/// both up, registration first.
+pub trait AreaMemory {
+    fn buffer(&self) -> CuteafdDeviceBuffer;
+}
+
+pub struct Area<'a> {
+    memory: ManuallyDrop<Box<dyn AreaMemory + 'a>>,
+    /// Set by the transport once it has proven that no read into any area is open.
+    quiet: Arc<AtomicBool>,
+}
+impl Drop for Area<'_> {
+    fn drop(&mut self) {
+        if self.quiet.load(Acquire) {
+            // SAFETY: dropped once, here; nothing reads `memory` afterwards.
+            unsafe { ManuallyDrop::drop(&mut self.memory) };
+        } else {
+            tracing::error!("expert pull: a card area stays allocated and registered, a read into it may still be open");
+        }
+    }
+}
+/// Owns one card's area. Allocation and registration are given up when the last lease is
+/// dropped and the transport has proven that no read into the area is open; without that
+/// proof they stay until the process ends.
+#[derive(Clone)]
+pub struct AreaLease<'a>(Rc<Area<'a>>);
+impl AreaLease<'_> {
+    pub fn buffer(&self) -> CuteafdDeviceBuffer { self.0.memory.buffer() }
+}
+
+enum Command {
+    Request { ticket: Ticket, key: ExpertKey, card: u8, offset: u64, shares: Vec<Share> },
+    Cancel(Ticket),
+    Stop,
+}
+
+pub struct PullTransport<'a> {
+    board: Arc<Board>,
+    commands: mpsc::Sender<Command>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+    quiet: Arc<AtomicBool>,
+    shares: BTreeMap<(u32, u32), Vec<Share>>,
+    serial: Cell<u64>,
+    /// The ranges of tickets that have not ended.
+    ranges: RefCell<Vec<(Ticket, u8, u64, u64)>>,
+    // Dropped last: the transport's own leases.
+    areas: Vec<AreaLease<'a>>,
+}
+
+impl<'a> PullTransport<'a> {
+    /// Starts the thread over `link`. `catalogs` holds what each Spark rank said it holds;
+    /// `areas` one area per card. When the thread ends it hands the link to `after`, with
+    /// whether it is proven that no transfer is open any more.
+    pub fn start<L: Link + Send + 'static>(link: L, areas: Vec<Box<dyn AreaMemory + 'a>>, catalogs: &[Catalog], stamps: &'static Stamps,
+        after: impl FnOnce(L, bool) + Send + 'static) -> Result<Self> {
+        anyhow::ensure!(!areas.is_empty() && areas.len() <= CARDS && catalogs.len() == link.ranks(), "expert pull: {} areas, {} catalogs, {} Sparks",
+            areas.len(), catalogs.len(), link.ranks());
+        let mut shares = BTreeMap::<(u32, u32), Vec<Share>>::new();
+        for (rank, catalog) in catalogs.iter().enumerate() {
+            for (layer, experts) in catalog.layers() {
+                for (expert, &bytes) in experts.iter().enumerate().filter(|(_, &bytes)| bytes > 0) {
+                    shares.entry((layer, expert as u32)).or_default().push(Share { rank: rank as u8, bytes });
+                }
+            }
+        }
+        let (board, quiet) = (Arc::new(Board::default()), Arc::new(AtomicBool::new(false)));
+        let areas = areas.into_iter().map(|memory| AreaLease(Rc::new(Area { memory: ManuallyDrop::new(memory), quiet: Arc::clone(&quiet) }))).collect();
+        let (commands, inbox) = mpsc::channel();
+        let puller = Puller::new(link, Arc::clone(&board), stamps.view());
+        let thread = std::thread::Builder::new().name("expert-pull".into()).spawn(move || {
+            let (link, proven) = run(puller, &inbox, stamps);
+            after(link, proven);
+            proven
+        })?;
+        Ok(Self { board, commands, thread: Some(thread), quiet, shares, serial: Cell::new(0), ranges: RefCell::new(Vec::new()), areas })
+    }
+
+    /// A lease on the card's area. Whoever lets a kernel read the area keeps a lease until
+    /// that kernel's work has finished.
+    pub fn area(&self, card: u8) -> Result<AreaLease<'a>, PullError> { self.areas.get(card as usize).cloned().ok_or(PullError::Range) }
+
+    /// The Sparks that hold `key` and how many bytes each holds.
+    pub fn shares(&self, key: ExpertKey) -> Result<&[Share], PullError> {
+        self.shares.get(&(key.layer, key.expert)).map(Vec::as_slice).ok_or(PullError::Unknown(key))
+    }
+
+    /// Brings `key` into the card's area from `offset` on: the shares back to back in the
+    /// order of `shares(key)`.
+    pub fn request(&self, key: ExpertKey, card: u8, offset: u64) -> Result<Ticket, PullError> {
+        if self.board.down() { return Err(PullError::Down); }
+        let shares = self.shares(key)?;
+        let bytes: u64 = shares.iter().map(|share| u64::from(share.bytes)).sum();
+        let area = self.areas.get(card as usize).ok_or(PullError::Range)?.buffer().bytes as u64;
+        let end = offset.checked_add(bytes).filter(|&end| end <= area).ok_or(PullError::Range)?;
+        let mut ranges = self.ranges.borrow_mut();
+        ranges.retain(|range| !matches!(self.board.state(range.0), State::Closed) && !self.board.state(range.0).ended());
+        if ranges.iter().any(|&(_, other, from, to)| other == card && offset < to && from < end) { return Err(PullError::Range); }
+        self.serial.set(self.serial.get() + 1);
+        let ticket = self.board.open(self.serial.get()).ok_or(PullError::Full)?;
+        ranges.push((ticket, card, offset, end));
+        if self.commands.send(Command::Request { ticket, key, card, offset, shares: shares.to_vec() }).is_err() { return Err(PullError::Down); }
+        Ok(ticket)
+    }
+
+    /// One atomic load, never blocks; `Closed` for a ticket that was given back.
+    pub fn state(&self, ticket: Ticket) -> State { self.board.state(ticket) }
+    /// Counts tickets that reached Complete, Cancelled or Failed.
+    pub fn finished(&self) -> u64 { self.board.finished() }
+    /// Any state; returns at once.
+    pub fn cancel(&self, ticket: Ticket) { let _ = self.commands.send(Command::Cancel(ticket)); }
+    /// Gives a ticket in Complete, Cancelled or Failed back.
+    pub fn close(&self, ticket: Ticket) { self.board.close(ticket); }
+}
+
+impl Drop for PullTransport<'_> {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Stop);
+        let proven = self.thread.take().is_some_and(|thread| thread.join().unwrap_or(false));
+        // Only now may the areas go, and only with proof; consumers' leases keep them longer.
+        self.quiet.store(proven, Release);
+    }
+}
+
+fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: &Stamps) -> (L, bool) {
+    let mut take = |puller: &mut Puller<L>, command: Command| match command {
+        Command::Request { ticket, key, card, offset, shares } => { puller.request(ticket, key, card, offset, &shares, now_ns()); true }
+        Command::Cancel(ticket) => { puller.cancel(ticket); true }
+        Command::Stop => false,
+    };
+    loop {
+        loop {
+            match inbox.try_recv() {
+                Ok(command) => if !take(&mut puller, command) { return puller.stop(); },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return puller.stop(),
+            }
+        }
+        let waited = match puller.step(now_ns(), stamps.view()) {
+            Next::Spin => { std::hint::spin_loop(); continue; }
+            Next::Sleep(ns) => match inbox.recv_timeout(Duration::from_nanos(ns)) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            },
+            // Nothing to fetch: no work at all until the next command.
+            Next::Park => inbox.recv().ok(),
+        };
+        match waited {
+            Some(command) => if !take(&mut puller, command) { return puller.stop(); },
+            None => return puller.stop(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::experts::pull::{Failure, Op};
+    use std::sync::atomic::AtomicUsize;
+
+    /// A link whose transfers complete at once and whose Sparks never copy anything.
+    struct Quiet { ranks: usize, proven: bool, started: Arc<AtomicUsize> }
+    impl Link for Quiet {
+        fn ranks(&self) -> usize { self.ranks }
+        fn start(&mut self, _: usize, _: Op, _: u8) -> Result<bool> { self.started.fetch_add(1, Release); Ok(true) }
+        fn done(&mut self, _: usize) -> Result<bool> { Ok(true) }
+        fn head(&self, _: usize, _: usize) -> u64 { 0 }
+        fn fail(&mut self, _: &str) -> bool { self.proven }
+    }
+    struct Memory(Arc<AtomicBool>, usize);
+    impl AreaMemory for Memory {
+        fn buffer(&self) -> CuteafdDeviceBuffer { CuteafdDeviceBuffer { ptr: std::ptr::null_mut(), bytes: self.1, device_id: 0, flags: 0 } }
+    }
+    impl Drop for Memory {
+        fn drop(&mut self) { self.0.store(true, Release); }
+    }
+    fn stamps() -> &'static Stamps { Box::leak(Box::default()) }
+    fn catalog() -> Catalog { Catalog::new([(3, vec![1000, 0, 3000])]) }
+    fn transport(proven: bool, freed: &Arc<AtomicBool>, ended: &Arc<AtomicBool>) -> (PullTransport<'static>, Arc<AtomicUsize>) {
+        let started = Arc::new(AtomicUsize::new(0));
+        let link = Quiet { ranks: 2, proven, started: Arc::clone(&started) };
+        let ended = Arc::clone(ended);
+        let areas: Vec<Box<dyn AreaMemory>> = vec![Box::new(Memory(Arc::clone(freed), 8000))];
+        (PullTransport::start(link, areas, &[catalog(), catalog()], stamps(), move |_, proven| ended.store(proven, Release)).unwrap(), started)
+    }
+    fn wait(what: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !what() { assert!(std::time::Instant::now() < end, "timed out"); std::thread::sleep(Duration::from_millis(1)); }
+    }
+
+    #[test]
+    fn requests_are_checked_and_tickets_end_and_close() {
+        let (freed, ended) = Default::default();
+        let (pulls, started) = transport(true, &freed, &ended);
+        let key = ExpertKey { layer: 3, expert: 2 };
+        assert_eq!(pulls.shares(key).unwrap(), [Share { rank: 0, bytes: 3000 }, Share { rank: 1, bytes: 3000 }]);
+        assert_eq!(pulls.request(ExpertKey { layer: 3, expert: 1 }, 0, 0), Err(PullError::Unknown(ExpertKey { layer: 3, expert: 1 })));
+        assert_eq!(pulls.request(key, 0, 2001), Err(PullError::Range), "past the area's end");
+        assert_eq!(pulls.request(key, 1, 0), Err(PullError::Range), "no such card");
+        let ticket = pulls.request(key, 0, 2000).unwrap();
+        assert_eq!(pulls.request(ExpertKey { layer: 3, expert: 0 }, 0, 1000), Err(PullError::Range), "overlaps an open ticket");
+        let beside = pulls.request(ExpertKey { layer: 3, expert: 0 }, 0, 0).unwrap();
+        // The order goes out to the Sparks; they never answer, so cancel ends the ticket.
+        wait(|| pulls.state(ticket) == State::Ordered);
+        pulls.cancel(ticket);
+        wait(|| pulls.state(ticket).ended());
+        assert_eq!((pulls.state(ticket), pulls.finished()), (State::Cancelled, 1));
+        // The range is free again once the ticket has ended; the place only after `close`.
+        let again = pulls.request(key, 0, 2000).unwrap();
+        assert_ne!(again, ticket);
+        pulls.close(ticket);
+        assert_eq!((pulls.state(ticket), pulls.state(again) == State::Closed), (State::Closed, false));
+        pulls.cancel(beside);
+        pulls.cancel(again);
+        wait(|| pulls.finished() == 3);
+        assert!(started.load(Acquire) > 0);
+    }
+
+    #[test]
+    fn a_parked_thread_does_nothing_until_a_request_comes() {
+        let (freed, ended) = Default::default();
+        let (pulls, started) = transport(true, &freed, &ended);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(started.load(Acquire), 0);
+        let ticket = pulls.request(ExpertKey { layer: 3, expert: 0 }, 0, 0).unwrap();
+        wait(|| started.load(Acquire) > 0);
+        pulls.cancel(ticket);
+        wait(|| pulls.state(ticket) == State::Cancelled);
+    }
+
+    #[test]
+    fn the_area_goes_with_the_last_lease_but_only_with_proof() {
+        for proven in [true, false] {
+            let (freed, ended): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+            let (pulls, _) = transport(proven, &freed, &ended);
+            let lease = pulls.area(0).unwrap();
+            let ticket = pulls.request(ExpertKey { layer: 3, expert: 0 }, 0, 0).unwrap();
+            wait(|| pulls.state(ticket) == State::Ordered);
+            let board = Arc::clone(&pulls.board);
+            drop(pulls);
+            assert_eq!(ended.load(Acquire), proven, "the link was handed over with the drain's result");
+            // An open ticket ends with the link, or stays `Cancelling` for good without proof.
+            assert_eq!(board.state(ticket), if proven { State::Failed(Failure::Link) } else { State::Cancelling });
+            assert!(!freed.load(Acquire), "a consumer's lease keeps the area past the transport");
+            assert_eq!(lease.buffer().bytes, 8000);
+            drop(lease);
+            assert_eq!(freed.load(Acquire), proven, "without proof the area stays for good");
+        }
+    }
+}

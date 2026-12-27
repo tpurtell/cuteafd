@@ -23,6 +23,8 @@ pub const PLACES: usize = 64;
 /// Sparks read in one gap (#835: four and more stalled the port).
 pub const READERS: usize = 3;
 pub const MAX_RANKS: usize = cuteafd_core::MAX_SPARK_WORLD;
+/// Cards with an area.
+pub const CARDS: usize = 2;
 /// A status read, measured in the probe.
 const HEAD_NS: u64 = 6_000;
 /// 11.7 GB/s on one Spark link (#460), until pieces were timed.
@@ -77,6 +79,12 @@ pub enum PullError {
     Range,
     #[error("{PLACES} tickets are open")]
     Full,
+}
+
+/// Nanoseconds on the process clock that the stamps and the schedule share.
+pub fn now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
 /// The wave worker's stamps: a job reached it, a wave is about to be posted, a wave landed.
@@ -156,13 +164,16 @@ pub enum Op {
 pub trait Link {
     fn ranks(&self) -> usize;
     /// Starts `op` on `rank`, or says `false` when the port's budget gives no credit now.
-    fn start(&mut self, rank: usize, op: Op) -> Result<bool>;
+    /// `card` is the card of the round, which the port counts the transfer for.
+    fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool>;
     /// Whether the rank's transfer has completed. Never blocks.
     fn done(&mut self, rank: usize) -> Result<bool>;
     /// Word `index` of the status words the rank's last `Head` brought.
     fn head(&self, rank: usize, index: usize) -> u64;
     /// Takes every connection down. `true` only if it is proven that no transfer is open any more.
     fn fail(&mut self, reason: &str) -> bool;
+    /// Whether a ticket for `card` is open: the link announces that to the port's budget.
+    fn wants(&mut self, _card: u8, _wanted: bool) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +248,8 @@ pub struct Puller<L: Link> {
     rotor: usize,
     round: Option<u64>,
     idle_since: u64,
+    /// What `Link::wants` was last told per card.
+    wanted: [bool; CARDS],
     pub counts: Counts,
 }
 
@@ -245,7 +258,7 @@ impl<L: Link> Puller<L> {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), pieces: Recent::default(), gap_ns: 0,
             piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, dry: 0, clean: 0, chosen: [false; MAX_RANKS], card: None,
-            last_card: 0, rotor: 0, round: None, idle_since: 0, counts: Counts::default() }
+            last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
 
@@ -367,6 +380,10 @@ impl<L: Link> Puller<L> {
             }
         }
         self.settle();
+        for card in 0..CARDS {
+            let wanted = self.open.iter().any(|open| open.card as usize == card);
+            if std::mem::replace(&mut self.wanted[card], wanted) != wanted { self.link.wants(card as u8, wanted); }
+        }
         if self.open.is_empty() && self.ranks.iter().all(|rank| rank.phase == Phase::Rest && !rank.wants()) { return Next::Park; }
         if self.ranks.iter().any(|rank| rank.open.is_some()) { return Next::Spin; }
         if !v.gap() {
@@ -383,18 +400,29 @@ impl<L: Link> Puller<L> {
         Next::Spin
     }
 
+    /// Takes the link down and gives it back, with whether no transfer is open any more.
+    pub fn stop(mut self) -> (L, bool) {
+        let proven = self.close("the expert pull transport stops");
+        (self.link, proven)
+    }
+
     /// The link failed: everything ends, and nothing is free unless the drain is proven.
     fn down(&mut self, reason: &str) {
-        let proven = self.link.fail(reason);
+        let proven = self.close(reason);
         tracing::error!(reason, proven, "expert pull transport is down");
+    }
+
+    fn close(&mut self, reason: &str) -> bool {
+        let proven = self.link.fail(reason);
         self.board.down.store(true, Release);
         if !proven {
             // Reads may still land: every open ticket stays `Cancelling` for good.
             for open in &self.open { self.board.set(open.ticket, State::Cancelling); }
-            return;
+            return false;
         }
         for open in std::mem::take(&mut self.open) { self.board.set(open.ticket, State::Failed(Failure::Link)); }
         for rank in &mut self.ranks { *rank = Rank::new(); }
+        true
     }
 
     fn ticket(&mut self, ticket: Ticket) -> Option<&mut Open> { self.open.iter_mut().find(|open| open.ticket == ticket) }
@@ -456,7 +484,7 @@ impl<L: Link> Puller<L> {
             (Phase::Write | Phase::Before | Phase::After, _) => unreachable!("a phase that waits for its transfer"),
         };
         if !self.may_start(now, v, ns) { return Ok(()); }
-        if !self.link.start(rank, op)? { self.counts.refused += 1; return Ok(()); }
+        if !self.link.start(rank, op, self.card.unwrap_or(self.last_card))? { self.counts.refused += 1; return Ok(()); }
         let me = &mut self.ranks[rank];
         (me.phase, me.open) = (phase, Some((now, v.posts, !idle)));
         Ok(())

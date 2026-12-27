@@ -68,6 +68,7 @@ impl Catalog {
     pub fn bytes(&self, layer: u32, expert: u32) -> Option<u32> {
         self.0.get(&layer)?.get(expert as usize).copied().filter(|&bytes| bytes > 0)
     }
+    pub fn layers(&self) -> impl Iterator<Item = (u32, &[u32])> { self.0.iter().map(|(layer, experts)| (*layer, experts.as_slice())) }
     pub fn largest(&self) -> u32 { self.0.values().flatten().copied().max().unwrap_or(0) }
     pub fn words(&self) -> Vec<u32> {
         let mut words = vec![self.0.len() as u32];

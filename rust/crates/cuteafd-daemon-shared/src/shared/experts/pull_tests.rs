@@ -38,7 +38,7 @@ impl Wire {
 }
 impl Link for Wire {
     fn ranks(&self) -> usize { self.arenas.len() }
-    fn start(&mut self, rank: usize, op: Op) -> Result<bool> {
+    fn start(&mut self, rank: usize, op: Op, _card: u8) -> Result<bool> {
         if self.refuse { return Ok(false); }
         assert!(self.open[rank].is_none(), "two transfers open on rank {rank}");
         if let (Op::Data { slot, .. }, Some(target)) = (op, self.tamper) {
