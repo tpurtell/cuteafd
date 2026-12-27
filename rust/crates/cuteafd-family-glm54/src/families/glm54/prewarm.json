@@ -46,6 +46,112 @@
           "selected_capture_bytes": 37748736
         }
       ]
+    },
+    {
+      "ranks": 1,
+      "spark_ranks": 4,
+      "onboard_layers": 0,
+      "entries": [
+        {
+          "rows": 1,
+          "columns": 64,
+          "replay_hits": 24795
+        },
+        {
+          "rows": 8,
+          "columns": 128,
+          "replay_hits": 9443
+        },
+        {
+          "rows": 4,
+          "columns": 128,
+          "replay_hits": 8151
+        },
+        {
+          "rows": 8,
+          "columns": 64,
+          "replay_hits": 6688
+        },
+        {
+          "rows": 4,
+          "columns": 64,
+          "replay_hits": 5814
+        },
+        {
+          "rows": 16,
+          "columns": 128,
+          "replay_hits": 4503
+        },
+        {
+          "rows": 32,
+          "columns": 128,
+          "replay_hits": 3477
+        },
+        {
+          "rows": 64,
+          "columns": 64,
+          "replay_hits": 2432
+        },
+        {
+          "rows": 64,
+          "columns": 256,
+          "replay_hits": 2109
+        },
+        {
+          "rows": 64,
+          "columns": 128,
+          "replay_hits": 893
+        },
+        {
+          "rows": 1,
+          "columns": 128,
+          "replay_hits": 152
+        },
+        {
+          "rows": 32,
+          "columns": 64,
+          "replay_hits": 95
+        },
+        {
+          "rows": 4,
+          "columns": 256,
+          "replay_hits": 76
+        },
+        {
+          "rows": 8,
+          "columns": 256,
+          "replay_hits": 76
+        },
+        {
+          "rows": 16,
+          "columns": 64,
+          "replay_hits": 76
+        },
+        {
+          "rows": 16,
+          "columns": 256,
+          "replay_hits": 0,
+          "unreplayed_captures": 19
+        }
+      ],
+      "arenas": [
+        {
+          "device": 0,
+          "charged_bytes": 253755392,
+          "level_bytes": 253755392,
+          "reserve_bytes": 358612992,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 747029,
+            "misses": 133,
+            "captures": 133,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 220200960
+        }
+      ]
     }
   ]
 }
