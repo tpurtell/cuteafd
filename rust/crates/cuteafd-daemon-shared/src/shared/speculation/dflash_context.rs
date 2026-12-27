@@ -204,7 +204,7 @@ impl<'a> ContextOwner<'a> {
             let query = if rank == 0 { self.buffer(0, "query")? } else { workspace.query.buffer };
             self.partial[rank][usize::from(window.is_some())].check(MlaDraftPartialBatch {
                 rows, page_table_width: shards[rank].page_table_width,
-                cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program.splits(),
+                cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program()?.splits(),
                 attention_scale: scale, query, cache, page_table: self.buffer(rank, "page_table")?,
                 intervals: self.buffer(rank, "intervals")?, query_offsets: self.buffer(rank, "query_offsets")?,
                 attention: self.buffer(rank, "partial")?, lse: self.buffer(rank, "lse")?,
@@ -244,7 +244,7 @@ impl<'a> ContextOwner<'a> {
                 let cache = self.cache(index, layer.cache.buffer, rank)?;
                 let query = if rank == 0 { peer_query } else { workspace.query.buffer };
                 let batch = MlaDraftPartialBatch { rows, page_table_width: shards[rank].page_table_width,
-                    cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program.splits(),
+                    cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program()?.splits(),
                     attention_scale: scale, query, cache, page_table: self.buffer(rank, "page_table")?,
                     intervals: self.buffer(rank, "intervals")?, query_offsets: self.buffer(rank, "query_offsets")?,
                     attention: self.buffer(rank, "partial")?, lse: self.buffer(rank, "lse")?,
