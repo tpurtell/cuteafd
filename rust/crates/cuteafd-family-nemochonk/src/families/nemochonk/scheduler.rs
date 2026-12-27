@@ -911,6 +911,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn user_header(&self) -> Option<(&str, &str)> {
         Some(crate::shared::prefix::MISTRAL_USER)
     }
+    fn shared_start_by_default(&self) -> bool { true }
 
     fn library(&self) -> &'a NativeLibrary {
         self.library
