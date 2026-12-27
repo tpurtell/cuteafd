@@ -82,10 +82,6 @@ pub mod push_fitq2_exact;
 pub mod push_fitq2_dense;
 #[path = "memory/push_exl3.rs"]
 pub mod push_exl3;
-#[path = "memory/push_pmul1x.rs"]
-pub mod push_pmul1x;
-#[path = "memory/push_exlr8.rs"]
-pub mod push_exlr8;
 #[path = "memory/push_fp8.rs"]
 pub mod push_fp8;
 #[path = "memory/push_native.rs"]

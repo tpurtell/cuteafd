@@ -116,8 +116,7 @@ def test_placement_rejects_bad_release_and_unsafe_switch(tmp_path, pair):
 
 def test_placement_activation_requires_every_independent_pin():
     args = ["--branch", "work/codex/example", "--placement-plan", "plan.json",
-            "--plan-xxh128", "a" * 32, "--receipt-xxh128", "b" * 32, "--discovery-sha256", "c" * 64,
-            "--pmul-root", "packets", "--pmul-worker", "worker"]
+            "--plan-xxh128", "a" * 32, "--receipt-xxh128", "b" * 32, "--discovery-sha256", "c" * 64]
     parsed = land.parse_args(args + ["--stage-placement-only"])
     assert parsed.stage_placement_only
     for conflict in ("--dry-run", "--resume-promotion"):
@@ -170,29 +169,26 @@ def test_grouped_placement_cannot_restage_unapproved_inputs_on_resume(hosts, pai
 
 def test_grouped_placement_gc_protects_previous_and_pending(tmp_path, pair):
     from scripts.lib import cache_gc_host_agent as gc
-    from scripts.tests.test_placement_groups import ARCHIVES
 
     selected, workers = pair
     groups = _produce(tmp_path, workers)
-    # Exercise the collector's minimum identity format with the retained
-    # archive's real external PMUL pins. No compiler output is dispatched.
+    # Exercise the collector's minimum identity format. No compiler output is dispatched.
     folder = switch.directory(tmp_path, "placement-sets/releases", create=True)
     references = []
     for group in groups[:2]:
         identity_key = group.job.identity()
         tree = switch.directory(tmp_path, "placement-sets/sets/" + identity_key, create=True)
-        pin = dict(schema=1, set=identity_key, pmul=ARCHIVES["pmul"])
+        pin = dict(schema=1, set=identity_key)
         token = identity.xxh128(identity.canonical(pin))
         switch.replace(folder / token, pin)
         switch.replace(tree / "SET.json", dict(schema=1, required_features=[], set_xxh128=identity_key,
-                                              revision=selected.revision, pmul_aot_inputs=pin["pmul"]))
+                                              revision=selected.revision))
         references.append((token, tree))
     (old, predecessor), (pending, _) = references
     switch.replace(folder.parent / "ACTIVE.json", dict(schema=1, head=selected.revision, prior=old,
                                                        phase="prepare", release=pending))
-    revisions, evidence = gc._sealed_set_references(tmp_path)
+    revisions = gc._sealed_set_references(tmp_path)
     assert revisions == {selected.revision}
-    assert set(evidence) == set(ARCHIVES["pmul"].values())
     predecessor.rename(tmp_path / "missing")
     with pytest.raises(gc.LivenessError, match="previous placement set"):
         gc._sealed_set_references(tmp_path)
@@ -200,8 +196,8 @@ def test_grouped_placement_gc_protects_previous_and_pending(tmp_path, pair):
 
 @pytest.fixture
 def production(tmp_path, pair, monkeypatch):
-    """Use generated Recorder output in place of compiler/discovery and the external PMUL job."""
-    from dataclasses import asdict, replace
+    """Use generated Recorder output in place of compiler/discovery."""
+    from dataclasses import asdict
     from types import SimpleNamespace
     from scripts.lib import placement_publications as publications
 
@@ -209,15 +205,7 @@ def production(tmp_path, pair, monkeypatch):
     source = tmp_path / "placement-offline"
     source.mkdir()
     groups = _produce(source, workers)
-    worker = tmp_path / "stage/programs/dsv4_programs.json"
-    packets = tmp_path / "packets"
-    for arch in ("sm120", "sm121"):
-        (packets / arch).mkdir(parents=True)
-        (packets / arch / "manifest.json").write_bytes(worker.read_bytes())
-    selected = replace(selected, pmul_aot_inputs=activation.selection.pmul(packets, worker))
-    monkeypatch.setattr(activation.assembly, "_pmul",
-                        lambda generic, _, paths, root: (generic, paths[1].read_bytes(), None))
-    snapshot = store.publish(source, selected, groups, packets=(packets, worker))
+    snapshot = store.publish(source, selected, groups)
     locked = identity.parse((activation.ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
     declarations = dict(schema=1, layout=selected.layout, toolchain=locked,
                         groups=[dict(request=asdict(g.job), phases=[], job_xxh128=g.job.identity()) for g in groups],
@@ -236,8 +224,7 @@ def production(tmp_path, pair, monkeypatch):
     monkeypatch.setattr(activation.declarations, "generate", lambda trees, evidence: evidence)
     monkeypatch.setattr(activation.toolchain, "host_identity", lambda *args: identity.key("toolchain", locked))
     args = SimpleNamespace(placement_plan=plan, plan_xxh128=identity.xxh128(plan.read_bytes()),
-                           receipt_xxh128=snapshot.receipt_xxh128, discovery_sha256=selected.source_tree_sha256,
-                           pmul_root=packets, pmul_worker=worker)
+                           receipt_xxh128=snapshot.receipt_xxh128, discovery_sha256=selected.source_tree_sha256)
     return args, publications.checkout_fingerprints(activation.ROOT), selected.revision
 
 
@@ -247,15 +234,12 @@ def test_candidate_and_real_stage_resume(hosts, production):
     token = activation.stage(hosts, source, doc)
     assert activation.stage(hosts, source, doc) == token
     assert all(switch.state(h.builds) is None for h in hosts)
-    args.pmul_worker.write_bytes(args.placement_plan.read_bytes())
-    with pytest.raises(ValueError, match="both pinned PMUL"):
-        activation.candidate(args, fingerprints, head)
     args.resume_promotion = True
     args.dry_run = False
     activation.prepare(hosts, args, head, fingerprints).finish()
     assert activation.unchanged(hosts, fingerprints) == token
     tree = hosts[1].builds / "placement-sets/sets" / doc["set"]
-    (tree / "all/share/PROGRAMS.spark.json").unlink()
+    (tree / "all/share/PROGRAMS.json").unlink()
     with pytest.raises(ValueError, match="incomplete placement tree"):
         activation.unchanged(hosts, fingerprints)
 
@@ -458,3 +442,58 @@ def test_placement_cleanup_does_not_mask_install_outcome(hosts, production, monk
     fail_install = True
     with pytest.raises(ValueError, match="installation refused"):
         activation.stage(hosts[:1], source, doc)
+
+
+def test_legacy_pmul_release_mismatches_cleanly_and_does_not_block_resume(hosts, production):
+    from scripts.lib import placement_publications as publications
+    from scripts.tests.test_cpu_gate import REAL_PLACEMENT_INPUTS, gate, _placement_args
+
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    assert "pmul" not in doc
+    # Stage the valid post-#1478 release onto both hosts first.
+    token = activation.stage(hosts, source, doc)
+    root = hosts[0].builds
+    # Write a historical pre-#1478 release containing the legacy "pmul" key directly
+    # into placement-sets/releases (as hosts retain pre-upgrade releases across cutovers).
+    stale_all = dict(fingerprints["all"], source_tree_sha256=args.discovery_sha256[::-1])
+    legacy_pmul = {"sm120": "a" * 64, "sm121": "b" * 64, "worker_union": "c" * 64}
+    legacy_doc = dict(doc, fingerprints=dict(fingerprints, all=stale_all), pmul=legacy_pmul)
+    legacy_token = identity.xxh128(identity.canonical(legacy_doc))
+    releases = switch.directory(root, "placement-sets/releases")
+    switch.replace(releases / legacy_token, legacy_doc)
+    assert switch.release(root, legacy_token) == legacy_doc
+
+    # Newly staged releases must still omit "pmul".
+    with pytest.raises(ValueError, match="legacy pmul"):
+        activation.stage(hosts[:1], source, legacy_doc)
+
+    # Malformed "pmul" payloads remain rejected.
+    bad_pmul = dict(legacy_doc, pmul={"sm120": "a" * 64})
+    bad_token = identity.xxh128(identity.canonical(bad_pmul))
+    switch.replace(releases / bad_token, bad_pmul)
+    with pytest.raises(ValueError, match="incomplete grouped placement release"):
+        switch.release(root, bad_token)
+    (releases / bad_token).unlink()
+
+    # Pointing ACTIVE.json at the legacy release yields an ordinary PlacementMismatch
+    # (not a plain ValueError), so cpu-gate relaxed mode degrades cleanly to unmatched.
+    tx = activation.transaction([None], head, legacy_token, False)
+    marker = root / "placement-sets/ACTIVE.json"
+    switch.replace(marker, dict(tx, phase="ready"))
+    with pytest.raises(publications.PlacementMismatch, match="differs from this checkout"):
+        publications.grouped(root, fingerprints)
+    env = {"CUTEAFD_BUILD_ROOT": str(root)}
+    missing, error = REAL_PLACEMENT_INPUTS(activation.ROOT, env, _placement_args(dev_mode=True))
+    assert error is None
+    assert all(missing[k]["how"] == "unmatched" for k in gate.PLACEMENT_VARIABLES)
+
+    # --resume-promotion scans every record in placement-sets/releases; the retained
+    # legacy "pmul" record must not abort recovery of the valid new release.
+    marker.unlink()
+    args.resume_promotion = True
+    args.dry_run = False
+    transition = activation.prepare(hosts, args, head, fingerprints)
+    assert transition.tx["release"] == token
+    transition.finish()
+    assert activation.unchanged(hosts, fingerprints) == token

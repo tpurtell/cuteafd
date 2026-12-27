@@ -117,9 +117,6 @@ pub fn prepare(snapshot: &Path, catalog: &OfficialV41Catalog, layers: &[usize],
 
 /// In-process coordinator-GPU ranks of a Spark push group.
 pub struct CoordinatorRanks {
-    /// Additional coordinator host payload and configured headroom after every
-    /// checked rank plan exists and before SparkNest grants group membership.
-    pub pmul_future_host_bytes: Option<u64>,
     pub ranks: usize,
     pub append: Box<dyn Fn(&mut Builder, Option<&OfficialV41Catalog>, &[Offer]) -> Result<()> + Send>,
 }
@@ -138,9 +135,6 @@ pub fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41Catalog>
     let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
         rank: u32::try_from(offer.rank)?, host: offer.host.clone(), arena_bytes: offer.arena_bytes,
     })).collect::<Result<Vec<_>>>()?;
-    if catalog.is_some_and(|catalog| catalog.pmul1x().is_some()) {
-        return super::push_pmul1x::create_group(client, Some(coordinator), ranks, checked);
-    }
     let group = client.create(ranks, &checked.plan)?;
     Ok(group)
 }

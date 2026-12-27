@@ -5,7 +5,6 @@
 //! supplies the selected unit and wave count, fixed at startup. The prefill
 //! owner covers that admitted unit, never an unused larger ladder shape or
 //! the sum of buffered units; waves only buffer per-unit I/O.
-use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use cuteafd_core::{ExecutionAdmissionError, SparkExecutions};
 
 /// Fixed prefill shape: one owner at the covering export for `unit_rows`,
@@ -43,10 +42,6 @@ pub enum SparkBackend {
     Native,
     /// V4.1 target native packages use the verifier cover.
     V41,
-    /// Native EXLR8: one 64-row decode arena and one 4096-row prefill arena.
-    Exlr8,
-    /// Uniform Kimi K1.5. Its workspace and programs are role-specific.
-    Pmul1xF16K1p5,
 }
 
 const FP8_EXPORTS: [u32; 7] = [1, 16, 80, 128, 256, 1024, 4096];
@@ -55,21 +50,14 @@ const NATIVE_EXPORTS: [u32; 5] = [1, 80, 256, 1024, 4096];
 
 impl SparkBackend {
     /// The backend a Spark worker loads for `catalog`, in the worker's own
-    /// selection order (EXLR8 format, then FP8-family, then EXL3, then native).
+    /// selection order (FP8-family, then EXL3, then native).
     pub fn for_catalog(catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> anyhow::Result<Self> {
         let geometry = catalog.routed_experts().geometry()?;
         Ok(Self::for_formats(geometry,
-            catalog.exlr8_codec(),
             catalog.fp8().is_some(), catalog.exl3().is_some()))
     }
 
-    pub fn for_formats(geometry: cuteafd_core::ExpertGeometry, exlr8: Option<Exlr8Codec>, fp8: bool, exl3: bool) -> Self {
-        if let Some(codec) = exlr8 {
-            return match codec {
-                Exlr8Codec::E4m3V2 => Self::Exlr8,
-                Exlr8Codec::Pmul1xF16K1p5 => Self::Pmul1xF16K1p5,
-            };
-        }
+    pub fn for_formats(geometry: cuteafd_core::ExpertGeometry, fp8: bool, exl3: bool) -> Self {
         if fp8 { Self::Fp8 }
         else if exl3 { Self::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry)) }
         else if geometry.same_shape(&cuteafd_core::ExpertGeometry::DEEPSEEK_V41) { Self::V41 }
@@ -85,7 +73,6 @@ impl SparkBackend {
     /// full live-row extent and dispatches consecutive slices to this owner.
     pub fn decode_handoff_rows(self, coordinator_rows: u32) -> u32 {
         match self {
-            Self::Exlr8 | Self::Pmul1xF16K1p5 => coordinator_rows.min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32),
             // Non-V4.1 Native MXFP4 (DeepSeek V4 Flash/Pro) exports [1, 80, 256, 1024, 4096];
             // above 80 rows it switches to the 256-row recipe (atomic FP32 on Pro, slice 32->128
             // on Flash). Keep decode handoffs <= 80 rows and chunk wider batches on the coordinator.
@@ -115,7 +102,6 @@ impl SparkBackend {
             Self::Fp8 => FP8_EXPORTS.to_vec(),
             Self::Native => NATIVE_EXPORTS.to_vec(),
             Self::V41 => cuteafd_core::V41_TARGET_CAPACITIES.map(|n| n as u32).to_vec(),
-            Self::Exlr8 | Self::Pmul1xF16K1p5 => vec![cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32, 4096],
         }
     }
 

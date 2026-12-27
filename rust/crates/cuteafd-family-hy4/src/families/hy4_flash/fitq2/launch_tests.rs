@@ -49,7 +49,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     // A Spark opens the package alone; the server's view also names the source of its tables and tower.
     let alone = CheckpointView::select(installed.view.snapshot(), CoreView::Original)?;
     assert!(installed.view.companion().is_some() && alone.fingerprint() != installed.view.fingerprint());
-    let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?, None);
+    let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?);
     let layouts = [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]].map(|layout| (layout, fitq_decode::Request::AUTO));
     let int8 = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::CORE_INT8));
     let both = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::INT8));
@@ -103,7 +103,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         let budgets: Vec<usize> = spark_devices.iter().map(|spark| spark.used_bytes() as usize).collect();
         let admission = admit_sparks(&launch.view, &launch.catalog, &launch.bank, &working, model()?, &budgets).with_context(|| at.clone())?;
         admission.selection_for_test().validate_for(&worker(sparks)?).with_context(|| at.clone())?;
-        let refused = SparkAdmission::plan_view(&launch.view, ExpertGeometry::HY4_FLASH, None, &working, sparks, model()?, None);
+        let refused = SparkAdmission::plan_view(&launch.view, ExpertGeometry::HY4_FLASH, None, &working, sparks, model()?);
         assert!(format!("{:#}", refused.err().context("admitted with a second checkpoint")?).contains("as its workers open it"), "{at}");
         for (spark, assignment) in spark_devices.iter().zip(admission.assignments_for_test()) {
             assert_eq!(assignment.resident_bytes, bytes(spark, Category::Experts, ""), "{at}, Spark {}", assignment.rank);

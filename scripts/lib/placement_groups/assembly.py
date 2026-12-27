@@ -2,18 +2,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
 import hashlib
-import importlib.util
-from pathlib import Path
-import sys
-from types import ModuleType
 
 from .catalog import CONTEXTS, PRO_PACKAGE, V41, _job
 from .identity import parse, relative
 from .normalizer import _labels, _route, payload
 
-from . import PMUL_IMPORTER, PMUL_MODULES, PMUL_VERIFIER
+from . import ASSEMBLY_HELPERS
 
 
 def join(scope, layout, fragments, selection):
@@ -84,79 +79,13 @@ def _restore_package(files, selection):
     return {name: payload(doc) for name, doc in docs.items() if name not in consumed}
 
 
-@contextmanager
-def _load_pmul(root):
-    """Observe imports and executed helpers until placement_union returns."""
-    root = root.resolve()
-    origins = set()
-    callers = {str(root / name) for name in PMUL_MODULES}
-    previous = sys.getprofile()
-
-    def observe(frame, event, arg):
-        # Observe every module execution, plus direct calls into preloaded
-        # helpers. A stdlib I/O callback is not a PMUL module import.
-        if event == "call" and (frame.f_code.co_name == "<module>"
-                                or (frame.f_back and frame.f_back.f_code.co_filename in callers)):
-            origins.add(frame.f_code.co_filename)
-        if previous is not None:
-            previous(frame, event, arg)
-
-    spec = importlib.util.spec_from_file_location("group_pmul", root / PMUL_IMPORTER)
-    importer = importlib.util.module_from_spec(spec)
-    try:
-        sys.setprofile(observe)
-        spec.loader.exec_module(importer)
-        yield importer
-    finally:
-        sys.setprofile(previous)
-
-    # Already imported helpers need not execute again. Include their bindings.
-    pending, seen = [importer], set()
-    while pending:
-        module = pending.pop()
-        if module in seen:
-            continue
-        seen.add(module)
-        path = getattr(module, "__file__", None)
-        if path and Path(path).resolve().is_relative_to(root):
-            origins.add(path)
-            for obj in vars(module).values():
-                dependency = obj if isinstance(obj, ModuleType) else sys.modules.get(getattr(obj, "__module__", None))
-                if dependency:
-                    pending.append(dependency)
-    actual = {str(Path(path).resolve().relative_to(root)) for path in origins
-              if Path(path).is_absolute() and Path(path).resolve().is_relative_to(root)}
-    # The verified fork tree has its own pin in the set key. The verifier runs
-    # out of process, so bind its bytes without expecting an in-process import.
-    actual = {path for path in actual if not path.startswith("third_party/sparkinfer/")}
-    expected = set(PMUL_MODULES) - {PMUL_VERIFIER}
-    if actual != expected:
-        raise ValueError(f"unexpected PMUL import closure: {sorted(actual.symmetric_difference(expected))}")
-
-
-def _pmul(generic, selection, packets, root):
-    """The same native packet verifier used by the Stage 0 publisher, only on a set miss."""
-    lock = root / "third_party/sparkinfer.lock.json"
-    pin = parse(lock.read_bytes())
-    if (pin["revision"], pin["source_tree_sha256"]) != (selection.revision, selection.source_tree_sha256):
-        raise ValueError("PMUL role packets require the selected fork")
-    directory, worker = packets
-    with _load_pmul(root) as importer:
-        return importer.placement_union(generic, directory, worker, root / "third_party/sparkinfer", lock,
-                                        selection.pmul_aot_inputs)
-
-
-def assemble(selection, fragments, packets, checkout):
+def assemble(selection, fragments, checkout=None):
     """Reduce verified local jobs to both planner views."""
+    del checkout
     layout = selection.layout
-    if bool(selection.pmul_aot_inputs) != bool(packets):
-        raise ValueError("unexpected or missing PMUL packet pair")
     remaining = dict(fragments)
     generic = join("all", layout["all"], remaining, selection)
     files, empty = {}, []
-    if selection.pmul_aot_inputs:
-        generic, worker, _ = _pmul(generic, selection, packets, checkout)
-        files["all/share/PROGRAMS.spark.json"] = worker
     files["all/share/PROGRAMS.json"] = payload(generic)
     for context in CONTEXTS:
         data = payload(join(context, layout[context], remaining, selection))

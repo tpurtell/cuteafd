@@ -8,7 +8,7 @@
 #
 # Runs CPU-only (no GPU required). When the library needs libcuda.so.1 and no
 # real CUDA driver is installed (e.g. CPU-only build containers), resolves the
-# CUDA toolkit's libcuda stub just like scripts/build/programs-check.sh.
+# CUDA toolkit's libcuda stub.
 set -euo pipefail
 
 kernels=""

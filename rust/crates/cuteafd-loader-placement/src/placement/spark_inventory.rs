@@ -558,13 +558,10 @@ fn validate_runtime(execution: &SparkExecutionInventory, runtime: &QualifiedSpar
 pub fn v41_spark_inventory(assignment: &SparkAssignment, execution: &SparkExecutionInventory,
     runtime: &QualifiedSparkRuntime, sample: &cuteafd_core::RuntimeSample) -> Result<SparkRankInventory> {
     capacities(execution.compiled_capacity, execution.live_capacity, &execution.retained_capacities)?;
-    if assignment.slices.iter().any(|slice| slice.legacy().is_none()) {
-        return Err(invalid("DeepSeek V4.1 Spark inventory requires legacy expert slices"));
-    }
     if runtime.arch != "sm_121" || runtime.driver.is_empty() || runtime.physical_sms != execution.physical_sms
         || execution.load.source.is_empty() || assignment.slices.is_empty()
-        || assignment.slices.iter().any(|s| s.legacy().is_none_or(|s| s.width != execution.logical_intermediate
-            || s.stored_width != execution.stored_intermediate)) {
+        || assignment.slices.iter().any(|s| s.width != execution.logical_intermediate
+            || s.stored_width != execution.stored_intermediate) {
         return Err(invalid("assignment/execution/runtime qualification mismatch (idle rank needs no execution)"));
     }
     validate_runtime(execution, runtime)?;
@@ -925,9 +922,4 @@ mod tests {
         let mut overflow=e.clone(); overflow.load.device_staging_bytes=u64::MAX;
         assert!(v41_spark_inventory(&a,&overflow,&runtime(&overflow),&runtime_sample()).is_err());
     }
-}
-
-#[cfg(test)]
-mod checkpoint_load_tests {
-    use super::*;
 }

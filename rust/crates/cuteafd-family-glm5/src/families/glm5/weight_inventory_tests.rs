@@ -73,7 +73,6 @@ fn replay(
             &core,
             ranks,
             owners.map(|o| o[layer]),
-            false,
             native_bf16,
             |route| {
                 requests.extend(route.requests);
@@ -695,7 +694,7 @@ fn compact_real_load(owners: Option<&[u8]>, core: bool, placement: EmbedPlacemen
     let source = catalog.tensor(cfg.embedding())?;
     let source = EmbedSource::new(root.path(), &source.shard, &source.metadata, cfg.hidden)?;
     let (embedding, (weights, peers)) = TokenEmbedding::load_with(&library, source, placement, || {
-        loader.model(&cfg, cfg.layers, owners, false, layout_inventory.dense_mount)
+        loader.model(&cfg, cfg.layers, owners, layout_inventory.dense_mount)
     }, |_, bytes| loader.allocate_owner("embedding", bytes))?;
     let devices = CoordinatorDevices::new(&[0, 1])?;
     let mut inventory = crate::shared::memory::receipts::Inventory::new(
@@ -951,7 +950,7 @@ fn peer_routers_use_one_target_backing_and_replay_identical_push_bytes() -> Resu
         stream: std::ptr::null_mut(), peers: vec![crate::shared::peer_split::RankDevice {
             device: 1, stream: std::ptr::null_mut() }], arenas: Some(std::rc::Rc::new(arenas)),
         allocation_prefix: String::new(), push: Some(sink.clone()) };
-    let (_, mut peers) = loader.model(&cfg, cfg.layers, None, false, inventory.dense_mount)?;
+    let (_, mut peers) = loader.model(&cfg, cfg.layers, None, inventory.dense_mount)?;
     let _ = sink.take();
     fixture.quiet_events(&library, false)?;
     let before = fixture.events()?.matches('D').count();
@@ -1103,7 +1102,6 @@ fn mixed_mlp_arithmetic_is_refused_before_upload() -> Result<()> {
         2,
         None,
         false,
-        false,
         |_| {
             published += 1;
             Ok(())
@@ -1200,7 +1198,6 @@ fn ml4_non_native_index_query_is_refused_before_upload() -> Result<()> {
         &core,
         1,
         None,
-        false,
         false,
         |_| Ok(()),
     );
@@ -1319,7 +1316,6 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
         &core,
         2,
         None,
-        false,
         bf16_programs(),
         |r| {
             requests.extend(r.requests);
@@ -1336,7 +1332,7 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
             Device { library: &library, id: rank }, layout, crate::shared::memory::TEST_ARENA)?))
     }).collect::<Result<BTreeMap<_, _>>>()?;
     let loader = GlmLoader { arenas: Some(std::rc::Rc::new(arenas)), ..loader };
-    let layers = loader.layer(&DenseLoad::mount(&library), &cfg, 0, &checkpoint, &core, None, false)?;
+    let layers = loader.layer(&DenseLoad::mount(&library), &cfg, 0, &checkpoint, &core, None)?;
     let mut actual = crate::shared::memory::receipts::Inventory::new(
         CoordinatorDevices::new(&[0, 1])?,
         "glm.weights",
@@ -1353,44 +1349,5 @@ fn compact_ml4_query_vectors_and_native_index_equal_real_layer_requests() -> Res
         signatures(requests),
         signatures(actual.receipts.into_iter().map(|r| r.allocation))
     );
-    Ok(())
-}
-
-#[test]
-fn compact_native_shared_arenas_equal_requests() -> Result<()> {
-    use crate::shared::experts::exlr8::Exlr8Weights;
-    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-    let (dso, library) = compact_dso()?;
-    let root = tempfile::tempdir_in(dso.directory())?;
-    fixture::exlr8::fixture(root.path(), false);
-    for world in [1, 2] {
-        for rank in 0..world {
-            let plan = Residency::plan(root.path(), "mixed", 3, world, rank, ExpertSet::Shared)?;
-            let request = Exlr8Weights::shared_request(&plan)?;
-            Device {
-                library: &library,
-                id: rank as i32,
-            }
-            .run(|| -> Result<()> {
-                let weights = Exlr8Weights::load(&library, plan, 1 << 30)?;
-                let devices = CoordinatorDevices::new(&[0, 1])?;
-                let mut inventory = crate::shared::memory::receipts::Inventory::new(
-                    devices,
-                    &format!("glm.weights.gpu.{rank}.shared"),
-                    Lifetime::RESIDENT,
-                    Category::Weights,
-                    "shared weights",
-                );
-                weights.allocation_receipts(&mut inventory, "layer.3")?;
-                let actual = inventory
-                    .receipts
-                    .into_iter()
-                    .find(|r| r.allocation.view.is_none())
-                    .context("shared backing receipt")?;
-                assert_eq!(signatures([request]), signatures([actual.allocation]));
-                Ok(())
-            })?;
-        }
-    }
     Ok(())
 }

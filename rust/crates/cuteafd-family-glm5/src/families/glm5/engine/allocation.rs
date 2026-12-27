@@ -82,17 +82,6 @@ impl Census<'_> {
                 receipts: Vec::new(),
                 devices: self.devices, rank: self.rank,
             };
-            if let Some(native) = &w.native_dense {
-                for (name, buffer) in native.allocation_buffers() {
-                    actual.record(
-                        &format!("{kind}.native.{name}"),
-                        buffer,
-                        lifetime,
-                        Category::Workspace,
-                        "GLM target hooks",
-                    )?;
-                }
-            }
             if let Some(core) = &w.core {
                 if let Some(projection) = &core.projection {
                     actual.projection(&format!("{kind}.core.projection"), projection,
@@ -111,12 +100,6 @@ impl Census<'_> {
                         "GLM target hooks",
                     )?;
                 }
-            }
-            if let Some(native) = &w.native_shared {
-                let physical = self.devices.physical_device(self.rank)?;
-                actual.receipts.extend(native.workspace_receipts(
-                    &format!("{}.{kind}.native.shared", self.prefix),
-                    self.devices.location(physical)?, physical, lifetime)?);
             }
             if let Some(previous) = &shared {
                 ensure!(
@@ -392,9 +375,6 @@ impl GlmEngine<'_> {
         let devices = CoordinatorDevices::new(&physical)?;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.expert",
             Lifetime::TARGET, Category::Experts, "resident expert owners");
-        for (rank, shared) in self.native_experts.iter().enumerate() {
-            shared.allocation_receipts(&mut inventory, &format!("shared.rank.{rank}"))?;
-        }
         if let Some(pair) = &self.tp2 { pair.allocation_receipts(&mut inventory, "routed")?; }
         if let Some(whole) = &self.whole { whole.allocation_receipts(&mut inventory, "routed.rank.0")?; }
         super::resident_expert_weights(&mut inventory.receipts)?;
@@ -420,10 +400,6 @@ impl GlmEngine<'_> {
         self.weights.norm.inventory(&mut inventory, "norm")?;
         match &self.weights.head {
             super::super::weights::GlmHead::Bf16(owner) => owner.inventory(&mut inventory, "head")?,
-            super::super::weights::GlmHead::RowFp8(owner) => {
-                ensure!(self.embedding.shares_vocabulary(owner), "head and embedding do not share vocabulary owner");
-                owner.head.inventory(&mut inventory, "head")?;
-            }
             super::super::weights::GlmHead::BlockFp8(owner) => {
                 owner.values.inventory(&mut inventory,"head.values")?;
                 owner.scales.as_ref().context("FP8 head scales")?.inventory(&mut inventory,"head.scales")?;

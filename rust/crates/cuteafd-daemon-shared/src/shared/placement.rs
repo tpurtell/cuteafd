@@ -2,7 +2,7 @@
 pub mod layers;
 pub mod preweight;
 
-use cuteafd_loader_placement::plan::{checkpoint::Exlr8Codec, fitq_decode::RoutedPrograms};
+use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ExpertPackage, ModelAdmissionResponse, SparkRings};
 use cuteafd_loader_placement::{placement::SparkAssignment, placement::SparkResidentLayout, placement::SparkWorkingSet};
@@ -83,7 +83,6 @@ pub struct SparkAdmission {
     assignments: Vec<SparkAssignment>,
     execution_owners: Option<SparkExecutionOwners>,
     push_snapshot: Option<std::path::PathBuf>,
-    push_manifest: Option<String>,
     /// Qwen4 MoE Spark ranks: the contiguous target layers each rank's arena holds.
     qwen4moe: Option<std::ops::Range<usize>>,
     /// Optional Remote Engram load plan (SparkNest bulk host-push or Spark-local parallel mount read).
@@ -106,17 +105,9 @@ impl SparkAdmission {
     pub fn plan_original_for_test(snapshot: &std::path::Path, geometry: ExpertGeometry,
         catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, working: &SparkWorkingSet,
         world: usize, model: ModelAdmission) -> Result<Self> {
-        Self::plan_hqa_manifest_for_test(snapshot, geometry, catalog, working, world, model, None)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    fn plan_hqa_manifest_for_test(snapshot: &std::path::Path, geometry: ExpertGeometry,
-        catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, working: &SparkWorkingSet,
-        world: usize, model: ModelAdmission,
-        manifest: Option<&str>) -> Result<Self> {
         Self::plan_view(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
             cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?, geometry, catalog, working,
-            world, model, manifest)
+            world, model)
     }
 
     /// Test-only: builds a real EXL3 `SparkAdmission` (exact `SparkAssignment::from_catalog`,
@@ -137,7 +128,7 @@ impl SparkAdmission {
             "Spark admission catalog geometry differs from coordinator"
         );
         crate::shared::spark_topology::require_supported(catalog)?;
-        let selection = Self::selection(view, geometry, working, world, &model, None, None)?;
+        let selection = Self::selection(view, geometry, working, world, &model)?;
         let assignments = if working.spark_layers.is_empty() {
             Self::idle(world)?
         } else {
@@ -160,7 +151,6 @@ impl SparkAdmission {
             assignments,
             execution_owners: None,
             push_snapshot: None,
-            push_manifest: None,
             qwen4moe: None,
             engram_load: None,
             engram_prepopulated_map: None,
@@ -171,64 +161,12 @@ impl SparkAdmission {
 
     pub fn plan_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
         catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, working: &SparkWorkingSet,
-        world: usize, model: ModelAdmission, manifest: Option<&str>) -> Result<Self> {
-        Self::plan_view_programs(view, geometry, catalog, working, world, model, manifest, None)
-    }
-
-    pub fn plan_view_programs(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
-        catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, working: &SparkWorkingSet, world: usize,
-        model: ModelAdmission, manifest: Option<&str>, programs: Option<&cuteafd_ffi::pmul1x::RolePrograms>) -> Result<Self> {
+        world: usize, model: ModelAdmission) -> Result<Self> {
         let snapshot = view.snapshot();
-        let hybrid = view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5);
-        ensure!(hybrid == programs.is_some(), "PMUL Spark admission requires a matching validated role program");
-        let pmul = if hybrid {
-            if view.is_native_exlr8_v4() {
-                let expected = view.exlr8_v4_manifest()
-                    .context("native EXLR8 v4 Kimi Spark admission missing selected manifest")?;
-                ensure!(manifest == Some(expected.name.as_str()),
-                    "native EXLR8 v4 Kimi Spark admission manifest {:?} differs from selected '{}'",
-                    manifest, expected.name);
-            } else {
-                ensure!(manifest.is_none(), "Kimi PMUL1x-F16 has no v2 bootstrap manifest");
-            }
-            super::spark_topology::require_pmul1x_admission(&model, cuteafd_core::spark_reply::requested())?;
-            let catalog = catalog.context("Kimi PMUL Spark admission needs selected catalog")?;
-            ensure!(catalog.routed_experts().geometry()? == geometry
-                && catalog.selected_view().is_some_and(|v| v.fingerprint()==view.fingerprint()),
-                "PMUL Spark rank source or geometry differs from coordinator");
-            Some((catalog.pmul1x().context("Kimi routed catalog has no PMUL weights")?, programs.context("PMUL Spark role")?))
-        } else { None };
-        let selection = Self::selection(view, geometry, working, world, &model, manifest, programs)?;
+        let selection = Self::selection(view, geometry, working, world, &model)?;
         // Idle workers still acknowledge the identity, but need no storage package.
         let assignments = if working.spark_layers.is_empty() {
             Self::idle(world)?
-        } else if let Some((catalog, programs)) = pmul {
-            (0..world).map(|rank| SparkAssignment::from_pmul1x(catalog, working, world, rank,
-                &model.endpoints, model.rings, programs)).collect::<Result<Vec<_>>>()?
-        } else if let Some(manifest) = manifest {
-            use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-            let catalog = catalog.context("EXLR8 Spark admission needs native catalog")?;
-            ensure!(catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2)
-                && catalog.routed_experts().geometry()? == geometry,
-                "EXLR8 Spark admission catalog differs from coordinator");
-            crate::shared::spark_topology::require_world(
-                crate::shared::spark_topology::world(world)?, catalog, &working.spark_layers)?;
-            ensure!(model.endpoints.iter().all(|endpoint|
-                endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32),
-                "EXLR8 Spark admission requires FP8 K32 endpoints");
-            (0..world).map(|rank| {
-                let mut assignment = SparkAssignment { rank: u32::try_from(rank)?, resident_bytes: 0,
-                    slices: vec![], io: working.rank_endpoints_io(rank, geometry, &model.endpoints, model.rings)? };
-                for &layer in &working.spark_layers {
-                    ensure!(layer >= catalog.routed_experts().first_layer && layer < geometry.layers as usize,
-                        "EXLR8 selected layer outside native backbone");
-                    let layout = Residency::plan(snapshot, manifest, layer, world, rank, ExpertSet::Routed)?;
-                    assignment.resident_bytes = assignment.resident_bytes.checked_add(layout.resident_bytes as u64)
-                        .context("EXLR8 Spark assignment resident overflow")?;
-                    assignment.slices.push(layout.spark_slice()?.into());
-                }
-                Ok(assignment)
-            }).collect::<Result<Vec<_>>>()?
         } else {
             let catalog = catalog.context("Spark admission needs routed checkpoint headers")?;
             ensure!(catalog.routed_experts().geometry()? == geometry,
@@ -276,8 +214,7 @@ impl SparkAdmission {
             }).collect::<Result<Vec<_>>>()?
         };
         let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(snapshot)?;
-        let push_snapshot = if catalog.is_some_and(|c|
-            c.exlr8_codec() != Some(Exlr8Codec::E4m3V2) || manifest.is_some())
+        let push_snapshot = if catalog.is_some()
             && !working.spark_layers.is_empty() && assignments.iter().all(|a| a.resident_bytes > 0)
             && push_policy == crate::shared::experts::rtx::push::PushPolicy::Required {
             Some(snapshot.to_path_buf())
@@ -285,7 +222,7 @@ impl SparkAdmission {
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
         let push_view = catalog.and_then(|catalog| catalog.selected_view()).filter(|own| own.companion().is_some()).unwrap_or(view);
         ensure!(push_view.snapshot() == snapshot, "Spark admission catalog is another checkpoint than its workers'");
-        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned),
+        Ok(Self { selection, assignments, execution_owners: None, push_snapshot,
             qwen4moe: None, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: push_view.clone() })
     }
 
@@ -305,7 +242,7 @@ impl SparkAdmission {
         world: usize, model: ModelAdmission) -> Result<Self> {
         use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::ExpertArena, placement::families::qwen4::moe_experts::ExpertHome};
         let geometry = ExpertGeometry::QWEN4_MOE;
-        let selection = Self::selection(view, geometry, working, world, &model, None, None)?;
+        let selection = Self::selection(view, geometry, working, world, &model)?;
         ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16),
             "Qwen4 MoE Spark admission requires BF16 endpoints");
         let mut layers = None;
@@ -328,7 +265,7 @@ impl SparkAdmission {
         let push_snapshot = (layers.is_some() && crate::shared::experts::rtx::push::PushPolicy::for_snapshot(view.snapshot())?
             == crate::shared::experts::rtx::push::PushPolicy::Required).then(|| view.snapshot().to_path_buf());
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
-        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: None,
+        Ok(Self { selection, assignments, execution_owners: None, push_snapshot,
             qwen4moe: layers, engram_load: None, engram_prepopulated_map: None, engram_is_local_mount: false, push_view: view.clone() })
     }
 
@@ -486,7 +423,7 @@ impl SparkAdmission {
             fitq2::check_spark_decode_tiers(plan.abi, view, programs, plans().flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
         }
         model.validate(geometry)?;
-        let selection = Self::selection(view, geometry, working, world, &model, None, None)?
+        let selection = Self::selection(view, geometry, working, world, &model)?
             .with_fitq_programs(programs)?;
 
         if working.spark_layers.is_empty() {
@@ -500,7 +437,6 @@ impl SparkAdmission {
                 assignments: Self::idle(world)?,
                 execution_owners: None,
                 push_snapshot: None,
-                push_manifest: None,
                 qwen4moe: None,
                 engram_load: None,
                 engram_prepopulated_map: None,
@@ -723,7 +659,6 @@ impl SparkAdmission {
             assignments,
             execution_owners,
             push_snapshot: None,
-            push_manifest: None,
             qwen4moe: None,
             engram_load: None,
             engram_prepopulated_map: None,
@@ -973,15 +908,14 @@ impl SparkAdmission {
     }
 
     fn selection(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
-        working: &SparkWorkingSet, world: usize, model: &ModelAdmission, manifest: Option<&str>,
-        programs: Option<&cuteafd_ffi::pmul1x::RolePrograms>) -> Result<WorkerSelection> {
+        working: &SparkWorkingSet, world: usize, model: &ModelAdmission) -> Result<WorkerSelection> {
         ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
             "Spark admission working-set world differs from launched peers");
         // A worker opens the checkpoint alone, so it would refuse a fingerprint that also names a companion.
         ensure!(view.companion().is_none(), "Spark admission needs the checkpoint as its workers open it, without {}",
             view.companion().map(|companion| companion.label()).unwrap_or_default());
-        let identity = WorkerIdentity::from_view_programs(view, geometry,
-            crate::shared::spark_topology::world(world)?, manifest, programs)?;
+        let identity = WorkerIdentity::from_view(view, geometry,
+            crate::shared::spark_topology::world(world)?)?;
         WorkerSelection::new(identity, &working.spark_layers)?.with_model(model.clone())
     }
 
@@ -1275,7 +1209,6 @@ impl SparkAdmission {
             let qwen4moe = self.qwen4moe.clone();
             let assignments = self.assignments.clone();
             let layers = self.selection.layers();
-            let manifest = self.push_manifest.clone();
             let view = self.push_view.clone();
             let cancel = pending.cancellation_handle();
             let (streams, ranks) = match coordinator {
@@ -1298,12 +1231,7 @@ impl SparkAdmission {
                         let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
                         tracing::info!(elapsed_ms = started.elapsed().as_millis(),
                             "Spark push admission catalog opened");
-                        if catalog.pmul1x().is_some() {
-                            super::memory::push_pmul1x::prepare(&cuteafd_loader_placement::push_load::PushClient::default(),
-                                &snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
-                        } else if let Some(manifest) = manifest.as_deref() {
-                            super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
-                        } else if catalog.exl3().is_some() {
+                        if catalog.exl3().is_some() {
                             super::memory::push_exl3::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
                         } else if catalog.fp8().is_some() {
                             super::memory::push_fp8::prepare(&snapshot, &catalog, &assignments, offers, ranks.as_ref())
@@ -2388,12 +2316,12 @@ mod tests {
             assert_eq!(assignment.resident_bytes, arena.layout.bytes() as u64);
             assert_eq!(assignment.slices.len(), 37);
             for (slice, layer) in assignment.slices.iter().zip(&arena.layers) {
-                assert_eq!(slice.legacy(), Some(&layer.spark_slice()?));
+                assert_eq!(slice, &layer.spark_slice()?);
             }
             assert!(assignment.io.mapped_rings > 0);
         }
         // Different ranks seal different unit maps of the same layer.
-        assert_ne!(assignments[0].slices[0].legacy().unwrap().unit_map, assignments[4].slices[0].legacy().unwrap().unit_map);
+        assert_ne!(assignments[0].slices[0].unit_map, assignments[4].slices[0].unit_map);
         assert!(SparkAdmission::plan_qwen4moe(&view, &cfg, &working(vec![3, 5]), 5, model(SparkIngress::Bf16)?).is_err());
         assert!(SparkAdmission::plan_qwen4moe(&view, &cfg, &working((3..40).collect()), 5, model(SparkIngress::Fp8K32)?).is_err());
         let idle = SparkAdmission::plan_qwen4moe(&view, &cfg, &SparkWorkingSet::default(), 5, model(SparkIngress::Bf16)?)?;
@@ -2412,14 +2340,14 @@ mod tests {
         let model = idle_plan()?.selection.model().context("fixture admission model")?.clone();
         // Idle workers still seal the selected bundle, without needing weight payloads.
         let coordinator = SparkAdmission::plan_view(&compact, geometry, None,
-            &SparkWorkingSet::default(), 2, model, None)?;
+            &SparkWorkingSet::default(), 2, model)?;
         let world = crate::shared::spark_topology::world(2)?;
         let worker_view = CheckpointView::select(root.path(), CoreView::K6Compact)?;
-        let worker = WorkerIdentity::from_view(&worker_view, geometry, world, None)?;
+        let worker = WorkerIdentity::from_view(&worker_view, geometry, world)?;
         let received: WorkerSelection = serde_json::from_slice(&serde_json::to_vec(&coordinator.selection)?)?;
         received.validate_for(&worker)?;
         let hqa = WorkerIdentity::from_view(
-            &CheckpointView::select(root.path(), CoreView::Original)?, geometry, world, None)?;
+            &CheckpointView::select(root.path(), CoreView::Original)?, geometry, world)?;
         assert_ne!(worker, hqa);
         let error = received.validate_for(&hqa).unwrap_err().to_string();
         assert!(error.contains(&format!("coordinator={worker:?}")), "{error}");
@@ -2481,9 +2409,7 @@ mod tests {
                     let slices = working.spark_layers.iter().map(|&layer|
                         crate::shared::memory::push_fp8::slice(tensors, layer, world, rank, Slicing::Blocks(32)))
                         .collect::<Result<Vec<_>>>()?;
-                    let admitted = assignment.slices.iter().map(|slice|
-                        slice.legacy().context("Ergo MXFP4 requires a legacy Spark slice"))
-                        .collect::<Result<Vec<_>>>()?;
+                    let admitted: Vec<_> = assignment.slices.iter().collect();
                     assert!(admitted.iter().copied().eq(slices.iter()), "TP{world} rank {rank} onboard {onboard}: {admitted:?} != {slices:?}");
                     assert!(slices.iter().all(|slice| slice.width == slice.stored_width
                         && packaged.contains(&slice.width)), "TP{world} rank {rank}: {slices:?}");
@@ -2587,7 +2513,7 @@ mod tests {
             let report = &mut changed[0];
             match field {
                 0 => report.resident_bytes += 1,
-                1 => report.slices[0].legacy_mut().unwrap().stored_width += 128,
+                1 => report.slices[0].stored_width += 128,
                 2 => report.mapped_ring_bytes += 1,
                 3 => report.host_exchange_bytes += 1,
                 4 => report.row_indices_bytes += 1,
@@ -2595,47 +2521,6 @@ mod tests {
             }
             assert!(plan.reconcile(&changed).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn exlr8_spark_plan_reconciles_native_manifest_when_supplied() -> Result<()> {
-        let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_TEST_SNAPSHOT") else { return Ok(()); };
-        let snapshot = Path::new(&snapshot);
-        let mut catalog = cuteafd_loader::read_expert_catalog(snapshot)?;
-        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
-        let shape = catalog.routed_experts();
-        let selected = [shape.first_layer];
-        for ranks in 1..=8 {
-            crate::shared::spark_topology::require_world(
-                cuteafd_transport::expert::SparkWorld::canonical(ranks)?, &catalog, &selected)?;
-        }
-        let canonical = cuteafd_transport::expert::SparkWorld::canonical(4)?;
-        crate::shared::spark_topology::require_wire(canonical, &catalog)?;
-        for layers in [vec![], vec![shape.first_layer, shape.first_layer],
-            vec![shape.first_layer + 1, shape.first_layer], vec![0], vec![shape.layers]] {
-            let error = crate::shared::spark_topology::require_world(canonical, &catalog, &layers).unwrap_err();
-            assert!(error.to_string().contains("hosted layers"), "{layers:?}: {error:#}");
-        }
-        let geometry = catalog.routed_experts().geometry()?;
-        let working = SparkWorkingSet { spark_layers: vec![catalog.routed_experts().first_layer],
-            spark_ranks: 4, prefill_lanes: 1, ..Default::default() };
-        let mut model = fixture_model();
-        model.endpoints.iter_mut().for_each(|endpoint| endpoint.ingress = SparkIngress::Fp8K32);
-        let plan = SparkAdmission::plan_hqa_manifest_for_test(snapshot, geometry, Some(&catalog), &working,
-            4, model.clone(), Some("up1"))?;
-        assert_eq!(plan.selection.layers(), working.spark_layers);
-        for assignment in &plan.assignments {
-            assert!(assignment.resident_bytes > 0);
-            assert_eq!(assignment.slices[0].legacy().unwrap().first, 0);
-            assert_eq!(assignment.slices[0].legacy().unwrap().width, 2048);
-            assert_eq!(assignment.slices[0].legacy().unwrap().tiers, [2, 3, 4]);
-            assert_eq!(assignment.slices[0].legacy().unwrap().projection_counts.iter().flatten().sum::<u32>(), 256 * 16 * 3 / 4);
-        }
-        check_reports(&plan)?;
-        model.endpoints[0].ingress = SparkIngress::Bf16;
-        assert!(SparkAdmission::plan_hqa_manifest_for_test(snapshot, geometry, Some(&catalog), &working,
-            4, model, Some("up1")).is_err());
         Ok(())
     }
 
@@ -2658,7 +2543,7 @@ mod tests {
         let plan = SparkAdmission::plan_original_for_test(root.path(), geometry, Some(&catalog), &working, 6,
             fixture_model())?;
         assert_eq!(plan.selection.layers(), [1]);
-        assert_eq!(plan.assignments.iter().map(|rank| rank.slices[0].legacy().unwrap().stored_width).collect::<Vec<_>>(),
+        assert_eq!(plan.assignments.iter().map(|rank| rank.slices[0].stored_width).collect::<Vec<_>>(),
             [256, 384, 384, 384, 384, 256]);
         for assignment in &plan.assignments {
             assert!(assignment.resident_bytes > 0 && assignment.io.mapped_rings > 0);
@@ -2673,15 +2558,11 @@ mod tests {
     #[test]
     fn coordinator_ranks_join_every_spark_push_format() -> Result<()> {
         use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::mimo_flash_config, plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, plan::testing::write_v41_snapshot};
-        let check = |root: &Path, working: SparkWorkingSet, world: usize, geometry: Option<ExpertGeometry>,
-            manifest: Option<&str>| -> Result<()> {
-            let mut catalog = cuteafd_loader::read_expert_catalog(root)?;
-            if manifest.is_some() { cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?; }
+        let check = |root: &Path, working: SparkWorkingSet, world: usize, geometry: Option<ExpertGeometry>| -> Result<()> {
+            let catalog = cuteafd_loader::read_expert_catalog(root)?;
             let geometry = match geometry { Some(g) => g, None => catalog.routed_experts().geometry()? };
-            let mut model = fixture_model();
-            if manifest.is_some() { model.endpoints.iter_mut().for_each(|e| e.ingress = SparkIngress::Fp8K32); }
-            let plan = SparkAdmission::plan_hqa_manifest_for_test(root, geometry, Some(&catalog), &working, world, model,
-                manifest)?;
+            let model = fixture_model();
+            let plan = SparkAdmission::plan_original_for_test(root, geometry, Some(&catalog), &working, world, model)?;
             assert!(plan.pushes(), "{root:?}: the Spark ranks push");
             assert!(plan.coordinator_pushes(), "{root:?}: coordinator ranks join the push group");
             Ok(())
@@ -2692,7 +2573,7 @@ mod tests {
         write_snapshot(root.path(), &qwen4_config(3), &tensors, None);
         mark_namespace(root.path())?;
         check(root.path(), SparkWorkingSet { spark_layers: vec![0, 2], spark_ranks: 3, prefill_lanes: 1,
-            ..Default::default() }, 3, None, None)?;
+            ..Default::default() }, 3, None)?;
         // FP8.
         let root = tempfile::tempdir()?;
         let mut tensors = Vec::new();
@@ -2704,23 +2585,13 @@ mod tests {
         write_snapshot(root.path(), &mimo_flash_config(), &tensors, None);
         mark_namespace(root.path())?;
         check(root.path(), SparkWorkingSet { spark_layers: vec![1], spark_ranks: 6, prefill_lanes: 1,
-            ..Default::default() }, 6, None, None)?;
+            ..Default::default() }, 6, None)?;
         // Native (V4.1 MXFP4).
         let root = tempfile::tempdir()?;
         write_v41_snapshot(root.path());
         mark_namespace(root.path())?;
         check(root.path(), SparkWorkingSet { spark_layers: vec![17, 39], spark_ranks: 4, prefill_lanes: 2,
-            ..Default::default() }, 4, Some(ExpertGeometry::DEEPSEEK_V41), None)?;
-        // EXLR8 (installed snapshot, read-only: its own namespace marks).
-        if let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_TEST_SNAPSHOT") {
-            let snapshot = Path::new(&snapshot);
-            let catalog = cuteafd_loader::read_expert_catalog(snapshot)?;
-            let first = catalog.routed_experts().first_layer;
-            if cuteafd_loader_placement::push_load::namespace(snapshot).is_ok() {
-                check(snapshot, SparkWorkingSet { spark_layers: vec![first], spark_ranks: 4, prefill_lanes: 1,
-                    ..Default::default() }, 4, None, Some("up1"))?;
-            }
-        }
+            ..Default::default() }, 4, Some(ExpertGeometry::DEEPSEEK_V41))?;
         Ok(())
     }
 
@@ -2737,13 +2608,13 @@ mod tests {
             &working, 3, fixture_model())?;
         assert_eq!(plan.selection.layers(), [0, 2]);
         for (rank, assignment) in plan.assignments.iter().enumerate() {
-            assert_eq!(assignment.slices.iter().map(|slice| slice.layer()).collect::<Vec<_>>(), [0, 2]);
+            assert_eq!(assignment.slices.iter().map(|slice| slice.layer).collect::<Vec<_>>(), [0, 2]);
             let expected = catalog.exl3().unwrap().balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 3, rank)?;
             let other = catalog.exl3().unwrap().balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(2), 3, rank)?;
             assert_eq!(assignment.resident_bytes,
                 (expected.device_arena_layout()?.1 + other.device_arena_layout()?.1) as u64);
-            assert_eq!(assignment.slices[0].legacy().unwrap().tiers, expected.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
-            assert!(!assignment.slices[0].legacy().unwrap().projection_counts.is_empty());
+            assert_eq!(assignment.slices[0].tiers, expected.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
+            assert!(!assignment.slices[0].projection_counts.is_empty());
         }
         check_reports(&plan)
     }
@@ -2761,7 +2632,7 @@ mod tests {
             Some(&catalog), &working, 6, fixture_model())?;
         assert_eq!(admission.selection.layers(), [1]);
         for (rank, assignment) in admission.assignments.iter().enumerate() {
-            assert_eq!(assignment.slices[0].legacy().unwrap().width, 512);
+            assert_eq!(assignment.slices[0].width, 512);
             let budget = Exl3Weights::plan(&catalog, ExpertLayer::BackboneExl3Tp { layer: 1, rank, world: 6 })?;
             assert_eq!(assignment.resident_bytes, budget.resident_bytes as u64);
             let plan = push_exl3::RankPlan::new(&catalog, &[1], 6, rank, budget.resident_bytes)?;
@@ -2909,7 +2780,7 @@ mod tests {
     #[test]
     fn spark_reconciliation_refuses_each_mismatched_owner_field() -> Result<()> {
         let plan = idle_plan()?;
-        for field in 0..7 {
+        for field in 0..6 {
             let mut reports = [idle_report(0), idle_report(1)];
             match field {
                 0 => reports[1].resident_bytes = 1,
@@ -2917,13 +2788,8 @@ mod tests {
                 2 => reports[1].host_exchange_bytes = 1,
                 3 => reports[1].row_indices_bytes = 1,
                 4 => reports[1].runtime.sample.arch.clear(),
-                5 => reports[1].slices.push(cuteafd_core::SparkSlice { unit_map: None, layer: 13,
+                _ => reports[1].slices.push(cuteafd_core::SparkSlice { unit_map: None, layer: 13,
                     first: 0, width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] }.into()),
-                _ => {
-                    let slice = cuteafd_core::expert_geometry::Pmul1xSlice::for_rank(&"a".repeat(64),
-                        &"b".repeat(64), 13, 2, 1)?;
-                    reports[1].slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(slice));
-                }
             }
             let error = format!("{:#}", plan.reconcile(&reports).unwrap_err());
             assert!(error.contains("Spark rank 1"), "{error}");
@@ -4096,7 +3962,7 @@ mod tests {
 
                 let expected_io =
                     working.rank_endpoints_io(rank, geom, &model.endpoints, model.rings)?;
-                let expected_slices: Vec<cuteafd_core::RoutedSparkSlice> = layers
+                let expected_slices: Vec<cuteafd_core::SparkSlice> = layers
                     .iter()
                     .map(|&l| {
                         cuteafd_core::SparkSlice {
@@ -4132,7 +3998,7 @@ mod tests {
             bad_res[0].resident_bytes += 256;
             assert!(admission.reconcile(&bad_res).is_err());
             let mut bad_slice = reports.clone();
-            bad_slice[0].slices[0].legacy_mut().unwrap().width += 128;
+            bad_slice[0].slices[0].width += 128;
             assert!(admission.reconcile(&bad_slice).is_err());
 
             // IMPORTANT 3: For multi-layer cases, swapping layer 0 and layer 1 plans while

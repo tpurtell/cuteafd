@@ -945,14 +945,14 @@ fn carveout_device_buffer_rounds_range_tracks_ledger_and_frees_whole_slices() ->
     assert_eq!(after.total(memory_ledger::Space::Device, 0), before.total(memory_ledger::Space::Device, 0));
     assert_eq!(after.carveout_pad(0), before.carveout_pad(0));
 
-    // 2. Exact 2 MiB-aligned arena (PMUL #386 physical backing 79,974,891,520 B): zero pad, no double rounding.
-    let pmul = 79_974_891_520usize;
-    let (mut buf, tail) = library.alloc_carveout_device_buffer(pmul, &lease, tag)?;
-    assert_eq!(buf.bytes, pmul);
-    assert_eq!(tail, pmul - carveout);
+    // 2. Exact 2 MiB-aligned arena (79,974,891,520 B): zero pad, no double rounding.
+    let aligned = 79_974_891_520usize;
+    let (mut buf, tail) = library.alloc_carveout_device_buffer(aligned, &lease, tag)?;
+    assert_eq!(buf.bytes, aligned);
+    assert_eq!(tail, aligned - carveout);
     assert_eq!(memory_ledger::snapshot().carveout_pad(0) - before.carveout_pad(0), 0);
     library.free_device_buffer(&mut buf)?;
-    assert_eq!(fixture.carveout_stats(&library)?, (pmul, carveout, pmul - carveout, pmul, 0));
+    assert_eq!(fixture.carveout_stats(&library)?, (aligned, carveout, aligned - carveout, aligned, 0));
 
     // 3. Tail rounds up past carveout_available (arena = carveout + 1 B -> range = carveout + 2 MiB, tail = 2 MiB).
     let (mut buf, tail) = library.alloc_carveout_device_buffer(carveout + 1, &lease, tag)?;

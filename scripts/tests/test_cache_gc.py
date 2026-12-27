@@ -2080,16 +2080,12 @@ def test_migration_freeze_covers_subtrees_and_external_evidence(cache, tmp_path,
             with pytest.raises(PermissionError, match='hard_protected'):
                 gc._relative_candidate_parts(path, cache, allow_multihost_roots=multi)
 
-    worker = make(builds / 'renamed/worker/PROGRAMS.json')
-    backdate(worker.parents[1])
+    fork = make(builds / 'fork-ffffffff/pin')
+    backdate(fork.parent)
     key = 'd' * 32
     metadata = make(builds / 'placement-sets/sets' / ('.pending-x' if pending else key) / 'SET.json')
     metadata.write_text(json.dumps({
         'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'f' * 40,
-        'pmul_aot_inputs': {
-            'sm120': 'a' * 64, 'sm121': 'b' * 64,
-            'worker_union': hashlib.sha256(worker.read_bytes()).hexdigest(),
-        },
     }))
     writer = make(metadata.parent.parent / f'.{key}.lock')
     abandoned = metadata.parent.parent / '.pending-abandoned'
@@ -2099,10 +2095,10 @@ def test_migration_freeze_covers_subtrees_and_external_evidence(cache, tmp_path,
     result = run_script(cache, path=fake_docker(tmp_path, []))
     assert '.pending-abandoned age=' in result.stderr
     assert '.pending-partial age=' in result.stderr
-    assert 'frozen placement + pmul399-* allocated=' in result.stderr
+    assert 'frozen placement allocated=' in result.stderr
     assert result.returncode == 0, result.stderr
     assert not (builds / 'idle').exists()
-    assert writer.is_file() and abandoned.is_dir() and metadata.is_file() and worker.is_file()
+    assert writer.is_file() and abandoned.is_dir() and metadata.is_file() and fork.is_file()
     for store in gc.PLACEMENT_ROOTS:
         assert list((builds / store).rglob('data'))
 
@@ -2128,20 +2124,10 @@ def test_only_pending_marker_can_be_incomplete(cache, content):
     pending = builds / 'placement-sets/sets/.pending-x'
     make(pending / 'SET.json').write_bytes(content)
     warnings = []
-    assert gc._sealed_set_references(builds, warnings.append) == (set(), {})
+    assert gc._sealed_set_references(builds, warnings.append) == set()
     assert len(warnings) == 1 and '.pending-x age=' in warnings[0]
     pending.rename(pending.with_name('a' * 32))
     with pytest.raises(gc.LivenessError):
-        gc._sealed_set_references(builds)
-
-
-def test_pending_marker_requires_complete_pmul_identity(cache):
-    builds = cache / 'builds'
-    make(builds / 'placement-sets/sets/.pending-x/SET.json').write_text(json.dumps({
-        'schema': 1, 'required_features': [], 'set_xxh128': 'a' * 32, 'revision': 'f' * 40,
-        'pmul_aot_inputs': {'sm120': 'a' * 64},
-    }))
-    with pytest.raises(gc.LivenessError, match='incomplete PMUL identity'):
         gc._sealed_set_references(builds)
 
 
@@ -2151,7 +2137,6 @@ def test_pending_rename_before_open_rechecks_sealed_identity(cache, monkeypatch)
     key = 'a' * 32
     make(pending / 'SET.json').write_text(json.dumps({
         'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'f' * 40,
-        'pmul_aot_inputs': {'sm120': 'a' * 64, 'sm121': 'b' * 64, 'worker_union': 'c' * 64},
     }))
     original = os.open
 
@@ -2161,9 +2146,8 @@ def test_pending_rename_before_open_rechecks_sealed_identity(cache, monkeypatch)
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'open', publish)
-    revisions, evidence = gc._sealed_set_references(builds)
+    revisions = gc._sealed_set_references(builds)
     assert revisions == {'f' * 40}
-    assert 'c' * 64 in evidence
     assert not pending.exists()
 
 
@@ -2181,14 +2165,11 @@ def test_parity_dependencies_outlive_current_and_sealed_sets(cache, monkeypatch)
     builds = cache / 'builds'
     fork = 'fork-' + spec['revision'][:8]
     make(builds / fork / 'pin')
-    worker = make(builds / 'renamed/worker/PROGRAMS.json')
-    spec['pmul']['worker_union'] = hashlib.sha256(worker.read_bytes()).hexdigest()
     monkeypatch.setattr(gc, 'parity_manifest_text', lambda: json.dumps(spec))
     backdate(builds)
     selected, kept = chosen(cache)
     assert 'builds/idle' in selected
     assert 'sparkinfer' in kept['builds/' + fork]
-    assert 'parity archive worker_union' in kept['builds/renamed']
 
 
 def test_single_host_cron_mode_never_touches_commit_scoped_source_checkouts(tmp_path):

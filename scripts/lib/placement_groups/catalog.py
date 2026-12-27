@@ -4,17 +4,17 @@ from __future__ import annotations
 from .identity import relative
 
 FAMILIES = {
-    "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "nvfp4_w4a16", "exlr8_dense",
+    "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "nvfp4_w4a16",
                     "expert_partial", "expert_reply", "fir"),
     "v4": ("dsv4f", "dsv4f2", "dsv4p", "dsv4p2", "native_experts"),
     "v41": ("v41", "v41_dspark"),
-    "glm": ("glm", "glm2", "glm_stage", "glm2_stage", "exlr8"),
-    "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage", "exlr8_glmf"),
+    "glm": ("glm", "glm2", "glm_stage", "glm2_stage"),
+    "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage"),
     "glm54": ("glm54", "glm54_tp2"),
     "mimo": ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"),
     "qwen": ("qwen4", "qwen42", "qwen35", "qwen38", "qwen4moe"),
     "step5": ("step5", "step52"),
-    "kimi": ("kimik3", "kimik31", "kimi_split", "kimi_pmul1x_k2_shared", "kimi_bms_candidate"),
+    "kimi": ("kimik3", "kimik31", "kimi_split", "kimi_bms_candidate"),
     "muse": ("muse", "muse2"),
     "ml4": ("ml4", "ml42"),
     "hy4": ("hy4", "hy42", "hy4f", "hy4f2"),

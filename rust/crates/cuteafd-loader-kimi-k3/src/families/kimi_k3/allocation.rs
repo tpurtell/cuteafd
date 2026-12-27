@@ -73,9 +73,6 @@ pub const CORE_PHASES: &[&[&str]] = &[
     &["K6 FFN gate", "K6 FFN up", "gate-up"],
     &["gate-up", "activated"],
     &["activated"],
-    &["shared k2 rot", "shared k2 gate", "shared k2 up"],
-    &["shared k2 gate", "shared k2 up", "gate-up"],
-    &["shared k2 rot", "activated"],
 ];
 pub const CORE_MEET_PLANES: [&str; 3] = ["K6 attention partial", "K6 FFN partial", "K6 reduced"];
 pub const ARENA_ALIGNMENT: usize = 1024;
@@ -396,10 +393,7 @@ impl NativeLaneLayout {
             && !matches!(**name,
                 "native attention F32 partial"
                 | "native FFN F32 partial"
-                | "native attention FP8 scratch"
-                | "shared k2 partial"
-                | "shared k2 summed"
-                | "shared k2 egress"))
+                | "native attention FP8 scratch"))
             .map(|(&name, &bytes)| (name, bytes)).collect::<Vec<_>>();
         transient.sort_by_key(|&(name, bytes)| (std::cmp::Reverse(bytes), name));
         ensure!(stages.keys().all(|name| !self.operands.contains_key(name)), "duplicate Kimi core arena operand");
@@ -440,10 +434,6 @@ impl NativeLaneLayout {
     pub fn core_phases(&self) -> Vec<Vec<&'static str>> {
         CORE_PHASES
             .iter()
-            .filter(|phase| {
-                !phase.iter().any(|name| name.starts_with("shared k2 "))
-                    || self.operands.contains_key("shared k2 rot")
-            })
             .map(|phase| {
                 phase
                     .iter()
@@ -860,9 +850,6 @@ pub fn baseline_demands_for_ranks_rows(cfg: &KimiK3Config, manifest: &serde_json
         layout = layout.with_sparse_mla_rows(attention_heads, sparse_mla_chunk_rows(manifest, decode_rows)?)?
             .with_dsa(cfg, DsaScratch::from_manifest_rows(manifest, decode_rows)?)?
             .with_live_projection_rows(attention_heads, physical_ranks)?;
-    }
-    if core.shared_pmul_k2 {
-        layout = layout.with_core_stages(core.shared_k2_stages(rows, unit, physical_ranks)?)?;
     }
     let owners = cuteafd_loader_placement::placement::attention::alternating_owners(
         cfg.attention.iter().map(|kind| (*kind == KimiAttention::Mla, None)), 0)?;

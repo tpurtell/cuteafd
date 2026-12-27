@@ -132,7 +132,8 @@ fn installed_full_v41_push_host_owners_are_admitted_exactly() -> Result<()> {
                 else { CoordinatorExpertPlan::new(&catalog, &layers, gpu, usize::MAX)? };
             let dense = layout.host_staging;
             let scales = plan.scales.host_staging();
-            let extra = plan.validation.bytes() + plan.exlr8_host_bytes()?;
+            let extra = plan.host_bytes()?.checked_sub(plan.scales.host_peak()?)
+                .context("coordinator host extra underflow")?;
             assert_eq!(extra, 0, "native coded experts have no scalar/vector validation owner");
             let total = dense.bytes()? + scales.bytes()? + extra + ring;
             assert_eq!(CoordinatorExpertPlan::admit_host(&[Some(&plan)], &[dense], DEFAULT_SLOTS,

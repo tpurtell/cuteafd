@@ -45,12 +45,7 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
     run = _sandbox(repo)
     cache = repo / "peerswarm.state/caches"
     root = cache / "builds"
-    roles = Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"])
-    worker = Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"])
     inputs = {
-        "coord/roles/sm120/manifest.json": roles / "sm120/manifest.json",
-        "spark/roles/sm121/manifest.json": roles / "sm121/manifest.json",
-        "worker/worker/PROGRAMS.json": worker,
         "fork-" + LOCK["revision"][:8] + "/pin": Path(__file__).resolve().parents[2] / "third_party/sparkinfer.lock.json",
     }
     for name, source in inputs.items():
@@ -62,9 +57,7 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
     # Python GC also retains the independent replay references, even after
     # the last sealed set retires. PeerSwarm here runs in an empty sandbox.
     spec = archive_spec()
-    parity_names = {name.split("/")[0] for name, source in inputs.items()
-                    if hashlib.sha256(source.read_bytes()).hexdigest() in spec["pmul"].values()}
-    parity_names.add("fork-" + spec["revision"][:8])
+    parity_names = {"fork-" + spec["revision"][:8]}
 
     def check(live):
         selected, kept = chosen(cache)
@@ -74,10 +67,10 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
             path = "builds/" + name
             assert (path in selected) is not (live or name in parity_names), (selected, kept)
             if name in parity_names:
-                assert "pmul" in kept[path] or "sparkinfer" in kept[path]
+                assert "sparkinfer" in kept[path]
             assert plans[name]["live"] is live, plans[name]
             if live:
-                assert "pmul" in kept[path] or "sparkinfer" in kept[path]
+                assert "sparkinfer" in kept[path]
                 assert any("placement-sets" in r for r in plans[name]["live_reasons"])
 
     check(False)
@@ -88,12 +81,10 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
         path = Path(os.environ["CUTEAFD_GROUP_TEST_" + kind.upper()])
         archives[kind] = path, _archive(path, digest)
     layout = {"packages": []}
-    workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout)}
-    publisher = _module("recovery_pmul", "scripts/build/export-placement-inputs.py")
+    workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout, None)}
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]
-                                                           for k, (_, m) in archives.items()}), publisher.pmul_inputs())
-    assert selection.pmul_aot_inputs == archives["all"][1]["pmul_aot_inputs"]
+                                                           for k, (_, m) in archives.items()}))
     groups = [store.produce(root, job, workers.__getitem__) for job in workers]
     pins = {g.job.identity(): g.receipt_xxh128 for g in groups}
     directory = repo / "attempt"
@@ -147,7 +138,7 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
 
     def produce(resume=True):
         return journal.produce_journaled(root, workers, pins, *seed_inputs, selection, worker=generate,
-                                         packets=(roles, worker), directory=directory, resume=resume)
+                                         directory=directory, resume=resume)
 
     sets = root / "placement-sets/sets"
     sync = store._sync
@@ -159,7 +150,7 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
         os._exit(42)
 
     _crash(journal.produce_journaled, root, workers, pins, *seed_inputs, selection,
-           worker=die_in_worker, packets=(roles, worker), directory=directory)
+           worker=die_in_worker, directory=directory)
     check(True)
     journal.abandon_producer(root, directory, seed_inputs[2], selection, workers)
     check(False)

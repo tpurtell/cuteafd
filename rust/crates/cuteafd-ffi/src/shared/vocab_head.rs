@@ -1,7 +1,7 @@
 //! Vocabulary head for a few rows (`native/shared/cuda/vocab_head_rows.cu`):
 //! FP32-accumulated BF16 projection that reads the head once per 8 rows.
 use crate::NativeLibrary;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use std::ffi::c_void;
 
 /// Most rows [`NativeLibrary::vocab_head_rows`] is used for (three passes;

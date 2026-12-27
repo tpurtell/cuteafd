@@ -267,7 +267,7 @@ impl<'a> Qwen4MoeWeights<'a> {
     }
 
     /// Physical roots of the one arena, and each layer's sealed unit-map slice.
-    pub(super) fn loaded_residency(&self, library: &NativeLibrary) -> Result<(u64, Vec<cuteafd_core::RoutedSparkSlice>)> {
+    pub(super) fn loaded_residency(&self, library: &NativeLibrary) -> Result<(u64, Vec<cuteafd_core::SparkSlice>)> {
         let physical = [library.cuda_get_device()?];
         let mut inventory = Inventory::new(
             cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?, "spark",
@@ -873,7 +873,7 @@ mod tests {
         assert!(bind.contains("self.flush_staged()?"), "layer change must flush staged waves");
 
         let backend = include_str!("backend.rs");
-        assert!(backend.contains("Self::Exlr8(_) | Self::Qwen4Moe(_) => true"));
+        assert!(backend.contains("Self::Qwen4Moe(_) => true"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.prepare_waves(extent)"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.flush_staged()"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.has_staged()"));

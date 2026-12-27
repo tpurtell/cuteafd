@@ -1,8 +1,8 @@
-"""Dense operand export catalog checks without importing CUDA."""
+"""Dense AOT, family-scope, and pinned-fork fixture contract checks without importing CUDA."""
 import ast
+import functools
 from functools import partial
 import importlib.util
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -34,225 +34,21 @@ def cmake_flags(role, env):
     return dict(line[2:].split("=", 1) for line in result.stdout.splitlines() if line.startswith("-D"))
 
 
-def catalog(monkeypatch, families=("glm", "glmf")):
-    path = ROOT / "python/tools/aot/export_b12x_exlr8_dense_aot.py"
+def _minimax_catalog(monkeypatch):
+    path = ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"
     tree = ast.parse(path.read_text())
-    namespace = {"partial": partial}
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(float32="torch.float32"))
-    nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.Assign))]
-    for name, compilers in (
-        ("trellis_linear", ("compile_trellis_linear_aot",)),
-        ("scaled_linear", ("compile_scaled_linear_aot",)),
-        ("dense_mxfp8", ("compile_dense_mxfp8_aot", "compile_dense_mxfp8_quant_aot")),
-        ("fp8_row_embedding", ("compile_fp8_row_embedding_aot",)),
-        ("trellis_transform", ("compile_trellis_input_aot", "compile_trellis_output_aot")),
-        ("native_dense", ("compile_swiglu_split_aot",
-                          "compile_f32_narrow_pack_aot")),
-        ("pointwise", ("compile_bf16_projection_aot",)),
-    ):
-        fake = types.ModuleType("b12x.integration.cuteafd." + name)
-        for compiler in compilers:
-            setattr(fake, compiler, lambda **kwargs: kwargs)
-        monkeypatch.setitem(sys.modules, fake.__name__, fake)
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
-    return namespace["programs"](families=families)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "minimax_programs")
+    fake = types.ModuleType("b12x.integration.cuteafd.dense_mxfp8")
+    fake.compile_dense_mxfp8_aot = lambda **kwargs: kwargs
+    fake.compile_dense_mxfp8_quant_aot = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    namespace = {"functools": functools}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace["minimax_programs"]()
 
 
-def test_segmented_group_launch_covers_the_pinned_expert_domain():
-    path = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd/exlr8_glue.py"
-    tree = ast.parse(path.read_text())
-    group = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_Group")
-    initializer = next(node for node in group.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
-    domain = next(node.value for node in initializer.body if isinstance(node, ast.Assign)
-                  and any(isinstance(target, ast.Attribute) and target.attr == "expert_domain"
-                          for target in node.targets))
-    expression = compile(ast.Expression(domain), str(path), "eval")
-    for experts in (1, 256, 257, 288, 512):
-        block = eval(expression, {"experts": experts})
-        assert experts <= block <= 1024
-        assert block == (256 if experts <= 256 else 512)
-    segments = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_GroupSegments")
-    launch = next(node for node in ast.walk(segments) if isinstance(node, ast.Call)
-                  and isinstance(node.func, ast.Attribute) and node.func.attr == "launch")
-    block = next(keyword.value for keyword in launch.keywords if keyword.arg == "block")
-    assert ast.unparse(block) == "(self.expert_domain, 1, 1)"
-
-
-def test_dense_trellis_catalog_has_native_full_shapes(monkeypatch):
-    entries = catalog(monkeypatch)[:4]
-    assert [name for name, _, _, _ in entries] == [
-        "trellis_q_b", "trellis_o", "trellis_gate_up", "trellis_down"]
-    assert [(p["input_features"], p["output_features"], p["sharded_side"])
-            for _, _, p, _ in entries] == [
-        (2048, 16384, 1), (16384, 6144, 2), (6144, 12288, 1), (12288, 6144, 2)]
-    for _, op, params, thunk in entries:
-        assert op == "trellis_linear"
-        assert params["max_rows"] == 4096
-        assert params["bits"] == 4 and params["codebook"] == "e4m3"
-        assert params["rotation_count"] == 4
-        assert thunk() == params
-
-
-def test_dense_a8_catalog_is_additive_and_quantizes_each_width_once(monkeypatch):
-    entries = catalog(monkeypatch, ("glm",))
-    first_a8 = next(i for i, (_, op, _, _) in enumerate(entries) if op == "dense_mxfp8")
-    assert all(not name.endswith("_a8") for name, *_ in entries[:first_a8])
-    assert all(op in ("dense_mxfp8", "dense_mxfp8_quant") for _, op, _, _ in entries[first_a8:])
-    cores = [(name, p, thunk) for name, op, p, thunk in entries if op == "dense_mxfp8"]
-    assert len(cores) == 8
-    assert {p["input_features"] for _, p, _ in cores} == {2048, 6144, 8192, 12288, 16384}
-    for name, params, thunk in cores:
-        assert name.endswith("_a8") and params["input_dtype"] == "f16"
-        assert params["encoding"] == "trellis" and params["rotation_count"] == 4
-        assert thunk() == params
-    quant = [(name, p, thunk) for name, op, p, thunk in entries if op == "dense_mxfp8_quant"]
-    assert len(quant) == 5
-    assert {p["input_features"] for _, p, _ in quant} == {p["input_features"] for _, p, _ in cores}
-    assert all(thunk() == params for _, params, thunk in quant)
-
-
-def test_dense_tp2_catalog_halves_only_the_owned_axis(monkeypatch):
-    entries = {name: (op, params, thunk)
-               for name, op, params, thunk in catalog(monkeypatch, ("glm",))}
-    assert len(entries) == 60
-    for name in ("trellis_q_b", "trellis_o", "trellis_gate_up", "trellis_down",
-                 "int4_q_b", "int4_o"):
-        op, full, _ = entries[name]
-        half_op, half, thunk = entries[name + "_tp2"]
-        axis = "output_features" if full["sharded_side"] == 1 else "input_features"
-        expected = dict(full, **{axis: full[axis] // 2})
-        assert half_op == op
-        assert half == expected
-        assert half["max_rows"] == 4096
-        assert thunk() == half
-    assert not any(name.endswith("_tp2") and name.startswith(("mxfp8", "fp8_row"))
-                   for name in entries)
-
-
-def test_dense_has_opt_in_sm_comparison_group(monkeypatch):
-    spec = importlib.util.spec_from_file_location("sm_exports", ROOT / "scripts/build/compare-sm-exports.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    name, exporter, args = next(j for j in module.jobs("all") if j[0] == "exlr8-dense-trellis")
-    assert exporter == "export_b12x_dsv4_aot.py"
-    assert args[:2] == ["--geometry", "exlr8_dense"]
-    assert args[3].split(",") == [name for name, _, _, _ in catalog(monkeypatch)[:4]]
-    groups = [j for j in module.jobs("all") if j[0].startswith("exlr8-dense-")
-              and not j[0].startswith("exlr8-dense-scope-")]
-    for group, _, args in groups:
-        assert args[-2:] == ["--dense-trellis-families",
-                             "glm,glmf" if "-geometry-" in group else "glm"]
-    scopes = [j for j in module.jobs("all") if j[0].startswith("exlr8-dense-scope-")]
-    assert [args for _, _, args in scopes] == [
-        ["--geometry", "exlr8_dense", "--dense-trellis-families", family] for family in ("glm", "glmf")]
-    selected = [name for _, _, args in groups for name in args[3].split(",")]
-    assert sorted(selected) == sorted(name for name, _, _, _ in catalog(monkeypatch))
-    assert "exlr8_dense" not in module.GEOMETRIES
-
-def test_exlr8_coordinator_enables_dense_and_both_stage_geometries(tmp_path):
-    import subprocess
-
-    cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
-    # The shared stages must be present exactly once with or without GLM.
-    for glm in (False, True):
-        source = tmp_path / str(glm)
-        source.mkdir()
-        (source / "CMakeLists.txt").write_text("\n".join([
-            "cmake_minimum_required(VERSION 3.18)",
-            "project(exlr8_scope NONE)",
-            "set(CUTEAFD_CUDA_ARCHITECTURES 120)",
-            "set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)",
-            'set(CUTEAFD_GLM_GEOMETRIES "glm;glm2")',
-            f'set(CUTEAFD_ENABLE_GLM_AOT {"ON" if glm else "OFF"})',
-            "set(CUTEAFD_ENABLE_EXLR8_AOT ON)",
-            "set(CUTEAFD_EXLR8_FAMILIES glm)",
-            "add_custom_target(cuteafd_verify_sparkinfer_source)",
-            f'include("{cmake}")',
-            'file(WRITE "${CMAKE_BINARY_DIR}/scope.txt" "${CUTEAFD_PROGRAM_GEOMETRY}")',
-        ]))
-        build = source / "build"
-        result = subprocess.run(["cmake", "-S", str(source), "-B", str(build)],
-                                capture_output=True, text=True, timeout=120)
-        assert result.returncode == 0, result.stdout + result.stderr
-        geometries = (build / "scope.txt").read_text().split(",")
-        assert len(geometries) == len(set(geometries))
-        for geometry in ("exlr8", "exlr8_dense", "glm_stage", "glm2_stage"):
-            assert geometries.count(geometry) == 1
-        assert ("glm" in geometries) == glm
-
-
-def test_bf16_core_is_static_and_matches_f16_geometry(monkeypatch):
-    entries = {name: (op, params, thunk)
-               for name, op, params, thunk in catalog(monkeypatch)}
-    for name, (op, params, thunk) in entries.items():
-        if name.startswith("trellis_") and name.endswith("_bf16") and op == "trellis_linear":
-            base = entries[name.removesuffix("_bf16")][1]
-            assert params == dict(base, input_dtype="bf16")
-            assert thunk() == params
-    assert sum(op == "trellis_linear" and p.get("input_dtype") == "bf16"
-               for op, p, _ in entries.values()) == 17
-
-
-def test_geometry_catalog_is_deduplicated_and_a16_only(monkeypatch):
-    import hashlib
-    import json
-
-    entries = catalog(monkeypatch)
-    legacy = [(name, op, params) for name, op, params, _ in entries[:60]]
-    assert hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() == (
-        "a35a432bf52b58c0611ae59aa05bddcc27eadbacc83e0d199077cd53fef6addd")
-    assert len(entries) == 102
-    assert len({name for name, *_ in entries}) == len(entries)
-    geometries = []
-    for name, op, params, thunk in entries:
-        if op in ("trellis_linear", "scaled_linear", "fp8_row_embedding"):
-            geometries.append((op, tuple(sorted(params.items()))))
-        assert thunk() == params
-    assert len(geometries) == len(set(geometries))
-    new = entries[60:]
-    assert len([1 for _, op, _, _ in new if op == "trellis_linear"]) == 18
-    assert len([1 for _, op, p, _ in new if op == "scaled_linear" and p["encoding"] == "mxfp8"]) == 10
-    assert not any("glmf" in name or name.endswith("_a8") for name, *_ in new)
-    assert not any(op in ("dense_mxfp8", "dense_mxfp8_quant") for _, op, _, _ in new)
-    shapes = {(p["input_features"], p["output_features"], p["sharded_side"])
-              for _, op, p, _ in new if op == "scaled_linear"}
-    assert (4096, 32, 1) in shapes and (128, 8192, 1) in shapes
-    assert sum(name == "trellis_k8192_n4096_s2" for name, *_ in new) == 1
-
-
-def test_dense_family_scope_preserves_legacy_and_unions_shared_geometry(monkeypatch):
-    import hashlib
-    import json
-    import pytest
-
-    glm = catalog(monkeypatch, ("glm",))
-    flash = catalog(monkeypatch, ("glmf",))
-    union = catalog(monkeypatch, ("glm", "glmf"))
-    triples = lambda entries: [(name, op, params) for name, op, params, _ in entries]
-    assert len(glm) == 60
-    assert hashlib.sha256(json.dumps(triples(glm), sort_keys=True).encode()).hexdigest() == (
-        "a35a432bf52b58c0611ae59aa05bddcc27eadbacc83e0d199077cd53fef6addd")
-    assert triples(union[:len(glm)]) == triples(glm)
-    assert len(flash) == 58
-    assert len(union) == 102
-    glm_names = {name for name, *_ in glm}
-    flash_names = {name for name, *_ in flash}
-    assert glm_names | flash_names == {name for name, *_ in union}
-    reused = glm_names & flash_names
-    assert len(reused) == 16
-    assert {"swiglu_split_i6144", "swiglu_split_i12288",
-            "f32_narrow_pack_n128_p160", "f32_narrow_pack_n32_p160"} <= reused
-    assert not any(op in ("dense_mxfp8", "dense_mxfp8_quant") for _, op, _, _ in flash)
-    assert triples(catalog(monkeypatch, ("glmf", "glm", "glmf"))) == triples(union)
-    for families in ((), ("kimik3",), ("glm", "unknown")):
-        with pytest.raises(ValueError, match="families"):
-            catalog(monkeypatch, families)
-
-
-def test_minimax_native_mxfp8_a8_catalog_preserves_shipping_exlr8(monkeypatch):
-    triples = lambda entries: [(name, op, params) for name, op, params, _ in entries]
-    shipping = catalog(monkeypatch)
-    native = catalog(monkeypatch, ("minimax",))
+def test_minimax_native_mxfp8_a8_catalog(monkeypatch):
+    native = _minimax_catalog(monkeypatch)
     assert len(native) == 20
     assert len({name for name, *_ in native}) == len(native)
     gemms = [(name, params) for name, op, params, _ in native if op == "dense_mxfp8"]
@@ -282,34 +78,9 @@ def test_minimax_native_mxfp8_a8_catalog_preserves_shipping_exlr8(monkeypatch):
         "mxfp8_k6144_n4096_s1_a8", "mxfp8_k6144_n256_s1_a8", "mxfp8_k6144_n6144_s1_a8",
         "mxfp8_k6144_n1536_s1_a8", "mxfp8_k4096_n6144_s1_a8", "mxfp8_k1536_n6144_s1_a8",
         "quant_k4096_bf16_a8", "quant_k1536_bf16_a8"}
-    union = catalog(monkeypatch, ("minimax", "glmf", "glm", "minimax"))
-    assert triples(union) == triples(shipping) + triples(native)
-    assert len({name for name, *_ in union}) == len(union)
 
 
-def test_flash_index_companions_pack_native_bf16_weights_without_quantization(monkeypatch):
-    entries = {name: (op, params, thunk)
-               for name, op, params, thunk in catalog(monkeypatch, ("glmf",))}
-    for outputs in (32, 128):
-        op, params, thunk = entries[f"bf16_projection_k4096_n{outputs}"]
-        assert op == "bf16_projection"
-        assert params == {"width": 4096, "outputs": outputs, "output_dtype": "torch.float32"}
-        assert thunk() == params
-    # MXFP8 key projection occupies columns0:128; native BF16 weights/gate
-    # projections fill128:160 and160:288 without touching those key columns.
-    for width, column in ((32, 128), (128, 160)):
-        op, params, thunk = entries[f"f32_narrow_pack_n{width}_p288"]
-        assert op == "f32_narrow_pack"
-        assert params == {"width": width, "pitch": 288}
-        assert column + width <= params["pitch"]
-        assert thunk() == params
-    glm_names = {name for name, *_ in catalog(monkeypatch, ("glm",))}
-    assert "bf16_projection_k4096_n128" not in glm_names
-    assert "f32_narrow_pack_n128_p288" not in glm_names
-    assert "f32_narrow_pack_n32_p288" not in glm_names
-
-
-def test_shared_scope_knob_keeps_k6_default_and_native_family_fallback():
+def test_dense_family_scopes_preserves_canonical_order_and_rejects_unknown():
     import pytest
 
     path = ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"
@@ -318,49 +89,20 @@ def test_shared_scope_knob_keeps_k6_default_and_native_family_fallback():
     namespace = {}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
     scope = namespace["dense_family_scopes"]
-    assert scope(None, "glm") == (("kimik3",), ("glm",))
-    assert scope(None, "glmf") == (("kimik3",), ("glmf",))
-    assert scope("glm", "glmf") == (("glm",), ("glm",))
-    assert scope("glmf", "glm") == (("glmf",), ("glmf",))
-    assert scope("glmf,kimik3,glm,glm", "glm") == (("kimik3", "glm", "glmf"), ("glm", "glmf"))
-    assert scope("kimik3", "glm") == (("kimik3",), ())
-    assert scope("step5", "glm") == (("step5",), ())
-    assert scope("ml4", "glm") == (("ml4",), ())
-    assert scope("ml4,glmf,step5,glm", "glm") == (("glm", "glmf", "step5", "ml4"), ("glm", "glmf"))
-    assert scope("step5,glmf,glm", "glm") == (("glm", "glmf", "step5"), ("glm", "glmf"))
-    assert scope("ernie55f", None) == (("ernie55f",), ())
-    assert scope("ernie55f,hy4,kimik3,glmf", "glm") == (
-        ("kimik3", "glmf", "hy4", "ernie55f"), ("glmf",))
-    for families in ("", "glm,", "other"):
+    assert scope(None) == ("kimik3",)
+    assert scope("glm") == ("glm",)
+    assert scope("glmf") == ("glmf",)
+    assert scope("glmf,kimik3,glm,glm") == ("kimik3", "glm", "glmf")
+    assert scope("kimik3") == ("kimik3",)
+    assert scope("step5") == ("step5",)
+    assert scope("ml4") == ("ml4",)
+    assert scope("ml4,glmf,step5,glm") == ("glm", "glmf", "step5", "ml4")
+    assert scope("step5,glmf,glm") == ("glm", "glmf", "step5")
+    assert scope("ernie55f") == ("ernie55f",)
+    assert scope("ernie55f,hy4,kimik3,glmf") == ("kimik3", "glmf", "hy4", "ernie55f")
+    for families in ("", "glm,", "other", "minimax"):
         with pytest.raises(ValueError, match="dense-trellis-families"):
-            scope(families, "glm")
-
-
-def test_native_dense_scope_preserves_existing_table_metadata():
-    path = ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"
-    tree = ast.parse(path.read_text())
-    branch = next(node for node in ast.walk(tree)
-                  if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
-                  and ast.unparse(node.test) == "name == 'exlr8_dense'")
-    assignment = next(node for node in branch.body if isinstance(node, ast.Assign))
-    assert ast.literal_eval(assignment.value) == {"abi_version": 1}
-
-
-
-def test_native_shared_owner_is_family_neutral_and_glm_keeps_its_buffers():
-    shared = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exlr8/shared.rs").read_text()
-    engine = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine.rs").read_text()
-    family = (ROOT / "rust/crates/cuteafd-family-glm5/src/families/glm5/mod.rs").read_text()
-    assert "family: KernelFamily" in shared
-    assert "shared_workspace_bytes(programs, family, ROWS)" in shared
-    assert "programs, self.family, ROWS, self.workspace" in shared
-    production = shared.split("#[cfg(test)]", 1)[0]
-    assert "Workspace" not in production and "KernelFamily::Glm" not in production
-    assert "residency::shared_arena(&plans)" in production
-    assert "Exlr8Weights::load_into" in production
-    assert "execution.seal_graph_storage()?" in shared
-    assert "w.x.buffer,\n                w.shared.buffer" in engine
-    assert "cuteafd_ffi::exlr8::KernelFamily::Glm,\n                devices.len(), rank" in family
+            scope(families)
 
 
 def _minimax_bms_constant_modules():
@@ -432,16 +174,12 @@ def test_minimax_msa_fixture_matches_pinned_fork_without_cuda():
 
 def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, tmp_path):
     import json
-    import subprocess
     import pytest
 
-    native = catalog(monkeypatch, ("minimax",))
+    native = _minimax_catalog(monkeypatch)
     tree = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
     branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
                   and ast.unparse(node.test) == "'minimax' in geometries")
-    fake = types.ModuleType("export_b12x_exlr8_dense_aot")
-    fake.minimax_programs = lambda: native
-    monkeypatch.setitem(sys.modules, fake.__name__, fake)
     for module_name, compiler in (("minimax_indexer", "compile_minimax_index_aot"),
                                   ("minimax_attention", "compile_minimax_attention_aot")):
         module = types.ModuleType("b12x.integration.cuteafd." + module_name)
@@ -464,7 +202,7 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
     module.compile_nvfp4_wire_rows_aot = lambda **kwargs: kwargs
     monkeypatch.setitem(sys.modules, module.__name__, module)
     namespace = {"geometries": ["minimax"], "manifest": {"families": {}, "family_capacities": {}},
-                 "work": [], "CHECKPOINT_CONTEXTS": {},
+                 "work": [], "CHECKPOINT_CONTEXTS": {}, "minimax_programs": lambda: native,
                  "args": types.SimpleNamespace(decode_rows=64, prefill_rows=4096, max_context=1048576)}
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                and node.name in ("geometry_context", "minimax_sparse_programs", "minimax_producer_programs",
@@ -563,17 +301,16 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
     namespace.update(family="glmf", suffix="sentinel", op="attention")
     exec(compile(ast.Module(body=[stem], type_ignores=[]), "stem", "exec"), namespace)
     assert namespace["stem"] == "glmf_sentinel"
-    # MiniMax cannot accidentally enter either pre-existing family scope.
+    # MiniMax cannot accidentally enter the dense-trellis family scope.
     scope_node = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                       and node.name == "dense_family_scopes")
     exec(compile(ast.Module(body=[scope_node], type_ignores=[]), "scope", "exec"), namespace)
     with pytest.raises(ValueError):
-        namespace["dense_family_scopes"]("minimax", None)
+        namespace["dense_family_scopes"]("minimax")
 
     _, scopes = aot.config_scopes(dict(FAMILY="minimax_m3", MODEL_ID="fixture/minimax", SPARK_COUNT="2"))
     assert scopes["CUTEAFD_WIP_MINIMAX_AOT"] == "ON"
     assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "minimax:nvfp4a4"
-    assert scopes.get("CUTEAFD_WIP_EXLR8_AOT", "OFF") == "OFF"
     assert cmake_flags("coordinator", scopes)["CUTEAFD_ENABLE_MINIMAX_AOT"] == "ON"
     assert cmake_flags("expert", scopes)["CUTEAFD_ENABLE_MINIMAX_AOT"] == "OFF"
 
@@ -590,13 +327,11 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
     matrix.write_text(json.dumps({"entries": [{"name": "minimax", "family": "minimax_m3", "config": "minimax.config"}]}))
     derived, _ = release.derive(tmp_path, matrix, "minimax", {})
     assert derived["CUTEAFD_RELEASE_MINIMAX_AOT"] == "ON"
-    assert derived["CUTEAFD_RELEASE_EXLR8_AOT"] == "OFF"
     assert release.requirements(tmp_path, matrix, "minimax")[0]["programs"] == ["minimax"]
     placement = load("minimax_placement_inputs", "scripts/build/export-placement-inputs.py")
     args = next(args for name, _, args in placement.export_jobs() if name == "programs")
     assert "minimax" in args[args.index("--geometry") + 1].split(",")
     assert "minimax" not in args[args.index("--dense-trellis-families") + 1].split(",")
-    assert "minimax" not in args[args.index("--exlr8-family") + 1].split(",")
 
     (tmp_path / "CMakeLists.txt").write_text("\n".join([
         "cmake_minimum_required(VERSION 3.18)", "project(minimax_scope NONE)",
@@ -604,13 +339,13 @@ def test_minimax_dispatch_cmake_release_and_placement_scopes_agree(monkeypatch, 
         "set(CUTEAFD_ENABLE_MINIMAX_AOT ON)",
         "add_custom_target(cuteafd_verify_sparkinfer_source)",
         f'include("{ROOT / "native/cmake/shared/dsv4_programs.cmake"}")',
-        'file(WRITE "${CMAKE_BINARY_DIR}/scope.json" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}|${CUTEAFD_EXLR8_FAMILIES}")',
+        'file(WRITE "${CMAKE_BINARY_DIR}/scope.json" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}")',
     ]))
     build = tmp_path / "build"
     result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build)],
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (build / "scope.json").read_text() == "minimax,expert_reply||"
+    assert (build / "scope.json").read_text() == "minimax,expert_reply|"
 
 
 def minimax_forward_fixture():
@@ -703,9 +438,7 @@ def test_minimax_producer_fixture_matches_pinned_fork_without_cuda():
 
 def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkeypatch, tmp_path):
     import dataclasses
-    import functools
     import json
-    import subprocess
     import pytest
 
     tree = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
@@ -902,12 +635,12 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
             *(f"set({key} {value})" for key, value in flags.items()),
             "add_custom_target(cuteafd_verify_sparkinfer_source)",
             f'include("{ROOT / "native/cmake/shared/dsv4_programs.cmake"}")',
-            'file(WRITE "${CMAKE_BINARY_DIR}/scope.json" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}|${CUTEAFD_EXLR8_FAMILIES}")',
+            'file(WRITE "${CMAKE_BINARY_DIR}/scope.json" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}")',
         ]))
         result = subprocess.run(["cmake", "-S", str(root), "-B", str(root / "build")],
                                 capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout + result.stderr
-        assert (root / "build/scope.json").read_text() == expected + "|inkling2|"
+        assert (root / "build/scope.json").read_text() == expected + "|inkling2"
     fp8 = (ROOT / "native/cmake/shared/fp8_moe.cmake").read_text()
     assert 'set(package "${CMAKE_CURRENT_BINARY_DIR}/fp8/fp8-inkling2-mxfp8")' in fp8
     for script in ("build-wip-artifacts.sh", "build-release-artifacts.sh"):
@@ -918,7 +651,6 @@ def test_qwen4_moe_coordinator_exports_the_mc_compact_dense_trellis_core(tmp_pat
     """#610: the SM120 Qwen4 MoE coordinator scope carries qwen4moe's K6/K8 dense trellis shapes
     (the MC compact views); the SM121 Spark scope stays routed W8A8 only. The placement export
     requests the same family."""
-    import subprocess
     cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     for role, expected in (("coordinator", "qwen4moe,qwen4moe_fp8,dense_trellis_k6,expert_reply|qwen4moe"),
                            ("spark", "qwen4moe_fp8,expert_reply|")):
@@ -928,7 +660,6 @@ def test_qwen4_moe_coordinator_exports_the_mc_compact_dense_trellis_core(tmp_pat
             "cmake_minimum_required(VERSION 3.18)", "project(qwen4moe_scope NONE)",
             f"set(CUTEAFD_CUDA_ARCHITECTURES {120 if role == 'coordinator' else 121})",
             "set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)", "set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON)",
-            f"set(CUTEAFD_EXLR8_ROLE {role})",
             "add_custom_target(cuteafd_verify_sparkinfer_source)",
             f'include("{cmake}")',
             'file(WRITE "${CMAKE_BINARY_DIR}/scope.txt" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}")',
@@ -946,7 +677,6 @@ def test_qwen4_moe_coordinator_exports_the_mc_compact_dense_trellis_core(tmp_pat
 
 
 def test_native_segment_geometry_is_in_coordinator_and_spark_manifests(tmp_path):
-    import subprocess
     cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     for arch in (120, 121):
         source = tmp_path / str(arch)
@@ -1093,10 +823,6 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     """Review #3393 Blocker #1: wire NemoChonk dense K6/K8 and native FP8 through CMake,
     placement export, and actual export_b12x_dsv4_aot worklists (including filtered
     --only n262144_k5632_m64_f32), with zero diff on non-NemoChonk worklists."""
-    import subprocess
-    import sys
-    import pytest
-
     cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     # SM120 coordinator with CUTEAFD_ENABLE_NEMOCHONK_AOT=ON adds dense_trellis_k6 + nemochonk.
     src_sm120 = tmp_path / "sm120"
@@ -1141,7 +867,7 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
     assert "nemochonk" in programs_args[programs_args.index("--dense-trellis-families") + 1].split(",")
 
     dsv4, build_for = _dense_worklist(tmp_path, monkeypatch)
-    assert dsv4.dense_family_scopes("nemochonk", None) == (("nemochonk",), ())
+    assert dsv4.dense_family_scopes("nemochonk") == ("nemochonk",)
 
     # Actual emitted NemoChonk worklist at the shipped decode_rows=64 recipe:
     # both m64 and m128 head (F32) and body (BF16) stages plus m4096 prefill are emitted

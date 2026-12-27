@@ -8,7 +8,7 @@ use cuteafd_core::DType;
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::tile_bytes};
 use cuteafd_loader_placement::{
     formats::{native_attention::NativeLayout, trellis_core::{CoreSplit, CoreWeightLayout}},
-    plan::{Checkpoint, exlr8::dense::{DensePlan, DenseRange, DenseRecord, DenseTransform}},
+    plan::Checkpoint,
     shared::dense_read::PushWindows,
 };
 use std::{ops::Range, path::PathBuf};
@@ -34,12 +34,6 @@ struct Source {
     path: PathBuf,
     base: u64,
     bytes: usize,
-}
-
-impl From<&DenseRange> for Source {
-    fn from(range: &DenseRange) -> Self {
-        Self { path: range.path.clone(), base: range.offset, bytes: range.bytes }
-    }
 }
 
 fn tensor<'a>(checkpoint: &'a Checkpoint, name: &str)
@@ -186,28 +180,6 @@ pub(super) fn checkpoint(checkpoint: &Checkpoint, cfg: &GlmDsaConfig, core: &Cor
             rank: 0, ranks: 1, split: CoreSplit::Whole })?;
     } else {
         dequant(checkpoint, &format!("{}.weight", cfg.head()), &mut out[0].windows)?;
-    }
-    Ok(out)
-}
-
-pub(super) fn native(plans: &[DensePlan], records: &[DenseRecord]) -> Result<[Rank; 2]> {
-    let mut out = [Rank::default(), Rank::default()];
-    let records = records.iter().map(|r| (r.tensor.as_str(), r)).collect::<std::collections::HashMap<_, _>>();
-    for (rank, plan) in plans.iter().enumerate() {
-        for slice in &plan.tensors {
-            if let Some(layout) = &slice.absorbed {
-                let record = records.get(slice.tensor.as_str()).context("native KV-B source")?;
-                let [values, grid] = record.components.as_slice() else { anyhow::bail!("native KV-B components"); };
-                let head = (layout.geometry.nope + layout.geometry.values) * layout.geometry.latent;
-                Source::from(&values.source).absorb(&mut out[rank].windows, layout.first_head, layout.heads,
-                    head, Some(&Source::from(&grid.source)))?;
-            } else if slice.transform == DenseTransform::WidenBf16 {
-                for component in &slice.components {
-                    let w = slice.transform.read_window(component)?;
-                    Source::from(&component.source).rows(&mut out[rank].windows, w.row_bytes, w.rows, w.cols, 1)?;
-                }
-            }
-        }
     }
     Ok(out)
 }

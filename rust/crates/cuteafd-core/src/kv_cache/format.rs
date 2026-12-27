@@ -477,7 +477,7 @@ pub const MLA_FP8_SCALE_GROUP: usize = 128;
 /// [`MlaKvLayout::glm`] and [`MlaKvLayout::ml4_draft`] read (GLM Flash has
 /// [`GLM_FLASH_K2_MLA_KV_SERVING`]). The plan, its charges, the loaded programs, the caches,
 /// prefix pages, prefill and the launcher all follow the launch's records, target and drafter
-/// separately. GLM 5.3 checkpoints with FP8 attention weights, and EXLR8, still take only FP8
+/// separately. GLM 5.3 checkpoints with FP8 attention weights still take only FP8
 /// target records. These records are user options: fidelity and speed are measured and
 /// reported, and never decide whether a record is allowed. The code must still be shown to be
 /// correct: a launch loads the chosen records' own programs, its KV really is those records,

@@ -5,10 +5,10 @@
 //! layer), or explicit `layers` (whole attention and owner-local KV, with
 //! split FFNs). `context` remains the default where its programs exist
 //! ([`GlmContext`]); owned attention follows the shared prefill wave policy.
-use crate::{families::glm5::names::Operand, families::glm5::GlmDsaConfig, families::glm5::GlmIndexer};
+use crate::{families::glm5::names::Operand, families::glm5::GlmDsaConfig};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
-use cuteafd_core::memory_layout::{Basis, Category};
+use cuteafd_core::memory_layout::Category;
 
 pub mod admission;
 pub mod buffers;
@@ -607,7 +607,6 @@ pub fn manifest_scratch_rows(cfg: &GlmDsaConfig, split: bool, decode_rows: u64, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlmLocalFormat {
     Exl3,
-    Exlr8,
     Nvfp4 { w4a4: bool },
 }
 
@@ -875,70 +874,6 @@ fn nvfp4_inventory(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manif
             shape.topk as u64, rows, lanes, false) })
 }
 
-#[cfg(test)]
-fn exlr8_expert_costs(snapshot: &std::path::Path, selected: &str, first: usize, layers: usize,
-    router: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord]) -> anyhow::Result<Vec<ExpertCost>> {
-    exlr8_expert_costs_of(&cuteafd_loader_placement::plan::exlr8::residency::MetadataInput::open(snapshot, selected)?, first, layers, router)
-}
-
-/// Exact checkpoint-native TP2 costs; rotated ownership forbids proportional halves.
-fn exlr8_expert_costs_of(input: &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput, first: usize, layers: usize,
-    router: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord]) -> anyhow::Result<Vec<ExpertCost>> {
-    let mut costs = cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(input, &(first..layers).collect::<Vec<_>>())?;
-    // GLM keeps the lead router in its baseline; only a local TP2 layer needs a peer replica.
-    for (layer, cost) in (first..layers).zip(&mut costs) {
-        for record in router.iter().filter(|record| record.tensor.starts_with(&format!("model.layers.{layer}.mlp.gate."))) {
-            for component in &record.components {
-                cost.half[1].resident = cost.half[1].resident.checked_add((component.source.bytes as u64).max(FLOOR))
-                    .ok_or_else(|| anyhow::anyhow!("EXLR8 local router storage overflow"))?;
-            }
-        }
-    }
-    Ok(costs)
-}
-
-/// Native manifest selection is mandatory; never route EXLR8 through EXL3.
-pub fn exlr8_inventory(snapshot: &std::path::Path, selected: &str, manifest: &std::path::Path,
-    selected_layers: usize, world: usize, rows: u64, lanes: u64, exchange_f32: bool,
-    activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations) -> anyhow::Result<LocalInventory> {
-    let input = cuteafd_loader_placement::plan::exlr8::residency::MetadataInput::open(snapshot, selected)?;
-    let programs = cuteafd_loader_placement::plan::checkpoint::read_json(manifest)?;
-    exlr8_inventory_with_metadata(snapshot, manifest, selected_layers, world, rows, lanes, exchange_f32, activations, &input, &programs)
-}
-
-pub fn exlr8_inventory_with_metadata(snapshot: &std::path::Path, manifest: &std::path::Path,
-    selected_layers: usize, world: usize, rows: u64, lanes: u64, exchange_f32: bool,
-    activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations, input: &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput,
-    programs: &serde_json::Value) -> anyhow::Result<LocalInventory> {
-    anyhow::ensure!((1..=2).contains(&world) && !exchange_f32,
-        "GLM EXLR8 uses one or two ranks and BF16 routed output");
-    let config = cuteafd_loader_placement::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
-    let cfg = GlmDsaConfig::from_hf(&config)?;
-    anyhow::ensure!(cfg.hidden == 6144 && cfg.moe_intermediate == 2048 && cfg.experts == 256
-        && cfg.topk == 8 && (cfg.first_moe_layer..=cfg.layers).contains(&selected_layers)
-        && (1..=4).contains(&lanes), "GLM EXLR8 TP2 geometry/layer extent");
-    let mut unit_limit = 0;
-    for layer in cfg.first_moe_layer..selected_layers { for rank in 0..world {
-        unit_limit = unit_limit.max(input.admission_geometry(layer, world, rank,
-            cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed)?.1);
-    } }
-    let backend_workspace = cuteafd_loader_placement::plan::exlr8::routed_workspace(&programs,
-        cuteafd_ffi::exlr8::KernelFamily::Glm, rows, unit_limit, activations)?;
-    let records = cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(snapshot)?;
-    for layer in cfg.first_moe_layer..selected_layers {
-        for suffix in ["weight", "e_score_correction_bias"] {
-            let name = format!("model.layers.{layer}.mlp.gate.{suffix}");
-            anyhow::ensure!(records.iter().any(|record| record.tensor == name), "EXLR8 missing local router {name}");
-        }
-    }
-    let experts = exlr8_expert_costs_of(input, cfg.first_moe_layer, selected_layers, &records)?;
-    Ok(LocalInventory { package: manifest.to_path_buf(), format: GlmLocalFormat::Exlr8, experts,
-        backend_workspace, world, unit_limit,
-        extra_workspace: if world == 1 { [0; 2] } else {
-            local_extra_workspace(cfg.hidden as u64, cfg.experts as u64, cfg.topk as u64, rows, lanes, false)
-        } })
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("missing {0} package")]
 struct MissingLocalPackage(String);
@@ -947,20 +882,15 @@ struct MissingLocalPackage(String);
 #[allow(clippy::too_many_arguments)]
 pub fn select_local_inventory(cfg: &GlmDsaConfig, catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: &std::path::Path,
     layers: usize, gpus: usize, rows: u64, lanes: u64, exchange_f32: bool,
-    onboard: Onboard, skip: bool, exlr8: Option<(&str, cuteafd_loader_placement::plan::exlr8::PrefillActivations)>)
+    onboard: Onboard, skip: bool)
     -> anyhow::Result<Option<LocalInventory>> {
     if skip || onboard.layers(layers.saturating_sub(catalog.routed_experts().first_layer)) == Some(0)
         || layers <= catalog.routed_experts().first_layer { return Ok(None); }
-    if catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8 {
-        let (selected, activations) = exlr8.ok_or_else(|| anyhow::anyhow!("EXLR8 local inventory requires the selected native manifest"))?;
-        return exlr8_inventory(catalog.snapshot(), selected, manifest, layers, gpus, rows, lanes, exchange_f32, activations).map(Some);
-    }
     if gpus != 2 && !(gpus == 1 && catalog.exl3().is_some()) {
         anyhow::ensure!(onboard == Onboard::Auto,
             "GLM local experts require a two-GPU TP2 executor");
         return Ok(None);
     }
-    anyhow::ensure!(exlr8.is_none(), "EXLR8 manifest supplied for non-native checkpoint");
     let automatic = onboard == Onboard::Auto;
     let supported = catalog.exl3().is_some() || catalog.fp8().is_some_and(|t|
         t.format() == cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Nvfp4);
@@ -988,6 +918,7 @@ pub fn default_onboard() -> Onboard { Onboard::Auto }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::glm5::GlmIndexer;
 
     fn config() -> GlmDsaConfig {
         let mut indexers = vec![GlmIndexer::Full; 3];
@@ -1006,51 +937,12 @@ mod tests {
     #[test]
     fn whole_workspace_has_no_pair_routes_payloads_or_peer_router_rows() {
         let cfg = config();
-        let local = LocalInventory { package: Default::default(), format: GlmLocalFormat::Exlr8,
+        let local = LocalInventory { package: Default::default(), format: GlmLocalFormat::Exl3,
             experts: Vec::new(), backend_workspace: 17 << 20, extra_workspace: [0; 2], world: 1, unit_limit: 16 };
         assert_eq!(local.workspace(), [17 << 20, 0]);
         for rows in [1, 64, 2752, 4096] { for lanes in 1..=4 {
             assert_eq!(local.workspace_for(&cfg, rows, lanes, false), [17 << 20, 0]);
         } }
-    }
-
-
-    #[test]
-    fn exlr8_costs_use_rotated_native_residency_and_peer_router_records() {
-        use cuteafd_loader_placement::{plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseEncoding, plan::exlr8::dense::DenseComponent, plan::exlr8::dense::DenseRange, plan::exlr8::dense::ShardSide, plan::exlr8::residency::Residency, plan::exlr8::residency::ExpertSet};
-        use cuteafd_loader_placement::plan::testing::exlr8::fixture;
-        let root = tempfile::tempdir().unwrap();
-        fixture(root.path(), false);
-        let records = ["weight", "e_score_correction_bias"].into_iter().zip([768usize, 8]).map(|(suffix, bytes)| DenseRecord {
-            ownership: cuteafd_loader_placement::plan::exlr8::dense::DenseOwnership::new(cuteafd_loader_placement::plan::exlr8::dense::DenseExecution::RankZero),
-            tensor: format!("model.layers.3.mlp.gate.{suffix}"), encoding: DenseEncoding::Bf16,
-            shape: vec![bytes / 2], side: ShardSide::Replicated, channels_per_shard: 0,
-            rotation_id: 0, rotation: None, hessian_solved: false, native_blocks: 0,
-            components: vec![DenseComponent { window: None, suffix: suffix.into(), dtype: "BF16".into(), shape: vec![bytes / 2],
-                source: DenseRange { path: root.path().join("router"), offset: 0, bytes } }],
-        }).collect::<Vec<_>>();
-        let original = std::fs::read(root.path().join("manifests/exlr8-manifest-mixed.json")).unwrap();
-        for selected in ["up1", "bit325"] {
-            let mut manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
-            manifest["name"] = serde_json::json!(selected);
-            std::fs::write(root.path().join(format!("manifests/exlr8-manifest-{selected}.json")), manifest.to_string()).unwrap();
-            let costs = exlr8_expert_costs(root.path(), selected, 3, 4, &records).unwrap();
-            assert_eq!(costs.len(), 1);
-            let cost = costs[0];
-            assert_eq!(cost.whole.resident, Residency::plan(root.path(), selected, 3, 1, 0, ExpertSet::Routed).unwrap().resident_bytes as u64);
-            for rank in 0..2 {
-                assert_eq!(cost.half[rank].resident, Residency::plan(root.path(), selected, 3, 2, rank, ExpertSet::Routed)
-                    .unwrap().resident_bytes as u64 + if rank == 1 { 768 + 256 } else { 0 });
-                assert_eq!(cost.half[rank].staging, 0);
-            }
-            assert!(cost.tp2 && cost.spark_ok);
-            let residents = cuteafd_loader_plan::plan::exlr8_native_plan::spark_resident_bytes(root.path(), selected, &[3], 2).unwrap();
-            assert_eq!(residents[0], cost.half[0].resident);
-            assert_eq!(residents[1] + 1024, cost.half[1].resident);
-        }
-        assert!(exlr8_expert_costs(root.path(), "missing", 3, 4, &records).is_err());
-        assert_eq!(cuteafd_loader_plan::plan::exlr8_native_plan::spark_resident_bytes(root.path(), "up1", &[], 0).unwrap(), Vec::<u64>::new());
-        assert!(cuteafd_loader_plan::plan::exlr8_native_plan::spark_resident_bytes(root.path(), "up1", &[], 2).is_err());
     }
 
 
@@ -1155,24 +1047,24 @@ mod tests {
         let (dir, catalog, manifest) = local_fixture();
         let cfg = glm_cfg();
         for onboard in [Onboard::Auto, Onboard::Layers(1)] {
-            assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, onboard, false, None)
+            assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, onboard, false)
                 .unwrap().is_some());
         }
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(0), false, None)
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(0), false)
             .unwrap().is_none());
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(1), true, None)
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(1), true)
             .unwrap().is_none());
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false, Onboard::Auto, false, None)
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false, Onboard::Auto, false)
             .unwrap().is_none());
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false, Onboard::Layers(1), false, None).is_err());
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false, Onboard::Layers(1), false).is_err());
         let package = dir.path().join("exl3/exl3-glm-k45/rtx-tp2");
         std::fs::remove_file(package.join("m16/v41_exl3.json")).unwrap();
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Auto, false, None).is_err(),
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Auto, false).is_err(),
             "present but incomplete exports must fail closed");
         std::fs::remove_dir_all(package).unwrap();
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Auto, false, None)
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Auto, false)
             .unwrap().is_none());
-        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(1), false, None).is_err());
+        assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 2, 64, 3, false, Onboard::Layers(1), false).is_err());
     }
 
 
@@ -1192,7 +1084,7 @@ mod tests {
         }
         for onboard in [Onboard::Auto, Onboard::Layers(1)] {
             let local = select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false,
-                onboard, false, None).unwrap().unwrap();
+                onboard, false).unwrap().unwrap();
             assert_eq!(local.world, 1);
             assert!(local.package.ends_with("rtx-tp1"));
             assert_eq!(local.extra_workspace, [0; 2]);
@@ -1202,9 +1094,8 @@ mod tests {
             assert_eq!(local.experts[0].whole.resident, resident);
             for storage in [LocalStorage::Push, LocalStorage::Mount] {
                 let input = LocalPhysicalInput { layers: vec![1], max_rows: 64, lanes: 3, storage,
-                    route_checks: true, peer_diagnostics: true,
-                    activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16 };
-                let physical = LocalPhysicalSource::read(&cfg, &catalog, &local, &input, None)
+                    route_checks: true, peer_diagnostics: true };
+                let physical = LocalPhysicalSource::read(&cfg, &catalog, &local, &input)
                     .unwrap().inventory(&input).unwrap();
                 assert_eq!(physical.backend_bytes(0).unwrap(), resident + local.backend_workspace);
                 assert_eq!(physical.backend_bytes(1).unwrap(), 0);
@@ -1216,7 +1107,7 @@ mod tests {
         value["intermediate"] = serde_json::json!(cfg.moe_intermediate / 2);
         std::fs::write(path, value.to_string()).unwrap();
         assert!(select_local_inventory(&cfg, &catalog, &manifest, 2, 1, 64, 3, false,
-            Onboard::Auto, false, None).is_err(), "a TP2 package cannot masquerade as Whole");
+            Onboard::Auto, false).is_err(), "a TP2 package cannot masquerade as Whole");
     }
 
     #[test]
@@ -1242,7 +1133,7 @@ mod tests {
             }).to_string()).unwrap();
         }
         let local = select_local_inventory(&cfg, &catalog, &dir.path().join("PROGRAMS.json"),
-            2, 1, 64, 3, false, Onboard::Auto, false, None).unwrap().unwrap();
+            2, 1, 64, 3, false, Onboard::Auto, false).unwrap().unwrap();
         assert_eq!(local.package, root);
         assert_eq!(local.world, 1);
         assert_eq!((cfg.moe_intermediate, cfg.experts, cfg.topk), (6144, 128, 4));

@@ -568,7 +568,7 @@ fn start<T>(request: Request<'_>, prefetch: Option<&crate::shared::l2_prefetch::
         None
     } else {
         let model = spark_request(geometry, &resolved, format, config.max_frame_bytes)?;
-        let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
+        let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model)?
             .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?;
         Some(admission.start(peers)?)
     };

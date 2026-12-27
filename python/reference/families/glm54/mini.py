@@ -47,7 +47,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
 import layer_major
-from exlr8 import fp8_k32_decode, fp8_k32_wire
+from fp8_k32 import fp8_k32_decode, fp8_k32_wire
 from families.glm54 import model
 from families.glm54.golden import Family
 

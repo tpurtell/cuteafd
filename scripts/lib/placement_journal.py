@@ -86,7 +86,7 @@ def _recovery(root, context, *, create=False, retire=False):
     live = sets / (".pending-recovery-" + identity)
     retired = sets.parent / ("retired-recovery-" + identity)
     header = dict(schema=1, required_features=[], set_xxh128=identity,
-                  revision=context["revision"], pmul_aot_inputs=context["pmul_aot_inputs"],
+                  revision=context["revision"],
                   recovery_sha256=preflight.digest(canonical(context)))
     if os.path.lexists(retired):
         if not retire or os.path.lexists(live):
@@ -184,7 +184,7 @@ def dispatch_journaled(root, jobs, receipts, policy_path, policy_sha256, attempt
 
 
 def produce_journaled(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths, selection,
-                      *, directory, worker, packets=None, resume=False, verify_skips=False):
+                      *, directory, worker, resume=False, verify_skips=False):
     """Build a private grouped snapshot and transfer protection to its verified seal.
 
     Supply the original inputs again on resume. A durable publication receipt
@@ -195,14 +195,14 @@ def produce_journaled(root, jobs, receipts, policy_path, policy_sha256, attempt,
     if not callable(worker):
         raise ValueError("expected an offline group worker")
     return _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths, selection,
-                directory, resume, verify_skips, worker=worker, packets=packets)
+                directory, resume, verify_skips, worker=worker)
 
 
 def seed_journaled(root, source, selection, groups, receipt, policy_path, policy_sha256, attempt, report_paths,
-                   *, directory, packets, revalidate, resume=False):
+                   *, directory, revalidate, resume=False):
     """Import pinned development groups and independently assemble the paired set.
 
-    The caller binds reviewed declarations, PMUL and active parity before
+    The caller binds reviewed declarations and active parity before
     submission and again under the set lock. No unpinned or release builds.
     """
     groups = tuple(groups)
@@ -222,12 +222,12 @@ def seed_journaled(root, source, selection, groups, receipt, policy_path, policy
         raise ValueError("placement receipts exceed 5 MiB")
     pins = {group.job.identity(): group.receipt_xxh128 for group in groups}
     return _run(root, [group.job for group in groups], pins, policy_path, policy_sha256, attempt,
-                report_paths, selection, directory, resume, False, packets=packets,
+                report_paths, selection, directory, resume, False,
                 source=source, receipt=receipt, revalidate=revalidate)
 
 
 def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths, selection,
-         directory, resume, verify_skips, *, submit=None, worker=None, packets=None,
+         directory, resume, verify_skips, *, submit=None, worker=None,
          source=None, receipt=None, revalidate=None):
     jobs = tuple(jobs)
     by_id = {job.identity(): job for job in jobs}
@@ -240,7 +240,7 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
     selection.validate_jobs(jobs)
     context = dict(schema=2, journal=str(directory.resolve(strict=True)), attempt=attempt,
                    selection_sha256=preflight.digest(canonical(asdict(selection))),
-                   revision=selection.revision, pmul_aot_inputs=dict(selection.pmul_aot_inputs),
+                   revision=selection.revision,
                    root=str(root.resolve(strict=True)), jobs=list(by_id), pins=pins,
                    verify_skips=verify_skips, policy_sha256=policy_sha256,
                    fleet=preflight.fleet_context(preflight.load(raw), attempt))
@@ -331,7 +331,7 @@ def _run(root, jobs, receipts, policy_path, policy_sha256, attempt, report_paths
             _recovery(root, context)
 
         check()
-        snapshot = store.publish(root, selection, groups, packets=packets, verify=True, before_seal=before_seal,
+        snapshot = store.publish(root, selection, groups, verify=True, before_seal=before_seal,
                                  expected_receipt=receipt)
         published = snapshot.receipt_xxh128
         _checkpoint(path, fd, context, completed, published)

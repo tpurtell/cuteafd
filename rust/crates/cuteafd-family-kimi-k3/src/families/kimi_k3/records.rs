@@ -37,8 +37,6 @@ fn rect(checkpoint: &Checkpoint, name: &str, rows: Option<std::ops::Range<usize>
         .map_err(|_| anyhow::anyhow!("Kimi coordinator checkpoint lacks {name}"))?;
     let tensor = &checkpoint.tensors[at];
     ensure!(checkpoint.weight_map.get(name) == Some(&tensor.shard), "Kimi tensor header differs from checkpoint index: {name}");
-    // Fail closed if a native EXLR8 v4 `dense/` BF16 matrix lacks its `.checksum` table.
-    let _ = checkpoint.dense_block_checksums(name)?;
     let total = if tensor.meta.shape.len() >= 2 { tensor.meta.shape[0] } else { 1 };
     let row_bytes = usize::try_from(tensor.meta.byte_length)? / total;
     let (rows, cols) = (rows.unwrap_or(0..total), cols.unwrap_or(0..row_bytes));
@@ -164,10 +162,6 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
 
     /// One rank's global weights, allocated from `layout`.
     pub fn global(&self, device: Device<'a>, layout: &GlobalLayout) -> Result<GlobalWeights<'a>> {
-        ensure!(
-            !self.checkpoint.is_native_exlr8_v4() || self.dense.has_dense_checksums(),
-            "native EXLR8 v4 Kimi global load requires dense block checksum verification"
-        );
         let ranks = self.streams.len();
         ensure!(matches!(ranks, 1 | 2) && layout.rank < ranks
             && (ranks == 1 || self.streams[0].0 != self.streams[1].0)
@@ -208,10 +202,6 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
 
     pub fn layer_ranks(&self, devices: &[Device<'a>], layer: usize, layouts: &[LayerLayout])
         -> Result<Vec<LayerWeights<'a>>> {
-        ensure!(
-            !self.checkpoint.is_native_exlr8_v4() || self.dense.has_dense_checksums(),
-            "native EXLR8 v4 Kimi layer load requires dense block checksum verification"
-        );
         let ranks = devices.len();
         ensure!(matches!(ranks, 1 | 2) && layouts.len() == ranks
             && self.streams.len() == ranks && (ranks == 1 || devices[0].id != devices[1].id),
@@ -244,15 +234,8 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
                 ops[rank].insert(norm, n);
             }
         }
-        let mut shared_k2: Vec<Option<SharedPmulK2Weights<'a>>> = (0..ranks).map(|_| None).collect();
-        // FFN: native EXLR8 v4 K2 shared experts, fused BF16 halves, or K6/FP8 shared experts.
-        if layouts[0].shared_k2.is_some() {
-            ensure!(layouts.iter().all(|l| l.shared_k2.is_some()), "Kimi shared K2 rank layouts differ");
-            for rank in 0..ranks {
-                let layout = layouts[rank].shared_k2.as_ref().context("Kimi shared K2 layout absent")?;
-                shared_k2[rank] = Some(scoped.shared_k2(devices[rank], layer, layout)?);
-            }
-        } else if layouts[0].operands.contains_key("ffn.gate_up") {
+        // FFN: fused BF16 halves or K6/FP8 shared experts.
+        if layouts[0].operands.contains_key("ffn.gate_up") {
             let dense = cfg.dense[layer];
             let width = if dense { cfg.dense_intermediate } else { cfg.moe_intermediate * cfg.shared_experts };
             let prefix = if dense { format!("{base}.mlp") } else { format!("{base}.block_sparse_moe.shared_experts") };
@@ -314,81 +297,13 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
                 Ok((name, scoped.native(device, name, layout)?))
             }).collect::<Result<BTreeMap<_, _>>>()
         }).collect::<Result<Vec<_>>>()?;
-        let weights = ops.into_iter().zip(core).zip(shares).zip(native).zip(shared_k2)
-            .map(|((((operands, core), attention), native), shared_k2)| LayerWeights {
-                operands, attention, core, native, shared_k2,
+        let weights = ops.into_iter().zip(core).zip(shares).zip(native)
+            .map(|(((operands, core), attention), native)| LayerWeights {
+                operands, attention, core, native,
             })
             .collect::<Vec<_>>();
         for (layout, weights) in layouts.iter().zip(&weights) { layout.check_owned(weights)?; }
         Ok(weights)
-    }
-
-    /// Land one rank's quantized persistent native EXLR8 v4 K2 shared experts
-    /// directly from `experts/exlr8-layer-{layer:03}.{k2,index}.safetensors` into
-    /// `kimi/coordinator/{rank}` (zero repack, zero BF16 expansion), verifying
-    /// every owned unit's `xxh64` checksum before landing.
-    fn shared_k2(&self, device: Device<'a>, layer: usize,
-        layout: &cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout) -> Result<SharedPmulK2Weights<'a>> {
-        let pmul_layer = self.checkpoint.view.as_ref()
-            .context("Kimi shared K2 loading requires immutable selected CheckpointView")?
-            .pmul1x_catalog()?
-            .layer(layer)?;
-        pmul_layer.verify_shared_k2(layout.units.clone())?;
-
-        let ns = format!("language_model.model.layers.{layer}.block_sparse_moe.shared_experts.exlr8");
-        let packed_bytes = layout.packed_bytes();
-        let channel_bytes = layout.channel_scale_bytes();
-        let block_bytes = layout.block_scale_bytes();
-        let sign_bytes = layout.sign_bytes();
-        let slice_1d = |name: &str, dtype: DType, shape: &[usize], range: std::ops::Range<usize>| -> Result<Rect> {
-            expect(self.checkpoint, name, dtype, shape)?;
-            rect(self.checkpoint, name, None, Some(range))
-        };
-        let slice_packed = |proj: &str| -> Result<Rect> {
-            let name = format!("{ns}.shared.trellis.{proj}.pmul1x-f16");
-            let total = usize::try_from(cuteafd_loader_placement::plan::exlr8::v4::SHARED_PROJECTION_BYTES)?;
-            let start = layout.rank * packed_bytes;
-            slice_1d(&name, DType::U8, &[total], start..start + packed_bytes)
-        };
-        let slice_channel = |leaf: &str| -> Result<Rect> {
-            let name = format!("{ns}.shared.k2.{leaf}");
-            let start = layout.rank * channel_bytes;
-            slice_1d(&name, DType::F16, &[1, cuteafd_loader_placement::plan::exlr8::v4::SHARED_INTERMEDIATE], start..start + channel_bytes)
-        };
-        let whole_block = |leaf: &str| -> Result<Rect> {
-            let name = format!("{ns}.shared.k2.{leaf}");
-            slice_1d(&name, DType::F16, &[1, cuteafd_ffi::pmul_k2::BLOCK_COUNT], 0..block_bytes)
-        };
-        let land = |key: &str, r: Rect, bytes: usize| -> Result<Allocation<'a>> {
-            self.landed(device, &format!("shared_k2.{key}"), vec![(r, 0)], bytes)
-        };
-
-        let signs_in = land("signs_in", slice_1d(&format!("{ns}.shared.signs.in"), DType::I8, &[cuteafd_ffi::pmul_k2::HIDDEN], 0..sign_bytes)?, sign_bytes)?;
-        let signs_out = land("signs_out", slice_1d(&format!("{ns}.shared.signs.out"), DType::I8, &[cuteafd_ffi::pmul_k2::HIDDEN], 0..sign_bytes)?, sign_bytes)?;
-        let gate_packed = land("gate.packed", slice_packed("gate")?, packed_bytes)?;
-        let gate_svh = land("gate.svh", slice_channel("gate.svh")?, channel_bytes)?;
-        let gate_su_block = land("gate.su_block", whole_block("gate.su_block")?, block_bytes)?;
-        let up_packed = land("up.packed", slice_packed("up")?, packed_bytes)?;
-        let up_svh = land("up.svh", slice_channel("up.svh")?, channel_bytes)?;
-        let up_su_block = land("up.su_block", whole_block("up.su_block")?, block_bytes)?;
-        let down_packed = land("down.packed", slice_packed("down")?, packed_bytes)?;
-        let down_suh = land("down.suh", slice_channel("down.suh")?, channel_bytes)?;
-        let down_sv_block = land("down.sv_block", whole_block("down.sv_block")?, block_bytes)?;
-
-        Ok(SharedPmulK2Weights {
-            layout: layout.clone(),
-            signs_in,
-            signs_out,
-            gate_packed,
-            gate_svh,
-            gate_su_block,
-            up_packed,
-            up_svh,
-            up_su_block,
-            down_packed,
-            down_suh,
-            down_sv_block,
-        })
     }
 
     fn native(&self, device: Device<'a>, name: &str,
@@ -642,16 +557,6 @@ impl LayerLayout {
             ensure!(owned.layout == *layout
                 && (owned.values.buffer.bytes + owned.scales.as_ref().map_or(0, |s| s.buffer.bytes)) as u64 == layout.bytes()?,
                 "Kimi recorded native operand {name} differs from admission");
-        }
-        ensure!(self.shared_k2.is_some() == weights.shared_k2.is_some(),
-            "Kimi recorded shared K2 presence differs from admission");
-        if let (Some(layout), Some(owned)) = (&self.shared_k2, &weights.shared_k2) {
-            ensure!(owned.layout == *layout, "Kimi recorded shared K2 layout differs from admission");
-            for ((name, expected), alloc) in layout.operands().into_iter().zip(owned.allocations()) {
-                ensure!(alloc.buffer.bytes == expected,
-                    "Kimi recorded shared K2 operand {name} ({} B) differs from admission ({expected} B)",
-                    alloc.buffer.bytes);
-            }
         }
         Ok(())
     }

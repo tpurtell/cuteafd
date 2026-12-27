@@ -11,17 +11,6 @@ pub mod push;
 
 const CONTROL_LIMIT: usize = 64 * 1024;
 const VERSION: u32 = 12;
-const PMUL1X_VERSION: u32 = 13;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pmul1xSource {
-    codec: cuteafd_core::expert_geometry::Pmul1xCodec,
-    width: cuteafd_core::expert_geometry::Pmul1xWidth,
-    sha256: String,
-    abi_version: u32,
-    program_sha256: String,
-}
 
 /// Per-attempt bound on one rank's `Ready` before the coordinator re-handshakes on a fresh
 /// connection. Healthy multi-Spark starts admit in about 23-47 s end to end, so 60 s never
@@ -52,64 +41,28 @@ fn check_version(actual: u64, expected: u32) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct WorkerIdentity {
     checkpoint: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    manifest: Option<cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pmul1x: Option<Pmul1xSource>,
     geometry: [u32; 5],
     world: u32,
 }
 
 impl WorkerIdentity {
-    pub fn pmul1x_sha256(&self) -> Option<&str> {
-        self.pmul1x.as_ref().map(|source| source.sha256.as_str())
-    }
-
-    pub fn pmul1x_program_sha256(&self) -> Option<&str> {
-        self.pmul1x.as_ref().map(|source| source.program_sha256.as_str())
-    }
-
     fn version(&self) -> u32 {
-        if self.pmul1x.is_some() { PMUL1X_VERSION } else { VERSION }
+        VERSION
     }
 
     /// Paths may differ between hosts; the checkpoint's config and tensor index
     /// bytes, not a local pathname or a separately computed plan, identify it.
     pub fn from_snapshot(snapshot: &Path, geometry: cuteafd_core::ExpertGeometry,
         selected: crate::expert::SparkWorld) -> Result<Self> {
-        Self::from_snapshot_manifest(snapshot, geometry, selected, None)
-    }
-
-    pub fn from_snapshot_manifest(snapshot: &Path, geometry: cuteafd_core::ExpertGeometry,
-        selected: crate::expert::SparkWorld, manifest: Option<&str>) -> Result<Self> {
-        Self::from_view(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_manifest(snapshot,
-            cuteafd_loader_placement::plan::checkpoint::CoreView::Original, manifest)?, geometry, selected, manifest)
+        Self::from_view(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?, geometry, selected)
     }
 
     pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-        geometry: cuteafd_core::ExpertGeometry, selected: crate::expert::SparkWorld,
-        manifest: Option<&str>) -> Result<Self> {
-        Self::from_view_programs(view, geometry, selected, manifest, None)
-    }
-
-    pub fn from_view_programs(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-        geometry: cuteafd_core::ExpertGeometry, selected: crate::expert::SparkWorld,
-        manifest: Option<&str>, programs: Option<&cuteafd_ffi::pmul1x::RolePrograms>) -> Result<Self> {
+        geometry: cuteafd_core::ExpertGeometry, selected: crate::expert::SparkWorld) -> Result<Self> {
         let world = selected.topology().world_size();
-        let identity = cuteafd_loader_placement::plan::checkpoint::identity::CheckpointIdentity::from_view(view, manifest)?;
-        let pmul1x = match (identity.pmul1x_sha256, programs) {
-            (Some(sha256), Some(programs)) if programs.role() == cuteafd_ffi::pmul1x::Role::Spark => {
-                Some(Pmul1xSource {
-                    codec: cuteafd_core::expert_geometry::Pmul1xCodec::Pmul1xF16,
-                    width: cuteafd_core::expert_geometry::Pmul1xWidth::K1p5, sha256,
-                    abi_version: cuteafd_core::expert_geometry::Pmul1xSlice::ABI_VERSION,
-                    program_sha256: programs.seal().to_owned(),
-                })
-            }
-            (None, None) => None,
-            _ => anyhow::bail!("PMUL1x source requires matching qualified Spark role programs"),
-        };
-        Ok(Self { checkpoint: identity.fingerprint, manifest: identity.manifest, pmul1x,
+        let identity = cuteafd_loader_placement::plan::checkpoint::identity::CheckpointIdentity::from_view(view)?;
+        Ok(Self { checkpoint: identity.fingerprint,
             geometry: [geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
             world: u32::try_from(world)? })
     }
@@ -245,18 +198,6 @@ impl ModelAdmission {
         Ok(())
     }
 
-    pub fn validate_pmul1x(&self) -> Result<()> {
-        self.validate(cuteafd_core::ExpertGeometry::KIMI_K3)?;
-        ensure!(self.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32
-            && endpoint.partial_reply_bytes.is_none()),
-            "Kimi PMUL1x-F16 Spark requires FP8 K32 ingress and compact BF16 token sums");
-        ensure!(self.executions.decode.iter().all(|owner| owner.capacity <= 64 && owner.compiled_capacity == 64),
-            "Kimi PMUL1x-F16 Spark decode requires a single 64-row program per lane");
-        ensure!(self.executions.prefill.compiled_capacity == 4096,
-            "Kimi PMUL1x-F16 Spark prefill requires the 4096-row program");
-        Ok(())
-    }
-
     pub fn ring_bytes(&self, geometry: cuteafd_core::ExpertGeometry) -> Result<usize> {
         self.endpoints.iter().try_fold(0usize, |total, endpoint| {
             total.checked_add(endpoint.ring_bytes(geometry, self.rings)
@@ -348,20 +289,6 @@ impl WorkerSelection {
             self.fitq_programs().context("Spark INT8 decode requires sealed prefill")?
                 .check_spark_executions(&model.executions)?;
         }
-        if let Some(source) = &self.identity.pmul1x {
-            let g = cuteafd_core::ExpertGeometry::KIMI_K3;
-            ensure!(source.abi_version == cuteafd_core::expert_geometry::Pmul1xSlice::ABI_VERSION
-                && [&source.sha256, &source.program_sha256].iter().all(|s| s.len() == 64
-                    && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                && self.identity.geometry == [g.hidden, g.experts, g.topk, g.intermediate, g.layers]
-                && self.ranges.iter().all(|range| range.first >= 1),
-                "PMUL1x worker source or Kimi geometry mismatch");
-        }
-        if let Some(manifest) = &self.identity.manifest {
-            ensure!(!manifest.name.is_empty() && manifest.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-                && manifest.sha256.len() == 64 && manifest.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid worker manifest identity");
-        }
         ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&(self.identity.world as usize)), "unsupported worker world");
         ensure!(self.identity.geometry.iter().all(|&value| value > 0), "invalid worker geometry");
         crate::expert::SparkWorld::canonical(self.identity.world as usize)?;
@@ -370,8 +297,7 @@ impl WorkerSelection {
         ensure!(self.ranges.windows(2).all(|pair| pair[0].end < pair[1].first),
             "worker ranges must be sorted, disjoint and coalesced");
         if let Some(model) = &self.model {
-            if self.identity.pmul1x.is_some() { model.validate_pmul1x()?; }
-            else { model.validate(self.geometry())?; }
+            model.validate(self.geometry())?;
         }
         if let Some(sessions) = &self.expected_worker_sessions {
             ensure!(
@@ -400,9 +326,7 @@ impl WorkerSelection {
     }
 
     fn validate_handshake(&self) -> Result<()> {
-        self.validate()?;
-        ensure!(self.identity.pmul1x.is_none() || self.model.is_some(), "PMUL1x worker requires typed model admission");
-        Ok(())
+        self.validate()
     }
 
     pub fn validate_for(&self, identity: &WorkerIdentity) -> Result<()> {
@@ -564,12 +488,11 @@ pub enum ExpertGroupingSelector {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("installed expert weight_read_bytes missing for rank {rank}, selector {selector:?}, checkpoint {checkpoint}, manifest {manifest:?}; EXL3 pricing requires its checkpoint manifest")]
+#[error("installed expert weight_read_bytes missing for rank {rank}, selector {selector:?}, checkpoint {checkpoint}; EXL3 pricing requires its checkpoint metadata")]
 pub struct MissingWeightReadBytes {
     pub rank: usize,
     pub selector: ExpertGroupingSelector,
     pub checkpoint: String,
-    pub manifest: Option<String>,
 }
 
 /// The exact loaded worker, its resident layers and its immutable launch selector.
@@ -613,7 +536,6 @@ impl InstalledExpertGrouping {
     pub fn weight_read_bytes(&self) -> Result<usize> {
         self.weight_read_bytes.ok_or_else(|| MissingWeightReadBytes {
             rank: self.rank, selector: self.selector.clone(), checkpoint: self.loaded.identity.checkpoint.clone(),
-            manifest: self.loaded.identity.manifest.as_ref().map(|manifest| manifest.name.clone()),
         }.into())
     }
 
@@ -1021,8 +943,7 @@ fn parse_control<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T> {
             .context("worker rejection lacks a reason")?.to_owned() }.into());
     }
     if matches!(value["message"].as_str(), Some("worker_selection_start" | "worker_selection_ready")) {
-        let expected = if value["selection"]["identity"].get("pmul1x").is_some() { PMUL1X_VERSION } else { VERSION };
-        check_version(value["selection"]["version"].as_u64().context("missing worker selection version")?, expected)?;
+        check_version(value["selection"]["version"].as_u64().context("missing worker selection version")?, VERSION)?;
     }
     Ok(serde_json::from_value(value)?)
 }
@@ -1195,21 +1116,13 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
                 else { model.ring_bytes(selection.geometry())? as u64 },
                 "ModelAdmissionResponse ring bytes differ for rank {rank}");
             let layers = selection.ranges().iter().flat_map(|range| range.first..range.end).collect::<Vec<_>>();
-            ensure!(report.slices.iter().map(|slice| slice.layer()).eq(layers),
+            ensure!(report.slices.iter().map(|slice| slice.layer).eq(layers),
                 "ModelAdmissionResponse slice layers differ for rank {rank}");
             for slice in &report.slices {
-                match (slice, &selection.identity.pmul1x) {
-                    (cuteafd_core::RoutedSparkSlice::Pmul1x(slice), Some(source)) => {
-                        slice.validate_for_rank(&source.sha256, &source.program_sha256, slice.layer as usize, selection.identity.world as usize, rank)?;
-                    }
-                    (cuteafd_core::RoutedSparkSlice::Legacy(slice), None) => {
-                        ensure!(slice.width > 0 && slice.stored_width >= slice.width
-                            && slice.first.checked_add(slice.width).is_some_and(|end| end <= selection.geometry().intermediate)
-                            && slice.tiers.len() == slice.projection_counts.len(),
-                            "ModelAdmissionResponse malformed slice geometry for rank {rank}");
-                    }
-                    _ => anyhow::bail!("ModelAdmissionResponse slice codec differs from selected checkpoint"),
-                }
+                ensure!(slice.width > 0 && slice.stored_width >= slice.width
+                    && slice.first.checked_add(slice.width).is_some_and(|end| end <= selection.geometry().intermediate)
+                    && slice.tiers.len() == slice.projection_counts.len(),
+                    "ModelAdmissionResponse malformed slice geometry for rank {rank}");
             }
             if selection.remote_engram().is_some() {
                 match &report.remote_engram {
@@ -2279,11 +2192,6 @@ fn validate_endpoint_shape(selection: &WorkerSelection, index: usize,
             || (header.hidden_dtype == ExpertV2Dtype::Bf16 && header.row_count <= rows),
         SparkIngress::Nvfp4 => header.hidden_dtype == ExpertV2Dtype::Nvfp4E2m1E4m3K16Amax,
     };
-    if selection.identity.pmul1x.is_some() {
-        use crate::protocol_v2::{EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16};
-        ensure!(header.flags & !EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM == EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
-            "PMUL1x requires uncompressed compact BF16 replies");
-    }
     ensure!(ingress, "endpoint {} rejects {:?} ingress at {} rows", index, header.hidden_dtype, header.row_count);
     let geometry = selection.geometry();
     ensure!(header.hidden_dim == geometry.hidden && header.route_count as u64 <= header.row_count as u64 * geometry.topk as u64,
@@ -2299,10 +2207,6 @@ fn validate_endpoint_request(selection: &WorkerSelection, index: usize,
         hidden_payload_bytes: header.hidden_payload_bytes, flags: header.flags,
         request_wire_bytes: 0, response_wire_bytes: 0,
     })?;
-    if selection.identity.pmul1x.is_some() {
-        ensure!(header.placement_version == cuteafd_core::expert_geometry::KIMI_K3_PLACEMENT_VERSION,
-            "PMUL1x requires the Kimi expert placement version");
-    }
     ensure!(selection.ranges().iter().any(|range| (range.first..range.end).contains(&header.layer_id)),
         "endpoint {} request layer {} outside loaded selection", index, header.layer_id);
     Ok(())
@@ -2362,7 +2266,7 @@ mod tests {
             hidden_row_stride_bytes: header.hidden_row_stride_bytes, hidden_payload_bytes: header.hidden_payload_bytes,
             flags: header.flags, request_wire_bytes: 0, response_wire_bytes: 0 }
     }
-    fn identity() -> WorkerIdentity { WorkerIdentity { checkpoint: "0".repeat(64), manifest: None, pmul1x: None, geometry: [6144, 384, 8, 2048, 70], world: 2 } }
+    fn identity() -> WorkerIdentity { WorkerIdentity { checkpoint: "0".repeat(64), geometry: [6144, 384, 8, 2048, 70], world: 2 } }
     pub(super) fn executions(decode: u32, prefill: u32, unit: u32, units: u8) -> SparkExecutions {
         SparkExecutions::admit(&[decode], prefill, unit, units, &cuteafd_core::EXL3_CAPACITIES).unwrap()
     }
@@ -2480,54 +2384,6 @@ mod tests {
     }
 
     #[test]
-    fn exlr8_bootstrap_refuses_different_manifest_name_or_content() {
-        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
-        let mut coordinator = identity();
-        coordinator.manifest = Some(ManifestIdentity { name: "up1".into(), sha256: "a".repeat(64) });
-        let selection = WorkerSelection::new(coordinator.clone(), &[13]).unwrap();
-        // Exercise the serialized bootstrap seal, not just the digest helper.
-        let selection: WorkerSelection = serde_json::from_slice(&serde_json::to_vec(&selection).unwrap()).unwrap();
-        selection.validate_for(&coordinator).unwrap();
-        let mut worker = coordinator.clone();
-        worker.manifest.as_mut().unwrap().name = "bit325".into();
-        assert!(selection.validate_for(&worker).is_err());
-        worker = coordinator.clone();
-        worker.manifest.as_mut().unwrap().sha256 = "b".repeat(64);
-        assert!(selection.validate_for(&worker).is_err());
-        worker = coordinator.clone();
-        worker.checkpoint = "c".repeat(64);
-        assert!(selection.validate_for(&worker).is_err());
-        worker = coordinator;
-        worker.manifest = None;
-        assert!(selection.validate_for(&worker).is_err());
-    }
-
-    #[test]
-    fn exlr8_manifest_mismatch_rejects_control_handshake_without_publishing_seal() -> Result<()> {
-        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
-        let mut coordinator = WorkerIdentity { world: 1, ..identity() };
-        coordinator.manifest = Some(ManifestIdentity { name: "up1".into(), sha256: "a".repeat(64) });
-        for content_mismatch in [false, true] {
-            let mut worker = coordinator.clone();
-            if content_mismatch { worker.manifest.as_mut().unwrap().sha256 = "b".repeat(64); }
-            else { worker.manifest.as_mut().unwrap().name = "bit325".into(); }
-            let selection = WorkerSelection::new(coordinator.clone(), &[13])?
-                .with_model(admission_selection().model().unwrap().clone())?;
-            let owner = TestPeerOwner::bind(1)?;
-            let listener = &owner.listeners[0];
-            let peer = owner.peers[0];
-            let pending = start_model_admission(&[peer], &selection, Duration::from_secs(3))?;
-            let (mut stream, _) = listener.accept()?;
-            let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
-            let error = received.validate_for(&worker).unwrap_err();
-            reject_worker_selection(&mut stream, &error)?;
-            assert!(pending.wait().is_err());
-            assert!(peer_selection_digest(peer)?.is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn worker_selection_versions_refuse_before_decoding_identity() -> Result<()> {
         for (actual, expected) in [(1, 2), (2, 1)] {
             let error = check_version(actual, expected).unwrap_err().to_string();
@@ -2583,7 +2439,7 @@ mod tests {
         let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
         received.validate_for(&worker)?;
         let mut report = admission_report(&selection);
-        report.slices[0].legacy_mut().unwrap().layer = 1;
+        report.slices[0].layer = 1;
         acknowledge_model_admission(&mut stream, 0, &received, Some(&report))?;
         assert_eq!(pending.wait()?, [report]);
         assert_eq!(peer_selection_digest(peer)?, Some(selection.digest()?));
@@ -2693,7 +2549,7 @@ mod tests {
         };
         ModelAdmissionResponse { rank: 0, resident_bytes: 1 << 30,
             slices: vec![SparkSlice { unit_map: None, layer: 13, first: 0, width: 2048, stored_width: 2048,
-                tiers: vec![], projection_counts: vec![] }.into()],
+                tiers: vec![], projection_counts: vec![] }],
             runtime: SparkRuntimeInventory { detail: Default::default(), sample: RuntimeSample { device: 0, arch: "sm_121".into(),
                 sms: 48, driver: "test".into(), total_bytes: 121 << 30, free_bytes: 100 << 30,
                 context_bytes: 1 << 30, module_bytes: 1 << 20 },
@@ -2701,142 +2557,6 @@ mod tests {
             mapped_ring_bytes: selection.model().unwrap().ring_bytes(selection.geometry()).unwrap() as u64,
             host_exchange_bytes: 4096 * (6144 * 2 + 8 * 8), row_indices_bytes: 4096 * 4,
             remote_engram }
-    }
-
-    #[test]
-    fn pmul1x_handshake_binds_codec_rank_source_and_reply() -> Result<()> {
-        use cuteafd_core::expert_geometry::{Pmul1xCodec, Pmul1xSlice, Pmul1xWidth};
-        let legacy = admission_selection();
-        let source = "a".repeat(64);
-        let program = "c".repeat(64);
-        let identity = WorkerIdentity {
-            geometry: [3584, 896, 16, 3072, 93], world: 1,
-            pmul1x: Some(Pmul1xSource { codec: Pmul1xCodec::Pmul1xF16, width: Pmul1xWidth::K1p5, sha256: source.clone(), abi_version: 1, program_sha256: program.clone() }),
-            ..identity()
-        };
-        let bare = WorkerSelection::new(identity.clone(), &[13])?;
-        assert!(bare.validate_handshake().is_err());
-        let mut model = legacy.model().unwrap().clone();
-        assert!(bare.clone().with_model(model.clone()).is_err());
-        model.executions = SparkExecutions::admit(&[64], 4096, 4096, 1, &[64, 4096])?;
-        model.endpoints[0].ingress = cuteafd_core::SparkIngress::Fp8K32;
-        let mut short_prefill = model.clone();
-        short_prefill.executions = SparkExecutions::admit(&[64], 64, 64, 2, &[64, 4096])?;
-        assert!(bare.clone().with_model(short_prefill).is_err());
-        let selected = bare.with_model(model)?;
-        assert!(selected.validate_for(legacy.identity()).is_err());
-        let mut old = selected.clone();
-        old.version = VERSION;
-        assert!(old.validate_for(&identity).is_err());
-        let mut report = admission_report(&selected);
-        assert!(validate_admission_response(&selected, 0, Some(&report)).is_err());
-        report.slices = vec![cuteafd_core::RoutedSparkSlice::Pmul1x(Pmul1xSlice::for_rank(&source, &program, 13, 1, 0)?)];
-        validate_admission_response(&selected, 0, Some(&report))?;
-        let mut foreign = report.clone();
-        foreign.slices = vec![cuteafd_core::RoutedSparkSlice::Pmul1x(Pmul1xSlice::for_rank(&"b".repeat(64), &program, 13, 1, 0)?)];
-        assert!(validate_admission_response(&selected, 0, Some(&foreign)).is_err());
-        foreign.slices = vec![cuteafd_core::RoutedSparkSlice::Pmul1x(Pmul1xSlice::for_rank(&source, &"d".repeat(64), 13, 1, 0)?)];
-        assert!(validate_admission_response(&selected, 0, Some(&foreign)).is_err());
-        report.mapped_ring_bytes = legacy.model().unwrap().ring_bytes(legacy.geometry())? as u64;
-        assert!(validate_admission_response(&legacy, 0, Some(&report)).is_err());
-
-        let mut header = crate::ExpertProtocolV2RequestHeader { request_id: 1,
-            placement_version: cuteafd_core::expert_geometry::KIMI_K3_PLACEMENT_VERSION,
-            layer_id: 13, row_count: 1, hidden_dim: 3584, hidden_dtype: crate::ExpertV2Dtype::Fp8E4m3Ue8m0K32,
-            hidden_row_stride_bytes: 3696, route_count: 16, row_descriptor_bytes: 40, route_bytes: 192,
-            hidden_payload_bytes: 3696, flags: crate::protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16 };
-        validate_endpoint_request(&selected, 0, &header)?;
-        header.placement_version -= 1;
-        assert!(validate_endpoint_request(&selected, 0, &header).is_err());
-        header.placement_version += 1;
-        header.flags |= crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32;
-        assert!(validate_endpoint_request(&selected, 0, &header).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn pmul1x_exlr8_v4_allows_manifest_and_enforces_manifest_identity() -> Result<()> {
-        use cuteafd_core::expert_geometry::{Pmul1xCodec, Pmul1xWidth};
-        use cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity;
-        let legacy = admission_selection();
-        let source = "a".repeat(64);
-        let program = "c".repeat(64);
-        let manifest_sha = "e".repeat(64);
-        let coordinator = WorkerIdentity {
-            geometry: [3584, 896, 16, 3072, 93],
-            world: 1,
-            manifest: Some(ManifestIdentity { name: "k1p5".into(), sha256: manifest_sha.clone() }),
-            pmul1x: Some(Pmul1xSource {
-                codec: Pmul1xCodec::Pmul1xF16,
-                width: Pmul1xWidth::K1p5,
-                sha256: source,
-                abi_version: 1,
-                program_sha256: program,
-            }),
-            ..identity()
-        };
-        let bare = WorkerSelection::new(coordinator.clone(), &[13])?;
-        assert_eq!(bare.version, PMUL1X_VERSION);
-        assert!(bare.validate_handshake().is_err());
-
-        let mut model = legacy.model().unwrap().clone();
-        model.executions = SparkExecutions::admit(&[64], 4096, 4096, 1, &[64, 4096])?;
-        model.endpoints[0].ingress = cuteafd_core::SparkIngress::Fp8K32;
-        let selected = bare.with_model(model)?;
-        selected.validate_handshake()?;
-        selected.validate_for(&coordinator)?;
-
-        let encoded = serde_json::to_vec(&selected)?;
-        let decoded: WorkerSelection = serde_json::from_slice(&encoded)?;
-        assert_eq!(decoded, selected);
-        decoded.validate_handshake()?;
-        decoded.validate_for(&coordinator)?;
-
-        // Exercise wire-frame version check and receive path with both pmul1x and manifest set.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mut client = TcpStream::connect(listener.local_addr()?)?;
-        let (server, _) = listener.accept()?;
-        write(&mut client, &Start {
-            message: "worker_selection_start".into(),
-            rank: 0,
-            selection: selected.clone(),
-            digest: selected.digest()?,
-            admission_timeout_ms: 3000,
-        })?;
-        let received = receive_worker_selection(&server, 0, Duration::from_secs(3))?;
-        assert_eq!(received, selected);
-        received.validate_for(&coordinator)?;
-
-        // Mismatched or missing worker manifest must fail closed.
-        let mut worker = coordinator.clone();
-        worker.manifest.as_mut().unwrap().name = "k2".into();
-        assert!(decoded.validate_for(&worker).is_err());
-        worker = coordinator.clone();
-        worker.manifest.as_mut().unwrap().sha256 = "f".repeat(64);
-        assert!(decoded.validate_for(&worker).is_err());
-        worker = coordinator.clone();
-        worker.manifest = None;
-        assert!(decoded.validate_for(&worker).is_err());
-
-        // Invalid manifest characters or digest must fail both construction and validation.
-        for bad in [
-            ManifestIdentity { name: "".into(), sha256: manifest_sha.clone() },
-            ManifestIdentity { name: "../k1p5".into(), sha256: manifest_sha.clone() },
-            ManifestIdentity { name: "k1p5/bad".into(), sha256: manifest_sha.clone() },
-            ManifestIdentity { name: "k1p5.json".into(), sha256: manifest_sha.clone() },
-            ManifestIdentity { name: "k1p5".into(), sha256: "e".repeat(63) },
-            ManifestIdentity { name: "k1p5".into(), sha256: "e".repeat(65) },
-            ManifestIdentity { name: "k1p5".into(), sha256: "g".repeat(64) },
-        ] {
-            let mut bad_identity = coordinator.clone();
-            bad_identity.manifest = Some(bad.clone());
-            assert!(WorkerSelection::new(bad_identity.clone(), &[13]).is_err(), "accepted {bad:?}");
-            let mut bad_selection = decoded.clone();
-            bad_selection.identity.manifest = Some(bad.clone());
-            let err = bad_selection.validate_for(&bad_identity).unwrap_err();
-            assert!(err.to_string().contains("invalid worker manifest identity"), "unexpected error for {bad:?}: {err:#}");
-        }
-        Ok(())
     }
 
     #[test]
@@ -2996,10 +2716,10 @@ mod tests {
         let mut selection = admission_selection();
         selection.ranges = WorkerSelection::new(selection.identity.clone(), &[13, 15, 20])?.ranges;
         let mut report = admission_report(&selection);
-        let slice = report.slices[0].legacy().unwrap().clone();
+        let slice = report.slices[0].clone();
         report.slices = selection.layers().into_iter().map(|layer| cuteafd_core::SparkSlice { unit_map: None,
             layer: layer as u32, ..slice.clone()
-        }.into()).collect();
+        }).collect();
         let installed = InstalledModelAdmission::new(0, selection.clone(), Some(report.clone()))?;
         assert_eq!(installed.selection().layers(), vec![13, 15, 20]);
         let lease = installed.reserve_endpoint(Some(0))?.unwrap();
@@ -3017,7 +2737,7 @@ mod tests {
             header.layer_id = layer;
             assert!(lease.validate_request(&header).is_err());
         }
-        report.slices[1].legacy_mut().unwrap().layer = 14;
+        report.slices[1].layer = 14;
         assert!(InstalledModelAdmission::new(0, selection, Some(report)).is_err());
         Ok(())
     }
@@ -3074,7 +2794,7 @@ mod tests {
             let model = ModelAdmission::for_clients(geometry, endpoint, rings, clients, executions(80, 640, 640, 1))?;
             assert_eq!(model.ring_bytes(geometry)?, clients * 134217728);
             let selection = WorkerSelection::new(WorkerIdentity {
-                checkpoint: "0".repeat(64), manifest: None, pmul1x: None,
+                checkpoint: "0".repeat(64),
                 geometry: [4096, 352, 8, 1536, 91], world: 6,
             }, &(3..91).collect::<Vec<_>>())?.with_model(model)?;
             let mut reports = Vec::new();
@@ -3086,7 +2806,7 @@ mod tests {
                 report.slices = (3..91).map(|layer| cuteafd_core::SparkSlice {
                     layer, first: rank * 256, width: 256, stored_width: 256,
                     unit_map: None, tiers: vec![], projection_counts: vec![],
-                }.into()).collect();
+                }).collect();
                 report.host_exchange_bytes = 640 * (4096 * 2 + 8 * 8);
                 report.row_indices_bytes = 640 * 4;
                 reports.push(report);
@@ -3341,9 +3061,9 @@ mod tests {
             let mut changed = report.clone();
             match mutate {
                 0 => changed.mapped_ring_bytes += 1,
-                1 => changed.slices[0].legacy_mut().unwrap().layer = 14,
-                2 => changed.slices[0].legacy_mut().unwrap().stored_width = 128,
-                _ => changed.slices[0].legacy_mut().unwrap().first = 1,
+                1 => changed.slices[0].layer = 14,
+                2 => changed.slices[0].stored_width = 128,
+                _ => changed.slices[0].first = 1,
             }
             assert!(validate_admission_response(&selection, 0, Some(&changed)).is_err());
         }
@@ -4067,13 +3787,10 @@ mod tests {
         assert!(WorkerSelection::new(identity(), &[u32::MAX as usize - 1, u32::MAX as usize]).is_err());
     }
     #[test]
-    fn seven_and_eight_rank_manifest_selections_round_trip() -> Result<()> {
+    fn seven_and_eight_rank_selections_round_trip() -> Result<()> {
         for world in [7, 8] {
             let mut identity = identity();
             identity.world = world;
-            identity.manifest = Some(cuteafd_loader_placement::plan::checkpoint::identity::ManifestIdentity {
-                name: "up1".into(), sha256: "a".repeat(64),
-            });
             let selection = WorkerSelection::new(identity.clone(), &[13, 14, 20])?;
             let encoded = serde_json::to_vec(&selection)?;
             let decoded: WorkerSelection = serde_json::from_slice(&encoded)?;
@@ -4431,13 +4148,12 @@ mod tests {
 
     /// Review #1714 Nit: `ModelAdmissionResponse.remote_engram` is a required typed field with
     /// zero `#[serde(default)]` compat shim, `#[serde(deny_unknown_fields)]` preserved, bumped
-    /// `VERSION`/`PMUL1X_VERSION`, and strict consistency enforcement against `RemoteEngramSelection`.
+    /// `VERSION`, and strict consistency enforcement against `RemoteEngramSelection`.
     #[test]
     fn model_admission_response_requires_remote_engram_and_validates_against_selection() -> Result<()> {
         use cuteafd_core::{ModelAdmissionResponse, RemoteEngramAdmissionOutcome};
 
         assert_eq!(VERSION, 12);
-        assert_eq!(PMUL1X_VERSION, 13);
 
         let base = admission_selection();
         let base_report = admission_report(&base);

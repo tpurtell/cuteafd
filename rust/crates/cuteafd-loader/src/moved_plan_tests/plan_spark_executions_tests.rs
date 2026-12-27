@@ -2,7 +2,6 @@ use cuteafd_loader_plan::plan::spark_executions::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
     use cuteafd_core::ExecutionAdmissionError;
     use cuteafd_core::{DecodeExecution, PrefillExecution};
 
@@ -23,7 +22,7 @@ mod tests {
         for backend in [SparkBackend::Native, SparkBackend::V41] {
             assert!(backend.is_native_census());
         }
-        for backend in [SparkBackend::Fp8, SparkBackend::Exlr8,
+        for backend in [SparkBackend::Fp8,
             SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)] {
             assert!(!backend.is_native_census());
         }
@@ -50,27 +49,10 @@ mod tests {
     #[test]
     fn artifact_format_precedes_v41_native_geometry() {
         let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
-        assert_eq!(SparkBackend::for_formats(geometry, None, true, false), SparkBackend::Fp8);
-        assert_eq!(SparkBackend::for_formats(geometry, None, false, true),
+        assert_eq!(SparkBackend::for_formats(geometry, true, false), SparkBackend::Fp8);
+        assert_eq!(SparkBackend::for_formats(geometry, false, true),
             SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry)));
-        assert_eq!(SparkBackend::for_formats(geometry, Some(Exlr8Codec::E4m3V2), true, true), SparkBackend::Exlr8);
-        assert_eq!(SparkBackend::for_formats(geometry, None, false, false), SparkBackend::V41);
-    }
-
-    #[test]
-    fn hybrid_codec_selects_its_own_owner_and_caps_decode_handoff() {
-        let kimi = cuteafd_core::ExpertGeometry::KIMI_K3;
-        let backend = SparkBackend::for_formats(kimi, Some(Exlr8Codec::Pmul1xF16K1p5), false, true);
-        assert_eq!(backend, SparkBackend::Pmul1xF16K1p5);
-        let glmf_exlr8 = SparkBackend::for_formats(
-            cuteafd_core::ExpertGeometry::GLM5_FLASH, Some(Exlr8Codec::E4m3V2), false, true);
-        assert_eq!(glmf_exlr8, SparkBackend::Exlr8);
-        for rows in [1, 63, 64, 65, 127, 128] {
-            assert_eq!(backend.decode_handoff_rows(rows), rows.min(64));
-            assert_eq!(glmf_exlr8.decode_handoff_rows(rows), rows.min(64));
-            assert_eq!(SparkBackend::for_formats(kimi, None, false, true).decode_handoff_rows(rows), rows);
-            assert_eq!(SparkBackend::Fp8.decode_handoff_rows(rows), rows);
-        }
+        assert_eq!(SparkBackend::for_formats(geometry, false, false), SparkBackend::V41);
     }
 
     #[test]
@@ -78,7 +60,7 @@ mod tests {
         for family in crate::plan::family_registry::registry().iter().filter(|family| family.spark_decode().is_some()) {
             for waves in 1..=cuteafd_loader_placement::serving_capacity::prefill_waves::MAX_WAVES {
                 let unit = cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(waves);
-                for backend in [SparkBackend::Fp8, SparkBackend::Native, SparkBackend::Exlr8,
+                for backend in [SparkBackend::Fp8, SparkBackend::Native,
                     SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest),
                     SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::GlmFlashK64)] {
                     let lanes = family.decode_lanes().max_lanes();
@@ -117,7 +99,7 @@ mod tests {
         let glm = &cuteafd_loader_glm5::plan::families::glm::GLM5;
         let k64 = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::GlmFlashK64);
         for (backend, rows, compiled) in [(SparkBackend::Fp8, 64, 80), (SparkBackend::Native, 64, 80),
-            (SparkBackend::Exlr8, 64, 64), (k64, 16, 80), (k64, 80, 80), (k64, 128, 128),
+            (k64, 16, 80), (k64, 80, 80), (k64, 128, 128),
             (SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), 16, 16),
             (SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), 128, 128),
             (SparkBackend::Fp8, 128, 128), (SparkBackend::Native, 128, 256)] {
@@ -144,8 +126,6 @@ mod tests {
         // A decode extent beyond the package's largest export is refused.
         assert_eq!(admit(glm, &[1, 80, 4096], Some(4097), ladder(4096, 1), 1).unwrap_err(),
             ExecutionAdmissionError::Uncovered { owner: "decode", rows: 4097, exports: vec![1, 80, 4096] });
-        // EXLR8 covers a wider decode extent only with its 4096-row arena.
-        assert_eq!(admit(glm, &SparkBackend::Exlr8.exports(), Some(80), ladder(4096, 1), 1).unwrap().decode[0].compiled_capacity, 4096);
         // Only the selected unit needs a covering export, not unused larger shapes.
         assert_eq!(admit(glm, &[1, 80, 2048], None, ladder(2048, 4), 1).unwrap().prefill.compiled_capacity, 2048);
         assert!(matches!(admit(glm, &[1, 80, 2048], None, ladder(2752, 3), 1),
@@ -180,8 +160,7 @@ fn installed_input(card: &str) -> anyhow::Result<(testing::BudgetedPlanInput, us
         .map(str::parse::<CoreView>)
         .transpose()?
         .unwrap_or_default();
-    let manifest = config.lines().find_map(|line| line.strip_prefix("EXLR8_MANIFEST="));
-    let selected = CheckpointView::select_with_manifest(&snapshot, view, manifest)?;
+    let selected = CheckpointView::select(&snapshot, view)?;
     let input = testing::BudgetedPlanInput::open_view(&selected)?;
     let ranks = field("SPARK_COUNT=").parse()?;
     let gpus = field("RTX_GPUS=").parse()?;

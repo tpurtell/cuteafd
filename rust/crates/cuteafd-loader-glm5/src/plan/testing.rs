@@ -1,8 +1,5 @@
 //! Family-specific test fixtures for `cuteafd-loader-glm5`.
-pub mod exlr8;
 use serde_json::{json, Value};
-use std::fs;
-use std::path::Path;
 pub use cuteafd_loader_plan::plan::testing::*;
 
 /// PROGRAMS.json entries (256-byte scratch each) for a GLM 5.3 native plan: the context split's

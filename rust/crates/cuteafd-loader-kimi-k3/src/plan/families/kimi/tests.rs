@@ -28,26 +28,6 @@ fn installed_inventory(root: &std::path::Path, spark: bool) -> std::path::PathBu
 }
 
 #[test]
-fn hybrid_routed_records_remain_outside_the_core_and_legacy_expert_contracts() -> anyhow::Result<()> {
-    let fixture = snapshot(false);
-    let cp = Checkpoint::open(fixture.path())?;
-    let model = Model::open(&cp)?;
-    let prefix = "language_model.model.layers.1.block_sparse_moe.";
-    for record in ["experts.exlr8.trellis.down.pmul1x-f16", "experts.exlr8.k1p5.index",
-        "experts.exlr8.signs.in", "experts.exlr8.k1p5.gate.svh"] {
-        let name = format!("{prefix}{record}");
-        assert_eq!(KIMI_K3.classify(model.spec(), &name), Some(TensorRole::layer(Component::RoutedExpert, 1)));
-        assert!(!is_routed_expert_tensor(&name), "legacy EXL3 must only see individual expert stems");
-    }
-    for (record, component) in [("shared_experts.gate_proj.weight", Component::SharedExpert),
-        ("routed_expert_down_proj.weight", Component::LatentProjection), ("gate.weight", Component::Router)] {
-        assert_eq!(KIMI_K3.classify(model.spec(), &format!("{prefix}{record}")),
-            Some(TensorRole::layer(component, 1)));
-    }
-    Ok(())
-}
-
-#[test]
 fn shared_catalog_rejects_the_same_missing_indexed_headers_as_standalone() {
     let dir = snapshot(false);
     let path = dir.path().join("model-00000.safetensors");
@@ -125,7 +105,6 @@ fn mark_reservation_overflow_refuses_without_admission(input: &testing::Budgeted
     options.layout.as_mut().unwrap().prefix_slots = Some(u64::MAX);
     let report = input.plan(&options).unwrap();
     assert!(!report.fits && !report.executable() && !report.wip_launchable());
-    assert!(report.startup_admission.is_none() && report.pmul_roles.is_none());
     assert!(report.hints.iter().any(|hint| hint.what == "Kimi mark reservation overflow"
         && hint.how == "Reduce prefix retention."), "{:?}", report.hints);
 }

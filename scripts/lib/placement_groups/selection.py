@@ -55,13 +55,3 @@ def hashes(tree):
 
 def digest(tree):
     return key("selection", hashes(tree))
-
-
-def pmul(root, worker):
-    if bool(root) != bool(worker):
-        raise ValueError("supply both PMUL paths together")
-    if not root:
-        return {}
-    paths = {sm: root / sm / "manifest.json" for sm in ("sm120", "sm121")}
-    paths["worker_union"] = worker
-    return {role: hashlib.sha256(path.read_bytes()).hexdigest() for role, path in paths.items()}

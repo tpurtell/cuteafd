@@ -51,11 +51,10 @@ const METHODS: [(&str, &str, &str, usize); 2] = [
     ("cuteafd-ffi/src/shared/programs.rs", "", "with_sparse_mla_precision", 1),
 ];
 /// Precision calls that have not moved to the entry points. When one moves, remove it here in the same commit.
-const PRECISION_CALLS: [(&str, &str, &str, usize); 4] = [
+const PRECISION_CALLS: [(&str, &str, &str, usize); 3] = [
     ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "load", "select_sparse_mla_manifest", 1),
     ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/mod.rs", "with_engine", "with_sparse_mla_precision", 1),
     ("cuteafd-loader-plan/src/plan/layout.rs", "select_card_plans", "select_sparse_mla_manifest", 1),
-    ("cuteafd-loader-glm5/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
 ];
 
 const TARGETS: [&str; 6] = [RECORD[0], RECORD[1], PRECISION[0], PRECISION[1], RAW[0], RAW[1]];

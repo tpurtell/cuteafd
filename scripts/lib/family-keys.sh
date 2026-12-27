@@ -32,7 +32,7 @@ release_reject_unused_keys() {
 # Kimi / Hy4 integer records (MLA, Kimi's MLA DFlash2 ring, Hy4-flash's SWA-512 ring),
 # are accepted here; run-family.sh then checks them with the plan's Rust resolver before
 # stopping any service. GLM 5.3 / ML4, GLM Flash, Kimi, Hy4, and Hy4-flash serve their records
-# (the check still refuses EXLR8, GLM 5.3's FP8 attention weights, untested Kimi / Hy4 /
+# (the check still refuses GLM 5.3's FP8 attention weights, untested Kimi / Hy4 /
 # Hy4-flash integer-KV regimes, and an image without the record's programs). Each has its own
 # switch (cuteafd_core::K2_MLA_KV_SERVING for GLM 5.3 / ML4, GLM_FLASH_K2_MLA_KV_SERVING,
 # KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING).
@@ -349,7 +349,7 @@ PROFILE_SPARK_NCU_SET
 PROFILE_SPARK_NCU_SKIP
 PROFILE_SPARK_NSYS_GPU_METRICS
 EOF
-    [[ "$1" != kimi_k3 ]] || printf '%s\n' EXLR8_MANIFEST DRAFT_CONTEXT_WINDOW SPECULATION_TRACE SPECULATOR_FP8 TP2_DFLASH RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
+    [[ "$1" != kimi_k3 ]] || printf '%s\n' DRAFT_CONTEXT_WINDOW SPECULATION_TRACE SPECULATOR_FP8 TP2_DFLASH RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != step5 ]] || printf '%s\n' SPECULATION_TRACE GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING
     [[ "$1" != muse_spark ]] || printf '%s\n' TP2_DFLASH RTX_EXPERT_LAYERS SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING EXPERT_PARTIAL_BF16_MAX_ROWS
     [[ "$1" != muse_spark ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
@@ -413,9 +413,6 @@ PROFILE_SPARK_NCU_SKIP
 PROFILE_SPARK_NSYS_GPU_METRICS
 EOF
   _spark_slot_keys HOST LANE_A
-  # EXLR8 v2 checkpoints exist only for GLM 5.3 / ML4 and GLM Flash (plan::exlr8::architecture);
-  # Kimi K3.1 native EXLR8 v4 accepts EXLR8_MANIFEST above.
-  [[ "$1" != glm5 && "$1" != glm5_flash ]] || printf '%s\n' EXLR8_MANIFEST EXLR8_PREFILL_ACTIVATIONS
   # MC-FITQ checkpoints: GLM Flash (#465; dense + routed prefill precision, #491) and
   # Qwen4 MoE (#610; routed prefill precision).
   [[ "$1" != glm5_flash && "$1" != qwen4_moe ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE

@@ -355,7 +355,6 @@ release_build_user_args=(--user 1000:1000)
 compiler_cache_args=(--mount type=bind,src=/cache,dst=/cache)
 export_cache_args=(--mount type=bind,src=/export-cache,dst=/export-cache)
 release_build_root_args=()
-pmul_coord_mount=()
 release_source_dir=/src
 artifact_dir=/out
 COORDINATOR_DOCKER_DEV=fixture-dev:tag
@@ -412,7 +411,6 @@ release_build_user_args=(--user 1000:1000)
 compiler_cache_args=(--mount type=bind,src=/cache,dst=/cache)
 export_cache_args=(--mount type=bind,src=/export-cache,dst=/export-cache)
 release_build_root_args=()
-pmul_coord_mount=()
 release_source_dir=/src
 artifact_dir=/out
 COORDINATOR_DOCKER_DEV=fixture-dev:tag

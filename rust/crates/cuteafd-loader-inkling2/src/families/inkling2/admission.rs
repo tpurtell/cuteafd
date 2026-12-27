@@ -283,8 +283,7 @@ pub fn spark_charges_for_rows(catalog: &cuteafd_loader_placement::OfficialV41Cat
         (0..ranks).map(|rank| {
             if count == routed.len() { return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 }); }
             let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
-            if count == 0 && catalog.fp8().is_some()
-                && catalog.exlr8_codec() != Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+            if count == 0 && catalog.fp8().is_some() {
                 suffix_groups[rank] = Some(cuteafd_loader_plan::plan::layout::spark_slots::native_catalog_suffix_groups(
                     catalog, "inkling2", &working, rank)?);
             }
@@ -481,7 +480,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         (Coordinator::Planned { .. }, Some(manifest)) => (0..gpus).map(|rank| {
             let selected = weights.compact_programs(manifest, rank, body_rows, decode_rows as usize)?;
             let mut set = cuteafd_loader_placement::placement::ProgramSet::from_manifest(manifest,
-                &["inkling2", "exlr8", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
+                &["inkling2", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
             let recurrent = weights.drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
                 (draft.kv_cache, cfg.transformer.kv_heads / gpus));
             let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {

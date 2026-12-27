@@ -302,121 +302,6 @@ impl GlmRecipe<'_> {
     }
 }
 
-/// Native readers share one Mount bank across dense ranks. Shared expert loads
-/// serialize by layer/rank, but each invocation owns all 32 async reader banks.
-#[derive(Debug, Clone, Default)]
-pub struct NativeLoad {
-    pub gpus: usize,
-    pub sync_upload_bytes: u64,
-    pub coarse_overcharge_bytes: u64,
-    groups: Vec<Sequential>,
-}
-
-impl NativeLoad {
-    pub fn validate_vocabulary(&self, bytes: u64) -> anyhow::Result<()> {
-        let admitted = self.groups.iter().flat_map(|group| &group.members)
-            .find(|owner| owner.id == "glm.load.native.vocabulary").map_or(0, |owner| owner.bytes);
-        anyhow::ensure!(bytes == admitted, "native vocabulary staging differs from admission: {bytes} != {admitted}");
-        Ok(())
-    }
-
-    pub fn validate_shared(&self, plans: &[cuteafd_loader_placement::plan::exlr8::residency::Residency]) -> anyhow::Result<()> {
-        for plan in plans {
-            anyhow::ensure!(plan.world == self.gpus, "shared loader rank extent differs from admission");
-            let prefix = format!("glm.load.shared.rank.{}.layer.{}.", plan.rank, plan.layer);
-            let owners = self.groups.iter().flat_map(|group| &group.members)
-                .filter(|owner| owner.id.starts_with(&prefix)).collect::<Vec<_>>();
-            anyhow::ensure!(owners.len() == cuteafd_loader_placement::plan::exlr8::residency::Residency::LOAD_BANKS
-                * cuteafd_loader_placement::plan::exlr8::residency::Residency::LOAD_LANES
-                && owners.iter().all(|owner| owner.bytes == plan.staging_bytes.max(16) as u64),
-                "shared loader banks differ from admission");
-        }
-        Ok(())
-    }
-
-    pub fn new(dense: &[&cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
-        vocabulary: &cuteafd_loader_placement::plan::exlr8::dense::DensePlan,
-        shared: &[Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>],
-        storage: super::local_physical::LocalStorage) -> anyhow::Result<Self> {
-        use cuteafd_loader_placement::{plan::exlr8::dense::DensePlan, plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-        use cuteafd_core::memory_layout::Category;
-        use anyhow::{ensure, Context};
-        let gpus = dense.len();
-        let (mount, _) = DensePlan::mount_staging_bytes(dense)?;
-        ensure!(vocabulary.world == gpus && vocabulary.rank == 0 && shared.len() == gpus,
-            "native load rank identity");
-        let mut out = Self { gpus, ..Self::default() };
-        let lifetime = Lifetime { first: Phase::Load, last: Phase::Load };
-        let owner = |id: String, bytes: usize| Allocation::buffer(id, Location::PINNED,
-            bytes as u64, lifetime, Category::Staging, "GLM native load pinned banks");
-        let mut native = Sequential { id: "glm.load.native.readers".into(), members: vec![] };
-        let vocabulary = vocabulary.unit_staging_bytes()?;
-        if vocabulary > 0 {
-            native.members.push(owner("glm.load.native.vocabulary".into(), vocabulary));
-        }
-        if storage == super::local_physical::LocalStorage::Mount && mount > 0 {
-            native.members.push(owner("glm.load.native.mount".into(), mount));
-        }
-        let native_peak = native.peak();
-        if !native.members.is_empty() { out.groups.push(native); }
-        let mut lanes = (0..Residency::LOAD_BANKS).flat_map(|bank|
-            (0..Residency::LOAD_LANES).map(move |lane| Sequential {
-                id: format!("glm.load.shared.bank.{bank}.lane.{lane}"), members: vec![],
-            })).collect::<Vec<_>>();
-        for (rank, plans) in shared.iter().enumerate() {
-            let mut layers = BTreeSet::new();
-            for plan in plans {
-                ensure!(plan.world == gpus && plan.rank == rank && plan.set == ExpertSet::Shared
-                    && layers.insert(plan.layer), "native shared load identity");
-                out.sync_upload_bytes = out.sync_upload_bytes.max(plan.sync_upload_bytes()? as u64);
-                let per_lane = plan.staging_bytes.max(16);
-                ensure!(plan.mount_pinned_bytes()? == per_lane.checked_mul(lanes.len())
-                    .context("native shared reader banks overflow")?, "native shared bank geometry");
-                for (index, group) in lanes.iter_mut().enumerate() {
-                    let bank = index / Residency::LOAD_LANES;
-                    let lane = index % Residency::LOAD_LANES;
-                    group.members.push(owner(format!("glm.load.shared.rank.{rank}.layer.{}.bank.{bank}.lane.{lane}",
-                        plan.layer), per_lane));
-                }
-            }
-        }
-        let shared_peak = lanes.iter().try_fold(0u64, |bytes, group|
-            bytes.checked_add(group.peak()).context("native shared load peak overflow"))?;
-        // Coarse Load charges native_peak + shared_peak instead of their true
-        // serialized max. The exact overcharge in bytes is retained and reported;
-        // every bank identity remains available for independent reconciliation.
-        out.coarse_overcharge_bytes = native_peak.checked_add(shared_peak)
-            .context("native load peak overflow")? - native_peak.max(shared_peak);
-        out.groups.extend(lanes.into_iter().filter(|group| !group.members.is_empty()));
-        Ok(out)
-    }
-
-    fn components(&self, maximum_pages: u64) -> Vec<Component> {
-        self.groups.iter().cloned().map(|group| Component {
-            activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum_pages),
-            kind: ComponentKind::Sequential(group),
-        }).collect()
-    }
-}
-
-/// EXLR8 expert source/index metadata retained after loading.
-pub fn retained_expert_metadata(snapshot: &std::path::Path, cfg: &GlmDsaConfig,
-    layers: usize, ranks: usize, metadata: &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput,
-    maximum: u64) -> anyhow::Result<Vec<Component>> {
-    use anyhow::Context;
-    if super::local_physical::LocalStorage::for_snapshot(snapshot)?
-        == super::local_physical::LocalStorage::Mount { return Ok(vec![]); }
-    (0..ranks).map(|rank| {
-        let bytes = (cfg.first_moe_layer..layers).try_fold(0u64, |sum, layer| {
-            let plan = metadata.plan(layer, ranks, rank, cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed)?;
-            sum.checked_add(plan.host_bytes() as u64).context("GLM retained expert metadata overflow")
-        })?;
-        let owner = Allocation::buffer(format!("glm.expert-metadata.{rank}"), Location::HOST,
-            bytes, Lifetime::RESIDENT, cuteafd_core::memory_layout::Category::Staging, "coordinator EXLR8 expert metadata");
-        Ok(Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum))
-    }).collect()
-}
-
 /// Target owners assembled from the same physical plans consumed by the loaders.
 /// These facts contain no sampled-free subtraction or admission decision.
 #[derive(Debug, Clone)]
@@ -425,7 +310,6 @@ pub struct TargetFacts {
     pub weights: Vec<(EmbeddingHome, WeightInventory)>,
     pub hooks: Vec<HookBuffers>,
     pub embedding_read: Option<cuteafd_loader_placement::shared::dense_read::ReadBatch>,
-    pub native_load: Option<NativeLoad>,
     /// True when any non-core layer's FFN declares static per-tensor W8A8
     /// (`glm_ffn_*_pt_m64`, which has no `*_live` bucketed dispatcher).
     pub static_w8a8_mlp: bool,
@@ -474,39 +358,14 @@ impl TargetFacts {
             }
         }
         let hooks = (0..gpus).map(|rank| HookBuffers { device: rank as u8,
-            maximum_pages: 1, native: None, core: core.map(|core| core.ranks[rank].clone()),
-            shared_workspace: None, }).collect();
+            maximum_pages: 1, core: core.map(|core| core.ranks[rank].clone()) }).collect();
         let row = cfg.hidden.checked_mul(2).context("GLM embedding row overflow")?;
         let embedding_read = Some(cuteafd_loader_placement::shared::dense_read::ReadBatch::new(
             cfg.vocab_size, row, row, cuteafd_loader_placement::shared::dense_read::STEP_BYTES)?);
         let push = if storage == LocalStorage::Push {
             push::checkpoint(checkpoint, &cfg, &core_inventory, layers, gpus, attention_owners)?
         } else { Default::default() };
-        Ok(Self { weights, hooks, push, embedding_read, native_load: None, static_w8a8_mlp })
-    }
-
-    pub fn native(selection: &cuteafd_loader_placement::plan::exlr8::dense::DenseSelection, layers: usize,
-        records: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord],
-        dense: &[cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
-        vocabulary: &[cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
-        shared: &[Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>],
-        scratch: &[[crate::families::glm5::native::ScratchLayout; 2]],
-        workspace: &cuteafd_loader_placement::plan::exlr8::ExecutionWorkspace,
-        storage: super::local_physical::LocalStorage) -> anyhow::Result<Self> {
-        use anyhow::ensure;
-        let gpus = dense.len();
-        ensure!((1..=2).contains(&gpus) && vocabulary.len() == gpus
-            && shared.len() == gpus && scratch.len() == gpus, "GLM native target fact identity");
-        let mut weights = WeightInventory::from_native(selection, layers, dense)?;
-        weights.extend_native(selection, layers, &vocabulary.iter().collect::<Vec<_>>())?;
-        weights.extend_shared(shared)?;
-        let load = NativeLoad::new(&dense.iter().collect::<Vec<_>>(), &vocabulary[0], shared, storage)?;
-        let hooks = scratch.iter().enumerate().map(|(rank, layouts)| HookBuffers {
-            device: rank as u8, maximum_pages: 1, native: Some(layouts.clone()), core: None,
-            shared_workspace: Some(workspace.clone()), }).collect();
-        let push = if storage == LocalStorage::Push { push::native(dense, records)? } else { Default::default() };
-        Ok(Self { weights: vec![(EmbeddingHome::Device(0), weights)], hooks, push,
-            embedding_read: None, native_load: Some(load), static_w8a8_mlp: false })
+        Ok(Self { weights, hooks, push, embedding_read, static_w8a8_mlp })
     }
 }
 
@@ -959,7 +818,6 @@ pub struct PreparedGlm<'a> {
     decode_link: Option<cuteafd_loader_placement::placement::PreparedSparkLink>,
     prefill_link: Option<cuteafd_loader_placement::placement::PreparedSparkLink>,
     pub runtime: DeviceFigures,
-    pub load_overcharge_bytes: u64,
 }
 
 pub struct AdmittedGlm {
@@ -973,14 +831,9 @@ pub struct AdmittedGlm {
     pub graphs: StartupGraphs,
     pub runtime: DeviceFigures,
     pub host: HostFigures,
-    pub load_overcharge_bytes: u64,
 }
 
 impl AdmittedGlm {
-    pub fn load_overlap_note(&self) -> Option<String> {
-        (self.load_overcharge_bytes > 0).then(|| format!("estimated native Load overlap: {} bytes conservatively added by charging native reader peak + shared reader peak instead of their serialized maximum; exact overcharge = min(native peak, shared peak)", self.load_overcharge_bytes))
-    }
-
     /// Classify only selected figures after admission; never change charged bytes.
     pub fn census_recommendation(&self, identity: FigureIdentity<'_>) -> Result<Option<String>, Refusal> {
         use cuteafd_loader_placement::{placement::inventory::FigureUse, placement::inventory::census_recommendation};
@@ -1098,7 +951,6 @@ impl<'a> ProductionInput<'a> {
             || self.target.hooks.len() != self.gpus
             || self.target.hooks.iter().enumerate().any(|(rank, hook)| usize::from(hook.device) != rank)
             || self.local.as_ref().is_some_and(|(source, _)| source.world() != self.gpus)
-            || self.target.native_load.as_ref().is_some_and(|load| load.gpus != self.gpus)
             || (self.spark_ranks == 0) != self.decode_link.is_none()
             || (self.spark_ranks == 0) != self.prefill_link.is_none()
             || self.skip_routed_experts && (self.local.is_some() || self.spark_ranks > 0)
@@ -1106,12 +958,11 @@ impl<'a> ProductionInput<'a> {
         {
             return Err(invalid("incomplete production geometry"));
         }
-        let TargetFacts { mut weights, hooks, push, embedding_read, native_load, static_w8a8_mlp } = self.target;
+        let TargetFacts { mut weights, hooks, push, embedding_read, static_w8a8_mlp } = self.target;
         let bucket_eligibility = crate::serving_capacity::glm_graphs::GlmBucketEligibility {
             decode_graphs: self.decode_graphs,
             decode_rows: self.decode_rows as u32,
             attention: self.attention,
-            exlr8_native: native_load.is_some(),
             static_w8a8_mlp,
         };
         let _ = crate::serving_capacity::glm_graphs::glm_buckets(
@@ -1204,9 +1055,6 @@ impl<'a> ProductionInput<'a> {
                     value: self.draft.components(home, maximum_pages)? });
             }
         }
-        if let Some(load) = &native_load {
-            recipe.owners.push(Case { when: vec![], value: load.components(maximum_pages) });
-        }
         if self.storage == LocalStorage::Push {
             use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
             let bytes = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
@@ -1249,7 +1097,6 @@ impl<'a> ProductionInput<'a> {
             }
             let filler = embedding_read.filter(|_| self.storage == LocalStorage::Mount && matches!(home, EmbeddingHome::Device(_)));
             let sync = self.sync_upload_bytes.max(self.draft.sync_upload_bytes)
-                .max(native_load.as_ref().map_or(0, |load| load.sync_upload_bytes))
                 .max(weights.core_loading.sync_upload_bytes)
                 .max(self.context.checked_mul(self.cfg.qk_rope_head_dim as u64)
                     .and_then(|bytes| bytes.checked_mul(4)).ok_or_else(|| invalid("rotary upload overflow"))?)
@@ -1373,7 +1220,6 @@ impl<'a> ProductionInput<'a> {
             }
         }
         Ok(PreparedGlm { pool: self.pool, recipe, budgets: self.budgets, local, runtime,
-            load_overcharge_bytes: native_load.as_ref().map_or(0, |load| load.coarse_overcharge_bytes),
             decode_link: self.decode_link, prefill_link: self.prefill_link })
     }
 }
@@ -1393,8 +1239,7 @@ impl PreparedGlm<'_> {
         Ok(AdmittedGlm { expert_usage: self.recipe.expert_usage.clone(), placement, spark, solved, local,
             decode_link: self.decode_link.filter(|_| remote),
             prefill_link: self.prefill_link.filter(|_| remote),
-            graphs: graph, runtime: self.runtime, host: self.recipe.host.unwrap(),
-            load_overcharge_bytes: self.load_overcharge_bytes })
+            graphs: graph, runtime: self.runtime, host: self.recipe.host.unwrap() })
     }
 }
 
@@ -1828,7 +1673,6 @@ impl StartupGraphs {
             decode_graphs: true,
             decode_rows: super::DECODE_ROWS as u32,
             attention,
-            exlr8_native: false,
             static_w8a8_mlp: false,
         };
         Self::with_family(

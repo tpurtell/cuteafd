@@ -320,7 +320,6 @@ pub(super) fn layer_routes(
     core: &CoreInventory,
     ranks: usize,
     owner: Option<u8>,
-    native_shared: bool,
     native_bf16: bool,
     mut receive: impl FnMut(Route) -> Result<()>,
 ) -> Result<()> {
@@ -441,7 +440,7 @@ pub(super) fn layer_routes(
     }
     let dense = layer < cfg.first_moe_layer;
     let gate = cfg.stem(layer, Op::Gate).context("FFN gate")?;
-    if (dense || !native_shared) && core.get_weight(&gate).is_none() && !core.native.contains_key(&gate) {
+    if core.get_weight(&gate).is_none() && !core.native.contains_key(&gate) {
         let names = vec![r.weight(Op::Gate)?, r.weight(Op::Up)?];
         let down = vec![r.weight(Op::Down)?];
         let bf16 = cuteafd_loader_glm5::families::glm5::core::fused_bf16(

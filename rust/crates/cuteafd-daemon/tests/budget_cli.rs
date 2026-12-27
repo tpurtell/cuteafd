@@ -972,22 +972,13 @@ fn assert_unique_deployment_devices(deployment: &serde_json::Value, name: &str) 
     let report = &deployment["report"];
     let admitted = report["fits"] == true && report["placement_supported"] == true
         && deployment["wip_launchable"] == true;
-    let awaiting_physical_sample = report["fits"] == false
-        && report["placement_supported"] == true
-        && deployment["wip_launchable"] == true
-        && report["hints"].as_array().is_some_and(|hints| hints.iter().any(|hint|
-            hint["what"].as_str().is_some_and(|what|
-                what.contains("requires a physical device sample"))));
-    if !admitted && !awaiting_physical_sample {
+    if !admitted {
         assert!(devices.is_empty(), "{name}: refused deployment retains device allocations");
         assert_eq!(report["fits"], false, "{name}: non-admitted deployment is not a refusal");
         assert!(report["hints"].as_array().is_some_and(|hints| hints.iter().any(|hint|
             hint["what"].as_str().is_some_and(|what| !what.trim().is_empty()))),
             "{name}: refused deployment has no diagnostic hint");
         return;
-    }
-    if awaiting_physical_sample {
-        assert!(!devices.is_empty(), "{name}: PMUL physical-sample deployment has no device ledger");
     }
     for role in deployment["spark_roles"].as_array().expect("solved Spark roles") {
         let rank = role["rank"].as_u64().unwrap();
@@ -1041,33 +1032,6 @@ fn deployment_device_audit_accepts_real_v41_missing_export_refusal() {
         }
         assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&invalid, field)).is_err());
     }
-}
-
-#[test]
-fn deployment_device_audit_accepts_pmul_awaiting_physical_sample_and_checks_ledgers() {
-    let base = serde_json::json!({
-        "memory_layout": {"devices": [
-            {"kind": "rtx", "index": 0, "worker_budget_bytes": 1024},
-            {"kind": "spark", "index": 0, "worker_budget_bytes": 2048}
-        ]},
-        "report": {
-            "fits": false,
-            "placement_supported": true,
-            "hints": [{"what": "CUDA residency of the selected PMUL1x programs requires a physical device sample"}]
-        },
-        "wip_launchable": true,
-        "spark_roles": [{"rank": 0, "experts": true}]
-    });
-    assert_unique_deployment_devices(&base, "pmul physical sample");
-    let mut missing_hint = base.clone();
-    missing_hint["report"]["hints"] = serde_json::json!([{"what": "unrelated failure"}]);
-    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&missing_hint, "no sample hint")).is_err());
-    let mut unsupported = base.clone();
-    unsupported["report"]["placement_supported"] = serde_json::json!(false);
-    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&unsupported, "unsupported")).is_err());
-    let mut missing_spark = base;
-    missing_spark["memory_layout"]["devices"].as_array_mut().unwrap().pop();
-    assert!(std::panic::catch_unwind(|| assert_unique_deployment_devices(&missing_spark, "missing spark")).is_err());
 }
 
 fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::Path,
@@ -1402,8 +1366,7 @@ if args[1].name == "qwen38-exl3-min.config":
             command.args(["--revision", revision]);
         }
         for (key, flag) in [("PREFILL_ROWS", "--prefill-rows"), ("PREFILL_BATCH_TOKENS", "--prefill-rows"),
-            ("PREFILL_WAVES", "--prefill-waves"), ("PREFILL_SPAN_ROWS", "--prefill-span-rows"),
-            ("EXLR8_MANIFEST", "--exlr8-manifest")] {
+            ("PREFILL_WAVES", "--prefill-waves"), ("PREFILL_SPAN_ROWS", "--prefill-span-rows")] {
             if let Some(value) = config.get(key) { command.args([flag, value]); }
         }
         command.arg("--workspace-manifest").arg(manifest)
@@ -1484,30 +1447,6 @@ fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<Str
         .map(|entry| entry["config"].as_str().unwrap().to_owned()).collect()
 }
 
-fn selected_report_exlr8_manifest(report: &serde_json::Value, path: &std::path::Path) -> Option<String> {
-    let mut selected: Option<String> = None;
-    for entry in report["server"]["configuration"]["settings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|setting| setting["name"] == "exlr8-manifest")
-    {
-        let value = match entry.get("value") {
-            None | Some(serde_json::Value::Null) => continue,
-            Some(serde_json::Value::String(value)) if value.is_empty() => continue,
-            Some(serde_json::Value::String(value)) => value.as_str(),
-            Some(other) => panic!("{}: exlr8-manifest setting must be a string, found {other}", path.display()),
-        };
-        if let Some(previous) = &selected {
-            assert_eq!(previous, value,
-                "{}: conflicting exlr8-manifest settings {previous:?} vs {value:?}", path.display());
-        } else {
-            selected = Some(value.to_owned());
-        }
-    }
-    selected
-}
-
 fn live_release_entries(root: &std::path::Path, matrix: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
     let supplemental = matrix["supplemental"].as_array().into_iter().flatten();
@@ -1521,9 +1460,8 @@ fn live_release_entries(root: &std::path::Path, matrix: &serde_json::Value) -> V
             let revision = report["server"]["revision"].as_str().filter(|revision| !revision.is_empty())
                 .unwrap_or_else(|| panic!("{}: required pinned revision missing", report_path.display()));
             let ranks = report["server"]["hardware"]["sparks"].as_array().map_or(0, Vec::len);
-            let exlr8_manifest = selected_report_exlr8_manifest(&report, &report_path);
             entries.push(serde_json::json!({"name": card["report"], "model": cell["checkpoint"],
-                "revision": revision, "ranks": ranks, "exlr8_manifest": exlr8_manifest}));
+                "revision": revision, "ranks": ranks}));
         }
     }
     assert!(!entries.is_empty(), "no live current-matrix release cells found");
@@ -1532,19 +1470,18 @@ fn live_release_entries(root: &std::path::Path, matrix: &serde_json::Value) -> V
 
 fn validate_release_matrix_snapshot_recipes(
     snapshot: &std::path::Path,
-    exlr8_manifest: Option<&str>,
     cells: &[(String, usize)],
 ) -> usize {
     use cuteafd_loader_placement::plan::{
-        checkpoint::{CheckpointView, CoreView, Exlr8Codec},
-        exlr8, format, Checkpoint,
+        checkpoint::{CheckpointView, CoreView},
+        format, Checkpoint,
     };
-    use cuteafd_loader_plan::plan::spec::{Component, FfnKind};
+    use cuteafd_loader_plan::plan::spec::Component;
 
     // Exercise production recipe construction from real tensor headers without
     // running the unrelated memory-placement search for every matrix entry.
-    let view = CheckpointView::select_with_manifest(snapshot, CoreView::Original, exlr8_manifest)
-        .unwrap_or_else(|error| panic!("{}: select_with_manifest({exlr8_manifest:?}): {error:#}", snapshot.display()));
+    let view = CheckpointView::select(snapshot, CoreView::Original)
+        .unwrap_or_else(|error| panic!("{}: CheckpointView::select: {error:#}", snapshot.display()));
     let checkpoint = Checkpoint::open_view(&view)
         .unwrap_or_else(|error| panic!("{}: Checkpoint::open_view: {error:#}", snapshot.display()));
     let family = cuteafd_loader::plan::family_registry::detect(&checkpoint)
@@ -1558,106 +1495,6 @@ fn validate_release_matrix_snapshot_recipes(
         let role = family.classify(model.spec(), &tensor.meta.name)?;
         (role.component == Component::RoutedExpert).then_some((tensor, role))
     }).collect::<Vec<_>>();
-
-    if view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        // PMUL1x-F16 K1.5 (both native EXLR8 v4 and MC-hybrid) stores physical layer records
-        // including U64 checksum tables that are validated by the EXLR8 v4 / PMUL1x loaders
-        // rather than generic per-projection format::detect / spark_package_recipe.
-        assert!(checkpoint.missing_shards.is_empty(),
-            "{}: PMUL1x snapshot has missing shards: {:?}", snapshot.display(), checkpoint.missing_shards);
-        let expected_moe_layers: std::collections::BTreeSet<usize> = model.spec().layers.iter()
-            .enumerate()
-            .filter_map(|(layer, spec)| matches!(spec.ffn, FfnKind::Moe).then_some(layer))
-            .collect();
-        assert!(!expected_moe_layers.is_empty(), "{}: PMUL1x model has no MoE layers", snapshot.display());
-        assert!(!routed_with_roles.is_empty(), "{}: PMUL1x snapshot has no classified routed tensors", snapshot.display());
-        let mut routed_layers = std::collections::BTreeSet::new();
-        for (tensor, role) in &routed_with_roles {
-            let layer = role.layer.unwrap_or_else(|| {
-                panic!("{}: PMUL1x routed tensor {} has no layer assignment", snapshot.display(), tensor.meta.name)
-            });
-            routed_layers.insert(layer);
-        }
-        assert_eq!(routed_layers, expected_moe_layers,
-            "{}: PMUL1x routed headers do not cover every MoE layer", snapshot.display());
-        assert_eq!(moe.experts, exlr8::pmul1x::EXPERTS, "{}: PMUL1x expert count mismatch", snapshot.display());
-        assert_eq!(moe.intermediate, exlr8::pmul1x::INTERMEDIATE, "{}: PMUL1x intermediate mismatch", snapshot.display());
-        let layout = if view.is_native_exlr8_v4() {
-            assert!(exlr8::v4::recognizes(snapshot).unwrap(),
-                "{}: native EXLR8 v4 view disagrees with exlr8::v4::recognizes", snapshot.display());
-            let selected = view.exlr8_v4_manifest()
-                .expect("native EXLR8 v4 view must retain its validated manifest identity");
-            assert_eq!(exlr8_manifest, Some(selected.name.as_str()),
-                "{}: report exlr8-manifest {:?} disagrees with selected {:?}",
-                snapshot.display(), exlr8_manifest, selected.name);
-            let mut shared_layers = std::collections::BTreeSet::new();
-            for tensor in &checkpoint.tensors {
-                if let Some(role) = family.classify(model.spec(), &tensor.meta.name)
-                    .filter(|role| role.component == Component::SharedExpert)
-                {
-                    let layer = role.layer.unwrap_or_else(|| {
-                        panic!("{}: native EXLR8 v4 shared tensor {} has no layer assignment",
-                            snapshot.display(), tensor.meta.name)
-                    });
-                    shared_layers.insert(layer);
-                }
-            }
-            assert_eq!(shared_layers, expected_moe_layers,
-                "{}: native EXLR8 v4 shared K2 headers do not cover every MoE layer", snapshot.display());
-            for tp in [1, 2] {
-                exlr8::v4::SharedPmulK2Layout::for_rank(0, tp)
-                    .unwrap_or_else(|error| panic!("{}: SharedPmulK2Layout tp={tp}: {error:#}", snapshot.display()));
-            }
-            exlr8::pmul1x::Pmul1xSourceLayout::NativeExlr8V4
-        } else {
-            assert!(view.is_mc(), "{}: non-native PMUL1x view must be MC-hybrid", snapshot.display());
-            assert!(!exlr8::v4::recognizes(snapshot).unwrap(),
-                "{}: MC-hybrid snapshot unexpectedly recognized as native EXLR8 v4", snapshot.display());
-            assert!(exlr8_manifest.is_none(),
-                "{}: MC-hybrid PMUL1x must not select an EXLR8 manifest", snapshot.display());
-            exlr8::pmul1x::Pmul1xSourceLayout::McHybrid
-        };
-        let catalog = view.pmul1x_catalog().unwrap_or_else(|error| {
-            panic!("{}: PMUL1x catalog ({layout:?}): {error:#}", snapshot.display())
-        });
-        assert_eq!(catalog.layout(), layout, "{}: PMUL1x catalog layout mismatch", snapshot.display());
-        assert!(!catalog.identity().is_empty(), "{}: empty PMUL1x catalog identity", snapshot.display());
-        let first_layer = *expected_moe_layers.first().unwrap();
-        let last_layer = *expected_moe_layers.last().unwrap();
-        assert!(
-            catalog.layer(last_layer).is_ok() && catalog.layer(last_layer + 1).is_err(),
-            "{}: PMUL1x catalog layer range disagrees with expected MoE layers {first_layer}..={last_layer}",
-            snapshot.display()
-        );
-        for (entry_name, ranks) in cells {
-            let world = if *ranks == 0 { 1 } else { *ranks };
-            assert!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world),
-                "{entry_name}: unsupported PMUL1x Spark world {world}");
-            for rank in 0..world {
-                exlr8::residency::pmul1x::PmulRankData::layout(first_layer, world, rank)
-                    .unwrap_or_else(|error| panic!("{entry_name}: PMUL1x layout world={world} rank={rank}: {error:#}"));
-            }
-        }
-        return cells.len();
-    }
-
-    if view.is_legacy_exlr8().unwrap() {
-        // Legacy EXLR8 v2 is admitted by exlr8_native_plan, not spark_recipe.
-        assert!(exlr8::recognizes(snapshot).unwrap(),
-            "{}: legacy EXLR8 view disagrees with exlr8::recognizes", snapshot.display());
-        if let Some(manifest) = exlr8_manifest {
-            exlr8::manifest_identity(snapshot, manifest)
-                .unwrap_or_else(|error| panic!("{}: invalid EXLR8 v2 manifest {manifest:?}: {error:#}", snapshot.display()));
-        }
-        assert!(routed_with_roles.is_empty(),
-            "{}: legacy EXLR8 v2 unexpectedly exposed generic routed tensors", snapshot.display());
-        return cells.len();
-    }
-
-    assert!(view.hybrid_codec().is_none(),
-        "{}: unhandled hybrid EXLR8 codec {:?}", snapshot.display(), view.hybrid_codec());
-    assert!(!exlr8::recognizes(snapshot).unwrap() && !exlr8::v4::recognizes(snapshot).unwrap(),
-        "{}: EXLR8 snapshot bypassed EXLR8 validation", snapshot.display());
 
     let tensors = routed_with_roles.into_iter().map(|(tensor, _)| tensor.clone()).collect::<Vec<_>>();
     let mut packages = std::collections::BTreeSet::new();
@@ -1704,9 +1541,9 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
     let hf_home = require_installed_hf_home(
         "installed_release_matrix_recipe_ids_parse_from_checkpoint_headers", hf_home);
     let entries = live_release_entries(root, matrix);
-    // Group cells sharing the exact same checkpoint snapshot and EXLR8 manifest so each
+    // Group cells sharing the exact same checkpoint snapshot so each
     // snapshot's headers are opened once while every (entry, ranks) cell still validates its recipe.
-    let mut by_snapshot = std::collections::BTreeMap::<(std::path::PathBuf, Option<String>), Vec<(String, usize)>>::new();
+    let mut by_snapshot = std::collections::BTreeMap::<std::path::PathBuf, Vec<(String, usize)>>::new();
     for entry in &entries {
         let entry_name = entry["name"].as_str().unwrap().to_owned();
         let raw_model = entry["model"].as_str().unwrap();
@@ -1716,13 +1553,12 @@ fn run_installed_release_matrix_recipes(hf_home: Option<std::ffi::OsString>,
             .map_or((raw_model, raw_revision), |&(_, _, new_model, new_rev)| (new_model, new_rev));
         let snapshot = require_installed_snapshot(&entry_name, model, Some(revision), &hf_home);
         let ranks = entry["ranks"].as_u64().unwrap() as usize;
-        let exlr8_manifest = entry["exlr8_manifest"].as_str().map(str::to_owned);
-        by_snapshot.entry((snapshot, exlr8_manifest)).or_default().push((entry_name, ranks));
+        by_snapshot.entry(snapshot).or_default().push((entry_name, ranks));
     }
-    let grouped: Vec<((std::path::PathBuf, Option<String>), Vec<(String, usize)>)> = by_snapshot.into_iter().collect();
+    let grouped: Vec<(std::path::PathBuf, Vec<(String, usize)>)> = by_snapshot.into_iter().collect();
     let tested = std::sync::atomic::AtomicUsize::new(0);
-    run_bounded_parallel(budget_cli_workers(), &grouped, |((snapshot, exlr8_manifest), cells)| {
-        let count = validate_release_matrix_snapshot_recipes(snapshot, exlr8_manifest.as_deref(), cells);
+    run_bounded_parallel(budget_cli_workers(), &grouped, |(snapshot, cells)| {
+        let count = validate_release_matrix_snapshot_recipes(snapshot, cells);
         tested.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
     });
     assert_eq!(tested.load(std::sync::atomic::Ordering::Relaxed), entries.len());
@@ -1951,7 +1787,7 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
             && keep(path.file_name().unwrap().to_str().unwrap()))
         .collect::<Vec<_>>();
     examples.sort();
-    let mut work: Vec<(std::path::PathBuf, String, String, String, Option<String>, Option<String>, &'static [&'static str])> = Vec::new();
+    let mut work: Vec<(std::path::PathBuf, String, String, String, Option<String>, &'static [&'static str])> = Vec::new();
     for example in &examples {
         let name = example.file_name().unwrap().to_str().unwrap().to_owned();
         let raw = std::fs::read_to_string(example).unwrap();
@@ -1970,7 +1806,6 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
                 config["MODEL_ID"].to_owned(),
                 config["RTX_GPUS"].to_owned(),
                 revision.map(str::to_owned),
-                config.get("EXLR8_MANIFEST").copied().map(str::to_owned),
                 option,
             ));
         }
@@ -2025,7 +1860,7 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
                     &["--attention-placement", "layers"], &["--attention-placement", "context"]]);
             }
             for option in options {
-                work.push((cfg_path.clone(), cfg_name.clone(), snapshot_arg.clone(), rtx.to_owned(), None, None, option));
+                work.push((cfg_path.clone(), cfg_name.clone(), snapshot_arg.clone(), rtx.to_owned(), None, option));
             }
         }
     }
@@ -2033,7 +1868,7 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
     let differ = std::sync::Mutex::new(Vec::new());
     let unfit = std::sync::Mutex::new(Vec::new());
     let planned = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    run_bounded_parallel(budget_cli_workers(), &work, |(example, name, model_id, rtx_gpus, revision, exlr8_manifest, option)| {
+    run_bounded_parallel(budget_cli_workers(), &work, |(example, name, model_id, rtx_gpus, revision, option)| {
         let run = |copy: &std::path::Path| {
             let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
             command.args(["plan", model_id.as_str(), "--deployment", "--config"]).arg(example)
@@ -2041,7 +1876,6 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
                 .args(*option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
                 .env("HF_HOME", &hf_home);
             if let Some(revision) = revision { command.args(["--revision", revision]); }
-            if let Some(manifest) = exlr8_manifest { command.args(["--exlr8-manifest", manifest]); }
             let output = command.output().unwrap();
             // The copies' own paths are the only expected difference.
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
@@ -2114,44 +1948,14 @@ fn installed_inventory_filters_retired_examples_but_keeps_live_release_cells() {
     assert_eq!(entries[0]["model"], "test/current");
     assert_eq!(entries[0]["revision"], "pinned");
     assert_eq!(entries[0]["ranks"], 2);
-    assert!(entries[0]["exlr8_manifest"].is_null());
-
-    // EXLR8 release cards propagate their configured exlr8-manifest setting, and fail closed
-    // on non-string or conflicting values.
-    std::fs::write(report.join("report.json"), serde_json::json!({"server": {
-        "revision": "pinned",
-        "hardware": {"sparks": [{}, {}, {}, {}, {}, {}]},
-        "configuration": {"settings": [
-            {"name": "exlr8-manifest", "value": "k1p5", "source": "cli"}
-        ]}
-    }}).to_string()).unwrap();
-    let entries = live_release_entries(root.path(), &matrix);
-    assert_eq!(entries[0]["ranks"], 6);
-    assert_eq!(entries[0]["exlr8_manifest"], "k1p5");
-
-    for bad_settings in [
-        serde_json::json!([{"name": "exlr8-manifest", "value": 15}]),
-        serde_json::json!([
-            {"name": "exlr8-manifest", "value": "k1p5"},
-            {"name": "exlr8-manifest", "value": "up1"}
-        ]),
-    ] {
-        std::fs::write(report.join("report.json"), serde_json::json!({"server": {
-            "revision": "pinned",
-            "hardware": {"sparks": [{}]},
-            "configuration": {"settings": bad_settings}
-        }}).to_string()).unwrap();
-        assert!(std::panic::catch_unwind(|| live_release_entries(root.path(), &matrix)).is_err());
-    }
 
     std::fs::write(report.join("report.json"), r#"{"server":{"revision":""}}"#).unwrap();
     assert!(std::panic::catch_unwind(|| live_release_entries(root.path(), &matrix)).is_err());
 }
 
 #[test]
-fn release_matrix_recipe_validation_enforces_exlr8_v4_manifest_and_rejects_non_exlr8_malformed() {
+fn release_matrix_recipe_validation_rejects_malformed_u64_tensor() {
     use cuteafd_loader::plan::testing;
-    use cuteafd_loader_placement::plan::exlr8;
 
     let panic_message = |f: Box<dyn FnOnce() + std::panic::UnwindSafe>| -> String {
         let payload = std::panic::catch_unwind(f).expect_err("expected fail-closed panic");
@@ -2163,20 +1967,10 @@ fn release_matrix_recipe_validation_enforces_exlr8_v4_manifest_and_rejects_non_e
     let work = tempfile::tempdir().unwrap();
     let cells = vec![("synthetic-cell".to_owned(), 2usize)];
 
-    // 1. Valid non-EXLR8 MoE snapshot passes without manifest and rejects --exlr8-manifest.
     let valid_moe = work.path().join("valid-moe");
     testing::write_snapshot(&valid_moe, &testing::mimo_flash_config(), &testing::mimo_flash_tensors(), None);
-    assert!(!exlr8::recognizes(&valid_moe).unwrap());
-    assert!(!exlr8::v4::recognizes(&valid_moe).unwrap());
-    assert_eq!(validate_release_matrix_snapshot_recipes(&valid_moe, None, &cells), 1);
-    let msg = panic_message(Box::new({
-        let path = valid_moe.clone();
-        let cells = cells.clone();
-        move || { validate_release_matrix_snapshot_recipes(&path, Some("k1p5"), &cells); }
-    }));
-    assert!(msg.contains("--exlr8-manifest requires an EXLR8 checkpoint"), "{msg}");
+    assert_eq!(validate_release_matrix_snapshot_recipes(&valid_moe, &cells), 1);
 
-    // 2. Non-EXLR8 MoE snapshot with an unknown U64 routed tensor must still fail closed in format::detect.
     let bad_u64_moe = work.path().join("bad-u64-moe");
     let mut bad_tensors = testing::mimo_flash_tensors();
     bad_tensors.push(testing::t("model.layers.1.mlp.experts.0.checksum", "U64", &[4]));
@@ -2184,53 +1978,9 @@ fn release_matrix_recipe_validation_enforces_exlr8_v4_manifest_and_rejects_non_e
     let msg = panic_message(Box::new({
         let path = bad_u64_moe.clone();
         let cells = cells.clone();
-        move || { validate_release_matrix_snapshot_recipes(&path, None, &cells); }
+        move || { validate_release_matrix_snapshot_recipes(&path, &cells); }
     }));
     assert!(msg.contains("unknown element dtype U64"), "expected fail-closed U64 rejection, got: {msg}");
-
-    // 3. Native EXLR8 v4 Kimi K3.1 marker is recognized by exlr8::v4::recognizes (not legacy exlr8::recognizes),
-    //    and fails closed when the report omits or mismatches --exlr8-manifest.
-    let v4_marker = work.path().join("v4-marker");
-    std::fs::create_dir_all(v4_marker.join("experts")).unwrap();
-    let mut cfg = testing::kimi_k3_config();
-    cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
-    let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
-    cfg["text_config"]["dsa_config"] = serde_json::json!({
-        "dsa_layers": full_attn,
-        "index_num_heads": 32,
-        "index_head_dim": 128,
-        "index_topk": 2048,
-        "index_rope_dim": 0,
-        "index_k_norm_type": "layernorm",
-        "index_topk_freq": 1,
-        "index_skip_topk_offset": 1,
-    });
-    std::fs::write(v4_marker.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let header = serde_json::to_vec(&serde_json::json!({
-        "__metadata__": {
-            "format": exlr8::v4::FORMAT,
-            "scheme": exlr8::v4::SCHEME,
-            "model": exlr8::v4::MODEL,
-        }
-    })).unwrap();
-    let mut bytes = Vec::with_capacity(8 + header.len());
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&header);
-    std::fs::write(v4_marker.join("experts/exlr8-layer-001.index.safetensors"), bytes).unwrap();
-    assert!(!exlr8::recognizes(&v4_marker).unwrap());
-    assert!(exlr8::v4::recognizes(&v4_marker).unwrap());
-    let msg = panic_message(Box::new({
-        let path = v4_marker.clone();
-        let cells = cells.clone();
-        move || { validate_release_matrix_snapshot_recipes(&path, None, &cells); }
-    }));
-    assert!(msg.contains("--exlr8-manifest k1p5"), "{msg}");
-    let msg = panic_message(Box::new({
-        let path = v4_marker.clone();
-        let cells = cells.clone();
-        move || { validate_release_matrix_snapshot_recipes(&path, Some("bogus"), &cells); }
-    }));
-    assert!(msg.contains("not found"), "{msg}");
 }
 
 #[test]

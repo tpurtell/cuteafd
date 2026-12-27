@@ -125,38 +125,6 @@ impl FamilyModel for Described {
     }
 }
 
-/// Native dense execution and routed onboarding are independently implemented.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Exlr8Execution {
-    pub dense_worlds: &'static [usize],
-    pub onboard_worlds: &'static [usize],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("EXLR8 native {operation} is unsupported for {world} coordinator GPUs (supported worlds: {supported:?})")]
-pub struct Exlr8ExecutionError {
-    pub operation: &'static str,
-    pub world: usize,
-    pub supported: &'static [usize],
-}
-impl Exlr8ExecutionError {
-    pub fn hint(&self) -> Hint {
-        Hint { what: self.to_string(),
-            how: "Select a supported coordinator world; routed onboarding additionally requires an implemented native RTX expert owner.".into() }
-    }
-}
-impl Exlr8Execution {
-    pub fn check(self, world: usize, onboarded: bool) -> Result<(), Exlr8ExecutionError> {
-        for (operation, supported, required) in [("dense execution", self.dense_worlds, true),
-            ("routed onboarding", self.onboard_worlds, onboarded)] {
-            if required && !supported.contains(&world) {
-                return Err(Exlr8ExecutionError { operation, world, supported });
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Precision boundary between a complete routed expert sum and shared FFN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WholeExpertCombine {
@@ -249,7 +217,6 @@ pub trait Family: Sync {
     fn eager_expert_header(&self, _name: &str) -> bool { false }
     /// Shipping native trellis widths for the resident head borrowed by drafters.
     fn native_head_widths(&self) -> &'static [usize] { &[] }
-    fn exlr8_execution(&self) -> Exlr8Execution { Exlr8Execution::default() }
     /// Base timing estimate and hard executor limits, consumed unchanged by
     /// shared planning, serving and golden. Pins bypass only the estimate.
     fn prefill_limits(&self) -> cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillLimits {
@@ -389,22 +356,9 @@ pub trait Family: Sync {
         None
     }
 
-    /// Family-owned hybrid codec catalog reader (e.g., Kimi PMUL1x).
-    fn read_hybrid_expert_catalog(
-        &self,
-        _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-    ) -> Option<anyhow::Result<cuteafd_loader_placement::ExpertCatalog>> {
-        None
-    }
-
-    /// Whether a PMUL1x candidate uses push delivery for this snapshot.
     /// Launch metadata derived directly from `config.json` without reading tensor headers.
     fn launch_description(&self, _config: &serde_json::Value) -> anyhow::Result<super::spec::LaunchDescription> {
         anyhow::bail!("unsupported launch description for {}", self.id())
-    }
-
-    fn pmul_uses_push(&self, _snapshot: &std::path::Path) -> anyhow::Result<bool> {
-        Ok(false)
     }
 
     /// Family-specific attention-placement override (e.g., ERNIE 5.5 Flash).

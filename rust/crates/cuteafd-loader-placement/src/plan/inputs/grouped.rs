@@ -3,7 +3,6 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -17,7 +16,6 @@ mod tests;
 const GROUP_SCHEMA: u32 = 2;
 const BUDGET: usize = 5 * 1024 * 1024;
 const TARGETS: [[u32; 3]; 2] = [[12, 0, 170], [12, 0, 188]];
-const WORKER: &str = "all/share/PROGRAMS.spark.json";
 const OWNERS: &[&str] = &[
     "shared-core",
     "v4",
@@ -51,13 +49,6 @@ pub struct Request<'a> {
     pub selection_xxh128: &'a str,
     pub build_kind: &'a str,
     pub toolchain_xxh128: &'a str,
-    pub pmul_aot_inputs: Option<Pmul<'a>>,
-}
-
-pub struct Pmul<'a> {
-    pub sm120: &'a str,
-    pub sm121: &'a str,
-    pub worker_union: &'a str,
 }
 
 /// Keep exactly the bytes verified during lookup, independent of subsequent disk changes.
@@ -353,24 +344,10 @@ pub fn read(root: &Path, request: &Request<'_>) -> Result<Snapshot> {
         request.receipt_xxh128,
         &mut receipt_bytes,
     )?;
-    let pmul = if let Some(p) = &request.pmul_aot_inputs {
-        for sha in [p.sm120, p.sm121, p.worker_union] {
-            hex(sha, 64)?;
-        }
-        let worker = files.get(WORKER).context("missing PMUL companion")?;
-        ensure!(
-            format!("{:x}", Sha256::digest(worker)) == p.worker_union,
-            "wrong PMUL worker"
-        );
-        json!({"sm120":p.sm120,"sm121":p.sm121,"worker_union":p.worker_union})
-    } else {
-        ensure!(!files.contains_key(WORKER), "unexpected PMUL companion");
-        json!({})
-    };
     let inputs = header.as_object_mut().context("invalid set")?;
     ensure!(
         inputs.remove("set_xxh128") == Some(json!(request.set_xxh128))
-            && inputs.len() == 8
+            && inputs.len() == 7
             && key("set", header.clone())? == request.set_xxh128,
         "wrong set identity"
     );
@@ -378,7 +355,6 @@ pub fn read(root: &Path, request: &Request<'_>) -> Result<Snapshot> {
         header["revision"] == request.revision
             && header["source_tree_sha256"] == request.source_tree_sha256
             && header["selection_xxh128"] == request.selection_xxh128
-            && header["pmul_aot_inputs"] == pmul
             && header["assembly_xxh128"] == key("assembly", header["layout"].clone())?,
         "placement selection mismatch"
     );
@@ -478,7 +454,6 @@ fn activated_with(
             && fingerprint["source_tree_sha256"] == fork["source_tree_sha256"], "stale grouped fork");
         super::validate_sources(fingerprint, &source, scope, "stale grouped placement")?;
     }
-    let pmul = &doc["pmul"];
     let request = Request {
         checkout: &source,
         set_xxh128: set_id,
@@ -488,11 +463,6 @@ fn activated_with(
         selection_xxh128: doc["selection"].as_str().context("missing selection")?,
         toolchain_xxh128: doc["toolchain"].as_str().context("missing toolchain")?,
         build_kind: "development",
-        pmul_aot_inputs: Some(Pmul {
-            sm120: pmul["sm120"].as_str().context("missing SM120 PMUL")?,
-            sm121: pmul["sm121"].as_str().context("missing SM121 PMUL")?,
-            worker_union: pmul["worker_union"].as_str().context("missing PMUL union")?,
-        }),
     };
     let pair = read(root, &request)?;
     let prefix = format!("{kind}/");

@@ -35,8 +35,6 @@ pub struct GoldenArgs {
     /// Prefill units in flight while scoring; unset uses the shared serving policy.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))] prefill_waves: Option<u8>,
     #[arg(long)] pub snapshot: PathBuf,
-    /// Published EXLR8 v4 manifest name (e.g. `k1p5`) for native EXLR8 Kimi checkpoints.
-    #[arg(long, env = "EXLR8_MANIFEST")] pub exlr8_manifest: Option<String>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")] manifest: PathBuf,
     /// Read-only cuteafd.kimi.layer-state/1 export, never a qualified reference panel.
@@ -339,9 +337,6 @@ impl GoldenArgs {
 
     fn selected_provenance(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Value {
         let mut provenance = self.provenance();
-        if let Some(manifest) = &self.exlr8_manifest {
-            provenance["exlr8_manifest"] = serde_json::json!(manifest);
-        }
         for (name, value) in crate::cli::core_view_settings(view) {
             provenance[name.replace('-', "_")] = serde_json::json!(value);
         }
@@ -538,8 +533,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let reference = reference(args.reference_state.as_deref().context("prefix requires --reference-state")?,
         &panel, args.window.as_deref().context("prefix requires --window")?, last)?;
     let view = args.attention.selected_view.clone().map(Ok)
-        .unwrap_or_else(|| args.attention.select_with_manifest(
-            &args.snapshot, args.exlr8_manifest.as_deref()))?;
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     println!("Kimi run provenance: {}", args.selected_provenance(checkpoint.view.as_ref()
@@ -722,16 +716,9 @@ impl GoldenArgs {
     fn bms_target(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         reference_root: &str) -> Result<Option<BmsTarget>> {
         let Some(layout) = self.bms_prefill else { return Ok(None); };
-        if let Some(selected) = view.exlr8_v4_manifest() {
-            ensure!(self.exlr8_manifest.as_deref() == Some(selected.name.as_str()),
-                "Kimi BMS expert manifest differs from the selected EXLR8 view");
-        }
         let model = cuteafd_api::openai::snapshot_model_id(view.snapshot())
             .unwrap_or_else(|| view.snapshot().display().to_string());
-        let mut settings = vec![serde_json::json!({"name":"core-view", "value":view.mode().name()})];
-        if let Some(manifest) = &self.exlr8_manifest {
-            settings.push(serde_json::json!({"name":"exlr8-manifest", "value":manifest}));
-        }
+        let settings = vec![serde_json::json!({"name":"core-view", "value":view.mode().name()})];
         let precision = cuteafd_bench::fidelity_precision::resolve(&model, Some(view.snapshot()),
             &Value::Array(settings), reference_root, None)?;
         Ok(Some(BmsTarget { layout, model, precision }))
@@ -742,8 +729,7 @@ fn full_run(args: GoldenArgs) -> Result<()> {
     ensure!(args.last_layer.is_none() || args.skip_routed_experts,
         "Kimi partial --last-layer --nll requires --skip-routed-experts");
     let view = args.attention.selected_view.clone().map(Ok)
-        .unwrap_or_else(|| args.attention.select_with_manifest(
-            &args.snapshot, args.exlr8_manifest.as_deref()))?;
+        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     let full = KimiK3Config::from_hf(&checkpoint.config)?;
@@ -1937,30 +1923,6 @@ mod tests {
                     else { panic!("Kimi command"); };
                 assert!(args.startup_graphs().is_err());
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn bms_precision_uses_the_selected_exlr8_manifest_before_native_startup() -> Result<()> {
-        use clap::Parser;
-        let checkpoint = tempfile::tempdir()?;
-        crate::test_support::seed_synthetic_kimi_exlr8_v4(checkpoint.path())?;
-        let crate::cli::Commands::KimiGolden(mut args) = crate::cli::Cli::try_parse_from([
-            "cuteafd", "kimi-golden", "--snapshot", checkpoint.path().to_str().unwrap(), "--nll",
-            "--golden", "/reference", "--save-logits", "/output", "--split-device", "1",
-            "--peers", "127.0.0.1:9000", "--bms-prefill", "i4m:i8", "--core-view", "original",
-            "--exlr8-manifest", "k1p5", "--check-headers",
-        ])?.command else { panic!("Kimi command"); };
-        let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
-        let root = "moonshotai/Kimi-K3.1-Pro";
-        let target = args.bms_target(&view, root)?.expect("BMS target");
-        assert_eq!(target.precision.expert_bpw, 1.5);
-        assert!(target.precision.source.contains("exlr8-manifest-k1p5.json"));
-        assert_eq!(args.selected_provenance(&view)["exlr8_manifest"], "k1p5");
-        for invalid in [None, Some("missing".to_owned())] {
-            args.exlr8_manifest = invalid;
-            assert!(args.bms_target(&view, root).is_err());
         }
         Ok(())
     }

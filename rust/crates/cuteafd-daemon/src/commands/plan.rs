@@ -28,9 +28,6 @@ fn coordinator_bytes(args: &PlanArgs) -> u64 {
 
 /// The planning options `args` name, validated before any checkpoint is read.
 fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
-    if !args.layout && args.exlr8_prefill_activations.is_some() {
-        return Err(PlanError::InvalidOption { option: "--exlr8-prefill-activations", reason: "requires --layout to charge the lane records".into() });
-    }
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
@@ -146,8 +143,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 // Lane families still read prefill_lanes until their unit ports land.
                 prefill_lanes: args.prefill_waves,
                 prefill_waves: args.prefill_waves.max(1),
-                exlr8_prefill_activations: args.exlr8_prefill_activations.unwrap_or_default(),
-                exlr8_prefill_pin: args.exlr8_prefill_activations,
                 prefill_span_rows: (args.prefill_span_rows > 0).then_some(args.prefill_span_rows),
                 glmf_representation: cuteafd_loader_glm5_flash::families::glm5_flash::resident::GlmfRepresentation {
                     kda_fp8: args.kda_fp8 != crate::families::glm5_flash::fp8::KdaFp8::Off,
@@ -318,19 +313,16 @@ fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::P
     check_record_programs("glm5_flash", record, None, snapshot, manifest)
 }
 
-/// What a GLM-family launch with a record other than FP8 needs whatever its memory: a checkpoint
-/// that isn't EXLR8 (for the target's record), and all of the record's programs. `draft` is
-/// ML4's drafter ring, whose record is separate. run-family.sh checks this (settings only)
-/// before it stops anything.
+/// What a GLM-family launch with a record other than FP8 needs whatever its memory:
+/// all of the record's programs. `draft` is ML4's drafter ring, whose record is separate.
+/// run-family.sh checks this (settings only) before it stops anything.
 fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft: Option<cuteafd_core::MlaKvLayout>,
-    snapshot: &std::path::Path, manifest: Option<&std::path::Path>) -> Result<()> {
+    _snapshot: &std::path::Path, manifest: Option<&std::path::Path>) -> Result<()> {
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
     use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
     let name = match family { "glm5_flash" => "GLM Flash", "mistral_large4" => "Mistral Large 4", _ => "GLM 5.3" };
     let draft = draft.filter(|&draft| draft != MlaKvLayout::Fp8);
     if record == MlaKvLayout::Fp8 && draft.is_none() { return Ok(()); }
-    anyhow::ensure!(record == MlaKvLayout::Fp8 || !cuteafd_loader_placement::plan::exlr8::recognizes(snapshot)?,
-        "EXLR8 {name} stores fp8 latent records, not {record}");
     let path = manifest.unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let bytes = std::fs::read(path).with_context(|| format!("{name} {} records need their programs: reading {}",
         draft.filter(|_| record == MlaKvLayout::Fp8).unwrap_or(record), path.display()))?;
@@ -403,7 +395,7 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
     let has_split_core = if is_k31 {
         true
     } else {
-        let view = args.attention.select_with_manifest(snapshot, args.exlr8_manifest.as_deref())?;
+        let view = args.attention.select(snapshot)?;
         cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?
     };
     formats.require_qualified_setup(IntegerKvSetup {
@@ -976,8 +968,6 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         cuteafd_core::set_ergo_spark_exl3_mode(value.parse().map_err(anyhow::Error::msg).context("ERGO_SPARK_EXL3")?)
             .map_err(anyhow::Error::msg)?;
     }
-    if args.exlr8_manifest.is_none() { args.exlr8_manifest = get("EXLR8_MANIFEST").cloned(); }
-    if args.exlr8_prefill_activations.is_none() { args.exlr8_prefill_activations = get("EXLR8_PREFILL_ACTIVATIONS").map(|v| v.parse().context("EXLR8_PREFILL_ACTIVATIONS")).transpose()?; }
     if args.chat_template_from.is_none() { args.chat_template_from = get("CHAT_TEMPLATE_FROM").cloned(); }
     if !args.explicit_settings.contains("attention_precision") {
         if let Some(value) = get("ATTENTION_PRECISION") { args.attention.attention_precision = value.parse()?; }
@@ -1632,18 +1622,6 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
     Ok(enabled)
 }
 
-fn resolve_exlr8_draft(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
-    cfg: &std::collections::BTreeMap<String, String>, options: &mut PlanOptions) -> Result<()> {
-    resolve_speculator(args, snapshot, family, cfg)?;
-    let split = tp2_dflash(args, family, cfg)?;
-    if let Some(layout) = &mut options.layout {
-        layout.tp2_dflash = split;
-        if family == "glm5" { layout.glm5_drafter_snapshot = args.drafter_snapshot.clone(); }
-        if family == "glm5_flash" { layout.glmf_drafter_snapshot = args.drafter_snapshot.clone(); }
-    }
-    Ok(())
-}
-
 fn validate_glmf_precision(args: &PlanArgs, family: &str) -> Result<(), PlanError> {
     use crate::families::glm5_flash::head::GlmfHeadFormat;
     if family == "glm5_flash" && args.target_head == Some(crate::shared::target_head::TargetHead::Tensor)
@@ -1719,13 +1697,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
     // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
     let cfg = launch_config(args.config.as_deref())?;
-    let effective_exlr8_manifest = args.exlr8_manifest.as_deref().or_else(|| {
-        cfg.get("EXLR8_MANIFEST").map(String::as_str).filter(|value| !value.is_empty())
-    });
     let view = (!args.resolve_settings_only)
-        .then(|| args.attention.select_with_manifest(&snapshot, effective_exlr8_manifest))
+        .then(|| args.attention.select(&snapshot))
         .transpose()?;
-    let legacy_exlr8 = view.as_ref().map(|view| view.is_legacy_exlr8()).transpose()?.unwrap_or(false);
     let mut family_config = match &view {
         Some(view) => view.config()?,
         None => {
@@ -1738,8 +1712,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         "glm5_flash"
     } else if args.resolve_settings_only && family_config["model_type"].as_str().is_some_and(|v| v.starts_with("mimo")) {
         "mimo_v2"
-    } else if legacy_exlr8 {
-        cuteafd_loader_placement::plan::exlr8::architecture(&family_config)?
     } else {
         let checkpoint = cuteafd_loader_placement::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
             config: family_config.clone(), quantize_config: None, weight_map: Default::default(),
@@ -1833,7 +1805,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         settings.insert("speculator".into(),setting(cuteafd_core::launch_settings::kimi_speculator(
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
-    // In front of every way on from here: settings, inventory, layout, Spark range, file lists and EXLR8.
+    // In front of every way on from here: settings, inventory, layout, Spark range and file lists.
     let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config);
     args.fitq_prefill.check_checkpoint(&snapshot, family, codebook)?;
     args.fitq_decode.check_checkpoint(&snapshot, family, codebook)?;
@@ -1879,51 +1851,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
-    if view.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original && legacy_exlr8 {
-        if args.spark_range {
-            return Err(PlanError::InvalidOption { option: "--spark-range", reason:
-                "EXLR8 range geometry requires its native manifest planner".into() }.into());
-        }
-        anyhow::ensure!(!(args.files || args.fetch || args.role.is_some()),
-            "EXLR8 file manifests and fetching are not supported");
-        if args.layout {
-            use cuteafd_loader_plan::{plan::deployment::AdmissionArgs, plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec};
-            let cfg = launch_config(args.config.as_deref())?;
-            let family = cuteafd_loader_placement::plan::exlr8::architecture(&view.config()?)?;
-            let mut native_options = options.clone();
-            resolve_exlr8_draft(&mut args, &snapshot, family, &cfg, &mut native_options)?;
-            native_options.placement = ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks));
-            let native = cuteafd_loader::plan::exlr8_dispatch::native_plan(&snapshot,
-                args.exlr8_manifest.as_deref().context("EXLR8 native layout requires --exlr8-manifest up1|bit325")?,
-                &native_options, &args.speculator)?;
-            if args.deployment {
-                let deployment = DeploymentOptions { rtx_gpus: args.rtx,
-                    peers: args.deployment_peers.clone(), speculator: args.speculator.clone(),
-                    admission: AdmissionArgs { kv_pool_size: args.kv_pool_size.clone(),
-                        pool_tokens: args.pool_tokens, memory_policy: args.memory.policy() } };
-                let spec = DeploymentSpec::from_exlr8(&native, &deployment)?
-                    .with_asr_pool(args.sidecar_asr_pool_tokens)?
-                    .with_tts_sizing(args.sidecar_tts)?;
-                println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(spec)?, &args, settings, &cfg, replay_explicit))?);
-            } else if args.json { println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(&native.report)?, &args, settings, &cfg, replay_explicit))?); }
-            else { print_settings(&resolved_output(serde_json::to_value(&native.report)?, &args, settings, &cfg, replay_explicit)); print!("{}", render(&native.report));
-                if let Some(layout) = &native.report.memory_layout { print!("{}", layout.render()); }
-            }
-            return Ok(());
-        }
-        let report = cuteafd_loader_placement::plan::exlr8::inspect(&snapshot,
-            args.exlr8_manifest.as_deref().unwrap_or("bit325"),
-            args.spark_ranks.unwrap_or(args.available_sparks), args.rtx,
-            &options.spark_capacities(args.spark_ranks.unwrap_or(args.available_sparks)), options.coordinator_budget_bytes)?;
-        if args.json { println!("{}", serde_json::to_string_pretty(&report)?); }
-        else { print!("{}", report.render()); }
-        anyhow::ensure!(!args.require_ready, "EXLR8 is unsupported: add the kernels listed in the plan");
-        return Ok(());
-    }
-    anyhow::ensure!(args.exlr8_manifest.is_none() || view.is_native_exlr8_v4(),
-        "--exlr8-manifest requires an EXLR8 checkpoint");
-    anyhow::ensure!(args.exlr8_prefill_activations.is_none(),
-        "--exlr8-prefill-activations requires an EXLR8 checkpoint");
     let role_inventory = args.files || args.fetch || args.role.is_some();
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
@@ -2151,6 +2078,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
 /// text (`serve::auto_vision`), so no encoder is placed for a checkpoint whose own chat template
 /// cannot mark images; the note goes to stderr once. Chat files a plan cannot read leave the policy
 /// as given: a plan needs only the checkpoint's config and tensor headers.
+#[cfg(test)]
 fn glm_flash_vision(args: &PlanArgs, family: &str, snapshot: &std::path::Path) -> cuteafd_loader_plan::plan::MediaMode {
     args.attention.select(snapshot).map(|view| glm_flash_vision_view(args, family, &view)).unwrap_or(args.vision)
 }
@@ -2245,17 +2173,9 @@ fn kimi_target_matches(snapshot: &std::path::Path) -> Result<bool> {
 }
 
 fn kimi_content_matches(snapshot: &std::path::Path, draft: &std::path::Path) -> Result<bool> {
-    kimi_content_matches_manifest(snapshot, draft, None)
-}
-
-fn kimi_content_matches_manifest(
-    snapshot: &std::path::Path,
-    draft: &std::path::Path,
-    exlr8_manifest: Option<&str>,
-) -> Result<bool> {
     let target: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
     let drafter: serde_json::Value = cuteafd_loader_io::read_json_file(&draft.join("config.json"))?;
-    kimi_pair_metadata_manifest(&target, &drafter, snapshot, exlr8_manifest)?;
+    kimi_pair_metadata(&target, &drafter, snapshot)?;
     Ok(true)
 }
 
@@ -2277,17 +2197,7 @@ impl<'a> DraftPairDialect<'a> {
     }
 }
 
-#[cfg(test)]
 fn kimi_pair_metadata(target: &serde_json::Value, draft: &serde_json::Value, snapshot: &std::path::Path) -> Result<()> {
-    kimi_pair_metadata_manifest(target, draft, snapshot, None)
-}
-
-fn kimi_pair_metadata_manifest(
-    target: &serde_json::Value,
-    draft: &serde_json::Value,
-    snapshot: &std::path::Path,
-    exlr8_manifest: Option<&str>,
-) -> Result<()> {
     if let DraftPairDialect::Native {config,draft}=DraftPairDialect::read(draft)? {
         let text=target.get("text_config").unwrap_or(target);
         anyhow::ensure!(target["architectures"].as_array().is_some_and(|a|
@@ -2321,16 +2231,9 @@ fn kimi_pair_metadata_manifest(
     let declared = verifier["name_or_path"].as_str().context("drafter pairing: verifier.name_or_path missing")?;
     let manifest = snapshot.join("cuteafd-mc.json");
     let mc: serde_json::Value = if manifest.is_file() { cuteafd_loader_io::read_json_file(&manifest)? } else { serde_json::Value::Null };
-    let v4_source = match exlr8_manifest {
-        Some(selected) if cuteafd_loader_placement::plan::exlr8::v4::recognizes(snapshot)? => {
-            Some(cuteafd_loader_placement::plan::exlr8::v4::manifest_source_repo(snapshot, selected)?)
-        }
-        _ => None,
-    };
     let hub_identity = snapshot.components().find_map(|part| part.as_os_str().to_str()?.strip_prefix("models--")
         .map(|name| name.replace("--", "/")));
     let identity = mc["source"]["repo"].as_str()
-        .or(v4_source.as_deref())
         .or_else(|| target["_name_or_path"].as_str().filter(|s| !s.is_empty()))
         .or(hub_identity.as_deref()).context("drafter pairing: target model identity missing (source.repo or _name_or_path)")?;
     // Organization aliases preserve the declared model name (official and verifier mirrors).
@@ -2389,7 +2292,7 @@ fn resolve_kimi_content(args: &PlanArgs, snapshot: &std::path::Path,
     if selection.value != "dspark" { return Ok(false); }
     let draft = require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K31_DSPARK,
         Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION))?;
-    kimi_content_matches_manifest(snapshot, &draft, args.exlr8_manifest.as_deref())
+    kimi_content_matches(snapshot, &draft)
 }
 
 fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeMap<String, String>)
@@ -2671,11 +2574,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
 fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
     use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
-    let effective_exlr8_manifest = args.exlr8_manifest.as_deref().or_else(|| {
-        cfg.get("EXLR8_MANIFEST").map(String::as_str).filter(|value| !value.is_empty())
-    });
     let inventory = cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory_view(
-        &args.attention.select_with_manifest(snapshot, effective_exlr8_manifest)?)?;
+        &args.attention.select(snapshot)?)?;
     let family = cuteafd_loader::plan::family_registry::detect(&inventory).context("unsupported checkpoint family")?.id();
     if let Some(model) = cfg.get("MODEL_ID") {
         if !PathBuf::from(&args.model).is_dir() {
@@ -3397,76 +3297,6 @@ mod tests {
     }
 
     #[test]
-    fn exlr8_native_cli_resolves_default_config_and_opt_out_before_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"glm_moe_dsa","architectures":["GlmMoeDsaForCausalLM"]}"#).unwrap();
-        let experts = dir.path().join("experts");
-        std::fs::create_dir(&experts).unwrap();
-        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
-        let mut index = (header.len() as u64).to_le_bytes().to_vec();
-        index.extend_from_slice(header);
-        std::fs::write(experts.join("exlr8-layer-3.index.safetensors"), index).unwrap();
-        let config = dir.path().join("launch.config");
-        for (selected, configured, no_speculator, include_speculator, expected) in [
-            ("auto", None, false, false, "EXLR8 requires GPU embedding"),
-            ("off", None, false, false, "EXLR8 requires GPU embedding"),
-            ("auto", Some("off"), false, false, "EXLR8 requires GPU embedding"),
-            ("auto", Some("mtp"), false, false, "SPECULATOR=mtp does not apply to glm5"),
-            ("dflash2", Some("mtp"), false, false, "EXLR8 requires GPU embedding"),
-            ("auto", Some("mtp"), true, false, "EXLR8 requires GPU embedding"),
-            ("auto", None, true, true, "--no-speculator conflicts with --include-speculator"),
-        ] {
-            let mut request = args(dir.path(), 4, false);
-            request.exlr8_manifest = Some("up1".into());
-            // Stop before checkpoint payload validation after speculator admission succeeds.
-            request.embedding_placement = Some(crate::shared::token_io::EmbedPlacement::Host);
-            request.speculator = selected.into();
-            request.no_speculator = no_speculator;
-            request.include_speculator = include_speculator;
-            if let Some(value) = configured {
-                std::fs::write(&config, format!("SPECULATOR={value}\n")).unwrap();
-                request.config = Some(config.clone());
-            }
-            let error = run_plan(request).unwrap_err().to_string();
-            assert!(error.contains(expected), "{selected}/{configured:?}/{no_speculator}: {error}");
-        }
-    }
-
-    #[test]
-    fn exlr8_tp2_dflash_resolves_default_config_and_explicit_off_before_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"),
-            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#).unwrap();
-        let experts = dir.path().join("experts");
-        std::fs::create_dir(&experts).unwrap();
-        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
-        let mut index = (header.len() as u64).to_le_bytes().to_vec();
-        index.extend_from_slice(header);
-        std::fs::write(experts.join("exlr8-layer-3.index.safetensors"), index).unwrap();
-        for configured in [None, Some("on"), Some("off")] {
-            for explicit in [None, Some(false), Some(true)] {
-                let mut request = args(dir.path(), 0, false);
-                request.rtx = 2;
-                request.exlr8_manifest = Some("k4".into());
-                request.tp2_dflash = explicit;
-                let cfg = configured.map(|value| ("TP2_DFLASH".into(), value.into()))
-                    .into_iter().collect();
-                let mut resolved = options(&request).unwrap();
-                let family = cuteafd_loader_placement::plan::exlr8::architecture(
-                    &serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap()).unwrap();
-                resolve_exlr8_draft(&mut request, dir.path(), family, &cfg, &mut resolved).unwrap();
-                let layout = resolved.layout.unwrap();
-                assert_eq!(layout.tp2_dflash, explicit.unwrap_or(configured != Some("off")));
-                // Invalid topology must fail in the early-return path, before native admission.
-                request.rtx = 1;
-                request.tp2_dflash = Some(true);
-                let error = run_plan(request).unwrap_err().to_string();
-                assert!(error.contains("TP2_DFLASH requires"), "{error}");
-            }
-        }
-    }
-
-    #[test]
     fn glmf_tp2_default_requires_two_gpus_dflash2_and_checkpoint_budget() {
         let dir = tempfile::tempdir().unwrap();
         for rtx in [1, 2] {
@@ -3504,69 +3334,6 @@ mod tests {
             assert_eq!(layout.glmf_draft_representation, representation);
             assert_eq!(layout.glmf_draft_fp8_mode, mode);
         }
-    }
-
-    #[test]
-    fn exlr8_prefill_activations_flag_defaults_to_a16_and_takes_only_a16_or_a8() {
-        use clap::Parser;
-        use cuteafd_loader_placement::plan::exlr8::PrefillActivations;
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["cuteafd", "plan", "model", "--layout"];
-            argv.extend_from_slice(extra);
-            crate::cli::Cli::try_parse_from(argv).map(|cli| match cli.command {
-                crate::cli::Commands::Plan(args) => options(&args).map(|o| {
-                    let layout = o.layout.unwrap();
-                    assert_eq!(layout.exlr8_prefill_pin, args.exlr8_prefill_activations);
-                    (layout.exlr8_prefill_pin, layout.exlr8_prefill_activations)
-                }),
-                _ => panic!("expected plan command"),
-            })
-        };
-        assert_eq!(parse(&[]).unwrap().unwrap(), (None, PrefillActivations::A16));
-        assert_eq!(parse(&["--exlr8-prefill-activations", "a16"]).unwrap().unwrap(),
-            (Some(PrefillActivations::A16), PrefillActivations::A16));
-        assert_eq!(parse(&["--exlr8-prefill-activations", "a8"]).unwrap().unwrap(),
-            (Some(PrefillActivations::A8), PrefillActivations::A8));
-        for invalid in ["fp8", "A8", "", "a8,a16"] {
-            assert!(parse(&["--exlr8-prefill-activations", invalid]).is_err(), "{invalid:?}");
-        }
-        // The charge is a layout charge: without --layout the flag has nothing to apply to.
-        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "model", "--exlr8-prefill-activations", "a8"]).unwrap();
-        let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan command") };
-        assert!(options(&args).unwrap_err().to_string().contains("--layout"));
-    }
-
-    #[test]
-    fn exlr8_prefill_activations_requires_an_exlr8_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        write_snapshot(dir.path(), &mimo_flash_config(), &mimo_flash_tensors(), None);
-        for activations in [cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16,
-            cuteafd_loader_placement::plan::exlr8::PrefillActivations::A8] {
-            let request = PlanArgs { exlr8_prefill_activations: Some(activations), ..args(dir.path(), 4, false) };
-            let error = run_plan(request).unwrap_err().to_string();
-            assert!(error.contains("--exlr8-prefill-activations requires an EXLR8 checkpoint"), "{activations}: {error}");
-        }
-        // The same checkpoint plans without the flag, so the refusal is the flag's.
-        run_plan(args(dir.path(), 4, false)).unwrap();
-    }
-
-    #[test]
-    fn exlr8_mounted_cli_reports_fit_and_refuses_serving_modes() {
-        use clap::Parser;
-        let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_TEST_SNAPSHOT") else { return; };
-        let root = std::path::Path::new(&snapshot);
-        let cli = crate::cli::Cli::try_parse_from([
-            "cuteafd", "plan", root.to_str().unwrap(), "--exlr8-manifest", "up1",
-            "--spark-ranks", "4", "--rtx", "1", "--json",
-        ]).unwrap();
-        let crate::cli::Commands::Plan(plan) = cli.command else { panic!("plan command"); };
-        run_plan(plan).unwrap();
-        let refusal = run_plan(args(root, 6, true)).unwrap_err().to_string();
-        assert!(refusal.contains("EXLR8 is unsupported") && refusal.contains("kernels"));
-        let invalid = PlanArgs { exlr8_manifest: Some("../bad".into()), ..args(root, 6, false) };
-        assert!(run_plan(invalid).unwrap_err().to_string().contains("published name"));
-        let files = PlanArgs { files: true, ..args(root, 6, false) };
-        assert!(run_plan(files).unwrap_err().to_string().contains("planner-only"));
     }
 
     #[test]
@@ -4665,10 +4432,10 @@ mod tests {
             "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}}).to_string()
     }
 
-    /// A record other than FP8 is refused before the launcher stops anything if the checkpoint is
-    /// EXLR8 or any of its programs is missing. The names and geometry are constructed.
+    /// A record other than FP8 is refused before the launcher stops anything if any
+    /// of its programs is missing. The names and geometry are constructed.
     #[test]
-    fn the_early_check_refuses_a_flash_record_without_its_programs_or_on_exlr8() {
+    fn the_early_check_refuses_a_flash_record_without_its_programs() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("PROGRAMS.json");
@@ -4684,19 +4451,10 @@ mod tests {
             let error = check(record).unwrap_err();
             assert!(error.contains("need the missing coordinator export") && error.contains(record.program_tag()), "{error}");
         }
-        std::fs::create_dir(dir.path().join("experts")).unwrap();
-        // The file name and header that identify a real EXLR8 checkpoint, with no tensors.
-        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
-        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
-        std::fs::write(dir.path().join("experts/exlr8-layer-003.index.safetensors"), index).unwrap();
-        assert!(cuteafd_loader_placement::plan::exlr8::recognizes(dir.path()).unwrap());
-        assert_eq!(check(Fp8), Ok(()));
-        assert_eq!(check(I8), Err("EXLR8 GLM Flash stores fp8 latent records, not i8".into()));
     }
 
     /// GLM 5.3 and ML4, before the launcher stops anything: the target's and ML4's drafter's
-    /// programs are checked separately, EXLR8 keeps its FP8 target, and FP8 checks nothing. The
-    /// names and geometry are constructed.
+    /// programs are checked separately, and FP8 checks nothing. The names and geometry are constructed.
     #[test]
     fn the_early_check_covers_glm_and_ml4_targets_and_the_drafter() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8RopeI8, I8};
@@ -4735,12 +4493,6 @@ mod tests {
         write(&without);
         assert!(check("mistral_large4", I8RopeI8, Some(I8)).unwrap_err().contains("ml4_draft2_attention_kvi8_m64"));
         assert_eq!(check("mistral_large4", I8RopeI8, Some(Fp8)), Ok(()));
-        std::fs::create_dir(dir.path().join("experts")).unwrap();
-        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
-        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
-        std::fs::write(dir.path().join("experts/exlr8-layer-003.index.safetensors"), index).unwrap();
-        assert_eq!(check("glm5", Fp8, None), Ok(()));
-        assert_eq!(check("glm5", I8, None), Err("EXLR8 GLM 5.3 stores fp8 latent records, not i8".into()));
     }
 
     /// The launcher compares both with what it serves. FP8 plans name neither, and a plan with no
@@ -5504,37 +5256,26 @@ mod tests {
         }
     }
 
-    /// EXLR8 checkpoints leave for their own planner, and a plan without a layout, a Spark range and the file lists
-    /// never reach the layout's check (#898). Each refuses int8 as the settings-only plan does.
+    /// A plan without a layout, a Spark range and the file lists never reach the layout's
+    /// check (#898). Each refuses int8 as the settings-only plan does.
     #[test]
     fn every_way_to_plan_refuses_int8_prefill_the_checkpoint_cannot_run() {
-        let exlr8 = tempfile::tempdir().unwrap();
-        std::fs::write(exlr8.path().join("config.json"),
-            r#"{"model_type":"glm5_next","architectures":["Glm5NextForConditionalGeneration"]}"#).unwrap();
-        std::fs::create_dir(exlr8.path().join("experts")).unwrap();
-        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
-        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
-        std::fs::write(exlr8.path().join("experts/exlr8-layer-3.index.safetensors"), index).unwrap();
         let fp8 = tempfile::tempdir().unwrap();
         write_snapshot(fp8.path(), &mimo_flash_config(), &mimo_flash_tensors(), None);
         let ways: [(&str, fn(&mut PlanArgs)); 6] = [("layout", |_| ()), ("no layout", |plan| plan.layout = false),
             ("deployment", |plan| plan.deployment = true), ("Spark range", |plan| plan.spark_range = true),
             ("files", |plan| (plan.layout, plan.files) = (false, true)),
             ("role", |plan| (plan.layout, plan.role) = (false, Some("coordinator".into())))];
-        for (checkpoint, snapshot) in [("EXLR8", exlr8.path()), ("FP8", fp8.path())] {
-            for (way, select) in ways {
-                for value in ["auto", "exact", "int8"] {
-                    let mut request = args(snapshot, 4, false);
-                    request.speculator = "off".into();
-                    if checkpoint == "EXLR8" { request.exlr8_manifest = Some("k4".into()); }
-                    request.fitq_prefill = value.parse().unwrap();
-                    select(&mut request);
-                    let result = run_plan(request).map_err(|error| format!("{error:#}"));
-                    // This EXLR8 checkpoint has no tensors, so its other plans fail, but not for this.
-                    let refused = result.as_ref().is_err_and(|error| error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"));
-                    assert_eq!(refused, value == "int8", "{checkpoint}, {way}, {value}: {result:?}");
-                    assert!(checkpoint == "EXLR8" || result.is_ok() != refused, "{checkpoint}, {way}, {value}: {result:?}");
-                }
+        for (way, select) in ways {
+            for value in ["auto", "exact", "int8"] {
+                let mut request = args(fp8.path(), 4, false);
+                request.speculator = "off".into();
+                request.fitq_prefill = value.parse().unwrap();
+                select(&mut request);
+                let result = run_plan(request).map_err(|error| format!("{error:#}"));
+                let refused = result.as_ref().is_err_and(|error| error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"));
+                assert_eq!(refused, value == "int8", "FP8, {way}, {value}: {result:?}");
+                assert!(result.is_ok() != refused, "FP8, {way}, {value}: {result:?}");
             }
         }
     }
@@ -6452,8 +6193,6 @@ mod tests {
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             draft_context_window: 0,
             expert_partial_bf16_max_rows: cuteafd_loader_muse_spark::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
-            exlr8_manifest: None,
-            exlr8_prefill_activations: None,
             mapped_scale_preload_gib: 0.0,
             vision_replicas: 1,
             vision: cuteafd_loader_plan::plan::MediaMode::Auto,
@@ -7814,8 +7553,6 @@ mod tests {
             ("GPU_MEMORY_CAP", "32GiB", "--gpu-memory-cap", "32GiB"),
             ("SPARK_MEMORY_CAP", "110GiB", "--spark-memory-cap", "110GiB"),
             ("POOL_TOKENS", "65536", "--pool-tokens", "65536"),
-            ("EXLR8_MANIFEST", "k4", "--exlr8-manifest", "k4"),
-            ("EXLR8_PREFILL_ACTIVATIONS", "a8", "--exlr8-prefill-activations", "a8"),
             ("CHAT_TEMPLATE_FROM", "vendor/template", "--chat-template-from", "vendor/template"),
             ("CORE_VIEW", "fp8-compact", "--core-view", "fp8-compact"),
             ("VISION", "rtx", "--vision", "rtx"), ("AUDIO", "off", "--audio", "off"),
@@ -7886,7 +7623,6 @@ mod tests {
                 if family == "qwen3_5" { explicit.prefill_rows = 4096; }
                 assert_eq!(format!("{:?}", options(&from_config).unwrap()), format!("{:?}", options(&explicit).unwrap()), "{family} {key}");
                 assert_eq!(from_config.attention.core_view, explicit.attention.core_view, "{family} {key}");
-                assert_eq!(from_config.exlr8_manifest, explicit.exlr8_manifest, "{family} {key}");
                 assert_eq!(from_config.chat_template_from, explicit.chat_template_from, "{family} {key}");
             }
         }

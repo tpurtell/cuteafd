@@ -669,7 +669,7 @@ pub fn with_engine<T>(
                 loaded.catalog.routed_experts().geometry()?, Some(&loaded.catalog), &working,
                 peers.len(), admission::spark_model(
                     cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&loaded.catalog)?,
-                    decode_rows, prefill_rows, prefill.waves as usize)?, None)?.select(&peers)?; }
+                    decode_rows, prefill_rows, prefill.waves as usize)?)?.select(&peers)?; }
         }
         let loaded_modes = placement.layers.iter().map(|layer| layer.mode).collect::<Vec<_>>();
         crate::shared::inventory::startup_probe(&loaded.library, &devices, "v4/before-push", Default::default())?;

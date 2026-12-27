@@ -389,8 +389,8 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
                 e.tp2_pair(index, self.lane, w, Some(w1), real, rows, self.cap(), self.tables[0].decode)?;
             } else if let Some(Experts::Spark { transport, decode_handoff }) = e.routed_experts(index) {
                 if self.tables[0].decode && real > *decode_handoff {
-                    // Chunked Spark decode (e.g. EXLR8 64-row handoff at DECODE_ROWS=128):
-                    // dispatch consecutive slices inside `moe_experts` so every request stays <= decode_handoff.
+                    // Chunked Spark decode: dispatch consecutive slices inside `moe_experts`
+                    // so every request stays <= decode_handoff.
                     e.moe_experts(w, index, layer, real, rows, self.cap(), true, Some(w1))?;
                 } else {
                     ensure!(e.layer_waves.borrow()[self.lane].is_none(), "unconsumed per-layer Spark wave");

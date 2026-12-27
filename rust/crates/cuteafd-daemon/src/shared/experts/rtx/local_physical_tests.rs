@@ -3,7 +3,7 @@ use crate::shared::experts::rtx::*;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, ExpertGeometry};
 use cuteafd_loader_glm5::{families::glm5::GlmDsaConfig, placement::families::glm5, placement::families::glm5::local_physical::LocalPhysicalInput, placement::families::glm5::local_physical::LocalPhysicalSource, placement::families::glm5::local_physical::LocalStorage};
-use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location, plan::exlr8::PrefillActivations};
+use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime, placement::planner::Location};
 use cuteafd_loader_plan::plan;
 use crate::shared::{memory::{device::{Device, Stream}, receipts::Inventory,
     weight_arena::{ArenaLayout, LoadingArena, ReadyArena, ExpectedCoverage}}, peer_split::RankDevice,
@@ -171,9 +171,8 @@ fn glm_exl3_local_physical_equals_serving() -> Result<()> {
         let ranks = [0, 1].map(|rank| RankDevice { device: physical[rank], stream: streams[rank].raw });
         for rows in [64, 256] {
             let mut selected = LocalPhysicalInput { layers: vec![1, 2], max_rows: rows, lanes: 2,
-                storage: LocalStorage::Mount, route_checks: true, peer_diagnostics: false,
-                activations: PrefillActivations::A16 };
-            let source = LocalPhysicalSource::read(&cfg, &catalog, &local, &selected, None)?;
+                storage: LocalStorage::Mount, route_checks: true, peer_diagnostics: false };
+            let source = LocalPhysicalSource::read(&cfg, &catalog, &local, &selected)?;
             for layers in [vec![1], vec![1, 2], vec![2]] {
                 selected.layers = layers;
                 for storage in [LocalStorage::Mount, LocalStorage::Push] {
@@ -308,8 +307,8 @@ fn glm_fp8_package_physical_weights_equal_mount_and_push() -> Result<()> {
     let local = glm5::LocalInventory { package: package.clone(), format: glm5::GlmLocalFormat::Nvfp4 { w4a4:true },
         experts:vec![], backend_workspace:0, extra_workspace:[0;2], world:2, unit_limit:0 };
     let mut selected = LocalPhysicalInput { layers:vec![1,2], max_rows:64, lanes:2,
-        storage:LocalStorage::Mount, route_checks:true, peer_diagnostics:false, activations:PrefillActivations::A16 };
-    let source = LocalPhysicalSource::read(&cfg, &catalog, &local, &selected, None)?;
+        storage:LocalStorage::Mount, route_checks:true, peer_diagnostics:false };
+    let source = LocalPhysicalSource::read(&cfg, &catalog, &local, &selected)?;
     for physical in [[0, 1], [1, 0]] {
     let coordinator = CoordinatorDevices::new(&physical)?;
     for layers in [vec![1], vec![1,2], vec![2]] {
@@ -425,9 +424,8 @@ fn installed_glm_exl3_local_physical_equals_serving() -> Result<()> {
     let catalog = input.expert_catalog()?;
     let local = glm5::local_inventory(&cfg, catalog, &manifest, cfg.first_moe_layer + count, rows as u64, lanes as u64, false)?;
     let mut selected = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.first_moe_layer + count).collect(),
-        max_rows: rows, lanes, storage: LocalStorage::Mount, route_checks: true, peer_diagnostics: false,
-        activations: PrefillActivations::A16 };
-    let source = LocalPhysicalSource::read(&cfg, catalog, &local, &selected, None)?;
+        max_rows: rows, lanes, storage: LocalStorage::Mount, route_checks: true, peer_diagnostics: false };
+    let source = LocalPhysicalSource::read(&cfg, catalog, &local, &selected)?;
     let mut empty = selected.clone();
     empty.layers.clear();
     let empty = source.inventory(&empty)?;

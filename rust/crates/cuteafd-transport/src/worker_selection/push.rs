@@ -5,7 +5,7 @@ mod tests;
 
 use super::{read, write};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::RoutedSparkSlice;
+use cuteafd_core::SparkSlice;
 pub use cuteafd_loader_placement::push_load::Credentials;
 use serde::{Deserialize, Serialize};
 use std::net::TcpStream;
@@ -13,7 +13,7 @@ use std::net::TcpStream;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
-    pub slice: RoutedSparkSlice,
+    pub slice: SparkSlice,
     pub fingerprint: String,
 }
 

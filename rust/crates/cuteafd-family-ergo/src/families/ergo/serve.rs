@@ -426,7 +426,6 @@ pub(super) fn admit_spark(
         spark,
         peers.len(),
         admission,
-        None,
     )?
     .with_execution_owners(execution_owners)?
     .select(peers)?;

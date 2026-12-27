@@ -181,8 +181,6 @@ impl<D: PushDestination<Delivered = ()>, T: PushDestination> PushDestination for
 /// when the rank carried dense operands alone).
 pub enum PushedExperts<'a> {
     Exl3(Vec<crate::shared::experts::exl3::Exl3Weights<'a>>),
-    Pmul1x(Vec<std::rc::Rc<crate::shared::experts::pmul1x::weights::PmulWeights<'a>>>),
-    Exlr8(Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>),
     Native(Vec<crate::shared::experts::layer::ExpertWeights<'a>>),
     Fp8(Vec<crate::shared::experts::fp8::Fp8Layer<'a>>),
     Fitq2(crate::shared::memory::weight_arena::ReadyArena<'a>),
@@ -195,16 +193,10 @@ impl<'a> Default for PushedExperts<'a> {
 }
 
 impl<'a> PushedExperts<'a> {
-    pub fn len(&self) -> usize { match self { Self::Exl3(w) => w.len(), Self::Native(w) => w.len(), Self::Exlr8(w) => w.len(),
-        Self::Pmul1x(w) => w.len(), Self::Fp8(w) => w.len(), Self::Qwen4Moe(_) | Self::Fitq2(_) => 1 } }
+    pub fn len(&self) -> usize { match self { Self::Exl3(w) => w.len(), Self::Native(w) => w.len(),
+        Self::Fp8(w) => w.len(), Self::Qwen4Moe(_) | Self::Fitq2(_) => 1 } }
     pub fn exl3(self) -> Result<Vec<crate::shared::experts::exl3::Exl3Weights<'a>>> {
         match self { Self::Exl3(w) => Ok(w), _ => anyhow::bail!("non-EXL3 TP2 halves where EXL3 expected") }
-    }
-    pub fn pmul1x(self) -> Result<Vec<std::rc::Rc<crate::shared::experts::pmul1x::weights::PmulWeights<'a>>>> {
-        match self { Self::Pmul1x(w) => Ok(w), _ => anyhow::bail!("expected native PMUL RTX weights") }
-    }
-    pub fn exlr8(self) -> Result<Vec<crate::shared::experts::exlr8::Exlr8Weights<'a>>> {
-        match self { Self::Exlr8(w) => Ok(w), _ => anyhow::bail!("non-EXLR8 TP2 halves where EXLR8 expected") }
     }
     pub fn qwen4moe(self) -> Result<crate::shared::memory::weight_arena::DeliveredArena<'a>> {
         match self { Self::Qwen4Moe(arena) => Ok(arena), _ => anyhow::bail!("non-Qwen4-MoE payload where a Qwen4 MoE set expected") }
@@ -334,11 +326,6 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
     tracing::info!(group, rank, device = device.id, expert_sets = tp2.len(), dense = dense.is_some(),
         "coordinator push rank joining load group");
     let joined = device.run(|| -> Result<_> {
-        for (_,plan,_) in &tp2 {
-            if let Some((_,programs))=&plan.pmul1x {
-                programs.role().require_device(library,device.id)?;
-            }
-        }
         let arena = tp2.iter().map(|(_, plan, checked)| {
             join_stage(group, rank, device.id, "expert arena", plan.layout.bytes(), || {
                 let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank)?)?;
@@ -400,21 +387,6 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
                 crate::shared::experts::fp8::Fp8Layer::from_push(ready.clone(), region, layer,
                     fp8.layout.region(region)?.start)
             }).collect::<Result<Vec<_>>>().map(PushedExperts::Fp8);
-        }
-        if let Some((image,programs))=plan.pmul1x {
-            let ready=std::rc::Rc::new(image.initialize(delivered)?);
-            return image.tables.into_iter().enumerate().map(|(region,table)|
-                crate::shared::experts::pmul1x::weights::PmulWeights::from_push(
-                    ready.clone(),region,table,&programs)).collect::<Result<Vec<_>>>().map(PushedExperts::Pmul1x);
-        }
-        if !plan.exlr8.is_empty() {
-            let initialize = plan.exlr8.iter().enumerate().map(|(region, residency)|
-                push_initialize::Layer::Exlr8 { region, residency }).collect::<Vec<_>>();
-            let ready = std::rc::Rc::new(push_initialize::initialize(delivered, &initialize, None, 0)?);
-            return plan.exlr8.into_iter().enumerate().map(|(region, layout)| {
-                let budget = crate::shared::experts::exlr8::Exlr8Weights::plan(&layout)?;
-                crate::shared::experts::exlr8::Exlr8Weights::from_push(ready.clone(), region, layout, budget)
-            }).collect::<Result<Vec<_>>>().map(PushedExperts::Exlr8);
         }
         let catalog = catalog.context("coordinator expert push needs the expert catalog")?;
         if !plan.native.is_empty() {
@@ -507,8 +479,6 @@ pub struct WholeOwner {
 #[derive(Clone, Debug)]
 pub enum CoordinatorExperts {
     Tp2 { layers: Vec<usize>, budgets: Vec<usize> },
-    Pmul1x { layers: Vec<usize>, budgets: Vec<usize>, programs: cuteafd_ffi::pmul1x::RolePrograms },
-    Exlr8 { manifest: String, layers: Vec<usize>, budgets: Vec<usize> },
     Whole { owners: Vec<WholeOwner> },
     Native { owners: Vec<WholeOwner> },
     /// One independently retired routed FITQ set across all RTX ranks.
@@ -544,10 +514,6 @@ impl CoordinatorExperts {
             }
             Self::Tp2 { budgets, .. } => ensure!(gpus == 2 && budgets.len() == gpus,
                 "coordinator TP2 budgets require two ranks"),
-            Self::Pmul1x { budgets, programs, .. } => ensure!(matches!(gpus,1|2) && budgets.len() == gpus
-                && programs.role() == cuteafd_ffi::pmul1x::Role::Rtx, "PMUL push requires qualified RTX whole/TP2 programs"),
-            Self::Exlr8 { budgets, .. } => ensure!(budgets.len() == gpus,
-                "coordinator EXLR8 budgets differ from dense ranks"),
             Self::Qwen4Moe { ranks, .. } => ensure!(
                 ranks.len() == gpus && ranks.iter().all(|sets| !sets.is_empty()),
                 "Qwen4 MoE push rank sets ({}) differ from active coordinator push ranks ({gpus})",
@@ -601,10 +567,6 @@ impl CoordinatorExperts {
     fn plan(&self, catalog: &OfficialV41Catalog, gpu: usize) -> Result<Option<CoordinatorExpertPlan>> {
         let plan = match self {
             Self::Sets(_) | Self::Fitq2(_) | Self::Qwen4Moe { .. } => anyhow::bail!("expert sets require the multi-set planner"),
-            Self::Pmul1x { layers, programs, budgets } => CoordinatorExpertPlan::pmul1x(catalog,programs,layers,
-                budgets.len(),gpu,*budgets.get(gpu).context("PMUL RTX push missing admitted rank budget")?)?,
-            Self::Exlr8 { manifest, layers, budgets } => CoordinatorExpertPlan::exlr8(catalog, manifest, layers, budgets.len(), gpu,
-                *budgets.get(gpu).context("coordinator EXLR8 TP2 budget per GPU")?)?,
             Self::Tp2 { layers, budgets } => CoordinatorExpertPlan::new(catalog, layers, gpu,
                 *budgets.get(gpu).context("coordinator TP2 budget per GPU")?)?,
             Self::Whole { owners } | Self::Native { owners } => {
@@ -768,7 +730,7 @@ impl CoordinatorPush {
             }
             Ok(())
         });
-        let ranks_spec = crate::shared::memory::push_exl3::CoordinatorRanks { pmul_future_host_bytes: None, ranks: gpus, append };
+        let ranks_spec = crate::shared::memory::push_exl3::CoordinatorRanks { ranks: gpus, append };
         Ok((Self { gpus: plans.into_iter().zip(ranks).collect(), host, snapshot: snapshot.to_path_buf(), dense,
             driver: None, socket: None }, driver, ranks_spec))
     }

@@ -247,7 +247,7 @@ def protection(publication, links, references, archives):
 
 def plan(root, keep_newest, references):
     """(to delete, kept) across both stores."""
-    archives, _, _ = GC.parity_references()
+    archives, _ = GC.parity_references()
     chosen, kept = [], []
     for name in STORES:
         store = root / 'builds' / name
@@ -307,7 +307,7 @@ def run(root, args, *, now_utc=None):
         log('placement migration freeze: keeping all legacy and grouped publications')
         if args.verbose and not args.delete:
             try:
-                archives, _, _ = GC.parity_references()
+                archives, _ = GC.parity_references()
                 seen = set()
                 for name in STORES:
                     store = root / 'builds' / name
@@ -375,7 +375,7 @@ def run(root, args, *, now_utc=None):
             references.gc.pins = manifest.active
             references.manifest = manifest
         try:
-            archives, _, _ = GC.parity_references()
+            archives, _ = GC.parity_references()
             reason = protection(publication, link_targets(publication.path.parent), references, archives)
         except GC.LivenessError as error:
             return abort_mid_run(str(error), reread_dt)

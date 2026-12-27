@@ -24,12 +24,10 @@ pub struct ProcessOwners {
     pub host_headroom: u64,
     pub allocations: Vec<p::Allocation>,
     pub links: Vec<PreparedSparkLink>,
-    /// EXLR8 weights plus all execution owners per onboarding count and rank.
     pub spark_candidates: Vec<Vec<u64>>,
     pub spark_rank_caps: Vec<u64>,
     /// Additional admitted media hosts, independent of expert peers.
     pub physical_sparks: usize,
-    pub native_load: Option<NativeLoad>,
     pub mount_load: Option<cuteafd_loader_placement::shared::dense_read::MountLoad>,
     pub encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
     pub media_cache_bytes: u64,
@@ -37,12 +35,9 @@ pub struct ProcessOwners {
     /// Exact target layouts by embedding-home option, then coordinator rank.
     pub target_arenas: Vec<Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>>,
     pub alternate_target_arenas: Vec<Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>>,
-    /// Native shared experts retain their independent format-owned backings.
-    pub shared_arenas: Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>,
     /// Drafter backings indexed by coordinator home (sharded only for TP2).
     pub draft_arenas: Vec<cuteafd_loader_placement::serving_capacity::WeightArenaLayout>,
     pub push_required: bool,
-    pub retained_expert_metadata: Vec<u64>,
     /// The drafter's standalone push group, after the target group has committed.
     pub draft_push: Option<DraftPush>,
     /// Fixed rank-local GQA owners, not a movable single-home drafter.
@@ -97,98 +92,11 @@ impl DraftPush {
     }
 }
 
-/// The same native reader extents are checked by the admitted executor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NativeLoad {
-    pub vocabulary: u64,
-    pub mount_pinned: u64,
-    pub mount_rows: u64,
-    pub shared_pinned: u64,
-    pub shared_scratch: u64,
-    pub shared_retained: Vec<u64>,
-    pub sync_upload: u64,
-}
-
-impl NativeLoad {
-    pub fn from_plans(dense: &[cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
-        vocabulary: &cuteafd_loader_placement::plan::exlr8::dense::DensePlan,
-        shared: &[Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>]) -> anyhow::Result<Self> {
-        use anyhow::Context;
-        let (mount, rows) = cuteafd_loader_placement::plan::exlr8::dense::DensePlan::mount_staging_bytes(
-            &dense.iter().collect::<Vec<_>>())?;
-        anyhow::ensure!(vocabulary.world == dense.len() && vocabulary.rank == 0 && shared.len() == dense.len(),
-            "Flash native load rank identity");
-        anyhow::ensure!(dense.iter().enumerate().all(|(rank, plan)| plan.rank == rank && plan.world == dense.len()),
-            "Flash body reader identity");
-        let mut out = Self { vocabulary: vocabulary.unit_staging_bytes()? as u64,
-            mount_pinned: mount as u64, mount_rows: rows as u64,
-            shared_retained: vec![0; dense.len()], ..Default::default() };
-        for (rank, layers) in shared.iter().enumerate() {
-            let mut seen = std::collections::BTreeSet::new();
-            for layer in layers {
-                anyhow::ensure!(layer.rank == rank && layer.world == dense.len()
-                    && layer.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Shared
-                    && seen.insert(layer.layer), "Flash shared reader identity");
-                out.shared_pinned = out.shared_pinned.max(layer.mount_pinned_bytes()? as u64);
-                out.shared_scratch = out.shared_scratch.max(layer.descriptor_host_bytes()? as u64);
-                out.shared_retained[rank] = out.shared_retained[rank].checked_add(layer.host_bytes() as u64)
-                    .context("Flash retained shared metadata overflow")?;
-                out.sync_upload = out.sync_upload.max(layer.sync_upload_bytes()? as u64);
-            }
-        }
-        out.mount_pinned.checked_add(out.shared_pinned).context("Flash reader extent overflow")?;
-        Ok(out)
-    }
-
-    pub fn validate_vocabulary(&self, bytes: u64) -> anyhow::Result<()> {
-        anyhow::ensure!(bytes == self.vocabulary, "Flash native vocabulary staging differs from admission: {bytes} != {}", self.vocabulary);
-        Ok(())
-    }
-
-    pub fn validate_shared(&self, plans: &[cuteafd_loader_placement::plan::exlr8::residency::Residency]) -> anyhow::Result<()> {
-        use anyhow::{Context, ensure};
-        let first = plans.first().context("Flash shared reader inventory is empty")?;
-        let retained = self.shared_retained.get(first.rank).context("Flash shared reader rank")?;
-        let mut actual = 0u64;
-        for (index, plan) in plans.iter().enumerate() {
-            ensure!(plan.world == self.shared_retained.len() && plan.rank == first.rank
-                && plan.layer == first.layer + index
-                && plan.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Shared,
-                "Flash shared reader identity differs from admission");
-            ensure!(plan.mount_pinned_bytes()? as u64 <= self.shared_pinned
-                && plan.descriptor_host_bytes()? as u64 <= self.shared_scratch
-                && plan.sync_upload_bytes()? as u64 <= self.sync_upload,
-                "Flash shared reader scratch exceeds admission");
-            actual = actual.checked_add(plan.host_bytes() as u64).context("Flash shared metadata overflow")?;
-        }
-        ensure!(actual <= *retained, "Flash shared metadata exceeds admission");
-        Ok(())
-    }
-
-    fn allocations(&self, push: bool) -> Vec<p::Allocation> {
-        let load = p::Lifetime { first: p::Phase::Load, last: p::Phase::Load };
-        // Recording allocates no Mount/shared reader banks; vocabulary loading
-        // still owns its staging. Descriptor setup runs on both storage routes.
-        let readers = self.vocabulary.max(if push { 0 } else { self.mount_pinned + self.shared_pinned });
-        let mut owners = [("readers", p::Location::PINNED, readers, load),
-            ("rows", p::Location::HOST, if push { 0 } else { self.mount_rows }, load),
-            ("shared.scratch", p::Location::HOST, self.shared_scratch, load),
-            ("sync", p::Location::PINNED, self.sync_upload, p::Lifetime::RESIDENT)]
-            .into_iter().filter(|(_, _, bytes, _)| *bytes > 0).map(|(name, location, bytes, lifetime)|
-                p::Allocation::buffer(format!("glmf.load.{name}"), location, bytes, lifetime,
-                    Category::Staging, "native reader storage")).collect::<Vec<_>>();
-        owners.extend(self.shared_retained.iter().enumerate().filter(|(_, bytes)| **bytes > 0)
-            .map(|(rank, &bytes)| p::Allocation::buffer(format!("glmf.load.shared.retained.{rank}"),
-                p::Location::HOST, bytes, p::Lifetime::RESIDENT, Category::Weights, "shared expert metadata")));
-        owners
-    }
-}
-
 impl ProcessOwners {
     pub fn new(host: (u64, u64), host_headroom: u64) -> Self {
-        Self { host, host_headroom, allocations: vec![], links: vec![], spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, native_load: None, mount_load: None,
+        Self { host, host_headroom, allocations: vec![], links: vec![], spark_candidates: vec![], spark_rank_caps: Vec::new(), physical_sparks: 0, mount_load: None,
             encoders: vec![], media_cache_bytes: 0, alternate_resident: None,
-            target_arenas: vec![], alternate_target_arenas: vec![], shared_arenas: vec![], draft_arenas: vec![], push_required: false, retained_expert_metadata: vec![],
+            target_arenas: vec![], alternate_target_arenas: vec![], draft_arenas: vec![], push_required: false,
             draft_push: None, draft_tp2: vec![] }
     }
 
@@ -231,11 +139,10 @@ impl ProcessOwners {
 
     /// Prepare the exact target backings before admission, including the
     /// alternate whole-MLA profile when the solver may choose its first owner.
-    pub fn target(&mut self, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, i: &GlmfInputs<'_>,
-        native: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> anyhow::Result<()> {
+    pub fn target(&mut self, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, i: &GlmfInputs<'_>) -> anyhow::Result<()> {
         let layouts = |input: &GlmfInputs<'_>| crate::families::glm5_flash::weight_layout::target_options(
             checkpoint, input.cfg, &modes(input), input.gpus.len(), input.representation,
-            input.resident.iter().map(|rank| rank.embedding).sum(), native.map(|(facts, _)| facts));
+            input.resident.iter().map(|rank| rank.embedding).sum());
         self.target_arenas = layouts(i)?;
         if let Some(resident) = &self.alternate_resident {
             let mut alternate = i.clone();
@@ -243,14 +150,6 @@ impl ProcessOwners {
             alternate.resident = resident.clone();
             self.alternate_target_arenas = layouts(&alternate)?;
         }
-        self.shared_arenas = if let Some((_, metadata)) = native {
-            (0..i.gpus.len()).map(|rank| {
-                let plans = (0..i.layers).filter(|&layer| !i.cfg.dense[layer]).map(|layer|
-                    metadata.plan(layer, i.gpus.len(), rank, cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Shared))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                cuteafd_loader_placement::plan::exlr8::residency::shared_arena(&plans)
-            }).collect::<anyhow::Result<Vec<_>>>()?
-        } else { vec![] };
         Ok(())
     }
 
@@ -325,16 +224,6 @@ pub fn mount_load(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, ranks
         .map(|tensor| &tensor.meta), ranks)
 }
 
-/// Persistent EXLR8 source/index metadata, separate from temporary push staging.
-pub fn retained_expert_metadata(cfg: &GlmNextConfig, ranks: usize,
-    metadata: &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput) -> anyhow::Result<Vec<u64>> {
-    use anyhow::Context;
-    (0..ranks).map(|rank| (0..cfg.layers).filter(|&layer| !cfg.dense[layer]).try_fold(0u64, |sum, layer| {
-        let plan = metadata.plan(layer, ranks, rank, cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed)?;
-        sum.checked_add(plan.host_bytes() as u64).context("Flash retained expert metadata overflow")
-    })).collect()
-}
-
 pub struct GlmfRecipe {
     contract: p::Contract,
 }
@@ -357,7 +246,6 @@ pub struct PreparedGlmf<'a> {
     counts: Vec<usize>,
     arena: Vec<Vec<u64>>,
     graphs: GlmfGraphs,
-    native_load: Option<NativeLoad>,
     mount_load: Option<cuteafd_loader_placement::shared::dense_read::MountLoad>,
     encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
 }
@@ -368,7 +256,6 @@ pub struct AdmittedGlmf {
     pub graphs: GlmfGraphs,
     pub working: GlmfWorkingSet,
     pub solved: p::ResolvedPlan,
-    pub native_load: Option<NativeLoad>,
     pub mount_load: Option<cuteafd_loader_placement::shared::dense_read::MountLoad>,
     pub encoder: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
 }
@@ -841,8 +728,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             baseline: p::Baseline::Forecast { occupied: 0,
                 source: "Spark worker physical capacity; worker owners supplied by caller".into(), assumed: true } });
     }
-    for owner in process.allocations.iter().cloned().chain(process.native_load.iter()
-        .flat_map(|load| load.allocations(process.push_required)))
+    for owner in process.allocations.iter().cloned()
         .chain(process.mount_load.iter().flat_map(|load| load.allocations("glmf.load.mount")))
         .chain(head.source.clone()) {
         let bytes = p::ByteCurve::fixed(owner.bytes, maximum);
@@ -885,11 +771,6 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                 contract.components.push(p::Component::allocation(owner, bytes, false, maximum));
             }
         }
-    }
-    for (rank, &bytes) in process.retained_expert_metadata.iter().enumerate().filter(|(_, bytes)| **bytes > 0) {
-        let owner = p::Allocation::buffer(format!("glmf.expert-metadata.{rank}"), p::Location::HOST,
-            bytes, p::Lifetime::RESIDENT, Category::Staging, "coordinator EXLR8 expert metadata");
-        contract.components.push(p::Component::allocation(owner, p::ByteCurve::fixed(bytes, maximum), false, maximum));
     }
     let spark_activation = p::Activation { clauses: counts.iter().enumerate()
         .filter(|(_, n)| **n < routed.len()).map(|(option, _)|
@@ -945,7 +826,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             }
             for (name, view) in layout.views().iter().filter(|(name, _)|
                 name.as_str() == crate::plan::families::glm5_flash::fitq2::EMBEDDING && fitq.is_some()
-                    || name.as_str() == "embedding.table" && embedding > 0 && process.shared_arenas.is_empty()
+                    || name.as_str() == "embedding.table" && embedding > 0
                     || name.starts_with("embedding.") && name.as_str() != "embedding.table") {
                 let mut alias = p::Allocation::buffer(format!("glmf.embedding.{rank}.{name}"),
                     p::Location::coordinator(rank as u8), view.bytes() as u64,
@@ -956,10 +837,6 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                 contract.components.push(owner);
             }
         }
-    }
-    for (rank, layout) in process.shared_arenas.iter().enumerate() {
-        add_arena(&mut contract, layout, rank, p::Lifetime::RESIDENT, &p::Activation::always(),
-            cuteafd_core::memory_layout::MemoryKind::Weights)?;
     }
     for (index, row) in facts.fixed.iter().enumerate() {
         if row.demand.group == "pending code" {
@@ -1108,9 +985,9 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             else { p::Activation::choice(onboard_variable, option) };
         if let Some(ranks) = process.spark_candidates.get(count) {
             for (rank, &bytes) in ranks.iter().enumerate().filter(|(_, bytes)| **bytes > 0) {
-                let owner = p::Allocation::buffer(format!("exlr8.spark{rank}.owners.count{count}"),
+                let owner = p::Allocation::buffer(format!("spark.rank{rank}.owners.count{count}"),
                     p::Location { device: p::Device::Spark(rank as u8), domain: p::Domain::Managed },
-                    bytes, p::Lifetime::RESIDENT, Category::Workspace, "EXLR8 Spark weights + execution owners");
+                    bytes, p::Lifetime::RESIDENT, Category::Workspace, "Spark weights + execution owners");
                 let mut owner = p::Component::allocation(owner, p::ByteCurve::fixed(bytes, maximum), false, maximum);
                 owner.activation = activation.clone();
                 contract.components.push(owner);
@@ -1173,7 +1050,7 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
         resident_weight_limit: i.resident_weight_limit,
         spark_reply_formats: contract.spark_reply_formats.unwrap_or_default() };
     Ok(PreparedGlmf { pool, started: std::time::Instant::now(), input: i, recipe: GlmfRecipe { contract }, budgets, request, counts, arena, graphs,
-        native_load: process.native_load, mount_load: process.mount_load, encoders: process.encoders })
+        mount_load: process.mount_load, encoders: process.encoders })
 }
 
 fn hop_spec(i: &GlmfInputs<'_>) -> HopSpec {
@@ -1240,7 +1117,7 @@ impl PreparedGlmf<'_> {
             graph_reserve = ?graphs.charges(),
             "Flash recipe preparation, search and exact reconciliation completed");
         Ok(AdmittedGlmf { fitq2_workspace: None, placement, graphs, working, solved,
-            native_load: self.native_load, mount_load: self.mount_load, encoder })
+            mount_load: self.mount_load, encoder })
     }
 }
 
@@ -1252,7 +1129,6 @@ mod tests {
         process.spark_rank_caps = cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes();
         process
     }
-    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
 
     #[test]
     fn flash_coordinator_link_honors_ring_overrides() -> anyhow::Result<()> {
@@ -1425,7 +1301,7 @@ mod tests {
                     &checkpoint, &cfg, cfg.layers, ranks, input.representation,
                     input.attention.mode, 1).map_err(anyhow::Error::msg)?);
             }
-            process.target(&checkpoint, &input, None)?;
+            process.target(&checkpoint, &input)?;
             process.draft_arenas = (0..ranks).map(|rank| WeightArenaLayout::new(
                 format!("glm5_flash/draft/{rank}"), [("a".into(), (3 << 20) + 1), ("b".into(), 17)]))
                 .collect::<anyhow::Result<_>>()?;
@@ -1677,33 +1553,6 @@ mod tests {
     }
 
     #[test]
-    fn native_shared_receipt_checks_rank_scratch_and_retained_metadata() {
-        let mut plan = Residency { layer: 3, world: 2, rank: 1, hidden: 128,
-            experts: 1, units: 2, set: ExpertSet::Shared, set_id: "identity".into(),
-            manifest: "k4".into(), loads: vec![], signs: [vec![1; 128], vec![1; 128]],
-            signs_offsets: [0, 128], pointers_offset: 256, bits_offset: 512,
-            compact_offsets: [0; 2], resident_bytes: 4096, payload_bytes: 0, staging_bytes: 1024 };
-        let admitted = NativeLoad { vocabulary: 256, mount_pinned: 4096, mount_rows: 128,
-            shared_pinned: plan.mount_pinned_bytes().unwrap() as u64,
-            shared_scratch: plan.descriptor_host_bytes().unwrap() as u64,
-            shared_retained: vec![0, plan.host_bytes() as u64],
-            sync_upload: plan.sync_upload_bytes().unwrap() as u64 };
-        admitted.validate_shared(std::slice::from_ref(&plan)).unwrap();
-        plan.staging_bytes += 1;
-        assert!(admitted.validate_shared(std::slice::from_ref(&plan)).is_err());
-        plan.staging_bytes -= 1;
-        plan.signs[0].push(2);
-        assert!(admitted.validate_shared(std::slice::from_ref(&plan)).is_err());
-        plan.signs[0] = vec![1; 128];
-        plan.rank = 0;
-        assert!(admitted.validate_shared(std::slice::from_ref(&plan)).is_err());
-        plan.rank = 1;
-        plan.set = ExpertSet::Routed;
-        assert!(admitted.validate_shared(std::slice::from_ref(&plan)).is_err());
-        assert!(admitted.validate_shared(&[]).is_err());
-    }
-
-    #[test]
     fn draft_push_owners_charge_draft_loading_only_on_the_selected_home() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
         let input = crate::placement::families::glm5_flash::tests::inputs(&cfg, 1, 96 << 30);
@@ -1732,26 +1581,6 @@ mod tests {
         let bf16 = DraftPush { ranks: 1,
             device_scratch: 0 };
         assert!(bf16.allocations(0).unwrap().iter().all(|a| !a.id.contains("scratch") && !a.id.ends_with(".dense")));
-    }
-
-    #[test]
-    fn native_reader_owners_follow_storage_route_and_physical_lifetimes() {
-        let receipt = NativeLoad { vocabulary: 256, mount_pinned: 1024, mount_rows: 128,
-            shared_pinned: 512, shared_scratch: 64, shared_retained: vec![32, 48], sync_upload: 16 };
-        for push in [false, true] {
-            let owners = receipt.allocations(push);
-            let readers = owners.iter().find(|owner| owner.id == "glmf.load.readers").unwrap();
-            assert_eq!(readers.bytes, if push { 256 } else { 1536 });
-            assert_eq!(readers.location, p::Location::PINNED);
-            assert_eq!(readers.lifetime, p::Lifetime { first: p::Phase::Load, last: p::Phase::Load });
-            assert_eq!(owners.iter().any(|owner| owner.id == "glmf.load.rows"), !push);
-            let retained = owners.iter().filter(|owner| owner.id.contains("shared.retained")).collect::<Vec<_>>();
-            assert_eq!(retained.iter().map(|owner| owner.bytes).sum::<u64>(), 80);
-            assert!(retained.iter().all(|owner| owner.location == p::Location::HOST
-                && owner.lifetime == p::Lifetime::RESIDENT));
-            let scratch = owners.iter().find(|owner| owner.id == "glmf.load.shared.scratch").unwrap();
-            assert_eq!(scratch.lifetime.last, p::Phase::Load);
-        }
     }
 
     #[test]

@@ -172,7 +172,6 @@ pub struct LayerLayout {
     pub attention: AttentionShare,
     core: BTreeMap<&'static str, CoreWeightLayout>,
     pub native: BTreeMap<&'static str, cuteafd_loader_placement::formats::native_attention::NativeLayout>,
-    pub shared_k2: Option<cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout>,
 }
 
 impl LayerLayout {
@@ -183,7 +182,6 @@ impl LayerLayout {
             attention: match self.attention { AttentionShare::Absent => WeightAttention::Absent,
                 AttentionShare::Whole => WeightAttention::Whole, AttentionShare::Split => WeightAttention::Split },
             core: self.core.iter().map(|(&name, layout)| (name, layout.shared_layout())).collect(),
-            shared_k2: self.shared_k2.clone(),
         }
     }
 
@@ -203,7 +201,6 @@ impl LayerLayout {
             attention: match layout.attention { WeightAttention::Absent => AttentionShare::Absent,
                 WeightAttention::Whole => AttentionShare::Whole, WeightAttention::Split => AttentionShare::Split },
             core: layout.core.into_iter().map(|(name, layout)| (name, CoreWeightLayout::from_shared(layout))).collect(),
-            shared_k2: layout.shared_k2,
         }).collect())
     }
 
@@ -211,7 +208,6 @@ impl LayerLayout {
 
     pub fn bytes(&self) -> Result<usize> {
         let base = self.operands.values().copied().chain(self.core.values().map(|layout| layout.bytes))
-            .chain(self.shared_k2.iter().map(|layout| layout.bytes()))
             .try_fold(0usize, |n, size| n.checked_add(size).context("Kimi layer admission extent overflow"))?;
         self.native.values().try_fold(base, |sum, layout| sum.checked_add(usize::try_from(layout.bytes()?)?)
             .context("Kimi native attention extent overflow"))
@@ -465,47 +461,11 @@ fn check(tensor: &LoadedTensor, dtype: DType, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// Quantized persistent device storage for one MoE layer's native EXLR8 v4 K2
-/// `pmul1x-f16` shared experts inside the coordinator weight arena (zero BF16 expansion).
-pub struct SharedPmulK2Weights<'a> {
-    pub layout: cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout,
-    pub signs_in: Allocation<'a>,
-    pub signs_out: Allocation<'a>,
-    pub gate_packed: Allocation<'a>,
-    pub gate_svh: Allocation<'a>,
-    pub gate_su_block: Allocation<'a>,
-    pub up_packed: Allocation<'a>,
-    pub up_svh: Allocation<'a>,
-    pub up_su_block: Allocation<'a>,
-    pub down_packed: Allocation<'a>,
-    pub down_suh: Allocation<'a>,
-    pub down_sv_block: Allocation<'a>,
-}
-
-impl<'a> SharedPmulK2Weights<'a> {
-    pub fn allocations(&self) -> [&Allocation<'a>; 11] {
-        [
-            &self.signs_in,
-            &self.signs_out,
-            &self.gate_packed,
-            &self.gate_svh,
-            &self.gate_su_block,
-            &self.up_packed,
-            &self.up_svh,
-            &self.up_su_block,
-            &self.down_packed,
-            &self.down_suh,
-            &self.down_sv_block,
-        ]
-    }
-}
-
 pub struct LayerWeights<'a> {
     operands: BTreeMap<&'static str, Allocation<'a>>,
     pub attention: AttentionShare,
     core: BTreeMap<&'static str, CoreWeights<'a>>,
     pub native: BTreeMap<&'static str, crate::shared::native_attention::NativeAttentionWeights<'a>>,
-    pub shared_k2: Option<SharedPmulK2Weights<'a>>,
 }
 
 impl<'a> LayerWeights<'a> {
@@ -516,11 +476,6 @@ impl<'a> LayerWeights<'a> {
         ensure!(self.native.values().all(|weight| weight.values.buffer.device_id == device.id
             && weight.scales.as_ref().is_none_or(|scales| scales.buffer.device_id == device.id)),
             "Kimi native attention owner differs from lane device");
-        if let Some(shared) = &self.shared_k2 {
-            ensure!(shared.allocations().into_iter().all(|allocation| allocation.device.id == device.id
-                && std::ptr::eq(allocation.device.library, device.library)),
-                "Kimi shared K2 owner differs from lane device");
-        }
         Ok(())
     }
 
@@ -918,7 +873,7 @@ mod core_owner_tests {
     }
 
     fn inventory(layer: usize, leaves: &[(&str, [usize; 2])]) -> CoreInventory {
-        CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: leaves.iter().map(|(leaf, shape)| {
+        CoreInventory { selected_core_view: None, native: BTreeMap::new(), projections: leaves.iter().map(|(leaf, shape)| {
             let stem = format!("language_model.model.layers.{layer}.{leaf}");
             let projection = CoreProjection { stem: stem.clone(), bits: 6, codebook: Exl3Codebook::Mul1,
                 shape: *shape, stored_outputs: shape[0], split: cuteafd_loader_kimi_k3::families::kimi_k3::core::split(&stem).unwrap(),
@@ -1118,7 +1073,7 @@ mod core_owner_tests {
     fn native_head_is_terminal_only_and_packs_no_bf16_shadow() -> Result<()> {
         let mut cfg=fixture_config();cfg.vocab_size=128;
         let stem="language_model.lm_head".to_owned();
-        let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{
+        let core=CoreInventory { selected_core_view: None, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{
             stem,bits:6,codebook:Exl3Codebook::Mul1,shape:[cfg.vocab_size,cfg.hidden],
             stored_outputs:cfg.vocab_size,split:CoreSplit::Whole,source_bytes:0})])};
         let baseline=GlobalLayout::pair(&cfg)?;
@@ -1146,7 +1101,7 @@ mod core_owner_tests {
         let mut cfg = fixture_config();
         cfg.vocab_size = 128;
         let stem = "language_model.lm_head".to_owned();
-        let core = CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
+        let core = CoreInventory { selected_core_view: None, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
             stem, bits: 6, codebook: Exl3Codebook::Mul1, shape: [cfg.vocab_size, cfg.hidden],
             stored_outputs: cfg.vocab_size, split: CoreSplit::Whole, source_bytes: 0,
         })]) };
@@ -1236,40 +1191,5 @@ mod core_owner_tests {
             shape:[576,7168],stored_outputs:640,split:CoreSplit::Whole,source_bytes:0};
         let layout=CoreWeightLayout::new(&p,TrellisSide::Output,0,1).unwrap();
         assert_eq!(layout.shape,[640,7168]);assert_eq!(layout.bytes as u64,p.resident_bytes(1).unwrap());
-    }
-
-    #[test]
-    fn shared_k2_replaces_bf16_shared_experts_in_single_coordinator_arena() -> Result<()> {
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
-        let mut core = CoreInventory::default();
-        core.shared_pmul_k2 = true;
-        // Dense layer 0 keeps its BF16 dense MLP untouched.
-        let dense0 = LayerLayout::pair_with_core(&cfg, 0, LayerMode::HeadSplit, &core)?;
-        assert!(dense0.iter().all(|l| l.shared_k2.is_none() && l.operands.contains_key("ffn.gate_up") && l.operands.contains_key("ffn.down")));
-        // MoE layer 1 replaces BF16 shared gate_up + down with quantized K2 in the coordinator arena.
-        let baseline = LayerLayout::pair(&cfg, 1, LayerMode::HeadSplit)?;
-        let k2_pair = LayerLayout::pair_with_core(&cfg, 1, LayerMode::HeadSplit, &core)?;
-        for rank in 0..2 {
-            assert!(!k2_pair[rank].operands.contains_key("ffn.gate_up"));
-            assert!(!k2_pair[rank].operands.contains_key("ffn.down"));
-            let shared_k2 = k2_pair[rank].shared_k2.as_ref().expect("MoE layer carries shared_k2");
-            assert_eq!(shared_k2.bytes(), 16_548_176);
-            assert_eq!(
-                baseline[rank].bytes()? - k2_pair[rank].bytes()?,
-                2 * 7168 * 3072 * 2 + 7168 * 3072 * 2 - 16_548_176
-            );
-            let arena_names: Vec<String> = k2_pair[rank]
-                .shared_layout()
-                .arena_tensors("layer.1")?
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-            assert_eq!(
-                arena_names.iter().filter(|n| n.starts_with("layer.1.shared_k2.")).count(),
-                11
-            );
-            assert!(!arena_names.iter().any(|n| n.ends_with("ffn.gate_up") || n.ends_with("ffn.down")));
-        }
-        Ok(())
     }
 }

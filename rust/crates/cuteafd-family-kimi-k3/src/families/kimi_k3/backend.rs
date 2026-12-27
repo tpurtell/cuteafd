@@ -201,7 +201,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool)
         -> Result<Option<DeviceLogits>> {
         let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
-        // A plain live step with replay off (#838): on PMUL1x the phase is the Spark source kind.
+        // A plain live step with replay off (#838).
         self.engine.step_device(cuteafd_ffi::expert_usage::UsagePhase::Decode, sequences, pool, rows, false).map(Some)
     }
     fn verify_bucket_rows(&self, rows: usize, _speculative: bool) -> usize { rows }
@@ -313,8 +313,7 @@ mod tests {
     use crate::shared::qwen::scheduler::DraftState as _;
     use anyhow::Context;
 
-    /// #838: on PMUL1x, where the phase picks the Spark wave, scored decode steps went out as
-    /// prefill. They differ from a plain live step only in the replay flag.
+    /// #838: scored decode steps differ from a plain live step only in the replay flag.
     #[test]
     fn decode_scoring_is_a_plain_decode_step_without_replay() {
         let source = include_str!("backend.rs").split_once("mod tests {").unwrap().0;
@@ -325,7 +324,6 @@ mod tests {
         assert!(score.contains(&format!("{step}false)")) && live.contains(&format!("{step}true)")));
         assert!(!score.contains("Prefill"));
         assert!(body("    fn prefill_device(", "    fn streamed_prefill_scoring(").contains("UsagePhase::Prefill"));
-        assert!(include_str!("layers.rs").contains("if self.execution.pmul1x { self.execution.usage_phase.get() == UsagePhase::Prefill }"));
     }
 
     struct LiveMember {
@@ -727,8 +725,7 @@ mod tests {
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
             .map_err(|_| anyhow::anyhow!("native packing gate requires isolated process"))?;
         let view = args.attention.selected_view.clone().map(Ok)
-            .unwrap_or_else(|| args.attention.select_with_manifest(
-                &args.snapshot, args.exlr8_manifest.as_deref()))?;
+            .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
         args.attention.validate_view(&view)?;
         let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
         super::super::startup::preflight(&checkpoint, &args.manifest, &args.native_lib)?;

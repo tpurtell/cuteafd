@@ -72,7 +72,6 @@ struct CorePair {
 
 enum CorePush {
     Bf16(CuteafdDeviceBuffer),
-    F32(CuteafdDeviceBuffer),
     Narrow { source: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer },
 }
 
@@ -90,7 +89,6 @@ impl CorePair {
         let mut prepare = |rank: usize| -> Result<CorePush> {
             match self.partials[rank] {
                 CorePartial::K6Bf16(source) => Ok(CorePush::Bf16(source)),
-                CorePartial::SharedK2F32(source) => Ok(CorePush::F32(source)),
                 CorePartial::NativeF32(source) => {
                     let output = narrow(rank)?;
                     crate::shared::peer_split::validate_narrow_partial(source.device_id, source, output, self.shape.elements)?;
@@ -117,7 +115,6 @@ pub enum Output { Normalized, Residual }
 pub struct Execution<'a> {
     pub skip_routed_experts: bool,
     pub expert_usage: Option<Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>,
-    pub(super) pmul1x: bool,
     pub usage_phase: Cell<cuteafd_ffi::expert_usage::UsagePhase>,
     pub plan: LayerExecutionPlan,
     lanes: Vec<LaneJoins<'a>>,
@@ -189,7 +186,7 @@ impl<'a> Execution<'a> {
             let narrow = streams[0].device.run(|| streams[0].device.library.f32_bf16_narrow())?;
             Ok(LaneJoins { owners, streams, produced, landed, reducer, narrow })
         }).collect::<Result<_>>()?;
-        Ok(Self { pmul1x: false, skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending, bms: None })
+        Ok(Self { skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending, bms: None })
     }
 
     /// The family has no second scheduler: use the shared layer-major pipeline
@@ -1132,11 +1129,9 @@ fn transfer_plane(source: CuteafdDeviceBuffer, destination: CuteafdDeviceBuffer,
 
 impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
     fn source_kind(&self) -> cuteafd_transport::ExpertV2SourceKind {
-        use cuteafd_ffi::expert_usage::UsagePhase;
         use cuteafd_transport::ExpertV2SourceKind;
         if self.speculative { return ExpertV2SourceKind::MtpVerify; }
-        let prefill = if self.execution.pmul1x { self.execution.usage_phase.get() == UsagePhase::Prefill }
-            else { self.rows > self.local[0].decode_rows() };
+        let prefill = self.rows > self.local[0].decode_rows();
         if prefill { ExpertV2SourceKind::Prefill } else { ExpertV2SourceKind::Decode }
     }
 
@@ -1270,7 +1265,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             if rank == 1 && fault::take() { return self.inject_half_issued_failure(); }
             self.protocol.producers(self.lane, rank)?;
             match push {
-                CorePush::Bf16(buffer) | CorePush::F32(buffer) => exchange.push(rank, self.lane, buffer.ptr, buffer.bytes)?,
+                CorePush::Bf16(buffer) => exchange.push(rank, self.lane, buffer.ptr, buffer.bytes)?,
                 CorePush::Narrow { source, output } => exchange.push_partial(rank, self.lane, source, output, pair.shape.elements)?,
             }
         }

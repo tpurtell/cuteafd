@@ -78,15 +78,11 @@ def test_two_target_counts():
 
 
 @pytest.mark.parametrize("role,capability", [("coordinator", (12, 0)), ("spark", (12, 1))])
-@pytest.mark.parametrize("group", ["native-experts", "exlr8", "exlr8-glmf"])
-def test_segment_groups_follow_comparison_role(group, role, capability):
-    _, exporter, extra = next(job for job in compare_sm.jobs("all") if job[0] == group)
+def test_segment_groups_follow_comparison_role(role, capability):
+    _, exporter, extra = next(job for job in compare_sm.jobs("all") if job[0] == "native-experts")
     args = compare_sm.comparison_job_args(exporter, extra, role)
     assert exporter == "export_b12x_dsv4_aot.py"
-    if group == "native-experts":
-        assert args == ["--geometry", "native_experts"]
-    else:
-        assert args[-2:] == ["--exlr8-role", role]
+    assert args == ["--geometry", "native_experts"]
     assert compare_sm.worker_capability({"exporter": exporter, "args": args, "role": role}) == capability
 
 
@@ -1813,7 +1809,6 @@ def placement_worktree(tmp_path, monkeypatch):
     (repo / "third_party/sparkinfer.lock.json").write_text(json.dumps(lock))
     for name in ("scripts/build/export-placement-inputs.py", "scripts/build/compare-sm-exports.py",
                  "scripts/build/kernel-records.py", "scripts/lib/cuteafd_paths.py",
-                 "scripts/build/package-pmul-programs.py",
                  "scripts/build/verify-sparkinfer-source.py", "scripts/build/placement-jobs.json",
                  "scripts/build/assert-build-filesystem.py", "python/tools/lib/v41_capacities.py",
                  "python/tools/lib/spark_packages.py", "rust/crates/cuteafd-core/src/dspark_verify.rs"):
@@ -2332,10 +2327,9 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     args = jobs[0][2]
     geometry = set(args[args.index('--geometry') + 1].split(','))
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
-            'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
+            'step5', 'kimik3', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
     assert set(('hy4f', 'hy4', 'ernie55f', 'v41', 'nemochonk')) <= set(dense_fams)
-    assert args[args.index('--exlr8-role') + 1] == 'coordinator'
     assert len(names) == len(jobs)
 
 

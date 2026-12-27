@@ -13,10 +13,10 @@ import xml.etree.ElementTree as ET
 
 if __package__:
     from . import cuteafd_paths
-    from .placement_groups import JOBS, PMUL_MODULES
+    from .placement_groups import ASSEMBLY_HELPERS, JOBS
 else:
     import cuteafd_paths
-    from placement_groups import JOBS, PMUL_MODULES
+    from placement_groups import ASSEMBLY_HELPERS, JOBS
 
 LOCK = 'third_party/sparkinfer.lock.json'
 MANIFEST = 'scripts/build/placement-parity-archives.json'
@@ -31,7 +31,7 @@ PATHS = (
     'scripts/tests/test_kernel_records.py', 'scripts/tests/test_placement_groups.py', 'scripts/tests/test_placement_parity.py',
     'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped.rs',
     'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped/',
-    MANIFEST, JOBS, *PMUL_MODULES, 'scripts/build/export-placement-inputs.py',
+    MANIFEST, JOBS, *ASSEMBLY_HELPERS, 'scripts/build/export-placement-inputs.py',
     'python/tools/aot/export_b12x_dense_trellis_k6_aot.py', 'rust/Cargo.lock',
 )
 RUST_CASES = ('both_views', 'compact_record_mutations', 'rejects_changed_generic_invocations_and_verifier')

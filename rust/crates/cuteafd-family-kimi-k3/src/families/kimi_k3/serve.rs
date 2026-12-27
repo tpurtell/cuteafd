@@ -22,8 +22,6 @@ pub struct ServeArgs {
     /// records are refused until this build serves them.
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
-    /// Published EXLR8 v4 manifest name (e.g. `k1p5`) for native EXLR8 Kimi checkpoints.
-    #[arg(long, env = "EXLR8_MANIFEST")] pub exlr8_manifest: Option<String>,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -258,8 +256,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
                 .map_err(|_| anyhow::anyhow!("Kimi serving needs an isolated process"))?;
             let view = worker_args.attention.selected_view.clone().map(Ok)
-                .unwrap_or_else(|| worker_args.attention.select_with_manifest(
-                    &worker_args.snapshot, worker_args.exlr8_manifest.as_deref()))?;
+                .unwrap_or_else(|| worker_args.attention.select(&worker_args.snapshot))?;
             worker_args.attention.validate_view(&view)?;
             let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
             let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;

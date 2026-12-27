@@ -27,16 +27,15 @@ Plan joins the resulting declarations with separately pinned receipts
 (JSON object mapping job_xxh128 to GROUP.json XXH3-128). Use the reported
 set_xxh128, declarations_xxh128 and receipts_xxh128 with assemble and verify. Stage
 groups with store.produce under STAGE/placement-offline. The plan command never
-opens that store. Supply the same PMUL pair at planning and assembly.
+opens that store.
 For historical parity only, --recorded accepts serialized store.Group rows
 instead, with no toolchain lock or discovery claims.
 
 Assemble reproduces both views, comparing any existing seal. Verify takes
-the resulting receipt digest and needs neither packet files nor a worker.
+the resulting receipt digest and needs no worker.
 Replicate takes the same pins as verify and --destination pointing to a
 separate existing private stage. It copies absent immutable groups and
-both views under DESTINATION/placement-offline, including the PMUL worker
-companion. External PMUL packets remain separate. Retry with the same pins
+both views under DESTINATION/placement-offline. Retry with the same pins
 after an interruption. Conflicting content is never overwritten.
 These operations never change current, write refs or dispatch an export.
 """
@@ -66,10 +65,10 @@ def fields(value, *names):
         raise ValueError(f"expected fields {names}")
 
 
-def derive(trees, layout, pmul):
+def derive(trees, layout):
     tree = trees["engine"]
     lock = parse(tree.files[sources.LOCK].data)
-    return store.Selection(lock["revision"], lock["source_tree_sha256"], layout, selectors.digest(tree), pmul)
+    return store.Selection(lock["revision"], lock["source_tree_sha256"], layout, selectors.digest(tree))
 
 
 def check_catalogs(layout, rows, expected):
@@ -115,7 +114,7 @@ def bind_jobs(plan, recorded, *, trees=None, attached=True):
     else:
         if trees is None:
             trees = sources.snapshot(ROOT)
-        if selection != derive(trees, selection.layout, selection.pmul_aot_inputs):
+        if selection != derive(trees, selection.layout):
             raise ValueError("offline selection differs from source snapshot. Check ignored or untracked "
                              "examples/configs/*.config files included locally but absent from the landed Git tree")
         compiler = plan["toolchain"]
@@ -222,7 +221,7 @@ def reuse(args):
 
     def targets():
         trees = sources.snapshot(ROOT)
-        selection = derive(trees, layout, {})
+        selection = derive(trees, layout)
         return bind_jobs(dict(doc, selection=asdict(selection)), False, trees=trees, attached=False)
 
     selection, jobs = targets()
@@ -242,8 +241,7 @@ def plan_set(args):
     receipts_raw = args.receipts.read_bytes()
     attach_receipts(doc, receipts_raw, args.receipts_xxh128)
     trees = sources.snapshot(ROOT)
-    packets = selectors.pmul(args.pmul_root, args.pmul_worker)
-    doc["selection"] = asdict(derive(trees, doc.pop("layout"), packets))
+    doc["selection"] = asdict(derive(trees, doc.pop("layout")))
     selection, groups = bind(doc, False, trees=trees)
     # Preserve exact declaration bytes including whitespace for independent replay.
     envelope = dict(schema=1, selection=doc["selection"],
@@ -301,10 +299,7 @@ def run(args):
         snapshot = store.read(root, selection, groups, args.receipt_xxh128)
         checked()
     else:
-        if bool(args.pmul_root) != bool(args.pmul_worker):
-            raise ValueError("supply both PMUL paths together")
-        packets = (args.pmul_root, args.pmul_worker) if args.pmul_root else None
-        snapshot = store.publish(root, selection, groups, packets=packets, verify=True, before_seal=checked)
+        snapshot = store.publish(root, selection, groups, verify=True, before_seal=checked)
     if snapshot.receipt_bytes > store.BUDGET:
         raise ValueError("placement receipts exceed 5 MiB")
     return dict(action=args.action, recorded=args.recorded, groups=len(groups), views=len(snapshot.files),
@@ -339,11 +334,7 @@ def main():
     reuse_cmd.add_argument("--reused-receipts", type=Path, help="write a new map of verified hits")
     plan = commands.add_parser("plan", parents=[pinned], help="derive a new plan from independently pinned declarations")
     plan.add_argument("--plan", type=Path, required=True)
-    plan.add_argument("--pmul-root", type=Path)
-    plan.add_argument("--pmul-worker", type=Path)
-    assemble = commands.add_parser("assemble", parents=[common])
-    assemble.add_argument("--pmul-root", type=Path)
-    assemble.add_argument("--pmul-worker", type=Path)
+    commands.add_parser("assemble", parents=[common])
     verify = commands.add_parser("verify", parents=[common])
     verify.add_argument("--receipt-xxh128", required=True)
     replicate = commands.add_parser("replicate", parents=[common], help="copy missing seals into a private stage")

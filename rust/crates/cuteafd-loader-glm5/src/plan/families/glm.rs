@@ -6,7 +6,7 @@ use cuteafd_loader_plan::plan::families::{bf16, bf16_or_fp8_block128, describe, 
 use crate::{families::glm5::GlmDsaConfig, families::glm5::GlmIndexer};
 use cuteafd_loader_placement::{plan::checkpoint::opt_usize_field, plan::checkpoint::usize_field, plan::checkpoint::Checkpoint};
 use cuteafd_loader_placement::plan::experts_core::spark_worlds;
-use cuteafd_loader_plan::{plan::family::ConfigError, plan::family::ExpertContract, plan::family::Exlr8Execution, plan::family::Family, plan::family::FamilyModel, plan::family::Hint, plan::family::RuntimeStatus};
+use cuteafd_loader_plan::{plan::family::ConfigError, plan::family::ExpertContract, plan::family::Family, plan::family::FamilyModel, plan::family::Hint, plan::family::RuntimeStatus};
 use cuteafd_loader_placement::{plan::format::QuantOperand, plan::format::ScaleEncoding};
 use cuteafd_loader_placement::plan::names::indexed;
 use cuteafd_loader_plan::plan::spec::*;
@@ -52,9 +52,6 @@ impl Family for Glm {
     }
     fn native_head_widths(&self) -> &'static [usize] {
         crate::families::glm5::core::NATIVE_CORE_WIDTHS
-    }
-    fn exlr8_execution(&self) -> Exlr8Execution {
-        Exlr8Execution { dense_worlds: &[1, 2], onboard_worlds: &[1, 2] }
     }
     fn decode_lanes(&self) -> cuteafd_loader_plan::plan::decode_lanes::LaneSupport {
         cuteafd_loader_plan::plan::decode_lanes::LaneSupport::One {
@@ -192,23 +189,11 @@ impl Family for Glm {
             let dense: Vec<bool> = (0..cfg.layers).map(|layer| layer < cfg.first_moe_layer).collect();
             let first_layer = dense.iter().position(|dense| !dense).context("GLM config has no MoE layer")?;
             ensure!(dense[first_layer..].iter().all(|dense| !dense), "GLM MoE layers must follow the dense ones");
-            let mut shape = cuteafd_loader_io::RoutedExpertShape {
+            let shape = cuteafd_loader_io::RoutedExpertShape {
                 layers: cfg.layers, first_layer, experts: cfg.experts, topk: cfg.topk,
                 hidden: cfg.hidden, intermediate: cfg.moe_intermediate,
                 draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped,
             };
-            let format = match checkpoint.and_then(|cp| cp.view.as_ref()) {
-                Some(view) => cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(view)?,
-                None => cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect(snapshot)?,
-            };
-            if format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8 {
-                let (_, _, family) = cuteafd_loader_placement::plan::exlr8::native::family_geometry(config)?;
-                Checkpoint::inventory(snapshot)?;
-                let draft_layers = cuteafd_loader_placement::plan::exlr8::draft_layers(snapshot, config)?;
-                shape.draft_stages = if family == cuteafd_ffi::exlr8::KernelFamily::GlmFlash { 0 } else { draft_layers.len() };
-                shape.draft_experts = if shape.draft_stages == 0 { 0 } else { shape.experts };
-                return Ok(cuteafd_loader_placement::OfficialV41Catalog::from_exlr8(snapshot, shape));
-            }
             if let Some(catalog) = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::nvfp4_catalog(snapshot, config, shape)? {
                 return Ok(catalog);
             }
@@ -358,7 +343,6 @@ impl GlmModel {
         }
         require(operand.is_fp8_block(128, &[ScaleEncoding::F32, ScaleEncoding::Bf16])
             || operand.exl3_routed().is_some_and(|(bits, _)| (4..=5).contains(&bits))
-            || matches!(operand.encoding, cuteafd_loader_placement::plan::format::Encoding::Exlr8 { bits: 2..=4 })
             || operand.is_nvfp4() && operand.scale.as_ref().is_some_and(|s| s.cols == 16), || {
             format!("routed experts run E4M3 with 128x128 scales, EXL3 K4-K5 or ModelOpt NVFP4 (group 16); found {}",
                 describe(operand))

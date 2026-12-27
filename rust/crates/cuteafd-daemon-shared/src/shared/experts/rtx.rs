@@ -22,8 +22,6 @@ pub mod combine;
 pub mod dense;
 pub mod draft;
 pub mod exl3;
-pub mod exlr8;
-pub mod pmul1x;
 pub mod fp8moe;
 pub mod landed;
 pub mod ling_exl3;
@@ -144,7 +142,7 @@ pub trait RtxExpertLayer {
     fn shard(&self) -> RtxShard;
     /// Element type of [`Self::output`].
     fn partial(&self) -> PartialDtype;
-    /// Input and output dtypes are independent (EXLR8 consumes FP8 wire and emits BF16).
+    /// Input and output dtypes are independent (e.g. FP8 wire input with BF16 or FP32 output).
     fn uses_fp8_input(&self) -> bool;
     fn partial_layout(&self, _rows: usize) -> Result<PartialLayout> {
         Ok(PartialLayout::Tokens)

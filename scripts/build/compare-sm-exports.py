@@ -133,38 +133,6 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def dense_geometry_jobs():
-    # Read literal geometry requests without importing CUDA or the exporter.
-    path = ROOT / "python/tools/aot/export_b12x_exlr8_dense_aot.py"
-    wanted = {"NATIVE_TRELLIS_GEOMETRIES", "NATIVE_MXFP8_GEOMETRIES", "TRELLIS_SHAPES", "SCALED_SHAPES"}
-    shapes = {node.targets[0].id: ast.literal_eval(node.value)
-              for node in ast.parse(path.read_text()).body
-              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-              and node.targets[0].id in wanted}
-    trellis = sorted(set(shapes["NATIVE_TRELLIS_GEOMETRIES"])
-                     - {shape[1:] for shape in shapes["TRELLIS_SHAPES"]})
-    scaled = sorted(set(shapes["NATIVE_MXFP8_GEOMETRIES"])
-                    - {(k, n, side) for _, k, n, encoding, side in shapes["SCALED_SHAPES"]
-                       if encoding == "mxfp8"})
-    cores = [f"trellis_k{k}_n{n}_s{s}{dtype}" for k, n, s in trellis for dtype in ("", "_bf16")]
-    scaled = [f"mxfp8_k{k}_n{n}_s{s}" for k, n, s in scaled]
-    glue = [f"trellis_input_k{k}_{dtype}"
-            for k in sorted({k for k, _, _ in trellis} - {shape[1] for shape in shapes["TRELLIS_SHAPES"]})
-            for dtype in ("f16", "bf16")]
-    glue += [f"trellis_output_n{n}"
-             for n in sorted({n for _, n, _ in trellis} - {shape[2] for shape in shapes["TRELLIS_SHAPES"]})]
-    glue += ["fp8_row_k4096_n154880_s1", "fp8_row_embedding_k4096_n154880",
-             "f32_narrow_pack_n1536_p2048", "f32_narrow_pack_n512_p2048",
-             "f32_narrow_pack_n128_p288", "f32_narrow_pack_n32_p288",
-             "bf16_projection_k4096_n32", "bf16_projection_k4096_n128",
-             "bf16_projection_k4096_n288"]
-    return [(f"exlr8-dense-geometry-{label}", "export_b12x_dsv4_aot.py",
-             ["--geometry", "exlr8_dense", "--only", ",".join(names),
-              "--dense-trellis-families", "glm,glmf"])
-            for label, names in (("trellis", cores),
-                                 ("mxfp8", scaled), ("glue", glue))]
-
-
 def jobs(scope):
     result = []
     drafter = load_file("compare_draft_bf16", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
@@ -440,45 +408,8 @@ def jobs(scope):
          ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "inkling2"]),
         ("glmf-stage", "export_b12x_dsv4_aot.py", ["--geometry", "glmf_stage"]),
         ("glmf2-stage", "export_b12x_dsv4_aot.py", ["--geometry", "glmf2_stage"]),
-        ("exlr8", "export_b12x_dsv4_aot.py", ["--geometry", "exlr8", "--exlr8-family", "glm"]),
-        ("exlr8-glmf", "export_b12x_dsv4_aot.py", ["--geometry", "exlr8", "--exlr8-family", "glmf"]),
         ("glm-stage", "export_b12x_dsv4_aot.py", ["--geometry", "glm_stage"]),
         ("glm2-stage", "export_b12x_dsv4_aot.py", ["--geometry", "glm2_stage"]),
-        ("exlr8-dense-trellis", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only",
-          "trellis_q_b,trellis_o,trellis_gate_up,trellis_down"]),
-        ("exlr8-dense-trellis-tp2", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only",
-          "trellis_q_b_tp2,trellis_o_tp2,trellis_gate_up_tp2,trellis_down_tp2"]),
-        ("exlr8-dense-trellis-bf16", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", ",".join(
-             f"trellis_{name}{tp}_bf16" for tp in ("", "_tp2")
-             for name in ("q_b", "o", "gate_up", "down"))]),
-        ("exlr8-dense-a8", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", ",".join(
-             [f"trellis_{name}{tp}_a8" for tp in ("", "_tp2")
-              for name in ("q_b", "o", "gate_up", "down")]
-             + [f"quant_k{k}_a8" for k in (2048, 6144, 8192, 12288, 16384)])]),
-        ("exlr8-dense-mxfp8", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only",
-          "mxfp8_q_a,mxfp8_kv_a,mxfp8_index_q,mxfp8_index_k"]),
-        ("exlr8-dense-int4", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", "int4_q_b,int4_o"]),
-        ("exlr8-dense-int4-tp2", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", "int4_q_b_tp2,int4_o_tp2"]),
-        ("exlr8-dense-fp8-row", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", "fp8_row_lm_head,fp8_row_embedding"]),
-        ("exlr8-dense-transforms", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", ",".join(
-             [f"trellis_input_k{k}_{dt}" for k in (2048, 6144, 8192, 12288, 16384)
-              for dt in ("f16", "bf16")]
-             + [f"trellis_output_n{n}" for n in (6144, 8192, 12288, 16384)])]),
-        ("exlr8-dense-glue", "export_b12x_dsv4_aot.py",
-         ["--geometry", "exlr8_dense", "--only", ",".join(
-             [f"swiglu_split_i{i}" for i in (12288, 6144)]
-             + [f"f32_narrow_pack_n{n}_p{p}" for n, p in
-                ((2048, 2624), (576, 2624), (128, 160), (32, 160))]
-             + ["bf16_index_weights"])]),
         ("audio", "export_b12x_audio_aot.py", ["--capability", "120"]),
         ("vision-attention", "export_b12x_vision_aot.py", ["--capability", "120"]),
         ("vision-d96-pointwise", "export_b12x_vision_aot.py", ["--capability", "120", "--group", "pointwise", "--learned-position"]),
@@ -498,13 +429,6 @@ def jobs(scope):
         ("hy4f2", "export_b12x_dsv4_aot.py", ["--geometry", "hy4f2", "--decode-rows", "64", "--prefill-rows", "4096"]),
         ("audio-pcm", "export_b12x_audio_aot.py", ["--capability", "120", "--group", "pcm"]),
     ])
-    for name, _, args in result:
-        if name.startswith("exlr8-dense-"):
-            args.extend(["--dense-trellis-families", "glm"])
-    result.extend(dense_geometry_jobs())
-    result.extend((f"exlr8-dense-scope-{family}", "export_b12x_dsv4_aot.py",
-                   ["--geometry", "exlr8_dense", "--dense-trellis-families", family])
-                  for family in ("glm", "glmf"))
     return result
 
 
@@ -1109,9 +1033,6 @@ def export_exl3_routes(extra, output):
 def comparison_job_args(exporter, extra, role):
     if exporter == "package_exl3_aot.py":
         return [*extra, "--role", role]
-    if (exporter == "export_b12x_dsv4_aot.py" and "--geometry" in extra
-            and extra[extra.index("--geometry") + 1] == "exlr8"):
-        return [*extra, "--exlr8-role", role]
     return extra
 
 
@@ -1148,9 +1069,8 @@ def worker_capability(payload):
     routed_spark = (payload["exporter"] == "package_fp8_moe_aot.py" and "--role" in extra
                     and extra[extra.index("--role") + 1] == "spark")
     segment_spark = (payload["exporter"] == "export_b12x_dsv4_aot.py" and "--geometry" in extra
-                     and extra[extra.index("--geometry") + 1] in ("native_experts", "exlr8")
-                     and (payload.get("role") == "spark" or
-                          ("--exlr8-role" in extra and extra[extra.index("--exlr8-role") + 1] == "spark")))
+                     and extra[extra.index("--geometry") + 1] == "native_experts"
+                     and payload.get("role") == "spark")
     return (12, 1) if native_spark or exl3_spark or routed_spark or segment_spark else (12, 0)
 
 

@@ -35,7 +35,7 @@ def _implementation(domain, checkout):
         files = [MODULES / path.name for path in (CHECKOUT / MODULES).glob("*.py")]
         if checkout != CHECKOUT and set(files) != {MODULES / p.name for p in (checkout / MODULES).glob("*.py")}:
             raise ValueError("placement module inventory differs from selected checkout")
-        files.extend(map(Path, assembly.PMUL_MODULES))
+        files.extend(map(Path, assembly.ASSEMBLY_HELPERS))
     hashes = {}
     for path in files:
         data = (checkout / path).read_bytes()
@@ -108,17 +108,11 @@ class Selection:
     source_tree_sha256: str
     layout: dict
     selection_xxh128: str
-    pmul_aot_inputs: dict
 
     def validate_jobs(self, jobs):
         hexdigest(self.revision, 40)
         hexdigest(self.source_tree_sha256, 64)
         hexdigest(self.selection_xxh128)
-        if self.pmul_aot_inputs:
-            if set(self.pmul_aot_inputs) != {"sm120", "sm121", "worker_union"}:
-                raise ValueError("incomplete PMUL evidence")
-            for v in self.pmul_aot_inputs.values():
-                hexdigest(v, 64)
         names = {job.name for job in jobs}
         if not names or len(names) != len(jobs):
             raise ValueError("empty or duplicate group inventory")
@@ -423,19 +417,12 @@ def _set_header(selection, groups, checkout=CHECKOUT):
     return dict(schema=1, required_features=[], set_xxh128=key("set", inputs), **inputs)
 
 
-def _check_views(files, pmul):
+def _check_views(files):
     required = {"all/share/PROGRAMS.json"}
     required.update(f"v4/{family}-{tp}-{context}/PROGRAMS.json" for family in ("flash", "pro")
                     for tp in (1, 2) for context in (131072, 1048576))
     if not required <= set(files) or not all(k.startswith(("all/", "v4/")) for k in files):
         raise ValueError("incomplete placement views")
-    worker = files.get("all/share/PROGRAMS.spark.json")
-    if (worker is not None) != bool(pmul):
-        raise ValueError("inconsistent PMUL worker")
-    if pmul:
-        import hashlib
-        if hashlib.sha256(worker).hexdigest() != pmul["worker_union"]:
-            raise ValueError("PMUL worker checksum differs")
 
 
 def _load_groups(root, groups):
@@ -449,7 +436,7 @@ def _load_groups(root, groups):
 
 def _snapshot(path, header, digest, size):
     raw, files = _read(path, "SET.json", header, digest)
-    _check_views(files, header["pmul_aot_inputs"])
+    _check_views(files)
     if size + len(raw) > 0.8 * BUDGET:
         warnings.warn(f"placement receipts use {size + len(raw)} bytes (over 80% of {BUDGET})",
                       RuntimeWarning, stacklevel=2)
@@ -464,7 +451,7 @@ def read(root, selection, groups, receipt_xxh128, *, checkout=CHECKOUT):
     return _snapshot(directory, header, hexdigest(receipt_xxh128), size)
 
 
-def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHECKOUT, before_seal=None,
+def publish(root, selection, groups, *, verify=False, checkout=CHECKOUT, before_seal=None,
             expected_receipt=None):
     header = _set_header(selection, groups, checkout)
     identity = header["set_xxh128"]
@@ -484,8 +471,8 @@ def publish(root, selection, groups, *, packets=None, verify=False, checkout=CHE
 
     def build():
         fragments, size = _load_groups(root, groups)
-        files, empty = assembly.assemble(selection, fragments, packets, checkout)
-        _check_views(files, selection.pmul_aot_inputs)
+        files, empty = assembly.assemble(selection, fragments, checkout)
+        _check_views(files)
         raw = canonical(dict(**header, files=_inventory(files), empty=sorted(set(empty))))
         if expected_receipt is not None and xxh128(raw) != hexdigest(expected_receipt):
             raise ValueError("assembled set differs from the pinned receipt")

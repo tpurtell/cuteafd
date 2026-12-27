@@ -391,10 +391,10 @@ def test_release_build_always_leaves_the_directory_the_image_copies(tmp_path, sw
 
 
 BUILD = (ROOT / "build.sh").read_text()
-LEG_TAIL = BUILD[BUILD.index('if grep -q kimi_pmul1x_k1p5_ "$artifact_dir/PROGRAMS.json"'):]
+LEG_TAIL = BUILD[BUILD.index('if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" != ON ]]; then'):]
 LEG_TAIL = LEG_TAIL[:LEG_TAIL.index("\nfi\n") + 4]
-SPARK_TAIL = BUILD.split("# Make this generation's completed worker union", 1)[1]
-SPARK_TAIL = "#" + SPARK_TAIL[:SPARK_TAIL.index("verify_remote_source_manifest\n")]
+SPARK_TAIL = BUILD.split("build_spark_release_leg export\n", 1)[1]
+SPARK_TAIL = SPARK_TAIL[:SPARK_TAIL.index("verify_remote_source_manifest\n")]
 AFTER_LEGS = BUILD.split("\nrelease_build_legs\n", 1)[1].split('echo "== exporting release binaries =="', 1)[0]
 
 
@@ -407,33 +407,28 @@ def _bash(script, root, switch, **env):
     return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=environ, text=True, capture_output=True)
 
 
-@pytest.mark.parametrize("pmul", [False, True])
 @pytest.mark.parametrize("switch", [None, "OFF", "ON"])
-def test_release_assembles_the_coordinator_image_once_after_what_it_waits_for(tmp_path, switch, pmul):
+def test_release_assembles_the_coordinator_image_once_after_what_it_waits_for(tmp_path, switch):
     for name in ("artifacts", "legs"):
         (tmp_path / name).mkdir()
-    (tmp_path / "artifacts/PROGRAMS.json").write_text("kimi_pmul1x_k1p5_" if pmul else "{}")
-    (tmp_path / "artifacts/PROGRAMS.spark.json").touch()
+    (tmp_path / "artifacts/PROGRAMS.json").write_text("{}")
     (tmp_path / "artifacts/qwen4moe").mkdir()
-    stubs = f"""
-log() {{ echo "$*" >>"$root/trace"; }}
-release_die() {{ echo "$*" >&2; exit 8; }}
-build_coordinator_image() {{ log image; }}
-build_spark_release_leg() {{ log "spark $1"; }}
-release_ssh() {{ {"true" if pmul else "false"}; }}
-release_sync() {{ log "fetch ${{1#seed:/remote/.cuteafd-release-image/}}"; touch "${{@: -1}}"; }}
-python3() {{ log "$(basename "$1") $2"; }}
+    stubs = """
+log() { echo "$*" >>"$root/trace"; }
+release_die() { echo "$*" >&2; exit 8; }
+build_coordinator_image() { log image; }
+build_spark_release_leg() { log "spark $1"; }
+release_sync() { log "fetch ${1#seed:/remote/.cuteafd-release-image/}"; touch "${@: -1}"; }
+python3() { log "$(basename "$1") $2"; }
 """
     done = _bash(stubs + LEG_TAIL + "log legs\n" + SPARK_TAIL + AFTER_LEGS, tmp_path, switch)
     assert done.returncode == 0, done.stderr
     on = switch == "ON"
     assert (tmp_path / "trace").read_text().splitlines() == [
-        *([] if on or pmul else ["image"]), "legs",
-        *(["fetch PROGRAMS.json"] if pmul else []),
+        *([] if on else ["image"]), "legs",
         *(["fetch qwen4moe/roles/spark/role-receipt.json"] if on else []), "spark image",
-        *(["package-pmul-programs.py --role"] if pmul else []),
         *([f"package-qwen4moe-program-kit.py {action}" for action in ("attach-spark", "verify")] if on else []),
-        *(["image"] if on or pmul else [])]
+        *(["image"] if on else [])]
 
 
 def _elf(kind, machine):

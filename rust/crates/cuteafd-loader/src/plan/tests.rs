@@ -2,7 +2,7 @@ use cuteafd_loader_plan::plan::Family;
 use super::testing::plan;
 use super::testing::{self, BudgetedPlanInput, SimulatedHost};
 use super::*;
-use cuteafd_loader_placement::plan::{checkpoint, exlr8, format, Checkpoint, Encoding, Malformed, QuantOperand, ScaleEncoding};
+use cuteafd_loader_placement::plan::{checkpoint, format, Checkpoint, Encoding, Malformed, QuantOperand, ScaleEncoding};
 use cuteafd_loader_placement::plan::testing::*;
 use cuteafd_loader_plan::plan::{
     budget_bytes, deployment, empty_report, encoder, family, family_layout, largest_fitting_prefill,
@@ -4714,7 +4714,7 @@ fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
             drafter_bytes: 0, drafter_weights: placement::ResidentWeights::default(), drafter_scratch: vec![0; 2], drafter_requests: None, drafter_bridge: None, requested_pool: Some(2 << 20), onboard,
         };
         let mut process = glmf::admission::ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
-        process.target(&checkpoint, &input, None).unwrap();
+        process.target(&checkpoint, &input).unwrap();
         process.serving(&input, 0, 0, 0, 0).unwrap();
         process.spark_link(&input, checkpoint.spark_input_is_bf16()).unwrap();
         let selected = glmf::admission::prepare(&input, 188, true, process).unwrap().admit().unwrap();

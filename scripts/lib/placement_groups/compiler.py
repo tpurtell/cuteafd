@@ -94,15 +94,10 @@ def _generic_dependencies(request):
         yield "b12x.gemm.dense_mxfp8"
     if owner == "step5":
         yield "b12x.attention.paged._weighted_regions"
-    if owner in {"dense_trellis_k6", "exlr8_dense"}:
-        for kernel in ("_fitq_linear", "_native", "_glmf_k8", "_sm120_decode", "_prefill_wide"):
-            yield "b12x.gemm.trellis_linear." + kernel
     if owner == "dense_trellis_k6":
-        for kernel in ("_fused_k8", "_fitq_prefill", "_fitq_a8", "_fitq_a8_decode", "_sm120_a8"):
+        for kernel in ("_fitq_linear", "_native", "_glmf_k8", "_sm120_decode", "_prefill_wide",
+                       "_fused_k8", "_fitq_prefill", "_fitq_a8", "_fitq_a8_decode", "_sm120_a8"):
             yield "b12x.gemm.trellis_linear." + kernel
-    if owner == "exlr8_dense":
-        yield "b12x.gemm.native_tile_linear"
-        yield "b12x.gemm.dense_mxfp8"
     if owner == "ling33":
         yield "b12x.integration.cuteafd.ling33_csa"
         yield "b12x.integration.cuteafd.ling33_dspark"

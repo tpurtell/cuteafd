@@ -1565,7 +1565,7 @@ impl Opened {
                     args.prefill_rows, args.expert_input.into(), args.decode_capacity()?)?.to_vec(),
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
             let admission = crate::shared::placement::SparkAdmission::plan_view(self.checkpoint.view.as_ref().context("MiMo Spark admission requires selected checkpoint view")?, geometry, self.catalog.as_ref(),
-                &preflight.working_set, peers.len(), model, None)?;
+                &preflight.working_set, peers.len(), model)?;
             let ranks = if admission.coordinator_pushes() { push_policy.plan(|| {
                 prepare_push(peers.len())
             })? } else { None }.and_then(|((push, ranks), planned)| {

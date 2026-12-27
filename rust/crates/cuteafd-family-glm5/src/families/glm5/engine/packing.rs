@@ -10,19 +10,9 @@ impl<'a> GlmEngine<'a> {
         let inventory = coordinator_inventory(&self.cfg, self.programs.names(), self.peer.is_some())?;
         let mut cap = exact_program_cap(self.programs,
             inventory.iter().map(|(name, role)| (name.as_str(), *role)), self.prefill_rows, &mut reasons)?;
-        for owner in self.native_dense.iter().flatten() {
-            cap = native_owner_cap(exact_program_cap(self.programs,
-                owner.packed_programs().map(|name| (name, prefill_packing::ProgramRows::PackedRows)), cap, &mut reasons)?);
-        }
         for owner in self.core_programs.iter().flatten() {
             cap = exact_program_cap(self.programs,
                 owner.packed_programs().map(|name| (name, prefill_packing::ProgramRows::PackedRows)), cap, &mut reasons)?;
-        }
-        // The native shared expert's bounded 64-row executor has no route
-        // attestation yet; do not infer invariance from its staging capacity.
-        if !self.native_experts.is_empty() {
-            cap = 0;
-            reasons.push("native shared EXLR8 expert has no arithmetic-route attestation".into());
         }
         // TP2's erased backend does not publish arithmetic-route bounds yet.
         // Exact validation fails closed; unrestricted serving still packs.
@@ -117,9 +107,6 @@ impl<'a> GlmEngine<'a> {
         Ok(())
     }
 }
-
-// Program-local metadata cannot attest the owner's F16/BF16/A8 switch.
-fn native_owner_cap(cap: usize) -> usize { cap.min(native_dense::NATIVE_DECODE_ROWS) }
 
 fn exact_program_cap<'n>(programs: &Programs<'_>,
     inventory: impl IntoIterator<Item = (&'n str, prefill_packing::ProgramRows)>, capacity: usize,
@@ -330,17 +317,6 @@ mod tests {
         }
         assert!(coordinator_inventory(&cfg, ["ml4_new_stage_m4096"], false).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn native_owner_dispatch_cap_preserves_smaller_program_caps() {
-        for cap in [0, 8, 16, 64, 129, 4096] {
-            assert_eq!(native_owner_cap(cap), cap.min(64));
-        }
-        let limits = Limits { rows: native_owner_cap(4096), chunk_rows: 4096, max_context: 4096, taps: None };
-        let chunks = [(0, 29), (0, 7), (0, 64), (0, 65)];
-        assert_eq!(prefill_packing::groups(4, |r| prefill_packing::plan(&chunks[r], &limits).is_ok()),
-            [0..2, 2..3, 3..4]);
     }
 
     #[test]
