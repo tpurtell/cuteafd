@@ -157,7 +157,12 @@ def test_glm_pointwise_kernels_cover_capped_grid_tail():
     source = (ROOT / "native/shared/cuda/vision_glm.cuh").read_text()
     for name in ("glm_rgb_patches", "glm_bias", "glm_conv_gather"):
         body = re.search(r"__global__ void " + name + r"\(.*?(?=\n(?:__global__|//|int encode_glm))", source, re.S).group()
-        assert "i+=size_t(gridDim.x)*blockDim.x" in body, name
+        # The temporal kernel maps its loop counter to a separate output index.
+        loop = re.compile(
+            r"for\(size_t (\w+)=size_t\(blockIdx\.x\)\*blockDim\.x\+threadIdx\.x;"
+            r"\1<\w+;\1\+=size_t\(gridDim\.x\)\*blockDim\.x\)"
+        )
+        assert loop.search(re.sub(r"\s*([=;+<*])\s*", r"\1", body)), name
     assert "namespace {" not in source, "included inside the shared owner's anonymous namespace"
 
 
