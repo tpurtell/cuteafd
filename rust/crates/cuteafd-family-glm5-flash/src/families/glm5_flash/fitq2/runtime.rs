@@ -168,8 +168,6 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         .context("GLM Flash FITQ target needs a second coordinator")?;
     ensure!(
         args.peers.as_deref().map_or(0, |p| p.split(',').count()) == input.spark_ranks
-            && args.draft.is_none()
-            && !args.tp2_dflash
             && !args.skip_experts
             && args.expert_window.is_none()
             && args.experts_snapshot.as_deref().is_none_or(|p| p == view.snapshot())
@@ -179,18 +177,16 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             && args.program_decode_rows() as u64 == input.decode_rows,
         "GLM Flash FITQ TP2 requires target experts, GPU embedding and matching startup dimensions"
     );
+    ensure!(input.layers == input.cfg.layers, "GLM Flash FITQ TP2 startup requires a full target");
+    // A split drafter has fixed owners on both cards. A whole one is movable in the solver, with card 0 as its only home.
+    let split_draft = args.draft.is_some() && args.tp2_dflash;
+    let whole_draft = args.draft.is_some() && !args.tp2_dflash;
     ensure!(
-        input.layers == input.cfg.layers
-            && !input.speculation
-            && input.drafter_bytes == 0
-            && input.drafter_weights.0 == 0
-            && input.drafter_scratch.iter().all(|&bytes| bytes == 0)
-            && input.drafter_requests.is_none()
-            && input.drafter_bridge.is_none()
-            && process.draft_arenas.is_empty()
-            && process.draft_tp2.is_empty()
-            && process.draft_push.is_none(),
-        "GLM Flash FITQ TP2 startup requires a full target without a drafter"
+        input.speculation == args.draft.is_some()
+            && process.draft_arenas.is_empty() == args.draft.is_none()
+            && process.draft_tp2.is_empty() != split_draft
+            && (input.drafter_bytes > 0) == whole_draft,
+        "GLM Flash FITQ TP2 startup: the admitted drafter owners differ from the launch"
     );
     let cfg = input.cfg;
     let selected = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
@@ -239,9 +235,8 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     inventory.check_decode_body(decode.core)?;
     let devices = [args.device, peer];
     #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-    let draft_home = args.nextn.map(|_| 0);
-    #[cfg(not(any(test, feature = "dev-glmf-fitq2")))]
-    let draft_home = None;
+    let whole_draft = whole_draft || args.nextn.is_some();
+    let draft_home = whole_draft.then_some(0);
 
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {

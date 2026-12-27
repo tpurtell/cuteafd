@@ -94,12 +94,15 @@ except a head that may have no output rotation.
 The loader rejects other FITQ input rotation sizes.
 The token embedding has no rotation: a package holds it as BF16 or as `int8row`, 8 bits per value and one F16 scale
 per row. `int8row` and a head without output rotation are decoded to BF16 while loading, so they take the memory of
-a BF16 matrix on the card. The MTP drafter does not run with such a head.
+a BF16 matrix on the card. The bundled MTP drafter does not run with such a head.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2`, `SPARK_COUNT=0` and `SPECULATOR=off`.
+For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2` and `SPARK_COUNT=0`.
 The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
+The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
+`TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
+parts decode in INT8.
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At

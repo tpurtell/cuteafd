@@ -5,7 +5,7 @@ use cuteafd_loader_glm5_flash::{
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
 use cuteafd_loader_placement::{
-    placement::inventory,
+    placement::{inventory, planner::Location},
     plan::{checkpoint::CoreView, fitq_prefill::Policy},
 };
 use serde_json::json;
@@ -1740,15 +1740,80 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     input.drafter_weights.0 = 0;
     input.expert_workspace = 0;
     input.tp2_workspace = [0; 2];
-    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
-    assert_eq!(pending.reported_prefill(&args, true)?, ("exact".into(), "core:int8,rtx:exact".into()));
-    let mounted = pending.mount(&cfg, &admitted, &devices)?;
-    for layers in [&mounted.model.layers, &mounted.peer] {
-        assert_eq!(layers.len(), cfg.layers);
-        assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
+    let draft = tempfile::tempdir()?;
+    cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), cfg.vocab_size);
+    let mut pools = Vec::new();
+    for drafter in [None, Some(true), Some(false)] {
+        args.draft = drafter.map(|_| draft.path().to_owned());
+        args.tp2_dflash = drafter == Some(true);
+        let (input, process) = with_drafter(&args, input.clone(), draft.path(), drafter)?;
+        let owners = process.draft_arenas.clone();
+        let split = process.draft_tp2.clone();
+        let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+        assert_eq!(pending.reported_prefill(&args, true)?, ("exact".into(), "core:int8,rtx:exact".into()));
+        let facts = &admitted.solved.facts;
+        assert_eq!(admitted.solved.decisions.draft_home, (drafter == Some(false)).then_some(0));
+        // The weights are one arena on each of the drafter's cards, and a whole drafter's is on the first. Its other
+        // buffers are the ones it allocates itself.
+        assert_eq!(owners.len(), if drafter.is_some() { 2 } else { 0 });
+        for (rank, arena) in owners.iter().enumerate() {
+            let owner = facts.allocations.iter().find(|a| a.id == arena.id()).map(|a| (a.bytes, a.location));
+            let here = drafter == Some(true) || rank == 0;
+            assert_eq!(owner, here.then_some((arena.bytes() as u64, Location::coordinator(rank as u8))));
+        }
+        for (rank, layout) in split.iter().enumerate() {
+            let prefix = ["glmf.draft", "glmf.draft.peer"][rank];
+            let weights = layout.weight_owners().map(|o| format!("{prefix}.{}", o.id)).collect::<Vec<_>>();
+            for owner in layout.allocations(prefix, Location::coordinator(rank as u8)) {
+                assert_eq!(facts.allocations.contains(&owner), !weights.contains(&owner.id), "{}", owner.id);
+            }
+        }
+        pools.push(admitted.placement.pool_tokens);
+        let mounted = pending.mount(&cfg, &admitted, &devices)?;
+        for layers in [&mounted.model.layers, &mounted.peer] {
+            assert_eq!(layers.len(), cfg.layers);
+            assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
+        }
+    }
+    assert!(pools[2] < pools[1] && pools[1] < pools[0]);
+
+    // Every other pairing of a launch with the owners of another is refused before the solver.
+    for (launch, planned) in [(None, Some(true)), (None, Some(false)), (Some(true), None), (Some(true), Some(false)),
+        (Some(false), None), (Some(false), Some(true))] {
+        args.draft = launch.map(|_| draft.path().to_owned());
+        args.tp2_dflash = launch == Some(true);
+        let (input, process) = with_drafter(&args, input.clone(), draft.path(), planned)?;
+        let error = runtime::prepare_tp2(&args, &view, input, 188, process).err().context("started")?;
+        assert!(error.to_string().contains("drafter owners differ from the launch"), "{launch:?} {planned:?}: {error}");
     }
     Ok(())
+}
+
+/// `input` and its process owners with the DFlash2 drafter in `dir`: on both cards, whole on the first, or none. Its
+/// formats and sizes come from `args`, as at a start.
+fn with_drafter<'a>(args: &super::super::EngineArgs, mut input: GlmfInputs<'a>, dir: &Path, split: Option<bool>)
+    -> Result<(GlmfInputs<'a>, ProcessOwners)> {
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{drafter_inventory, drafter_tp2_inventory};
+    use cuteafd_loader_plan::{draft_physical::draft_device_requests,
+        draft_representation::{GlmDraftRepresentation, flash_draft_capacity}};
+    let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+    let Some(split) = split else { return Ok((input, process)) };
+    let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    let capacity = flash_draft_capacity(&config, Some(args.draft_sequences), args.draft_sequences)?;
+    let (slots, batch) = (capacity.context_slots, capacity.max_batch_sequences);
+    let (format, linear) = (GlmDraftRepresentation::from_fp8_option(args.draft_fp8), args.draft_linear.code() as u8);
+    input.speculation = true;
+    if split {
+        process.draft_tp2 = drafter_tp2_inventory(dir, capacity, &[188; 2], format, linear, args.draft_kv_cache)?;
+    } else {
+        let (bytes, scratch) = drafter_inventory(&config, slots, batch, &[188; 2], format, linear, args.draft_kv_cache)?;
+        input.drafter_bytes = bytes.memory.resident;
+        input.drafter_weights = bytes.resident_weights;
+        input.drafter_scratch = scratch;
+        input.drafter_requests = draft_device_requests(&config, slots, batch, &[188; 2], format, linear, args.draft_kv_cache)?;
+    }
+    process.draft(dir, format, 2, split)?;
+    Ok((input, process))
 }
 
 /// The code mixes of the published 4 bpw packages: class H, whose INT8 decode programs are class X's (fq5).
@@ -1763,6 +1828,7 @@ struct DecodeKit {
     /// The experts' package of each card.
     package: std::path::PathBuf,
     dense: serde_json::Value,
+    draft: tempfile::TempDir,
     _snapshot: tempfile::TempDir,
 }
 
@@ -1795,8 +1861,10 @@ impl DecodeKit {
         let kit = tempfile::tempdir()?;
         let package = kit.path().join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", H.menu())).join("rtx-tp2");
         write_rtx_slot_package(&package, cuteafd_core::ExpertGeometry::GLM5_FLASH, 2, H, INPUT_MAJOR, [12, 0], "fp32",
-            &[1, 80, 128, 256, 1024, 4096], true, true)?;
-        let built = Self { input, kit, package, dense, _snapshot: snapshot };
+            &[1, 80, 128, 256, 1024, 2048, 2752, 4096], true, true)?;
+        let draft = tempfile::tempdir()?;
+        cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), cfg.vocab_size);
+        let built = Self { input, kit, package, dense, draft, _snapshot: snapshot };
         built.experts(cuteafd_loader_io::formats::fitq2::slots::SlotClass::X)?;
         built.core(|_| true)?;
         Ok(built)
@@ -1826,18 +1894,28 @@ impl DecodeKit {
     }
 
     /// What `asked` comes to, as the decode and why a part is not INT8, or the refusal. The plan and the server give the
-    /// same, each from the installed programs, and settling the answer again changes nothing.
+    /// same, each from the installed programs, and settling the answer again changes nothing. A drafter's verify rows are
+    /// within the decode rows, so it changes nothing either.
     fn settle(&self, asked: &str, extra: &[&str]) -> Result<std::result::Result<(String, Option<String>), String>> {
+        let settled = self.settle_with(asked, extra, false)?;
+        assert_eq!(settled, self.settle_with(asked, extra, true)?, "{asked} {extra:?} with a drafter");
+        Ok(settled)
+    }
+
+    fn settle_with(&self, asked: &str, extra: &[&str], drafter: bool) -> Result<std::result::Result<(String, Option<String>), String>> {
         use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
         let mut args = super::super::draft_cli_tests::parse(
             &[&["--split-device", "1", "--local-experts", "--exl3-decode", asked], extra].concat());
         args.native_lib = self.kit.path().join("libcuteafd_native.so");
         args.manifest = self.manifest();
+        args.draft = drafter.then(|| self.draft.path().to_owned());
+        args.tp2_dflash = drafter;
         let rows = u32::try_from(args.resolved_decode_rows())?;
         let report = self.input.plan(&PlanOptions {
             placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(rows),
             layout: Some(LayoutOptions {
-                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: true,
+                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: !drafter,
+                glmf_drafter_snapshot: args.draft.clone(), tp2_dflash: drafter,
                 decode_graphs: true, workspace_manifest: Some(self.manifest()), decode_rows: rows,
                 decode_graph_buckets: args.decode_graph_buckets.into(),
                 fitq_decode: asked.parse().map_err(anyhow::Error::msg)?, ..Default::default()
@@ -1890,6 +1968,84 @@ impl DecodeKit {
         }
         self.refuses(by_name, extra, named)
     }
+}
+
+/// The plan and the start charge the same drafter: split over both cards by default, whole on the first with
+/// `TP2_DFLASH=off`, none with `SPECULATOR=off`.
+#[test]
+fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
+    use cuteafd_core::memory_layout::Category::Drafter;
+    use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
+    if receipt_child("glmf_fitq2_plan_and_start_charge_the_same_drafter")? { return Ok(()); }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::new()?;
+    // The kit's dense programs beside the family's published step programs.
+    let mut manifest = kit.dense.clone();
+    let published = cuteafd_core::paths::placement_inputs_manifest().context("no published programs")?;
+    let mut published: serde_json::Value = serde_json::from_slice(&std::fs::read(published)?)?;
+    manifest["capacities"] = published["capacities"].take();
+    let programs = manifest["programs"].as_array_mut().context("dense programs")?;
+    let own: std::collections::BTreeSet<_> = programs.iter().map(|p| p["name"].to_string()).collect();
+    programs.extend(published["programs"].as_array_mut().context("programs")?.drain(..)
+        .filter(|p| p["name"].as_str().is_some_and(|name| name.starts_with("glmf")) && !own.contains(&p["name"].to_string())));
+    std::fs::write(kit.manifest(), serde_json::to_vec(&manifest)?)?;
+    let plan = |split: Option<bool>, snapshot: &Path| kit.input.plan(&PlanOptions {
+        placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true,
+            glmf_drafter_disabled: split.is_none(), tp2_dflash: split == Some(true),
+            glmf_drafter_snapshot: split.map(|_| snapshot.into()),
+            workspace_manifest: Some(kit.manifest()), decode_rows: 64, fitq_prefill: "exact".parse().unwrap(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--local-experts", "--exl3-prefill", "exact"]);
+    args.native_lib = kit.kit.path().join("libcuteafd_native.so");
+    args.manifest = kit.manifest();
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+    let mut target = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+    (target.spark_ranks, target.prefill_lanes, target.prefill_rows) = (0, 1, args.prefill_rows as u64);
+    target.decode_rows = args.program_decode_rows() as u64;
+    (target.speculation, target.drafter_bytes, target.drafter_weights.0) = (false, 0, 0);
+    (target.expert_workspace, target.tp2_workspace) = (0, [0; 2]);
+    let mut pools = Vec::new();
+    for split in [None, Some(true), Some(false)] {
+        let report = plan(split, kit.draft.path())?;
+        assert!(report.hints.is_empty(), "{split:?}: {:?}", report.hints);
+        let layout = report.memory_layout.as_ref().context("no layout")?;
+        args.draft = split.map(|_| kit.draft.path().to_owned());
+        args.tp2_dflash = split == Some(true);
+        let (input, process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
+        let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process)?;
+        for (rank, (device, started)) in layout.devices.iter().zip(&admitted.placement.items).enumerate() {
+            let drafter = |items: &[cuteafd_core::memory_layout::Item]| {
+                let mut items: Vec<_> = items.iter().filter(|i| i.category == Drafter).map(|i| (i.group.clone(), i.format.clone(), i.bytes)).collect();
+                items.sort();
+                items
+            };
+            let (planned, started) = (drafter(&device.items), drafter(started));
+            assert_eq!(planned, started, "{split:?} card {rank}");
+            assert_eq!(planned.is_empty(), split.is_none() || (split == Some(false) && rank == 1), "{split:?} card {rank}");
+        }
+        pools.push(layout.pool_tokens);
+    }
+    // The one MLA layer is on the second card, so a whole drafter costs this pool nothing.
+    assert!(pools[1] < pools[0] && pools[1] < pools[2], "{pools:?}");
+
+    // A drafter that is missing, or lacks its weights, is refused by its path.
+    let bare = kit.kit.path().join("bare-drafter");
+    std::fs::create_dir(&bare)?;
+    std::fs::copy(kit.draft.path().join("config.json"), bare.join("config.json"))?;
+    for snapshot in [kit.kit.path().join("missing-drafter"), bare] {
+        let report = plan(Some(true), &snapshot)?;
+        let named = format!("drafter {}: No such file", snapshot.display());
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(&named)), "{:?}", report.hints);
+    }
+    Ok(())
 }
 
 const INPUT_MAJOR: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder =

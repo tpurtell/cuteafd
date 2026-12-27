@@ -1819,22 +1819,27 @@ mod tests {
         let plan = |layout, placement| input.plan(&PlanOptions {
             placement, layout: Some(layout), draft_ownership: Some(DraftOwnership::None), ..Default::default()
         });
-        for layout in [
-            LayoutOptions { glmf_drafter_disabled: false, ..target.clone() },
+        let draft = tempfile::tempdir()?;
+        crate::plan::testing::write_dflash2(draft.path(), 8192);
+        let drafting = LayoutOptions { glmf_drafter_disabled: false, tp2_dflash: true,
+            glmf_drafter_snapshot: Some(draft.path().into()), ..target.clone() };
+        for layout in [&target, &drafting].into_iter().flat_map(|target| [
             LayoutOptions { host_embedding: true, ..target.clone() },
             LayoutOptions { decode_graphs: false, ..target.clone() },
-            LayoutOptions { glmf_drafter_disabled: false, tp2_dflash: true, ..target.clone() },
-        ] {
+        ]) {
             let report = plan(layout, ExpertPlacement::Local)?;
             assert!(!report.executable() && !report.wip_launchable());
             assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires local TP2")),
                 "{:?}", report.hints);
             assert!(report.unqualified_work_warnings.is_empty());
         }
-        let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, ..target.clone() };
-        for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
-            assert!(!report.executable() && !report.wip_launchable());
-            assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
+        for target in [target, drafting] {
+            let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, tp2_dflash: false,
+                ..target.clone() };
+            for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
+                assert!(!report.executable() && !report.wip_launchable());
+                assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
+            }
         }
         Ok(())
     }
@@ -1874,8 +1879,14 @@ mod tests {
         let spec = DeploymentSpec::from_report(&report, &launch)?;
         assert!(spec.executable && spec.spark_roles.is_empty());
         assert_eq!(report.onboard_layers, Some(report.spec.as_ref().unwrap().moe_layers()));
-        options.layout.as_mut().unwrap().glmf_drafter_disabled = false;
-        assert!(!input.plan(&options)?.wip_launchable());
+        let pool = report.memory_layout.context("no layout")?.pool_tokens;
+        let layout = options.layout.as_mut().unwrap();
+        (layout.glmf_drafter_disabled, layout.tp2_dflash) = (false, true);
+        let report = input.plan_spark_count(&options, 0, Some(0))?;
+        assert!(report.executable(), "{:?}", report.hints);
+        let drafting = report.memory_layout.context("no layout with the drafter")?.pool_tokens;
+        eprintln!("KV pool: {pool} tokens, {drafting} with the drafter");
+        assert!(drafting < pool);
         Ok(())
     }
 
