@@ -174,7 +174,7 @@ pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
     pub runtime: u64,
-    /// What loading takes beyond `owners`. The worker frees it before it allocates those.
+    /// What loading takes beyond `owners`. The worker frees it before it allocates those, and admits the larger of both.
     pub load: u64,
 }
 
@@ -440,7 +440,7 @@ impl Launch {
         // For each rank, what its last layers take, by the number of layers the cards hold.
         let ranks: Vec<_> = (0..sparks).map(|rank| self.spark_layers(rank, &order)).collect::<Result<_>>()?;
         let mut ws_cache =
-            std::collections::BTreeMap::<(usize, Vec<routed::ActivationClass>), u64>::new();
+            std::collections::BTreeMap::<(usize, Vec<routed::ActivationClass>, usize), u64>::new();
 
         (0..=order.len())
             .map(|held| {
@@ -459,13 +459,17 @@ impl Launch {
                     .iter()
                     .enumerate()
                     .map(|(rank, layers)| {
-                        let key = (rank, spark_classes.clone());
+                        let packages = match &self.bank {
+                            Bank::Fitq(_) => 0,
+                            Bank::Fp8(bank) => bank.spark_packages(rank, spark_layers)?,
+                        };
+                        let key = (rank, spark_classes.clone(), packages);
                         let workspace = match ws_cache.get(&key) {
                             Some(&bytes) => bytes,
                             None => {
                                 let bytes = match &self.bank {
                                     Bank::Fitq(bank) => bank.spark_workspace_for(rank, &executions, &spark_classes)?,
-                                    Bank::Fp8(bank) => bank.spark_workspace(&executions, spark_classes.len())?,
+                                    Bank::Fp8(bank) => bank.spark_workspace(&executions, packages)?,
                                 }
                                 .total()
                                 .context("Spark workspace overflow")?;
@@ -474,8 +478,10 @@ impl Launch {
                             }
                         };
                         let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
+                        // An FP8 workspace already has the requests' rows, as the worker counts them.
+                        let intake = if matches!(self.bank, Bank::Fp8(_)) { 0 } else { io.intake };
                         let owners = [
-                            io.intake,
+                            intake,
                             io.host_exchange,
                             io.row_indices,
                             io.mapped_rings,

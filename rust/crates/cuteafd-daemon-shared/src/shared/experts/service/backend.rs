@@ -486,7 +486,7 @@ pub(super) fn conservative_grouping(loaded: cuteafd_transport::worker_selection:
 }
 
 #[derive(Default)]
-struct ExpertGroupBytes { resident: usize, scratch: usize, host: usize, pinned: usize }
+pub(super) struct ExpertGroupBytes { pub(super) resident: usize, scratch: usize, pub(super) host: usize, pub(super) pinned: usize }
 impl ExpertGroupBytes {
     fn add(&mut self, layer_bytes: usize, layers: usize, scratch: usize) -> Result<()> {
         self.resident = self.resident.checked_add(layer_bytes.checked_mul(layers)
@@ -875,6 +875,59 @@ pub(super) fn validate_fp8_recipe(package: &str, intermediate: usize, world: usi
         .context("installed Spark packages do not match the planner recipe; padded fallback cannot widen rank storage")
 }
 
+/// What the FP8 groups of a rank take, before anything is allocated. Loading holds the weights and the largest host and pinned
+/// buffers of one projection, serving the weights and the workspace: `local::run` releases the first before it allocates the other.
+pub(super) struct Fp8Admission {
+    pub(super) totals: ExpertGroupBytes,
+    /// The weights of each group.
+    budgets: Vec<usize>,
+    pub(super) workspace: cuteafd_core::expert_geometry::SparkWorkspaceBytes,
+    layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+    pub(super) peak: super::SparkAdmissionBudget,
+}
+
+pub(super) fn admit_fp8(config: &NativeExpertServiceConfig, geometry: cuteafd_core::ExpertGeometry, device: i32,
+    groups: &[super::modules::Fp8Group]) -> Result<Fp8Admission> {
+    let mut totals = ExpertGroupBytes::default();
+    let mut budgets = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut resident = 0usize;
+        for &layer in &group.layers {
+            let tensors = group.tensors.for_layer_metadata(layer)?;
+            let load = tensors.layer_load(layer, config.world, config.rank, group.slicing)?;
+            resident = resident.checked_add(load.resident).context("expert group resident overflow")?;
+            totals.load(load);
+        }
+        // Upload staging survives projection/group boundaries until the worker
+        // releases it before execution arenas are allocated.
+        totals.add(resident, 1, group.scratch)?;
+        budgets.push(resident);
+    }
+    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+        let (mut scratch, mut io) = (0, 0usize);
+        for group in groups {
+            let (group_scratch, group_io) = group.modules.as_ref()
+                .context("native group modules already consumed")?.owner_workspace_bytes(extent)?;
+            scratch = scratch.max(group_scratch);
+            io = io.checked_add(group_io).context("native owner I/O overflow")?;
+        }
+        let pinned = groups.iter().try_fold(0usize, |bytes, group| -> Result<usize> {
+            let module = group.modules.as_ref().context("native group modules already consumed")?;
+            Ok(bytes + staging_rows as usize * geometry.topk as usize * 8
+                + module.segment_pinned_bytes(extent)?)
+        })?;
+        Ok((scratch, io, pinned))
+    })?;
+    let regions = groups.iter().map(|group| cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
+        &group.tensors, &group.layers, config.world, config.rank, group.slicing))
+        .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+    let layout = super::super::weight_layout::layout(device, "fp8", regions)?;
+    totals.resident = layout.bytes();
+    let total = usize::try_from(workspace.total().context("native owner workspace overflow")?)?;
+    let peak = super::spark_admission_budget_for_geometry(config, geometry, totals.resident, 0, totals.pinned, totals.host, total)?;
+    Ok(Fp8Admission { totals, budgets, workspace, layout, peak })
+}
+
 /// The checkpoint's own FP8 experts (E4M3 + FP32 128x128 block scales) for
 /// this rank's intermediate slice, run by the `fp8-<family>` package.
 pub(super) fn load_fp8<'a>(
@@ -892,44 +945,9 @@ pub(super) fn load_fp8<'a>(
     for group in &groups {
         super::super::fp8::validate_reply_formats(group.tensors.format(), cuteafd_core::spark_reply::requested())?;
     }
-    let mut totals = ExpertGroupBytes::default();
-    let mut budgets = Vec::with_capacity(groups.len());
-    for group in &groups {
-        let mut resident = 0usize;
-        for &layer in &group.layers {
-            let tensors = group.tensors.for_layer_metadata(layer)?;
-            let load = tensors.layer_load(layer, config.world, config.rank, group.slicing)?;
-            resident = resident.checked_add(load.resident).context("expert group resident overflow")?;
-            totals.load(load);
-        }
-        // Upload staging survives projection/group boundaries until the worker
-        // releases it before execution arenas are allocated.
-        totals.add(resident, 1, group.scratch)?;
-        budgets.push(resident);
-    }
-    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let (mut scratch, mut io) = (0, 0usize);
-        for group in &groups {
-            let (group_scratch, group_io) = group.modules.as_ref()
-                .context("native group modules already consumed")?.owner_workspace_bytes(extent)?;
-            scratch = scratch.max(group_scratch);
-            io = io.checked_add(group_io).context("native owner I/O overflow")?;
-        }
-        let pinned = groups.iter().try_fold(0usize, |bytes, group| -> Result<usize> {
-            let module = group.modules.as_ref().context("native group modules already consumed")?;
-            Ok(bytes + staging_rows as usize * cuteafd_core::expert_geometry().topk as usize * 8
-                + module.segment_pinned_bytes(extent)?)
-        })?;
-        Ok((scratch, io, pinned))
-    })?;
-    let workspace = usize::try_from(workspace.total().context("native owner workspace overflow")?)?;
-    let regions = groups.iter().map(|group| cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
-        &group.tensors, &group.layers, config.world, config.rank, group.slicing))
-        .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
     let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
-    let layout = super::super::weight_layout::layout(device.id, "fp8", regions)?;
-    totals.resident = layout.bytes();
-    let peak = spark_admission_budget(config, totals.resident, 0, totals.pinned, totals.host, workspace)?;
+    let Fp8Admission { totals, budgets, workspace, layout, peak } = admit_fp8(config, cuteafd_core::expert_geometry(), device.id, &groups)?;
+    let workspace = workspace.total().context("native owner workspace overflow")?;
     ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
         "native expert groups exceed budget: load {} serve {} budget {}",
         peak.load_peak, peak.serve_peak, config.device_budget);

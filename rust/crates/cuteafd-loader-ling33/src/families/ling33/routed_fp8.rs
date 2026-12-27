@@ -22,7 +22,7 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_io::RoutedExpertShape;
 use cuteafd_loader_plan::plan::spark_executions::admit_family;
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, path::{Path, PathBuf}};
 
 /// Rows the FP8 expert packages of Ling-3.3 are compiled for, as `LING33_FP8_CAPACITIES` of `spark_packages.py` has them.
 pub const CAPACITIES: [u32; 8] = [1, 16, 64, 128, 256, 1024, 2752, 4096];
@@ -176,9 +176,18 @@ impl Fp8Bank {
         Ok(Fp8Load { host: load.host as u64, pinned: load.pinned as u64 })
     }
 
-    /// What the executions of one Spark allocate for `classes`, as the worker sums it: the scratch once for each
+    /// How many packages Spark `rank` runs `layers` with: one for each activation at each width it has of them.
+    pub fn spark_packages(&self, rank: usize, layers: &[usize]) -> Result<usize> {
+        let recipe = self.recipe.as_ref().context("a launch without Sparks has no Spark packages")?;
+        layers.iter().map(|&layer| {
+            let width = recipe.width_for_layer(rank, layer).with_context(|| format!("the Spark recipe has no rank {rank}"))?;
+            Ok((width, self.tensors.layer_package_family(layer)?))
+        }).collect::<Result<BTreeSet<_>>>().map(|packages| packages.len())
+    }
+
+    /// What the executions of one Spark allocate for `packages`, as the worker sums it: the scratch once for each
     /// execution, inputs, routes and outputs for each package.
-    pub fn spark_workspace(&self, executions: &SparkExecutions, classes: usize) -> Result<SparkWorkspaceBytes> {
+    pub fn spark_workspace(&self, executions: &SparkExecutions, packages: usize) -> Result<SparkWorkspaceBytes> {
         let recipe = self.recipe.as_ref().context("a launch without Sparks has no Spark workspace")?;
         let width = *recipe.stored_widths.iter().max().context("the Spark recipe has no ranks")? as u64;
         let (hidden, topk) = (self.tensors.shape().hidden, self.tensors.shape().topk);
@@ -201,8 +210,8 @@ impl Fp8Bank {
                 }
                 Ok::<_, anyhow::Error>(OwnerBytes {
                     scratch: spark_scratch_bound(rows, width),
-                    io: io * classes as u64,
-                    pinned_staging: pinned * classes as u64,
+                    io: io * packages as u64,
+                    pinned_staging: pinned * packages as u64,
                 })
             })?
             .context("Spark workspace overflow")
