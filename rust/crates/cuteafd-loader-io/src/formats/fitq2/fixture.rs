@@ -180,10 +180,14 @@ pub struct FixtureLinearSpec {
     pub layer: i64,
     pub role: String,
     pub shape: [usize; 2],
+    /// A FITQ 2.0 code or `plain8`, or [`UNROTATED_HEAD`].
     pub code: String,
     pub sign_in: String,
     pub shard: usize,
 }
+
+/// `plain8` without output rotation, which only a head may have.
+pub const UNROTATED_HEAD: &str = "plain8 rot_out=1";
 
 /// Build a full, spec-valid FITQ 2.0 synthetic checkpoint (single-file or multi-shard)
 /// with opaque physical part keys (`p0`, `p1`, ... — never HF suffixes!), arbitrary dense
@@ -216,7 +220,7 @@ pub fn generate_sparse_checkpoint(
     assert!(shards_count >= 1);
     let names = json!({
         "embedding": "embed_tokens",
-        "head": "lm_head",
+        "head": linears.iter().find(|l| l.code == UNROTATED_HEAD).map_or("lm_head", |l| l.record_name.as_str()),
         "layers": "model.layers",
         "experts": "experts"
     });
@@ -265,6 +269,7 @@ pub fn generate_sparse_checkpoint(
         assert!(spec.shard < shards_count);
         let [n, k] = spec.shape;
         let s_row_key = alloc_key();
+        let rotated = spec.code != UNROTATED_HEAD;
         let out_signs_key = alloc_key();
         phys.push(PhysicalSpec {
             shard: spec.shard,
@@ -274,15 +279,17 @@ pub fn generate_sparse_checkpoint(
             len: n * 4,
             align256: true,
         });
-        phys.push(PhysicalSpec {
-            shard: spec.shard,
-            key: out_signs_key.clone(),
-            dtype: "U32".into(),
-            shape: vec![n / 32],
-            len: n / 8,
-            align256: (n / 8) >= 256,
-        });
-        if spec.code == "plain8" {
+        if rotated {
+            phys.push(PhysicalSpec {
+                shard: spec.shard,
+                key: out_signs_key.clone(),
+                dtype: "U32".into(),
+                shape: vec![n / 32],
+                len: n / 8,
+                align256: (n / 8) >= 256,
+            });
+        }
+        if spec.code == "plain8" || !rotated {
             let u8_key = alloc_key();
             phys.push(PhysicalSpec {
                 shard: spec.shard,
@@ -292,6 +299,10 @@ pub fn generate_sparse_checkpoint(
                 len: n * k,
                 align256: true,
             });
+            let mut parts = json!({ "u8": u8_key, "s_row": s_row_key });
+            if rotated {
+                parts["out_signs"] = out_signs_key.into();
+            }
             tensors.insert(
                 spec.record_name.clone(),
                 json!({
@@ -300,13 +311,9 @@ pub fn generate_sparse_checkpoint(
                     "role": spec.role,
                     "shape": [n, k],
                     "shard": spec.shard,
-                    "parts": {
-                        "u8": u8_key,
-                        "s_row": s_row_key,
-                        "out_signs": out_signs_key
-                    },
+                    "parts": parts,
                     "rot_in": 128,
-                    "rot_out": 128,
+                    "rot_out": if rotated { 128 } else { 1 },
                     "sign_in": spec.sign_in
                 }),
             );
