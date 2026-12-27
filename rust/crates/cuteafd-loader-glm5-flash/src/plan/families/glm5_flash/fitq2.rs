@@ -344,7 +344,7 @@ pub(crate) fn admit(
     options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
     process: crate::placement::families::glm5_flash::admission::ProcessOwners,
 ) -> Result<crate::placement::families::glm5_flash::admission::AdmittedGlmf> {
-    use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, plan_workers};
+    use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, plan_rtx_push, plan_workers};
 
     validate_geometry(input.cfg)?;
     ensure!(input.gpus.len() == 2 && options.head_split, "GLM Flash FITQ admission requires two RTX ranks");
@@ -357,8 +357,9 @@ pub(crate) fn admit(
     if let Split::Cards(why) = split {
         input.spark_ranks = 0;
         let rtx = rtx(view, &input, &package, policy, true)?;
-        let admitted = admit_rtx(view, input, sms, rtx, process);
-        return Ok(match why { Some(why) => admitted.context(why)?, None => admitted? }.0);
+        let admitted = if process.push_required { plan_rtx_push(view, input, sms, rtx, process) }
+            else { admit_rtx(view, input, sms, rtx, process).map(|(admitted, _)| admitted) };
+        return match why { Some(why) => admitted.context(why), None => admitted };
     }
     let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
     let programs = policy.for_sparks();

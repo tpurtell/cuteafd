@@ -176,12 +176,8 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
 
     let push_mode = process.push_required.then_some(input.attention.mode);
     ensure!(push_mode.is_none() || world == 0, "GLM Flash FITQ push loading requires a target without Sparks");
-    // Only for a pushed target. A mounted one takes a drafter, also one that is pushed itself.
-    ensure!(
-        push_mode.is_none() || !(split_draft || whole_draft),
-        "GLM Flash FITQ push loading of the target does not take a drafter yet: load the package from a mounted copy, \
-         or set SPECULATOR=off"
-    );
+    #[cfg(any(test, feature = "dev-glmf-fitq2"))]
+    ensure!(push_mode.is_none() || args.nextn.is_none(), "GLM Flash FITQ push loading does not take the bundled NextN drafter");
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
             #[cfg(any(test, feature = "dev-glmf-fitq2"))]

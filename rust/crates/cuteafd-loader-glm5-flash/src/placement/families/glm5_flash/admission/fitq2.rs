@@ -6,6 +6,7 @@ use crate::plan::families::glm5_flash::fitq2::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_io::formats::fitq2::Kind;
+use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use cuteafd_loader_placement::{
     formats::fitq2::{
         ExpertTileOrder, fitq2_layer_codes, plan_routed_staging_abi, rank_arena_layout, routed_slices,
@@ -21,6 +22,7 @@ pub(crate) use spark::plan_workers;
 use std::{collections::BTreeMap, rc::Rc};
 
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.
+#[derive(Clone)]
 pub struct Rtx<'a> {
     pub devices: &'a [i32],
     pub policy: RoutedPrograms,
@@ -43,6 +45,15 @@ pub trait PushPricing {
     fn receivers(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>],
         routed: &[RoutedReceiver; 2]) -> Result<Vec<p::Allocation>>;
     fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
+}
+
+/// Prices the push group of a view, with the one encoder placement or none.
+pub type PushPricer = for<'v> fn(&'v CheckpointView, &[EncoderPlacement]) -> Result<Box<dyn PushPricing + 'v>>;
+static PUSH_PRICER: std::sync::OnceLock<PushPricer> = std::sync::OnceLock::new();
+
+/// The receivers live in the serving crate, which depends on this loader. The daemon installs their pricer at startup.
+pub fn register_push_pricer(pricer: PushPricer) {
+    PUSH_PRICER.set(pricer).expect("GLM Flash push pricer already registered");
 }
 
 #[derive(Default)]
@@ -416,7 +427,8 @@ pub fn admit_rtx<'a>(
     admit_target(view, input, sms, rtx, process, Rc::default(), None)
 }
 
-/// Required delivery of one complete, target-only TP2 group. No mounted readers.
+/// Required delivery of one complete TP2 target group. No mounted readers. The drafter loads after it in a group of its
+/// own, or from a mount, and is charged as for a mounted target.
 pub fn admit_rtx_push<'a>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
@@ -425,14 +437,28 @@ pub fn admit_rtx_push<'a>(
     process: ProcessOwners,
     price: &dyn PushPricing,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && !input.speculation
-        && input.drafter_bytes == 0 && input.drafter_weights.0 == 0
-        && input.drafter_scratch.iter().all(|&bytes| bytes == 0)
-        && input.drafter_requests.is_none() && input.drafter_bridge.is_none()
-        && process.draft_push.is_none() && process.draft_arenas.is_empty() && process.draft_tp2.is_empty()
-        && input.cfg.dense.iter().any(|&dense| !dense),
-        "GLM Flash FITQ push loading requires a local TP2 target with routed experts and no drafter");
+    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && input.cfg.dense.iter().any(|&dense| !dense),
+        "GLM Flash FITQ push loading requires a local TP2 target with routed experts");
     admit_target(view, input, sms, rtx, process, Rc::default(), Some(price))
+}
+
+/// [`admit_rtx_push`] for `cuteafd plan`, whose vision encoder may still have several candidate homes. The receivers
+/// depend on the chosen one, so it is solved first and then priced alone, as the start does.
+pub fn plan_rtx_push(
+    view: &CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    mut process: ProcessOwners,
+) -> Result<AdmittedGlmf> {
+    let pricer = PUSH_PRICER.get().context("GLM Flash FITQ push loading requires the daemon's planner")?;
+    if process.encoders.len() > 1 {
+        let price = pricer(view, &[])?;
+        let (chosen, _) = admit_rtx_push(view, input.clone(), sms, rtx.clone(), process.clone(), &*price)?;
+        process.encoders = chosen.encoder.into_iter().collect();
+    }
+    let price = pricer(view, &process.encoders)?;
+    Ok(admit_rtx_push(view, input, sms, rtx, process, &*price)?.0)
 }
 
 /// Admit a local RTX target and a whole, separately mounted native prediction

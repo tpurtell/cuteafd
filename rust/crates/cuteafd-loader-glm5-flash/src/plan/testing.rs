@@ -55,8 +55,13 @@ pub fn write_dflash2(dir: &Path, vocab: usize) {
         "rms_norm_eps":1e-5, "sliding_window":2048, "rope_theta":10000,
         "dflash_config":{"target_layer_ids":[0,8], "conv_group_size":16, "conv_kernel_size":2,
             "mask_token_id":0, "selector_rank":256, "selector_top_k":16, "block_size":8}});
+    write_drafter(dir, &config);
+}
+
+/// A sparse DFlash2 drafter of the shapes in `config`.
+pub fn write_drafter(dir: &Path, config: &Value) {
     fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    let draft = cuteafd_loader_plan::draft_physical::GlmDflashConfig::from_value(&config).unwrap();
+    let draft = cuteafd_loader_plan::draft_physical::GlmDflashConfig::from_value(config).unwrap();
     write_safetensors(&dir.join("model.safetensors"), &draft.tensor_shapes().into_iter()
         .map(|(name, shape)| t(name, "BF16", &shape)).collect::<Vec<_>>());
 }
