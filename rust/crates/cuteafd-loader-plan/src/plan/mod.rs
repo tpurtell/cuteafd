@@ -2529,7 +2529,13 @@ pub fn render(report: &PlanReport) -> String {
     if let Some(sample) = &report.card_memory_sample {
         let _ = writeln!(out, "card memory: {sample}");
     } else if report.memory_layout.is_some() {
-        let _ = writeln!(out, "card memory: planning tables");
+        let _ = write!(out, "card memory: planning tables");
+        let untabled = cuteafd_loader_placement::placement::reserve::untabled_baseline(report.family.as_deref().unwrap_or(""));
+        if untabled > 0 {
+            let _ = write!(out, " with {} MiB of CUDA context, and {} MiB that a typical card holds beyond the tables; \
+                a server measures both", cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES >> 20, untabled >> 20);
+        }
+        out.push('\n');
     }
     for line in &report.memory_policy_lines { let _ = writeln!(out, "memory     {line}"); }
     if let Some(warning) = &report.spark_count_warning { let _ = writeln!(out, "warning: {warning}"); }

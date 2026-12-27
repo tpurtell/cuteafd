@@ -183,7 +183,8 @@ const SAMPLE_37012_LOG: &str = concat!(
 
 /// Exact #37012 GLM-5.4 regression (post-Wave-146 with the 12 MiB late-driver charge):
 /// sampled pre-weight card accepts 804,224 tokens and refuses 804,288 (and 804,736), while
-/// offline planning tables accept both and emit no card_memory_sample JSON/notes bloat.
+/// offline planning tables accept both and emit no card_memory_sample JSON/notes bloat. `cuteafd plan`
+/// adds the typical card baseline to the tables and refuses what that server refused.
 #[test]
 fn sample_from_earlier_start_reproduces_37012_boundary() {
     use cuteafd_loader_placement::placement::OnboardSetting;
@@ -216,7 +217,12 @@ fn sample_from_earlier_start_reproduces_37012_boundary() {
         assert!(planned.fits && planned.solver_placement.as_ref().unwrap().pool_tokens == over);
         assert!(planned.card_memory_sample.is_none() && serde_json::to_value(&planned).unwrap().get("card_memory_sample").is_none());
         assert!(planned.memory_layout.as_ref().unwrap().notes.iter().all(|n| !n.contains("card memory:")));
-        assert!(render(&planned).contains("card memory: planning tables"));
+        assert!(render(&planned).contains("card memory: planning tables\n"));
+        cuteafd_core::memory_policy::MemoryPolicy { unsampled_cards: true, ..Default::default() }.scoped(|| {
+            let command = run(Some(over), None);
+            assert!(!command.fits && refusal(&command).contains("rtx0 lacks"), "{over}: {}", refusal(&command));
+            assert!(render(&command).contains("68 MiB that a typical card holds beyond the tables"));
+        });
     }
 
     // Cross-card check: raptor GPU 1 is 3 MiB smaller (101_970_345_984 vs 101_973_491_712), so

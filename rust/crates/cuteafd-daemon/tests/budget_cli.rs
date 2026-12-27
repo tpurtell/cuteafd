@@ -409,6 +409,11 @@ fn global_gpu_storage_flag_reaches_inventory_and_full_layout_admission() {
             assert_eq!(output.status.success(), accepted, "layout={layout}, {gib} GiB: {stderr}; {report}");
             assert_eq!(report["placement_supported"], accepted, "{report}");
             assert_eq!(report["memory_layout"].is_object(), layout, "{report}");
+            if layout && accepted {
+                assert_eq!(report["planning_inputs"]["typical_card_baseline_beyond_tables_bytes"], 68 << 20);
+                assert!(report["memory_policy_lines"][0].as_str().unwrap()
+                    .contains("typical card baseline beyond the tables 68MiB"), "{}", report["memory_policy_lines"]);
+            }
             if !accepted {
                 assert!(stderr.contains("is not servable"), "{stderr}");
                 assert!(report["hints"].as_array().unwrap().iter().any(|h| h["what"].as_str()

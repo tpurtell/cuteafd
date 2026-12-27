@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit, gather, plan_transfer, Cards, FactsRequest, TooSmall},
+    admission::{admit, gather, plan_transfer, Cards, FactsRequest, MeasuredCard, TooSmall},
     cache::KdaState,
     catalog::Catalog,
     launch::{self, Launch, LaunchRequest},
@@ -124,10 +124,24 @@ fn with_sparks(
         },
     )?;
 
+    let cards = match options.measured_cards(ID)? {
+        Some(sampled) => Cards::Measured(
+            sampled
+                .iter()
+                .map(|c| MeasuredCard {
+                    physical: c.physical_bytes,
+                    limit: c.logical_bytes,
+                    free: c.free_bytes,
+                    pending_code: c.pending_code(),
+                })
+                .collect(),
+        ),
+        None => Cards::Planned(options.rtx_bytes.clone()),
+    };
     let inputs = gather(&FactsRequest {
         checkpoint,
         launch: &launch,
-        cards: Cards::Planned(options.rtx_bytes.clone()),
+        cards,
         sparks: (0..sparks).map(|rank| options.spark_capacity(rank)).collect(),
         explicit_context,
         pool_tokens: options.pool_tokens,

@@ -823,6 +823,8 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
         "device_capacity_source": if args.memory.policy().gpu_cap.is_some() { "explicit: --gpu-memory-cap" } else { "simulated: RTX PRO 6000 CUDA total" },
         "measured_owners": "planner estimates; no live CUDA/context or fabric probe",
         "runtime_owner_items": owner_items,
+        "typical_card_baseline_beyond_tables_bytes": cuteafd_loader_placement::placement::reserve::untabled_baseline(
+            report.get("family").and_then(serde_json::Value::as_str).unwrap_or("")),
         "physical_sms": args.physical_sms,
     });
     value
