@@ -554,6 +554,7 @@ fn layout_for_experts(
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Hy4-flash RTX expert onboarding unavailable: {reason}"));
     }
+    if let Some(why) = inputs.unloadable() { notes.push(format!("{why}; it and the expert layers before it stay on the cards")); }
 
     let routed = model.routed();
     let onboard = opts.resolve_onboard(routed.len()).unwrap_or(Onboard::Auto);
@@ -738,7 +739,7 @@ fn layout_for_experts(
     }
     let mut widest = 0u64;
     for rank in 0..ranks {
-        let charge = inputs.spark[onboarded][rank];
+        let charge = &inputs.spark[onboarded][rank];
         widest = widest.max(charge.experts);
         let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
         let items = match admitted.solved.items(location) {

@@ -191,7 +191,7 @@ fn model(bank: &RoutedBank, rows: usize) -> Result<ModelAdmission> {
 fn loading(package: &Package, bank: &RoutedBank) -> Result<Vec<u64>> {
     (0..bank.sparks).map(|rank| {
         let layers = bank.spark_layers(&package.view, &package.catalog, rank, &LAYERS)?;
-        fitq2_spark_load_bytes(package.view.snapshot(), &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())
+        Ok(fitq2_spark_load(package.view.snapshot(), &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?.bytes())
     }).collect()
 }
 

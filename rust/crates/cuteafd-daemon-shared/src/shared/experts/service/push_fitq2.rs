@@ -653,7 +653,7 @@ fn check_spark_group(programs: RoutedPrograms) -> Result<()> {
 #[test]
 fn hy4_flash_spark_push_groups_hold_what_the_mount_reads() -> Result<()> {
     use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::SPARK_WORLDS};
-    use cuteafd_loader_placement::push_load::fitq2_spark_load_bytes;
+    use cuteafd_loader_placement::push_load::{fitq2_spark_load, fitq2_spark_load_suffixes};
     let dir = tempfile::tempdir()?;
     fixture::write_with(dir.path(), |_| None, |_| {});
     let view = CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
@@ -662,29 +662,41 @@ fn hy4_flash_spark_push_groups_hold_what_the_mount_reads() -> Result<()> {
     crate::shared::memory::push_fitq2::register_spark_receiver();
     // The first and the last expert layer and one between, which have other codes.
     let selected = [1, 20, 41];
-    let loading = |world, rank| -> Result<(u64, u64)> {
-        let (staged, plan) = package.source.stage_rank(&selected, world, rank, usize::MAX, int8_decode(), package.tile_order)?;
+    // The bytes to load all of `selected`, checked against those the plan adds up layer by layer, and the reader's staging.
+    let loading = |world, rank, programs| -> Result<(u64, u64)> {
+        let (staged, plan) = package.source.stage_rank(&selected, world, rank, usize::MAX, programs, package.tile_order)?;
         let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-        Ok((fitq2_spark_load_bytes(package.view.snapshot(), &layers)?, plan.transient_staging_bytes))
+        let whole = |n: usize| -> Result<u64> { Ok(fitq2_spark_load(package.view.snapshot(), &layers[layers.len() - n..])?.bytes()) };
+        for (n, load) in fitq2_spark_load_suffixes(package.view.snapshot(), &layers).into_iter().enumerate() {
+            assert_eq!(load, Ok(whole(n)?), "the last {n} layers, rank {rank} of {world}");
+        }
+        Ok((whole(layers.len())?, plan.transient_staging_bytes))
     };
-    let (mounted, reader) = loading(2, 1)?;
+    let (mounted, reader) = loading(2, 1, int8_decode())?;
     assert_eq!(mounted, reader, "a mounted package costs the reader's staging");
     super::tests::sparknest_namespace(dir.path())?;
     for world in SPARK_WORLDS {
         for programs in [Policy::Exact.into(), int8_decode()] {
             let (offers, assignments) = package.check_group(world, &selected, programs)?;
             package.check_faults(&selected, programs, offers, &assignments)?;
-        }
-        for rank in 0..world {
-            let cfg = package.config(world, rank, &selected, int8_decode())?;
-            let (staged, rp) = package.source.plan_rank_staging(&cfg, package.tile_order)?;
-            let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-            let delivery = plan(&cfg, &package.source, &layers, &rp, &package.root, 0)?;
-            let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
-            let takes = ring.max(delivery.routed.pinned_bytes()) + delivery.routed.tail_bytes() + delivery.expected.heap_bytes();
-            assert_eq!(loading(world, rank)?.0, takes as u64, "rank {rank} of {world}");
+            for rank in 0..world {
+                let cfg = package.config(world, rank, &selected, programs)?;
+                let (staged, rp) = package.source.plan_rank_staging(&cfg, package.tile_order)?;
+                let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+                let delivery = plan(&cfg, &package.source, &layers, &rp, &package.root, 0)?;
+                let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
+                let takes = ring.max(delivery.routed.pinned_bytes()) + delivery.routed.tail_bytes() + delivery.expected.heap_bytes();
+                assert_eq!(loading(world, rank, programs)?.0, takes as u64, "rank {rank} of {world}, {programs:?}");
+            }
         }
     }
+    // A layer whose shard can't be pushed rules out the splits that need it, and no other.
+    let (mut staged, _) = package.source.stage_rank(&selected, 2, 0, usize::MAX, int8_decode(), package.tile_order)?;
+    std::fs::copy(dir.path().join("config.json"), dir.path().join("unmarked"))?;
+    staged[1].1.projections[0].weights_part.shard = "unmarked".into();
+    let loads = fitq2_spark_load_suffixes(package.view.snapshot(), &staged.iter().map(|(_, p)| p).collect::<Vec<_>>());
+    assert!(loads[..2].iter().all(|load| load.is_ok()) && loads[2] == loads[3], "{loads:?}");
+    assert!(loads[2].as_ref().is_err_and(|why| why.contains("layers.20") && why.contains("unavailable FITQ push shard")), "{loads:?}");
     let refused = package.source.stage_rank(&selected, 3, 0, usize::MAX, int8_decode(), package.tile_order);
     assert!(refused.err().context("3 Sparks were staged")?.to_string().contains("does not support world=3"));
     Ok(())

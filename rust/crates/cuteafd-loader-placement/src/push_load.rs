@@ -63,8 +63,24 @@ pub fn required_namespace(snapshot: &Path, namespace: io::Result<(std::path::Pat
     }
 }
 
-/// Prices what a Spark holds besides its arena while it receives FITQ 2.0 layers.
-type Fitq2SparkReceiver = fn(&Path, &[&crate::formats::fitq2::RoutedLayerStaging]) -> anyhow::Result<u64>;
+/// What a Spark takes besides its arena while it loads FITQ 2.0 layers, and has given back when it serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fitq2SparkLoad {
+    /// Reused from layer to layer.
+    pub scratch: u64,
+    /// Held for every layer until all have landed.
+    pub held: u64,
+}
+
+impl Fitq2SparkLoad {
+    pub fn with(self, next: Self) -> Self {
+        Self { scratch: self.scratch.max(next.scratch), held: self.held.saturating_add(next.held) }
+    }
+
+    pub fn bytes(self) -> u64 { self.scratch.saturating_add(self.held) }
+}
+
+type Fitq2SparkReceiver = fn(&Path, &[&crate::formats::fitq2::RoutedLayerStaging]) -> anyhow::Result<Fitq2SparkLoad>;
 static FITQ2_SPARK_RECEIVER: std::sync::OnceLock<Fitq2SparkReceiver> = std::sync::OnceLock::new();
 
 /// The receiver lives in a crate that depends on this one. The daemon installs its price at startup.
@@ -72,16 +88,32 @@ pub fn register_fitq2_spark_receiver(price: Fitq2SparkReceiver) {
     FITQ2_SPARK_RECEIVER.get_or_init(|| price);
 }
 
-/// What a Spark takes besides its arena while it loads the FITQ 2.0 `layers`, and has given back when it serves: the
-/// push receiver's memory for a snapshot in SparkNest, else the mounted reader's.
-pub fn fitq2_spark_load_bytes(snapshot: &Path, layers: &[&crate::formats::fitq2::RoutedLayerStaging])
-    -> anyhow::Result<u64> {
+/// The push receiver's memory for `layers` of a snapshot in SparkNest, else the mounted reader's.
+pub fn fitq2_spark_load(snapshot: &Path, layers: &[&crate::formats::fitq2::RoutedLayerStaging])
+    -> anyhow::Result<Fitq2SparkLoad> {
     use anyhow::Context;
-    if layers.is_empty() { return Ok(0); }
+    if layers.is_empty() { return Ok(Fitq2SparkLoad::default()); }
     if required_namespace(snapshot, namespace(snapshot))?.is_none() {
-        return Ok(crate::formats::fitq2::resident_accounting(&[], &[], layers)?.peak_transient_staging_bytes);
+        let scratch = crate::formats::fitq2::resident_accounting(&[], &[], layers)?.peak_transient_staging_bytes;
+        return Ok(Fitq2SparkLoad { scratch, held: 0 });
     }
     FITQ2_SPARK_RECEIVER.get().context("a plan of FITQ push loading to Sparks requires the daemon's receiver")?(snapshot, layers)
+}
+
+/// [`fitq2_spark_load`] in bytes of the last `n` of `layers`, by `n`, from one price per layer. A layer that can't be
+/// loaded rules out every `n` that has it, and no other.
+pub fn fitq2_spark_load_suffixes(snapshot: &Path, layers: &[&crate::formats::fitq2::RoutedLayerStaging])
+    -> Vec<Result<u64, String>> {
+    let mut sum = Ok(Fitq2SparkLoad::default());
+    let mut loads = vec![Ok(0)];
+    for layer in layers.iter().rev() {
+        sum = sum.and_then(|sum: Fitq2SparkLoad| match fitq2_spark_load(snapshot, &[*layer]) {
+            Ok(load) => Ok(sum.with(load)),
+            Err(error) => Err(format!("{}: {error:#}", layer.layer_prefix)),
+        });
+        loads.push(sum.clone().map(Fitq2SparkLoad::bytes));
+    }
+    loads
 }
 
 /// Concurrent H2D streams per push destination; admission shares this count.

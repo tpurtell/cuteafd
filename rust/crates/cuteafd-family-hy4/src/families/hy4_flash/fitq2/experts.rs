@@ -9,7 +9,7 @@ use cuteafd_loader_hy4::families::hy4_flash::fitq2::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{Fitq2RoutedPrograms, RoutedLayerStaging}, placement::SparkWorkingSet, plan::checkpoint::{CheckpointView, CoreView},
-    push_load::fitq2_spark_load_bytes, V41Exl3Layer,
+    push_load::fitq2_spark_load, V41Exl3Layer,
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
 
@@ -83,7 +83,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         Ok(layers.into_iter().map(|(_, plan)| plan).collect())
     }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
     for (rank, (plans, &planned)) in plans.iter().zip(loading).enumerate() {
-        let bytes = fitq2_spark_load_bytes(view.snapshot(), &plans.iter().collect::<Vec<_>>())?;
+        let bytes = fitq2_spark_load(view.snapshot(), &plans.iter().collect::<Vec<_>>())?.bytes();
         ensure!(bytes == planned, "Spark {rank} takes {bytes} bytes to load its experts, and the plan counted {planned}");
     }
     let own = CheckpointView::select(view.snapshot(), CoreView::Original)?;

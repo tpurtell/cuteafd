@@ -1194,8 +1194,9 @@ impl SparkAdmission {
         self.start_group(peers, coordinator)
     }
 
-    /// Have the Sparks receive their admitted FITQ 2.0 layers in one push group. The cards can join it
-    /// ([`Self::load_fitq2_core_routed`]) or load on their own ([`Self::start`]).
+    /// Have the Sparks receive their admitted FITQ 2.0 layers in a push group of their own, which [`Self::start`] opens.
+    /// The cards load on their own then. Callers with one group for Sparks and cards use [`Self::load_fitq2_core_routed`]
+    /// directly: it calls this itself, and refuses an admission that already pushes.
     pub fn push_fitq2(mut self, tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> Result<Self> {
         use super::experts::rtx::push::PushPolicy;
         ensure!(!self.selection.layers().is_empty() && self.execution_owners.is_some()

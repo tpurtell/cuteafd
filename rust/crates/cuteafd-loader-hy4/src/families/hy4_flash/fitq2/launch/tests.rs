@@ -717,11 +717,21 @@ fn a_spark_needs_room_to_load() -> Result<()> {
     let row = inputs.admit(request.clone())?.solved.phases.iter().find(|row| row.budget == "spark1" && row.phase == Phase::Load)
         .cloned().context("no row")?;
     let left = row.available - row.owned - row.opaque;
-    inputs.spark[20][1].load += left;
+    let load = inputs.spark[20][1].load.clone().map_err(anyhow::Error::msg)?;
+    inputs.spark[20][1].load = Ok(load + left);
     inputs.admit(request.clone())?;
-    inputs.spark[20][1].load += 1;
-    let error = inputs.admit(request).err().context("one byte too many was admitted")?.to_string();
+    inputs.spark[20][1].load = Ok(load + left + 1);
+    let error = inputs.admit(request.clone()).err().context("one byte too many was admitted")?.to_string();
     assert!(error.contains("spark1") && error.contains("checkpoint loading"), "{error}");
+
+    // Layer 21 can't be loaded on a Spark: every split that puts it there is out, by name, and no other.
+    assert_eq!(inputs.unloadable(), None);
+    for spark in inputs.spark[..=20].iter_mut().flatten() { spark.load = Err("model.layers.21: no such shard".into()); }
+    assert_eq!(inputs.unloadable().as_deref(), Some("Sparks can't load model.layers.21: no such shard"));
+    let error = inputs.admit(request.clone()).err().context("a layer that can't be loaded was admitted")?.to_string();
+    assert!(error.contains("Sparks can't load model.layers.21: no such shard"), "{error}");
+    let request = place::request(inputs.context, None, Onboard::Layers(21), prefill, Operation::Serving, None, replies);
+    assert_eq!(inputs.admit(request)?.onboard, 21);
 
     rustix::fs::setxattr(view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, rustix::fs::XattrFlags::empty())?;
     let held = |options: &mut LayoutOptions| options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(20));

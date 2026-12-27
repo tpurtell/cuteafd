@@ -44,7 +44,7 @@ fn three(name: &str) -> Option<&'static str> {
 
 /// What each Spark takes to load the last `layers` expert layers.
 fn loading(launch: &Launch, layers: usize) -> Result<Vec<u64>> {
-    (0..launch.bank.sparks).map(|rank| Ok(launch.spark_loading(rank)?[layers])).collect()
+    (0..launch.bank.sparks).map(|rank| launch.spark_experts(rank)?[layers].1.clone().map_err(anyhow::Error::msg)).collect()
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn a_package_in_sparknest_is_pushed_to_the_sparks() -> Result<()> {
             for rank in 0..sparks {
                 let staged = launch.bank.spark_layers(&launch.view, &catalog, rank, &routed[onboard..])?;
                 let layers: Vec<_> = staged.iter().map(|(_, plan)| plan).collect();
-                let takes = if pushed { RoutedPush::new(&layers, 0)?.spark_load_bytes(launch.view.snapshot())? as u64 }
+                let takes = if pushed { RoutedPush::new(&layers, 0)?.spark_load(launch.view.snapshot())?.bytes() }
                     else { layers.iter().map(|plan| plan.transient_expert_staging_bytes).max().unwrap() };
                 assert_eq!(loading[rank], takes, "{at}, Spark {rank}");
             }

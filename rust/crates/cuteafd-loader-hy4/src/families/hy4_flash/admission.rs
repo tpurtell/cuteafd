@@ -225,12 +225,11 @@ fn fitq2_spark_charges(
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     let ranks = launch.bank.sparks;
-    let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
-    let loading = (0..ranks).map(|rank| launch.spark_loading(rank)).collect::<anyhow::Result<Vec<_>>>()?;
+    let experts = (0..ranks).map(|rank| launch.spark_experts(rank)).collect::<anyhow::Result<Vec<_>>>()?;
     spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &launch.bank.spark_exports()?,
         |_, rank, executions| launch.bank.spark_workspace(rank, executions),
-        |working, rank| Ok(arenas[rank][working.spark_layers.len()]),
-        |working, rank| Ok(loading[rank][working.spark_layers.len()]))
+        |working, rank| Ok(experts[rank][working.spark_layers.len()].0),
+        |working, rank| experts[rank][working.spark_layers.len()].1.clone())
 }
 
 /// The charges of every Spark by the number of routed layers the cards hold. `workspace` is what a Spark's
@@ -245,7 +244,7 @@ fn spark_charges(
     exports: &[u32],
     workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<SparkWorkspaceBytes>,
     arena: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
-    load: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
+    load: impl Fn(&SparkWorkingSet, usize) -> Result<u64, String>,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
         return Ok(vec![Vec::new(); routed.len() + 1]);
@@ -279,14 +278,14 @@ fn spark_charges(
             (0..ranks)
                 .map(|rank| {
                     if count == routed.len() {
-                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0, load: 0 });
+                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0, load: Ok(0) });
                     }
                     let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
                     // Both packages keep the input and routes in the execution slot and the
                     // BF16 output in its program scratch.
                     let owners = io.serve_owners(workspace(&working, rank, &executions)?)?;
                     let resident = arena(&working, rank)?;
-                    Ok(SparkCharge { experts: resident, owners, runtime, load: load(&working, rank)? })
+                    Ok(SparkCharge { experts: resident, owners, runtime, load: load(&working, rank) })
                 })
                 .collect()
         })
