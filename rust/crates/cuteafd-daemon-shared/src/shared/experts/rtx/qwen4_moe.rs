@@ -72,6 +72,11 @@ impl RtxExpertLayer for Qwen4MoeRank<'_, '_> {
     fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
     fn uses_fp8_input(&self) -> bool { false }
     fn layers(&self) -> &[usize] { &self.layers }
+    fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
+        let prefill = (UsagePhase::Prefill, rows);
+        if self.decode == self.slot.capacity() { return vec![prefill]; }
+        vec![(UsagePhase::Decode, self.decode.min(rows)), prefill]
+    }
     fn device(&self) -> i32 { self.resident.device().id }
     fn workspace_bytes(&self) -> usize { self.slot.workspace_bytes() }
     fn output(&self) -> *mut c_void { self.output.ptr }

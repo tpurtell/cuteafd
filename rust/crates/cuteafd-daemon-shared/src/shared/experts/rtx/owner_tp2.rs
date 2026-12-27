@@ -67,7 +67,7 @@ impl<'a> OwnerTp2<'a> {
     pub fn new(library: &'a NativeLibrary, ranks: [crate::shared::peer_split::RankDevice; 2],
         experts: [Box<dyn crate::shared::experts::rtx::RtxExpertLayer + 'a>; 2],
         hidden: usize, topk: usize, max_rows: usize, decode_rows: usize, wire: bool, tag_prefix: &str) -> Result<Self> {
-        use crate::shared::experts::rtx::RtxShard;
+        use crate::shared::experts::rtx::{prime_programs, RtxShard};
         ensure!(!tag_prefix.is_empty() && decode_rows > 0 && decode_rows <= max_rows,
             "invalid owner TP2 tag or decode extent");
         ensure!(experts.iter().all(|expert| expert.uses_fp8_input() == wire),
@@ -103,15 +103,18 @@ impl<'a> OwnerTp2<'a> {
         let mut tp2 = Self { library, ranks: devices, experts: std::mem::ManuallyDrop::new(experts),
             exchange: std::mem::ManuallyDrop::new(exchange), combine, send, reduced,
             hidden, topk, max_rows, wire };
-        // Prime before any peer wait: CUDA LAZY initialization may synchronize
-        // the device, which would deadlock after a not-yet-published peer flag.
+        // Every program runs once before any peer wait: CUDA may load one at its first launch and wait for the device to
+        // idle, which it never does behind a peer flag that is not published yet.
         for rank in 0..2 {
             let input = tp2.input(tp2.send[rank].buffer.ptr);
             let routes = tp2.routes(tp2.send[rank].buffer.ptr, layout);
             let stream = tp2.exchange.stream(rank);
             devices[rank].run(|| {
-                // SAFETY: zeroed input/routes cover max_rows, and no peer waits exist yet.
-                unsafe { tp2.experts[rank].prime(input, routes, stream)?; }
+                // SAFETY: zeroed input/routes cover max_rows and stay until the drain, and no peer waits exist yet.
+                unsafe {
+                    prime_programs(&mut *tp2.experts[rank], input, routes, max_rows, stream)?;
+                    library.cuda_stream_synchronize(stream)?;
+                }
                 let partial = cuteafd_ffi::CuteafdDeviceBuffer { ptr: tp2.experts[rank].output(),
                     bytes: layout.partial_bytes, device_id: devices[rank].id, ..Default::default() };
                 library.cuda_zero_bytes(partial, partial.bytes)?;
@@ -330,6 +333,10 @@ impl Drop for OwnerTp2<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "owner_tp2/prime_tests.rs"]
+mod prime_tests;
 
 #[cfg(test)]
 mod tests {

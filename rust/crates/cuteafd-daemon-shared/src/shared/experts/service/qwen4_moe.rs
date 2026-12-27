@@ -932,7 +932,7 @@ mod tests {
         let programs = library.programs()?.with_manifest(&manifest_path)?;
 
         let device = Device { library: &library, id: 0 };
-        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, 64, 1, 205)?;
+        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, &[64], 1, 205, (1, 0))?;
         let extent = OwnerExtent {
             owner: ExecutionOwner::Prefill,
             capacity: 64,
