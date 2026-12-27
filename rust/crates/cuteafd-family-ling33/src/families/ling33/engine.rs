@@ -35,27 +35,7 @@ use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::SM1
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
 use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc, time::Instant};
 
-/// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
-#[derive(Debug, Clone, Copy)]
-pub struct ExpertCall {
-    /// The GPU it is on. Two GPUs both make every call, with the same rows and routes.
-    pub gpu: usize,
-    /// The arena of the step or unit, 0 for decode.
-    pub wave: usize,
-    pub layer: usize,
-    pub rows: usize,
-    pub input: Buffer,
-    /// The same rows in BF16, as they come out of the norm.
-    pub bf16: Buffer,
-    pub route_ids: Buffer,
-    pub route_weights: Buffer,
-    /// The router's rows, which nobody needs any more.
-    pub scratch: Buffer,
-    /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
-    pub shared: Buffer,
-    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
-    pub out: Buffer,
-}
+pub use crate::shared::experts::host::Fp8Call as ExpertCall;
 
 /// The parts of a step outside the launch list. All work is ordered on `stream`, that of the GPU.
 pub trait StepHost {
@@ -723,7 +703,7 @@ impl<'a> Engine<'a> {
     fn call(&self, gpu: &Gpu<'a>, frame: &Frame, layer: usize) -> Result<ExpertCall> {
         let n = gpu.rank.gpu;
         let buffer = |buf| self.buffer(n, frame.wave, buf);
-        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?, bf16: buffer(Buf::Input)?,
+        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?, bf16: Some(buffer(Buf::Input)?),
             route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?, scratch: buffer(Buf::RouterLogits)?,
             shared: buffer(Buf::Shared)?, out: buffer(if self.gpus.len() == 2 { Buf::Half } else { Buf::Delta })? })
     }
