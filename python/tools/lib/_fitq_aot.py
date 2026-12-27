@@ -1,5 +1,8 @@
 """Native FITQ marker order and row-scale ABI shared by the offline exporters."""
 
+# Additional dense target codes beyond fq6 and plain8. Routed experts have their own code sets.
+QWEN4_MOE_EXTRA_DENSE_CODES = ("fq4p5", "fq5", "fq5p5")
+
 # The mixed compiler uses None for the non-Q t4 tier. Keep marker identity
 # through planning. A half-step marker is not a packed (version, K) tuple.
 FITQ_Q_CODES = {

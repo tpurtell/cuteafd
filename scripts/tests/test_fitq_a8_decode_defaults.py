@@ -364,7 +364,8 @@ def _dense_live(dense, families, header, monkeypatch, live):
 def _release_codes(dense, families):
     """The codes that a release of these families has besides fq6 and plain8."""
     release = _load_module("fitq_dense_codes_release_scope", RELEASE_SCOPE)
-    return release.FITQ_DENSE_CODES if set(families) & set(dense.FITQ_EXTRA_FAMILIES) else ()
+    return tuple(code for code in release.FITQ_DENSE_CODES
+                 if any(code in dense.fitq_extra_codes(family) for family in families))
 
 
 def _build_of(dense, families, monkeypatch, codes=None):
@@ -647,10 +648,16 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
     release = _load_module("fitq_a8_decode_release_codes", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_codes_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     if name not in dense.FITQ_EXTRA_FAMILIES:  # Has none of these codes today; the same rule would hold.
-        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "glm54", "ling33")
+        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "glm54", "ling33", "qwen4moe")
         monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
     needs = {name: {**release.fitq_dense_int8_decode(ROOT)[name], "codes": []}}  # None of them is one a release has to have.
+    if name == "qwen4moe":
+        with pytest.raises(ValueError, match="have no program in the dense families qwen4moe"):
+            _build_of(dense, (name,), monkeypatch, codes)
+        codes = tuple(code for code in codes if code in ("fq4p5", "fq5", "fq5p5"))
+        if not codes:
+            return
     header, programs = _build_of(dense, (name,), monkeypatch, codes)
     rows, stacks = header["row_policies"], header["a8_decode_stacks"]
     int8 = [row for row in rows if "a8_decode_program" in row]
@@ -710,7 +717,7 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     assert program[2][program[2].index("--fitq-dense-codes") + 1] == ",".join(codes)
 
     key, switches = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", release.FITQ_DENSE_CODE_SWITCHES
-    assert {switch.removesuffix("_AOT").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
+    assert {switch.removesuffix("_AOT").replace("_", "").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
     matrix = ROOT / release.DEFAULT_MATRIX
     derived = lambda scope, **environ: release.derive(ROOT, matrix, scope, {"HF_HUB_OFFLINE": "1", **environ})[0]
     assert derived("all")[key] == ";".join(codes)
@@ -719,12 +726,14 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     assert derived(other)[key] == ""
     for switch in switches:
         name = f"CUTEAFD_RELEASE_{switch}"
-        assert derived(other, **{name: "ON"})[key] == ";".join(codes)
+        selected = derived(other, **{name: "ON"})[key]
+        assert selected == ("fq4p5;fq5;fq5p5" if switch == "QWEN4_MOE_AOT" else ";".join(codes))
+        assert derived(other, **{name: "ON", "CUTEAFD_RELEASE_QWEN4_MOE_AOT": "ON"})[key] == selected
         assert derived("explicit", **{name: "ON"})[key] == ""
         assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"
 
 
-@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33"])
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe"])
 def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, name):
     release = _load_module("fitq_dense_codes_image", RELEASE_SCOPE)
     dense = _load_module("fitq_dense_codes_image_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
@@ -732,7 +741,7 @@ def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, na
     needs = {name: release.fitq_dense_int8_decode(ROOT)[name]}
     checks = (lambda *build: release.check_default_fitq_dense_a8_decode(family, needs, *build),
               lambda *build: release.check_fitq_dense_int8_decode(needs, *build))
-    codes = release.FITQ_DENSE_CODES
+    codes = dense.fitq_extra_codes(name)
     for check in checks:
         check(*_build_of(dense, (name,), monkeypatch))
         for gone in codes:

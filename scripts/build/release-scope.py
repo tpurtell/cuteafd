@@ -26,7 +26,7 @@ LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOM
 # programs of, and the families that have them. FITQ picks the code of each core matrix, so a package can hold any.
 FITQ_DENSE_CODES = ('fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75', 'fq2', 'fq2p5', 'fq3', 'fq3p5',
                     'fq4', 'fq4p5', 'fq5', 'fq5p5')
-FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT')
+FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT', 'QWEN4_MOE_AOT')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
 PREVIOUS_RELEASE_FLOOR = {
     'EXPERT_FAMILIES': {'dsv4p:exl3-k23', 'glm:exl3-k45', 'glmf:exl3-k34', 'qwen4:exl3-k45',
@@ -162,17 +162,13 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def _scoped_hf_environ(environ):
-    if environ is None or environ is os.environ:
-        yield
-        return
-    overrides = {
-        key: str(val) for key, val in environ.items()
-        if key.startswith('HF_') or key == 'CUTEAFD_NAMESPACE_ROOT'
-    }
-    if not overrides:
-        yield
-        return
+def _release_card_environ(environ):
+    # A mounted checkpoint goes through the WIP reader before we know the release's family union.
+    # Use the release catalog for that check. The reader still checks the checkpoint's own family.
+    overrides = {'CUTEAFD_WIP_FITQ_DENSE_CODES': ';'.join(FITQ_DENSE_CODES)}
+    if environ is not None and environ is not os.environ:
+        overrides.update({key: str(val) for key, val in environ.items()
+                          if key.startswith('HF_') or key == 'CUTEAFD_NAMESPACE_ROOT'})
     saved = {key: os.environ.get(key) for key in overrides}
     try:
         os.environ.update(overrides)
@@ -238,7 +234,7 @@ def entry_scopes(repo, entry, environ=None):
     # Resource reservations do not override smoke's config/set topology.
     if entry.get('family'):
         values['FAMILY'] = entry['family']
-    with _scoped_hf_environ(environ):
+    with _release_card_environ(environ):
         package = QWEN4_MOE_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', 'qwen4_moe') == 'qwen4_moe', 'conflicting pinned Qwen4 family')
@@ -411,8 +407,15 @@ def derive(repo, matrix, scope='all', environ=None):
                 value = value.replace(',', ';')
             result[key] = ';'.join(sorted(tokens(result[key]) | tokens(value)))
     # An explicit scope names its own codes. CMake refuses codes in a build without one of the families.
-    if scope != 'explicit' and any(result[PREFIX + switch] == 'ON' for switch in FITQ_DENSE_CODE_SWITCHES):
-        result[PREFIX + 'FITQ_DENSE_CODES'] = ';'.join(FITQ_DENSE_CODES)
+    active = {switch for switch in FITQ_DENSE_CODE_SWITCHES if result[PREFIX + switch] == 'ON'}
+    if scope != 'explicit' and active:
+        codes = FITQ_DENSE_CODES
+        if active == {'QWEN4_MOE_AOT'}:
+            codes = scopes_module(repo)._load_fitq_aot_registry().QWEN4_MOE_EXTRA_DENSE_CODES
+        unowned = sorted(tokens(result[PREFIX + 'FITQ_DENSE_CODES']) - set(codes))
+        if unowned:
+            raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the selected release families")
+        result[PREFIX + 'FITQ_DENSE_CODES'] = ';'.join(codes)
     if scope == 'all':
         # Card scopes are intentionally narrow. A complete release must instead
         # expose every alias backed by its enabled families' width-class objects.
@@ -505,9 +508,9 @@ def fitq_dense_int8_decode(repo):
             return None
         exporter._probed = lambda name: True
         needs = exporter.fitq_a8_decode_needs()
-        codes = [list(exporter.FITQ_EXTRA_CODES[code][::-1]) for code in FITQ_DENSE_CODES]
         for family, need in needs.items():
-            need['codes'] = codes if family in exporter.FITQ_EXTRA_FAMILIES else []
+            need['codes'] = [list(exporter.FITQ_EXTRA_CODES[code][::-1]) for code in FITQ_DENSE_CODES
+                             if code in exporter.fitq_extra_codes(family)]
         return needs
     finally:
         sys.path[:] = search_path

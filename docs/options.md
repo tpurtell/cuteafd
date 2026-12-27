@@ -2296,7 +2296,10 @@ all codes below for it, and its inventory check refuses an image without one of 
 `fq5p5`. `fq0p5` through `fq1p75` are CPU-tested and offline-AOT-verified in CuteAFD so far (not yet GPU-qualified in
 the engine; SparkInfer verified their SM120/SM121 kernels independently). `fq0p5` through `fq3p5` remain unsupported by
 the host BF16 head decoder.
-Other names are refused, and so is a build without one of those families. On GLM 5.3 Flash
+Qwen4 MoE also uses the dense-code option for `fq4p5`, `fq5` and `fq5p5` on the target model. A release includes
+these three widths. For a WIP slot set `CUTEAFD_WIP_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"` to build all three.
+The bundled FITQ drafter still requires an `fq6` core.
+Each requested code must be supported by at least one selected family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter. Only developer builds can
 activate that drafter.
 

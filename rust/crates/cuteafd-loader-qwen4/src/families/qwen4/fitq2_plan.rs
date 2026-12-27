@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     families::qwen4::{
-        core::{expected as keep_list_expected, COMPACT_CORE_WIDTHS},
+        core::expected as keep_list_expected,
         core_admission::stem_layer,
         decode_capacity,
         draft_prefix::ParsedDrafter,
@@ -1505,7 +1505,7 @@ impl Qwen4Fitq2StagingPlan {
         let owners = topology.layer_owners(split_cut)?;
         let expected_dense = keep_list_expected(&catalog.geometry);
         let all_dense =
-            plan_dense_staging(view, &expected_dense, COMPACT_CORE_WIDTHS, 0, 1, |_| Some(CoreSplit::Whole))?;
+            plan_dense_staging(view, &expected_dense, super::FITQ2_DENSE_WIDTHS, 0, 1, |_| Some(CoreSplit::Whole))?;
         ensure!(
             all_dense.len() == catalog.core_projections.len(),
             "FITQ 2.0 dense staging projection count ({}) differs from catalog ({})",
