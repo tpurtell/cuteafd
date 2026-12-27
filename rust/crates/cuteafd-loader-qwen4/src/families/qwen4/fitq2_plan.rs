@@ -2395,7 +2395,7 @@ fn has_tower(view: &CheckpointView, hidden: usize) -> Result<bool> {
 
 /// The cards the tower may take, the preferred one first, and the text-only placement where the launch may do without it.
 /// An error names why a requested tower cannot run.
-fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, rtx_bytes: &[u64])
+pub fn tower_homes(view: &CheckpointView, hidden: usize, mode: MediaMode, rtx_bytes: &[u64])
     -> Result<(Vec<EncoderPlacement>, Option<EncoderPlacement>)> {
     let off = |reason: String| (Vec::new(), Some(EncoderPlacement {
         kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: Vec::new(), reason, shortfall: 0,
@@ -2430,7 +2430,7 @@ type SolvedMemory = (MemoryLayout, bool, Vec<Hint>);
 
 /// Solve the launch with the tower on each card it may take and keep the one that fits with the largest pool, then with
 /// the most free memory. Without one, `auto` serves text only and an explicit request is refused.
-fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>, mode: MediaMode,
+pub fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>, mode: MediaMode,
     solve: impl Fn(&EncoderPlacement) -> Result<SolvedMemory>) -> Result<(EncoderPlacement, SolvedMemory)> {
     let mut best: Option<(Option<(u64, i64)>, EncoderPlacement, SolvedMemory)> = None;
     for home in homes {
@@ -9679,6 +9679,16 @@ mod tests {
                 && hints(&explicit).contains(&format!("VISION=rtx:0: {reason}")), "{}", hints(&explicit));
             assert!(plan(&input, MediaMode::Off, &[card], None)?.fits);
         }
+
+        // Catalog geometry gates both starts before tower selection, even with all 333 tensors.
+        let (dir, _) = package(333)?;
+        let config = dir.path().join("config.json");
+        let mut json: serde_json::Value = cuteafd_loader_io::read_json_file(&config)?;
+        json.as_object_mut().unwrap().remove("vision_config");
+        std::fs::write(&config, serde_json::to_vec(&json)?)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let err = Qwen4Fitq2Catalog::open(&view).err().context("missing vision geometry")?;
+        assert!(format!("{err:#}").contains("bundled vision tower geometry"), "{err:#}");
 
         // The start also needs the image processor of a whole tower.
         let (dir, input) = package(333)?;
