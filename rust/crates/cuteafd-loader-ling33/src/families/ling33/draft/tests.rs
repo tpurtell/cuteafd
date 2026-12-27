@@ -41,9 +41,11 @@ impl Case {
             else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
         let drafter = drafter_snapshot(dir.path());
         let case = Self { dir, programs, drafter };
-        // A build lists the drafter's programs for every ring format.
+        // A build lists the drafter's programs for every ring format, each once: nine of them are the same for all.
         case.edit_programs(|list| for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
-            list.extend(cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096).unwrap());
+            for entry in cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096).unwrap() {
+                if !list.iter().any(|listed| listed["name"] == entry["name"]) { list.push(entry); }
+            }
         });
         case
     }
