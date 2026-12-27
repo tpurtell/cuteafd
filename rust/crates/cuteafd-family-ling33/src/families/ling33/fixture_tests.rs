@@ -5,6 +5,7 @@
 //! loader), a memory plan without owners, and [`dense_card`] for the loader's `DenseCore::resolve`, whose catalog refuses
 //! a model of this size.
 use super::*;
+use anyhow::bail;
 use crate::families::ling33::{
     engine::{Part, Plan},
     host::Taps,
@@ -162,6 +163,7 @@ pub(in crate::families::ling33) struct Rig<'a, M = RequestProcessor> {
     library: &'a NativeLibrary,
     /// The registered programs, by the number a recorded launch has.
     registered: Vec<String>,
+    pub programs: &'a Programs<'a>,
     pub backend: Backend<'a, M, Keep>,
     /// The record pages, which the prefix cache hands out in a server.
     pub pages: RefPagePool,
@@ -184,10 +186,30 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
 /// As [`on_cards`], with `media` on the side of the requests' images and positions.
 pub(in crate::families::ling33) fn on_cards_with<M: Media>(setup: Setup, media: impl FnOnce(&Ling33Config) -> M,
     run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
-    with_precision(setup, DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, media, run)
+    with_precision(setup, DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, Extra::default(), media, run)
 }
 
-fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, media: impl FnOnce(&Ling33Config) -> M,
+/// What a fixture with a drafter has besides the engine's own.
+pub(in crate::families::ling33) struct Extra {
+    /// The longest request.
+    pub context: usize,
+    /// The drafter's programs, as the export lists them.
+    pub programs: Vec<Value>,
+    /// Bytes of each card.
+    pub memory: usize,
+}
+
+impl Default for Extra {
+    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30 } }
+}
+
+/// As [`on_cards`], with what `extra` adds for a drafter. The caller loads and attaches it.
+pub(in crate::families::ling33) fn on_cards_drafting(setup: Setup, extra: Extra, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    with_precision(setup, DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, extra,
+        |cfg| RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
+}
+
+fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extra, media: impl FnOnce(&Ling33Config) -> M,
     run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
     let Setup { gpus, waves, plan: alter, marks, sparks, kv } = setup;
     // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
@@ -196,7 +218,7 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, media: impl
     let package = if gpus == 1 && !precision.decode.dense() { package_of(small, BPW4, |name| !name.contains(".experts.")) }
         else { package_of(small, BPW2, |_| false) };
     let cfg = package.cfg.clone();
-    let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS })
+    let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: extra.context, sequences: SLOTS })
         .collect::<Vec<_>>();
     let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, kv, KdaState::F32, SLOTS, marks, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
@@ -209,10 +231,11 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, media: impl
             if !entries.iter().any(|known| known["name"] == entry["name"]) { entries.push(entry); }
         }
     }
+    entries.extend(extra.programs);
     let entries = entries.clone();
     let fixture = Fixture::build_with_live_rows()?;
     let library = fixture.load()?;
-    for gpu in 0..gpus { fixture.configure_memory(&library, gpu as i32, 8 << 30)?; }
+    for gpu in 0..gpus { fixture.configure_memory(&library, gpu as i32, extra.memory)?; }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
     // The mode in which the stand-in takes the helpers of a step, the token embedding and the exchange of two GPUs among them.
@@ -235,10 +258,10 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, media: impl
             cache: CacheLayout::new(&cfg, gpus, gpu, kv, PAGES, SLOTS)?, states });
     }
     let plan = Plan { precision, programs: &step_programs,
-        kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: CONTEXT };
+        kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: extra.context };
     let engine = Engine::new(&programs, cfg, parts, plan, &[])?;
     let media = media(&engine.cfg);
-    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves, marks, sparks, media)?;
+    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves, marks, sparks, extra.context, media)?;
     rig.mounted = planned.iter().map(|planned| mounted(&planned.card(&package))).collect::<Result<_>>()?;
     // The rig goes before what it borrows.
     let done = run(rig);
@@ -248,15 +271,15 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, media: impl
 impl<'a, M: Media> Rig<'a, M> {
     #[allow(clippy::too_many_arguments)]
     fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
-        waves: usize, marks: usize, sparks: &[usize], media: M) -> Result<Self> {
+        waves: usize, marks: usize, sparks: &[usize], context: usize, media: M) -> Result<Self> {
         let host = Host::on_fixture(programs, &engine, dense, DECODE, sparks)?;
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
-        let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
+        let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
             marks, host_bytes: 0 };
         let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
-        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
+        Ok(Self { fixture, library, registered, programs, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
 
     /// The same launch with `bytes` of main memory for snapshots in its plan.
@@ -368,7 +391,7 @@ impl<'a, M: Media> Rig<'a, M> {
     /// A family that keeps snapshots over this engine and its cache, as a plan with `marks` marks on the cards and
     /// `host_bytes` of main memory opens them.
     pub fn snapshots(&self, args: &PrefixArgs, marks: usize, host_bytes: u64) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
-        Keep.open(&self.backend.engine, self.backend.table.clone(), &Sizes { marks, host_bytes, ..self.backend.sizes }, args, SLOTS)
+        Keep.open(&self.backend.engine, self.backend.drafter.clone(), self.backend.table.clone(), &Sizes { marks, host_bytes, ..self.backend.sizes }, args, SLOTS)
     }
 
     /// As [`Self::prefill`], in units of a prefix cache.
@@ -438,7 +461,7 @@ fn kda_pairs_only_the_matching_q_and_k_in_live_int8_decode() -> Result<()> {
     for gpus in [1, 2] {
         let setup = Setup { gpus, waves: 1, plan: |_, planned| planned, marks: 0, sparks: &[], kv: MlaKvLayout::Fp8 };
         let media = |cfg: &Ling33Config| RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden };
-        with_precision(setup, DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 }, media, |mut rig| {
+        with_precision(setup, DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 }, Extra::default(), media, |mut rig| {
             let mut request = rig.request(0, 256)?;
             let width = rig.cfg().kda_width() / gpus;
             let single = format!("trellis_ling33_k512_n{width}_s1_");

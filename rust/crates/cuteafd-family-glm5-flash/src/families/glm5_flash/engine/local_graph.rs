@@ -34,7 +34,7 @@ impl<'a> GlmfEngine<'a> {
     /// (fully resident, zero host sync, zero external exchange).
     fn local_moe_capturable(&self, index: usize) -> bool {
         match self.routed_experts(index) {
-            Some(Experts::Skip) => true,
+            Some(Experts::Skip) | Some(Experts::LocalNative(_)) => true,
             Some(Experts::Local(local)) => local.window.is_none(),
             Some(Experts::LocalExl3(_)) | Some(Experts::Spark { .. }) | None => false,
         }

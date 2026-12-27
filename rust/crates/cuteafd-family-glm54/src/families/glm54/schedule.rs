@@ -163,7 +163,8 @@ impl Turns {
 pub enum Join {
     /// Those of an encoded matrix, which are transformed after they are added.
     Matrix { layer: usize, matrix: Matrix },
-    Sum,
+    /// With Spark experts, GPU 0 adds the reply and GPU 1 contributes `Shared` directly.
+    Experts { physical: usize },
 }
 
 impl Buf {
@@ -244,7 +245,7 @@ pub enum Op {
     /// Starts the routed experts on `Wire`: a request to the Sparks, or nothing on an RTX. The experts are those of
     /// `physical`, which a looped layer calls once per cycle; `logical` tells the calls apart.
     SendExperts { logical: usize, physical: usize },
-    /// `Delta` = routed experts + `Shared`. On two GPUs `Half`, of which each has a part.
+    /// `Delta` = routed experts + `Shared`. On two GPUs each contributes a part at the next join.
     LandExperts { logical: usize, physical: usize },
     /// Token rows into `Hidden`, image rows included.
     Embed,
@@ -263,7 +264,7 @@ pub enum Op {
     ProjectHalf { layer: usize, matrix: Matrix, input: Buf, output: Buf },
     Push { swap: Swap, slot: usize },
     Wait { swap: Swap, slot: usize },
-    /// `output` = `Half` of GPU 0 + `Half` of GPU 1.
+    /// Combine the two GPUs' parts into `output`.
     Join { join: Join, output: Buf },
     /// The pages of the unit's sequence into the staging buffer. The second cycle reads the records that the first has
     /// written, so with those of the unit itself, and its own window.
@@ -586,7 +587,7 @@ impl Schedule {
                 b.mlp(physical, Kernel::SwigluShared, Buf::Shared);
                 shared.end = b.ops.len();
                 b.ops.push(Op::LandExperts { logical, physical });
-                if phase.is_some() { b.ops.push(Op::Join { join: Join::Sum, output: Buf::Delta }); }
+                if phase.is_some() { b.ops.push(Op::Join { join: Join::Experts { physical }, output: Buf::Delta }); }
                 land = shared.end..b.ops.len();
             }
             layers.push(Layer { logical, physical, routed, front, shared, land });

@@ -61,6 +61,9 @@ pub struct MimoCapacityProfiles {
     pub post_target_kv: Vec<DeviceCosts>,
     /// Persistent admission, including the selected logical KV pool.
     pub steady: CapacityProfile,
+    /// Independent page-table slopes (bytes per page) included in each rank's
+    /// steady pool unit, in workspace allocation order.
+    pub(crate) table_units: Vec<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +224,7 @@ pub fn mimo_capacity_profiles(
         .try_fold(0u64, |n, rank| n.checked_add(rank.retained_mark_bytes))
         .ok_or(CacheGeometryError::Overflow("MiMo aggregate exact mark"))?;
     let mut devices = Vec::with_capacity(options.ranks.len());
+    let mut table_units = vec![Vec::new(); options.ranks.len()];
     let mut loading = Vec::with_capacity(options.ranks.len());
     let mut post_target_kv = Vec::with_capacity(options.ranks.len());
     for (rank, runtime) in options.ranks.iter().enumerate() {
@@ -364,11 +368,9 @@ pub fn mimo_capacity_profiles(
             // size, overcounting by at most the zero-page minimum (256 bytes
             // for decode, waves * 256 bytes for prefill).
             let table_rows = if workspace.decode { workspace.rows } else { workspace.waves };
-            unit_bytes = add(
-                "MiMo workspace pool tables",
-                unit_bytes,
-                product("MiMo workspace page indices", &[table_rows, 4])?,
-            )?;
+            let unit = product("MiMo workspace page indices", &[table_rows, 4])?;
+            table_units[rank].push(unit);
+            unit_bytes = add("MiMo workspace pool tables", unit_bytes, unit)?;
         }
         costs.extend(kv_shadow.reservation());
         costs.extend(runtime.additional.iter().cloned());
@@ -396,6 +398,7 @@ pub fn mimo_capacity_profiles(
         arenas.extend(runtime.weight_arenas.iter().cloned());
     }
     Ok(MimoCapacityProfiles {
+        table_units,
         weight_arenas,
         resident_weights,
         loading,

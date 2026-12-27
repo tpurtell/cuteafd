@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit, gather, plan_transfer, Cards, FactsRequest, MeasuredCard, TooSmall},
+    admission::{admit, gather, plan_transfer, Cards, DraftFacts, FactsRequest, MeasuredCard, TooSmall},
     cache::KdaState,
     catalog::Catalog,
     launch::{self, Launch, LaunchRequest},
@@ -158,6 +158,7 @@ fn with_sparks(
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
+        draft: options.ling33_drafter_snapshot.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: options.ling33_draft_kv, sms: &sms, programs: &programs }),
     })?;
     fill(&launch, &inputs, report, options, onboard)
 }

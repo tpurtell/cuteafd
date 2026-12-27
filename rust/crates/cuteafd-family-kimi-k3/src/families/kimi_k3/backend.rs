@@ -53,6 +53,7 @@ impl<'e, 'a> Backend<'a> for KimiBackend<'e, 'a> {
     }
     fn message_starts(&self) -> &[&str] { &["<|open|>"] }
     fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::KIMI_USER) }
+    fn shared_start_by_default(&self) -> bool { true }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.engine.library() }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, Self::Meta>)> {

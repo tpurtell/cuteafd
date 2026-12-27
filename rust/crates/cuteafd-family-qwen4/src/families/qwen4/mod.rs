@@ -600,30 +600,7 @@ fn validate_moe_startup_args_for(
         );
     }
     if let Some(enc) = &encoder {
-        match enc.kind {
-            EncoderKind::Rtx { gpu } => {
-                ensure!(
-                    gpu < rtx,
-                    "Qwen4 MoE serving vision rank {gpu} outside {rtx}-RTX coordinator topology"
-                );
-            }
-            EncoderKind::Spark { .. } => {
-                ensure!(
-                    sparks > 0,
-                    "Qwen4 MoE Spark vision placement requires Spark expert peers (--peers)"
-                );
-                let ranks = enc.spark_ranks();
-                let unique: std::collections::BTreeSet<_> = ranks.iter().copied().collect();
-                ensure!(
-                    !ranks.is_empty() && unique.len() == ranks.len() && ranks.iter().all(|&rank| rank < sparks),
-                    "Qwen4 MoE Spark vision ranks {ranks:?} must be unique indices in 0..{sparks}"
-                );
-            }
-            EncoderKind::SparkIdle { .. } => {
-                anyhow::bail!("Qwen4 MoE serving vision does not support SparkIdle placement");
-            }
-            EncoderKind::Off => unreachable!(),
-        }
+        cuteafd_loader_qwen4::placement::families::qwen4::encoder::validate_tower_home(enc, rtx, sparks)?;
     }
     let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe)?;
     ensure!(
@@ -2394,49 +2371,11 @@ impl Opened {
         // nonzero ranks / replicas) reconcile through the exact shared `QwenEncoders`
         // owners and publish per-rank witnesses for two-interval reconciliation.
         let (mut spark_sessions, mut spark_witnesses) = if plan.shape.sparks > 0 {
-            use crate::shared::placement::preweight::{MediaOwner, PostMedia, SparkPreweight};
-            let preweight = SparkPreweight::probe(&peer_list, std::time::Duration::from_secs(30))?;
-            let media_owners: Vec<(usize, encoder::SparkPlannedVision, Box<dyn Fn(PostMedia) -> Result<u64>>)> =
-                if let Some(enc) = plan.encoder.as_ref().filter(|enc| !enc.spark_ranks().is_empty()) {
-                    let mut owners = Vec::new();
-                    for rank in enc.spark_ranks() {
-                        let planned = encoder::spark_planned_vision(enc, rank)?;
-                        let placement = enc.clone();
-                        owners.push((
-                            rank,
-                            planned,
-                            Box::new(move |sample: PostMedia| {
-                                Ok(encoder::reconcile_spark_post_media_preweight_free(
-                                    &placement,
-                                    rank,
-                                    sample.physical_bytes,
-                                    sample.pre_media_free,
-                                    sample.post_media_free,
-                                    sample.media_reserved_bytes,
-                                )?
-                                .reconciled_pre_media_free)
-                            }) as Box<dyn Fn(PostMedia) -> Result<u64>>,
-                        ));
-                    }
-                    owners
-                } else {
-                    Vec::new()
-                };
-            let media_refs: Vec<MediaOwner<'_>> = media_owners
-                .iter()
-                .map(|(rank, planned, reconcile)| MediaOwner {
-                    rank: *rank,
-                    planned_vision_bytes: Some(planned.total_resident_bytes()),
-                    planned_native_ledger_bytes: Some(planned.native_ledger_bytes()),
-                    planned_blas_bytes: Some(planned.blas_bytes),
-                    reconcile: reconcile.as_ref(),
-                })
-                .collect();
-            let (spark_budgets, witnesses) = preweight.budgets_with_witness(
-                plan.shape.sparks,
-                &media_refs,
-                policy.spark_cap,
-                cuteafd_loader_placement::placement::reserve::spark(),
+            let preweight = crate::shared::placement::preweight::SparkPreweight::probe(
+                &peer_list, std::time::Duration::from_secs(30),
+            )?;
+            let (spark_budgets, witnesses) = media::spark_budgets(
+                &preweight, plan.shape.sparks, plan.encoder.as_ref(), policy.spark_cap,
             )?;
             budgets.extend(spark_budgets);
             (Some(preweight.sessions()), witnesses)
@@ -3132,7 +3071,6 @@ impl Opened {
             args.warm_prefix.is_none(),
             "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
         );
-        fitq2_startup::check_tower_home(args)?;
         ensure!(
             args.token_io.embed_placement == EmbedPlacement::Gpu,
             "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
@@ -3154,6 +3092,7 @@ impl Opened {
         let (catalog, topology) = fitq2_startup::validate_execution(
             args, &self.cfg, &fitq2.view, mount_mode, draft.is_some(),
         )?;
+        fitq2_startup::check_tower_home(args, &topology)?;
         let topology = topology.with_decode(&catalog, fitq2.topology.decode)?;
         if QUALIFY_TP2_PUSH {
             fitq2_weights::dense_push::validate_qualification(&topology, draft.is_some() || args.draft.is_some())?;
@@ -3421,11 +3360,8 @@ impl Opened {
                     &peer_list,
                     std::time::Duration::from_secs(30),
                 )?;
-                let (spark_budgets, witnesses) = preweight.budgets_with_witness(
-                    live_fitq2.topology.spark_ranks,
-                    &[],
-                    policy.spark_cap,
-                    cuteafd_loader_placement::placement::reserve::spark(),
+                let (spark_budgets, witnesses) = media::spark_budgets(
+                    &preweight, live_fitq2.topology.spark_ranks, args.serving_encoder.as_ref(), policy.spark_cap,
                 )?;
                 let live_samples: Vec<Fitq2LiveSparkSample> = spark_budgets
                     .iter()
@@ -3443,10 +3379,13 @@ impl Opened {
                         ),
                     })
                     .collect::<Result<Vec<_>>>()?;
+                // The joint solve needs pre-media free memory. Expert admission
+                // alone gets only the remainder after all resident media owners.
                 let avail: Vec<usize> = spark_budgets
                     .iter()
-                    .map(|b| {
-                        usize::try_from(b.available()?)
+                    .zip(&witnesses)
+                    .map(|(budget, witness)| {
+                        usize::try_from(media::expert_budget(budget, witness)?)
                             .context("Qwen4 MoE FITQ 2.0 Spark budget overflow")
                     })
                     .collect::<Result<Vec<_>>>()?;

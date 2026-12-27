@@ -24,7 +24,7 @@ pub use shared::packed_head::PackedHeadPlanes;
 pub use shared::device_ops::{Bf16Add, Bf16F32Add, DeviceRowCopy, F32Bf16Narrow, F32Add, V41PeerCopy};
 pub use families::deepseek_v41::v41_candidate_blocks::V41CandidateBlocks;
 pub use families::deepseek_v41::v41_index_topk::V41IndexTopK;
-pub use families::deepseek_v41::v41_sparse_attention::{V41SparseAttention, V41SparseBatch, V41SparseBatchRecipe, V41SparseSource, V41SparseWindow};
+pub use families::deepseek_v41::v41_sparse_attention::{V41GroupedPrefill, V41SparseAttention, V41SparseBatch, V41SparseBatchRecipe, V41SparseSource, V41SparseWindow};
 pub use families::deepseek_v41::v41_index_scores::V41IndexScores;
 pub use families::deepseek_v41::v41_kv::{V41Kv, V41KvStoreLayer, V41KvStoreLayers};
 pub use families::deepseek_v41::v41_live_rows::V41_LIVE_DECODE_SYMBOLS;

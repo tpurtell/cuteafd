@@ -1890,7 +1890,7 @@ impl Opened {
         let source = local.as_ref().map(|local| LocalPhysicalSource::read(&self.cfg, &self.catalog, local,
             &physical)).transpose()?;
         let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-        let draft_mark_bytes = ml4_draft.as_ref().map(|layout| glm::draft_window_mark_bytes(layout.lead())).transpose()?.unwrap_or(0);
+        let draft_mark_bytes = ml4_draft.as_ref().map(|layout| layout.lead().prefix_mark_bytes()).transpose()?.unwrap_or(0);
         // A mark carries the drafter's windows and, on BMS pages, the open page's staging (#419).
         let bms_marks = glm::bms_mark_segment(&self.cfg, layers);
         let mark_bytes = draft_mark_bytes + bms_marks.map_or(0, |segment| segment.bytes());

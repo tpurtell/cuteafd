@@ -1622,18 +1622,19 @@ fn v41_default_decode_lanes_follows_rtx_count() {
     assert_eq!(plan(2, Some(2), 1).decode_lanes, 1);
 }
 
-/// V4.1 `DECODE_ROWS`: `auto` resolves 64; 128 and 256 grow decode-lane and Spark
-/// decode-execution charges and shrink the admitted KV pool accordingly; values
-/// past `CONCURRENCY * (max_draft + 1)` or past 256 are refused before layout.
+/// Wider V4.1 decode rows increase lane and Spark execution charges. With
+/// placement held fixed, the KV pool cannot grow. Demand and 256-row caps
+/// apply before layout.
 #[test]
 fn v41_decode_rows_admits_wider_lanes_and_refuses_over_cap() {
     let dir = strict_v41_snapshot(false);
     let input = crate::plan::open(dir.path()).unwrap();
-    let plan = |decode_rows: Option<u32>, lanes: Option<u8>, concurrency: u64, gpus: usize| {
+    let plan = |rows: u32, concurrency: u64, gpus: usize, onboard: Option<usize>| {
         let mut options = wave_plan_options(dir.path(), 6);
-        options.decode_lanes = lanes;
-        options.decode_rows = decode_rows;
+        options.decode_lanes = Some(1);
+        options.decode_rows = Some(rows);
         let layout = options.layout.as_mut().unwrap();
+        layout.onboard = onboard.map(cuteafd_loader_placement::placement::OnboardSetting::Layers);
         layout.rtx_bytes = vec![96 << 30; gpus];
         layout.concurrency = concurrency;
         layout.context_tokens = 262_144;
@@ -1655,9 +1656,9 @@ fn v41_decode_rows_admits_wider_lanes_and_refuses_over_cap() {
             .map(|i| i.bytes).sum()
     };
     for gpus in [1, 2] {
-        let r64 = plan(Some(64), Some(1), 16, gpus).unwrap();
-        let r128 = plan(Some(128), Some(1), 16, gpus).unwrap();
-        let r256 = plan(Some(256), Some(1), 32, gpus).unwrap();
+        let r64 = plan(64, 16, gpus, None).unwrap();
+        let r128 = plan(128, 16, gpus, None).unwrap();
+        let r256 = plan(256, 32, gpus, None).unwrap();
         assert!(r64.fits && r128.fits && r256.fits);
         assert_eq!((r64.decode_rows, r128.decode_rows, r256.decode_rows), (64, 128, 256));
         for report in [&r64, &r128, &r256] {
@@ -1672,11 +1673,22 @@ fn v41_decode_rows_admits_wider_lanes_and_refuses_over_cap() {
         assert!(lane0(&r128) > lane0(&r64), "gpus={gpus}: 128 rows must cost more decode-lane bytes");
         assert!(lane0(&r256) > lane0(&r128), "gpus={gpus}: 256 rows must cost more decode-lane bytes");
         assert!(spark_exec(&r128) > spark_exec(&r64), "gpus={gpus}: 128 rows must raise Spark decode execution from 64 to 256");
-        assert!(r128.memory_layout.as_ref().unwrap().pool_tokens <= r64.memory_layout.as_ref().unwrap().pool_tokens);
+
+        // After meeting the KV target, auto placement may fit an extra RTX
+        // expert layer at 64 rows, leaving less room for the pool to grow.
+        let layers = r128.onboard_layers.unwrap();
+        assert!(r64.onboard_layers.unwrap() >= layers);
+        let matched64 = plan(64, 16, gpus, Some(layers)).unwrap();
+        assert!(matched64.fits, "{}", render(&matched64));
+        assert_eq!(matched64.solver_placement.as_ref().unwrap().layers,
+            r128.solver_placement.as_ref().unwrap().layers);
+        let pool64 = matched64.memory_layout.as_ref().unwrap().pool_tokens;
+        let pool128 = r128.memory_layout.as_ref().unwrap().pool_tokens;
+        assert!(pool128 <= pool64, "gpus={gpus}, onboard={layers}: KV grew from {pool64} to {pool128}");
     }
     // Demand cap: C16 * (7 + 1) = 128, so 129 is refused at C16; 257 is refused above 256 at C64.
-    assert!(plan(Some(129), Some(1), 16, 2).is_err());
-    assert!(matches!(plan(Some(257), Some(1), 64, 2), Err(PlanError::UnsupportedDecodeRows { capacity: 256, .. })));
+    assert!(plan(129, 16, 2, None).is_err());
+    assert!(matches!(plan(257, 64, 2, None), Err(PlanError::UnsupportedDecodeRows { capacity: 256, .. })));
 }
 
 fn shared_wave_snapshots() -> Vec<(&'static str, tempfile::TempDir)> {
@@ -5219,11 +5231,7 @@ fn glmf_tp2_dflash_preserves_selected_prefill_options() {
         "dflash_config":{"target_layer_ids":[0,8,16,24,32], "conv_group_size":16,
             "conv_kernel_size":2, "mask_token_id":0, "selector_rank":256,
             "selector_top_k":16, "block_size":8}});
-    std::fs::write(draft.path().join("config.json"), config.to_string()).unwrap();
-    let geometry = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(draft.path()).unwrap();
-    let tensors = geometry.tensor_shapes().into_iter().map(|(name, shape)| t(name, "BF16", &shape))
-        .collect::<Vec<_>>();
-    write_safetensors(&draft.path().join("model.safetensors"), &tensors);
+    cuteafd_loader_glm5_flash::plan::testing::write_drafter(draft.path(), &config);
     for ranks in [0, 4] {
         let mut options = PlanOptions { attention_placement: Some(AttentionPlacement::Heads),
             layout: Some(layout::LayoutOptions {
@@ -5287,7 +5295,7 @@ fn glm5_flash_layout_uses_physical_candidate_scratch_without_double_counting_ove
         "dflash_config":{"target_layer_ids":[0,8,16,24,32], "conv_group_size":16,
             "conv_kernel_size":2, "mask_token_id":0, "selector_rank":256,
             "selector_top_k":16, "block_size":8}});
-    std::fs::write(draft.path().join("config.json"), config.to_string()).unwrap();
+    cuteafd_loader_glm5_flash::plan::testing::write_drafter(draft.path(), &config);
     for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
         let mut options = layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![32 << 30, 96 << 30], concurrency:8,

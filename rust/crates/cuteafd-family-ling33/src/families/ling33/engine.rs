@@ -35,25 +35,7 @@ use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::SM1
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
 use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc, time::Instant};
 
-/// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
-#[derive(Debug, Clone, Copy)]
-pub struct ExpertCall {
-    /// The GPU it is on. Two GPUs both make every call, with the same rows and routes.
-    pub gpu: usize,
-    /// The arena of the step or unit, 0 for decode.
-    pub wave: usize,
-    pub layer: usize,
-    pub rows: usize,
-    pub input: Buffer,
-    pub route_ids: Buffer,
-    pub route_weights: Buffer,
-    /// The router's rows, which nobody needs any more.
-    pub scratch: Buffer,
-    /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
-    pub shared: Buffer,
-    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
-    pub out: Buffer,
-}
+pub use crate::shared::experts::host::Fp8Call as ExpertCall;
 
 /// The parts of a step outside the launch list. All work is ordered on `stream`, that of the GPU.
 pub trait StepHost {
@@ -61,6 +43,8 @@ pub trait StepHost {
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()>;
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
+    /// Whether both ranks compute routed contributions for this physical layer.
+    fn on_card(&self, layer: usize) -> bool;
     /// `hidden` is the complete stream before layer `boundary`. After the last layer `normed` has its rows after the
     /// final norm as well, whose logits the head makes next.
     fn tap(&mut self, boundary: usize, hidden: Buffer, normed: Option<Buffer>, rows: usize, stream: *mut c_void) -> Result<()>;
@@ -375,7 +359,7 @@ impl<'a> Engine<'a> {
 
     /// Runs decode steps as graphs from now on, with `reserves` of the plan by GPU; the layers `on_cards` have their experts
     /// there. Unless that is turned off, every graph of every bucket is made now, so that no request waits for one. Rows that may
-    /// be rejected come with a drafter, which makes their graphs when it is attached (#1396).
+    /// be rejected come with a drafter, whose backend makes their graphs right after these ([`Self::warm_buckets`], #1396).
     pub fn record_graphs(&mut self, reserves: &[Resolved], on_cards: &BTreeSet<usize>) -> Result<()> {
         ensure!(!self.lead().rank.kv.is_bms(), "Ling-3.3 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.lead().rank.kv);
         ensure!(self.graphs.is_none() && reserves.len() == self.gpus.len(), "graphs for {} GPUs, or twice", reserves.len());
@@ -394,6 +378,19 @@ impl<'a> Engine<'a> {
                 other sections run as single launches, at the same results. GPU_GRAPH_RESERVE sets a larger reserve, DECODE_GRAPHS=off runs \
                 every step without graphs");
         }))
+    }
+
+    /// Logs what the graphs are and how many the reserve holds, by GPU: the count that a card's measured reserve is read
+    /// against. `spec`: the graphs of rows that may be rejected were asked for too.
+    pub fn log_graphs(&self, spec: bool) -> Result<()> {
+        let graphs = self.graphs.as_ref().context("Ling-3.3 records no graphs")?;
+        let (buckets, held) = (effective_zero_waste_row_buckets(self.layout.decode_rows).len(), graphs.held());
+        for gpu in &self.gpus {
+            let census = super::graphs::census(&graphs.sections, gpu.rank.gpu);
+            tracing::info!(gpu = gpu.rank.gpu, buckets, graphs = census.graphs, launches = census.launches, spec_graphs = census.spec_graphs,
+                spec_launches = census.spec_launches, spec, held = held[gpu.rank.gpu], "Ling-3.3's decode graphs of one bucket, and all that are held");
+        }
+        Ok(())
     }
 
     /// Makes the graphs of the bucket `rows`, without running anything. False: some were deferred.
@@ -597,6 +594,30 @@ impl<'a> Engine<'a> {
                 host.tap(boundary, buffer(Buf::Hidden)?, normed, rows, stream)
             }
             Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
+            Op::Join { join, output } => {
+                let halves = self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU")?;
+                let turn = gpu.turns.next();
+                // On a Spark layer GPU 1's part is already final in this wave's Shared.
+                // Its stream orders both the push and local add before the wave can be reused.
+                let own = match join {
+                    Join::Experts { layer } if n == 1 && !host.on_card(layer) => buffer(Buf::Shared)?,
+                    _ => buffer(Buf::Half)?,
+                };
+                let values = rows * self.cfg.hidden;
+                halves.push(n, turn, own.ptr, values * 2)?;
+                halves.wait(n, turn)?;
+                let received = halves.recv_buffer(n, turn)?;
+                let parts = if n == 0 { [own, received] } else { [received, own] };
+                match join {
+                    Join::Experts { .. } => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
+                    Join::Matrix { layer, matrix } => {
+                        let sum = named(&gpu.step, "reduction")?;
+                        let shape = matrix_shape(&self.cfg, layer, matrix, self.gpus.len());
+                        // SAFETY: the stream wait orders the peer rows, and both buffers live until drain.
+                        unsafe { gpu.projections.join(&gpu.weights, shape, layer, matrix, rows, parts, sum, buffer(output)?, stream) }
+                    }
+                }
+            }
             _ => self.local(gpu, frame, op),
         }
     }
@@ -611,7 +632,6 @@ impl<'a> Engine<'a> {
         let library = gpu.stream.device.library;
         let bound = if frame.route == Route::Prefill { &gpu.prefill } else { &gpu.decode };
         let buffer = |buf| self.buffer(n, frame.wave, buf);
-        let halves = || self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU");
         let shape_of = |layer, matrix| matrix_shape(&self.cfg, layer, matrix, gpus);
         let sum = || if gpus == 2 { named(&gpu.step, "reduction").map(Some) } else { Ok(None) };
         let hidden = count * self.cfg.hidden * 2;
@@ -658,26 +678,9 @@ impl<'a> Engine<'a> {
             }
             // The rows of a decode step are sealed once they are accepted ([`Self::seal_committed`]).
             Op::Seal { n: layer, after } => frame.seals.as_ref().map_or(Ok(()), |seals| gpu.bms()?.seal(0, gpu.cache.local(layer)?, seals, after)),
-            Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
+            Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Join { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
             Op::Share => self.send_rows(n, 0, frame.wave, Buf::Hidden, hidden),
             Op::Hand { owner } => self.send_rows(n, owner, frame.wave, Buf::Delta, hidden),
-            Op::Join { join, output } => {
-                let halves = halves()?;
-                let turn = gpu.turns.next();
-                let (own, values) = (buffer(Buf::Half)?, count * self.cfg.hidden);
-                halves.push(n, turn, own.ptr, values * 2)?;
-                halves.wait(n, turn)?;
-                let received = halves.recv_buffer(n, turn)?;
-                let parts = if n == 0 { [own, received] } else { [received, own] };
-                match join {
-                    Join::Sum => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
-                    Join::Matrix { layer, matrix } => {
-                        let sum = sum()?.context("a half on one GPU")?;
-                        // SAFETY: as above; the wait has ordered the other GPU's rows.
-                        unsafe { gpu.projections.join(&gpu.weights, shape_of(layer, matrix), layer, matrix, count, parts, sum, buffer(output)?, stream) }
-                    }
-                }
-            }
         }
     }
 

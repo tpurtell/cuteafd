@@ -2165,20 +2165,18 @@ mod tests {
     fn peer_exchange_fixed_charges_exclude_solver_owned_hop_planes() -> Result<()> {
         for rows in [1, 64, 4096] {
             for diagnostics in [false, true] {
-                let demands = exchange_demands(rows, diagnostics)?;
+                let demands = exchange_demands(&Default::default(), rows, diagnostics)?;
                 let progress = if diagnostics {
                     (2 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256)
                 } else { 0 };
-                for (rank, demand) in demands.iter().enumerate() {
-                    assert_eq!(demand.gpu as usize, rank);
-                    assert_eq!(demand.basis, Basis::Exact);
-                    assert_eq!(demand.bytes as usize, (rows * HIDDEN * 2).max(256)
-                        + 256 + 256 + progress);
+                for rank in 0..2 {
+                    let bytes = demands.iter().filter(|d| d.gpu == rank).map(|d| d.bytes as usize).sum::<usize>();
+                    assert_eq!(bytes, (rows * HIDDEN * 2).max(256) + 256 + 256 + progress);
                 }
             }
         }
-        assert!(exchange_demands(0, false).is_err());
-        assert!(exchange_demands(4097, false).is_err());
+        assert!(exchange_demands(&Default::default(), 0, false).is_err());
+        assert!(exchange_demands(&Default::default(), 4097, false).is_err());
         Ok(())
     }
 

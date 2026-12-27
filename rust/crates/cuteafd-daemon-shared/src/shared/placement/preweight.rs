@@ -431,7 +431,7 @@ impl SparkPreweight {
     /// coordinator-installed [`SidecarPreweightOwner`]s (for ranks `< ranks`) with the family's
     /// vision/audio `media` owners and returning session-bound [`PreweightRankWitness`] records.
     ///
-    /// Callers with zero vision/audio encoders (such as `Qwen4 FITQ 2`, which passes `media: &[]`)
+    /// Callers with zero vision/audio encoders (`media: &[]`)
     /// reconcile sidecar-bearing expert ranks cleanly without hitting unexpected-post-media errors.
     /// When `ranks == 0` on [`Self::empty_for_zero_expert_ranks`], returns `(vec![], vec![])`.
     pub fn budgets_with_witness(

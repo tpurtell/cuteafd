@@ -13,7 +13,7 @@ pub use host::{pool_units, HostPrefix, PinnedTables, V4Host};
 
 use crate::families::deepseek_v4::DeepseekV4Config;
 use cuteafd_loader_placement::placement::*;
-use crate::{serving_capacity::deepseek_v4_cache_geometry, serving_capacity::deepseek_v4_expert_cost, serving_capacity::deepseek_v4_expert_exchange_bytes, serving_capacity::deepseek_v4_layer_unit_bytes, serving_capacity::deepseek_v4_peer_exchange_bytes, serving_capacity::V4ExpertCost, serving_capacity::V4WorkspaceRank};
+use crate::{serving_capacity::deepseek_v4_cache_geometry, serving_capacity::deepseek_v4_expert_cost, serving_capacity::deepseek_v4_layer_unit_bytes, serving_capacity::V4ExpertCost, serving_capacity::V4WorkspaceRank};
 use cuteafd_core::memory_layout::{Basis, Category};
 
 /// Step workspace allowance per role at 4096 prefill rows, used only when no
@@ -241,8 +241,6 @@ pub fn fixed_demands(inputs: &V4Inputs) -> Result<(Vec<Demand>, Vec<u64>), Place
     let gpus = inputs.gpus.len();
     let geometry = deepseek_v4_cache_geometry(&inputs.cfg, gpus, inputs.prefill_rows, inputs.cache_stages)
         .map_err(|_| PlacementError::Inventory("V4 cache geometry"))?;
-    let hidden = inputs.cfg.dim as u64;
-    let topk = inputs.cfg.n_activated_experts as u64;
     let mut demands = Vec::new();
     let mut reserves = Vec::new();
     for (rank, cache) in geometry.ranks.iter().enumerate() {
@@ -250,10 +248,6 @@ pub fn fixed_demands(inputs: &V4Inputs) -> Result<(Vec<Demand>, Vec<u64>), Place
         let role = if gpus == 1 { 0 } else if rank == 0 { 1 } else { 2 };
         let mul = |a: u64, b: u64, what| a.checked_mul(b).ok_or(PlacementError::Overflow(what));
         let intake = requests_bytes("V4 Spark intake", &intake_requests(inputs, rank)?)?;
-        let exchange = if gpus == 2 {
-            deepseek_v4_expert_exchange_bytes(hidden, topk, inputs.prefill_rows, inputs.decode_rows, rank, inputs.prefill_waves)
-                .map_err(|_| PlacementError::Overflow("V4 expert exchange"))?
-        } else { 0 };
         let workspace = inputs.workspace.as_ref().and_then(|w| w.get(rank)).map(|w| w.fixed_device_bytes)
             .unwrap_or(WORKSPACE_BYTES[role] * inputs.prefill_rows / 4096) + intake;
         reserves.push(cuteafd_loader_placement::placement::reserve::gpu("deepseek_v4"));
@@ -285,12 +279,6 @@ pub fn fixed_demands(inputs: &V4Inputs) -> Result<(Vec<Demand>, Vec<u64>), Place
             demands.push(Demand::new(gpu, Category::Prefix, "marks", raw, Basis::Formula));
         }
         demands.push(Demand::new(gpu, Category::Workspace, "steps", workspace, basis));
-        if gpus == 2 {
-            demands.push(Demand::new(gpu, Category::Transport, "peer exchange",
-                deepseek_v4_peer_exchange_bytes(hidden, inputs.prefill_rows, inputs.decode_rows, true, inputs.exchange_f32, inputs.prefill_waves)
-                    .map_err(|_| PlacementError::Overflow("V4 peer exchange"))?, Basis::Formula));
-            demands.push(Demand::new(gpu, Category::Transport, "expert peer exchange", exchange, Basis::Formula));
-        }
     }
     Ok((demands, reserves))
 }
@@ -730,6 +718,62 @@ mod default_tests {
         }
         assert_eq!(group(&measured, 0, "loaded code"), 967_770_976);
         assert_eq!(group(&measured, 1, "loaded code"), 0);
+    }
+
+    #[test]
+    fn peer_exchange_requests_follow_the_installed_tp2_arena() {
+        use cuteafd_loader_placement::placement::planner::{assert_pooled_small_rounding, assert_tails_bind, Location};
+        use cuteafd_loader_placement::serving_capacity::{peer_wait_diagnostics, PeerStorageLayout};
+        let mut input = plan_inputs(&context_cfg());
+        input.attention = Some(AttentionPlacement::Heads);
+        let expert = V4ExpertCost { resident_bytes: 4 << 20, staging_bytes: 2048 };
+        input.experts = vec![expert];
+        // Explicit off can omit TP2 kernels entirely. Auto may still pick
+        // zero resident layers when their half inventory is available.
+        for (halves, count, split_draft) in [(0, 0, false), (1, 0, false), (1, 1, false), (1, 0, true)] {
+            input.experts_half = vec![[expert; 2]; halves];
+            input.onboard = Onboard::Layers(count);
+            input.draft = vec![expert; usize::from(split_draft)];
+            input.draft_half = vec![[expert; 2]; input.draft.len()];
+            let tp2 = count > 0 || split_draft;
+            for (rows, f32) in [(2752, true), (16, false)] {
+                input.prefill_rows = rows;
+                input.exchange_f32 = f32;
+                let admitted = prepare(&input).unwrap().admit(production_request(&input)).unwrap();
+                assert_eq!(admitted.placement.tp2.is_some(), tp2);
+                let head = if f32 { 43 << 20 } else if tp2 { 1 << 20 } else { 1 << 19 };
+                for gpu in 0..2 {
+                    let location = Location::coordinator(gpu);
+                    let facts = &admitted.solved.facts;
+                    let check = |group: &str, slots: usize, size: u64, slack: u64| {
+                        let mut expected = vec![size; slots];
+                        let storage = PeerStorageLayout::new(slots, size as usize, peer_wait_diagnostics()).unwrap();
+                        expected.push(storage.control_bytes as u64);
+                        if storage.progress_bytes > 0 { expected.push(storage.progress_bytes as u64); }
+                        expected.push(256);
+                        let owners = facts.allocations.iter().filter(|a| a.location == location && a.group == group)
+                            .collect::<Vec<_>>();
+                        assert_eq!(owners.len(), 1);
+                        assert_eq!(owners[0].bytes, expected.iter().sum::<u64>());
+                        let tail = facts.allocation_granularity.iter()
+                            .find(|t| t.backings.iter().any(|b| b.backing == owners[0].id)).unwrap();
+                        assert_eq!(tail.requests(), expected);
+                        assert_eq!(tail.bytes().unwrap(), slack);
+                    };
+                    check("peer exchange", 12, head, if f32 { 12 << 20 } else { 0 });
+                    if tp2 {
+                        check("expert peer exchange", 6, rows.max(64) * 6 * 8 + 16, 0);
+                    } else {
+                        assert!(!facts.allocations.iter().any(|a| a.group == "expert peer exchange"));
+                    }
+                    assert_pooled_small_rounding(&admitted.solved, location);
+                    if f32 {
+                        let tail = format!("v4.peer.{gpu}.tail");
+                        assert_eq!(assert_tails_bind(&admitted.solved, &[&tail], location), 12 << 20);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

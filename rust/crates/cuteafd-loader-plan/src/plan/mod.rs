@@ -683,7 +683,7 @@ impl Default for PlanOptions {
             audio: MediaMode::Auto,
             placement: ExpertPlacement::Sparks { ranks: 6 },
             spark_budget_bytes: None,
-            coordinator_budget_bytes: 80 << 30,
+            coordinator_budget_bytes: cuteafd_loader_placement::placement::ResidentWeights::DEFAULT_LIMIT.0,
             coordinator_gpu_budget_bytes: cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES,
             layout: None,
         }

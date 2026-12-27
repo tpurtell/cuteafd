@@ -428,10 +428,15 @@ pub fn transport_reservations(cfg: &MimoV2Config, ranks: usize, rank: usize,
     capacity: MimoDecodeCapacity) -> Result<Vec<MemoryReservation>> {
     let mut costs = Vec::new();
     if ranks == 2 {
+        // Raw ledger and profile only. The contract prices each request separately,
+        // including optional progress storage and the driver backing.
+        let sizes = peer_slot_bytes(rows, lanes, cfg.hidden, capacity)?;
+        let requests = cuteafd_loader_placement::serving_capacity::peer_storage::peer_exchange_requests(&sizes, false)?;
+        let (control, receives) = requests.split_last().context("MiMo peer control")?;
         costs.push(MemoryReservation { name: "transport.peer_receive_slots".into(),
-            bytes: peer_slot_bytes(rows, lanes, cfg.hidden, capacity)?.into_iter().try_fold(0u64, |sum, bytes|
-                sum.checked_add(bytes as u64).context("MiMo peer receive slots overflow"))? });
-        costs.push(MemoryReservation { name: "transport.peer_control".into(), bytes: ((peer_slots(lanes) + 1) * 16).max(256) as u64 + 256 });
+            bytes: receives.iter().try_fold(0u64, |sum, &bytes|
+                sum.checked_add(bytes).context("MiMo peer receive slots overflow"))? });
+        costs.push(MemoryReservation { name: "transport.peer_control".into(), bytes: control + 256 });
     }
     if rank == 0 && spark_ranks > 0 {
         use cuteafd_core::serving_capacity::spark_intake_allocation_bytes;

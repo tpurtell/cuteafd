@@ -1782,7 +1782,7 @@ pub(super) mod tests {
                     reserve_bytes: 2 << 30, baseline: Baseline::Measured { free_bytes: free[rank] } });
                 i.state_slots = 8; i.prefix_marks = 1; i.lanes = 1; i.requested_pool = Some(1 << 20);
                 i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, 4096, 4096, context, scratch).unwrap())];
-                i.fixed = startup::exchange_demands(4096, false)?;
+                i.fixed = startup::exchange_demands(&Default::default(), 4096, false)?;
                 for rank in 0..2 { i.fixed.push(startup::code_demand(rank, 71_303_168)?); }
                 if enabled {
                     i.fixed.extend(super::super::draft::bridge_demands(&draft, i.rows)?);
@@ -1940,6 +1940,11 @@ pub(super) mod tests {
 
     pub(in crate::families::kimi_k3) fn context_layout(format: cuteafd_core::MlaKvLayout)
         -> Result<cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout> {
+        context_layout_for_unit(format, 2048, 2)
+    }
+
+    fn context_layout_for_unit(format: cuteafd_core::MlaKvLayout, unit: usize, waves: usize)
+        -> Result<cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout> {
         let scratch = (64usize * 48 * 16 * 512 * 2).next_multiple_of(1024) + 64 * 48 * 16 * 4;
         let programs = cuteafd_loader_kimi_k3::families::kimi_k3::context::program_names(format).into_iter()
             .map(|name| {
@@ -1957,7 +1962,44 @@ pub(super) mod tests {
             })
             .collect::<Vec<_>>();
         cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout::from_manifest(
-            &serde_json::json!({"programs": programs}), format, 1_048_576, 2048, 2)
+            &serde_json::json!({"programs": programs}), format, 1_048_576, unit, waves)
+    }
+
+    #[test]
+    fn peer_exchange_pools_live_lane_and_context_requests_at_the_solved_extent() -> Result<()> {
+        use cuteafd_loader_placement::placement::planner::{assert_pooled_small_rounding, Location};
+        let cfg = cfg();
+        // Match inputs_for_ranks: the shortened stack still uses release lane geometry.
+        let release = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        for (unit, waves, pool) in [(64, 1, 262_144), (2752, 3, 1_048_576)] {
+            let mut i = inputs(&cfg);
+            i.rows = unit * waves;
+            i.unit_rows = Some(unit);
+            i.waves = waves;
+            i.lanes = 1;
+            i.cache_format = cuteafd_core::MlaKvLayout::Fp8;
+            i.attention = Some(AttentionPlacement::Context);
+            i.context = Some(context_layout_for_unit(i.cache_format, unit, waves)?);
+            i.serving_context = cuteafd_loader_placement::placement::planner::Context::automatic(1_048_576);
+            i.requested_pool = Some(pool);
+            let lane = LaneLayout::new(&release, i.rows, unit, 1_048_576,
+                super::super::device::NativeScratch { kda: 1024, mla: [512, 0, 1024] })?;
+            i.lane_layouts = vec![[lane.clone(), lane]];
+            i.fixed = super::super::startup::exchange_demands(&i.core, unit,
+                cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?;
+            let admitted = admit(i)?;
+            for rank in 0..2 {
+                let location = Location::coordinator(rank);
+                for group in ["Kimi lane 0 native operands", "context workspace"] {
+                    assert!(admitted.receipt.facts.allocation_granularity.iter().any(|tail|
+                        tail.location == location && tail.id == format!("{group}.{rank}.tail")
+                        && tail.requests().iter().any(|&bytes| bytes <= 1 << 20)));
+                }
+                let small = assert_pooled_small_rounding(&admitted.receipt, location);
+                assert!(small > 2 << 20);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2672,7 +2714,7 @@ pub(super) mod tests {
         let mark_bytes = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes());
         assert_eq!(planned.items.iter().filter(|item| item.category == Category::Prefix)
             .map(|item| item.bytes).sum::<u64>(), mark_bytes * marks as u64);
-        assert!(!planned.items.iter().any(|item| item.group == "Kimi peer/abort controls"));
+        assert!(!planned.items.iter().any(|item| item.group.starts_with("Kimi peer ")));
         Ok(())
     }
 
@@ -2748,8 +2790,10 @@ pub(super) mod tests {
         let unit = automatic.prefill_unit_rows.context("planned Kimi unit rows")? as usize;
         let receive = cuteafd_loader_kimi_k3::families::kimi_k3::core::exchange_recv_bytes(unit)?;
         crate::shared::peer_split::validate_slot_sizes([0, 1], &[receive])?;
-        let demands = super::super::startup::exchange_demands(unit, false)?;
-        assert!(demands.iter().all(|demand| demand.bytes >= receive as u64));
+        let diagnostics = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
+        let demands = super::super::startup::exchange_demands(&Default::default(), unit, diagnostics)?;
+        assert_eq!(demands.iter().filter(|d| d.group == "Kimi peer receive")
+            .map(|d| d.bytes).collect::<Vec<_>>(), [receive as u64; 2]);
         // The max config's remote DFlash bridge has control-only slots. Its
         // planner charge and runtime extents must agree before touching CUDA.
         use cuteafd_loader_plan::{placement::draft::BRIDGE_SLOT_SIZES, placement::draft::BRIDGE_EXCHANGE_BYTES};
@@ -2826,7 +2870,7 @@ pub(super) mod tests {
             i.lanes = 1; i.state_slots = slots as usize; i.prefix_marks = marks as usize;
             i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, rows, test_unit(rows, i.waves, i.unit_rows), context,
                 allocation::NativeScratch::from_manifest(&manifest).unwrap()).unwrap())];
-            i.fixed = super::super::startup::exchange_demands(unit, false)?;
+            i.fixed = super::super::startup::exchange_demands(&i.core, unit, diagnostics)?;
             i.startup = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_demands(cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true)?;
             for rank in 0..2 {
                 let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
@@ -4248,7 +4292,8 @@ pub(super) mod tests {
             i.lanes = 1; i.state_slots = concurrency as usize; i.prefix_marks = 2;
             i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, rows, unit, 49_152,
                 allocation::NativeScratch::from_manifest(&manifest).unwrap()).unwrap())];
-            i.fixed = super::super::startup::exchange_demands(unit, false)?;
+            i.fixed = super::super::startup::exchange_demands(&i.core, unit,
+                cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?;
             i.startup = allocation::graph_reserve_demands(
                 cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true)?;
             for rank in 0..2 {

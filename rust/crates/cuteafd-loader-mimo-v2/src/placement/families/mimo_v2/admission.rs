@@ -9,7 +9,8 @@ use crate::{families::mimo_v2::MimoAttention, families::mimo_v2::MimoKvFormats, 
 use crate::families::mimo_v2::capacity::MimoCapacityProfiles;
 use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Baseline, placement::planner::Budget, placement::planner::ByteCurve, placement::planner::Component, placement::planner::Contract, placement::planner::EmbeddingHome, placement::planner::ExpertDestination, placement::planner::Lifetime, placement::planner::Location, placement::planner::Operation, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Pin, placement::planner::PrefillShape, placement::planner::Recipe, placement::planner::Refusal, placement::planner::Request, placement::planner::ResolvedPlan, placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES, placement::planner::Variable};
 use cuteafd_loader_placement::{placement::plan_hops, placement::residual_homes, placement::AttentionClass, placement::AttentionPlacement, placement::ExpertCost, placement::ExpertHome, placement::ExpertRange, placement::FfnMode, placement::HopSpec, placement::HopStorage, placement::LayerAssignment, placement::LayerMode, placement::Placement, placement::PlacementError, placement::PoolLimits, placement::ResidentWeights, placement::SparkWorkingSet, placement::TerminalHome, placement::Tp2Range};
-use cuteafd_loader_placement::serving_capacity::CacheGeometryError;
+use cuteafd_loader_placement::placement::planner::serving::abortable_peer_components;
+use cuteafd_loader_placement::serving_capacity::{peer_wait_diagnostics, CacheGeometryError};
 use crate::serving_capacity::mimo_cache_geometry_for;
 use cuteafd_core::memory_layout::Category;
 use cuteafd_core::serving_capacity::{
@@ -40,10 +41,11 @@ pub fn startup_peak_live_streams() -> u64 {
 }
 
 /// Loading and steady profiles both report program code as runtime memory.
-/// Keep it and the bounded graph arena charged during their declared phases.
+/// Code, graphs and backing slack are physical even under GPU_RESERVE.
 fn reservation_component(owner: Allocation, maximum: u64) -> Component {
     match owner.group.as_str() {
         "runtime.loaded_code" | "graph reserve" => Component::fixed_occupancy(owner, maximum),
+        group if group.ends_with(".tail") => Component::fixed_occupancy(owner, maximum),
         _ => {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             Component::allocation(owner, bytes, false, maximum)
@@ -463,7 +465,8 @@ impl PreparedMimo<'_> {
         let count = spark.rtx_layers.len();
         let profile = self.recipe.profile(count).clone();
         let (arena, _) = self.recipe.arena(count)?;
-        Ok(AdmittedMimo { placement, spark, solved, profile, arena, route: self.recipe.route })
+        let route = if count > 0 { self.recipe.route } else { [0; 2] };
+        Ok(AdmittedMimo { placement, spark, solved, profile, arena, route })
     }
 }
 
@@ -754,11 +757,31 @@ impl Recipe for MimoRecipe<'_> {
         if self.spark_profile.weight_arenas != self.no_spark_profile.weight_arenas {
             return Err(invalid("weight arenas differ with expert placement"));
         }
-        let mut arena_names = std::collections::BTreeSet::new();
+        let mut replaced = std::collections::BTreeSet::new();
+        // The target peer is attached before drafter packing and survives every
+        // onboarding choice. Replace the raw profile rows in both startup and
+        // steady state with this single physical inventory.
+        let diagnostics = peer_wait_diagnostics();
+        if self.gpus == 2 {
+            replaced.extend(["transport.peer_receive_slots".to_owned(), "transport.peer_control".to_owned()]);
+            let sizes = crate::families::mimo_v2::admission::peer_slot_bytes(
+                self.prefill.rows as usize, self.lanes as usize, self.cfg.hidden, self.host.decode).map_err(invalid)?;
+            for rank in 0..2 {
+                contract.components.extend(abortable_peer_components(&format!("rtx{rank}.transport.peer"),
+                    "MiMo peer exchange", Location::coordinator(rank), Lifetime::TARGET,
+                    &sizes, diagnostics, maximum)?);
+            }
+            contract.add_small_request_pool();
+        }
+        let decode = self.host.decode.rows() as u64;
+        let route_sizes = if self.route.iter().any(|&bytes| bytes > 0) {
+            route_slot_bytes(self.prefill.rows.max(decode), self.cfg.topk as u64, self.lanes, decode)
+                .map_err(invalid)?
+        } else { Vec::new() };
         for (rank, arenas) in self.spark_profile.weight_arenas.iter().enumerate() {
             for arena in arenas {
-                arena_names.insert(arena.layout.id().to_owned());
-                arena_names.insert(format!("{}.tail", arena.layout.id()));
+                replaced.insert(arena.layout.id().to_owned());
+                replaced.insert(format!("{}.tail", arena.layout.id()));
                 contract.components.extend(cuteafd_loader_placement::placement::planner::weight_arena_components(
                     &arena.layout, Location::coordinator(rank as u8), arena.lifetime, maximum, arena.kind)?);
             }
@@ -799,7 +822,7 @@ impl Recipe for MimoRecipe<'_> {
                         if phase == Phase::DraftLoad { reservations.extend(self.draft_packing.get(rank).into_iter().flatten().cloned()); }
                     }
                     for reservation in reservations {
-                        if arena_names.contains(&reservation.name) { continue; }
+                        if replaced.contains(&reservation.name) { continue; }
                         let owner = Allocation::buffer(format!("rtx{rank}.{phase:?}.{}", reservation.name),
                             Location::coordinator(rank as u8), reservation.bytes, Lifetime { first: phase, last: phase },
                             super::reservation_category(&reservation.name), super::reservation_group(&reservation.name));
@@ -837,7 +860,7 @@ impl Recipe for MimoRecipe<'_> {
             for (rank, costs) in profile.devices.iter().enumerate() {
                 let location = Location::coordinator(rank as u8);
                 for reservation in &costs.reservations {
-                    if arena_names.contains(&reservation.name) { continue; }
+                    if replaced.contains(&reservation.name) { continue; }
                     let owner = Allocation::buffer(format!("rtx{rank}.{}", reservation.name),
                         location, reservation.bytes, Lifetime {
                             first: if reservation.name.starts_with("prefill.") || reservation.name == "state.prefill_kv_wide" {
@@ -850,16 +873,26 @@ impl Recipe for MimoRecipe<'_> {
                     contract.components.push(component);
                 }
                 let (records, tables) = self.pool_pages(profile, rank)?;
-                for (group, category, bytes, curve) in [
-                    ("records", Category::Kv, records,
-                        ByteCurve::paged(records, records, SM120_ALLOCATION_GRANULARITY_BYTES,
-                            self.pool_backings()?, maximum)),
-                    ("pool page tables", Category::Workspace, tables,
-                        ByteCurve::linear(tables, tables, maximum)),
-                ] {
-                    if bytes == 0 { continue; }
-                    let owner = Allocation::buffer(format!("rtx{rank}.pool.{group}"), location,
-                        bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth }, category, group);
+                let lifetime = Lifetime { first: Phase::Warmup, last: Phase::Growth };
+                if records > 0 {
+                    let owner = Allocation::buffer(format!("rtx{rank}.pool.records"), location,
+                        records, lifetime, Category::Kv, "records");
+                    let curve = ByteCurve::paged(records, records, SM120_ALLOCATION_GRANULARITY_BYTES,
+                        self.pool_backings()?, maximum);
+                    let mut component = Component::allocation(owner, curve, false, maximum);
+                    component.activation = activation.clone();
+                    contract.components.push(component);
+                }
+                // Decode and prefill have separate cudaMalloc requests. Only the
+                // table crossing 1 MiB leaves the shared small-request pool.
+                let units = profiles.table_units.get(rank).ok_or_else(|| invalid("missing table rank"))?;
+                if units.iter().try_fold(tables, |left, &unit| left.checked_sub(unit)) != Some(0) {
+                    return Err(invalid("workspace table units disagree with pool profile"));
+                }
+                for (index, &unit) in units.iter().enumerate() {
+                    let owner = Allocation::buffer(format!("rtx{rank}.pool.table{index}"), location,
+                        unit, lifetime, Category::Workspace, "pool page tables");
+                    let curve = ByteCurve::linear_rounded(unit, unit, maximum, SM120_ALLOCATION_GRANULARITY_BYTES);
                     let mut component = Component::allocation(owner, curve, false, maximum);
                     component.activation = activation.clone();
                     contract.components.push(component);
@@ -881,13 +914,12 @@ impl Recipe for MimoRecipe<'_> {
                     component.activation = activation.clone();
                     contract.components.push(component);
                     if self.route[rank] > 0 {
-                        let owner = Allocation::buffer(format!("rtx{rank}.transport.tp2_routes"),
-                            location, self.route[rank], Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Transport,
-                            "TP2 canonical routes");
-                        let mut component = Component::allocation(owner,
-                            ByteCurve::fixed(self.route[rank], maximum), false, maximum);
-                        component.activation = activation.clone();
-                        contract.components.push(component);
+                        for mut component in abortable_peer_components(&format!("rtx{rank}.transport.tp2_routes"),
+                            "TP2 canonical routes", location, Lifetime { first: Phase::Warmup, last: Phase::Growth },
+                            &route_sizes, diagnostics, maximum)? {
+                            component.activation = activation.clone();
+                            contract.components.push(component);
+                        }
                     }
                     if self.pushed_experts && aggregate > weights[rank] {
                         let bytes = aggregate - weights[rank];
@@ -944,26 +976,57 @@ pub fn resolved_capacity(admitted: &AdmittedMimo, concurrency: u32, rings: u32)
                 bytes: admitted.arena[rank].saturating_sub(admitted.route[rank]),
             });
         }
-        if admitted.route[rank] > 0 {
-            reservations.push(MemoryReservation { name: "transport.tp2_routes".into(),
-                bytes: admitted.route[rank] });
+        // Use the selected devices' peer requests, including progress and
+        // independent backing. The arena and engine still compare raw bytes.
+        if profile.devices.len() == 2 {
+            reservations.retain(|r| !matches!(r.name.as_str(), "transport.peer_receive_slots" | "transport.peer_control"));
+            let prefix = format!("rtx{rank}.");
+            let peer_name = |id: &str| id.strip_prefix(&prefix)
+                .filter(|name| name.starts_with("transport.peer.") || name.starts_with("transport.tp2_routes."))
+                .map(str::to_owned);
+            for owner in &admitted.solved.facts.allocations {
+                if let Some(name) = peer_name(&owner.id) {
+                    reservations.push(MemoryReservation { name, bytes: owner.bytes });
+                }
+            }
+            for tail in &admitted.solved.facts.allocation_granularity {
+                if let Some(name) = peer_name(&tail.id) {
+                    let bytes = tail.bytes().map_err(|_| PlacementError::Overflow("MiMo peer backing"))?;
+                    if bytes > 0 { reservations.push(MemoryReservation { name, bytes }); }
+                }
+            }
         }
+        // The steady profile already includes lazy prefill allocations. Their
+        // pooled slack and host mappings must describe that same phase.
+        let phase = Phase::Growth;
         reservations.extend(admitted.solved.facts.allowances.iter().filter(|owner|
             owner.location == Location::coordinator(rank as u8)
-                && owner.lifetime.contains(Phase::Ready, admitted.solved.facts.phase_order))
+                && owner.lifetime.contains(phase, admitted.solved.facts.phase_order))
             .map(|owner| MemoryReservation { name: owner.source.clone(), bytes: owner.bytes }));
         // Portable CUDA host backings (the retained prefix chunks and every
         // other PINNED owner) register driver page tables in each coordinator
         // context. The solve charged them; this list must too, or the pool
         // sized around them reads back as an unexplained residual.
-        reservations.extend(admitted.solved.facts.table_items_at(Location::coordinator(rank as u8), Phase::Ready)
-            .map_err(|_| PlacementError::Overflow("MiMo Ready page tables"))?
+        reservations.extend(admitted.solved.facts.table_items_at(Location::coordinator(rank as u8), phase)
+            .map_err(|_| PlacementError::Overflow("MiMo Growth page tables"))?
             .into_iter().map(|item| MemoryReservation { name: item.format, bytes: item.bytes }));
+        // Keep logical pool bytes separate from the selected layers' and
+        // workspace tables' independent driver backing, as for peer slots.
+        let pool_bytes = units.checked_mul(costs.pool_unit_bytes)
+            .ok_or(PlacementError::Overflow("MiMo pool bytes"))?;
+        let pool_prefix = format!("rtx{rank}.pool.");
+        let backing = admitted.solved.facts.allocations.iter()
+            .filter(|owner| owner.id.starts_with(&pool_prefix))
+            .try_fold(0u64, |sum, owner| sum.checked_add(owner.bytes))
+            .ok_or(PlacementError::Overflow("MiMo pool backing"))?;
+        let tail = backing.checked_sub(pool_bytes)
+            .ok_or(PlacementError::Inventory("MiMo pool backing below logical bytes"))?;
+        if tail > 0 {
+            reservations.push(MemoryReservation { name: "pool.backing.tail".into(), bytes: tail });
+        }
         let reserved = reservations.iter().try_fold(0u64, |sum, reservation|
             sum.checked_add(reservation.bytes))
             .ok_or(PlacementError::Overflow("MiMo reservations"))?;
-        let pool_bytes = units.checked_mul(costs.pool_unit_bytes)
-            .ok_or(PlacementError::Overflow("MiMo pool bytes"))?;
         let used = reserved.checked_add(pool_bytes)
             .ok_or(PlacementError::Overflow("MiMo engine bytes"))?;
         let unused = available.checked_sub(used).ok_or(PlacementError::Mandatory {
@@ -1021,21 +1084,29 @@ pub fn resolved_capacity(admitted: &AdmittedMimo, concurrency: u32, rings: u32)
     })
 }
 
-/// Ready route exchange includes receive slots, control and abort words on each rank;
-/// the two decode slots carry `decode_rows` (the boot decode capacity) rows each.
-pub fn route_exchange_bytes(rows: u64, topk: u64, lanes: u64, decode_rows: u64) -> anyhow::Result<u64> {
-    let slot = |rows: u64| -> anyhow::Result<u64> {
-        rows.checked_mul(topk).and_then(|n| n.checked_mul(4)).map(|n| n.div_ceil(16))
-            .and_then(|n| n.checked_mul(32)).map(|n| n.max(256))
-            .ok_or_else(|| anyhow::anyhow!("MiMo route slot overflow"))
+/// Two decode slots and two per prefill wave. Route IDs and weights
+/// each occupy a separately aligned section of the same receive buffer.
+pub fn route_slot_bytes(rows: u64, topk: u64, lanes: u64, decode_rows: u64) -> anyhow::Result<Vec<usize>> {
+    let slot = |rows: u64| -> anyhow::Result<usize> {
+        let bytes = rows.checked_mul(topk).and_then(|n| n.checked_mul(4)).map(|n| n.div_ceil(16))
+            .and_then(|n| n.checked_mul(32)).ok_or_else(|| anyhow::anyhow!("MiMo route slot overflow"))?;
+        Ok(usize::try_from(bytes)?)
     };
-    let prefill_slots = lanes.checked_mul(2).ok_or_else(|| anyhow::anyhow!("MiMo route slots overflow"))?;
-    let slots = prefill_slots.checked_add(2).ok_or_else(|| anyhow::anyhow!("MiMo route slots overflow"))?;
-    let control = slots.checked_add(1).and_then(|words| words.checked_mul(16))
-        .ok_or_else(|| anyhow::anyhow!("MiMo route control overflow"))?;
-    let decode = slot(decode_rows)?.checked_mul(2).ok_or_else(|| anyhow::anyhow!("MiMo decode routes overflow"))?;
-    prefill_slots.checked_mul(slot(rows)?).and_then(|bytes| bytes.checked_add(decode))
-        .and_then(|bytes| bytes.checked_add(control.max(256))).and_then(|bytes| bytes.checked_add(256))
+    let count = lanes.checked_mul(2).and_then(|n| n.checked_add(2))
+        .ok_or_else(|| anyhow::anyhow!("MiMo route slots overflow"))?;
+    let count = usize::try_from(count)?;
+    let mut sizes = Vec::new();
+    sizes.try_reserve_exact(count)?;
+    sizes.resize(2, slot(decode_rows)?);
+    sizes.resize(count, slot(rows)?);
+    Ok(sizes)
+}
+
+/// Raw route ledger on each rank, excluding optional progress and driver rounding.
+pub fn route_exchange_bytes(rows: u64, topk: u64, lanes: u64, decode_rows: u64) -> anyhow::Result<u64> {
+    let sizes = route_slot_bytes(rows, topk, lanes, decode_rows)?;
+    let requests = cuteafd_loader_placement::serving_capacity::peer_storage::peer_exchange_requests(&sizes, false)?;
+    requests.into_iter().try_fold(256u64, |sum, bytes| sum.checked_add(bytes))
         .ok_or_else(|| anyhow::anyhow!("MiMo route exchange bytes overflow"))
 }
 

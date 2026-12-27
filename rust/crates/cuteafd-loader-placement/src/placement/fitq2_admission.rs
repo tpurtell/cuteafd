@@ -48,7 +48,7 @@ fn forecast(occupied: u64, source: &str, assumed: bool) -> Baseline {
 /// Return budgets in card, Spark, host order and unloaded program bytes per card.
 /// Measured free memory already accounts for the CUDA context and loaded programs.
 pub fn budgets_and_code(family: &str, display: &str, cards_by_gpu: &Cards, sparks: &[u64],
-    (host_total, host_available): (u64, u64), programs: &ProgramSet) -> (Vec<Budget>, Vec<u64>) {
+    (host_total, host_available): (u64, u64), programs: &[ProgramSet]) -> (Vec<Budget>, Vec<u64>) {
     let gpus = match cards_by_gpu {
         Cards::Planned(cards) => cards.len(),
         Cards::Measured(cards) => cards.len(),
@@ -60,7 +60,7 @@ pub fn budgets_and_code(family: &str, display: &str, cards_by_gpu: &Cards, spark
         match cards_by_gpu {
             Cards::Planned(cards) => {
                 let arch = ArchContext::for_device("sm_120", cards[gpu]);
-                code.push(loaded_code_allowance(family, "fitq2", gpus == 2, gpu as u8, arch, Some(programs)).bytes);
+                code.push(loaded_code_allowance(family, "fitq2", gpus == 2, gpu as u8, arch, Some(&programs[gpu])).bytes);
                 budgets.push(budget(format!("rtx{gpu}"), location, cards[gpu], cards[gpu], headroom,
                     forecast(arch.context_bytes, "CUDA context of the card", true)));
             }

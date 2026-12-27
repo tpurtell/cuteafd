@@ -45,8 +45,8 @@ pub struct ProcessOwners {
 }
 
 /// Owners of the drafter's standalone coordinator push group (draft loading only):
-/// its pinned receive ring and staged FP8 pack windows, and the drafter GPU's
-/// one-step device scratch the W8A16 packs read.
+/// the drafter GPU's one-step device scratch the W8A16 packs read. Its pinned
+/// receive ring is allocated on demand and not reserved, as in every family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftPush {
     ranks: usize,
@@ -108,6 +108,7 @@ impl ProcessOwners {
     pub fn draft(&mut self, snapshot: &std::path::Path,
         representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
         gpus: usize, tp2: bool) -> anyhow::Result<()> {
+        use anyhow::Context;
         use cuteafd_loader_plan::{draft_physical::gqa_arena_requests, draft_physical::GlmDflashConfig, draft_representation::is_dspark};
         let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         let block = is_dspark(&config);
@@ -121,6 +122,18 @@ impl ProcessOwners {
             };
             cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(format!("glm5_flash/draft/{home}"), requests)
         }).collect::<anyhow::Result<_>>()?;
+        // A mounted drafter is read into host memory beside the target load and kept until it is on the cards. DFlash2
+        // reads its whole file, dSpark every tensor but its embedding and head. A pushed one is not read.
+        if DraftPush::for_snapshot(snapshot, representation)?.is_none() {
+            let file = snapshot.join("model.safetensors");
+            let named = || format!("drafter {}", snapshot.display());
+            let bytes = if block {
+                cuteafd_loader_io::read_safetensors_metadata(&file).with_context(named)?.iter()
+                    .filter(|t| t.name != "embed_tokens.weight" && t.name != "lm_head.weight").map(|t| t.byte_length).sum()
+            } else { std::fs::metadata(&file).with_context(named)?.len() };
+            self.allocations.push(p::Allocation::buffer("glmf.load.draft.file", p::Location::HOST, bytes,
+                p::Lifetime { first: p::Phase::Load, last: p::Phase::DraftLoad }, Category::Staging, "mounted drafter file"));
+        }
         Ok(())
     }
 
@@ -1424,6 +1437,11 @@ mod tests {
                 assert_eq!(policy.growth_headroom, Some(8 << 20));
             }
             let facts = admitted.solved.facts;
+            // The mounted file is in host memory from the target load until the drafter is on the cards.
+            let file = facts.allocations.iter().find(|owner| owner.id == "glmf.load.draft.file").unwrap();
+            assert_eq!((file.bytes, file.location, file.lifetime),
+                (std::fs::metadata(snapshot.path().join("model.safetensors"))?.len(), p::Location::HOST,
+                    p::Lifetime { first: p::Phase::Load, last: p::Phase::DraftLoad }));
             for rank in 0..2 {
                 let prefix = if rank == 0 { "glmf.draft" } else { "glmf.draft.peer" };
                 let location = p::Location::coordinator(rank as u8);

@@ -27,6 +27,28 @@ impl Owner {
 /// Stands for the address of several allocations that the plan counts as one: far above every real one.
 const SCATTERED: u64 = 1 << 62;
 
+/// Validates weight-arena views inside `receipts` against their backing arena root and strips only those views, because the
+/// plan models the draft weight arena as one root allocation while retaining every standalone draft, workspace, upload,
+/// host, and remote-bridge allocation as an exact physical receipt.
+pub fn arena_roots(receipts: Vec<Receipt>) -> Result<Vec<Receipt>> {
+    let (views, roots): (Vec<_>, Vec<_>) = receipts.into_iter().partition(|receipt| receipt.allocation.view.is_some());
+    let backings: BTreeMap<&str, &Receipt> = roots.iter()
+        .filter(|receipt| receipt.allocation.group == "weight arena")
+        .map(|receipt| (receipt.allocation.id.as_str(), receipt))
+        .collect();
+    for view in views {
+        let info = view.allocation.view.as_ref().expect("partitioned views");
+        let backing = backings.get(info.backing.as_str())
+            .with_context(|| format!("draft view {} references unknown weight arena {}", view.allocation.id, info.backing))?;
+        ensure!(view.allocation.location == backing.allocation.location
+            && view.allocation.lifetime == backing.allocation.lifetime
+            && backing.address.checked_add(info.offset) == Some(view.address)
+            && info.offset.checked_add(view.allocation.bytes).is_some_and(|end| end <= backing.allocation.bytes),
+            "draft view {} lies outside weight arena {}", view.allocation.id, info.backing);
+    }
+    Ok(roots)
+}
+
 /// How a family's plan names things.
 pub struct Names {
     /// The family, as errors call it.

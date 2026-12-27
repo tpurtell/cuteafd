@@ -1,7 +1,8 @@
 //! Checked byte and reservation inputs shared by native startup admission.
 use anyhow::{Context, Result, ensure};
 use std::{fmt, str::FromStr, sync::OnceLock};
-use cuteafd_loader_placement::placement::{planner::ResolvedPlan, ResidentWeights};
+use cuteafd_core::memory_policy::MemoryPolicy;
+use cuteafd_loader_placement::placement::{inventory::PRO_TOTAL_BYTES, planner::ResolvedPlan, ResidentWeights};
 
 /// What each of the `count` devices `{kind}0`, `{kind}1`, ... of `plan` may hold.
 pub fn available(plan: &ResolvedPlan, kind: &str, count: usize) -> Result<Vec<usize>> {
@@ -10,6 +11,12 @@ pub fn available(plan: &ResolvedPlan, kind: &str, count: usize) -> Result<Vec<us
         let budget = plan.budgets.iter().find(|budget| budget.id == id).with_context(|| format!("the plan has no budget {id}"))?;
         Ok(usize::try_from(budget.available()?)?)
     }).collect()
+}
+
+/// Capacity for direct launches and plans without a card sample. Runtime
+/// placement also checks each GPU's measured memory before allocating.
+pub fn coordinator_capacity(policy: &MemoryPolicy) -> u64 {
+    policy.gpu_cap.unwrap_or(PRO_TOTAL_BYTES)
 }
 
 static RESIDENT_WEIGHT_LIMIT: OnceLock<ResidentWeights> = OnceLock::new();
@@ -35,7 +42,8 @@ pub fn with_resident_weight_limit<T>(limit: ResidentWeights, body: impl FnOnce()
 pub fn resident_weight_limit() -> ResidentWeights {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(limit) = SCOPED_WEIGHT_LIMIT.get() { return limit; }
-    RESIDENT_WEIGHT_LIMIT.get().copied().unwrap_or(ResidentWeights::DEFAULT_LIMIT)
+    RESIDENT_WEIGHT_LIMIT.get().copied()
+        .unwrap_or_else(|| ResidentWeights(coordinator_capacity(&MemoryPolicy::current())))
 }
 
 /// A positive byte size (`--kv-pool-size`), through the one shared memory-size
@@ -273,6 +281,33 @@ mod tests {
         set_media_cache_bytes(9);
         assert_eq!(unfilled_host_cache_bytes(), before + 9);
         set_media_cache_bytes(0);
+    }
+
+    #[test]
+    fn direct_weight_limit_matches_plan_and_preserves_pins() -> Result<()> {
+        use cuteafd_core::launch_settings::coordinator_weight_budget;
+        use cuteafd_loader_plan::plan::budget_bytes;
+
+        // Ling-3.3 with dSpark needs 83.6 GiB on the second card (#1495).
+        let required = ResidentWeights(budget_bytes("weights", 83.6)?);
+        assert_eq!(cuteafd_loader_plan::plan::PlanOptions::default().coordinator_budget_bytes,
+            coordinator_capacity(&MemoryPolicy::default()));
+        for (gpu_cap, pin, fits) in [
+            (None, None, true),
+            (Some(80 << 30), None, false),
+            (None, Some(80.0), false),
+            (Some(90 << 30), Some(84.5), true),
+        ] {
+            let policy = MemoryPolicy { gpu_cap, ..Default::default() };
+            let planned = coordinator_weight_budget(pin, None, gpu_cap.unwrap_or(PRO_TOTAL_BYTES));
+            let direct = policy.scoped(|| match pin {
+                Some(gib) => with_resident_weight_limit(ResidentWeights(budget_bytes("pin", gib).unwrap()), resident_weight_limit),
+                None => resident_weight_limit(),
+            });
+            assert_eq!(direct.0, budget_bytes("plan", planned.value)?);
+            assert_eq!(required.check(1, direct).is_ok(), fits);
+        }
+        Ok(())
     }
 
     #[test]

@@ -86,6 +86,24 @@ states exact, zero mismatches, with matching Serve/Golden admission. This is
 `VISION=auto` keeps the bundled still tower when the KV pool can still meet
 `KV_MIN_TOKENS`; use `VISION=off` for text-only serving.
 
+### Shared start of new conversations
+
+The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with
+`Kimi-K3.1-Pro-EXL3-K2-MC` on 1 RTX + 6 Sparks, `CORE_VIEW=k6-compact`, DSpark, text only, prompts of about 11,500
+tokens with 9,300 in front of the first user message:
+
+- A second conversation started in 25.4% of the cold time (2.84 instead of 11.19 s).
+- The first one with a new beginning took 7.4% (0.76 s) longer. The limit for turning the snapshot on by default was 5%;
+  it is on by decision (Ask #437), because every later conversation saves about 8 s.
+- After a restore, 64 rows of logits equalled those of a cold run, also when the beginning came back from main memory.
+
+The times are medians of all 10 pairs: the power limit of the card moved during nearly every prompt. A snapshot with
+its KV pages takes about 0.6 GB of the host prefix cache. 56 of them filled the 34 GB of that run; with an automatic
+size of 15.1 GB (a pinned context of 49,152 tokens and `CONCURRENCY=4`, #1493) about 25 would, so a beginning that
+nobody uses for a while is dropped sooner. Kimi K3, two RTX, the other core views and prompts with images take the
+same path but have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns the snapshot off.
+
 ## Core views
 
 The old Kimi K3 `-HQA` checkpoint was withdrawn from Hugging Face.

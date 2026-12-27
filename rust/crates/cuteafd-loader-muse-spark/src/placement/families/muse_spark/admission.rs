@@ -8,7 +8,7 @@
 //! baseline (a planned forecast versus one measured sample) and in whether the
 //! image's code is already loaded.
 use super::{combine_tables_bytes, executor, intake, mark_bytes, ring_rows, rope_tables, spark_endpoint,
-    spark_reserve_bytes_for_rows, step_tables, tp2_exchange_bytes, tp2_partial_bytes, LocalPackage, MediaAdmission,
+    spark_reserve_bytes_for_rows, step_tables, tp2_partial_bytes, LocalPackage, MediaAdmission,
     MediaOptions, MuseDrafter, LANES, MUSE_SPARK, PAGE_ROWS};
 use crate::{families::muse_spark::core::CoreInventory, families::muse_spark::weight_layout::GlobalLayout, families::muse_spark::weight_layout::LayerLayout, families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
 use cuteafd_loader_placement::placement::planner::*;
@@ -436,8 +436,6 @@ impl<'a> ProductionInput<'a> {
                 .map(crate::families::muse_spark::weight_layout::NativeRequest::new)).collect::<Vec<_>>();
             admitted.validate_native_owners(&actual, unit_rows)?;
         }
-        let exchange = if pair { Some(tp2_exchange_bytes(cfg, unit_rows).map_err(anyhow_refusal)? as u64) }
-            else { None };
         let combine = combine_tables_bytes(unit_rows) as u64 * prefill.waves;
         let rope = rope_tables(cfg, context).map_err(anyhow_refusal)?.allocation_bytes;
         let decode_rows_usize = usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Muse decode rows"))?;
@@ -555,10 +553,6 @@ impl<'a> ProductionInput<'a> {
                 components.push(Component::allocation(owner, ByteCurve::fixed(native.fp8_scratch_bytes, maximum_pages),
                     false, maximum_pages));
             }
-            if let Some(exchange) = exchange {
-                components.extend(buffer(format!("muse.tp2_exchange.{gpu}"), location, exchange,
-                    Lifetime::RESIDENT, Category::Transport, "Muse TP2 exchange slots", maximum_pages));
-            }
             components.extend(buffer(format!("muse.rope.{gpu}"), location, rope, Lifetime::RESIDENT,
                 Category::Workspace, "Muse RoPE tables", maximum_pages));
             for (kind, owner) in BMS_OWNERS.iter().zip(bms.iter().flatten()) {
@@ -621,8 +615,7 @@ impl<'a> ProductionInput<'a> {
         // layer not onboarded.
         let manifest = catalog.exl3().ok_or_else(|| invalid("routed experts need EXL3 headers"))?;
         let tp2_partial = tp2_partial_bytes(cfg, unit_rows) as u64;
-        let base = if pair { [tp2_partial + local.workspace(); 2] }
-            else { [tp2_partial / 2 + local.workspace(), 0] };
+        let diagnostics = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
         let arena = |layer: usize, world: usize, rank: usize| -> Result<u64, Refusal> {
             let residency = manifest.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank)
                 .map_err(anyhow_refusal)?;
@@ -653,7 +646,14 @@ impl<'a> ProductionInput<'a> {
                 if pair { arena(layer, 2, gpu) } else { arena(layer, 1, 0) }
             })?;
             let mut components = Vec::new();
+            let exchange = pair.then(|| crate::families::muse_spark::tp2::slot_sizes(
+                cfg.hidden, cfg.expert_hidden, cfg.topk, unit_rows, count > 0)).transpose().map_err(anyhow_refusal)?;
             for gpu in 0..gpus {
+                let location = Location::coordinator(gpu as u8);
+                if let Some(sizes) = &exchange {
+                    components.extend(serving::abortable_peer_components(&format!("muse.tp2_exchange.{gpu}"),
+                        "Muse TP2 exchange slots", location, Lifetime::RESIDENT, sizes, diagnostics, maximum_pages)?);
+                }
                 // Price the captured FFN set within this onboarding candidate,
                 // not after the solve whose available KV it changes.
                 let graph = crate::serving_capacity::muse_graphs::policy(gpus, count, gpu, decode_graphs, graph_buckets)
@@ -665,9 +665,23 @@ impl<'a> ProductionInput<'a> {
                         source: cuteafd_loader_placement::placement::graph_reserve::source(&format!("muse_spark.graphs.{gpu}")) }) });
                 // The executor workspace opens with the first onboarded layer:
                 // a zero-layer case carries no coordinator expert demand.
-                let bytes = if count == 0 { 0 }
-                    else { base[gpu].checked_add(sum[gpu]).ok_or(Refusal::Overflow("Muse expert arena"))? };
-                peaks[count][gpu] = bytes;
+                let mut bytes = 0;
+                if count > 0 {
+                    bytes = sum[gpu].checked_add(local.workspace()).ok_or(Refusal::Overflow("Muse expert arena"))?;
+                    // onboard::budgets subtracts both planes on TP2. Keep its peak intact,
+                    // but charge the peer plane only in the exchange and our own once here.
+                    let own = tp2_partial / 2;
+                    peaks[count][gpu] = bytes.checked_add(if pair { tp2_partial } else { own })
+                        .ok_or(Refusal::Overflow("Muse partial planes"))?;
+                    if pair {
+                        let id = format!("muse.local_partials.{gpu}");
+                        components.extend(buffer(id.clone(), location, own, Lifetime::RESIDENT,
+                            Category::Workspace, "Muse local expert partials", maximum_pages));
+                        components.extend(request_list_tail(&id, location, Lifetime::RESIDENT, vec![own], maximum_pages)?);
+                    } else {
+                        bytes = peaks[count][gpu];
+                    }
+                }
                 let group = if pair { format!("TP2 expert layer halves 0..{count}") }
                     else { format!("resident routed layers 0..{count}") };
                 components.extend(weights(format!("muse.experts.{gpu}.{count}"),
@@ -1054,6 +1068,18 @@ impl Recipe for MuseRecipe<'_> {
                 contract.components.push(component);
             }
         }
+        if self.gpus == 2 {
+            // Pool the exchange words and idle slot with all fixed small GPU requests.
+            // Large media towers and Spark owners must not multiply the pool's selection domain.
+            let small = contract.components.iter().filter(|component| match &component.kind {
+                ComponentKind::Allocation { template, .. } => template.location.domain == Domain::Device
+                    && template.bytes <= SM120_SHARED_REQUEST_BYTES,
+                ComponentKind::AllocationGranularity(_) => true,
+                _ => false,
+            }).cloned().collect::<Vec<_>>();
+            contract.components.extend(pooled_small_request_selections(&small, &contract.variables,
+                contract.phase_order, self.maximum_pages)?);
+        }
         Ok(contract)
     }
 }
@@ -1146,6 +1172,70 @@ mod contract_tests {
             cuteafd_core::GqaRowKvLayout::Bf16).unwrap();
         let units = cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
         cuteafd_loader_plan::plan::testing::pool_facts(cards, context, requested, PAGE_ROWS, &units)
+    }
+
+    #[test]
+    fn tp2_peer_slots_follow_onboarding_and_bind_each_gpu() -> anyhow::Result<()> {
+        use crate::families::muse_spark::weight_layout::projections;
+        use cuteafd_loader_plan::plan::testing;
+        use cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics;
+        let dir = tempfile::tempdir()?;
+        testing::write_muse_spark_complete_headers(dir.path());
+        let model = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let checkpoint = model.checkpoint();
+        let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
+        let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
+        let cards = [96 << 30; 2];
+        let mut budgets = cards.iter().enumerate().map(|(rank, &bytes)|
+            planned_budget(rank as u8, bytes, bytes, 0, 0)).collect::<Vec<_>>();
+        budgets.extend((0..6).map(|rank| spark_budget(rank, 120 << 30)));
+        let shape = PrefillShape { rows: 2752, waves: 3 };
+        let format = cuteafd_core::GqaRowKvLayout::Bf16.into();
+        let prepared = ProductionInput {
+            full_format: format, sliding_format: format, cfg: &cfg, core: &core,
+            projections: projections(&cfg, &core, 2, 2752)?, catalog: model.expert_catalog()?, budgets,
+            host: HostInput { total: 256 << 30, available: 256 << 30, reserve: 0, prefix_bytes: Some(0),
+                prefix_entries: 0, media_bytes: None, device_sampling: true },
+            prefill: PrefillPlan { unit_rows: shape.rows, waves: shape.waves, span_rows: shape.rows * shape.waves },
+            bf16_target_head: serving::BlasHead::TensorLt, slots: 2, decode_rows: 64, mark_slots: 1, context: 8192,
+            pool: cuteafd_loader_placement::placement::prepare_pool(pool_facts(&cfg, &cards, 8192, Some(8192)))?,
+            partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+            partial_reply_formats: Default::default(), local: LocalPackage::Unknown, drafter: None, fixed: vec![],
+            media: MediaOptions::from_checkpoint(checkpoint, MediaMode::Off, MediaMode::Off, 2)?,
+            decode_graphs: true, graph_buckets: false,
+        }.prepare()?;
+        for count in [0, 1] {
+            let request = production_request(8192, Some(8192), Onboard::Layers(count), shape,
+                Operation::Serving, None, Default::default());
+            let plan = solve_sampled(request, prepared.budgets.clone(), &prepared.recipe, &prepared.pool)?;
+            let (core, half, own) = (2752 * 8192 * 4, 2752 * 4096, 2752 * 4096 * 8 * 2);
+            let partial = if count > 0 { own } else { 256 };
+            let slots = [core, core, half, partial, half, core, core];
+            for gpu in 0..2 {
+                let at = Location::coordinator(gpu as u8);
+                let bytes = |id: &str| plan.facts.allocations.iter().find(|a| a.id == id && a.location == at)
+                    .map_or(0, |a| a.bytes);
+                let id = format!("muse.tp2_exchange.{gpu}");
+                assert_eq!(bytes(&format!("{id}.recv")), slots.iter().sum::<u64>());
+                assert_eq!(bytes(&format!("{id}.control")), 256);
+                assert_eq!(bytes(&format!("{id}.abort")), 256);
+                let progress = (8 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256);
+                assert_eq!(bytes(&format!("{id}.progress")), if peer_wait_diagnostics() { progress as u64 } else { 0 });
+                let tail = format!("{id}.recv.tail");
+                let owner = plan.facts.allocation_granularity.iter().find(|o| o.id == tail).unwrap();
+                assert_eq!(owner.requests(), slots);
+                // Each 10.75 MiB half receives its own 12 MiB backing.
+                assert_eq!(assert_tails_bind(&plan, &[&tail], at), 5 << 19);
+                assert_pooled_small_rounding(&plan, at);
+                let local = bytes(&format!("muse.local_partials.{gpu}"));
+                assert_eq!(local, if count > 0 { own } else { 0 });
+                let experts = format!("muse.experts.{gpu}.{count}");
+                let weights = plan.facts.resident_weights.iter().find(|a| a.id == experts).map_or(0, |a| a.weights.0);
+                assert_eq!(bytes(&experts), weights, "no partial plane in the expert arena");
+                assert_eq!(weights + 2 * local, prepared.recipe.peaks[count][gpu]);
+            }
+        }
+        Ok(())
     }
 
     fn trellis_staging_follows_each_muse_target_rank(model: &cuteafd_loader_plan::plan::testing::BudgetedPlanInput) -> anyhow::Result<()> {
@@ -1637,7 +1727,12 @@ mod contract_tests {
             assert_eq!(contract.phase_order, PhaseOrder::TARGET_THEN_DRAFT);
             let variable = contract.variables.iter().position(|value| matches!(value, Variable::DraftHome(_))).unwrap();
             for component in &contract.components {
-                assert_eq!(component.activation, Activation::choice(variable, 0));
+                // The shared pool has no choice to make with a single draft home.
+                if matches!(&component.kind, ComponentKind::PhysicalAllowance(a) if a.source.starts_with(SUB_MIB_POOL_GROUP)) {
+                    assert_eq!(component.activation, Activation::always());
+                } else {
+                    assert_eq!(component.activation, Activation::choice(variable, 0));
+                }
             }
             let selected = vec![0; contract.variables.len()];
             let facts = contract.facts(&selected, 1).unwrap();

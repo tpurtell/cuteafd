@@ -9,6 +9,7 @@ pub mod ergo_operators;
 pub mod exl3;
 pub mod weight_layout;
 pub mod fp8;
+pub mod host;
 pub mod qwen4_moe;
 pub mod layer;
 pub mod ling_banks;

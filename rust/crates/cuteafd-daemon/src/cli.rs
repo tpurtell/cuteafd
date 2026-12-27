@@ -125,7 +125,7 @@ pub(crate) struct Cli {
     #[command(flatten)]
     pub(crate) memory: MemoryArgs,
     /// Retained checkpoint weights per coordinator GPU, including drafter
-    /// weights (plan: device capacity after caps; serve: 80 GiB); independent of KV and workspace.
+    /// weights. Defaults to coordinator capacity after caps. Independent of KV and workspace.
     #[arg(long, global = true)]
     pub(crate) coordinator_weight_budget_gib: Option<f64>,
     /// How host threads wait while serving: `block` (default: each

@@ -293,6 +293,15 @@ fn launch_index(capacities: impl Iterator<Item = usize> + Clone, plan: Option<&E
         || plan.context("missing canonical EXL3 plan")?.execution_index(rows, required, capacities))
 }
 
+/// One step for each of a lane's `capacities`, as wide as its program holds. Those above the decode rows are prefill
+/// steps: a lane of 65 to 128 rows binds m256 beside its INT8 decode programs, and no decode step of its runs that.
+fn prime_steps(capacities: impl Iterator<Item = usize>, rows: usize) -> Vec<(UsagePhase, usize)> {
+    capacities.map(|capacity| {
+        let phase = if capacity > Exl3Prefill::DECODE_ROWS as usize { UsagePhase::Prefill } else { UsagePhase::Decode };
+        (phase, capacity.min(rows))
+    }).collect()
+}
+
 fn selected_capacities(
     max_rows: usize,
     row_policy: Exl3RowPolicy,
@@ -358,15 +367,10 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
             && meta["top_k"].as_u64() == Some(geometry.topk as u64)
             && meta["output_dtype"].as_str() == Some("fp32"),
             "EXL3 shard package geometry/output differs from selected experts");
-        let activation = match geometry.activation() {
-            cuteafd_core::FfnActivation::SiluBf16Product { .. } => "silu",
-            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
-            cuteafd_core::FfnActivation::Situ { .. } => "situ",
-            cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
-            cuteafd_core::FfnActivation::Relu2 => "relu2",
-            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-            cuteafd_core::FfnActivation::SiluFp32Once => anyhow::bail!("per-layer EXL3 activation bank is not yet installed"),
-        };
+        let activation = geometry.activation();
+        ensure!(!matches!(activation, cuteafd_core::FfnActivation::SiluFp32Once),
+            "per-layer EXL3 activation bank is not yet installed");
+        let activation = activation.exl3_manifest_name();
         // The exporter omits the activation key only for its ordinary SiLU default.
         let exported_activation = match meta.get("activation") {
             None => Some("silu"),
@@ -1227,6 +1231,11 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         first.sort_unstable();
         first.into_iter().map(|member| self.layers[member]).collect()
     }
+    fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
+        // Every package binds the same capacities.
+        let bound = self.executions.as_ref().and_then(|packages| packages.first()).expect("initialized EXL3 rank");
+        prime_steps(bound.iter().map(Exl3Execution::capacity), rows)
+    }
     fn device(&self) -> i32 {
         self.device.id
     }
@@ -1480,6 +1489,7 @@ mod tests {
         let directory = temp.path().join("m1");
         std::fs::create_dir(&directory)?;
         for (geometry, activation) in [(ExpertGeometry::GLM5, "silu"),
+            (ExpertGeometry::LING33_UNCLAMPED, "silu"),
             (ExpertGeometry::KIMI_K3, "situ"), (ExpertGeometry::STEP5, "silu_post_clamp")] {
             for intermediate in [geometry.intermediate, geometry.intermediate / 2] {
                 let mut meta = serde_json::json!({"capacity":1,"hidden":geometry.hidden,
@@ -1490,6 +1500,12 @@ mod tests {
                     validate_shard_package(temp.path(), 1, Exl3RowPolicy::for_geometry(geometry),
                         RtxSelectionPolicy::FirstCapacity, geometry, u64::from(intermediate), Exl3Prefill::A16)
                 };
+                if geometry == ExpertGeometry::LING33_UNCLAMPED {
+                    // Even an explicit SiLU name cannot select a per-layer bank here.
+                    meta["activation"] = activation.into();
+                    assert!(validate(&meta).unwrap_err().to_string().contains("per-layer EXL3"));
+                    continue;
+                }
                 assert_eq!(validate(&meta).is_ok(), activation == "silu");
                 meta["activation"] = activation.into();
                 validate(&meta)?;
@@ -1762,6 +1778,36 @@ mod tests {
                     after.iter().find(|&&c| c as usize >= required));
             }
         }
+        Ok(())
+    }
+
+    /// Startup's steps launch every program a lane binds, whichever decode and prefill programs it runs.
+    #[test]
+    fn priming_launches_every_capacity_a_lane_binds() -> Result<()> {
+        use RtxSelectionPolicy::{C6Decode, CanonicalDecode, Int8Decode};
+        for selection in [CanonicalDecode, Int8Decode, C6Decode] { for prefill in [Exl3Prefill::A16, Exl3Prefill::A8] {
+            for policy in [Exl3RowPolicy::Nearest, Exl3RowPolicy::GlmFlashK64] { for most in [1, 64, 80, 100, 128, 256, 1024, 2048, 2752, 4096] {
+                let root = tempfile::tempdir()?;
+                let capacities = selected_capacities(most, policy, selection)?;
+                let directories = selected_directories(root.path(), most, policy, selection, prefill)?;
+                for (directory, &capacity) in directories.iter().zip(&capacities) {
+                    std::fs::create_dir_all(directory)?;
+                    std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+                        "capacity": capacity, "decode_capacity": capacity <= 128, "tile": [64, 128, 64, 128]}))?)?;
+                }
+                let plan = Exl3ReductionPlan::new(&directories)?;
+                let mut launched = std::collections::BTreeSet::new();
+                for (phase, rows) in prime_steps(capacities.iter().map(|&c| c as usize), most) {
+                    assert!((1..=most).contains(&rows), "{rows} rows on a lane of {most}");
+                    for launch in programs(selection, prefill).launches(phase == UsagePhase::Prefill, rows) {
+                        launched.insert(launch_index(capacities.iter().map(|&c| c as usize), Some(&plan), selection, prefill, policy,
+                            phase, launch.len())?);
+                    }
+                }
+                assert_eq!(launched.into_iter().collect::<Vec<_>>(), (0..capacities.len()).collect::<Vec<_>>(),
+                    "{selection:?}, {prefill:?}, {policy:?}, {most} rows of {capacities:?}");
+            } }
+        } }
         Ok(())
     }
 

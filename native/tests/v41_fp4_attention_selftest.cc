@@ -39,6 +39,51 @@ static uint16_t BFloat16(float value) {
   return uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#include "cuteafd_v41_attention_ops.h"
+// Turn generated module-load failures into selftest failures.
+#define CUTE_DSL_CUDA_ERROR_CHECK(err) Check(err)
+#include "v41_o_a_fp8_m1024_quant_rope.h"
+#undef CUTE_DSL_CUDA_ERROR_CHECK
+
+int32_t test_v41_grouped_output(const uint16_t*,const float*,const uint64_t*,const int32_t*,
+    const cuteafd_v41_sparse_kv_t&,const uint64_t*,int,const float*,uint8_t*,uint8_t*,uint8_t*,cudaStream_t);
+
+// Reuse the serial BF16 reference, real backbone frequencies and exported
+// grouped quantizer. A non-tile-aligned row count exercises MMA group strides.
+static void CheckGroupedOutput(const uint16_t* q,const float* sink,const uint64_t* meta,
+    const int32_t* selected,const cuteafd_v41_sparse_kv_t& view,const uint64_t* bounds,
+    uint16_t* serial,const std::vector<uint64_t>& metadata,cudaStream_t stream) {
+  const int rows=metadata.size()/10;
+  std::vector<uint64_t> positions;
+  for(int i=0;i<rows;++i)positions.push_back(metadata[i*10+3]);
+  Buffer pos(rows*8),freq(rows*256);
+  pos.Copy(positions);
+  auto* f=reinterpret_cast<float*>(freq.data);
+  const int bytes=rows*32768, scales=rows*1024, mma=((rows+127)/128)*128*1024;
+  Buffer reference(bytes+scales+mma),candidate(reference.bytes);
+  reference.Fill(0x5a);
+  candidate.Fill(0x5a);
+  cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_t module{};
+  cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_Load(&module);
+  Check(cudaError_t(cuteafd_v41_backbone_frequencies(
+      reinterpret_cast<uint64_t*>(pos.data),f,rows,2,stream)));
+  Check(cudaError_t(cute_dsl_cuteafd_v41_o_a_fp8_m1024_quant_rope_wrapper(
+      &module,serial,serial,f,reference.data,reference.data+bytes,reference.data+bytes+scales,
+      rows,rows*64,rows*32,stream)));
+  Check(cudaError_t(test_v41_grouped_output(q,sink,meta,selected,view,bounds,rows,f,
+      candidate.data,candidate.data+bytes,candidate.data+bytes+scales,stream)));
+  Check(cudaStreamSynchronize(stream));
+  cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_Unload(&module);
+  std::vector<uint8_t> a(reference.bytes),b(candidate.bytes);
+  Check(cudaMemcpy(a.data(),reference.data,a.size(),cudaMemcpyDeviceToHost));
+  Check(cudaMemcpy(b.data(),candidate.data,b.size(),cudaMemcpyDeviceToHost));
+  const auto diff=std::mismatch(a.begin(),a.end(),b.begin());
+  if(diff.first!=a.end())throw std::runtime_error("fused WO-A differs from AOT at byte "+
+      std::to_string(diff.first-a.begin()));
+}
+#endif
+
 // Nonuniform KV/query/sink catches arithmetic differences hidden by equal weights.
 static void WidthInvariantChecks(cudaStream_t stream, int heads) {
   constexpr int rows=257, dim=512;
@@ -111,6 +156,9 @@ static void WidthInvariantChecks(cudaStream_t stream, int heads) {
       if(!std::equal(expected.begin(),expected.begin()+size_t(width)*heads*dim,actual.begin()))
         throw std::runtime_error("nonuniform attention differs from serial rows at width "+std::to_string(width));
     }
+#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+    if(heads==64 && format==2)CheckGroupedOutput(qp,sp,mp,ip,v,bp,rp,metadata,stream);
+#endif
     const int parts=format?10:2;
     Buffer scratch(size_t(64)*parts*heads*514*4),descriptors(64*sizeof(v));
     std::vector<cuteafd_v41_sparse_kv_t> views(64,v);

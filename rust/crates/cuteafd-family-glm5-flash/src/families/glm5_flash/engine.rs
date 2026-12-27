@@ -62,7 +62,7 @@ use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
-use cuteafd_loader_glm5_flash::{serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
+use cuteafd_loader_glm5_flash::{serving_capacity::glmf_graphs, serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
 use cuteafd_loader_placement::family_options::KdaStateStorage;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
@@ -70,7 +70,7 @@ use cuteafd_transport::{
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
 };
 use std::cell::{Cell, RefCell};
-use crate::shared::experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard,
+use crate::shared::experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard, prime_programs,
     ExchangeDtype, FusedCombine, RouteCheck, RouteIdentity, RouteSource};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -108,6 +108,16 @@ pub use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfAttentio
 pub(super) const HC: usize = 4;
 
 fn decode_peer_bytes(rows: usize, hidden: usize) -> usize { rows * HC * hidden * 2 }
+
+/// The exchange between the two cards of a head split, in the slots and sizes the planner charges
+/// ([`glmf_graphs::peer_exchange_requests`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn peer_exchange<'a>(library: &'a NativeLibrary, ranks: [RankDevice; 2], waves: usize, rows: usize, hidden: usize,
+    value_bytes: u64, output_shard: bool, decode_rows: usize) -> Result<PeerExchange<'a>> {
+    PeerExchange::new_abortable_sized(library, ranks,
+        &glmf_graphs::peer_receive_slots(waves as u64, rows as u64, hidden as u64, value_bytes, output_shard)?,
+        decode_peer_bytes(decode_rows, hidden))
+}
 
 pub const PAGE_ROWS: usize = 64;
 /// Rows of the decode-route programs (`_m64`).
@@ -669,6 +679,7 @@ impl PackedRoutes {
 pub enum Experts<'a> {
     Local(LocalExperts<'a>),
     LocalExl3(LocalExl3<'a>),
+    LocalNative(LocalLane<'a>),
     /// Spark ranks serving the routed experts over RoCE (one BF16 partial per
     /// rank); one transport per prefill lane (decode uses the first).
     /// `decode_handoff` bounds each Spark decode request.
@@ -677,6 +688,28 @@ pub enum Experts<'a> {
     /// the routed experts contribute nothing (the coordinator's own work).
     Skip,
 }
+
+/// Whole routed layers on the engine's one card.
+pub struct LocalLane<'a> {
+    experts: RefCell<Box<dyn RtxExpertLayer + 'a>>,
+    combine: FusedCombine<'a>,
+}
+
+impl<'a> LocalLane<'a> {
+    pub fn new(library: &'a NativeLibrary, experts: Box<dyn RtxExpertLayer + 'a>) -> Result<Self> {
+        Ok(Self { experts: RefCell::new(experts), combine: FusedCombine::new(library, ExchangeDtype::Bf16)? })
+    }
+
+    /// Whether the lane's sums are FP32, which the combine rounds once together with the shared expert.
+    fn sums_f32(&self) -> bool { self.experts.borrow().partial() == PartialDtype::F32 }
+}
+
+fn native_local_layers(experts: &dyn RtxExpertLayer, device: i32) -> Result<Vec<usize>> {
+    ensure!(experts.shard() == crate::shared::experts::rtx::RtxShard::Whole && experts.uses_fp8_input()
+        && experts.device() == device, "native whole expert binding differs from engine");
+    Ok(experts.layers().to_vec())
+}
+
 
 fn tp2_input(experts: &dyn RtxExpertLayer, wire: *mut c_void, hidden: *mut c_void) -> ExpertInput {
     if experts.uses_fp8_input() { ExpertInput::Fp8K32(wire) } else { ExpertInput::Bf16(hidden) }
@@ -2191,7 +2224,7 @@ impl<'a> GlmfEngine<'a> {
             has_moe,
             self.ranks(),
             !self.core.is_empty(),
-            self.tp2.is_some(),
+            self.tp2.is_some() || matches!(&self.local, Some((_, Experts::LocalNative(local))) if local.sums_f32()),
             self.embedding.device_gather() && self.embedding.supports_live_gather(),
         );
         let caps = LiveDecodeCaps {
@@ -2378,7 +2411,7 @@ impl<'a> GlmfEngine<'a> {
 
     /// Resolve lazy expert/helper code before either stream can queue a peer wait.
     pub fn prime_tp2(&self) -> Result<()> {
-        let Some(tp2) = &self.tp2 else { return Ok(()) };
+        let Some(tp2) = &self.tp2 else { return self.prime_local() };
         let lanes = if self.pipelined() { self.prefill_waves } else { 1 };
         for rank in 0..2 {
             drop(self.decode_workspace_of(rank)?);
@@ -2408,41 +2441,54 @@ impl<'a> GlmfEngine<'a> {
             let lanes = self.prefill_slots_of(rank, lanes)?;
             let w = if self.prefill_rows >= self.decode_rows { &lanes[0] }
                 else { decode.as_ref().context("TP2 priming decode workspace")? };
-            let rows = w.rows;
-            let layer = tp2.layers[0];
             self.on(rank, || {
-                let mut experts = tp2.ranks[rank].borrow_mut();
-                if experts.uses_fp8_input() {
-                    let grid = self.quantize_grid.blocks(rows, self.cfg.hidden);
-                    // SAFETY: the scale section follows the FP8 values in the admitted wire buffer.
-                    self.run_on(rank, false, "expert_input_quant", &[("source_ptr", w.x.buffer.ptr),
-                        ("values_ptr", w.wire.buffer.ptr), ("scale_rows_ptr", unsafe {
-                            w.wire.buffer.ptr.cast::<u8>().add(self.cfg.hidden).cast() }),
-                        ("scale_mma_ptr", w.scratch.buffer.ptr)], &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)])?;
-                }
-                let input = tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr);
-                let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
-                // SAFETY: valid maximum-capacity startup input/routes stay live through the synchronization.
-                unsafe {
-                    experts.prime(input, routes, self.stream_of(rank))?;
-                    if experts.partial() == PartialDtype::F32 {
-                        for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                            if capacity <= rows || capacity == 4096 {
-                                experts.enqueue(layer, capacity.min(rows), input, routes, self.stream_of(rank), &mut || {})?;
-                            }
-                        }
-                        tp2.combine.partial(experts.output().cast(), w.shared.buffer.ptr.cast(),
-                            w.delta.buffer.ptr, rows, self.cfg.hidden, self.stream_of(rank))?;
-                    } else {
-                        self.run_on(rank, false, "add", &[("a", experts.output()), ("b", w.shared.buffer.ptr),
-                            ("out", w.delta.buffer.ptr)], &[Scalar::I32(rows as i32)])?;
-                    }
-                    self.library.cuda_stream_synchronize(self.stream_of(rank))?;
-                }
-                Ok(())
+                self.prime_lane(rank, tp2.ranks[rank].borrow_mut().as_mut(), &tp2.combine, w)?;
+                // SAFETY: the engine owns this stream.
+                unsafe { self.library.cuda_stream_synchronize(self.stream_of(rank)) }
             })?;
         }
         Ok(())
+    }
+
+    /// Every program of one card's lane, after its router and shared expert ran on `w`.
+    fn prime_lane(&self, rank: usize, experts: &mut (dyn RtxExpertLayer + 'a), combine: &FusedCombine<'a>,
+        w: &Workspace<'_>) -> Result<()> {
+        let rows = w.rows;
+        if experts.uses_fp8_input() {
+            let grid = self.quantize_grid.blocks(rows, self.cfg.hidden);
+            // SAFETY: the scale section follows the FP8 values in the admitted wire buffer.
+            self.run_on(rank, false, "expert_input_quant", &[("source_ptr", w.x.buffer.ptr),
+                ("values_ptr", w.wire.buffer.ptr), ("scale_rows_ptr", unsafe {
+                    w.wire.buffer.ptr.cast::<u8>().add(self.cfg.hidden).cast() }),
+                ("scale_mma_ptr", w.scratch.buffer.ptr)], &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)])?;
+        }
+        let input = tp2_input(experts, w.wire.buffer.ptr, w.x.buffer.ptr);
+        let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+        // SAFETY: the caller keeps the maximum-capacity startup input/routes live until it has synchronized the stream.
+        unsafe {
+            prime_programs(experts, input, routes, rows, self.stream_of(rank))?;
+        }
+        self.add_shared(rank, experts, combine, w, rows, w.delta.buffer.ptr)
+    }
+
+    /// The same for FP32 lanes on the one card: a decode graph that captures them must not load or bind anything.
+    fn prime_local(&self) -> Result<()> {
+        let Some((layers, Experts::LocalNative(local))) = &self.local else { return Ok(()) };
+        if !local.sums_f32() { return Ok(()); }
+        let decode = self.decode_workspace_of(0)?;
+        let lanes = self.prefill_slots_of(0, if self.pipelined() { self.prefill_waves } else { 1 })?;
+        let wide = self.prefill_rows >= self.decode_rows;
+        let w = if wide { &lanes[0] } else { decode.as_ref().context("priming decode workspace")? };
+        let (layer, rows) = (layers[0], w.rows);
+        let weights = &self.weights.layers[layer];
+        // SAFETY: startup owns this workspace and stream; no graph has been captured.
+        unsafe { self.library.cuda_zero_bytes_async(w.x.buffer, rows * self.cfg.hidden * 2, self.stream)?; }
+        self.router_on(0, w, weights, rows, &[Span { first: 0, rows }])?;
+        self.ffn(w, weights, self.cfg.moe_intermediate, if wide { PREFILL_CAP } else { decode_cap(rows) },
+            w.shared.buffer.ptr, Scalar::I32(rows as i32))?;
+        self.prime_lane(0, local.experts.borrow_mut().as_mut(), &local.combine, w)?;
+        // SAFETY: the engine owns this stream.
+        unsafe { self.library.cuda_stream_synchronize(self.stream) }
     }
 
     /// After graph warm-up: eager fixed-width prefill and decode diagnostics
@@ -2476,6 +2522,9 @@ impl<'a> GlmfEngine<'a> {
                 ensure!(local.layers == layers, "EXL3 lazy inventory differs from admitted local inventory");
                 local.resident.borrow().as_ref().context("local EXL3 weights must be installed before binding homes")?
                     .1.layers().to_vec()
+            }
+            Experts::LocalNative(local) => {
+                native_local_layers(local.experts.borrow().as_ref(), self.device)?
             }
             _ => anyhow::bail!("local expert backend required"),
         };
@@ -2888,26 +2937,33 @@ impl<'a> GlmfEngine<'a> {
                         &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)])?;
                 }
             }
-            let input = tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr);
-            let phase = if is_decode(cap) {
-                cuteafd_ffi::expert_usage::UsagePhase::Decode
-            } else {
-                cuteafd_ffi::expert_usage::UsagePhase::Prefill
-            };
-            // SAFETY: input/routes and expert scratch are rank-local and serialized on one stream.
-            unsafe { experts.enqueue_phase(phase, layer, rows, input, routes, self.stream_of(rank),
-                &mut || self.abort_tp2_or_terminate())?; }
-            let live_ptr = self.active_live_rows(rank);
-            if experts.partial() == PartialDtype::F32 {
-                // SAFETY: enqueue's raw FP32 output is copied into this lane's BF16 payload before scratch reuse.
-                unsafe { tp2.combine.partial_live(experts.output().cast(), w.shared.buffer.ptr.cast(), out,
-                    rows, self.cfg.hidden, live_ptr, self.stream_of(rank))?; }
-            } else {
-                self.run_on(rank, false, "add", &[("a", experts.output()), ("b", w.shared.buffer.ptr), ("out", out)],
-                    &[Scalar::I32(rows as i32)])?;
-            }
-            Ok(())
+            self.run_lane(rank, experts.as_mut(), &tp2.combine, layer, w, routes, rows, out, is_decode(cap))
         })
+    }
+
+    /// One card's routed experts and its shared expert's rows: leaves `bf16(routed + shared)` in `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_lane(&self, rank: usize, experts: &mut (dyn RtxExpertLayer + 'a), combine: &FusedCombine<'a>, layer: usize,
+        w: &Workspace<'_>, routes: Routes, rows: usize, out: *mut c_void, decode: bool) -> Result<()> {
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        let input = tp2_input(experts, w.wire.buffer.ptr, w.x.buffer.ptr);
+        let phase = if decode { UsagePhase::Decode } else { UsagePhase::Prefill };
+        // SAFETY: input/routes and expert scratch are rank-local and serialized on one stream.
+        unsafe { experts.enqueue_phase(phase, layer, rows, input, routes, self.stream_of(rank),
+            &mut || self.abort_tp2_or_terminate())?; }
+        self.add_shared(rank, experts, combine, w, rows, out)
+    }
+
+    fn add_shared(&self, rank: usize, experts: &dyn RtxExpertLayer, combine: &FusedCombine<'a>, w: &Workspace<'_>,
+        rows: usize, out: *mut c_void) -> Result<()> {
+        if experts.partial() == PartialDtype::F32 {
+            // SAFETY: enqueue's raw FP32 output is copied into this lane's BF16 payload before scratch reuse.
+            unsafe { combine.partial_live(experts.output().cast(), w.shared.buffer.ptr.cast(), out,
+                rows, self.cfg.hidden, self.active_live_rows(rank), self.stream_of(rank)) }
+        } else {
+            self.run_on(rank, false, "add", &[("a", experts.output()), ("b", w.shared.buffer.ptr), ("out", out)],
+                &[Scalar::I32(rows as i32)])
+        }
     }
 
     /// Serves MoE layers from `experts` (without, the engine stops at the first MoE layer).
@@ -2945,15 +3001,10 @@ impl<'a> GlmfEngine<'a> {
         validate_attention_shares(execution, self.weights.layers.iter().map(|layer| layer.attention_share), 0, 2)?;
         validate_attention_shares(execution, layers.iter().map(|layer| layer.attention_share), 1, 2)?;
         let rows = self.prefill_rows.max(self.decode_rows);
-        let exchange = PeerExchange::new_abortable(self.library, [RankDevice { device: self.device, stream: self.stream },
-            RankDevice { device, stream }], if self.kda_output_shard { 6 } else { 4 } * self.prefill_waves,
-            rows * self.cfg.hidden * (self.partial_bytes()
-                + if self.weights.layers.iter().chain(&layers).flat_map(|l| l.core.values())
-                    .any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
-                    || self.weights.layers.iter().chain(&layers).any(|layer|
-                        layer.attention_native.values().any(|w| w.layout.ranks > 1
-                            && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) { 2 } else { 0 }),
-            decode_peer_bytes(self.decode_rows, self.cfg.hidden))?;
+        let exchange = peer_exchange(self.library, [RankDevice { device: self.device, stream: self.stream },
+            RankDevice { device, stream }], self.prefill_waves, rows, self.cfg.hidden,
+            glmf_graphs::peer_value_bytes(self.kda_fp32_partials, core::split_input(self.weights.layers.iter().chain(&layers))),
+            self.kda_output_shard, self.decode_rows)?;
         exchange.trace_identity("glmf-target-main");
         // Compact state belongs only to whole MLA owners, or to both context halves.
         ensure!(self.index_cache == IndexCache::Keys || self.context_mode.is_some()
@@ -3957,7 +4008,7 @@ impl<'a> GlmfEngine<'a> {
                         }
                         if !found { cap = 0; }
                     }
-                    Some(Experts::LocalExl3(_)) | None => cap = 0,
+                    Some(Experts::LocalExl3(_) | Experts::LocalNative(_)) | None => cap = 0,
                     Some(Experts::Skip) => {},
                 }
             }
@@ -4315,8 +4366,10 @@ impl<'a> GlmfEngine<'a> {
             layer.attention == GlmNextAttention::Kda && layer.has("w_in_fp8")
     }
 
-    fn partial_bytes(&self) -> usize {
-        if self.kda_fp32_partials { 4 } else { 2 }
+    /// Where a slot of the exchange between the cards holds a split core's partials: behind the ordinary ones.
+    fn core_receive_offset(&self) -> Result<usize> {
+        Ok(usize::try_from(glmf_graphs::peer_slot_bytes(self.prefill_rows.max(self.decode_rows) as u64, self.cfg.hidden as u64,
+            glmf_graphs::peer_value_bytes(self.kda_fp32_partials, false)))?)
     }
 
     fn full_kda_norm(&self, w: &Workspace<'_>) -> *mut c_void {
@@ -5476,6 +5529,12 @@ impl<'a> GlmfEngine<'a> {
                     unsafe { self.library.cuda_stream_synchronize(self.stream)? };
                 }
             }
+            Experts::LocalNative(local) => {
+                shared()?;
+                let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+                return self.run_lane(0, local.experts.borrow_mut().as_mut(), &local.combine, index, w, routes, t,
+                    w.delta.buffer.ptr, decode);
+            }
             Experts::LocalExl3(local) => {
                 shared()?;
                 local.ensure(index, self.stream)?;
@@ -5682,6 +5741,10 @@ impl Drop for LiveRowsScope<'_, '_> {
 mod warm_exchange_tests;
 
 #[cfg(test)]
+#[path = "engine/prime_tests.rs"]
+mod prime_tests;
+
+#[cfg(test)]
 mod tp2_tests {
     use super::*;
     #[test]
@@ -5699,6 +5762,8 @@ mod tp2_tests {
             unsafe fn enqueue(&mut self, _: usize, _: usize, _: ExpertInput, _: Routes,
                 _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> { unreachable!() }
         }
+        let valid = || Rank { shard: RtxShard::Whole, partial: PartialDtype::Bf16, fp8: true, device: 4 };
+        assert_eq!(native_local_layers(&valid(), 4).unwrap(), [3, 7]);
         let wire = 0x1000usize as *mut c_void;
         let hidden = 0x2000usize as *mut c_void;
         for (partial, fp8) in [(PartialDtype::Bf16, true), (PartialDtype::F32, true), (PartialDtype::Bf16, false)] {
@@ -5708,6 +5773,13 @@ mod tp2_tests {
                 ExpertInput::Bf16(pointer) => { assert!(!fp8); assert_eq!(pointer, hidden); }
             }
         }
+        let mut wrong = valid(); wrong.shard = RtxShard::Tp2 { rank: 0 };
+        assert!(native_local_layers(&wrong, 4).is_err());
+        let mut fp32 = valid(); fp32.partial = PartialDtype::F32;
+        assert_eq!(native_local_layers(&fp32, 4).unwrap(), [3, 7], "the combine takes FP32 sums on one card too");
+        let mut wrong = valid(); wrong.fp8 = false;
+        assert!(native_local_layers(&wrong, 4).is_err());
+        assert!(native_local_layers(&valid(), 0).is_err());
     }
 
     #[test]

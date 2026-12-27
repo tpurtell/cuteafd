@@ -1,4 +1,4 @@
-//! One coordinator receives the bundled tower after the target group drains.
+//! One card receives the bundled tower after the target group drains.
 //! The serving thread retains the Contribution and commits only after both groups succeed.
 use super::*;
 use crate::shared::{
@@ -34,7 +34,7 @@ impl Tower {
         };
         let spec = TowerSpec::glm_flash_view(view, 4096)?;
         ensure!(
-            rank < 2 && spec.native.weight_bytes == encoder.weights,
+            spec.native.weight_bytes == encoder.weights,
             "GLM Flash RTX tower differs from admission"
         );
         Ok(Some(Self {
@@ -52,7 +52,7 @@ impl Tower {
 
     pub(super) fn validate(
         tower: Option<Self>,
-        devices: &[Device<'_>; 2],
+        devices: &[Device<'_>],
         media: &Records,
     ) -> Result<()> {
         ensure!(
@@ -68,7 +68,7 @@ impl Tower {
             );
             return Ok(());
         };
-        let device = devices[tower.rank].id;
+        let device = devices.get(tower.rank).context("GLM Flash RTX tower outside the launch's cards")?.id;
         ensure!(
             media.media.len() == 1
                 && !media.operands.is_empty()

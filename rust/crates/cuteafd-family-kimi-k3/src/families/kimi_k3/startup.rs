@@ -543,12 +543,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     }).collect();
     let reserves: [u64; RANKS] = std::array::from_fn(|rank|
         graph_policies.get(rank).map_or(0, |policy| policy.bytes));
-    let mut fixed = if RANKS == 2 { exchange_demands(unit, diagnostics)? } else { vec![] };
-    if core.needs_f32_peer_receive(RANKS) {
-        for rank in 0..RANKS {
-            fixed.push(core.native_attention_receive_demand(unit, rank as u8, RANKS)?);
-        }
-    }
+    let mut fixed = if RANKS == 2 { exchange_demands(&core, unit, diagnostics)? } else { vec![] };
     if let Some(layout) = &draft_layout {
         fixed.extend(cuteafd_loader_kimi_k3::families::kimi_k3::draft::bridge_demands(layout, rows, RANKS)?);
         if core.projections.contains_key("language_model.lm_head") {
@@ -914,13 +909,10 @@ pub(super) fn code_demand(rank: usize, pending: u64) -> Result<Demand> {
     cuteafd_loader_kimi_k3::families::kimi_k3::allocation::code_demand(rank, pending, 2)
 }
 
-use cuteafd_loader_kimi_k3::families::kimi_k3::core::exchange_recv_bytes;
+pub(super) use cuteafd_loader_kimi_k3::families::kimi_k3::allocation::exchange_demands;
 
-pub(super) fn exchange_demands(rows: usize, diagnostics: bool) -> Result<Vec<Demand>> {
-    let progress = if diagnostics { (2 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256) } else { 0 };
-    (0..2).map(|rank| cuteafd_loader_kimi_k3::families::kimi_k3::allocation::exchange_demand(
-        rows, rank, progress)).collect()
-}
+#[cfg(test)]
+use cuteafd_loader_kimi_k3::families::kimi_k3::core::exchange_recv_bytes;
 
 #[cfg(test)]
 mod tests {
@@ -1225,13 +1217,17 @@ mod tests {
     #[test]
     fn bf16_partial_receivers_and_admission_use_the_same_exact_extent()->Result<()> {
         for rows in [1,8,64,4096] {for diagnostics in [false,true] {
-            let native=exchange_demands(rows,diagnostics)?;
-            assert_eq!(exchange_recv_bytes(rows)?,rows*HIDDEN*2);
+            let native = exchange_demands(&CoreInventory::default(), rows, diagnostics)?;
+            assert_eq!(exchange_recv_bytes(rows)?, rows * HIDDEN * 2);
             for rank in 0..2 {
-                let progress=if diagnostics {(2*std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256)}else{0};
-                assert_eq!(native[rank].bytes as usize,rows*HIDDEN*2+256+256
-                    +progress);
-                assert_eq!(native[rank].basis,Basis::Exact);
+                let owners = native.iter().filter(|d| d.gpu == rank).collect::<Vec<_>>();
+                assert!(owners.iter().all(|d| d.basis == Basis::Exact));
+                let mut expected = vec![rows * HIDDEN * 2, 256];
+                if diagnostics {
+                    expected.push((2 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256));
+                }
+                expected.push(256);
+                assert_eq!(owners.iter().map(|d| d.bytes as usize).collect::<Vec<_>>(), expected);
             }
         }}
         assert!(exchange_recv_bytes(0).is_err());

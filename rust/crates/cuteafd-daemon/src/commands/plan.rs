@@ -22,11 +22,8 @@ fn clamp_qwen4_moe_mtp_depth(depth: usize) -> usize {
     }
 }
 
-/// The coordinator GPU cap: `--gpu-memory-cap`, else the RTX PRO 6000's
-/// CUDA-reported total (`placement::inventory::PRO_TOTAL_BYTES`), what the
-/// runtime's own sample sees.
 fn coordinator_bytes(args: &PlanArgs) -> u64 {
-    args.memory.policy().gpu_cap.unwrap_or(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)
+    crate::shared::memory::budget::coordinator_capacity(&args.memory.policy())
 }
 
 /// The planning options `args` name, validated before any checkpoint is read.
@@ -180,6 +177,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_draft_kv: Some(args.kv.dense_qwen_draft),
                 minimax_kv: args.kv.minimax, minimax_draft_kv: args.kv.minimax_draft,
                 ml4_draft_kv: args.kv.ml4_draft,
+                ling33_draft_kv: args.kv.ling33_draft,
                 kimi_mla_draft_kv: args.kv.kimi_mla_draft,
                 hy4_flash_kv: args.kv.hy4_flash,
                 draft_context_window: args.draft_context_window,
@@ -691,6 +689,10 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     if matches!(family, "hy4" | "ling33") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
+    // Without a drafter there are no rings, so their record is checked but not named.
+    if family == "ling33" && args.speculator == "dspark" && args.kv.ling33_draft != cuteafd_core::MlaKvLayout::Fp8 {
+        resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ling33_draft.label()), None, "", "")));
+    }
     if family == "ergo" && args.draft_fp8.is_none() {
         // SPECULATOR_FP8 (#598): unset, auto and on store the drafter body in FP8; off keeps BF16.
         args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
@@ -1023,6 +1025,7 @@ pub(crate) struct PlanKv {
     pub(crate) minimax: cuteafd_ffi::minimax_m3::KvLayout,
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
+    pub(crate) ling33_draft: cuteafd_core::MlaKvLayout,
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
     pub(crate) hy4_flash: cuteafd_loader_hy4::families::hy4_flash::records::KvFormats,
     pub(crate) step5: cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats,
@@ -1043,7 +1046,7 @@ impl Default for PlanKv {
         let layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
         Self { lfm3: Default::default(), mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, ernie_draft: layout.ernie_draft_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
-            ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
+            ml4_draft: layout.ml4_draft_kv, ling33_draft: layout.ling33_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
             nemochonk: layout.nemochonk_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
@@ -1068,7 +1071,8 @@ const DRAFT_KV_CACHE: &str = "DRAFT_KV_CACHE";
 fn kv_cache_keys(family: &str) -> &'static [&'static str] {
     match family {
         "glm5" | "glm5_flash" | "glm54" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
-        "hy4" | "ling3" | "ling33" => &[MLA_KV_CACHE],
+        "hy4" | "ling3" => &[MLA_KV_CACHE],
+        "ling33" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
@@ -1311,6 +1315,14 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             let precision = draft_choice.map(str::parse::<KvPrecision>).transpose()
                 .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
             args.kv.ml4_draft = cuteafd_core::MlaKvLayout::ml4_draft_with(precision, serving.glm)
+                .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
+        }
+        // The rings of Ling-3.3's drafter are windowed MLA records: `fp8`, `bf16` or `i8`, whatever the target stores.
+        "ling33" => {
+            let named = draft_choice.map(str::parse::<KvPrecision>).transpose()
+                .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
+            args.kv.ling33_draft = cuteafd_core::KvFormatSet { draft: named, ..Default::default() }
+                .draft_mla(cuteafd_core::MlaKvLayout::Fp8, cuteafd_core::DraftRing::Windowed)
                 .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
         }
         // FP8 is the public default/refusal. The hidden direct qualification
@@ -1899,6 +1911,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if family == "glm54" && args.speculator != "off" {
             layout.glm5_drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
         }
+        if family == "ling33" && args.speculator == "dspark" {
+            layout.ling33_drafter_snapshot = Some(file_args(args.clone(), &snapshot)?.drafter_snapshot
+                .context("Ling-3.3's plan with a drafter needs its checkpoint (--drafter-snapshot)")?);
+        }
         if family == "muse_glimmer" && args.speculator != "off" {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.glimmer_drafter_snapshot = Some(resolved.drafter_snapshot
@@ -2432,6 +2448,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
                     args.attention.core_view,
                 )?) => "dfly2",
         "glm5" | "glm5_flash" | "glm54" | "muse_spark" | "muse_glimmer" => "dflash2",
+        "ling33" => cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR,
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
@@ -2496,12 +2513,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     } else if (args.include_speculator || args.drafter_snapshot.is_some()) && args.speculator == "off" {
         args.speculator = if matches!(family, "kimi_k3" | "muse_spark" | "muse_glimmer" | "qwen4_moe") && args.drafter_snapshot.is_some() { "dflash2".into() }
             else if matches!(family, "mimo_v2" | "qwen4_moe") && args.include_speculator { "mtp".into() }
+            else if family == "ling33" { "dspark".into() }
             else { default.into() };
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
+        | ("ling33", "dspark") | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         (_, "mtp") if declared_mtp.is_some() => true,
         _ => false,
@@ -2604,6 +2622,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm54", "dflash2") => Some(cuteafd_loader_glm54::families::glm54::draft::MODEL),
+                ("ling33", "dspark") => Some(cuteafd_loader_ling33::families::ling33::draft::MODEL),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
                 ("qwen4_moe", "dflash2") => Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID),
                 ("ergo", "dspark") => Some(cuteafd_loader_ergo::families::ergo::DSPARK_MODEL),
@@ -2632,6 +2651,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "glm54" && model == cuteafd_loader_glm54::families::glm54::draft::MODEL {
                         return Some(cuteafd_loader_glm54::families::glm54::draft::REVISION);
+                    }
+                    if family == "ling33" && model == cuteafd_loader_ling33::families::ling33::draft::MODEL {
+                        return Some(cuteafd_loader_ling33::families::ling33::draft::REVISION);
                     }
                     if family == "ergo" && model == cuteafd_loader_ergo::families::ergo::DSPARK_MODEL {
                         return Some(cuteafd_loader_ergo::families::ergo::DSPARK_REVISION);
@@ -3965,11 +3987,19 @@ mod tests {
         for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         // Ling-3.3 sizes what its launcher offers, which is the same.
-        let offered = launcher.lines().find(|line| line.trim_start().starts_with("ling33) echo")).unwrap().split('\'').nth(1).unwrap()
-            .strip_prefix("MLA_KV_CACHE ").unwrap().split(' ').collect::<Vec<_>>();
+        let ling = launcher.lines().find(|line| line.trim_start().starts_with("ling33) printf")).unwrap();
+        let offered = ling.split('\'').find_map(|part| part.strip_prefix("MLA_KV_CACHE ")).unwrap().split(' ').collect::<Vec<_>>();
         assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
         for value in offered { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
+        // And the rings of its drafter, whatever the target's records are.
+        let rings = ling.split('\'').find_map(|part| part.strip_prefix("DRAFT_KV_CACHE ")).unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(rings, ["fp8", "bf16", "i8"]);
+        for value in rings { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", "i4m"), ("DRAFT_KV_CACHE", value)]).unwrap().ling33_draft.label(), value); }
+        for value in ["i4", "i8:i8", "i4m"] { assert!(resolved_kv("ling33", &[("DRAFT_KV_CACHE", value)]).is_err(), "{value}"); }
+        // The launcher's default speculator is the plan's.
+        let line = format!("ling33_auto_speculator={}", cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR);
+        assert_eq!(include_str!("../../../../../scripts/launch/run-family.sh").lines().filter(|found| *found == line).count(), 1, "{line}");
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4539,6 +4569,41 @@ mod tests {
                     .remove("mla_kv_cache").map(|setting| setting.value);
                 assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{family} {record}");
                 assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+            }
+        }
+    }
+
+    /// Ling-3.3 drafts only with dSpark, and only when asked: `auto` is the launcher's default. A plan that drafts
+    /// names its rings unless they are FP8, and one that does not names none.
+    #[test]
+    fn a_ling33_plan_drafts_with_dspark_when_asked_and_names_its_rings() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I8};
+        use cuteafd_loader_ling33::families::ling33::draft::AUTO_SPECULATOR;
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = |speculator: &str, cfg: &[(&str, &str)]| {
+            let mut request = args(dir.path(), 0, false);
+            (request.speculator, request.drafter_snapshot) = (speculator.into(), (speculator == "dspark").then(|| dir.path().join("drafter")));
+            let cfg = cfg.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            resolve_speculator(&mut request, dir.path(), "ling33", &cfg).map(|()| request)
+        };
+        assert_eq!(resolved("auto", &[]).unwrap().speculator, AUTO_SPECULATOR);
+        assert_eq!(resolved("auto", &[("SPECULATOR", "dspark")]).unwrap().speculator, "dspark");
+        assert_eq!(resolved("auto", &[("SPECULATOR", "off")]).unwrap().speculator, "off");
+        // A drafter that is named is used, whatever the default is.
+        let mut named = args(dir.path(), 0, false);
+        named.drafter_snapshot = Some(dir.path().join("drafter"));
+        resolve_speculator(&mut named, dir.path(), "ling33", &Default::default()).unwrap();
+        assert_eq!(named.speculator, "dspark");
+        for refused in ["mtp", "dflash2"] {
+            assert!(format!("{:#}", resolved(refused, &[]).unwrap_err()).contains("does not apply to ling33"), "{refused}");
+        }
+        for speculator in ["off", "dspark"] {
+            for rings in [Fp8, Bf16, I8] {
+                let mut request = resolved(speculator, &[]).unwrap();
+                request.kv.ling33_draft = rings;
+                let named = resolve_settings(&mut request, "ling33", &Default::default()).unwrap().remove("draft_kv_cache").map(|setting| setting.value);
+                assert_eq!(named, (speculator == "dspark" && rings != Fp8).then(|| rings.label().into()), "{speculator} {rings}");
+                assert_eq!(options(&request).unwrap().layout.unwrap().ling33_draft_kv, rings);
             }
         }
     }

@@ -733,10 +733,25 @@ pub fn prefill_shape_with(rows: usize, waves: usize, unit: Option<usize>)
     Ok(cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: plan.unit_rows, waves: plan.waves })
 }
 
-pub fn exchange_demand(rows: usize, rank: u8, progress: usize) -> Result<Demand> {
-    let recv = super::core::exchange_recv_bytes(rows)?;
-    let bytes = recv + 256 + 256 + progress;
-    Ok(Demand::new(rank, Category::Workspace, "Kimi peer/abort controls", bytes as u64, Basis::Exact))
+/// One TP2 receive per GPU. F32 partials widen this same buffer. The shared
+/// exchange allocates its control, optional progress and abort words separately.
+pub fn exchange_demands(core: &super::core::CoreInventory, rows: usize, diagnostics: bool) -> Result<Vec<Demand>> {
+    let storage = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(
+        1, core.attention_receive_bytes(rows, 2)?, diagnostics)?;
+    let mut demands = Vec::new();
+    for rank in 0..2 {
+        for (group, bytes) in [
+            ("Kimi peer receive", storage.receive_bytes),
+            ("Kimi peer control", storage.control_bytes),
+            ("Kimi peer progress", storage.progress_bytes),
+            ("Kimi peer abort", 256),
+        ] {
+            if bytes != 0 {
+                demands.push(Demand::new(rank, Category::Transport, group, bytes as u64, Basis::Exact));
+            }
+        }
+    }
+    Ok(demands)
 }
 
 pub const CODE_OWNER: &str = "Kimi selected-program loaded code";
@@ -845,18 +860,15 @@ pub fn baseline_demands_for_ranks_rows(cfg: &KimiK3Config, manifest: &serde_json
             || heads || rank == usize::from(owners[layer]))?;
     let mut demands = vec![spark_demand_on(shape, 0, spark_ranks, (physical_ranks - 1) as u8, format)?];
     demands.extend(graph_reserve_demands(crate::serving_capacity::kimi_prewarm::KimiCoreFormat::from_inventory(core), physical_ranks, decode_graphs)?);
+    if physical_ranks == 2 {
+        demands.extend(exchange_demands(core, unit, cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?);
+    }
     for rank in 0..physical_ranks {
         demands.push(Demand::new(rank as u8, Category::Workspace, "Kimi lane 0 native operands",
             layout.bytes()? as u64, Basis::Exact));
         demands.push(Demand::new(rank as u8, Category::Workspace, "Kimi lane 0 token IO",
             io_extents_for_ranks_rows(cfg.vocab_size, rank, rows, core.compact_head(), physical_ranks, decode_rows)?
                 .into_iter().sum::<usize>() as u64, Basis::Exact));
-        if physical_ranks == 2 {
-            demands.push(exchange_demand(unit, rank as u8, 0)?);
-            if core.needs_f32_peer_receive(physical_ranks) {
-                demands.push(core.native_attention_receive_demand(unit, rank as u8, physical_ranks)?);
-            }
-        }
         // Active state and retained marks are charged by the caller's mark policy.
         demands.extend(kda_demands_for_heads_rows(cfg.kda_layers(), slots, 1, 1, rank as u8,
             cfg.kda_heads / physical_ranks, decode_rows)?.into_iter()
@@ -1176,8 +1188,11 @@ mod tests {
             &core, false, 6, 1, cuteafd_core::SparkReplyFormat::Bf16, 96)?;
         let pair = baseline_demands(&cfg, &manifest, 8256, shape, 262144, 16, 8, &core, false, 6, cuteafd_core::SparkReplyFormat::Bf16)?;
         assert!(single.iter().all(|d| d.gpu == 0));
-        assert!(!single.iter().any(|d| d.group == "Kimi peer/abort controls"));
-        assert_eq!(pair.iter().filter(|d| d.group == "Kimi peer/abort controls").count(), 2);
+        assert!(!single.iter().any(|d| d.group.starts_with("Kimi peer ")));
+        let peer = pair.iter().filter(|d| d.group.starts_with("Kimi peer ")).collect::<Vec<_>>();
+        let expected = exchange_demands(&core, 2752, cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?;
+        assert_eq!(peer.iter().map(|d| (d.gpu, &d.group, d.bytes)).collect::<Vec<_>>(),
+            expected.iter().map(|d| (d.gpu, &d.group, d.bytes)).collect::<Vec<_>>());
         let bytes = |demands: &[Demand], group: &str| demands.iter().filter(|d| d.group == group)
             .map(|d| d.bytes).sum::<u64>();
         for group in ["Kimi lane 0 token IO", "Kimi KDA replay", "Kimi Spark lane 0 latent intake"] {

@@ -7,7 +7,6 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 clap.workspace = true
 cuteafd-api = { path = "../cuteafd-api" }
 cuteafd-bench = { path = "../cuteafd-bench" }

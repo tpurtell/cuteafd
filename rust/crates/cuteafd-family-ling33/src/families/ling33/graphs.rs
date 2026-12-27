@@ -42,6 +42,25 @@ pub fn sections(list: &Schedule, gpus: usize, on_cards: &BTreeSet<usize>) -> Vec
     }).filter(|section| section.launches.iter().any(|&launches| launches > 2)).collect()
 }
 
+/// A GPU's graphs of one bucket: those of steps whose rows are final, and those that steps whose rows may be rejected
+/// have besides, with the launches that each set holds. Every bucket has the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Census {
+    pub graphs: usize,
+    pub launches: usize,
+    pub spec_graphs: usize,
+    pub spec_launches: usize,
+}
+
+/// What the graphs of `sections` are on GPU `gpu`. A section has a second graph only where a launch of the GPU is told
+/// that rows may be rejected ([`Graphs::key`]).
+pub fn census(sections: &[Section], gpu: usize) -> Census {
+    let held = |spec: bool| sections.iter().map(|section| section.launches[gpu]).zip(sections.iter().map(|section| section.speculates[gpu]))
+        .filter(|&(launches, speculates)| launches > 2 && (speculates || !spec)).fold((0, 0), |(graphs, all), (launches, _)| (graphs + 1, all + launches));
+    let ((graphs, launches), (spec_graphs, spec_launches)) = (held(false), held(true));
+    Census { graphs, launches, spec_graphs, spec_launches }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
     /// The section's first launch.

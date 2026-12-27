@@ -9,6 +9,44 @@ use crate::shared::qwen::scheduler::Prompt;
 
 use crate::shared::qwen::Encoder;
 
+use crate::shared::placement::preweight::{MediaOwner, PostMedia, PreweightRankWitness, SparkPreweight};
+use cuteafd_loader_placement::placement::planner::Budget;
+use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
+
+/// Reconcile each worker against the same tower owners as the placement solve.
+/// Keep both the pre-media budget and the measured intervals for qualification.
+pub(super) fn spark_budgets(
+    preweight: &SparkPreweight, ranks: usize, serving_encoder: Option<&EncoderPlacement>, cap: Option<u64>,
+) -> Result<(Vec<Budget>, Vec<PreweightRankWitness>)> {
+    use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
+
+    let mut owners = Vec::new();
+    if let Some(placement) = serving_encoder {
+        for rank in placement.spark_ranks() {
+            let planned = encoder::spark_planned_vision(placement, rank)?;
+            let reconcile = move |sample: PostMedia| {
+                Ok(encoder::reconcile_spark_post_media_preweight_free(
+                    placement, rank, sample.physical_bytes, sample.pre_media_free,
+                    sample.post_media_free, sample.media_reserved_bytes,
+                )?.reconciled_pre_media_free)
+            };
+            owners.push((planned, reconcile));
+        }
+    }
+    let media = owners.iter().map(|(planned, reconcile)| MediaOwner {
+        rank: planned.rank,
+        planned_vision_bytes: Some(planned.total_resident_bytes()),
+        planned_native_ledger_bytes: Some(planned.native_ledger_bytes()),
+        planned_blas_bytes: Some(planned.blas_bytes),
+        reconcile,
+    }).collect::<Vec<_>>();
+    preweight.budgets_with_witness(ranks, &media, cap, cuteafd_loader_placement::placement::reserve::spark())
+}
+
+pub(super) fn expert_budget(budget: &Budget, witness: &PreweightRankWitness) -> Result<u64> {
+    Ok(budget.available()?.saturating_sub(witness.planned_vision_bytes.unwrap_or(0)))
+}
+
 fn vision_config(mode: MediaMode, snapshot: &std::path::Path) -> Result<Option<serde_json::Value>> {
     if mode == MediaMode::Off { return Ok(None); }
     let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
