@@ -3581,6 +3581,9 @@ mod wave_pulls {
         assert!(gap.in_gap > u64::from(WAVES), "the gap holds more than one chunk: {}", gap.in_gap);
         assert_eq!(gap.in_wave, 0, "arm 2 never issues after the post");
         assert_eq!(gap.bytes, link.reads.len() as u64 * (512 << 10));
+        assert!(gap.carried.len() > WAVES as usize / 2);
+        assert!(gap.carried.iter().sum::<u64>() <= gap.in_gap * (512 << 10));
+        assert!(gap.carried.iter().any(|&bytes| bytes >= 1 << 20));
         for rank in 0..3 {
             let own: Vec<_> = link.reads.iter().filter(|read| read.0 == rank).map(|read| read.1).collect();
             assert_eq!(own, (0..own.len() as u64).collect::<Vec<_>>());

@@ -95,6 +95,8 @@ pub struct Pulls {
     /// Bytes issued since the landing (arms 2, 3) or the post (arm 4) counted by `turn`.
     turn: u64, issued: u64, gap_ns: u64, chunk_ns: u64,
     gaps: Vec<u64>, chunks: Vec<u64>, pub bytes: u64, pub in_gap: u64, pub late: u64, pub in_wave: u64,
+    /// Bytes that arrived in the current gap; per finished gap (without the first 32).
+    here: u64, pub carried: Vec<u64>,
 }
 fn quantile(values: &[u64], q: f64) -> u64 {
     let mut sorted = values.to_vec();
@@ -108,7 +110,8 @@ impl Pulls {
         // 11.7 GB/s on one Spark link (#460) until enough chunks were timed.
         let chunk_ns = (cell.chunk as f64 / 11.7) as u64 + 10_000;
         Self { cell, flights: vec![None; next.len()], next, first: view, seen: view, turn: 0, issued: 0, gap_ns: 0, chunk_ns,
-            gaps: Vec::with_capacity(1 << 16), chunks: Vec::with_capacity(1 << 18), bytes: 0, in_gap: 0, late: 0, in_wave: 0 }
+            gaps: Vec::with_capacity(1 << 16), chunks: Vec::with_capacity(1 << 18), bytes: 0, in_gap: 0, late: 0, in_wave: 0,
+            here: 0, carried: Vec::with_capacity(1 << 16) }
     }
     pub fn idle(&self) -> bool { self.flights.iter().all(Option::is_none) }
     fn may_issue(&self, now: u64, v: &View, place: usize) -> bool {
@@ -127,9 +130,11 @@ impl Pulls {
         let v = stamps.view();
         if v.posts == self.seen.posts + 1 && self.seen.gap() && self.seen.lands > self.first.lands {
             self.gaps.push(v.post_ns.saturating_sub(self.seen.land_ns));
+            if self.gaps.len() > 32 { self.carried.push(self.here); }
             if self.gaps.len() >= 32 { self.gap_ns = quantile(recent(&self.gaps), 0.05); }
             if self.chunks.len() >= 32 { self.chunk_ns = quantile(recent(&self.chunks), 0.9); }
         }
+        if v.posts != self.seen.posts { self.here = 0; }
         self.seen = v;
         for rank in 0..self.flights.len() {
             let Some(flight) = self.flights[rank] else { continue };
@@ -138,7 +143,7 @@ impl Pulls {
             self.chunks.push(now_ns() - flight.issued);
             self.bytes += self.cell.chunk as u64;
             if !flight.in_gap { self.in_wave += 1 }
-            else if stamps.view().posts == flight.posts { self.in_gap += 1 }
+            else if stamps.view().posts == flight.posts { self.in_gap += 1; self.here += self.cell.chunk as u64 }
             else { self.late += 1 }
         }
         if stop || self.cell.arm == 1 { return Ok(()); }
@@ -164,7 +169,8 @@ impl Pulls {
         serde_json::json!({ "id": c.id, "arm": c.arm, "chunk": c.chunk, "stagger_ns": c.stagger_ns, "readers": c.readers,
             "quota": c.quota, "waves": self.seen.lands - self.first.lands, "bytes": self.bytes, "chunks": self.chunks.len(),
             "chunks_done_in_gap": self.in_gap, "chunks_open_at_next_post": self.late, "chunks_issued_in_wave": self.in_wave,
-            "gap_ns": {"n": self.gaps.len(), "p5": quantile(&self.gaps, 0.05), "p50": quantile(&self.gaps, 0.5), "p95": quantile(&self.gaps, 0.95)},
+            "carried": {"p1": quantile(&self.carried, 0.01), "p5": quantile(&self.carried, 0.05), "p50": quantile(&self.carried, 0.5)},
+            "gap_ns": {"n": self.gaps.len(), "p1": quantile(&self.gaps, 0.01), "p5": quantile(&self.gaps, 0.05), "p50": quantile(&self.gaps, 0.5), "p95": quantile(&self.gaps, 0.95)},
             "chunk_ns": {"p50": quantile(&self.chunks, 0.5), "p99": quantile(&self.chunks, 0.99)}, "chunks_compared_equal": compared })
     }
 }
