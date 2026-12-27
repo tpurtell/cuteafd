@@ -58,8 +58,8 @@ impl Family for GlmFlash {
     }
 
     fn fitq2_staged_layout(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>) -> bool {
-        ctx.options.layout.is_some() && ctx.rtx_gpus == 2
-            && ctx.options.placement.spark_ranks() == 0
+        ctx.options.layout.is_some() && matches!(ctx.rtx_gpus, 1 | 2)
+            && matches!(ctx.options.placement.spark_ranks(), 0 | 1 | 2 | 4 | 8)
             && ctx.options.draft_ownership.is_none_or(|d| d == cuteafd_loader_plan::plan::spec::DraftOwnership::None)
     }
 
