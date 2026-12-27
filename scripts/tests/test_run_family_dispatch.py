@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
-from launcher_sandbox import copy_input, serialized_stub_log
+from launcher_sandbox import DOCKER_STARTED_CONTAINER, copy_input, serialized_stub_log
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
@@ -1414,8 +1414,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                 stream.write('case "$*" in *spark_tp_roles*|*"python3 -"*"tp"[1-8]*) echo "${STUB_SPARK_ROLES:-tp2}" ;; *"docker container inspect"*) exit 1 ;; esac\n')
         if tool == "docker":
             stub = (bin_dir / tool).read_text()
-            intercept = ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
-                         'inspect*State.Status*) echo running; exit 0 ;; '
+            intercept = DOCKER_STARTED_CONTAINER + ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
                          'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
                          'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
             if native_fixture is not None and not wip:
@@ -5090,6 +5089,7 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
         path, {"model_type": "deepseek_v4"}, "test/dsv4",
         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="deepseek_v4"),
     pytest.param(lambda path, extra: _ergo_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra), id="ergo"),
+    pytest.param(lambda path, extra: _ling33_launch(path, "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\n" + extra), id="ling33"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""

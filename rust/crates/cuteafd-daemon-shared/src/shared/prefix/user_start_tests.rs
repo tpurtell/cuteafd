@@ -212,3 +212,51 @@ async fn glm54_is_cut_in_front_of_the_first_user_message() -> Result<()> {
     ensure!(openings.len() == 3, "the template opens a prompt with Low, High or Max: {openings:?}");
     Ok(())
 }
+
+/// Ling-3.3-flash's template writes a batch of tool responses in the order of the calls they answer, which Ling-3.2's
+/// does not. A conversation whose responses come in another order still has its first user message where a new
+/// conversation with the same system part has it, and a message start in front of every later message.
+#[tokio::test]
+async fn ling33_tool_responses_out_of_order_leave_the_first_user_message_where_it_is() -> Result<()> {
+    let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
+    let repo = "inclusionAI--Ling-3.3-flash";
+    let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
+    let snapshot = std::fs::read_dir(&snapshots).with_context(|| format!("{}", snapshots.display()))?.next().context("no snapshot")??.path();
+    let mut profile = ModelProfile::new(repo, ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(&snapshot)?))).with_tokenizer(&snapshot)?;
+    profile.gateway = Some(Arc::new(GatewayMount { models: ModelMap::official_names(profile.id.clone()),
+        snapshot: Some(snapshot.clone()), search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
+    let (ids, role) = (header_ids(&snapshot, LING_USER)?, super::marker_ids(&snapshot, &["<role>"])?);
+    let body = |messages: Value| json!({"system": "rules\nSYSTEM_PART", "messages": messages,
+        "tools": [{"name": "look", "description": "Looks. TOOL_PART", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}}]});
+    let question = json!({"role": "user", "content": "apples QUESTION"});
+    let calls = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "call_one", "name": "look", "input": {"q": "one"}},
+        {"type": "tool_use", "id": "call_two", "name": "look", "input": {"q": "two"}}]});
+    let results = |order: [&str; 2]| json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": format!("call_{}", order[0]), "content": format!("RESULT_{}", order[0])},
+        {"type": "tool_result", "tool_use_id": format!("call_{}", order[1]), "content": format!("RESULT_{}", order[1])},
+        {"type": "text", "text": "and now? FOLLOW_UP"}]});
+    let new = token_ids(&profile, &tokenizer, body(json!([question.clone()]))).await?;
+    let start = first_header(&new, &ids).context("no user message")?;
+    let mut rendered = Vec::new();
+    for order in [["one", "two"], ["two", "one"]] {
+        let turns = token_ids(&profile, &tokenizer, body(json!([question.clone(), calls.clone(), results(order)]))).await?;
+        assert_eq!(first_header(&turns, &ids), Some(start), "{order:?}");
+        // The whole first message is shared with the new conversation, up to where the template ends it.
+        let shared = new.iter().zip(&turns).take_while(|(x, y)| x == y).count();
+        ensure!(shared > start + ids.len(), "{order:?}: start {start}, shared {shared}");
+        let (before, after) = (tokenizer.decode_ids(&turns[..start], false)?.text, tokenizer.decode_ids(&turns[start..], false)?.text);
+        assert!(before.contains("SYSTEM_PART") && before.contains("TOOL_PART") && !before.contains("QUESTION") && !before.contains("RESULT_"), "{order:?}: {before}");
+        let place = |what: &str| after.find(what).with_context(|| format!("{order:?}: no {what} in {after}"));
+        let (question, one, two, follow) = (place("QUESTION")?, place("RESULT_one")?, place("RESULT_two")?, place("FOLLOW_UP")?);
+        // In the order of the calls, whatever order the client sent them in.
+        assert!(question < one && one < two && two < follow, "{order:?}: {after}");
+        // The system part, the question, the calls, the responses, and the answer to come.
+        let starts = turns.iter().filter(|id| role.contains(id)).count();
+        assert!(starts >= 5 && turns[start..].iter().filter(|id| role.contains(id)).count() == starts - turns[..start].iter().filter(|id| role.contains(id)).count(), "{order:?}");
+        eprintln!("{order:?}: first user message at {start} of {}, {starts} message starts\n{after}", turns.len());
+        rendered.push(turns);
+    }
+    assert_eq!(rendered[0], rendered[1], "the order of the responses changes the prompt");
+    Ok(())
+}

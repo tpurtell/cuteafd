@@ -380,7 +380,7 @@ fn walk(folder: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The codes that FITQ 2.0 stores a matrix in.
-const CODES: [&str; 15] = ["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+const CODES: [&str; 16] = ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
 
 /// A width map of the converter (`qf-widthmap/1`): the code of every matrix it chose one for, and the experts' codes.
 struct WidthMap {

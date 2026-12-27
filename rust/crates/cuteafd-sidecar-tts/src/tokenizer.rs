@@ -75,6 +75,8 @@ impl Qwen3TtsTokenizer {
             merges.push(json!([lhs, rhs]));
         }
 
+        drop(merges_raw);
+
         let mut added_tokens: Vec<(u64, String, Value)> = Vec::new();
         if cfg_path.is_file() {
             let cfg: Value = serde_json::from_slice(
@@ -116,7 +118,7 @@ impl Qwen3TtsTokenizer {
             added_tokens.iter().map(|(id, c, _)| (*id, c.clone())).collect();
         let added_tokens_json: Vec<Value> = added_tokens.into_iter().map(|(_, _, v)| v).collect();
 
-        let doc = json!({
+        let mut doc = json!({
             "version": "1.0",
             "truncation": null,
             "padding": null,
@@ -161,13 +163,16 @@ impl Qwen3TtsTokenizer {
                 "end_of_word_suffix": "",
                 "fuse_unk": false,
                 "byte_fallback": false,
-                "ignore_merges": false,
-                "vocab": vocab,
-                "merges": merges
+                "ignore_merges": false
             }
         });
 
+        // json! serializes interpolated values by reference. Move the two large
+        // tables instead, then release them before constructing the native BPE.
+        doc["model"]["vocab"] = vocab;
+        doc["model"]["merges"] = Value::Array(merges);
         let bytes = serde_json::to_vec(&doc)?;
+        drop(doc);
         let inner = tokenizers::Tokenizer::from_bytes(&bytes)
             .map_err(|e| anyhow::anyhow!("constructing Qwen2 BPE tokenizer: {e}"))?;
         for (expected_id, content) in added_tokens_check {

@@ -2,6 +2,7 @@
 pub mod audio;
 pub(super) mod glimmer;
 pub mod video;
+pub mod glm54;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::{media::decode_pixels_bounded, media::EncoderId, media::ImageProcessor, media::PreparedImage, media::PreprocessId, media::ProcessorConfig};
 use serde_json::Value;

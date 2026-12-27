@@ -10,7 +10,7 @@ use cuteafd_loader_glm5_flash::{
     placement::families::glm5_flash::embedding_home,
     plan::families::glm5_flash::fitq2::EMBEDDING,
 };
-use cuteafd_loader_placement::placement::{LayerMode, Placement};
+use cuteafd_loader_placement::{placement::{LayerMode, Placement}, plan::fitq_decode};
 use std::collections::HashMap;
 
 /// Same owners consumed by GlmfEngine::new, its peer and install_tp2. The
@@ -33,11 +33,40 @@ pub(in crate::families::glm5_flash) struct Pending<'a> {
     routing: Routing,
 }
 
+/// Settle `EXL3_PREFILL` and `EXL3_DECODE` for this checkpoint and the installed programs. The answer replaces the
+/// request in `args`, and settling it again changes nothing.
 pub(in crate::families::glm5_flash) fn resolve_activations(
+    args: &mut super::super::EngineArgs,
+    view: &CheckpointView,
+) -> Result<fitq_decode::Decision> {
+    resolve_prefill_activations(args, view.fitq2().context("missing FITQ manifest")?.a8)?;
+    use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{resolve_decode, DecodeLaunch};
+    let decision = resolve_decode(view, &DecodeLaunch {
+        manifest: &args.manifest,
+        experts: &args.native_lib,
+        decode_rows: args.resolved_decode_rows(),
+        spark_layers: args.peers.is_some(),
+        bucketed_graphs: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
+    }, args.fitq_decode)?;
+    args.fitq_decode = decision.decode.into();
+    Ok(decision)
+}
+
+/// The reported `exl3-decode` setting and its default, which is what `auto` comes to with these programs.
+pub(in crate::families::glm5_flash) fn reported_decode(
+    args: &super::super::EngineArgs,
+    view: &CheckpointView,
+) -> (String, String) {
+    let mut auto = super::super::EngineArgs { fitq_decode: fitq_decode::Request::AUTO, ..args.clone() };
+    // Programs that can't be read don't stop a launch at 16 bits, which binds none of them.
+    let default = resolve_activations(&mut auto, view).map_or(fitq_decode::Request::AUTO, |found| found.decode.into());
+    (args.fitq_decode.to_string(), default.to_string())
+}
+
+fn resolve_prefill_activations(
     args: &mut super::super::EngineArgs,
     block: cuteafd_loader_io::formats::fitq2::A8Block,
 ) -> Result<()> {
-    args.fitq_decode = args.fitq_decode.for_a8_block(block)?;
     args.fitq_prefill = args.fitq_prefill
         .for_a8_block(block)?
         .for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
@@ -132,7 +161,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
 
     let block = view.fitq2().context("missing FITQ manifest")?.a8;
     let mut resolved = args.clone();
-    resolve_activations(&mut resolved, block)?;
+    resolve_activations(&mut resolved, view)?;
     let args = &resolved;
     super::super::check_options(args)?;
     let peer = args
@@ -218,15 +247,14 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
             #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-            if let Some((bytes, inputs)) = args.nextn {
-                let decode = args.fitq_decode;
+            if let Some(nextn) = args.nextn {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
                 let mut process = process;
-                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, bytes, decode, inputs)?;
+                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, nextn)?;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
                 let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
-                ensure!(decode.for_a8_block(draft.a8_block())? == decode);
-                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?bytes,
+                ensure!(nextn.decode.for_a8_block(draft.a8_block())? == nextn.decode);
+                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?nextn.bytes,
                     embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
             }
@@ -597,12 +625,12 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     super::admission_tests::checkpoint(dir.path())?;
-    let package = tempfile::tempdir()?;
-    write_rtx_package(
-        package.path(), cuteafd_core::ExpertGeometry::GLM5_FLASH, 2, FITQ_FQ_TIERS,
-        ExpertTileOrder::InputMajor, [12, 0], "fp32", true,
-    )?;
-    write_rtx_decode(package.path())?;
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let kit = tempfile::tempdir()?;
+    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(geometry.family().unwrap(), &FITQ_FQ_TIERS);
+    let package = kit.path().join("exl3").join(name).join("rtx-tp2");
+    write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
+    write_rtx_decode(&package)?;
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block;
     for (block, allowed) in [
         (None, true), (Some(128.into()), true),
@@ -622,6 +650,7 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             ("core:exact,rtx:int8", "exact"), ("exact", "core:int8"), ("exact", "rtx:int8"), ("exact", "int8"),
         ] {
             let mut args = parse(&["--exl3-prefill", prefill, "--exl3-decode", decode]);
+            args.native_lib = kit.path().join("native.so");
             if !allowed && (prefill.contains("int8") || decode.contains("int8")) {
                 // Direct admission must reject before it even looks for a second GPU or installed programs.
                 let input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
@@ -629,10 +658,15 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
                 let err = prepare_tp2(&args, &view, input, 188, process).err().context("accepted incompatible TP2")?;
                 assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
             }
-            let result = resolve_activations(&mut args, routing.block);
+            let result = resolve_activations(&mut args, &view);
             if !allowed && (prefill.contains("int8") || decode.contains("int8")) {
                 let err = result.expect_err("accepted incompatible activation block");
                 assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
+                continue;
+            }
+            if matches!(decode, "int8" | "core:int8") {
+                let err = result.expect_err("a core without FITQ matrices ran INT8");
+                assert!(err.to_string().contains("dense core has no FITQ matrices"), "{err:#}");
                 continue;
             }
             result?;
@@ -644,8 +678,8 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             assert_eq!(actual, match prefill { "auto" => auto, "core:int8" => "int8", other => other });
             assert_eq!(core.fitq == Policy::Int8, actual == "int8");
             assert_eq!(policy.prefill == Policy::Int8, actual.ends_with("int8"));
-            assert_eq!(policy.decode == Policy::Int8, matches!(decode, "int8" | "rtx:int8"));
-            assert_eq!(core.fitq_decode.dense(), matches!(decode, "int8" | "core:int8"));
+            assert_eq!(policy.decode == Policy::Int8, decode == "rtx:int8" || decode == "auto" && allowed);
+            assert!(!core.fitq_decode.dense());
 
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;
@@ -657,13 +691,13 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             input.expert_workspace = 0;
             input.tp2_workspace = [0; 2];
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-            let (admitted, _) = admit_local(&view, input, 188, &[1, 0], package.path(), policy, process)?;
-            let (workspace, ranks) = routed::prepare(&admitted, &[1, 0], package.path())?;
+            let (admitted, _) = admit_local(&view, input, 188, &[1, 0], &package, policy, process)?;
+            let (workspace, ranks) = routed::prepare(&admitted, &[1, 0], &package)?;
             assert_eq!(ranks.len(), 2);
             assert_eq!(workspace.policy, policy);
             if policy.decode == Policy::Int8 {
                 assert_eq!(workspace.policy.export(16), "m16-a8-decode");
-                assert_eq!(workspace.policy.export(256), "m256");
+                assert_eq!(workspace.policy.export(256), if policy.prefill == Policy::Int8 { "m256-a8" } else { "m256" });
             }
         }
     }
@@ -684,13 +718,13 @@ fn glmf_fitq2_slot_prefill_obeys_both_homes_and_decode_rows() -> Result<()> {
         };
         for rows in ["64", "128"] {
             let mut args = parse(&["--decode-rows", rows]);
-            resolve_activations(&mut args, routing.block)?;
+            resolve_prefill_activations(&mut args, routing.block)?;
             assert!(args.core_precision().fitq.dense());
             assert_eq!(routing.selection(&args)?.prefill.dense(), ships);
             let expected = if ships { "int8" } else { "core:int8,rtx:exact,sparks:exact" };
             assert_eq!(routing.reported_prefill(&args, true, true)?, (expected.into(), expected.into()));
             args.fitq_prefill = "core:int8,rtx:exact".parse().unwrap();
-            resolve_activations(&mut args, routing.block)?;
+            resolve_prefill_activations(&mut args, routing.block)?;
             assert_eq!(routing.selection(&args)?.prefill, Policy::Exact);
         }
     }

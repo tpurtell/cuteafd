@@ -47,6 +47,18 @@ pub(super) struct Rowset<'r> {
     pub(super) taps: Vec<Rows>,
 }
 
+fn packed_taps(segments: &[prefill_packing::Segment], neural_slot: impl Fn(usize) -> Option<usize>) -> (Vec<Rows>, Vec<ContextRow>) {
+    let (mut taps, mut updates) = (Vec::new(), Vec::new());
+    for (n, segment) in segments.iter().enumerate() {
+        let Some(slot) = neural_slot(n) else { continue };
+        if segment.tap_rows == 0 { continue; }
+        taps.push(Rows { first: segment.end_row() - segment.tap_rows, rows: segment.tap_rows, to: segment.tap_offset });
+        let start = segment.start + segment.rows - segment.tap_rows;
+        updates.extend((0..segment.tap_rows).map(|row| ContextRow { slot, tap_row: segment.tap_offset + row, position: start + row }));
+    }
+    (taps, updates)
+}
+
 /// The part of `wanted` that lies in `unit`, counted from the unit's first row.
 fn within(wanted: Rows, unit: &Range<usize>) -> Option<Rows> {
     let (first, end) = (wanted.first.max(unit.start), (wanted.first + wanted.rows).min(unit.end));
@@ -447,24 +459,31 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
-    /// On two GPUs a unit gathers the pages of one sequence.
+    // Histories share a staging bank. Each owner writes every other page, starting at its rank.
+    fn packed_table_budget(&self) -> Option<prefill_packing::TableBudget> {
+        let pages = self.engine.layout.context.div_ceil(PAGE_ROWS);
+        (self.engine.gpus.len() == 2).then_some(prefill_packing::TableBudget([pages.div_ceil(2), pages / 2]))
+    }
+    fn packed_table_entries(&self, placement: &Placement) -> [usize; 2] {
+        let pages = placement.pages.len();
+        [pages.div_ceil(2), pages / 2]
+    }
     fn packed_limits(&self) -> Option<Limits> {
-        if self.engine.gpus.len() > 1 { return None; }
         let rows = self.sizes.prefill.rows;
         Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.drafts().then_some(TAP_ROWS) })
     }
     /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
     fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
-        let limits = self.checked_packed_limits()?.context("GLM-5.4 packs no prompts on two GPUs")?;
+        let limits = self.checked_packed_limits()?.context("GLM-5.4 packing is disabled")?;
         ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed GLM-5.4 prompt does not start at its end");
+        ensure!(self.packed_table_budget().is_none_or(|budget| budget.fits(sequences.iter().map(|seq| self.packed_table_entries(seq.placement)))),
+            "packed GLM-5.4 histories exceed staging");
         let segments = prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
-        let taps = segments.iter().filter(|s| s.tap_rows > 0).map(|s| Rows { first: s.end_row() - s.tap_rows, rows: s.tap_rows, to: s.tap_offset }).collect();
+        let (taps, updates) = packed_taps(&segments, |n| sequences[n].neural.then_some(sequences[n].placement.slot));
         let members = sequences.len();
         self.prefill(&mut sequences.iter_mut().map(|seq| (&mut *seq.placement, seq.tokens)).collect::<Vec<_>>(), 1, taps, pool)?;
-        let neural = || segments.iter().enumerate().filter(|(n, segment)| segment.tap_rows > 0 && sequences[*n].neural);
-        self.update_drafter(&neural().flat_map(|(n, s)| (0..s.tap_rows).map(move |row| (n, s, row))).map(|(n, s, row)| ContextRow {
-            tap_row: s.tap_offset + row, slot: sequences[n].placement.slot, position: s.start + s.rows - s.tap_rows + row }).collect::<Vec<_>>())?;
+        self.update_drafter(&updates)?;
         for (seq, segment) in sequences.iter_mut().zip(&segments).filter(|(seq, segment)| seq.neural && segment.tap_rows > 0) {
             seq.draft.extend(segment.start, seq.next);
         }
@@ -610,6 +629,18 @@ mod tests {
                 assert!(taps.iter().enumerate().all(|(n, row)| *row == Some(total - tapped + n)));
             }
         }
+    }
+
+    #[test]
+    fn packed_taps_keep_restored_positions_and_skip_non_neural_members() {
+        let limits = Limits { rows: 128, chunk_rows: 128, max_context: 1024, taps: Some(128) };
+        let chunks = [(63, 2), (0, 7), (257, 1)];
+        let segments = prefill_packing::plan(&chunks, &limits).unwrap();
+        let (taps, updates) = packed_taps(&segments, |n| [Some(4), None, Some(2)][n]);
+        assert_eq!(taps, [Rows { first: 0, rows: 2, to: 0 }, Rows { first: 9, rows: 1, to: 9 }]);
+        assert_eq!(updates, [(4, 0, 63), (4, 1, 64), (2, 9, 257)].map(|(slot, tap_row, position)| ContextRow { slot, tap_row, position }));
+        let exact = Limits { rows: PackingMode::Exact.unattested_route_cap().unwrap(), ..limits };
+        assert!(prefill_packing::plan(&chunks, &exact).is_err());
     }
 
     #[test]
