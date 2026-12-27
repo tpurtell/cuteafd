@@ -606,7 +606,7 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
     entries = [entry for entry in release.requirements(ROOT, matrix, config)
                if entry["family"] in release.FITQ_DENSE_A8_DECODE_INVENTORY]
     found = {entry["family"] for entry in entries}
-    assert found == {"glm5_flash", "hy4_flash", "qwen4_moe"} if config == "all" else len(entries) == 1
+    assert found == {"glm5_flash", "glm54", "hy4_flash", "qwen4_moe"} if config == "all" else len(entries) == 1
     monkeypatch.setattr(release, "check_qwen4_moe_kit", lambda *_: None)
     needs = release.fitq_dense_int8_decode(ROOT)
     (tmp_path / "share").mkdir()
@@ -746,6 +746,42 @@ def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, na
             for key in ("native_program", "a8_program"):
                 with pytest.raises(ValueError, match=rf"lacks programs of {row['shape']} in fitq_fq1p5: .*{row[key]}"):
                     checks[0](header, [p for p in programs if p["name"] != "dense_trellis_k6_" + row[key]])
+
+
+def test_release_exports_the_glm54_examples_with_their_expert_layouts():
+    release = _load_module("release_glm54_examples", RELEASE_SCOPE)
+    matrix = ROOT / release.DEFAULT_MATRIX
+    registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
+    layouts = {
+        "examples/configs/glm54-fitq2-k3-min.config": ("M", False, 2),
+        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("H", False, 4),
+        "examples/configs/glm54-fitq2-k4-max.config": ("H", True, 4),
+    }
+    exports = {entry["name"]: entry["config"] for entry in json.loads(matrix.read_text())["export_only_entries"]
+               if entry["family"] == "glm54"}
+    assert set(exports.values()) == set(layouts)
+    packages = set()
+    entries = release.requirements(ROOT, matrix, "glm54")
+    assert len(entries) == len(layouts)
+    for entry in entries:
+        slot, dual, sparks = layouts[exports[entry["name"]]]
+        menu = registry.fitq_slot_classes("glm")[slot]
+        package = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
+        packages.add(package)
+        assert entry["experts"] == entry["spark_experts"] == [package]
+        assert entry["fitq_slot_packages"][package]["bits"] == list(menu)
+        assert entry["spark_layouts"] == {package: [f"tp{sparks}-rank{rank}" for rank in range(sparks)]}
+        assert entry["dual"] == entry["context_split"] == dual
+        assert entry["programs"] == ["dense_trellis_k6", "glm54"] + (["glm54_tp2"] if dual else [])
+        assert len(entry["fitq_dense_int8_decode"]["glm54"]["codes"]) == 14
+
+    for scope in ("glm54", "all"):
+        env, _ = release.derive(ROOT, matrix, scope, {})
+        assert env["CUTEAFD_RELEASE_GLM54_AOT"] == env["CUTEAFD_RELEASE_CONTEXT_SPLIT_AOT"] == "ON"
+        assert env["CUTEAFD_RELEASE_FITQ_DENSE_CODES"] == ";".join(release.FITQ_DENSE_CODES)
+        assert packages <= release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
+        counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
+        assert {count for count in counts if count.startswith("glm:fitq=")} == {"glm:fitq=2", "glm:fitq=4"}
 
 
 def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):
