@@ -12,6 +12,18 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+# A process that took the port after the initial check can answer /health
+# even after our coordinator failed to bind. Keep worker cleanup armed until
+# the exact container we launched has also passed the running check.
+check_started_coordinator() {
+  local cid
+  cid="$(<"$1")"
+  if [[ -z "$cid" || "$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)" != running ]]; then
+    [[ -z "$cid" ]] || docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator exited during startup"
+  fi
+}
+
 wip_ephemeral_dirs=()
 cleanup_wip_ephemeral_dirs() {
   local dir
@@ -2946,6 +2958,7 @@ until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
+check_started_coordinator "${v41_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT
@@ -6127,6 +6140,7 @@ until curl --max-time 5 -sf "$url/health" >/dev/null; do
     { echo "coordinator exited:" >&2; docker logs --tail 30 "$coordinator_name" >&2; exit 1; }
   sleep 2
 done
+check_started_coordinator "${generic_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT

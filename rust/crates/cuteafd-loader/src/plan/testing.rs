@@ -21,7 +21,7 @@ pub use cuteafd_loader_glm54::families::glm54::testing::{write_planner_inputs as
 pub use cuteafd_loader_ling33::families::ling33::testing::{
     dense_code_4bpw as ling33_dense_code_4bpw, expert_code_2bpw as ling33_expert_code_2bpw,
     expert_code_4bpw as ling33_expert_code_4bpw, full_dense_ladder_code as ling33_full_dense_ladder_code,
-    write_planner_inputs as write_ling33_planner_inputs, write_stock_package as write_ling33_stock_package,
+    write_official_snapshot as write_ling33_official_snapshot, write_planner_inputs as write_ling33_planner_inputs, write_stock_package as write_ling33_stock_package,
 };
 pub use cuteafd_loader_kimi_k3::plan::testing::{
     kimi_record_manifests, write_kimi_complete_headers, write_kimi_core_snapshot,

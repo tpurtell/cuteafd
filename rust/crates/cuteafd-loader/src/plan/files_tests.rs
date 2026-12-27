@@ -1012,7 +1012,7 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
         covered.insert("glm54");
     }
 
-    // 27. ling33 (stock FITQ 2.0 with kv_a + 111 decoded vision matrices, full fq2..fq6+plain8 dense ladder)
+    // 27. ling33 (stock FITQ 2.0 with kv_a + 111 decoded vision matrices, 4 bpw dense ladder)
     {
         let src = tempfile::tempdir().unwrap();
         cuteafd_loader_ling33::families::ling33::testing::write_stock_package(

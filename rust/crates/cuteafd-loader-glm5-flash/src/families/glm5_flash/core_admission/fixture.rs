@@ -413,7 +413,7 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
             }
             let err = plan(Policy::Int8).unwrap_err();
             assert!(
-                format!("{err:#}").contains("sign_in"),
+                err.is::<NoInt8>() && format!("{err:#}").contains("sign_in"),
                 "{suffix:?} TP{ranks}: {err:#}"
             );
         }
@@ -647,8 +647,8 @@ fn the_core_and_the_head_may_have_any_dense_code() -> Result<()> {
     }
     let error = format!("{:#}", charge(&mixed, &manifest, 1, 64, Policy::Int8).unwrap_err());
     assert!(
-        error.contains(".self_attn.k_proj: ")
-            && error.contains("CUTEAFD_FITQ_A8_DECODE=glmf")
+        error.contains(".self_attn.k_proj (fitq_q3k5p5 ") && error.contains("only some")
+            && error.contains("glmf in CUTEAFD_FITQ_A8_DECODE")
             && error.contains("EXL3_DECODE=exact"),
         "{error}"
     );
@@ -705,5 +705,32 @@ fn exported_programs_run_every_dense_code() -> Result<()> {
         println!("{code}: checked");
     }
     ensure!(checked > 0, "the export has no FITQ code");
+    Ok(())
+}
+
+/// Prints what a real export's core asks of each of two cards in 16 bits and in INT8, for a body in fq6 as the published
+/// 4 bpw packages have it for the most part, with the MLA layers split over the cards and whole on one.
+#[cfg(test)]
+#[test]
+#[ignore = "requires CUTEAFD_DEPLOYMENT_TEST_PROGRAMS of a GLM Flash coordinator build with INT8 decode programs"]
+fn exported_core_workspace_in_16_bits_and_int8() -> Result<()> {
+    let path = std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(45);
+    hf["text_config"]["vocab_size"] = json!(154880);
+    let cfg = GlmNextConfig::from_hf(&hf)?;
+    let (exact, dense) = coded_inventory(&hf, &cfg, |_| "", |_| "fq6")?;
+    for rows in [64, 128] {
+        dense.check_int8_decode(&cfg, 2, rows, &manifest)?;
+        for owners in [None, Some(vec![0; cfg.layers])] {
+            let bytes = |core, fitq_decode| -> Result<_> {
+                let precision = CorePrecision { fitq: Policy::Int8, fitq_decode, ..CorePrecision::EXACT };
+                CoreCharges::from_package(&cfg, core, cfg.layers, 2, owners.as_deref(), 4096, 1, rows, None, false,
+                    precision, &[188, 188], &manifest)?.owned_bytes(cfg.hidden)
+            };
+            println!("{rows} rows, MLA {}: {:?} at 16 bits, {:?} in INT8", if owners.is_some() { "whole" } else { "split" },
+                bytes(&exact, Policy::Exact)?, bytes(&dense, Policy::Int8)?);
+        }
+    }
     Ok(())
 }

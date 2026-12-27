@@ -698,8 +698,10 @@ def append_ling3_native_fp8_projections(
     tps: Sequence[int] = (1,),
     compile_fp8,
     prefill_rows: int = PREFILL_ROWS,
+    shapes: Sequence[tuple[int, int, str]] | None = None,
 ) -> list[str]:
-    """Append deduplicated native block-128 FP8 attention and FFN projections onto ``work``.
+    """Append deduplicated native block-128 FP8 attention and FFN projections onto ``work``:
+    ``shapes`` (Ling-3.3's), or those of Ling-3.2 for ``tps``.
 
     Exports the canonical-GEMV decode stages ``m64`` and ``m128``, and the prefill stage
     ``m{prefill_rows}_static``: the W8A16 TMA route at every row count (#1023), never the
@@ -708,7 +710,7 @@ def append_ling3_native_fp8_projections(
     """
     existing = {(family, suffix) for family, suffix, *_ in work}
     added: list[str] = []
-    for n, k, output in fp8_projection_shapes(tps):
+    for n, k, output in fp8_projection_shapes(tps) if shapes is None else shapes:
         out_suffix = "_f32" if output == "f32" else ""
         stages = [(DECODE_ROWS, ""), (WIDE_DECODE_ROWS, "")]
         if (n, k, output) not in DECODE_ONLY_FP8_SHAPES:

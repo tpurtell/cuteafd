@@ -89,7 +89,7 @@ impl Case {
                 println!("{} GPU(s), {phase}: {runs}", self.gpus());
             }
             out.extend(launch.decode_decision.why_exact.iter().map(|why| format!("auto gave way to 16 bits: {why}")));
-            out.extend(launch.dense.cards.iter().flat_map(|card| &card.unstacked_pairs).map(|pair| format!("gate and up take two launches: {pair}")));
+            out.extend(launch.dense.cards.iter().flat_map(|card| card.unstacked_pairs.iter().cloned()));
         }
         out.extend(self.bound(&manifest, launch.as_ref())?);
         if let Some(launch) = launch.as_ref().filter(|_| self.exported) {
@@ -122,11 +122,17 @@ impl Case {
                 out.extend(resolve(std::slice::from_ref(staged)).err().map(|error| format!("GPU {gpu} of {gpus}: {error:#}")));
             }
             let mut seen = BTreeSet::new();
-            for gate in staging.iter().filter(|staged| staged.stem.ends_with("gate_proj")) {
-                let Some(up) = staging.iter().find(|staged| staged.stem == gate.stem.replace("gate_proj", "up_proj")) else { continue };
-                if !seen.insert((key(gate), key(up))) { continue; }
-                let Ok(pair) = resolve(&[gate.clone(), up.clone()]) else { continue };
-                out.extend(pair.unstacked_pairs.into_iter().map(|pair| format!("gate and up take two launches: {pair}")));
+            for op in Schedule::new(cfg, gpus, &[]).ops {
+                let Op::ProjectStack { layer, matrices, .. } = op else { continue };
+                let [left, right] = matrices.as_slice() else { continue };
+                let staged = |&which| {
+                    let record = matrix(cfg, layer, which);
+                    staging.iter().find(|s| s.record_name == record)
+                };
+                let (Some(a), Some(b)) = (staged(left), staged(right)) else { continue };
+                if !seen.insert((key(a), key(b), a.sign_in_record == b.sign_in_record)) { continue; }
+                let Ok(pair) = resolve(&[a.clone(), b.clone()]) else { continue };
+                out.extend(pair.unstacked_pairs);
             }
         }
         let rows = shape.most_rows();
@@ -221,7 +227,7 @@ impl Case {
                 None => { exact.insert((k, n)); }
             }
         }
-        println!("GPU {gpu} of {}: binding {} kinds of encoded matrix, {} of BF16 matrix and {} of gate and up in one launch, each for the row buckets {buckets:?}",
+        println!("GPU {gpu} of {}: binding {} kinds of encoded matrix, {} of BF16 matrix and {} of stacked pair, each for the row buckets {buckets:?}",
             shape.gpus, encoded.len(), exact.len(), stacks(cfg, schedule, gpu, card).into_values().collect::<BTreeSet<_>>().len());
         for ((k, n, side, width, book), record) in encoded {
             out.extend(bind_encoded(programs, "Ling-3.3", [k, n], side, width, book, rows, [launch.precision.prefill, launch.precision.decode], &buckets).err()
@@ -235,8 +241,8 @@ impl Case {
         for stack in stacks(cfg, schedule, gpu, card).into_values().collect::<BTreeSet<_>>() {
             match A8Stack::load(programs, stack.clone(), decode) {
                 Ok(mut bound) => out.extend(bound.bind_live(programs, &buckets.iter().map(|&rows| rows.min(decode)).collect::<Vec<_>>()).into_iter()
-                    .map(|missing| format!("gate and up in one launch, in a row bucket: {missing}"))),
-                Err(error) => out.push(format!("gate and up in one launch ({stack:?}): {error:#}")),
+                    .map(|missing| format!("stacked pair in a row bucket: {missing}"))),
+                Err(error) => out.push(format!("stacked pair ({stack:?}): {error:#}")),
             }
         }
         if let Some(head) = card.staging.iter().find(|staged| is_head(staged)).filter(|_| gpu == 0) {
@@ -374,7 +380,7 @@ fn walk(folder: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The codes that FITQ 2.0 stores a matrix in.
-const CODES: [&str; 15] = ["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+const CODES: [&str; 16] = ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
 
 /// A width map of the converter (`qf-widthmap/1`): the code of every matrix it chose one for, and the experts' codes.
 struct WidthMap {

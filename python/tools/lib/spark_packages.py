@@ -9,6 +9,10 @@ from pathlib import Path
 RANGES_PATH = Path(__file__).resolve().parents[3] / 'scripts/build/spark-package-ranges.json'
 
 
+LING33_FP8_GEOMETRIES = ('ling33', 'ling33_post10')
+LING33_FP8_CAPACITIES = '1,16,64,128,256,1024,2752,4096'
+
+
 def layout_policy():
     spec = importlib.util.spec_from_file_location(
         "spark_mxfp4_layouts", Path(__file__).with_name("mxfp4_layouts.py"))

@@ -383,8 +383,10 @@ impl Builder<'_> {
     /// `n` counts the KDA layers.
     fn kda(&mut self, layer: usize, n: usize) {
         let weight = |w: fn(usize) -> Weight| Buf::Weight(w(layer));
-        self.push(Op::ProjectStack { layer, matrices: vec![Matrix::Q, Matrix::K, Matrix::V], input: Buf::Input,
-            outputs: vec![Buf::KdaQ, Buf::KdaK, Buf::KdaV] });
+        // The INT8 kernels take two or four matrices. Decay and OutGate are BF16, leaving V on its own.
+        self.push(Op::ProjectStack { layer, matrices: vec![Matrix::Q, Matrix::K], input: Buf::Input,
+            outputs: vec![Buf::KdaQ, Buf::KdaK] });
+        self.project(layer, Matrix::V, Buf::Input, Buf::KdaV);
         self.project(layer, Matrix::Decay, Buf::Input, Buf::KdaDecay);
         self.project(layer, Matrix::OutGate, Buf::Input, Buf::KdaGate);
         self.project(layer, Matrix::Beta, Buf::Input, Buf::KdaBeta);

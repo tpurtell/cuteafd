@@ -50,6 +50,27 @@ def bf16_shapes():
     }
 
 
+def fp8_shapes():
+    """``(N, K, output)`` of the official checkpoint's dense FP8 matrices on one and two cards.
+
+    Ling-3.2's shapes, but MLA stays whole on two cards and reads q_a and kv_a from two pointers, so there is
+    no joined qkv_a and no head-split q_b; the drafter has no FP8 gate. kv_a's last scale block has 64 rows.
+    """
+    from export_b12x_ling3_aot import fp8_projection_shapes
+
+    ling32_only = {(2176, 4096, "bf16"), (64, 4096, "bf16"), (6144, 1536, "bf16")}
+    return ((1536, 4096, "bf16"), (576, 4096, "bf16"),
+            *(shape for shape in fp8_projection_shapes((1, 2)) if shape not in ling32_only))
+
+
+def fp8_program_names():
+    """The programs of :func:`fp8_shapes`, live twins included. The release and WIP checks want each of them."""
+    from export_b12x_ling3_aot import append_ling3_native_fp8_projections
+
+    exact = append_ling3_native_fp8_projections([], compile_fp8=lambda *_, **__: None, shapes=fp8_shapes())
+    return {*exact, *(f"{name}_live" for name in exact if not name.endswith("_static"))}
+
+
 def shared_ffn(*, live):
     from export_b12x_ling3_aot import coordinator_ffn_programs, expert_wire_programs
 
@@ -63,8 +84,10 @@ def shared_ffn(*, live):
                 yield entry
 
 
-def append_projections(work, compile_bf16):
+def append_projections(work, compile_bf16, compile_fp8):
     from functools import partial
+
+    from export_b12x_ling3_aot import append_ling3_native_fp8_projections
 
     existing = {entry[:2] for entry in work}
     work.extend(entry for entry in shared_ffn(live=False) if entry[:2] not in existing)
@@ -72,6 +95,8 @@ def append_projections(work, compile_bf16):
         suffix = f"k{k}_n{n}"
         if ("draft_bf16", suffix) not in existing:
             work.append(("draft_bf16", suffix, "bf16_projection", {"max_rows": 4096}, partial(compile_bf16, k, n)))
+    # Prefill always runs m4096_static, which takes any smaller unit, like the BF16 programs above.
+    append_ling3_native_fp8_projections(work, compile_fp8=compile_fp8, shapes=fp8_shapes())
 
 
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
@@ -81,8 +106,8 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
         work.extend(programs(live=True, prefill_rows=ctx.prefill_rows))
         existing = {entry[:2] for entry in work}
         work.extend(entry for entry in shared_ffn(live=True) if entry[:2] not in existing)
-        suffixes = {f"k{k}_n{n}" for k, n in bf16_shapes()}
-        _shared.append_live_twins(work, lambda entry: entry[0] == "draft_bf16" and entry[1] in suffixes)
+        twinned = {f"draft_bf16_k{k}_n{n}_live" for k, n in bf16_shapes()} | fp8_program_names()
+        _shared.append_live_twins(work, lambda entry: f"{entry[0]}_{entry[1]}_live" in twinned)
     if "ling33" in ctx.dense_families:
         from export_b12x_dense_trellis_k6_aot import LING33_SHAPES, output_dtype
 

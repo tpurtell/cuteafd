@@ -453,6 +453,9 @@ impl Builder<'_> {
                     Value::AdmittedPages]));
                 self.ops.push(Op::Push { swap: Swap::Candidates, slot });
                 self.ops.push(Op::Wait { swap: Swap::Candidates, slot });
+                // Both ranks push queries before candidates. Wait for both here so the merge, saved loop indices
+                // and peer-head partial can run in one local decode graph, before the next push.
+                self.ops.push(Op::Wait { swap: Swap::Queries, slot });
                 // Both choose the same positions, and each keeps those on its own pages.
                 self.ops.push(program(Kernel::Merge, &[("scores", Buf::AllScores { slot }), ("indices", Buf::AllPicks { slot }),
                     ("out_scores", Buf::Scores), ("out_indices", Buf::Picks), ("table", Buf::PageTable), ("local_slots", Buf::Topk),
@@ -483,7 +486,8 @@ impl Builder<'_> {
                 &[("q", Buf::Queries { slot }), ("cache", records), ("indices", indices), ("lengths", lengths), ("extra_cache", records),
                     ("extra_indices", indices), ("extra_lengths", lengths), ("out", Buf::HeadPart(heads)), ("lse", Buf::HeadMass(heads)),
                     ("scratch", Buf::Scratch)], &[Value::Rows]);
-            self.ops.extend([Op::Wait { swap: Swap::Queries, slot }, part(Heads::Peer), Op::Push { swap: Swap::Heads, slot },
+            if indexer.is_none() { self.ops.push(Op::Wait { swap: Swap::Queries, slot }); }
+            self.ops.extend([part(Heads::Peer), Op::Push { swap: Swap::Heads, slot },
                 part(Heads::Own), Op::Wait { swap: Swap::Heads, slot },
                 // The operands stand in the same order on both GPUs. The model has no sink, so nothing reads that one.
                 program(Kernel::Combine, &[("o0", Buf::PartOf { gpu: 0, slot }), ("l0", Buf::MassOf { gpu: 0, slot }),
