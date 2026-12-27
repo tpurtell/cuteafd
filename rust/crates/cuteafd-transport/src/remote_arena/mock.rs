@@ -1586,7 +1586,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             .unwrap();
             assert!(engine.port_budget().is_none());
             let budget = PortBudget::new(Limits::IDLE);
-            engine.attach_port_budget(Arc::clone(&budget));
+            engine.attach_port_budget(Arc::clone(&budget)).unwrap();
             let credit = engine
                 .port_budget()
                 .unwrap()
@@ -2195,9 +2195,10 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         };
         let budget = crate::remote_arena::port_budget::PortBudget::for_port(&dev, 1);
         assert_eq!(budget.port(), Some((dev.as_str(), 1)));
-        engine(1).attach_port_budget(Arc::clone(&budget));
-        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(2).attach_port_budget(Arc::clone(&budget))));
-        assert!(other.is_err(), "another port's engine took the budget");
+        engine(1).attach_port_budget(Arc::clone(&budget)).unwrap();
+        let mut other = engine(2);
+        assert!(matches!(other.attach_port_budget(Arc::clone(&budget)), Err(RemoteArenaError::InvalidArgument(_))));
+        assert!(other.port_budget().is_none(), "another port's engine took the budget");
     }
 
     #[test]

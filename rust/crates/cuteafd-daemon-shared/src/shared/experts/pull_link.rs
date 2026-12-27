@@ -47,9 +47,10 @@ pub struct EngineLink<B: RemoteArenaBackend, W: Words> {
 
 impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
     /// Joins every engine to `budget`, so a drain that proves nothing closes the port.
-    pub fn new(mut lanes: Vec<Lane<B>>, words: W, cards: Vec<CardRegion>, budget: Arc<PortBudget>) -> Self {
-        for lane in &mut lanes { lane.engine.attach_port_budget(Arc::clone(&budget)); }
-        Self { lanes, words, cards, budget, waiting: [None, None], stopped: false }
+    /// Refused if an engine is on another RDMA port than the budget's.
+    pub fn new(mut lanes: Vec<Lane<B>>, words: W, cards: Vec<CardRegion>, budget: Arc<PortBudget>) -> Result<Self> {
+        for lane in &mut lanes { lane.engine.attach_port_budget(Arc::clone(&budget))?; }
+        Ok(Self { lanes, words, cards, budget, waiting: [None, None], stopped: false })
     }
 }
 
@@ -150,7 +151,7 @@ mod tests {
             lanes.push(Lane::new(RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_: &str| {})).unwrap(), rkey));
         }
         let budget = PortBudget::new(Limits::IDLE);
-        (EngineLink::new(lanes, MockWords(memory.clone()), vec![CardRegion { region: CARD, device: 0 }], Arc::clone(&budget)), sparks, memory, budget)
+        (EngineLink::new(lanes, MockWords(memory.clone()), vec![CardRegion { region: CARD, device: 0 }], Arc::clone(&budget)).unwrap(), sparks, memory, budget)
     }
 
     #[test]

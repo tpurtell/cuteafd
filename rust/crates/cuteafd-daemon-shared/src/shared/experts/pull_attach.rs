@@ -100,12 +100,13 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
         Lane::new(engine, rank.rkey)
     }).collect();
     let words = RegisteredHostBuffer::allocate_and_register((peers.len() * RANK_WORDS * 8).next_multiple_of(4096), Arc::clone(&registrar));
-    let mut link = match words {
-        Ok(words) => EngineLink::new(lanes, words, cards, budget),
+    let link = words.context("expert pull: registering the status words").and_then(|words| EngineLink::new(lanes, words, cards, budget));
+    let mut link = match link {
+        Ok(link) => link,
+        // The engines are gone with the closure above.
         Err(error) => {
-            drop(lanes);
             release(&client, &control);
-            return Err(error).context("expert pull: registering the status words");
+            return Err(error);
         }
     };
     let (catalogs, tables) = match open(&mut link, &registrar, tables) {

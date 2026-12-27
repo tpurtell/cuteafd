@@ -24,7 +24,7 @@ use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
-use cuteafd_transport::remote_arena::port_budget::{Class, Credit, Limits, PortBudget, Waiting};
+use cuteafd_transport::remote_arena::port_budget::{Class, Limits, PortBudget, Waiting};
 use cuteafd_transport::remote_arena::{
     NativeArenaContext, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
     SharedPortMonitor, SharedPortPressure, SharedPortState, TransferHold, TransferId, TransferOp,
@@ -676,12 +676,21 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     /// `Prefix` write credit per Spark rank, and a drain that proves nothing closes the port.
     /// The budget takes this engine's pacing as the port's limits, so a restore is paced as
     /// without it. Without this call nothing changes.
-    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) {
+    ///
+    /// Refused, with nothing attached, if a Spark rank's engine is on another RDMA device or
+    /// port than the budget's.
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<()> {
+        for rank in &self.ranks {
+            rank.engine
+                .port_budget_fits(&budget)
+                .with_context(|| format!("Spark rank {}", rank.rank))?;
+        }
         for rank in &mut self.ranks {
-            rank.engine.attach_port_budget(Arc::clone(&budget));
+            rank.engine.attach_port_budget(Arc::clone(&budget))?;
         }
         self.port_budget = Some(budget);
         self.publish_port_limits();
+        Ok(())
     }
 
     /// Hands the budget this engine's idle pacing and its view of the port's pressure.
@@ -2827,7 +2836,7 @@ pub mod tests {
         let (mut copy, _shared, _failures) =
             make_mock_cluster(4, 4 << 20, &[(gpu_base, len, 0, false)], Vec::new(), None)?;
         let budget = PortBudget::new(Limits::IDLE);
-        copy.attach_port_budget(Arc::clone(&budget));
+        copy.attach_port_budget(Arc::clone(&budget))?;
         let chunk = copy.allocate_chunk(len)?;
         for r in 0..4 {
             copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
@@ -2859,6 +2868,25 @@ pub mod tests {
     }
 
     #[test]
+    fn a_port_budget_of_another_port_is_refused_and_nothing_is_attached() -> Result<()> {
+        let (mut copy, _shared, _failures) =
+            make_mock_cluster(3, 4 << 20, &[(0x7000_0000, 4 << 20, 0, false)], Vec::new(), None)?;
+        let nic = format!("mock-prefix-port-{}", std::process::id());
+        for r in 0..3 {
+            copy.rank_engine_mut(r).backend_mut().set_rdma_port(nic.clone(), if r == 2 { 2 } else { 1 });
+        }
+        // One Spark's engine is on another port: no engine takes the budget.
+        let error = copy.attach_port_budget(PortBudget::for_port(&nic, 1)).unwrap_err();
+        assert!(format!("{error:#}").contains("Spark rank 2"), "{error:#}");
+        assert!((0..3).all(|r| copy.rank_engine(r).port_budget().is_none()));
+        copy.rank_engine_mut(2).backend_mut().set_rdma_port(nic.clone(), 1);
+        assert!(copy.attach_port_budget(PortBudget::for_port(&nic, 2)).is_err());
+        copy.attach_port_budget(PortBudget::for_port(&nic, 1))?;
+        assert!((0..3).all(|r| copy.rank_engine(r).port_budget().is_some()));
+        Ok(())
+    }
+
+    #[test]
     fn a_save_from_two_cards_takes_each_cards_own_write_credit() -> Result<()> {
         let (base_a, base_b, len) = (0x7000_0000u64, 0x9000_0000u64, 4 << 20);
         let (mut copy, _shared, _failures) = make_mock_cluster(
@@ -2869,7 +2897,7 @@ pub mod tests {
             None,
         )?;
         let budget = PortBudget::new(Limits::IDLE);
-        copy.attach_port_budget(Arc::clone(&budget));
+        copy.attach_port_budget(Arc::clone(&budget))?;
         let chunk = copy.allocate_chunk(2 * len)?;
         for r in 0..2 {
             copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
@@ -2912,7 +2940,7 @@ pub mod tests {
             None,
         )?;
         let budget = PortBudget::new(Limits::IDLE);
-        copy.attach_port_budget(Arc::clone(&budget));
+        copy.attach_port_budget(Arc::clone(&budget))?;
         let chunk = copy.allocate_chunk(cluster_len)?;
         let pattern: Vec<u8> = (0..cluster_len)
             .map(|i| (i.wrapping_mul(13) ^ 0x3c) as u8)
