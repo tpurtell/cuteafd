@@ -1,7 +1,7 @@
 //! Shared Qwen3-backbone block dSpark runtime; target lifecycles stay in bindings.
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, HeadLaunch, ReplayDrafter, ReplayMode, TargetHead,
     TAP_ROWS};
-use crate::shared::speculation::dflash::{draft_whole_blocks, DraftHead};
+use crate::shared::speculation::dflash::{draft_whole_blocks, values_at, DraftHead};
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use crate::shared::fp8_linear;
 use crate::shared::speculation::weights::{Load, Source, Weight, WeightAllocator};
@@ -1820,8 +1820,16 @@ impl<'a> DsparkDrafter<'a> {
         -> Result<Vec<Draft>> {
         // Only the native backbone's rotary table has an end.
         let end = self.native.as_ref().map(|native| native.positions);
-        self.checked(|| draft_whole_blocks(sequences, self.cfg.block, end, |sequences, _|
-            self.on_device(|| self.draft_on_device(sequences, input, head, serving))))
+        let count = sequences.len();
+        self.checked(|| draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
+            // The replay gives all its sequences one position, so today they stay or go together.
+            let rows;
+            let input = match input {
+                DraftInput::Rows(all) => { rows = values_at(all, count, places)?; DraftInput::Rows(&rows) }
+                shared => shared,
+            };
+            self.on_device(|| self.draft_on_device(sequences, input, head, serving))
+        }))
     }
 
     fn draft_on_device(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadRef<'_>, serving: bool)
@@ -2631,6 +2639,21 @@ mod tests {
                 assert!(ids.is_empty() && drafts?.iter().map(|draft| draft.tokens.len()).eq([0]), "alone, {left} rows left");
                 assert_eq!(batch(&drafter, &[end, far])?.0, [9, 0, 0, 0], "first of two, {left} rows left");
                 assert_eq!(batch(&drafter, &[far, end])?.0, [9, 0, 0, 0], "second of two, {left} rows left");
+            }
+            // The host's anchor rows, one for each sequence of the request: the batch starts with that of the one that fits.
+            // The step ends at the backbone's first norm, whose scratch is too small here, with the input rows in place.
+            let width = drafter.cfg.hidden * 2;
+            let anchor_rows = [vec![0x11u8; width], vec![0x22; width]].concat();
+            let request = |sequence: DraftSeq| (sequence.slot, sequence.anchor, sequence.position);
+            let (end, far) = (request(sequence(0, 7, positions - 3)), request(sequence(1, 9, 5)));
+            for (sequences, kept) in [([end, far], 0x22), ([far, end], 0x11)] {
+                let error = ReplayDrafter::draft_tokens(&drafter, &sequences, &anchor_rows, std::ptr::dangling()).unwrap_err();
+                assert!(format!("{error:#}").contains("cuda_zero_bytes_async"), "{error:#}");
+                let mut input = vec![0xffu8; block * width];
+                library.copy_d2h_quiescent(&mut input, CuteafdDeviceBuffer { bytes: block * width,
+                    ..drafter.workspace.borrow().as_ref().context("no draft step ran")?.h.buffer })?;
+                assert!(input[..width].iter().all(|&byte| byte == kept), "the row of the sequence that fits");
+                assert!(input[width..].iter().all(|&byte| byte == 0), "mask rows");
             }
             Ok(())
         })

@@ -19,19 +19,25 @@ pub fn assert_arena_bindings(layout: &cuteafd_loader_placement::serving_capacity
     assert_eq!(end, layout.bytes(), "no unexplained trailing gap");
 }
 
-/// Drafts for `sequences` with an input and a head that give zeros.
-pub fn draft_zeros(library: &NativeLibrary, drafter: &DflashDrafter<'_>, sequences: &[DraftSeq]) -> Result<Vec<Draft>> {
+/// Drafts for `sequences`, to `depths` if given, with an input of zeros and a head that prefers another token in every row.
+pub fn draft_fixed(library: &NativeLibrary, drafter: &DflashDrafter<'_>, sequences: &[DraftSeq], depths: Option<&[usize]>)
+    -> Result<Vec<Draft>> {
     let vocab = drafter.cfg.vocab;
     let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
         // SAFETY: the admitted draft workspace owns every output byte.
         unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
     };
-    let head = |_: *const c_void, output: *mut f32, rows: usize, stream| {
-        let bytes = rows * vocab * 4;
-        // SAFETY: the head's rows lie in the admitted logits.
-        unsafe { library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+    let head = |_: *const c_void, output: *mut f32, rows: usize, _| {
+        let logits = (0..rows * vocab).flat_map(|at| f32::from(u8::from(at % vocab == (at / vocab * 37 + 5) % vocab)).to_le_bytes())
+            .collect::<Vec<_>>();
+        library.copy_h2d(CuteafdDeviceBuffer { ptr: output.cast(), bytes: logits.len(), device_id: library.cuda_get_device()?,
+            ..Default::default() }, &logits)
     };
-    drafter.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(head)))
+    let head = TargetHead::Launch(Box::new(head));
+    match depths {
+        Some(depths) => drafter.draft_device_with_depths(sequences, depths, &input, head),
+        None => drafter.draft_device_with(sequences, &input, head),
+    }
 }
 
 /// Commits rows until slot 0 has `left` rows before the end of `drafter`'s context, for every `left` from more than a
@@ -61,18 +67,33 @@ pub fn at_the_end_of_the_context(fixture: &cuteafd_ffi::native_library_lifetime_
 }
 
 /// A sequence with less than a block's rows left before the end of the context goes on without drafts, alone and in a
-/// batch, and the other sequence of the batch keeps the drafts it gets alone (#1471).
+/// batch, and the other sequence of the batch keeps the drafts it gets alone, each to its own depth (#1471).
 pub fn only_whole_blocks_are_drafted(fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture, library: &NativeLibrary,
     drafter: &DflashDrafter<'_>) -> Result<()> {
+    drafter.set_selector_readback(true, true);
     at_the_end_of_the_context(fixture, library, drafter, |&[end, far], left| {
-        let expected = if left < drafter.cfg.block { 0 } else { drafter.cfg.drafts() };
-        let tokens = |sequences: &[DraftSeq]| -> Result<Vec<usize>> {
-            Ok(draft_zeros(library, drafter, sequences).with_context(|| format!("{left} rows before the end"))?
-                .iter().map(|draft| draft.tokens.len()).collect())
+        let (all, fits) = (drafter.cfg.drafts(), left >= drafter.cfg.block);
+        let draft = |sequences: &[DraftSeq], depths: Option<&[usize]>| -> Result<Vec<_>> {
+            Ok(draft_fixed(library, drafter, sequences, depths).with_context(|| format!("{left} rows before the end"))?
+                .into_iter().map(|draft| (draft.tokens, draft.features, draft.confidence)).collect())
         };
-        assert_eq!(tokens(&[end])?, [expected], "alone, {left} rows left");
-        assert_eq!(tokens(&[end, far])?, [expected, drafter.cfg.drafts()], "first of two, {left} rows left");
-        assert_eq!(tokens(&[far, end])?, [drafter.cfg.drafts(), expected], "second of two, {left} rows left");
+        // Full depth, and then another depth for each; the one at the end has the larger.
+        for depths in [None, Some([all, all / 2])] {
+            let [end_depth, far_depth] = depths.unwrap_or([all; 2]);
+            let one = |sequence, depth| draft(&[sequence], depths.map(|_| [depth]).as_ref().map(|depth| &depth[..]));
+            let (end_alone, far_alone) = (one(end, end_depth)?.remove(0), one(far, far_depth)?.remove(0));
+            assert_eq!(end_alone.0.len(), if fits { end_depth } else { 0 }, "alone, {left} rows left");
+            assert_eq!(far_alone.0.len(), far_depth, "alone, far from the end");
+            for swap in [false, true] {
+                let (mut sequences, mut pair) = ([end, far], [end_depth, far_depth]);
+                if swap { sequences.reverse(); pair.reverse(); }
+                let mut drafts = draft(&sequences, depths.map(|_| &pair[..]))?;
+                if swap { drafts.reverse(); }
+                assert_eq!(drafts.iter().map(|draft| draft.0.len()).collect::<Vec<_>>(), [end_alone.0.len(), far_depth],
+                    "{left} rows left, depths {depths:?}, swapped {swap}");
+                if !fits { assert_eq!(drafts, [end_alone.clone(), far_alone.clone()], "{left} rows left, depths {depths:?}, swapped {swap}"); }
+            }
+        }
         Ok(())
     })
 }

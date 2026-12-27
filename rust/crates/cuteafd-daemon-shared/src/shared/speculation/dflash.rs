@@ -881,6 +881,13 @@ pub(super) fn draft_whole_blocks(sequences: &[DraftSeq], block: usize, end: Opti
     Ok(all)
 }
 
+/// The part of `values` for the sequences at `places`; `values` holds equally much for each of `sequences` in order.
+pub(super) fn values_at<T: Copy>(values: &[T], sequences: usize, places: &[usize]) -> Result<Vec<T>> {
+    ensure!(sequences > 0 && values.len() % sequences == 0, "{} values for {sequences} sequences", values.len());
+    let each = values.len() / sequences;
+    Ok(places.iter().flat_map(|&place| &values[place * each..][..each]).copied().collect())
+}
+
 /// FP32 logits `[rows, vocab]` of BF16 rows `[rows, hidden]` on a stream: `(x, logits, rows, stream)`.
 pub type HeadLaunch<'h> = Box<dyn Fn(*const c_void, *mut f32, usize, *mut c_void) -> Result<()> + 'h>;
 
@@ -3187,9 +3194,10 @@ impl<'a> DflashDrafter<'a> {
             DraftContext::Gqa(_) => None,
             DraftContext::Mla(context) => Some(context.layout.cache().layers[0].context()),
         };
-        ensure!(depths.is_none_or(|depths| depths.len() == sequences.len()), "draft depths are one for each sequence");
+        // Host rows (`DraftInput::Rows`) need no selection: only a GQA drafter takes them, and it keeps every sequence.
+        let count = sequences.len();
         draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
-            let depths = depths.map(|depths| places.iter().map(|&place| depths[place]).collect::<Vec<_>>());
+            let depths = depths.map(|depths| values_at(depths, count, places)).transpose()?;
             self.draft_from_rank(sequences, depths.as_deref(), input, head, serving, true)
         })
     }
@@ -4240,6 +4248,10 @@ mod checkpoint_header_tests {
         assert_eq!(run(&[end - 5, end - 3], Some(end))?, (vec![], vec![vec![], vec![]]), "no batch at all");
         assert_eq!(run(&[end - 3, end + 50], None)?, (vec![0, 1], vec![vec![0], vec![1]]), "rings without an end");
         assert_eq!(run(&[usize::MAX], Some(end))?, (vec![], vec![vec![]]));
+        // What a caller gives for every sequence is taken by place too.
+        assert_eq!(values_at(&[10, 11, 20, 21, 30, 31], 3, &[1, 2])?, [20, 21, 30, 31]);
+        assert_eq!(values_at(&[10, 11, 20, 21, 30, 31], 3, &[0, 1, 2])?, [10, 11, 20, 21, 30, 31]);
+        assert!(values_at(&[1, 2, 3], 2, &[0]).is_err() && values_at::<u8>(&[], 0, &[]).is_err());
         assert!(draft_whole_blocks(&[], block, Some(end), |_, _| anyhow::bail!("as before")).is_err(), "an empty request still reaches the drafter");
         Ok(())
     }
