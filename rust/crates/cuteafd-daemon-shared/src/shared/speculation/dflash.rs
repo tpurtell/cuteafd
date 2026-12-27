@@ -3297,13 +3297,13 @@ impl<'a> DflashDrafter<'a> {
     /// for the rotary embedding.
     pub fn draft_device_with_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], input: &InputLaunch<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_at(sequences, Some(shifts), None, DraftInput::Launch(input), self.head_call(&head)?, true, true)
+        self.draft_whole(sequences, Some(shifts), None, DraftInput::Launch(input), self.head_call(&head)?, true)
     }
 
     /// [`Self::draft_device`], with rotary shifts as [`Self::draft_device_with_rotary`].
     pub fn draft_device_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_at(sequences, Some(shifts), None, DraftInput::Table(embedding), self.head_call(&head)?, true, true)
+        self.draft_whole(sequences, Some(shifts), None, DraftInput::Table(embedding), self.head_call(&head)?, true)
     }
 
     pub fn draft_device_with(&self, sequences: &[DraftSeq], input: &InputLaunch<'_>, head: TargetHead<'_>)
@@ -3346,17 +3346,27 @@ impl<'a> DflashDrafter<'a> {
 
     fn draft_from(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool) -> Result<Vec<Draft>> {
+        self.draft_whole(sequences, None, depths, input, head, serving)
+    }
+
+    /// The way of every request into [`Self::draft_at`]: [`draft_whole_blocks`], where `shifts` and `depths` go with their
+    /// sequences.
+    fn draft_whole(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, depths: Option<&[usize]>, input: DraftInput<'_, '_>,
+        head: HeadCall<'_>, serving: bool) -> Result<Vec<Draft>> {
+        refuse_rotary_when_split(self.head_split.is_some(), shifts.is_some())?;
         // The rings of a GQA drafter go round and have no end; an MLA drafter's layers all end with its context.
         let end = match &self.context {
             DraftContext::Gqa(_) => None,
             DraftContext::Mla(context) => Some(context.layout.cache().layers[0].context()),
         };
         ensure!(depths.is_none_or(|depths| depths.len() == sequences.len()), "draft depths are one for each sequence");
+        ensure!(shifts.is_none_or(|shifts| shifts.len() == sequences.len()), "rotary shifts are one for each sequence");
         // Host rows (`DraftInput::Rows`) need no selection: only a GQA drafter takes them, and it keeps every sequence.
         let count = sequences.len();
         draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
             let depths = depths.map(|depths| values_at(depths, count, places)).transpose()?;
-            self.draft_from_rank(sequences, depths.as_deref(), input, head, serving, true)
+            let shifts = shifts.map(|shifts| values_at(shifts, count, places)).transpose()?;
+            self.draft_at(sequences, shifts.as_deref(), depths.as_deref(), input, head, serving, true)
         })
     }
 
@@ -3369,8 +3379,6 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn draft_at(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
-        refuse_rotary_when_split(self.head_split.is_some(), shifts.is_some())?;
-        ensure!(shifts.is_none_or(|shifts| shifts.len() == sequences.len()), "rotary shifts are one for each sequence");
         if matches!(head, HeadCall::Bf16(_)) {
             self.cfg.require_bf16_head_supported()?;
         }

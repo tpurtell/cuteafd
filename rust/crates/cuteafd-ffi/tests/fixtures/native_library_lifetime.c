@@ -2102,8 +2102,16 @@ int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *
 }
 int cuteafd_cuda_embed_gather_bf16_async(const uint16_t *table, size_t vocab, size_t hidden, const uint32_t *ids,
     const uint32_t *index, size_t rows, size_t copies, const uint16_t *fallback, uint16_t *out, void *stream) {
-    (void)vocab; (void)hidden; (void)index; (void)copies; (void)fallback; (void)stream;
-    return peer_model && table && ids && out && rows > 0 ? 0 : 1;
+    (void)stream;
+    if (!table || !ids || !out || rows == 0) return 1;
+    if (peer_model) return 0;
+    /* On memory that exists: plain ids of the table, one copy of each row. */
+    if (!immediate_copies || extent_only || index || fallback || copies != 1) return 1;
+    for (size_t r = 0; r < rows; ++r) {
+        if ((size_t)ids[r] >= vocab) return 1;
+        fixture_copy(out + r * hidden, table + (size_t)ids[r] * hidden, hidden * sizeof(uint16_t));
+    }
+    return 0;
 }
 /* Queue-only stand-in for the peer model: it checks its operands, and the order tests read the stream log. */
 int cuteafd_glm_mla_prefill(const void *query, const void *cache, const void *indices, const void *lengths,
