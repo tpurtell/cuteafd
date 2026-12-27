@@ -9,8 +9,9 @@ use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGe
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
+use cuteafd_loader_placement::placement::Onboard;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
+use cuteafd_loader_placement::plan::fitq_decode::{self, Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
@@ -64,8 +65,7 @@ pub struct RoutedBank {
     /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
     /// [`Self::spark_workspace`] bounds what they allocate.
     pub sparks_installed: bool,
-    /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do. Only the placement decides whether
-    /// the Sparks hold experts at all, so [`Self::check_spark_layers`] refuses after it.
+    /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do.
     pub spark_decode_refusal: Option<String>,
 }
 
@@ -144,6 +144,20 @@ impl RoutedBank {
         let codes = codes().collect();
         (0..self.sparks).try_for_each(|rank| layout(self.routed, self.sparks, true)
             .check_int8_decode(&self.spark_dir(rank), self.rows, self.spark_programs(), &codes, order))
+    }
+
+    /// The solver spends spare memory on KV first. Exclude an unusable Spark suffix before that choice,
+    /// without moving any layer explicitly pinned to the Sparks.
+    pub fn cards_only_reason(&self, onboard: Onboard, routed: usize) -> Result<Option<String>> {
+        let Some(why) = &self.spark_decode_refusal else { return Ok(None) };
+        if let Onboard::Layers(count) = onboard {
+            self.check_spark_layers(routed.saturating_sub(count))?;
+            return Ok(None);
+        }
+        let reason = format!("every expert layer has to go on the cards because this build has only some of the INT8 \
+            decode programs for the Sparks: {why}. Rebuild the Sparks' package {} with hy4f in CUTEAFD_FITQ_A8_DECODE \
+            or decode the experts at 16 bits with {}=core:int8,rtx:exact", package_name(self.routed), fitq_decode::KEY);
+        Ok(Some(reason))
     }
 
     /// Refuses a placement with expert `layers` on Sparks whose programs can't decode them in INT8. The cards alone run

@@ -314,17 +314,20 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
             assert_eq!(whole.spark_programs(), RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false });
             assert_eq!(whole.spark_exports()?, [1, 16, 64, 256, 1024, 2048, 2752, 4096]);
             whole.check_spark_layers(41)?;
+            assert_eq!(whole.cards_only_reason(Onboard::Auto, 41)?, None);
             for capacity in [64, 16, 1] {
                 for rank in 0..sparks {
                     std::fs::remove_dir_all(whole.spark_dir(rank).join(format!("m{capacity}-a8-decode")))?;
                     let bank = open(&request)?;
                     assert_eq!(bank.programs, whole.programs, "the cards run what they did");
                     bank.check_spark_layers(0)?;
-                    let error = format!("{:#}", bank.check_spark_layers(7).unwrap_err());
+                    let why = bank.cards_only_reason(Onboard::Auto, 41)?.context("expected a local solve")?;
+                    assert!(why.contains("-a8-decode") && why.contains("every expert layer"), "{why}");
+                    let error = format!("{:#}", bank.cards_only_reason(Onboard::Layers(34), 41).unwrap_err());
                     for part in ["7 expert layers are on Sparks", "only some of the INT8 decode programs", "-a8-decode",
                         "Rebuild the Sparks' package exl3-hy4f-k", "CUTEAFD_FITQ_A8_DECODE", "RTX_EXPERT_LAYERS=all",
                         "EXL3_DECODE=core:int8,rtx:exact"] { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
-                    // The plan still sizes a Spark before it knows whether one is used.
+                    // The offline workspace bound remains available without installed decode programs.
                     let executions = executions(&whole, 4096, 1);
                     bank.spark_workspace(rank, &executions)?;
                 }
@@ -337,6 +340,7 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
             let remote = open(&request)?;
             assert!(!remote.sparks_installed);
             remote.check_spark_layers(41)?;
+            assert_eq!(remote.cards_only_reason(Onboard::Auto, 41)?, None);
         }
     }
     Ok(())

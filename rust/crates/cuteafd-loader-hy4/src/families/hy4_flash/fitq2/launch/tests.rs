@@ -344,6 +344,18 @@ fn a_build_without_the_sparks_int8_decode_plans_on_the_cards() -> Result<()> {
         assert_eq!(without_int8_experts(&entry.path(), &dir.path().join("exl3").join(&package).join(&name), left_out)?, left_out.len());
     }
     std::fs::copy(&installed().programs, dir.path().join("PROGRAMS.json"))?;
+    // The Spark pass cannot onboard all layers. Local fallback must preserve explicitly requested waves.
+    let with_waves = |cap| plan(view, [1, 2], |_, options| {
+        options.fitq_decode = "int8".parse().unwrap();
+        options.prefill_lanes = 2;
+        options.rtx_bytes[0] = cap;
+        options.workspace_manifest = Some(dir.path().join("PROGRAMS.json"));
+    });
+    let local = with_waves(SimulatedHost::raptor().gpu_bytes)?;
+    assert!(local.fits && local.executable(), "{:?}", local.hints);
+    assert_eq!((local.spark_expert_world(), local.prefill_waves), (0, Some(2)));
+    let error = why(with_waves(1 << 30));
+    assert!(error.contains("every expert layer has to go on the cards") && error.contains("-a8-decode"), "{error}");
     let plan = |sparks, value: &'static str, onboard: Option<OnboardSetting>| plan(view, [1, sparks], |_, options| {
         options.fitq_decode = value.parse().unwrap();
         options.onboard = onboard;
