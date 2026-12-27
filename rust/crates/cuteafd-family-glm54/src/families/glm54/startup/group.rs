@@ -4,11 +4,14 @@ use crate::families::glm54::weights::push::Group;
 use crate::shared::{
     experts::rtx::exl3::{Exl3Tp2, Exl3Tp2Weights},
     memory::push_fitq2::{RoutedPush, RtxSet},
+    vision::TowerSpec,
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
 use cuteafd_loader_glm54::families::glm54::placement::spark_location;
+use cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS;
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
+use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
 
 pub(super) enum Transfer {
     Single(Receivers<1>),
@@ -181,6 +184,45 @@ fn price<const N: usize>(
                 .map_err(|_| anyhow::anyhow!("GLM-5.4 missing routed rank"))?,
         ]
     };
+    // An RTX vision tower lands in its own push group before the engine's weights, so charge the
+    // peak of the two groups and drop mounted host Bf16Rows decode on the coordinator. Spark vision
+    // replicas decode from their own mounted snapshot and keep their Spark-side decode charge.
+    if let Some(vision) = &mut inputs.vision {
+        if matches!(
+            vision.admitted(&prior.solved),
+            Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })
+        ) {
+            let payload = TowerSpec::glm54_view(&launch.view, GLM54_MAX_IMAGE_TOKENS)
+                .context("GLM-5.4's plan has the vision tower on a card, and its push could not be opened")?
+                .push_host_staging()
+                .context("GLM-5.4's plan has the vision tower on a card, and its push could not be priced")?
+                .bytes()?;
+            let tower = (DEFAULT_SLOTS * DEFAULT_SLOT_BYTES)
+                .checked_mul(N)
+                .and_then(|rings| rings.checked_add(payload))
+                .context("GLM-5.4 tower push staging overflow")? as u64;
+            let engine = inputs
+                .weight_load
+                .iter()
+                .filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
+                .map(|owner| owner.bytes)
+                .sum::<u64>();
+            if tower > engine {
+                inputs.weight_load.push(Allocation::buffer(
+                    "glm54.push.tower",
+                    Location::PINNED,
+                    tower - engine,
+                    Lifetime {
+                        first: Phase::Load,
+                        last: Phase::Load,
+                    },
+                    Category::Staging,
+                    "what the vision tower's push takes beyond the engine's",
+                ));
+            }
+            vision.inventory.decoded_host_bytes = 0;
+        }
+    }
     let mut bytes = [0; N];
     for (rank, demand) in dense.iter().enumerate() {
         bytes[rank] = demand.staging.bytes()?;
@@ -550,5 +592,80 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
             .iter()
             .all(|o| o.id.starts_with("glm54.mount."))
     );
+    Ok(())
+}
+
+#[test]
+fn stock_fitq2_vision_push_pricing_handles_rtx_and_spark_placement() -> Result<()> {
+    use crate::families::glm54::fixture_tests::Deployment;
+    use cuteafd_loader_plan::plan::MediaMode;
+
+    for (gpus, vision_arg, expected_kind) in [
+        (1usize, "rtx", EncoderKind::Rtx { gpu: 0 }),
+        // Card 0 carries embed_tokens + lm_head on TP2, so unpinned RTX vision lands on card 1.
+        (2usize, "rtx", EncoderKind::Rtx { gpu: 1 }),
+        (1usize, "spark", EncoderKind::Spark { rank: 0 }),
+        (2usize, "spark", EncoderKind::Spark { rank: 0 }),
+    ] {
+        let mut deployment = Deployment::stock_fitq2(
+            gpus,
+            MediaMode::Auto,
+            &[
+                "--vision",
+                vision_arg,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--rtx-expert-layers",
+                "1",
+            ],
+            true,
+        )?;
+        let planned = &mut deployment.planned;
+        let vision = planned.inputs.vision.as_ref().context("missing vision")?;
+        assert_eq!(vision.admitted(&planned.admitted.solved).unwrap().kind, expected_kind);
+        assert!(vision.inventory.decoded_host_bytes > 0);
+        // Before push (mount): vision decode is on HOST for RTX, on Spark(0) for Spark.
+        let decode_allocs = |solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan| {
+            solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.group == "vision Bf16Rows host decode")
+                .map(|a| (a.location, a.bytes))
+                .collect::<Vec<_>>()
+        };
+        let mounted_decode = decode_allocs(&planned.admitted.solved);
+        assert_eq!(mounted_decode.len(), 1);
+        let expected_mount_loc = match expected_kind {
+            EncoderKind::Rtx { .. } => Location::HOST,
+            EncoderKind::Spark { rank } => spark_location(rank),
+            _ => unreachable!(),
+        };
+        assert_eq!(mounted_decode[0].0, expected_mount_loc);
+
+        let forecast = install_group(planned)?;
+        let _transfer = match gpus {
+            1 => {
+                let _ = planned.admit_transfer([0])?;
+            }
+            _ => {
+                let _ = planned.admit_transfer([0, 1])?;
+            }
+        };
+        check_forecast(&forecast, planned);
+
+        let pushed_decode = decode_allocs(&planned.admitted.solved);
+        match expected_kind {
+            EncoderKind::Rtx { .. } => {
+                assert_eq!(planned.inputs.vision.as_ref().unwrap().inventory.decoded_host_bytes, 0);
+                assert!(pushed_decode.is_empty(), "RTX push must drop mounted host vision decode");
+            }
+            EncoderKind::Spark { rank } => {
+                assert!(planned.inputs.vision.as_ref().unwrap().inventory.decoded_host_bytes > 0);
+                assert_eq!(pushed_decode, vec![(spark_location(rank), mounted_decode[0].1)]);
+            }
+            _ => unreachable!(),
+        }
+    }
     Ok(())
 }

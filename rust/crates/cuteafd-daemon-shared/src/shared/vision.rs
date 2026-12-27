@@ -552,7 +552,7 @@ impl TowerSpec {
                     let block = (max_chunk_bytes / stride).min(cuteafd_loader_io::formats::fitq2::DECODE_ROWS)
                         / matrix.row_step() * matrix.row_step();
                     if read.transform != ReadTransform::Direct || block == 0 || rows * stride != resident {
-                        return Err(VisionError::Unsupported(format!("invalid Ling upload extent for {}", m.name)));
+                        return Err(VisionError::Unsupported(format!("invalid FITQ vision upload extent for {}", m.name)));
                     }
                     for start in (0..rows).step_by(block) {
                         let end = (start + block).min(rows);

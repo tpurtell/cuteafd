@@ -109,11 +109,25 @@ impl StillEncoder {
                     if let Some(tail)=exact_owner_tail(format!("{backing}.scratch.tail"),format!("{backing}.scratch"),location,
                         Lifetime::RESIDENT,vec![self.inventory.scratch],maximum)? {owners.push(tail);}
                 }
+                if matches!(location.device,Device::Spark(_)) && self.inventory.decoded_host_bytes>0 {
+                    // Remote Spark vision workers run `TowerSpec::from_view` and decode `fq6`
+                    // weights on that Spark's unified memory, not on the coordinator host.
+                    let decode_bytes=self.inventory.decoded_host_bytes;
+                    owners.push(Component::allocation(Allocation::buffer(format!("{backing}.decode"),location,decode_bytes,
+                        Lifetime {first:Phase::Load,last:Phase::Load},Category::Staging,"vision Bf16Rows host decode"),
+                        ByteCurve::fixed(decode_bytes,maximum),false,maximum));
+                }
             }
             if placement.kind!=EncoderKind::Off && self.media_cache>0 {
                 owners.push(Component::allocation(Allocation::buffer(format!("{}.media.{option}",self.inventory.arena.id()),
                     Location::HOST,self.media_cache,Lifetime::TARGET,Category::Embedding,"media/embedding-cache"),
                     ByteCurve::fixed(self.media_cache,maximum),false,maximum));
+            }
+            if matches!(placement.kind,EncoderKind::Rtx {..}) && self.inventory.decoded_host_bytes>0 {
+                let decode_bytes=self.inventory.decoded_host_bytes;
+                owners.push(Component::allocation(Allocation::buffer(format!("{}.decode.{option}",self.inventory.arena.id()),
+                    Location::HOST,decode_bytes,Lifetime {first:Phase::Load,last:Phase::Load},Category::Staging,"vision Bf16Rows host decode"),
+                    ByteCurve::fixed(decode_bytes,maximum),false,maximum));
             }
             for mut owner in owners {owner.activation=Activation::choice(variable,option);components.push(owner);}
         }
@@ -190,7 +204,7 @@ mod tests {
     use cuteafd_loader_placement::media::still_tower::StillTowerKind;
     use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
     fn inventory(kind:StillTowerKind)->StillTowerInventory {
-        StillTowerInventory {kind,arena:WeightArenaLayout::new("vision/fixture",[("matrix".into(),4<<20),("rotary".into(),128)]).unwrap(),scratch:1<<20,max_output_rows:16698}
+        StillTowerInventory {kind,arena:WeightArenaLayout::new("vision/fixture",[("matrix".into(),4<<20),("rotary".into(),128)]).unwrap(),scratch:1<<20,max_output_rows:16698,decoded_host_bytes:0}
     }
     #[test]
     fn both_families_use_shared_spark_first_and_rtx_fallback_with_one_arena() {
@@ -277,4 +291,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decoded_host_bytes_charges_spark_for_remote_and_host_for_rtx() {
+        use crate::{plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget};
+        let mut inv = inventory(StillTowerKind::Glm54);
+        inv.decoded_host_bytes = 64 << 20;
+        let hardware = EncoderHardware {
+            v41: false,
+            gpus: vec![EncoderGpuBudget { free_bytes: 96 << 30, kv_target_bytes: 0 }],
+            sparks: vec![EncoderSparkBudget { rank: 0, host: "spark0".into(), idle: false, expert_bytes: 0, free_bytes: 115 << 30 }],
+        };
+        let encoder = StillEncoder::new(inv, MediaMode::Auto, 1, &hardware, 0).unwrap();
+        let (mut variables, mut components) = (Vec::new(), Vec::new());
+        encoder.extend(&mut variables, &mut components, 16).unwrap();
+        for (option, placement) in encoder.candidates.iter().enumerate() {
+            let decodes: Vec<_> = components.iter().filter_map(|c| match &c.kind {
+                ComponentKind::Allocation { template, .. }
+                    if c.activation == Activation::choice(0, option) && template.group == "vision Bf16Rows host decode" =>
+                    Some(template),
+                _ => None,
+            }).collect();
+            match placement.kind {
+                EncoderKind::Spark { rank } => {
+                    assert_eq!(decodes.len(), 1);
+                    assert_eq!(decodes[0].location, Location { device: Device::Spark(rank as u8), domain: Domain::Managed });
+                    assert_eq!(decodes[0].bytes, 64 << 20);
+                    assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+                }
+                EncoderKind::Rtx { .. } => {
+                    assert_eq!(decodes.len(), 1);
+                    assert_eq!(decodes[0].location, Location::HOST);
+                    assert_eq!(decodes[0].bytes, 64 << 20);
+                    assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+                }
+                EncoderKind::Off => assert!(decodes.is_empty()),
+                EncoderKind::SparkIdle { .. } => unreachable!(),
+            }
+        }
+    }
 }

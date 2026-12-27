@@ -67,7 +67,7 @@ pub fn fill(cfg: &GlmLoopConfig, dir: &Path, source: &Path) -> Result<()> {
     let target = File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
     let (places, base) = header(&target)?;
     let (encoded, missing) = catalog::expected(cfg).into_iter().filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
-        .partition::<Vec<_>, _>(|(name, tensor)| tensor.forms == Forms::Core && places.get(name).is_none());
+        .partition::<Vec<_>, _>(|(name, tensor)| matches!(tensor.forms, Forms::Core | Forms::Head) && places.get(name).is_none());
     let encoded = encoded.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
     let mut missing = missing.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>();
     let index = read_json(&source.join("model.safetensors.index.json"))?;
@@ -118,6 +118,119 @@ pub fn write_with(dir: &Path, keep: impl Fn(&str) -> bool, edit: impl Fn(&mut Va
 /// [`write_with`], with each encoded core matrix assigned the code returned by `core_code` (sparse extents, no bytes).
 pub fn write_coded(dir: &Path, keep: impl Fn(&str) -> bool, core_code: impl Fn(&str) -> &'static str) {
     write_package_inner(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, keep, expert_code, &[], false, core_code, |_| {});
+}
+
+/// Stock `fitq v2.0.1` GLM-5.4 package (`--protect auto --head fq6 --vision fq6 --mtp fq6 --allow-lowbit`):
+/// - `lm_head.weight`: `Kind::InputRotated` (`fq6`, `rot_in=128, rot_out=1`, `HEAD.in.lm_head`)
+/// - All 124 2D `model.visual.*` matrices: `Kind::Decoded` (`fq6`, `rot_in=128, rot_out=1`, `VISION.in.*`),
+///   or `Kind::Exact(BF16)` if `keep(name)` simulates a `recon_guard` fallback
+/// - Layer 78 (`--mtp fq6`): all linear matrices encoded in `fq6`, including `eh_proj`, `kv_b`,
+///   `indexer.{wq_b, wk}` (`rot_out=128`) and `kv_a_proj_with_mqa` (`rot_in=128, rot_out=64`)
+/// - Trunk layers `0..77`: `keep(name)` keeps protected/guarded matrices exact BF16 (e.g., `--protect auto`
+///   keeps `q_a_proj`, `kv_a_proj_with_mqa`, `kv_b_proj`, `indexer.*`, and all 75 `shared_experts.{gate,up,down}_proj`
+///   exact BF16), while remaining core matrices use `core_code(name)` and experts use `expert_code(expert)`.
+pub fn write_stock_fitq2(
+    cfg: &GlmLoopConfig,
+    dir: &Path,
+    keep: impl Fn(&str) -> bool,
+    core_code: impl Fn(&str) -> &'static str,
+    expert_code_fn: fn(usize) -> &'static str,
+    fill_decoded: bool,
+    edit: impl Fn(&mut Value),
+) {
+    let config = config();
+    let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+    let mut signs = BTreeSet::new();
+    for (name, tensor) in catalog::expected(cfg) {
+        let shape = tensor.shape;
+        let exact = |dtype| (json!({"kind":"exact","dtype":dtype,"role":"exact","shape":shape}),
+            vec![PartSpec("data", dtype, shape.clone(), Vec::new())]);
+        let (layer, group) = match tensor.role {
+            Role::Layer { layer, .. } => (layer as i64, "core"),
+            Role::Expert { layer, .. } => (layer as i64, "experts"),
+            _ => (-1, "core"),
+        };
+        let draft = matches!(tensor.role, Role::Layer { layer, .. } | Role::Expert { layer, .. } if layer >= cfg.layers);
+        let mut add_signs = |sign: &str, k: usize, block: usize, sign_layer: i64, fill: bool| {
+            if signs.insert(sign.to_owned()) {
+                let (record, mut parts) = signs_record(k, block, live::sign_seed(sign_layer.max(0) as usize, k) ^ core_seed(sign));
+                if !fill { parts[0].3.clear(); }
+                records.push((sign.to_owned(), sign_layer, (record, parts)));
+            }
+        };
+        let linear_sparse_unit_scales = |code: &str, [n, k]: [usize; 2], rot: [usize; 2], sign: &str| {
+            let (rec, mut parts) = linear_extents(code, [n, k], rot, sign);
+            if let Some(s_row) = parts.iter_mut().find(|p| p.0 == "s_row") {
+                s_row.3 = 1.0f32.to_le_bytes().repeat(n);
+            }
+            (rec, parts)
+        };
+        let record = match (tensor.forms, tensor.role) {
+            (Forms::F32, _) => exact("F32"),
+            (Forms::Bf16, _) => exact("BF16"),
+            (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
+                vec![PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
+            (Forms::Head, _) if keep(&name) => exact("BF16"),
+            (Forms::Head, _) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = "HEAD.in.lm_head";
+                add_signs(sign, k, 128, -1, fill_decoded);
+                if fill_decoded {
+                    linear_record("fq6", [n, k], [128, 1], sign, core_seed(&name))
+                } else {
+                    linear_sparse_unit_scales("fq6", [n, k], [128, 1], sign)
+                }
+            }
+            (Forms::DecodedBf16, Role::Vision) if keep(&name) => exact("BF16"),
+            (Forms::DecodedBf16, Role::Vision) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = format!("VISION.in.{}", name.strip_suffix(".weight").unwrap_or(&name));
+                add_signs(&sign, k, 128, -1, fill_decoded);
+                let (mut rec, parts) = if fill_decoded {
+                    linear_record("fq6", [n, k], [128, 1], &sign, core_seed(&name))
+                } else {
+                    linear_sparse_unit_scales("fq6", [n, k], [128, 1], &sign)
+                };
+                rec["role"] = json!("vision");
+                (rec, parts)
+            }
+            (Forms::DecodedBf16, Role::Layer { layer: l, operand: Operand::KvA }) => {
+                if !draft && keep(&name) {
+                    exact("BF16")
+                } else {
+                    let [n, k] = shape[..] else { unreachable!("{name}") };
+                    let sign = format!("L{l}.in.core.k{k}");
+                    add_signs(&sign, k, 128, l as i64, fill_decoded && !draft);
+                    if fill_decoded && !draft {
+                        linear_record("fq6", [n, k], [128, 64], &sign, core_seed(&name))
+                    } else {
+                        linear_sparse_unit_scales("fq6", [n, k], [128, 64], &sign)
+                    }
+                }
+            }
+            (Forms::DecodedBf16, _) => exact("BF16"),
+            (Forms::Expert, Role::Expert { expert, .. }) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = format!("L{layer}.in.{group}.k{k}");
+                add_signs(&sign, k, 128, layer, false);
+                linear_extents(if draft { "fq6" } else { expert_code_fn(expert) }, [n, k], [128, 128], &sign)
+            }
+            (Forms::Core, _) if !draft && keep(&name) => exact("BF16"),
+            (Forms::Core, _) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = format!("L{layer}.in.{group}.k{k}");
+                add_signs(&sign, k, 128, layer, false);
+                linear_extents(if draft { "fq6" } else { core_code(&name) }, [n, k], [128, 128], &sign)
+            }
+            (Forms::Expert, _) => unreachable!("{name}"),
+        };
+        records.push((name, layer, record));
+    }
+    write_package(dir, config, records, |manifest| {
+        manifest["meta"]["names"] = json!({"embedding": catalog::EMBEDDING, "head": catalog::HEAD, "layers": catalog::LAYERS,
+            "experts": "mlp.experts"});
+        edit(manifest);
+    });
 }
 
 /// [`write_with`], with the tensors of another configuration. `config.json` stays the official one, and only [`open`]
@@ -229,13 +342,14 @@ fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> b
         };
         let record = match (tensor.forms, tensor.role) {
             _ if keep(&name) => exact("BF16"),
-            (Forms::Bf16, _) => exact("BF16"),
+            (Forms::Bf16 | Forms::DecodedBf16, _) => exact("BF16"),
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
                 vec![// A scale of 0 is refused.
                     PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
-            (Forms::Expert | Forms::Core, _) => linear(core_code(&name)),
+            (Forms::Core, Role::Layer { layer, operand }) if layer >= cfg.layers && matches!(operand, Operand::KvB | Operand::IndexQ | Operand::IndexK | Operand::DraftInput) => exact("BF16"),
+            (Forms::Expert | Forms::Core | Forms::Head, _) => linear(core_code(&name)),
         };
         records.push((name, layer, record));
     }
