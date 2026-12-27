@@ -3,7 +3,8 @@
 use super::{
     cache::{host_cache_geometry, CacheLayout, INDEX_RATIO, PAGE_ROWS},
     launch::Launch,
-    placement::{spark_links, spark_location, Admitted, Ling33Inputs, Ling33Vision, Shortfall},
+    draft::{DraftHome, DraftRequest, Ling33Drafter},
+    placement::{spark_links, spark_location, Admitted, Draft, Ling33Inputs, Ling33Vision, Shortfall},
     routed,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -44,6 +45,17 @@ impl Cards {
     }
 }
 
+/// The drafter a launch was given.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftFacts<'a> {
+    /// Snapshot of `inclusionAI/Ling-3.3-flash-dspark`.
+    pub snapshot: &'a std::path::Path,
+    /// `DRAFT_KV_CACHE`.
+    pub kv_cache: cuteafd_core::MlaKvLayout,
+    /// SMs of each card, as the launch has them.
+    pub sms: &'a [u32],
+}
+
 pub struct FactsRequest<'a> {
     pub checkpoint: &'a Checkpoint,
     pub launch: &'a Launch,
@@ -66,6 +78,8 @@ pub struct FactsRequest<'a> {
     pub decode_graphs: bool,
     pub expert_usage: bool,
     pub resident_weight_limit: Option<ResidentWeights>,
+    /// None: the launch does not draft.
+    pub draft: Option<DraftFacts<'a>>,
 }
 
 /// Provisional decode-graph working set for Ling-3.3-flash (scaled from Ling-3.2's measured SM120
@@ -262,6 +276,14 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         Vec::new()
     };
 
+    // Whole on one card: the first of one, the second of two. Every request keeps a ring.
+    let draft = request.draft.map(|facts| {
+        let home = DraftHome::of(gpus);
+        let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
+        Draft::new(Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
+            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?)
+    }).transpose().context("the drafter of Ling-3.3-flash")?;
+
     let _ = request.checkpoint;
     Ok(Ling33Inputs {
         cfg: cfg.clone(),
@@ -278,6 +300,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         mark_slots: mark_slots_usize,
         weight_load,
         vision,
+        draft,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
             layers: cfg.layers,
             experts: cfg.experts,

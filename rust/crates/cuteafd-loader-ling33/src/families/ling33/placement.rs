@@ -7,6 +7,7 @@ use super::{
     cache::{mla_owner, CacheLayout, KdaState, StateLayout, PAGE_ROWS},
     catalog::{vision_arena_and_scratch, VISION_MAX_MERGED_ROWS},
     dense::DenseCore,
+    draft::{DraftHome, Ling33Drafter},
     launch::{CardExperts, SparkCharge},
     routed::GEOMETRY,
     step::{pinned_tables, StepLayout, StepShape},
@@ -27,6 +28,8 @@ use cuteafd_loader_placement::serving_capacity::{
     peer_wait_diagnostics, PackedRoutes, PeerStorageLayout, WeightArenaLayout,
 };
 use cuteafd_loader_plan::{
+    formats::dflash::MlaDraftDomain,
+    placement::draft::remote_dflash_bridge_owners,
     placement::still_encoder::require_spark_worker_for,
     plan::{
         encoder::{
@@ -303,6 +306,52 @@ impl Ling33Vision {
     }
 }
 
+/// The drafter as the plan counts it: whole on its home card, before the experts are spread over what is left.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub drafter: Ling33Drafter,
+    /// The one arena of its weights, `ling33/draft/{gpu}`.
+    pub arena: WeightArenaLayout,
+}
+
+impl Draft {
+    pub fn new(drafter: Ling33Drafter) -> anyhow::Result<Self> {
+        let arena = WeightArenaLayout::new(format!("ling33/draft/{}", drafter.home.gpu()), drafter.weights.iter().cloned())?;
+        let weights: usize = drafter.layout.owners().iter().filter(|owner| drafter.layout.is_immutable_buffer(&owner.id))
+            .map(|owner| owner.bytes).sum();
+        anyhow::ensure!(weights == arena.payload_bytes(),
+            "the drafter's weights take {weights} bytes, and its arena has {}", arena.payload_bytes());
+        Ok(Self { drafter, arena })
+    }
+
+    fn location(&self) -> Location { Location::coordinator(self.drafter.home.gpu()) }
+
+    /// Every owner of the drafter's layout under `ling33.draft.<name>`: the arena of its weights, its rings and
+    /// workspace on its card, its pinned uploads and landing, the mount's staging while it loads, and on two cards
+    /// the bridge.
+    fn components(&self, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let (location, layout) = (self.location(), &self.drafter.layout);
+        let mut out = weight_arena_components(&self.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::DrafterWeights)?;
+        let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        for owner in layout.owners().iter().filter(|owner| !owner.on_use && !layout.is_immutable_buffer(&owner.id)) {
+            let (at, category) = match owner.domain {
+                MlaDraftDomain::Device => (location, Category::Drafter),
+                MlaDraftDomain::HostPinned => (Location::PINNED, Category::Staging),
+            };
+            out.extend(buffer(format!("ling33.draft.{}", owner.id), at, owner.bytes as u64, lifetime, category,
+                "the dSpark drafter", maximum));
+        }
+        out.extend(buffer("ling33.draft.load.mount", Location::PINNED, layout.mount_bank_bytes().map_err(refusal)? as u64,
+            Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
+            "staging of the drafter's mounted load", maximum));
+        for owner in remote_dflash_bridge_owners(&self.drafter.bridge).map_err(refusal)? {
+            out.extend(buffer(format!("ling33.draft.bridge.{}", owner.leaf), Location::coordinator(owner.gpu), owner.bytes,
+                lifetime, owner.category, &owner.group, maximum));
+        }
+        Ok(out)
+    }
+}
+
 /// Everything the shared placement solver needs for one Ling-3.3-flash launch.
 #[derive(Debug, Clone)]
 pub struct Ling33Inputs {
@@ -323,6 +372,8 @@ pub struct Ling33Inputs {
     /// Host staging allocations for loading weights (mount by default; replaced by T7 push planner).
     pub weight_load: Vec<Allocation>,
     pub vision: Option<Ling33Vision>,
+    /// The dSpark drafter, if the launch drafts.
+    pub draft: Option<Draft>,
     /// Physical routed layers (`4..72`) in onboarding order.
     pub routed: Vec<usize>,
     pub card_experts: CardExperts,
@@ -1122,6 +1173,9 @@ impl Ling33Inputs {
         {
             return Err(invalid("the facts of the Ling-3.3-flash launch do not belong together"));
         }
+        if self.draft.as_ref().is_some_and(|draft| draft.drafter.home != DraftHome::of(gpus)) {
+            return Err(invalid("the drafter is whole on the first card of one and on the second of two"));
+        }
         Ok(())
     }
 }
@@ -1204,6 +1258,9 @@ impl Recipe for Ling33Inputs {
                 waves: self.shape.waves,
             };
             components.extend(checks.components(&self.routed, |_| 1, onboard, maximum));
+        }
+        if let Some(draft) = &self.draft {
+            components.extend(draft.components(maximum)?);
         }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;

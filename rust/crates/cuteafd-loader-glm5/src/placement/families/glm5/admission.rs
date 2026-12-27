@@ -619,8 +619,8 @@ impl DraftFacts {
     /// ML4 owns a different native representation, not the standard GQA layout.
     /// Lazy diagnostic inputs are absent from normal device-input serving.
     pub fn ml4(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> anyhow::Result<Self> {
-        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype, formats::dflash::MlaDraftPacking};
-        use anyhow::{ensure, Context};
+        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype};
+        use anyhow::ensure;
         use cuteafd_core::memory_layout::Category;
         ensure!(layout.kind() == cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark,
             "GLM ML4 facts require the bundled mtp_dspark layout");
@@ -645,28 +645,7 @@ impl DraftFacts {
             facts.owners.push(allocation);
         }
         // One DenseLoad::Mount is reused for all bundled weight destinations.
-        let mut pinned = 0;
-        for weight in layout.weight_destinations() {
-            if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
-            if weight.packing == MlaDraftPacking::Uk {
-                let heads = weight.shape[0];
-                let shape = &weight.sources.first().context("ML4 Uk source")?.1;
-                ensure!(heads > 0 && shape.len() == 2 && shape[0] % heads == 0, "ML4 absorption source geometry");
-                let head = (shape[0] / heads).checked_mul(shape[1]).and_then(|n| n.checked_mul(2))
-                    .context("ML4 absorption head overflow")?;
-                let per = cuteafd_loader_placement::shared::dense_read::STEP_BYTES / head;
-                ensure!(per > 0, "ML4 absorption head exceeds Mount bank");
-                pinned = pinned.max((per.min(heads) * head).max(cuteafd_loader_placement::shared::dense_read::PINNED_FLOOR_BYTES));
-            } else {
-                for (_, shape) in &weight.sources {
-                    let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
-                    let row = columns.iter().try_fold(2usize, |bytes, &n| bytes.checked_mul(n))
-                        .context("ML4 draft read row overflow")?;
-                    pinned = pinned.max(cuteafd_loader_placement::shared::dense_read::ReadBatch::new(rows, row, row,
-                        cuteafd_loader_placement::shared::dense_read::STEP_BYTES)?.pinned_bytes());
-                }
-            }
-        }
+        let pinned = layout.mount_bank_bytes()?;
         if pinned > 0 {
             facts.owners.push(Allocation::buffer("glm.draft.load.mount", Location::PINNED, pinned as u64,
                 Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,

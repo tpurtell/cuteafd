@@ -1,0 +1,200 @@
+//! The drafter in the plan: its taps, its owners by name on its home card, and what it takes from the experts.
+use super::*;
+use crate::families::ling33::{
+    admission::{self, DraftFacts},
+    cache::KdaState,
+    catalog::Catalog,
+    launch::{Launch, LaunchRequest},
+    placement::{Admitted, Ling33Inputs},
+    programs::Purpose,
+    testing::{dense_code_4bpw, expert_code_2bpw, expert_code_4bpw, fixture, full_dense_ladder_code, official_config,
+        write_planner_inputs},
+};
+use cuteafd_loader_placement::placement::planner::{Location, Refusal};
+use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill, Checkpoint};
+use cuteafd_loader_plan::plan::{testing::SimulatedHost, MediaMode};
+use std::sync::Arc;
+
+const SLOTS: usize = 16;
+const RING: usize = 2112;
+
+/// A snapshot with the drafter's config and a file that has its header and no data.
+fn drafter_snapshot(dir: &Path) -> PathBuf {
+    let snapshot = dir.join("drafter");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let raw = fixture("Ling-3.3-flash-dspark @");
+    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+    let config = Ling33DsparkConfig::from_hf(&raw).unwrap();
+    write_safetensors(&snapshot.join(WEIGHTS), &config.checkpoint_tensors().iter().map(|(name, dtype, shape)|
+        t(name.clone(), if *dtype == cuteafd_core::DType::F32 { "F32" } else { "BF16" }, shape)).collect::<Vec<_>>());
+    snapshot
+}
+
+struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
+
+impl Case {
+    fn new(two_bit: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let programs = if two_bit { write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw) }
+            else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
+        let drafter = drafter_snapshot(dir.path());
+        Self { dir, programs, drafter }
+    }
+
+    fn inputs(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Launch, Ling33Inputs)> {
+        let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
+        let sms = vec![188u32; gpus];
+        let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
+            programs: &self.programs, sms: &sms, sparks, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
+            decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
+            prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        let host = SimulatedHost::raptor();
+        let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(self.dir.path())?,
+            launch: &launch, cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks],
+            explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision: MediaMode::Off,
+            vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
+            prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: true,
+            expert_usage: false, resident_weight_limit: None,
+            draft: draft.map(|kv_cache| DraftFacts { snapshot: &self.drafter, kv_cache, sms: &sms }) })?;
+        Ok((launch, inputs))
+    }
+
+    fn admitted(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>) -> anyhow::Result<(Ling33Inputs, Admitted)> {
+        let (launch, inputs) = self.inputs(gpus, sparks, draft)?;
+        let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+        Ok((inputs, admitted))
+    }
+}
+
+fn on(admitted: &Admitted, location: Location, prefix: &str) -> Vec<(String, u64)> {
+    admitted.solved.facts.allocations.iter().filter(|a| a.location == location && a.view.is_none() && a.id.starts_with(prefix))
+        .map(|a| (a.id.clone(), a.bytes)).collect()
+}
+
+#[test]
+fn the_taps_are_the_boundaries_behind_the_layers_the_drafter_names() {
+    let target = Ling33Config::from_hf(&official_config()).unwrap();
+    let drafter = Ling33DsparkConfig::from_hf(&fixture("Ling-3.3-flash-dspark @")).unwrap();
+    assert_eq!(drafter.taps, [55, 63, 71]);
+    let taps = DraftTaps::new(&target, &drafter).unwrap();
+    // The stream after layers 55, 63 and 71: before layers 56 and 64, and after the last add, before the final norm.
+    assert_eq!(taps.boundaries(), [56, 64, 72]);
+    assert_eq!((taps.at(56), taps.at(64), taps.at(72)), (Some(55), Some(63), Some(71)));
+    assert_eq!((taps.at(55), taps.at(63), taps.at(71), taps.at(73)), (None, None, None, None));
+    // A drafter of another target.
+    for change in [|d: &mut Ling33DsparkConfig| d.taps = vec![55, 63, 72], |d: &mut Ling33DsparkConfig| d.taps = vec![63, 55, 71],
+        |d: &mut Ling33DsparkConfig| d.taps.clear()] {
+        let mut other = drafter.clone();
+        change(&mut other);
+        assert!(DraftTaps::new(&target, &other).is_err(), "{:?}", other.taps);
+    }
+    for change in [|d: &mut Ling33DsparkConfig| d.hidden = 2048, |d: &mut Ling33DsparkConfig| d.vocab_size += 1,
+        |d: &mut Ling33DsparkConfig| d.num_target_layers = 71, |d: &mut Ling33DsparkConfig| d.mask_token_id = 157_184] {
+        let mut other = drafter.clone();
+        change(&mut other);
+        assert!(Ling33Drafter::check_target(&target, &other).is_err());
+    }
+    assert_eq!((DraftHome::of(1), DraftHome::of(2)), (DraftHome::Gpu0, DraftHome::Gpu1));
+}
+
+#[test]
+fn the_plan_has_the_drafter_whole_on_its_home_card_before_the_experts() {
+    let case = Case::new(false);
+    for (gpus, home) in [(1usize, 0u8), (2, 1)] {
+        let (without_inputs, without) = case.admitted(gpus, 4, None).unwrap();
+        let (inputs, with) = case.admitted(gpus, 4, Some(MlaKvLayout::Fp8)).unwrap();
+        assert!(without_inputs.draft.is_none());
+        let draft = inputs.draft.as_ref().unwrap();
+        let (drafter, layout) = (&draft.drafter, &draft.drafter.layout);
+        assert_eq!((drafter.home.gpu(), drafter.taps.boundaries(), drafter.capacity.context_slots), (home, &[56usize, 64, 72][..], SLOTS));
+        let card = Location::coordinator(home);
+
+        // The arena of its weights: the checkpoint's bytes, on the home card and nowhere else.
+        let arena = format!("ling33/draft/{home}");
+        assert_eq!(on(&with, card, "ling33/draft/"), [(arena.clone(), draft.arena.bytes() as u64)]);
+        assert!(draft.arena.payload_bytes() == 12_857_202_944 && draft.arena.bytes() >= draft.arena.payload_bytes());
+        assert!(with.solved.facts.allocations.iter().all(|a| !a.id.starts_with("ling33/draft/") || a.location == card));
+        // Every other device owner of the layout under its name with its bytes, and nothing else of the drafter's.
+        let mut expected = layout.owners().iter().filter(|o| !o.on_use && !layout.is_immutable_buffer(&o.id)
+            && o.domain == cuteafd_loader_plan::formats::dflash::MlaDraftDomain::Device)
+            .map(|o| (format!("ling33.draft.{}", o.id), o.bytes as u64)).collect::<Vec<_>>();
+        let mut device = on(&with, card, "ling33.draft.").into_iter().filter(|(id, _)| !id.starts_with("ling33.draft.bridge."))
+            .collect::<Vec<_>>();
+        expected.sort();
+        device.sort();
+        assert_eq!(device, expected);
+        // The rings: three layers of a window, a block and the rest of a page for each request, in FP8 records.
+        for layer in 0..3 {
+            let ring = device.iter().find(|(id, _)| *id == format!("ling33.draft.layer.{layer}.cache")).unwrap().1;
+            assert_eq!(ring, (SLOTS * RING * 656) as u64);
+        }
+        // Pinned: the ordered uploads, the landing, the upload bank, and the mount's staging while it loads.
+        let pinned = on(&with, Location::PINNED, "ling33.draft.");
+        for (id, bytes) in [("ling33.draft.host.sync_h2d", 32u64 << 20), ("ling33.draft.load.mount", 32 << 20),
+            ("ling33.draft.host.landing", (SLOTS * 5 * 8) as u64), ("ling33.draft.host.ordered.context_positions", 2048 * 3 * 8)] {
+            assert!(pinned.contains(&(id.to_owned(), bytes)), "{id}: {pinned:?}");
+        }
+        assert!(pinned.iter().all(|(id, _)| !id.ends_with("ordered.taps") && !id.ends_with("ordered.h")));
+        // The bridge of a drafter on the second card, on both; none on one card.
+        let bridge = |gpu: u8| on(&with, Location::coordinator(gpu), "ling33.draft.bridge.").into_iter().map(|(id, _)| id)
+            .filter(|id| !id.contains(".exchange.")).collect::<Vec<_>>();
+        if gpus == 1 {
+            assert!(drafter.bridge.is_empty() && bridge(0).is_empty());
+            assert!(on(&with, Location::coordinator(0), "ling33.draft.").len() == expected.len());
+        } else {
+            let mut staging = bridge(0);
+            staging.sort();
+            assert_eq!(staging, ["ling33.draft.bridge.head_workspace", "ling33.draft.bridge.hidden", "ling33.draft.bridge.ids",
+                "ling33.draft.bridge.input", "ling33.draft.bridge.logits", "ling33.draft.bridge.taps"]);
+            assert!(bridge(1).is_empty());
+            for gpu in 0..2u8 {
+                assert!(on(&with, Location::coordinator(gpu), &format!("ling33.draft.bridge.exchange.{gpu}.")).len() >= 6);
+            }
+            // Nothing else of the drafter is on the first card.
+            assert!(on(&with, Location::coordinator(0), "ling33.draft.").iter().all(|(id, _)| id.starts_with("ling33.draft.bridge.")));
+        }
+        // The drafter is counted before the experts are spread: the cards hold fewer expert layers, and the pool
+        // keeps its 2 M tokens (what a whole layer leaves over goes to it).
+        let (before, after) = (without.placement.onboard_layers, with.placement.onboard_layers);
+        eprintln!("{gpus} card(s), 4 Sparks, 4 bpw: {before} expert layers on the cards without the drafter, {after} with; \
+            pool {} and {} tokens", without.solved.pool_tokens, with.solved.pool_tokens);
+        assert!(after < before, "{gpus} card(s): {after} layers with the drafter, {before} without");
+        assert!(with.solved.pool_tokens >= 2_097_152 && without.solved.pool_tokens >= 2_097_152);
+    }
+}
+
+#[test]
+fn every_ring_format_is_planned_and_the_targets_format_is_not_the_rings() {
+    let case = Case::new(false);
+    let mut rings = Vec::new();
+    for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+        let (_, inputs) = case.inputs(1, 4, Some(format)).unwrap();
+        let draft = inputs.draft.unwrap();
+        assert_eq!((draft.drafter.kv_cache, draft.drafter.layout.cache_format(), inputs.kv_cache), (format, format, MlaKvLayout::Fp8));
+        rings.push(draft.drafter.layout.paged_cache().window_bytes);
+        assert_eq!(draft.drafter.mark_bytes().unwrap(), 3 * RING * format.record_bytes());
+    }
+    assert_eq!(rings, [1152u64, 656, 672].map(|record| (3 * SLOTS * RING) as u64 * record));
+    // What the ring's programs do not take.
+    for format in [MlaKvLayout::I4m, MlaKvLayout::I8RopeI8, MlaKvLayout::I4] {
+        assert!(case.inputs(1, 4, Some(format)).is_err(), "{format:?}");
+    }
+}
+
+#[test]
+fn without_sparks_the_plan_says_what_the_drafter_displaces() {
+    let case = Case::new(true);
+    for gpus in [1usize, 2] {
+        let without = case.admitted(gpus, 0, None).map(|(_, admitted)| admitted.placement.onboard_layers);
+        let with = case.admitted(gpus, 0, Some(MlaKvLayout::Fp8)).map(|(_, admitted)| (admitted.placement.onboard_layers,
+            admitted.solved.pool_tokens));
+        eprintln!("{gpus} card(s), no Sparks, 2 bpw: without the drafter {without:?}; with it {with:?}");
+        // All 68 layers stay on the cards or the start is refused by name; no layer is left out quietly.
+        match with {
+            Ok((layers, _)) => assert_eq!(layers, 68),
+            Err(error) => assert!(error.downcast_ref::<Refusal>().is_some() || format!("{error:#}").contains("memory"), "{error:#}"),
+        }
+    }
+}

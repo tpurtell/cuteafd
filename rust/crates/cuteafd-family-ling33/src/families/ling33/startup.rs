@@ -95,7 +95,7 @@ impl Planned {
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
             prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
-            resident_weight_limit: Some(budget::resident_weight_limit()) })?;
+            resident_weight_limit: Some(budget::resident_weight_limit()), draft: None })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),

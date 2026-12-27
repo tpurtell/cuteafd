@@ -158,6 +158,7 @@ fn with_sparks(
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
+        draft: None,
     })?;
     fill(&launch, &inputs, report, options, onboard)
 }

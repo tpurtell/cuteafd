@@ -1931,6 +1931,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         assert!(!inputs.weight_load.is_empty());
@@ -2195,6 +2196,7 @@ mod tests {
                 decode_graphs: true,
                 expert_usage: false,
                 resident_weight_limit: None,
+                draft: None,
             })
             .unwrap();
             let req = inputs.request(cuteafd_loader_placement::placement::Onboard::Auto, Default::default());
@@ -2384,6 +2386,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         let admitted_tp2 = inputs_tp2
@@ -2488,6 +2491,7 @@ mod tests {
                 decode_graphs: true,
                 expert_usage: false,
                 resident_weight_limit: None,
+                draft: None,
             })
             .unwrap()
         };
@@ -2542,6 +2546,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         let admitted_1m = inputs_1m
