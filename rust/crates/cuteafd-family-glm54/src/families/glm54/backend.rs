@@ -98,29 +98,7 @@ impl Runner for Units<'_, '_> {
     }
 }
 
-/// What the drafter knows of a request.
-#[derive(Default)]
-pub struct DraftState {
-    anchor: Option<u32>,
-    ready: bool,
-    /// Its context starts here: it is not part of a snapshot.
-    valid_from: usize,
-    confidence: Vec<f32>,
-}
-
-impl DraftState {
-    /// The context has the rows `start..` now.
-    fn extend(&mut self, start: usize, anchor: Option<u32>) {
-        if start == 0 || !self.ready { self.valid_from = self.valid_from.min(start); }
-        (self.ready, self.anchor) = (true, anchor);
-    }
-}
-
-impl scheduler::DraftState for DraftState {
-    fn pending_rows(&self) -> usize { usize::from(self.ready && self.anchor.is_some()) }
-    fn close(&mut self, token: u32) { self.anchor = Some(token); }
-    fn restored(&mut self, frontier: usize) { (self.ready, self.valid_from) = (false, frontier); }
-}
+pub use crate::shared::draft::state::DraftState;
 
 /// The sizes the plan has fixed.
 #[derive(Debug, Clone, Copy)]
@@ -647,15 +625,5 @@ mod tests {
         reserve(&mut pool, &[(0, 100, 1)]).unwrap();
         pool.commit(0, 100).unwrap();
         assert_eq!(pool.free(), before);
-    }
-
-    #[test]
-    fn a_restored_request_drafts_from_what_the_drafter_has_seen() {
-        let mut draft = DraftState::default();
-        scheduler::DraftState::restored(&mut draft, 500);
-        assert_eq!(scheduler::DraftState::pending_rows(&draft), 0);
-        draft.extend(500, None);
-        draft.extend(700, Some(9));
-        assert_eq!((draft.valid_from, scheduler::DraftState::pending_rows(&draft)), (500, 1));
     }
 }
