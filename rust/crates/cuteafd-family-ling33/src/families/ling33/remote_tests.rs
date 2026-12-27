@@ -120,10 +120,11 @@ fn units_in_flight_have_as_many_calls_out_as_the_link_has_slots() -> Result<()> 
 
             if gpus == 2 {
                 // Each remote join pushes GPU 1's own wave directly, including the short tail.
+                // A copy-engine transfer publishes a separate zero-byte signal with the same source.
                 let pushes = fixture.peer_operations(library)?;
                 for (slot, wire) in wires.into_iter().enumerate() {
                     let shared = rig.address_on(1, slot + 1, Buf::Shared)?;
-                    let bytes = pushes.iter().filter(|op| op.src == shared).map(|op| op.bytes).collect::<Vec<_>>();
+                    let bytes = pushes.iter().filter(|op| op.bytes > 0 && op.src == shared).map(|op| op.bytes).collect::<Vec<_>>();
                     let expected = log.iter().filter(|call| call.request_plane == Some(wire)).map(|call| call.rows * rig.cfg().hidden * 2);
                     assert_eq!(bytes, expected.collect::<Vec<_>>());
                 }
