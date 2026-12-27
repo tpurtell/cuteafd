@@ -382,8 +382,9 @@ impl<'a, M, X> Backend<'a, M, X> {
         let on_cards = self.host.borrow().onboard.clone();
         self.engine.record_graphs(reserves, &on_cards)?;
         // With a drafter a step's rows may be rejected, and such steps have graphs of their own.
-        if self.drafter.is_some() && crate::shared::decode_graph::prewarm_enabled() { self.engine.warm_buckets(true)?; }
-        Ok(())
+        let spec = self.drafter.is_some() && crate::shared::decode_graph::prewarm_enabled();
+        if spec { self.engine.warm_buckets(true)?; }
+        self.engine.log_graphs(spec)
     }
 
     /// Everything allocated for the engine, the head, the counters of the routes and the snapshots of the prefix cache. The

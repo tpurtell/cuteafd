@@ -84,6 +84,13 @@ pub struct FactsRequest<'a> {
 
 /// Provisional decode-graph working set for Ling-3.3-flash (scaled from Ling-3.2's measured SM120
 /// W1 working set of 402 MiB @ 64 rows until Ling-3.3's W1 graph census lands in T10b).
+///
+/// It is the same with a drafter, and nothing has shown that it is enough then (#1396). A launch that drafts makes a
+/// second graph for every section with a launch that is told of rows that may be rejected: for one bucket 68 more
+/// beside 77 on one card, with 994 launches beside 1,093, and 68 beside 145 on the first of two cards
+/// (`the_graphs_of_the_official_launch_are_counted` in the family's start tests). What they take only a card
+/// measures. Until one has, the start logs each bucket the reserve has no room for and runs its other sections as
+/// single launches, at the same results.
 pub fn graph_working_set(gpus: usize, decode_rows: usize) -> WorkingSet {
     const MIB: u64 = 1 << 20;
     let base_mib = if gpus == 1 { 402u64 } else { 440u64 };

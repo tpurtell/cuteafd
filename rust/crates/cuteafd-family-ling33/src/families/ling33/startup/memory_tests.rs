@@ -338,6 +338,35 @@ fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
     })
 }
 
+/// What the decode graphs of the official model are, by card and for one of the seven buckets, without a drafter and
+/// with one: the count that the reserve of a real start is read against (`card/LIMITS.txt` of #1396). The bytes of a
+/// graph are a card's to measure. Every section with a launch that is told of rows that may be rejected has a second
+/// graph, and only a launch that drafts makes those: on one card they nearly double the launches that graphs hold. The
+/// drafter's three taps end no section that was not ended before, and take two launches out of the graphs of a card.
+#[test]
+fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
+    use crate::families::ling33::graphs::{census, sections};
+    let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let path = dir.path().display().to_string();
+    // Graphs and their launches for rows that are final, then those more for rows that may be rejected.
+    for (gpus, drafter, expected) in [(1, false, vec![(77, 1095, 68, 996)]), (1, true, vec![(77, 1093, 68, 994)]),
+        (2, false, vec![(145, 1051, 68, 539), (143, 1040, 67, 532)]), (2, true, vec![(145, 1049, 68, 537), (143, 1038, 67, 530)])] {
+        let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072"];
+        if drafter { flags.extend(["--draft", &path]); }
+        started(mounted()?, gpus, &flags, |_, runtime, _| {
+            let backend = &runtime.backend;
+            let cut = sections(&backend.engine().list, gpus, &backend.host().onboard);
+            let counted = (0..gpus).map(|gpu| census(&cut, gpu)).map(|c| (c.graphs, c.launches, c.spec_graphs, c.spec_launches)).collect::<Vec<_>>();
+            let buckets = cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(backend.sizes().decode_rows).len();
+            assert_eq!((buckets, counted), (7, expected), "{gpus} cards, drafter {drafter}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// A launch that names no drafter has none: no owner, no tap, no byte.
 #[test]
 fn a_launch_without_a_drafter_plans_nothing_of_one() -> Result<()> {

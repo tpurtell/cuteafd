@@ -394,6 +394,42 @@ fn the_rings_come_back_from_main_memory() -> Result<()> {
     Ok(())
 }
 
+/// Test 7 of the plan: with a drafter the start makes the graphs of both kinds of steps, those whose rows are final
+/// and those whose rows may be rejected, as many as the count says. Rounds of drafts then run graphs and make none.
+/// Planted mistake: the graphs of rows that may be rejected are not made at the start.
+#[test]
+fn a_launch_that_drafts_has_the_graphs_of_both_kinds_of_steps() -> Result<()> {
+    use crate::families::ling33::graphs::census;
+    use crate::shared::decode_graph::sections::testing::GRAPHS;
+    use cuteafd_loader_placement::placement::graph_reserve;
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    for gpus in [1, 2] {
+        drafting(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, |mut bench| {
+            let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
+            bench.rig.backend.record_graphs(&reserves)?;
+            let held = |bench: &Bench<'_>| -> Result<_> {
+                let graphs = bench.backend().engine().graphs.as_ref().context("no graphs")?;
+                Ok((graphs.held(), graphs.ran.get()))
+            };
+            let (made, before) = held(&bench)?;
+            let counted = (0..gpus).map(|gpu| census(&bench.backend().engine().graphs.as_ref().unwrap().sections, gpu)).collect::<Vec<_>>();
+            assert!(counted.iter().all(|census| census.spec_graphs > 0), "{counted:?}");
+            assert_eq!(made, counted.iter().map(|census| 7 * (census.graphs + census.spec_graphs)).collect::<Vec<_>>(), "{counted:?}");
+
+            let (mut request, mut draft) = (bench.admit(0, 600)?, DraftState::default());
+            bench.prefill(&bench.rig.pages, &mut request, &mut draft, 100)?;
+            for kept in [3, 0, 6] { bench.round(&mut request, &mut draft, kept)?; }
+            bench.backend().engine().drain()?;
+            let (after, ran) = held(&bench)?;
+            // Sections that ran as a graph from before, as one recorded for them, and without one.
+            assert_eq!((after, ran[1], ran[2]), (made, before[1], before[2]), "a round made graphs, or ran a section without its graph: {before:?} {ran:?}");
+            assert!(ran[0] > before[0], "no round ran graphs: {ran:?}");
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
+    Ok(())
+}
+
 /// A request whose rows from 80 on stand 37 further on than their numbers say, behind an image in the rows 60..80.
 struct Pictured;
 
