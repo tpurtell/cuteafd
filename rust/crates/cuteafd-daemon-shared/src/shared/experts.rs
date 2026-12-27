@@ -13,6 +13,7 @@ pub mod pmul1x;
 #[cfg(test)]
 mod exlr8_decode_gate;
 pub mod fp8;
+pub mod host;
 pub mod qwen4_moe;
 pub mod layer;
 pub mod ling_banks;

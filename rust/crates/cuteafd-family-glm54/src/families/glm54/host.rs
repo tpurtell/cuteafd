@@ -10,13 +10,16 @@ use super::{
 };
 use crate::shared::{
     dense_trellis::CoreHead,
-    experts::rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, pair::Pair, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
+    experts::{
+        host::{self as expert_host, Cards, Fp8Call},
+        rtx::{exl3::Exl3Tp2, pair::Pair, ExchangeDtype, RtxExpertLayer},
+    },
     memory::{device::{copy_device_ordered, Stream}, Tag},
     peer_split::RankDevice,
     prefill_pipeline::ReplyOrigins,
     prefix::view,
     spark_intake::SparkLink,
-    spark_waves::{PrefillRequestPlanes, WaveSend, WaveTicket},
+    spark_waves::{PrefillRequestPlanes, WaveTicket},
     speculation::dflash::TargetHead,
     vision::still,
 };
@@ -25,8 +28,6 @@ use cuteafd_engine::media::MediaChunk;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsagePhase, UsageStorage}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{DenseCard, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Receipt};
-use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
-    ExpertV2Dtype, ExpertV2SourceKind};
 use std::{collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
 
 /// Some rows of a step, and the row they go to in the buffer of their destination.
@@ -60,14 +61,12 @@ impl Job {
     fn phase(&self) -> UsagePhase { if self.decode { UsagePhase::Decode } else { UsagePhase::Prefill } }
 }
 
-/// The experts on the cards.
-enum Cards<'a> {
-    One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
-    /// A half of every expert on each GPU.
-    Two(Pair<'a>),
-    /// Of one GPU, whose real ones need the programs of a build. They add nothing.
-    #[cfg(test)]
-    Nothing,
+impl ExpertCall {
+    /// Both visits of a looped layer use the same physical experts.
+    fn routed(self) -> Fp8Call {
+        Fp8Call { gpu: self.gpu, wave: self.wave, layer: self.physical, rows: self.rows, input: self.input,
+            route_ids: self.route_ids, route_weights: self.route_weights, scratch: self.scratch, shared: self.shared, out: self.out }
+    }
 }
 
 /// The experts of two GPUs. `lanes` prefill units may be in flight.
@@ -109,8 +108,7 @@ impl<'a> Host<'a> {
         let mut experts = experts.into_iter();
         let mut cards = match (experts.next(), experts.next()) {
             (None, _) => None,
-            (Some(whole), None) => Some(Cards::One { experts: Exl3Lane::new(whole, stream),
-                combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }),
+            (Some(whole), None) => Some(Cards::one(whole, stream)?),
             (Some(first), Some(second)) => {
                 let rows = engine.prefill_rows.max(engine.layout.decode_rows);
                 Some(Cards::Two(stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
@@ -140,7 +138,7 @@ impl<'a> Host<'a> {
             #[cfg(test)] test_exchange: None })
     }
 
-    fn spark_send(&mut self) -> Result<(&PrefillRequestPlanes, &mut crate::shared::spark_waves::Waves<'a>)> {
+    fn spark_exchange(&mut self) -> Result<(&PrefillRequestPlanes, &mut crate::shared::spark_waves::Waves<'a>)> {
         #[cfg(test)]
         if let Some(mock) = &mut self.test_exchange {
             return Ok((&self.prefill_planes, &mut mock.waves));
@@ -180,12 +178,7 @@ impl<'a> Host<'a> {
             .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()));
         let mut out = head.collect::<Vec<_>>();
         if let Some(cards) = &self.experts {
-            out.extend(expert_owners(devices, self.onboard.len(), |inventory| match cards {
-                Cards::One { experts, .. } => experts.allocation_receipts(inventory, "rank.0"),
-                Cards::Two(pair) => pair.allocation_receipts(inventory, "pair"),
-                #[cfg(test)]
-                Cards::Nothing => Ok(()),
-            })?);
+            out.extend(expert_owners(devices, self.onboard.len(), |inventory| cards.allocation_receipts(inventory))?);
         }
         out.extend(self.usage.iter().flat_map(ExpertUsage::allocation_receipts).map(|counters| match counters.storage {
             UsageStorage::Device(buffer) => Owner::device(counters.owner, buffer),
@@ -236,26 +229,11 @@ impl<'a> Host<'a> {
 
 /// Runs both halves once on rows of zeros, so that no program is loaded while one GPU waits for the other.
 fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
-    let rows = engine.prefill_rows.max(engine.layout.decode_rows);
-    // The arena with room for them.
-    let wave = usize::from(engine.prefill_rows >= rows);
-    for (n, gpu) in engine.gpus.iter().enumerate() {
-        let buffer = |buf| engine.buffer(n, wave, buf);
-        let (library, stream) = (gpu.stream.device.library, gpu.stream.raw);
-        gpu.stream.device.run(|| {
-            for buf in [Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::Shared] {
-                let buffer = buffer(buf)?;
-                // SAFETY: a live buffer, ordered on the stream that uses it.
-                unsafe { library.cuda_zero_bytes_async(buffer, buffer.bytes, stream)?; }
-            }
-            // SAFETY: the rows are there, and no GPU waits for another one yet.
-            unsafe {
-                pair.prime(n, ExpertInput::Fp8K32(buffer(Buf::Wire)?.ptr), Routes { ids: buffer(Buf::RouteIds)?.ptr, weights: buffer(Buf::RouteWeights)?.ptr },
-                    rows, SharedHalf::Bf16(buffer(Buf::Shared)?.ptr.cast()), buffer(Buf::Half)?.ptr)
-            }
-        })?;
+    // SAFETY: both ranks own their full startup arenas and these are the pair's streams in rank order.
+    unsafe {
+        expert_host::prime(pair, engine.gpus.iter().map(|gpu| gpu.stream.as_ref()), engine.prefill_rows, engine.layout.decode_rows,
+            [Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::Shared, Buf::Half], |n, wave, buf| engine.buffer(n, wave, buf))
     }
-    Ok(())
 }
 
 /// Counts the routes of a call that GPU 0 sends, at its physical layer. No graph holds a send, so `rows` has no padding.
@@ -263,19 +241,6 @@ pub(super) fn count_routes(usage: &ExpertUsage<'_>, call: &ExpertCall, phase: Us
     let routes = usage.routes(call.route_ids.device_id, call.physical, phase)?;
     // SAFETY: the routes of the call's rows were written on this stream, and it is drained before the counters go.
     unsafe { routes.record(call.route_ids.ptr, call.rows, None, u32::MAX, true, stream) }
-}
-
-/// The request to the Sparks for `rows` rows, whose routes and FP8 rows the transport has copied.
-fn request(cfg: &GlmLoopConfig, id: u64, layer: usize, rows: usize, kind: ExpertV2SourceKind,
-    routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>, wire: impl Into<bytes::Bytes>) -> Result<ExpertProtocolV2Request> {
-    let topk = u32::try_from(cfg.topk)?;
-    let descriptors = (0..u32::try_from(rows)?).map(|row| ExpertProtocolV2RowDescriptor {
-        row_id: row.into(), source_kind: kind, source_request_id: 1, token_position: row.into(), route_offset: row * topk, route_count: topk,
-    }).collect();
-    let mut request = ExpertProtocolV2Request::new_bytes(id, 1, u32::try_from(layer)?, u32::try_from(cfg.hidden)?,
-        ExpertV2Dtype::Fp8E4m3Ue8m0K32, descriptors, routes, wire.into())?;
-    request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-    Ok(request)
 }
 
 /// One step or unit on the engine, with the host's side of it.
@@ -301,58 +266,27 @@ impl StepHost for Call<'_, '_> {
         if call.gpu > 0 { return Ok(()); }
         if let Some(usage) = self.host.usage.as_ref().filter(|_| !self.job.warm_up) { count_routes(usage, &call, self.job.phase(), stream)?; }
         if self.host.on_card(call.physical) { return Ok(()); }
-        let (cfg, job) = (self.engine.cfg.clone(), &mut *self.job);
+        let (cfg, job) = (&self.engine.cfg, &mut *self.job);
         ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
         ensure!(job.decode == (call.wave == 0), "GLM-5.4 expert call decode={} disagrees with wave {}", job.decode, call.wave);
-        let slot = if job.decode { 0 } else { call.wave - 1 };
-        let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         self.host.requests += 1;
-        let (id, rows, layer) = (self.host.requests, call.rows, call.physical);
-        let send = WaveSend {
-            decode: job.decode,
-            slot,
-            rows,
-            topk: cfg.topk,
-            wire_row_bytes: cfg.hidden + cfg.hidden / 32,
-            sources: [call.route_ids, call.route_weights, call.input],
-            origins: job.origins.clone(),
-        };
-        let (planes, waves) = self.host.spark_send()?;
+        let (send, build) = call.routed().spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone());
+        let (planes, waves) = self.host.spark_exchange()?;
         // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
         // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`
         // releases all Spark MR registrations before `Engine` drops `gpu.waves`.
-        job.sent = Some(unsafe {
-            planes.send(waves, send, stream, Box::new(move |routes, wire| {
-                request(&cfg, id, layer, rows, kind, routes, wire)
-            }))?
-        });
+        job.sent = Some(unsafe { planes.send(waves, send, stream, build)? });
         Ok(())
     }
 
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
+        let call = call.routed();
         let (rows, hidden) = (call.rows, self.engine.cfg.hidden);
-        if self.host.on_card(call.physical) {
-            let (input, routes) = (ExpertInput::Fp8K32(call.input.ptr), Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr });
-            // SAFETY: the rows and routes were written on this stream, and nothing else uses the experts' output. The
-            // sum is rounded to BF16 once, as the Sparks' replies are. On an error the backend stops both GPUs.
-            return unsafe {
-                match self.host.experts.as_mut().context("GLM-5.4 has no experts on the cards")? {
-                    Cards::One { experts, combine } => {
-                        experts.enqueue_phase(self.job.phase(), call.physical, rows, input, routes, stream, &mut || ())?;
-                        combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
-                    }
-                    #[cfg(test)]
-                    Cards::Nothing => Ok(()),
-                    Cards::Two(pair) => {
-                        let shared = SharedHalf::Bf16(call.shared.ptr.cast());
-                        if self.job.decode {
-                            pair.enqueue(call.gpu, call.physical, 0, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
-                        } else {
-                            pair.enqueue_prefill(call.gpu, call.physical, call.wave - 1, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
-                        }
-                    }
-                }
-            };
+        if self.host.on_card(call.layer) {
+            let cards = self.host.experts.as_mut().context("GLM-5.4 has no experts on the cards")?;
+            // SAFETY: inputs and routes are ready on the rank stream, scratch and output are free,
+            // and the backend stops and drains both GPUs on error.
+            return unsafe { cards.enqueue(&call, self.job.phase(), hidden, stream) };
         }
         if call.gpu > 0 {
             // GPU 0 adds the Sparks' reply to its part of the shared expert.
@@ -361,18 +295,11 @@ impl StepHost for Call<'_, '_> {
         }
         let ticket = self.job.sent.take().context("no GLM-5.4 experts were sent")?;
         ensure!(ticket.rows() == rows, "experts of {} rows land in a step of {rows}", ticket.rows());
-        let slot = ticket.slot();
         #[cfg(test)]
-        if let Some(mock) = &mut self.host.test_exchange {
-            mock.wait_landed(&ticket)?;
-            mock.waves.land(ticket, stream)?;
-            // SAFETY: the reply has landed on this stream, and both buffers hold `rows` rows.
-            return unsafe { mock.waves.reduce(slot, call.shared.ptr.cast(), call.out.ptr.cast(), rows, stream) };
-        }
-        let waves = self.host.spark.as_mut().context("GLM-5.4 has no Sparks")?.exchange()?;
-        waves.land(ticket, stream)?;
-        // SAFETY: the reply has landed on this stream, and both buffers hold `rows` rows.
-        unsafe { waves.reduce(slot, call.shared.ptr.cast(), call.out.ptr.cast(), rows, stream) }
+        if let Some(mock) = &mut self.host.test_exchange { mock.wait_landed(&ticket)?; }
+        let (_, waves) = self.host.spark_exchange()?;
+        // SAFETY: the matching GPU 0 ticket and both BF16 row buffers belong to this step on `stream`.
+        unsafe { call.land(waves, ticket, stream) }
     }
 
     fn tap(&mut self, boundary: usize, hidden: Buffer, _: usize, _: *mut c_void) -> Result<()> {
