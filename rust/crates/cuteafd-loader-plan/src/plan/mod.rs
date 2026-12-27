@@ -56,6 +56,18 @@ impl std::str::FromStr for MediaMode {
         }
     }
 }
+impl std::fmt::Display for MediaMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Off => write!(f, "off"),
+            Self::Rtx(None) => write!(f, "rtx"),
+            Self::Rtx(Some(gpu)) => write!(f, "rtx:{gpu}"),
+            Self::Spark(None) => write!(f, "spark"),
+            Self::Spark(Some(rank)) => write!(f, "spark:{rank}"),
+        }
+    }
+}
 
 /// DeepSeek V4.1 has no audio encoder. An omitted request defaults to off.
 pub fn v41_audio(requested: Option<MediaMode>) -> Result<MediaMode, PlanError> {

@@ -2701,6 +2701,8 @@ pub mod test_fixture {
         /// `F8_E4M3`) on each active PLE layer (set `false` only when attaching a custom
         /// multi-shard PLE table immediately after writing the snapshot).
         pub include_default_ple_shard: bool,
+        /// How many tensors of the vision tower the package holds (all: `vision_tensors`).
+        pub vision_tensors: usize,
     }
 
     impl Qwen4Fitq2FixtureSpec {
@@ -2716,6 +2718,7 @@ pub mod test_fixture {
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
                 include_default_ple_shard: true,
+                vision_tensors: 0,
             }
         }
 
@@ -2731,6 +2734,7 @@ pub mod test_fixture {
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
                 include_default_ple_shard: true,
+                vision_tensors: 0,
             }
         }
     }
@@ -3140,6 +3144,10 @@ pub mod test_fixture {
                     -1,
                     "native",
                 );
+            }
+
+            for (name, shape) in super::super::moe_fp8::vision_tensors(h).into_iter().take(spec.vision_tensors) {
+                add_exact(0, name, shape, -1, "native");
             }
 
             if let Some((core, codes)) = draft {

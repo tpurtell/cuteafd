@@ -631,36 +631,38 @@ impl Headers<'_> {
     }
 
     fn vision(&mut self, h: usize) -> Result<u64, InventoryError> {
-        let mut bytes = self.bf16(
-            "model.visual",
-            &[
-                ("patch_embed.proj.weight", &[1152, 3, 2, 16, 16]),
-                ("patch_embed.proj.bias", &[1152]),
-                ("pos_embed.weight", &[2304, 1152]),
-                ("merger.norm.weight", &[1152]),
-                ("merger.norm.bias", &[1152]),
-                ("merger.linear_fc1.weight", &[4608, 4608]),
-                ("merger.linear_fc1.bias", &[4608]),
-                ("merger.linear_fc2.weight", &[h, 4608]),
-                ("merger.linear_fc2.bias", &[h]),
-            ],
-        )?;
-        for block in 0..27 {
-            let root = format!("model.visual.blocks.{block}");
-            for (proj, n, k) in [
-                ("attn.qkv", 3456, 1152),
-                ("attn.proj", 1152, 1152),
-                ("mlp.linear_fc1", 4304, 1152),
-                ("mlp.linear_fc2", 1152, 4304),
-            ] {
-                bytes += self.bf16(&format!("{root}.{proj}"), &[("weight", &[n, k]), ("bias", &[n])])?;
-            }
-            for norm in ["norm1", "norm2"] {
-                bytes += self.bf16(&format!("{root}.{norm}"), &[("weight", &[1152]), ("bias", &[1152])])?;
-            }
-        }
-        Ok(bytes)
+        vision_tensors(h).iter().try_fold(0, |sum, (name, shape)| Ok(sum + self.check(name, DType::Bf16, shape)?))
     }
+}
+
+/// Every BF16 tensor of the bundled vision tower, which projects to the text width `h`.
+pub fn vision_tensors(h: usize) -> Vec<(String, Vec<usize>)> {
+    let mut tensors: Vec<(String, Vec<usize>)> = [
+        ("patch_embed.proj.weight", vec![1152, 3, 2, 16, 16]),
+        ("patch_embed.proj.bias", vec![1152]),
+        ("pos_embed.weight", vec![2304, 1152]),
+        ("merger.norm.weight", vec![1152]),
+        ("merger.norm.bias", vec![1152]),
+        ("merger.linear_fc1.weight", vec![4608, 4608]),
+        ("merger.linear_fc1.bias", vec![4608]),
+        ("merger.linear_fc2.weight", vec![h, 4608]),
+        ("merger.linear_fc2.bias", vec![h]),
+    ].into_iter().map(|(name, shape)| (format!("model.visual.{name}"), shape)).collect();
+    for block in 0..27 {
+        for (module, weight) in [
+            ("attn.qkv", vec![3456, 1152]),
+            ("attn.proj", vec![1152, 1152]),
+            ("mlp.linear_fc1", vec![4304, 1152]),
+            ("mlp.linear_fc2", vec![1152, 4304]),
+            ("norm1", vec![1152]),
+            ("norm2", vec![1152]),
+        ] {
+            let root = format!("model.visual.blocks.{block}.{module}");
+            tensors.push((format!("{root}.bias"), vec![weight[0]]));
+            tensors.push((format!("{root}.weight"), weight));
+        }
+    }
+    tensors
 }
 
 #[cfg(test)]

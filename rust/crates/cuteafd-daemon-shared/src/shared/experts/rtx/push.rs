@@ -18,7 +18,7 @@ use cuteafd_loader_placement::{push_load::builder::CheckedPlan, OfficialV41Catal
 pub fn load_alone<'a, T>(snapshot: &std::path::Path,
     devices: &[crate::shared::memory::device::Device<'a>],
     load: impl FnOnce() -> Result<T>) -> Result<T> {
-    load_alone_with_media(snapshot, devices, Default::default(), load)
+    load_alone_with_records(snapshot, devices, Default::default(), load)
 }
 
 /// [`load_alone`] that also lands a media owner's deferred tower arena in the
@@ -27,13 +27,25 @@ pub fn load_alone_with_media<'a, T>(snapshot: &std::path::Path,
     devices: &[crate::shared::memory::device::Device<'a>],
     media: crate::shared::vision::push::Contribution,
     load: impl FnOnce() -> Result<T>) -> Result<T> {
+    let owners = load_alone_with_records(snapshot, devices, media.records(), load)?;
+    media.commit()?;
+    Ok(owners)
+}
+
+/// [`load_alone`] with the records of another owner, who releases itself after this returns.
+pub fn load_alone_with_records<'a, T>(snapshot: &std::path::Path,
+    devices: &[crate::shared::memory::device::Device<'a>],
+    others: super::dense::Records,
+    load: impl FnOnce() -> Result<T>) -> Result<T> {
     use super::dense;
     let policy = PushPolicy::for_snapshot(snapshot)?;
-    if policy == PushPolicy::Mount { let owners = load()?; media.commit()?; return Ok(owners); }
-    let media_records = media.records();
+    if policy == PushPolicy::Mount {
+        ensure!(others.operands.is_empty() && others.steps.is_empty(), "a mounted checkpoint has no push records");
+        return load();
+    }
     let (owners, push, dense, operands, steps) = policy.plan(|| {
         let (owners, mut records) = dense::recording(load)?;
-        records.extend(media_records);
+        records.extend(others);
         let (operands, steps) = (records.operands.len(), records.steps.len());
         let dense = dense::plan_records(snapshot, records, devices, 0)?;
         let push = CoordinatorPush::prepare_alone(snapshot, None, devices.len(), None)?;
@@ -43,7 +55,6 @@ pub fn load_alone_with_media<'a, T>(snapshot: &std::path::Path,
     let (delivered, ()) = push.receive_with(devices.to_vec(), None, 0, Some(Ok(dense)), || ());
     let delivered = policy.committed(delivered).context("standalone coordinator dense push delivery")?;
     tracing::info!(pushed = delivered.is_some(), operands, steps, "standalone coordinator dense operands landed");
-    media.commit()?;
     Ok(owners)
 }
 

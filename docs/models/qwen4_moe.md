@@ -246,6 +246,9 @@ The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 Full release builds include all Qwen4 MoE FITQ 2.0 expert packages in the build registry.
 A WIP build selects the package from the checkpoint named in its config.
+A FITQ 2.0 package with its complete BF16 vision tower serves images from an RTX. `VISION=auto` takes the card that leaves
+the larger KV pool, and serves text only, with the reason in the plan, when the package has no complete tower or the pool
+floor leaves no room. `VISION=rtx` or `rtx:N` is refused in those cases. `VISION=spark` is not supported with FITQ 2.0.
 Decode defaults to INT8 when the package includes INT8 decode programs, for the dense core and for the
 experts, on RTX and on Sparks. Experts with `fq5` or `fq5p5` codes have no such programs and decode at
 16 bits beside an INT8 core. With 2 Sparks, INT8 decode measured the same quality as 16 bits and shorter decode
