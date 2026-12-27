@@ -15,7 +15,7 @@ fn peers(sparks: usize) -> (String, Vec<SocketAddr>) {
 /// plan charged it and may allocate no more than that beside them. No Spark package is installed here.
 #[test]
 fn the_fp8_checkpoint_is_planned_checked_and_admitted() -> Result<()> {
-    for (cards, sparks, held) in [(2, 4, 18), (1, 5, 8), (1, 6, 8)] {
+    for (cards, sparks, held) in [(2, 4, 19), (1, 5, 8), (1, 6, 8)] {
         let case = format!("{cards} cards and {sparks} Sparks");
         let (list, peers) = peers(sparks);
         let fixture = Fixture::official(cards, &["--peers", &list])?;
@@ -145,10 +145,11 @@ fn a_pushed_fp8_checkpoint_keeps_its_placement() -> Result<()> {
 }
 
 /// A Spark that receives a push has no reader. Its receiver is gone before it allocates what it serves with, so Sparks with
-/// exactly the memory for serving take a push, and not a mounted start.
+/// exactly the memory for serving take a push, and not a mounted start. The number of layers on the cards is given, or the plan would
+/// move some there from Sparks that are too small.
 #[test]
 fn a_push_needs_no_memory_for_the_reader_of_the_mount() -> Result<()> {
-    let fixture = Fixture::official(2, &["--peers", &peers(4).0])?;
+    let fixture = Fixture::official(2, &["--peers", &peers(4).0, "--rtx-expert-layers", "18"])?;
     let used = |planned: &Planned, phase: Phase| (0..4).map(|rank| {
         let id = format!("spark{rank}");
         planned.admitted.solved.phases.iter().find(|row| row.budget == id && row.phase == phase).map(|row| row.owned + row.opaque)
@@ -175,7 +176,7 @@ fn a_push_needs_no_memory_for_the_reader_of_the_mount() -> Result<()> {
 }
 
 /// The vendor's checkpoint runs on 1 to 8 Sparks, also where a FITQ package has no programs. Past that the start ends before
-/// a card is touched. Four Sparks with one card hold it not quite, which the start says by name.
+/// a card is touched. Four Sparks of 115 GiB with one card hold it by push only, and from the mount the start says by name what lacks.
 #[test]
 fn a_layout_without_room_or_programs_is_refused_by_name() -> Result<()> {
     let fixture = Fixture::official(2, &["--peers", &peers(9).0])?;
@@ -183,12 +184,11 @@ fn a_layout_without_room_or_programs_is_refused_by_name() -> Result<()> {
     assert!(error.contains("0 to 8 Sparks, not on 9"), "{error}");
 
     let fixture = Fixture::official(1, &["--peers", &peers(4).0])?;
-    // From the mount and by push, with the 8 layers that the limit of weights leaves the card.
-    for pushed in [false, true] {
-        if pushed { fixture.in_sparknest(true)?; }
-        let error = format!("{:#}", fixture.planned().err().context("one card with four Sparks")?);
-        assert!(error.contains("Ling-3.3 does not fit") && error.contains("8 expert layers on the cards, spark0 lacks"), "{error}");
-    }
+    let error = format!("{:#}", fixture.planned().err().context("one card with four Sparks, from the mount")?);
+    assert!(error.contains("Ling-3.3 does not fit") && error.contains("9 expert layers on the cards, spark"), "{error}");
+    // What is missing is the reader's memory, which a push doesn't take.
+    fixture.in_sparknest(true)?;
+    assert_eq!(fixture.planned()?.on_cards().len(), 9);
     let more = Machine { sparks: vec![120 << 30; 4], ..machine(&fixture.args) };
     assert!(fixture.planned_on(more)?.launch.bank.fp8().is_some());
     Ok(())

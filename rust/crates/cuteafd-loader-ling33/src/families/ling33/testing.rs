@@ -1991,13 +1991,13 @@ mod tests {
             };
             input.plan(&options).unwrap()
         };
-        for (cards, sparks, pool, held) in [(2, 4, 1u64 << 20, 18), (2, 4, 2 << 20, 18), (1, 5, 1 << 20, 8), (1, 6, 1 << 20, 8)] {
+        for (cards, sparks, pool, held) in [(2, 4, 1u64 << 20, 19), (2, 4, 2 << 20, 19), (1, 5, 1 << 20, 8), (1, 6, 1 << 20, 8)] {
             let case = format!("{cards} RTX, {sparks} Sparks, {pool} tokens");
             let report = plan(cards, sparks, pool);
             assert!(report.fits && report.placement_supported, "{case}: {:?}", report.hints);
             assert_eq!(report.experts.as_ref().unwrap().package, "ling33:fp8 + ling33_post10:fp8");
             let placed = report.solver_placement.as_ref().unwrap();
-            // Two cards stop at the 80 GiB of weights a card may hold.
+            // The limit of weights is the memory of the card, so what the cards hold beside the pool decides.
             assert_eq!((placed.onboard_layers, placed.pool_tokens), (held, pool), "{case}");
             let layout = report.memory_layout.as_ref().unwrap();
             assert!(layout.notes.iter().any(|note| note.contains(&format!("untested on {cards} RTX and {sparks} Spark(s)"))), "{:?}", layout.notes);
