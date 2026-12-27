@@ -6,6 +6,7 @@
 //! The arena is page-locked for CUDA here (`cudaHostRegister`); that is given up only after
 //! the host destroyed the arena's QP set and this stream has drained, and only then does
 //! the host unmap it.
+use crate::shared::experts::pull_check::{self as check, Table};
 use crate::shared::experts::pull_ring::{self as ring, Catalog, Copier, Producer};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::remote_arena::RemoteArenaOwner;
@@ -13,6 +14,7 @@ use cuteafd_ffi::push_ring::RegisteredHostMapping;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_transport::remote_arena::{NativeRemoteArenaResponderDriver, SparkRemoteArenaHost};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering::Release};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -109,10 +111,10 @@ impl Ring<'_> {
 }
 
 type Host = SparkRemoteArenaHost<NativeRemoteArenaResponderDriver>;
-pub(super) struct Export<'a> { library: &'a NativeLibrary, host: Arc<Host>, layers: Vec<Layer>, seen: u64, ring: Option<Ring<'a>> }
+pub(super) struct Export<'a> { library: &'a NativeLibrary, host: Arc<Host>, rank: u8, layers: Vec<Layer>, seen: u64, ring: Option<Ring<'a>> }
 impl<'a> Export<'a> {
-    pub(super) fn new(library: &'a NativeLibrary, host: Arc<Host>, layers: Vec<Layer>) -> Self {
-        Self { library, host, layers, seen: 0, ring: None }
+    pub(super) fn new(library: &'a NativeLibrary, host: Arc<Host>, rank: u8, layers: Vec<Layer>) -> Self {
+        Self { library, host, rank, layers, seen: 0, ring: None }
     }
 
     /// Whether an order or a copy is open: the worker then keeps stepping instead of parking.
@@ -137,6 +139,28 @@ impl<'a> Export<'a> {
             tracing::error!(error = %format!("{error:#}"), "expert pull: the ring's copies failed, this Spark exports no more");
             self.close();
         }
+    }
+
+    /// The hardware test's checksum table, from plain copies into ordinary memory that are
+    /// complete before they are read.
+    fn sums(&self, stream: *mut c_void) -> Result<Vec<u64>> {
+        let layout: Vec<_> = self.layers.iter().map(|layer| (layer.id, layer.experts, layer.strides())).collect();
+        let table = Table::build(self.rank, &layout, check::COVERED, |layer, expert, plane| {
+            let layer = self.layers.iter().find(|candidate| candidate.id == layer).context("a layer outside the layout")?;
+            let (buffer, stride) = layer.planes[plane];
+            ensure!((expert as usize + 1) * stride <= buffer.bytes, "an expert past its plane's end");
+            let mut bytes = vec![0u8; stride];
+            if stride == 0 { return Ok(bytes); }
+            // SAFETY: in the plane (checked); `bytes` outlives the synchronize.
+            unsafe {
+                let source = CuteafdDeviceBuffer { ptr: buffer.ptr.cast::<u8>().add(expert as usize * stride).cast(), bytes: stride, ..buffer };
+                self.library.copy_d2h_async(&mut bytes, source, stream)?;
+                self.library.cuda_stream_synchronize(stream)?;
+            }
+            Ok(bytes)
+        })?;
+        tracing::info!(experts = table.covered().count(), "expert pull: checksum table built for the hardware test");
+        Ok(table.words())
     }
 
     fn close(&mut self) {
@@ -176,6 +200,14 @@ impl<'a> Export<'a> {
             };
             ensure!(registered == &plain[..], "a CUDA copy into the cudaHostRegister'ed expert-export arena did not arrive as it does in ordinary memory");
             registered.fill(0);
+            let sums = if std::env::var_os(crate::shared::experts::pull_diag::ENV).is_some() { self.sums(copier.stream)? } else { Vec::new() };
+            ensure!(sums.len() <= check::CAPACITY, "a checksum table of {} words", sums.len());
+            // SAFETY: in the arena behind the catalog, word aligned; nothing reads it before
+            // the length below is stored.
+            unsafe {
+                for (index, word) in sums.iter().enumerate() { base.add(check::TABLE + index * 8).cast::<u64>().write(word.to_le()); }
+                (*base.add(ring::STATUS + check::TABLE_WORDS * 8).cast::<AtomicU64>()).store(sums.len() as u64, Release);
+            }
             // SAFETY: page-aligned, `ARENA` bytes, mapped while this lives; only the producer
             // writes the status page, the catalog and the slots in this process.
             unsafe { Producer::new(base, copier, catalog) }

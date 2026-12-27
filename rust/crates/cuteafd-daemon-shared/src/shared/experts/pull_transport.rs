@@ -3,7 +3,7 @@
 //! "Bring expert E of layer L into this card's area, tell me when it is complete, or cancel."
 //! The handle lives on the engine's thread; the thread owns the connections. It blocks on its
 //! command channel while no ticket is open, so a server that fetches nothing does no work.
-use super::pull::{now_ns, Board, ExpertKey, Link, Next, PullError, Puller, Share, Stamps, State, Ticket, CARDS};
+use super::pull::{now_ns, Board, Counts, ExpertKey, Link, Next, PullError, Puller, Share, Stamps, State, Ticket, CARDS};
 use super::pull_ring::Catalog;
 use anyhow::Result;
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -56,6 +56,8 @@ pub struct PullTransport<'a> {
     commands: mpsc::Sender<Command>,
     thread: Option<std::thread::JoinHandle<bool>>,
     quiet: Arc<AtomicBool>,
+    /// The thread's counters as of the last time it went to wait.
+    counts: Arc<[AtomicU64; 6]>,
     shares: BTreeMap<(u32, u32), Vec<Share>>,
     serial: Cell<u64>,
     /// The ranges of tickets that have not ended.
@@ -84,12 +86,14 @@ impl<'a> PullTransport<'a> {
         let areas = areas.into_iter().map(|memory| AreaLease(Rc::new(Area { memory: ManuallyDrop::new(memory), quiet: Arc::clone(&quiet) }))).collect();
         let (commands, inbox) = mpsc::channel();
         let puller = Puller::new(link, Arc::clone(&board), stamps.view());
+        let counts = Arc::new(<[AtomicU64; 6]>::default());
+        let shared = Arc::clone(&counts);
         let thread = std::thread::Builder::new().name("expert-pull".into()).spawn(move || {
-            let (link, proven) = run(puller, &inbox, stamps);
+            let (link, proven) = run(puller, &inbox, stamps, &shared);
             after(link, proven);
             proven
         })?;
-        Ok(Self { board, commands, thread: Some(thread), quiet, shares, serial: Cell::new(0), ranges: RefCell::new(Vec::new()), areas })
+        Ok(Self { board, commands, thread: Some(thread), quiet, counts, shares, serial: Cell::new(0), ranges: RefCell::new(Vec::new()), areas })
     }
 
     /// A lease on the card's area. Whoever lets a kernel read the area keeps a lease until
@@ -125,6 +129,11 @@ impl<'a> PullTransport<'a> {
     pub fn finished(&self) -> u64 { self.board.finished() }
     /// Any state; returns at once.
     pub fn cancel(&self, ticket: Ticket) { let _ = self.commands.send(Command::Cancel(ticket)); }
+    /// For the log and the hardware test; a moment behind while the thread is busy.
+    pub fn counts(&self) -> Counts {
+        let [pieces, discarded, skipped, late, idle_late, refused] = std::array::from_fn(|index| self.counts[index].load(Relaxed));
+        Counts { pieces, discarded, skipped, late, idle_late, refused }
+    }
     /// Gives a ticket in Complete, Cancelled or Failed back.
     pub fn close(&self, ticket: Ticket) { self.board.close(ticket); }
 }
@@ -138,7 +147,7 @@ impl Drop for PullTransport<'_> {
     }
 }
 
-fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: &Stamps) -> (L, bool) {
+fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: &Stamps, counts: &[AtomicU64; 6]) -> (L, bool) {
     let mut take = |puller: &mut Puller<L>, command: Command| match command {
         Command::Request { ticket, key, card, offset, shares } => { puller.request(ticket, key, card, offset, &shares, now_ns()); true }
         Command::Cancel(ticket) => { puller.cancel(ticket); true }
@@ -152,7 +161,12 @@ fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: 
                 Err(mpsc::TryRecvError::Disconnected) => return puller.stop(),
             }
         }
-        let waited = match puller.step(now_ns(), stamps.view()) {
+        let next = puller.step(now_ns(), stamps.view());
+        if !matches!(next, Next::Spin) {
+            let Counts { pieces, discarded, skipped, late, idle_late, refused } = puller.counts;
+            for (shared, value) in counts.iter().zip([pieces, discarded, skipped, late, idle_late, refused]) { shared.store(value, Relaxed); }
+        }
+        let waited = match next {
             Next::Spin => { std::hint::spin_loop(); continue; }
             Next::Sleep(ns) => match inbox.recv_timeout(Duration::from_nanos(ns)) {
                 Ok(command) => Some(command),

@@ -1152,6 +1152,9 @@ fn worker(
     admission::log_runtime_base(&lib, &pool)?;
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");
+    // Expert pull (#1518): only its hardware test attaches it so far.
+    let _pull_test = crate::shared::experts::pull_diag::spawn(&lib, &args.peers,
+        &inventory.gpus.iter().map(|gpu| gpu.device).collect::<Vec<_>>())?;
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(),
         &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, || {

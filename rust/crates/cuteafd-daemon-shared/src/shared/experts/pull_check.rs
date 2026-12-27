@@ -14,7 +14,7 @@ pub const TABLE: usize = CATALOG + PIECE;
 pub const TABLE_WORDS: usize = 4;
 pub const CAPACITY: usize = (ARENA - TABLE) / 8;
 /// Bytes of experts a Spark checksums when it opens its ring.
-pub const COVERED: u64 = 4 << 30;
+pub const COVERED: u64 = 1 << 30;
 
 fn mix(value: u64) -> u64 {
     let mut x = value.wrapping_add(0x9e37_79b9_7f4a_7c15);

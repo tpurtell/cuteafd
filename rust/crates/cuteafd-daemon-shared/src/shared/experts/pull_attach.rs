@@ -4,6 +4,7 @@
 //! for the card's kernels, allocates and registers the area; per Spark it attaches the
 //! expert-export arena, starts the ring's epoch and reads the catalog of what the Spark holds.
 use super::pull::{Link, Op, Stamps, CARDS, MAX_RANKS};
+use super::pull_check::{self as check, Table};
 use super::pull_link::{CardRegion, EngineLink, Lane, RANK_WORDS};
 use super::pull_ring::{self as ring, Catalog};
 use super::pull_transport::{AreaMemory, PullTransport};
@@ -58,6 +59,13 @@ pub fn enabled() -> Result<bool> {
 /// Starts the transport for `gpus` with `area_bytes` per card; `None` while the option is off.
 pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr], gpus: &[i32], area_bytes: usize) -> Result<Option<PullTransport<'a>>> {
     if !enabled()? { return Ok(None); }
+    Ok(Some(attach(library, peers, gpus, area_bytes, false)?.0))
+}
+
+/// As `start`, whatever the option says; with `tables` it also reads every Spark's
+/// checksum table (the hardware test's).
+pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr], gpus: &[i32], area_bytes: usize, tables: bool)
+    -> Result<(PullTransport<'a>, Vec<Table>)> {
     ensure!(!gpus.is_empty() && gpus.len() <= CARDS && !peers.is_empty() && peers.len() <= MAX_RANKS,
         "expert pull: {} cards and {} Sparks", gpus.len(), peers.len());
     let rdma = resolve_coordinator_rdma_selection(peers)?;
@@ -98,8 +106,8 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
             return Err(error).context("expert pull: registering the status words");
         }
     };
-    let catalogs = match open(&mut link, &registrar) {
-        Ok(catalogs) => catalogs,
+    let (catalogs, tables) = match open(&mut link, &registrar, tables) {
+        Ok(opened) => opened,
         Err(error) => {
             finish(link, false, &client, &control);
             return Err(error.context("expert pull: the Sparks' rings did not open"));
@@ -108,7 +116,7 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
     let stamps = STAMPS.get_or_init(Stamps::default);
     tracing::info!(cards = gpus.len(), sparks = peers.len(), area_bytes, experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
         "expert pull attached");
-    PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| finish(link, stopped, &client, &control)).map(Some)
+    Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| finish(link, stopped, &client, &control))?, tables))
 }
 
 /// Runs one transfer to its completion.
@@ -124,12 +132,27 @@ fn transfer(link: &mut NativeLink, rank: usize, op: Op, deadline: Instant) -> Re
     Ok(())
 }
 
-/// Starts a new epoch on every ring, waits until each Spark has taken it, and reads the catalogs.
-fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>) -> Result<Vec<Catalog>> {
+/// Reads `bytes` at `offset` of a Spark's arena. Only before the first request: nothing else
+/// reads on the port yet, so no credit is taken.
+fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar>, offset: usize, bytes: usize, deadline: Instant) -> Result<Vec<u8>> {
+    let buffer = RegisteredHostBuffer::allocate_and_register(bytes.next_multiple_of(4096), Arc::clone(registrar))?;
+    let lane = &mut link.lanes[rank];
+    let ops = (0..bytes).step_by(ring::PIECE).map(|at| TransferOp { local_region: buffer.region(), local_offset: at as u64,
+        remote_offset: (offset + at) as u64, rkey: lane.rkey, bytes: (bytes - at).min(ring::PIECE) as u32 }).collect();
+    let id = lane.engine.submit(RemoteArenaOpcode::Read, ops, None)?;
+    ensure!(lane.engine.wait(id, deadline.saturating_duration_since(Instant::now()))?, "Spark rank {rank}: a read of its arena did not complete");
+    let read = buffer.as_slice()[..bytes].to_vec();
+    buffer.deregister()?;
+    Ok(read)
+}
+
+/// Starts a new epoch on every ring, waits until each Spark has taken it, and reads the
+/// catalogs and, with `tables`, the checksum tables.
+fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>, tables: bool) -> Result<(Vec<Catalog>, Vec<Table>)> {
     let deadline = Instant::now() + ATTACH;
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64 | 1;
     for rank in 0..link.ranks() { transfer(link, rank, Op::Write { index: ring::EPOCH, words: [epoch, 0, 0], count: 1 }, deadline)?; }
-    let mut catalogs = Vec::with_capacity(link.ranks());
+    let (mut catalogs, mut sums) = (Vec::with_capacity(link.ranks()), Vec::new());
     for rank in 0..link.ranks() {
         loop {
             transfer(link, rank, Op::Head, deadline)?;
@@ -139,17 +162,18 @@ fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>) -> Result<
         }
         let words = link.head(rank, ring::CATALOG_WORDS) as usize;
         ensure!(words > 0 && words * 4 <= ring::PIECE && ring::CATALOG + words * 4 <= ring::ARENA, "Spark rank {rank}: a catalog of {words} words");
-        let buffer = RegisteredHostBuffer::allocate_and_register((words * 4).next_multiple_of(4096), Arc::clone(registrar))?;
-        let lane = &mut link.lanes[rank];
-        // Before the first request: nothing else reads on the port yet, so no credit is taken.
-        let id = lane.engine.submit(RemoteArenaOpcode::Read, vec![TransferOp { local_region: buffer.region(), local_offset: 0,
-            remote_offset: ring::CATALOG as u64, rkey: lane.rkey, bytes: (words * 4) as u32 }], None)?;
-        ensure!(lane.engine.wait(id, deadline.saturating_duration_since(Instant::now()))?, "Spark rank {rank}: the catalog read did not complete");
-        let read: Vec<u32> = buffer.as_slice()[..words * 4].chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().expect("four bytes"))).collect();
-        catalogs.push(Catalog::parse(&read).with_context(|| format!("Spark rank {rank}"))?);
-        buffer.deregister()?;
+        let catalog: Vec<u32> = read(link, rank, registrar, ring::CATALOG, words * 4, deadline)?.chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes"))).collect();
+        catalogs.push(Catalog::parse(&catalog).with_context(|| format!("Spark rank {rank}"))?);
+        if tables {
+            let words = link.head(rank, check::TABLE_WORDS) as usize;
+            ensure!(words > 0 && words <= check::CAPACITY, "Spark rank {rank}: a checksum table of {words} words (its worker needs {} set)", super::pull_diag::ENV);
+            let table: Vec<u64> = read(link, rank, registrar, check::TABLE, words * 8, deadline)?.chunks_exact(8)
+                .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes"))).collect();
+            sums.push(Table::parse(&table).with_context(|| format!("Spark rank {rank}"))?);
+        }
     }
-    Ok(catalogs)
+    Ok((catalogs, sums))
 }
 
 fn release(client: &Client, control: &[SparkControlPeer]) {

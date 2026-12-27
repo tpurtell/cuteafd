@@ -1745,7 +1745,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let profile_queue = std::env::var("CUTEAFD_EXPERT_TIMING").is_ok_and(|value| value == "1");
     let mut prefill_overlap_high_water = 1usize;
     // Expert pull (#1518): does nothing unless the coordinator attached the export arena.
-    let mut export = super::pull_export::Export::new(&library, Arc::clone(&_retained_remote_arenas), weights.export_layers());
+    let mut export = super::pull_export::Export::new(&library, Arc::clone(&_retained_remote_arenas), config.rank as u8, weights.export_layers());
     let result = (|| -> Result<()> { loop {
         fatal_wake.check_fatal()?;
         let mut progressed = false;
