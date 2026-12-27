@@ -67,25 +67,25 @@ impl<const N: usize> Receivers<N> {
             charges.push(Allocation::buffer(format!("ling33.push.{rank}.{name}"), location, bytes as u64,
                 Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging, "Ling-3.3 push receiver"));
         };
-        let mut dense = [0; N];
-        for (rank, demand) in group.demand()?.iter().enumerate() {
-            charge(rank, "ring", Location::PINNED, ring_bytes()?);
-            charge(rank, "transform", Location::PINNED, demand.staging.staging_bytes);
-            charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
-            dense[rank] = demand.staging.bytes()?;
-        }
-
         let held = experts.cards.iter().filter(|layers| !layers.is_empty()).count();
         ensure!(held == 0 || held == N, "Ling-3.3 push group: {held} of {N} cards hold experts");
         let mut sets = Vec::new();
-        for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
-            let plans = layers.iter().collect::<Vec<_>>();
-            let push = RoutedPush::new(&plans, 0)?;
-            charge(rank, "routed_tail", Location::HOST, push.tail_bytes());
-            charge(rank, "routed_coverage", Location::HOST, push.coverage_bytes(snapshot)?);
-            charge(rank, "routed_transform", Location::PINNED, push.pinned_bytes());
-            sets.push(RtxSet::new(snapshot, layers.clone().into(), experts.admitted[rank], push.tail_bytes(), push.pinned_bytes())
-                .with_context(|| format!("experts of card {rank}"))?);
+        let mut dense = [0; N];
+        for (rank, demand) in group.demand()?.iter().enumerate() {
+            let layers = &experts.cards[rank];
+            let mut routed_pinned = 0;
+            if !layers.is_empty() {
+                let plans = layers.iter().collect::<Vec<_>>();
+                let push = RoutedPush::new(&plans, 0)?;
+                charge(rank, "routed_tail", Location::HOST, push.tail_bytes());
+                charge(rank, "routed_coverage", Location::HOST, push.coverage_bytes(snapshot)?);
+                routed_pinned = push.pinned_bytes();
+                sets.push(RtxSet::new(snapshot, layers.clone().into(), experts.admitted[rank], push.tail_bytes(), routed_pinned)
+                    .with_context(|| format!("experts of card {rank}"))?);
+            }
+            charge(rank, "pinned_peak", Location::PINNED, demand.coordinator_pinned_peak(routed_pinned)?);
+            charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
+            dense[rank] = demand.staging.bytes()?;
         }
         for (rank, layers) in experts.sparks.iter().enumerate() {
             let plans = layers.iter().collect::<Vec<_>>();

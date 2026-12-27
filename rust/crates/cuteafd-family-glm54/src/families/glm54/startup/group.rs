@@ -6,7 +6,6 @@ use crate::shared::{
     memory::push_fitq2::{RoutedPush, RtxSet},
 };
 use cuteafd_core::memory_layout::Category;
-use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
 use cuteafd_loader_glm54::families::glm54::placement::spark_location;
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
 
@@ -101,21 +100,6 @@ fn price<const N: usize>(
             ));
         }
     };
-    for (rank, demand) in dense.iter().enumerate() {
-        charge(
-            rank,
-            "ring",
-            Location::PINNED,
-            DEFAULT_SLOTS * DEFAULT_SLOT_BYTES,
-        );
-        charge(
-            rank,
-            "transform",
-            Location::PINNED,
-            demand.staging.staging_bytes,
-        );
-        charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
-    }
 
     // The resident arena is already owned by held_on_sparks. The packed signs
     // span receive and initialization, whose pinned buffers never overlap.
@@ -132,8 +116,10 @@ fn price<const N: usize>(
     }
 
     let mut ranks = Vec::new();
-    if !layers.is_empty() {
-        for rank in 0..N {
+    let mut bytes = [0; N];
+    for (rank, demand) in dense.iter().enumerate() {
+        let mut routed_pinned = 0;
+        if !layers.is_empty() {
             let staged;
             let card = cards
                 .map(|cards| cards.get(rank).context("missing routed rank"))
@@ -155,22 +141,25 @@ fn price<const N: usize>(
                 Location::HOST,
                 push.coverage_bytes(launch.view.snapshot())?,
             );
-            charge(
-                rank,
-                "routed_transform",
-                Location::PINNED,
-                push.pinned_bytes(),
-            );
+            routed_pinned = push.pinned_bytes();
             if let Some(card) = card {
                 ranks.push(RtxSet::new(
                     launch.view.snapshot(),
                     plans.iter().copied().cloned().collect(),
                     card.check.arena_bytes,
                     push.tail_bytes(),
-                    push.pinned_bytes(),
+                    routed_pinned,
                 )?);
             }
         }
+        charge(
+            rank,
+            "pinned_peak",
+            Location::PINNED,
+            demand.coordinator_pinned_peak(routed_pinned)?,
+        );
+        charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
+        bytes[rank] = demand.staging.bytes()?;
     }
     let sets = if ranks.is_empty() {
         vec![]
@@ -181,10 +170,6 @@ fn price<const N: usize>(
                 .map_err(|_| anyhow::anyhow!("GLM-5.4 missing routed rank"))?,
         ]
     };
-    let mut bytes = [0; N];
-    for (rank, demand) in dense.iter().enumerate() {
-        bytes[rank] = demand.staging.bytes()?;
-    }
     let admitted = inputs.admit(prior.solved.request.clone()).context(
         "GLM-5.4 push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES",
     )?;
@@ -431,7 +416,16 @@ fn single_receiver_with_drafter_and_sparks() -> Result<()> {
                 .filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
                 .all(|a| a.id.starts_with("glm54.push.0."))
         );
-        assert_eq!(load.iter().filter(|a| a.id.ends_with(".ring")).count(), 1);
+        let pinned = load
+            .iter()
+            .filter(|a| a.location == Location::PINNED)
+            .collect::<Vec<_>>();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, "glm54.push.0.pinned_peak");
+        assert_eq!(
+            pinned[0].bytes as usize,
+            crate::shared::experts::rtx::push::ring_bytes()?
+        );
         assert_eq!(
             load.iter()
                 .filter(|a| a.id.ends_with(".routed_tail"))
@@ -500,17 +494,39 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
     let swapped = [transfer.cards[1].clone(), transfer.cards[0].clone()];
     assert!(routed_target::<2>(0, &layers, &swapped, 1).is_err());
     let load = &planned.inputs.weight_load;
-    for rank in 0..2 {
+    let ring = crate::shared::experts::rtx::push::ring_bytes()?;
+    let dense = Group::<2>::new(&planned.launch)?.demand()?;
+    assert_eq!(
+        load.iter()
+            .filter(|a| a.location == Location::PINNED)
+            .count(),
+        2
+    );
+    for (rank, demand) in dense.iter().enumerate() {
         let bytes = |name| {
             load.iter()
                 .find(|a| a.id == format!("glm54.push.{rank}.{name}"))
                 .unwrap()
                 .bytes as usize
         };
-        assert_eq!(bytes("ring"), DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
-        assert_eq!(bytes("tables") + bytes("transform"), transfer.dense[rank]);
-        assert!(bytes("routed_coverage") > 0);
-        assert!(bytes("routed_tail") > 0 && bytes("routed_transform") > 0);
+        let plans = transfer.cards[rank]
+            .layers
+            .iter()
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>();
+        let routed = RoutedPush::new(&plans, 0)?;
+        assert_eq!(
+            bytes("pinned_peak"),
+            ring.max(demand.staging.staging_bytes)
+                .max(routed.pinned_bytes())
+        );
+        assert_eq!(bytes("tables"), demand.staging.table_bytes);
+        assert_eq!(transfer.dense[rank], demand.staging.bytes()?);
+        assert_eq!(
+            bytes("routed_coverage"),
+            routed.coverage_bytes(planned.launch.view.snapshot())?
+        );
+        assert_eq!(bytes("routed_tail"), routed.tail_bytes());
     }
     let mut changed = forecast.clone();
     changed.solved.pool_tokens -= changed.solved.pool_page_rows;
