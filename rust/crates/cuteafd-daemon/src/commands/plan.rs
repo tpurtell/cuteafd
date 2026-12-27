@@ -22,11 +22,8 @@ fn clamp_qwen4_moe_mtp_depth(depth: usize) -> usize {
     }
 }
 
-/// The coordinator GPU cap: `--gpu-memory-cap`, else the RTX PRO 6000's
-/// CUDA-reported total (`placement::inventory::PRO_TOTAL_BYTES`), what the
-/// runtime's own sample sees.
 fn coordinator_bytes(args: &PlanArgs) -> u64 {
-    args.memory.policy().gpu_cap.unwrap_or(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)
+    crate::shared::memory::budget::coordinator_capacity(&args.memory.policy())
 }
 
 /// The planning options `args` name, validated before any checkpoint is read.
