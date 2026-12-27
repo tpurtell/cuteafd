@@ -15,6 +15,7 @@ pub struct MediaWaiter<T> {
     retries: u8,
     cold: bool,
     submit_waited: bool,
+    last_turn: u64,
     pins: Vec<EmbeddingLease>,
     error: Option<MediaError>,
     encode_ms: f64,
@@ -55,6 +56,7 @@ impl<T> MediaWaiter<T> {
             retries: 0,
             cold: false,
             submit_waited: false,
+            last_turn: 0,
             pins: Vec::new(),
             error: None,
             encode_ms: 0.0,
@@ -129,6 +131,7 @@ pub enum MediaPoll<T> {
 }
 struct Flight {
     ticket: Option<EncoderTicket>,
+    temporal: bool,
     queued_at: Instant,
     submitted_at: Option<Instant>,
     _pin: EmbeddingLease,
@@ -144,6 +147,7 @@ pub struct MediaAdmission<T, C: EncoderClient> {
     flights: HashMap<MediaKey, Flight>,
     capacity: usize,
     max_images: usize,
+    temporal_limit: Option<usize>,
     max_tokens: usize,
     encodes: u64,
     submit_timeout: Duration,
@@ -163,6 +167,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             flights: HashMap::new(),
             capacity,
             max_images: 16,
+            temporal_limit: None,
             max_tokens: 32768,
             encodes: 0,
             submit_timeout: Duration::from_secs(60),
@@ -184,6 +189,12 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
         self.max_images = images;
         self.max_tokens = tokens;
     }
+    /// Temporal grids share one encoder turn per pair. Independent still
+    /// requests retain their own (usually smaller) input count limit.
+    pub fn set_temporal_limit(&mut self, pairs: usize) {
+        self.temporal_limit = Some(pairs);
+    }
+
     pub fn encoder(&self) -> &C {
         &self.encoder
     }
@@ -252,11 +263,13 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             .iter()
             .try_fold(0usize, |n, key| n.checked_add(waiter.prepared[key].tokens))
             .ok_or(MediaError::Features)?;
-        if new.len() > self.max_images || tokens > self.max_tokens {
+        let max_images = self.temporal_limit.filter(|_| new.iter().all(|key|
+            matches!(waiter.prepared[key].image_input(), Ok(([2, _, _], _))))).unwrap_or(self.max_images);
+        if new.len() > max_images || tokens > self.max_tokens {
             return Err(MediaError::EncodeLimit {
                 images: new.len(),
                 tokens,
-                max_images: self.max_images,
+                max_images,
                 max_tokens: self.max_tokens,
             });
         }
@@ -270,8 +283,13 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             let pin = self
                 .cache
                 .reserve(key, waiter.prepared[&key].feature_bytes()?)?;
-            self.flights.insert(key, Flight { ticket: None, queued_at: Instant::now(), submitted_at: None, _pin: pin });
+            let temporal = self.temporal_limit.is_some()
+                && matches!(waiter.prepared[&key].image_input(), Ok(([2, _, _], _)));
+            self.flights.insert(key, Flight { temporal, ticket: None, queued_at: Instant::now(), submitted_at: None, _pin: pin });
         }
+        // A newcomer goes just ahead of the most recent turn. A stream
+        // of new arrivals cannot indefinitely displace older waiters.
+        waiter.last_turn = self.encodes.saturating_sub(1);
         if queued {
             self.mark_submit_wait(waiter);
             return Ok(());
@@ -283,6 +301,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                     flight.ticket = Some(ticket);
                     flight.submitted_at = Some(Instant::now());
                     self.encodes += 1;
+                    waiter.last_turn = self.encodes;
                 }
                 Err(MediaError::QueueFull) => {
                     self.mark_submit_wait(waiter);
@@ -320,8 +339,17 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             }
         }
     }
-    fn submit_pending(&mut self) {
-        for waiter in &mut self.pending {
+    fn submit_pending(&mut self, progressed: &mut [bool; 2]) {
+        // Prefer the least recently served request. A busy clip lane
+        // must not stop another request from using the still queue.
+        let fair = self.temporal_limit.is_some();
+        let order = fair.then(|| {
+            let mut order: Vec<_> = (0..self.pending.len()).collect();
+            order.sort_by_key(|&i| self.pending[i].last_turn);
+            order
+        });
+        for i in 0..self.pending.len() {
+            let waiter = &mut self.pending[order.as_ref().map_or(i, |indices| indices[i])];
             if waiter.error.is_some() { continue; }
             let keys: BTreeSet<_> = waiter.missing().collect();
             for key in keys {
@@ -331,15 +359,27 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                         flight.ticket = Some(ticket);
                         flight.submitted_at = Some(Instant::now());
                         self.encodes += 1;
+                        progressed[usize::from(flight.temporal)] = true;
+                        waiter.last_turn = self.encodes;
+                        if fair { break; }
                     }
+                    Err(MediaError::QueueFull) if fair => break,
                     Err(MediaError::QueueFull) => return,
                     Err(error) => { waiter.error = Some(error); break; }
                 }
             }
         }
     }
-    /// Call once per serve-loop step. Cancelled requests do not hold up later ones.
-    pub fn poll(&mut self, mut cancelled: impl FnMut(&T) -> bool) -> MediaPoll<T> {
+    /// Keep a temporal encoder moving even when no LM slot can be
+    /// assigned. Ready results stay pinned until normal admission.
+    pub fn progress_temporal(&mut self, cancelled: impl FnMut(&T) -> bool) {
+        if self.temporal_limit.is_some() && !self.pending.is_empty() {
+            self.advance(cancelled);
+        }
+    }
+
+    fn advance(&mut self, mut cancelled: impl FnMut(&T) -> bool) {
+        let mut progressed = [false; 2];
         self.pending.retain(|w| !cancelled(&w.job));
         self.cancel_unused();
         let keys: Vec<_> = self.flights.keys().copied().collect();
@@ -355,13 +395,14 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                 }
                 None => continue,
             };
-            self.flights.remove(&key);
+            let flight = self.flights.remove(&key).unwrap();
             let result = result.and_then(|output| {
                 if output.key != key {
                     return Err(MediaError::Features);
                 }
                 let lease = self.cache.complete(key, output.features)?;
                 self.latencies.record(output.elapsed_ms);
+                progressed[usize::from(flight.temporal)] = true;
                 Ok((lease, output.elapsed_ms))
             });
             for waiter in &mut self.pending {
@@ -381,9 +422,25 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                 }
             }
         }
-        // Completions free encoder queue slots before retrying unsubmitted keys in FIFO order.
-        self.submit_pending();
+        self.submit_pending(&mut progressed);
+        // Bound inactivity, rather than the cumulative time of up to
+        // 256 successful pair encodes. Submitted jobs keep their own
+        // absolute timeout, even as other jobs make progress.
+        if self.temporal_limit.is_some() && progressed.contains(&true) {
+            let now = Instant::now();
+            for flight in self.flights.values_mut().filter(|f| f.ticket.is_none()) {
+                // A stream of stills cannot mask a stuck clip queue, or vice versa.
+                if progressed[usize::from(flight.temporal)] {
+                    flight.queued_at = now;
+                }
+            }
+        }
         self.expire_submissions();
+    }
+
+    /// Call once per serve-loop step. Cancelled requests do not hold up later ones.
+    pub fn poll(&mut self, cancelled: impl FnMut(&T) -> bool) -> MediaPoll<T> {
+        self.advance(cancelled);
         let ready = self
             .pending
             .iter()
@@ -410,10 +467,15 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
         result
     }
     fn cancel_unused(&mut self) {
+        if self.flights.is_empty() { return; }
+        // With hundreds of pairs avoid re-walking every span per flight.
+        let needed = self.temporal_limit.map(|_| self.pending.iter()
+            .filter(|w| w.error.is_none()).flat_map(MediaWaiter::missing).collect::<BTreeSet<_>>());
         let unused: Vec<_> = self
             .flights
             .keys()
             .filter(|&&key| {
+                if let Some(keys) = &needed { return !keys.contains(&key); }
                 !self.pending.iter().any(|w| {
                     w.error.is_none() && w.missing().any(|k| k == key)
                 })
@@ -511,6 +573,56 @@ mod tests {
             self.cancellations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.cancel(ticket);
         }
+    }
+
+    fn clip(id: usize, keys: &[u8], resume: usize) -> MediaWaiter<usize> {
+        let mut request = waiter(id, keys, resume);
+        for job in request.prepared.values_mut() {
+            let super::super::EncodeInput::Image { grid, .. } = &mut job.input else { unreachable!() };
+            grid[0] = 2;
+        }
+        request
+    }
+
+    #[test]
+    fn long_clip_makes_progress_with_full_lm_slots_and_other_waiters() {
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(4096), SaturatedEncoder::new(0), 4);
+        queue.set_temporal_limit(256);
+        let keys = (0..=255u8).collect::<Vec<_>>();
+        assert!(matches!(queue.enqueue(waiter(0, &keys, 0)), Err((_, MediaError::EncodeLimit { .. }))));
+        queue.enqueue(clip(1, &keys[..254], 0)).unwrap();
+        queue.enqueue(clip(2, &[254], 0)).unwrap();
+        queue.enqueue(waiter(3, &[255], 0)).unwrap();
+        queue.enqueue(clip(4, &[253], 2)).unwrap();
+        // No free LM slots. A pair has completed since each previous
+        // scheduler visit, despite the aggregate queue age exceeding 60s.
+        for _ in 0..256 {
+            for flight in queue.flights.values_mut().filter(|flight| flight.temporal) {
+                flight.queued_at = Instant::now() - Duration::from_secs(61);
+            }
+            queue.progress_temporal(|_| false);
+        }
+        assert_eq!(queue.encoder().order.len(), 256);
+        assert_eq!(&queue.encoder().order[..3], &[ImageKey([0;32]).into(), ImageKey([254;32]).into(), ImageKey([255;32]).into()]);
+        assert_eq!(queue.stats(0,0).submit_timeouts, 0);
+        for id in 1..=4 {
+            assert_eq!(*ready(queue.poll(|_| false)).job(), id);
+        }
+    }
+
+    #[test]
+    fn stalled_clip_times_out_and_restored_request_passes_it() {
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(128), SaturatedEncoder::new(usize::MAX), 2);
+        queue.set_temporal_limit(256);
+        queue.enqueue(clip(1, &[1,2,3], 0)).unwrap();
+        queue.enqueue(clip(2, &[3], 2)).unwrap();
+        assert_eq!(*ready(queue.poll(|_| false)).job(), 2);
+        for flight in queue.flights.values_mut() {
+            flight.queued_at = Instant::now() - Duration::from_secs(61);
+        }
+        queue.progress_temporal(|_| false);
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Failed(1, MediaError::QueueFull)));
+        assert_eq!(queue.stats(0,0).submit_timeouts, 1);
     }
 
     #[test]

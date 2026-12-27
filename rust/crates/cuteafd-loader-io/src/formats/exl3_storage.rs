@@ -303,6 +303,13 @@ pub const fn core_width(bits: usize) -> usize {
     }
 }
 
+/// Program widths ([`core_width`]) of a dense matrix in any FITQ 2.0 code: `fq0p5` to `fq6` and `plain8`.
+pub const FITQ_DENSE_WIDTHS: &[usize] = &[
+    4, 6, 8,
+    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75,
+    FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+];
+
 pub const fn fitq_dense_code(bits: usize) -> bool {
     matches!(bits, 4 | FITQ_Q4K6 | 8) || fitq_dense_stream(bits)
 }
@@ -1427,6 +1434,9 @@ mod tests {
             assert_eq!(Exl3Codebook::FitqF32.native_name(bits), book, "{tag}");
             assert!(declares_bits(&serde_json::json!(bpw), bits), "{tag}");
         }
+        let ladder = crate::formats::fitq2::slots::FITQ2_CODE_LADDER.map(|(_, marker)| marker);
+        let widths = ladder.into_iter().chain([8]).map(core_width);
+        assert_eq!(FITQ_DENSE_WIDTHS.iter().copied().collect::<std::collections::BTreeSet<_>>(), widths.collect());
         for invalid in [0, 1, 2, 7, 9, 25, 20025, 20200, 99999] {
             assert!(!fitq_dense_code(invalid), "{invalid}");
             assert!(!dense_program_width(invalid), "{invalid}");

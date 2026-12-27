@@ -108,15 +108,37 @@ fn two_gpus_take_the_mla_layers_by_turns() {
     assert!(Schedule::new(&cfg(), 1, &[]).ops.iter().all(|op| !matches!(op, Op::Join { .. } | Op::Hand { .. } | Op::Share | Op::ProjectHalf { .. })));
 }
 
+/// By GPU, how many sections have more than two launches, and how many launches lie outside those: the joins not counted.
+fn cut(gpus: usize, on_cards: &BTreeSet<usize>) -> Vec<[usize; 2]> {
+    let schedule = Schedule::new(&cfg(), gpus, &[]);
+    let sections = schedule.sections(on_cards);
+    for section in &sections {
+        for at in section.clone() {
+            let op = &schedule.ops[at];
+            assert!(!op.reads_widths() && (!op.joins() || schedule.sends_nothing(at, on_cards)), "launch {at} in a graph: {op:?}");
+        }
+    }
+    (0..gpus).map(|gpu| {
+        let launches = |ops: Range<usize>| ops.filter(|&at| schedule.runs_on(at, gpu) && !schedule.ops[at].joins()).count();
+        let graphs = sections.iter().filter(|section| launches((*section).clone()) > 2).collect::<Vec<_>>();
+        let held = graphs.iter().map(|section| launches((*section).clone())).sum::<usize>();
+        [graphs.len(), launches(0..schedule.ops.len()) - held]
+    }).collect()
+}
+
 #[test]
 fn a_graph_holds_what_lies_between_two_joins() {
+    let (all, none) = ((4..72).collect::<BTreeSet<_>>(), BTreeSet::new());
+    // One GPU with its experts: the dense layers with the first routed one, then a layer each, and an MLA layer in two parts around
+    // the two launches that take the widths of the tables. Outside: those 18, and the last norm.
+    assert_eq!(cut(1, &all), [[1 + 67 + 9, 19]]);
+    // Experts on the Sparks: their start ends a graph, and the shared expert is one of its own.
+    assert_eq!(cut(1, &none), [[1 + 67 + 9 + 68, 19]]);
+    assert_eq!(cut(2, &all), [[145, 15], [143, 13]]);
+    assert_eq!(cut(2, &none), [[213, 15], [211, 13]]);
+    // Every send is a cut, and each pair of launches that take the widths.
     let schedule = Schedule::new(&cfg(), 1, &[]);
-    let sections = schedule.sections();
-    // Embedding, then per routed layer the experts' start and landing, then the head.
-    assert_eq!(sections.len(), 1 + 2 * 68);
-    assert!(sections.iter().all(|section| schedule.ops[section.clone()].iter().all(|op| !op.joins())));
-    let held = sections.iter().map(|section| section.len()).sum::<usize>();
-    assert_eq!(held, schedule.ops.iter().filter(|op| !op.joins()).count());
+    assert_eq!(schedule.sections(&none).len(), 1 + 2 * 68 + 9);
 }
 
 #[test]

@@ -12,6 +12,18 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+# A process that took the port after the initial check can answer /health
+# even after our coordinator failed to bind. Keep worker cleanup armed until
+# the exact container we launched has also passed the running check.
+check_started_coordinator() {
+  local cid
+  cid="$(<"$1")"
+  if [[ -z "$cid" || "$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)" != running ]]; then
+    [[ -z "$cid" ]] || docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator exited during startup"
+  fi
+}
+
 wip_ephemeral_dirs=()
 cleanup_wip_ephemeral_dirs() {
   local dir
@@ -2946,6 +2958,7 @@ until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
+check_started_coordinator "${v41_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT
@@ -4141,7 +4154,7 @@ fi
 # Coordinator decode/verify graphs: one typed engine flag, default on. The plan
 # below admits the same setting.
 decode_graphs_default=on
-[[ "$family" != glm54 ]] || decode_graphs_default=off # Until a run with real weights has shown the gain.
+[[ "$family" != glm54 && "$family" != ling33 ]] || decode_graphs_default=off # Until a run with real weights has shown the gain.
 if [[ "$family" == ernie55_flash ]]; then
   if [[ ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$ranks" != 2 ) ||
         ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && ( "$ranks" != 0 || ( "$speculator" == dspark && "$tp2_dflash" != on ) ) ) ]]; then
@@ -4152,12 +4165,21 @@ decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
 if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
   release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
 fi
+# Ling-3.3's server settles auto itself: on, as every KV format it takes has programs for row buckets.
+decode_graphs_flag=""
+if [[ "$family" == ling33 && "$decode_graphs" == auto ]]; then
+  decode_graphs_flag=auto
+  decode_graphs=on
+fi
 case "$decode_graphs" in
   on|off) ;;
   *) release_die "DECODE_GRAPHS must be on or off" ;;
 esac
 case $family in
-  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk)
+  ling33)
+    if [[ -n "$decode_graphs_flag" ]]; then family_args+=(--decode-graphs "$decode_graphs_flag")
+    elif [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
+  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|nemochonk)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
@@ -6118,6 +6140,7 @@ until curl --max-time 5 -sf "$url/health" >/dev/null; do
     { echo "coordinator exited:" >&2; docker logs --tail 30 "$coordinator_name" >&2; exit 1; }
   sleep 2
 done
+check_started_coordinator "${generic_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT

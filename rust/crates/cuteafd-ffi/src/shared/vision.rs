@@ -173,6 +173,16 @@ impl std::ops::Deref for VisionSpecView {
 }
 
 impl VisionSpec {
+    // Mirror glm54() in native/shared/cuda/vision_glm.cuh. Flash shares the
+    // ABI and patch geometry but uses a narrower merger and clamped SwiGLU.
+    fn is_glm54(&self) -> bool {
+        const GLM: u32 = 3;
+        const UNCLAMPED_SWIGLU: u32 = 1;
+        self.abi_version == 2 && self.reserved == GLM && self.patch_size == 14
+            && self.merger_width == 6144 && self.output_width == 6144
+            && self.geometry_reserved == UNCLAMPED_SWIGLU
+    }
+
     /// Mirrors cuteafd_vision_encode_pixels dispatch: PE and non-Hy4 generic
     /// tower paths consume source/content geometry; legacy and Hy4 (`absolute_kind == 2`)
     /// full-canvas towers take `cuteafd_vision_encode`.
@@ -418,7 +428,7 @@ pub struct NativeVision {
     /// [IMG_BREAK]/[IMG_END] row after each merged row of [IMG] rows.
     span_markers: bool,
     source_pixels: bool,
-    muse_pairs: bool,
+    rgb_pairs: bool,
     /// Towers accepting several stills per owner turn (`cuteafd_vision_encode_batch`).
     batch: bool,
     merge: usize,
@@ -548,7 +558,8 @@ impl NativeVision {
                     || spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 batch: spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 source_pixels: spec.supports_source_pixels(),
-                muse_pairs: spec.abi_version == 2 && spec.reserved == 5 && spec.geometry_reserved & 1 != 0
+                rgb_pairs: (spec.is_glm54() || (spec.abi_version == 2 && spec.reserved == 5
+                    && spec.geometry_reserved & 1 != 0 && spec.patch_size == 14))
                     && spec.tower.is_none() && spec.perception.is_none(),
                 merge: if spec
                     .perception
@@ -617,7 +628,7 @@ impl NativeVision {
             || w % 2 != 0
             || patches > self.max_tokens * 4
             || (rgb.len() != patches * self.patch_size * self.patch_size * 3
-                && !(self.muse_pairs && rgb.len() == patches * 14 * 14 * 6))
+                && !(self.rgb_pairs && rgb.len() == patches * 14 * 14 * 6))
             || output.len() != output_rows(grid, self.span_markers) * self.output_width
         {
             return Err(VisionError::InvalidInput(
@@ -654,7 +665,7 @@ impl NativeVision {
         // Video groups carry two complete RGB rasters stacked vertically.
         // The model grid, RoPE and output span describe just one temporal group.
         let mut canvas_grid = grid;
-        if self.muse_pairs {
+        if self.rgb_pairs {
             let area = grid[0].checked_mul(grid[1]).and_then(|n| n.checked_mul(14 * 14 * 6));
             if area == Some(rgb.len()) {
                 canvas_grid[0] = grid[0].checked_mul(2)
@@ -1052,6 +1063,22 @@ fn validate_injection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn glm54_temporal_identity_distinguishes_flash_and_other_towers() {
+        let spec = super::VisionSpec { abi_version: 2, reserved: 3, patch_size: 14,
+            merger_width: 6144, output_width: 6144, geometry_reserved: 1, ..Default::default() };
+        assert!(spec.is_glm54());
+        for other in [
+            super::VisionSpec { reserved: 5, ..spec.clone() },
+            super::VisionSpec { geometry_reserved: 0, ..spec.clone() },
+            super::VisionSpec { merger_width: 4096, output_width: 4096, geometry_reserved: 0, ..spec.clone() },
+            super::VisionSpec { patch_size: 16, ..spec.clone() },
+            super::VisionSpec { output_width: 4096, ..spec.clone() },
+        ] {
+            assert!(!other.is_glm54());
+        }
+    }
+
     use super::*;
     #[test]
     fn generic_tower_owner_dispatch_accepts_padded_source_geometry() {

@@ -3312,6 +3312,41 @@ mod tests {
         check(&muse, &dir).unwrap();
     }
 
+    /// Both packages of Ling-3.3-flash in their full size, headers only: the bench knows the family, the bits of the experts
+    /// and with them the limits, and takes a reference of the original and none of Ling-3.2-flash.
+    #[test]
+    fn ling33_fitq2_packages_are_scored_against_their_original_only() {
+        use cuteafd_loader_ling33::families::ling33::testing;
+        let tok_bytes = br#"{"version":"1.0","model":{"vocab":{"a":0}}}"#;
+        let tok_sha = format!("{:x}", Sha256::digest(tok_bytes));
+        let (root, revision, weights) = (crate::fidelity_dataset::LING33_ROOT, "b".repeat(40), "1".repeat(64));
+        let reference = |repo: &str, family: &str| {
+            let mut r = schema2_local_reference(repo, vec!["*"], Some(family), 157184, Some(&tok_sha), Some(&"4".repeat(64)));
+            r.generation_arm.as_mut().unwrap()["snapshot_revision"] = json!(revision);
+            r
+        };
+        for (expert, bits, limits) in [(testing::expert_code_4bpw as fn(usize) -> &'static str, 3.75, (0.93, 0.06)),
+            (testing::expert_code_2bpw, 1.75, (0.90, 0.08))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            testing::write_stock_package(dir, testing::dense_code_4bpw, expert, |manifest| {
+                manifest["meta"]["weights_sha256"] = json!(weights);
+            });
+            std::fs::write(dir.join("tokenizer.json"), tok_bytes).unwrap();
+            for family in ["ling33", "bailing_moe_v3_vl"] {
+                std::fs::write(dir.join("cuteafd.json"), json!({"schema": "cuteafd-fitq-v1", "family": family, "base": {"weights_sha256": weights},
+                    "source": {"repo": root, "revision": revision}, "required_features": []}).to_string()).unwrap();
+                let check = |r: Reference| validate_served_reference(&r, "local/Ling-3.3-flash-FITQ2",
+                    ReferenceSource::Local { snapshot: Some(dir), digest: "" }).map_err(|e| format!("{e:#}"));
+                check(reference(root, "ling33")).unwrap();
+                assert!(check(reference(root, "ling3")).unwrap_err().contains("family"));
+                assert!(check(reference(crate::fidelity_dataset::LING3_ROOT, "ling33")).unwrap_err().contains("source.repo"));
+            }
+            let precision = crate::fidelity_precision::resolve("local/Ling-3.3-flash-FITQ2", Some(dir), &json!([]), root, None).unwrap();
+            assert_eq!((precision.expert_bpw, precision.tier.bars()), (bits, limits));
+        }
+    }
+
     #[test]
     fn local_quant_reference_fails_closed_on_mismatches() {
         let base = "meta-models/Muse-Glimmer-1.5-30B";

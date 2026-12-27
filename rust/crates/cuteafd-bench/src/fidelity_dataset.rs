@@ -1190,17 +1190,18 @@ fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && ling_forward_passes(provenance)
 }
 
+pub(crate) const LING33_ROOT: &str = "inclusionAI/Ling-3.3-flash";
+
 fn ling33_reference_sources(provenance: &Value, manifest: &Value) -> bool {
-    const ROOT: &str = "inclusionAI/Ling-3.3-flash";
     const REVISION: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
     let source = &provenance["source_pin"];
     let definition = &provenance["reference_definition"];
     let upstream = &source["upstream"];
-    manifest["root_checkpoint"]["id"] == ROOT
+    manifest["root_checkpoint"]["id"] == LING33_ROOT
         && manifest["root_checkpoint"]["revision"] == REVISION
         && manifest["vocab"] == 157184
         && provenance["source_identity_provider"] == "families.ling33.golden"
-        && source["checkpoint"] == ROOT && source["revision"] == REVISION
+        && source["checkpoint"] == LING33_ROOT && source["revision"] == REVISION
         && upstream["config.json"] == provenance["snapshot_identity"]["config_sha256"]
         && upstream["config.json"] == "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11"
         && upstream["model.safetensors.index.json"] == "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca"
@@ -3771,7 +3772,7 @@ mod tests {
     #[test]
     fn ling33_reference_requires_upstream_pins_phase_rounding_and_official_forward() {
         let (mut qualification, mut manifest) = ling3_reference_qualification();
-        let root = "inclusionAI/Ling-3.3-flash";
+        let root = LING33_ROOT;
         let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
         let config = "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11";
         manifest["family"] = json!("ling33");

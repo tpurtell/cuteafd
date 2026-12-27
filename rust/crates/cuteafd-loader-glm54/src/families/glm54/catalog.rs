@@ -6,11 +6,7 @@
 use super::GlmLoopConfig;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::{
-    core_width, fitq_dense_code, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5,
-    FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
-    FITQ_Q3K5P5,
-};
+use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code, FITQ_DENSE_WIDTHS};
 use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::glm::GLM54;
 use cuteafd_loader_placement::formats::fitq2::{
@@ -29,24 +25,7 @@ pub const HEAD: &str = "lm_head.weight";
 pub const VISION: &str = "model.visual.";
 
 /// Program widths (`core_width`) of the dense matrices: `fq0p5` through `fq6` and `plain8`.
-pub const CORE_WIDTHS: &[usize] = &[
-    4,
-    6,
-    8,
-    FITQ_FQ0P5,
-    FITQ_FQ0P75,
-    FITQ_FQ1,
-    FITQ_FQ1P25,
-    FITQ_FQ1P5,
-    FITQ_FQ1P75,
-    FITQ_FQ2,
-    FITQ_Q3K2P5,
-    FITQ_FQ3,
-    FITQ_Q2K3P5,
-    FITQ_Q3K4P5,
-    FITQ_Q3K5,
-    FITQ_Q3K5P5,
-];
+pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
 /// One tensor of a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

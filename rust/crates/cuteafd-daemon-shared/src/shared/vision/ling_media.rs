@@ -1,5 +1,7 @@
 //! Bailing image spans, temporal grids and absolute 3D positions for Ling-3.2 and Ling-3.3.
 mod video;
+mod serving;
+pub use serving::{prepare_clip, ClipEncoder};
 pub use video::SampledClip;
 
 use crate::shared::{
@@ -276,6 +278,10 @@ impl StillProcessor {
     }
 
     pub fn bind(snapshot: &Path, preparer: MediaPreparer) -> Result<Self> {
+        Self::bind_shared(snapshot, Arc::new(preparer))
+    }
+
+    pub fn bind_shared(snapshot: &Path, preparer: Arc<MediaPreparer>) -> Result<Self> {
         let config = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let cfg = LingMediaConfig::from_hf(&config)?;
         // dc830a57 get_rope_index repeats each video grid by T and replaces
@@ -300,7 +306,7 @@ impl StillProcessor {
             video_id("video_end_token_id")?,
         ];
         Ok(Self {
-            preparer: Arc::new(preparer),
+            preparer,
             markers,
             hidden: cfg.hidden,
             policy: if cfg.model == LingModel::Flash33 {
@@ -531,16 +537,27 @@ impl StillProcessor {
     /// the enclosed image pad expands. Probe ids are already expanded.
     pub fn prepare(
         &self,
-        job: NativeRequest,
+        mut job: NativeRequest,
         tokens: Vec<u32>,
         context: usize,
     ) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+        let video = self.policy == VideoPolicy::Flash33 && !job.media.is_empty()
+            && job.media[0].processor == serving::pair_id(self.preparer.config());
+        let mut markers = self.markers;
+        if video {
+            let [pad, start, end] = self.video;
+            ensure!(job.probe.is_none() && job.media.len() <= self.policy.max_frames().div_ceil(2)
+                && !tokens.contains(&markers.placeholder)
+                && [start, end].iter().all(|id| tokens.iter().filter(|x| *x == id).count() == 1),
+                "expected one Ling clip without images or probes");
+            markers.placeholder = pad;
+        }
         ensure!(
             job.audio.is_empty()
                 && job.images.is_empty()
                 && job.image_groups.is_empty()
-                && !tokens.iter().any(|token| self.video.contains(token)),
-            "Ling accepts only independent still images"
+                && (video || !tokens.iter().any(|token| self.video.contains(token))),
+            "unsupported Ling media combination"
         );
         let config = self.preparer.config();
         let normal = config.id();
@@ -555,20 +572,21 @@ impl StillProcessor {
                 .context("Ling still grid")?;
             ensure!(
                 image.encoder == self.preparer.encoder()
-                    && (image.processor == normal
-                        || (image.processor == low_id && rows <= low.max_image_tokens))
+                    && (if video { image.processor == serving::pair_id(config) } else {
+                        image.processor == normal || (image.processor == low_id && rows <= low.max_image_tokens)
+                    })
                     && image.tokens == rows
                     && rows <= config.max_image_tokens
                     && image.pixels.canvas
                         == [
                             grid[2].checked_mul(config.patch).context("width")?,
-                            grid[1].checked_mul(config.patch).context("height")?
+                            grid[1].checked_mul(config.patch).and_then(|h| h.checked_mul(if video { 2 } else { 1 })).context("height")?
                         ],
                 "Ling image does not match the loaded encoder or processor"
             );
             jobs.push(EncodeJob::image_with_pixels(
                 image.key,
-                grid,
+                if video { [2, grid[1], grid[2]] } else { grid },
                 image.rgb8.clone(),
                 image.pixels,
                 rows,
@@ -599,11 +617,19 @@ impl StillProcessor {
                     "unbound Ling vision marker"
                 );
             }
-            self.markers.expand(&tokens, &images, context)?
+            markers.expand(&tokens, &images, context)?
         };
         let keys = MediaKeys::new(&tokens, self.markers.vocabulary, &spans)?;
         let media = RequestMedia::new(spans, self.hidden, tokens.len())?;
         probe::image_echo(&job, media.spans())?;
+        if video {
+            // EncodeJob keeps pixels through any prefix reconciliation retries.
+            // Once admission consumes the waiter, only grid metadata and keys
+            // are needed for M-RoPE and the rest of the answer.
+            for image in &mut job.media {
+                Arc::make_mut(image).rgb8 = Arc::default();
+            }
+        }
         Ok((Prompt { job, tokens, keys }, media, jobs))
     }
 }

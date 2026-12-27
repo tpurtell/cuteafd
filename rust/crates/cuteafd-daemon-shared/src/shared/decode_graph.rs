@@ -88,6 +88,7 @@ pub mod observer;
 pub mod stats;
 mod owner;
 pub mod sites;
+pub mod sections;
 mod native;
 mod binding;
 pub use binding::BindingGraphs;
