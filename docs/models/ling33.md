@@ -3,9 +3,9 @@
 `inclusionAI/Ling-3.3-flash` (`model_type` `bailing_moe_v3_vl`, text part `bailing_hybrid`, family `ling33`,
 `cuteafd serve-ling33`), from FITQ 2.0 packages or from the original FP8 checkpoint.
 
-**Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
+**Status, 2026-12-28: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
 no drafter, no decode graphs, no prefix cache and no Spark: [what has run on hardware](#what-has-run-on-hardware). The quality has
-not been measured, and no package has been published. **The original checkpoint is planned and tested on the CPU only.** The other numbers on this page are read from the checkpoint or calculated by the
+not been measured, and no package has been published. **The original checkpoint has run on 2 RTX + 4 Sparks**, from [a push and from the mount](#the-original-checkpoint-on-2-rtx-and-4-sparks). The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
 ## The model
@@ -66,7 +66,8 @@ Two cards hold this package without a Spark. The package with 4 bits has no numb
 ## The original FP8 checkpoint
 
 `serve-ling33` also takes the snapshot of `inclusionAI/Ling-3.3-flash` itself, 566.65 GB. It is meant as the reference for the quality of the
-packages, and for those with enough Sparks. **Planned and tested on the CPU: it has not run on a card or a Spark yet.**
+packages, and for those with enough Sparks. **It has run in one layout, 2 RTX + 4 Sparks:** [results](#the-original-checkpoint-on-2-rtx-and-4-sparks).
+Every other layout is only planned.
 
 - No tensor is converted: the FP8 matrices run with the checkpoint's own scales, everything else in its BF16 or FP32.
 - It needs its own programs in the build slot: the FP8 matrices of the core, and the expert packages `fp8-ling33` (layers 4 to 63) and
@@ -74,18 +75,23 @@ packages, and for those with enough Sparks. **Planned and tested on the CPU: it 
 - It runs with 1 to 8 Sparks if they have the memory. Every Spark has a part of every expert. Where the 10 blocks of 128 rows
   don't divide evenly, as with 4 Sparks, the larger parts change from layer to layer.
 
-What the planner calculates with every option at its default (27 December 2026, not measured). It takes 115 GiB for each Spark. The
-last column is for a checkpoint that is read through the mount; a push from SparkNest takes up to 0.6 GiB less while loading:
+What `cuteafd plan` calculates with every option at its default (28 December 2026, not measured), with the memory that our Sparks have free
+when idle. The last column is for a checkpoint that is read through the mount; a push from SparkNest takes up to 0.6 GiB less while loading:
 
-| Layout | Expert layers on the cards, of 68 | Most used on a Spark |
-| --- | --- | --- |
-| 2 RTX + 4 Sparks | 18 | 99.5 GiB |
-| 2 RTX + 6 Sparks | 18 | 67.9 GiB |
-| 1 RTX + 5 Sparks | 8, or 7 with a KV pool of 2,097,152 tokens | 96.7 GiB |
-| 1 RTX + 6 Sparks | 8, or 7 with a KV pool of 2,097,152 tokens | 81.6 GiB |
-| 1 RTX + 4 Sparks | does not fit: the start names the Spark and what it lacks | |
+| Layout | Expert layers on the cards, of 68 | KV pool, tokens | Most used on a Spark |
+| --- | --- | --- | --- |
+| 2 RTX + 4 Sparks | 19 | 2,425,600 | 97.4 GiB |
+| 2 RTX + 5 Sparks | 19 | 2,404,608 | 78.3 GiB |
+| 2 RTX + 6 Sparks | 19 | 2,384,640 | 66.3 GiB |
+| 1 RTX + 5 Sparks | 7 | 2,846,208 | 96.5 GiB |
+| 1 RTX + 6 Sparks | 7 | 2,835,200 | 81.4 GiB |
+| 1 RTX + 4 Sparks | 8 | 1,284,864 | 116.3 GiB: only just fits, and not with a pool of 2,097,152 |
+| 2 RTX + 3 Sparks | does not fit: the start names the Spark and what it lacks | | |
 
-- **What stops at 18 layers on two cards is not their free memory but the limit of 80 GiB of weights per card.**
+- **The limit of weights per card (`--coordinator-weight-budget-gib`) decides how many layers two cards take.** `cuteafd plan` and the launcher
+  use the memory of the card, 94.97 GiB. A `serve-ling33` that is started by hand has 80 GiB: 18 layers on two cards, and up to 98.9 GiB
+  on each of 4 Sparks. Pass the plan's number to it.
+- A smaller KV pool leaves room for one more layer: 20 on two cards with 1,048,576 tokens.
 - The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
   60 layers is refused, which no layout has room for anyway. That is so for the vendor's `config.json`; the lists in it that clamp
   layers could also be set otherwise.
@@ -158,6 +164,8 @@ cuteafd bench fidelity run --url http://127.0.0.1:8000 --arm ling33-2bit --tier 
 | 4 bits | | not measured | not measured |
 | 2 bits | | not measured | not measured |
 
+The original checkpoint itself has been compared with a **provisional** reference: [see below](#the-original-checkpoint-on-2-rtx-and-4-sparks).
+
 ## What has run on hardware
 
 ### The first answers
@@ -178,6 +186,90 @@ graphs, no prefix cache.** These are first numbers of one run with few and short
 
 The speed says little about the finished model: the drafter is missing, and decode graphs were off.
 
+### With Sparks
+
+Runs of 27 December 2026 with **the quickly encoded 2-bit package** (142 GiB), INT8 in prefill and decode, no drafter, no decode graphs.
+34 of the 68 expert layers were on the cards, 38 to 71 on the Sparks. With two cards that was set by hand, because the server's own choice
+leaves only one layer to 4 Sparks. The runs with 1 and 2 Sparks are of commit `34da47663e`, those with 4 of `34ea7de688`, which adds the
+expert halves of 4 Sparks. The machine that sent the package was busy with other work.
+
+| | 1 RTX + 1 Spark | 1 RTX + 2 Sparks | 1 RTX + 4 Sparks | 2 RTX + 4 Sparks |
+| --- | --- | --- | --- | --- |
+| Self-test `ling33-golden`, compared cases that are equal | not run | 129 of 129 | 129 of 129 | 129 of 129 |
+| Diagnostic against the FP32 reference: same most likely token in 64 rows, mean KL | not compared | 54, 0.103 | 56, 0.080 | not compared |
+| Answers, and going on from the prefix cache | not run | yes | yes | yes |
+| Memory of a Spark when ready, measured and charged | 69.6 of 70.4 GiB | 34.1 of 35.6 GiB | 16.1 of 17.9 GiB | 16.1 of 17.9 GiB |
+
+- The diagnostic takes the last 64 prefill rows of one fixed prompt of 211 tokens. Its KL covers only the tokens that are in both top-1024
+  sets, renormalized over them. It can show a fault in the engine, but it's no quality score: the quality of generated rows with the real
+  packages is still to be measured.
+- 4 Sparks are two pairs with half of the experts each. If all experts of a row lie in one pair, the first expert layer on the Sparks
+  gives the same bits as with 2 Sparks.
+- With 2 Sparks and 16-bit prefill, the same diagnostic gave 56 rows and 0.066.
+- One start through `run.sh` with 1 RTX + 2 Sparks and `VISION=auto` had the image tower on a Spark. Three requests with pictures (two
+  halves in two colours, twice, and a number) were answered correctly.
+
+Loading, for each Spark, with SparkNest 0.11.0 and all files on one NVMe drive of one host:
+
+| Route | Layout | Kept by each Spark | Speed for each Spark |
+| --- | --- | --- | --- |
+| Push, cold | 1 RTX + 2 Sparks | 38 GB | 0.59, 0.67 and 0.78 GB/s in three starts |
+| Mount, cold | 1 RTX + 2 Sparks | 38 GB | 1.4 GB/s; it read 62 GB to keep 38 |
+| Push, 3% of the package still in the sender's memory | 1 RTX + 4 Sparks | 19 GB | 0.33 GB/s |
+
+A push sends the card its 77 GB at the same time. The goals of 3 GB/s pushed and 2 GB/s mounted were missed. The drive was busy for less than
+half of the time during the pushes, so it isn't the limit. The push is to be measured again with SparkNest 0.11.1 (#1432).
+
+**Prefill units in flight** (#1446), for 1 RTX with FP8 key/value records. Cold prompts of ordinary text with 8,192 / 16,384 rows, one start
+for each setting, median of 5 runs in rows per second:
+
+| Units | 1 Spark | 2 Sparks | 4 Sparks |
+| --- | --- | --- | --- |
+| 1 x 4,096 | 2,773 / 2,754 | 3,140 / 3,134 | 3,616 / 3,652 |
+| 2 x 4,096 | **3,844 / 3,838** | 4,481 / 4,465 | 4,580 / 4,512 |
+| 3 x 2,752, the default with Sparks | 3,626 / 3,637 | **4,749 / 4,803** | **5,296 / 5,196** |
+| 4 x 2,048 | 3,329 / 3,322 | 4,449 / 4,434 | 5,119 / 5,049 |
+
+3 units were the best setting with 2 and 4 Sparks. With 1 Spark, 2 units were 6% faster. 3 stays the default with Sparks, unless
+`PREFILL_WAVES` sets another number. Without Sparks, and with the block formats `i4m` and `i4m:i8`, it's 1.
+
+### The original checkpoint on 2 RTX and 4 Sparks
+
+Two jobs of 28 December 2026, commit `92757ea73c`, SparkInfer `1269efe2`: 20 expert layers on the cards and 48 on the Sparks, 4 requests at
+once, a KV pool of 1,048,576 tokens, a weight limit of 94.97 GiB per card. No drafter, no decode graphs, no prefix cache, no vision.
+
+| What | Result |
+| --- | --- |
+| Self-test `ling33-golden` | pushed: all 49 compared cases equal bit for bit. Mounted: 50 of 50, one of them that its outputs are those of the pushed start |
+| Memory when ready | 92.25 GiB on the first card and 88.79 GiB on the second. The plan allowed 92.33 and 88.88 GiB |
+| Time until ready | 98 to 101 s with push |
+| Speed | 36 tokens/s for one request, 24.4 for each of four |
+| Answers | 7 questions one by one and 4 at once in English, German and Chinese: all readable, all ended by themselves, every expected word there. In the first job one of them was cut off at its limit of 512 tokens |
+
+Distance from the vendor's checkpoint computed in FP32, over 27,107 generated rows of 64 texts:
+
+| Path | Same top token | KL | Same top token where the reference is sure | Reference's token in the top 3 |
+| --- | --- | --- | --- | --- |
+| Decode | 97.29% | 0.0085 | 99.57% | 99.90% |
+| Prefill | 97.24% | 0.0091 | 99.46% | 99.89% |
+
+**The reference texts are provisional: they are not the model's own answers.** So these numbers show that the engine computes the checkpoint
+closely, but they are no published quality score, and they don't compare with other models.
+
+Loading, for each Spark, with the 567 GB in one copy, spread over an NVMe drive of the machine with the cards and six Sparks (SparkNest 0.11.0).
+Each Spark kept 96.7 GB. The machine with the cards was busy with other work:
+
+| Route | Speed for each Spark | All four together |
+| --- | --- | --- |
+| Push | 2.57 to 2.67, 2.98 to 3.01 and 3.12 to 3.23 GB/s in three starts | 10.3 to 12.5 GB/s |
+| Mount | 1.22 to 1.38 GB/s. Each Spark read 157 to 185 GB from the other hosts to keep 96.7 | 4.9 GB/s |
+
+The mounted start missed the goal of 2 GB/s.
+
+**What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
+the prefix cache and its restores; vision; decode graphs; more than 4 requests at once; key/value records other than `fp8`; a start through
+`run.sh`.
+
 ### Distance from an FP32 reference
 
 On a 21-token prompt with exact prefill, Ling-3.3-flash's hidden states differ from an FP32 reference by 3.8e-3 after layer 0 and
@@ -186,19 +278,19 @@ mean KL 0.027), and no single layer stands out.
 
 ### What is tested
 
-As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX:
+As of 2026-12-28. With the quickly encoded 2-bit package, except for the row of the original checkpoint:
 
-| Part | Tested on the CPU | On cards |
+| Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
-| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes, see above. 1 RTX: not yet |
-| Memory plan | every layout above, against what the engine allocates | yes, both cards stayed within the plan |
-| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push: yes. From the mount: not yet |
-| The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | not yet, neither cards nor Sparks |
-| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | not yet |
-| Prefix cache on the cards and in main memory | snapshots, restores, eviction | not yet: a memory-pressure guard on the machine ended the self-test from outside, just before the restores |
-| Self-test `ling33-golden` | all cases | INT8, without prefix cache: all 29 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
+| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes. 1 RTX: yes, with Sparks. See above |
+| Memory plan | every layout above, against what the engine allocates | yes, the cards and the Sparks stayed within the plan |
+| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
+| The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
+| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Not yet compared with a card: layers 64 to 71, whose activation is limited |
+| Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and a repeated question and a second turn on the server |
+| Self-test `ling33-golden` | all cases | INT8, with prefix cache, 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks: all 129 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | not yet |
 | Text answers | the chat format | yes, see above |
-| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | No image or video requests tested on cards yet |
+| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, see above. Video: not yet |
 | Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |
 | Drafter | not built into the server | |

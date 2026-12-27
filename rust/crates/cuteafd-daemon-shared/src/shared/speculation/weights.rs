@@ -1124,11 +1124,8 @@ fn pack_steps(rects: Vec<Rect>, cols: usize, rule: Fp8Scales, packed: CuteafdDev
     scale: CuteafdDeviceBuffer) -> Result<Vec<Step>> {
     let mut first = 0usize;
     let mut steps = Vec::new();
-    ensure!(cols > 0 && cols % 128 == 0, "drafter FP8 input width must be a multiple of 128");
-    let row_bytes = cols.checked_mul(2).context("drafter FP8 row extent overflow")?;
+    let (row_bytes, window) = cuteafd_loader_plan::draft_physical::fp8_pack_window(cols)?;
     let scale_cols = cols / 128 * 4;
-    let window = (STEP_BYTES / row_bytes / 16) * 16;
-    ensure!(window > 0, "drafter FP8 row tile exceeds bounded staging");
     for rect in rects {
         ensure!(rect.rows.len() % 16 == 0 && rect.width() == row_bytes, "drafter FP8 source must hold whole 16-row tiles");
         for start in (0..rect.rows.len()).step_by(window) {
@@ -1357,17 +1354,24 @@ mod tests {
                     Ok(bytes)
                 });
                 let baseline_bytes = digest(&baseline)?;
+                library.release_sync_h2d_staging()?;
                 for recorded in [false, true] {
+                    let load = cuteafd_loader_plan::draft_physical::GqaLoad::new(&snapshot, &cfg, representation, rank, ranks, recorded)?;
+                    assert_eq!(load.mount_column_bytes, if !recorded && ranks == 2 { 256 * 128 * 2 } else { 0 });
                     let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test/draft", expected.clone())?, crate::shared::memory::TEST_ARENA)?;
                     let owners = if recorded {
                         let (owners, records) = dense::recording(|| run(device, &snapshot, &cfg, rank, ranks, representation, &expected, Some(&arena)))?;
                         assert!(!records.operands.is_empty());
+                        let layout = RankLayout::new(records.operands.clone(), records.steps.clone(), device.id)?;
+                        assert_eq!(load.push_staging_bytes, layout.host_staging.bytes()?);
                         // The nested DSO fixture path exceeds Unix socket path limits.
                         let sockets = tempfile::tempdir()?;
                         crate::shared::experts::rtx::push::tests::receive_pushed(device, None, root.path(), sockets.path(),
                             &records, None, 6, 1)?;
                         owners
                     } else { run(device, &snapshot, &cfg, rank, ranks, representation, &expected, Some(&arena))? };
+                    assert_eq!(library.release_sync_h2d_staging()?, load.sync_upload_bytes,
+                        "{representation:?} TP{ranks} rank{rank} record={recorded}");
                     drop(arena);
                     assert_eq!(digest(&owners)?, baseline_bytes, "{representation:?} TP{ranks} rank{rank} record={recorded}");
                     let mut inventory = Inventory::new(CoordinatorDevices::new(&[1])?, "draft",

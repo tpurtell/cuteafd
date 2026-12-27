@@ -299,7 +299,7 @@ pub fn gqa_weight_recipe_with_kind<T, M>(
     source: &GlmDflashConfig,
     rank: usize, ranks: usize,
     tensor: impl Fn(&str, &[usize]) -> Result<T>,
-    matrix: impl Fn(&[(&str, usize)], usize, Option<ShardAxis>, GqaMatrixKind) -> Result<M>,
+    mut matrix: impl FnMut(&[(&str, usize)], usize, Option<ShardAxis>, GqaMatrixKind) -> Result<M>,
 ) -> Result<GqaWeights<T, M>> {
     ensure!(rank < ranks, "invalid DFlash recipe rank {rank}/{ranks}");
     let cfg = source.for_tp(ranks)?;
@@ -352,6 +352,99 @@ pub fn gqa_weight_recipe_with_kind<T, M>(
             ))
         } else { None },
     })
+}
+
+/// BF16 byte width and rows in one pushed W8A16 conversion step. Each source
+/// of a concatenated projection starts its own sequence of whole tiles.
+pub fn fp8_pack_window(cols: usize) -> Result<(usize, usize)> {
+    use cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
+    ensure!(cols > 0 && cols % 128 == 0, "drafter FP8 input width must be a multiple of 128");
+    let row_bytes = cols.checked_mul(2).context("drafter FP8 row extent overflow")?;
+    let window = (STEP_BYTES / row_bytes / 16) * 16;
+    ensure!(window > 0, "drafter FP8 row tile exceeds bounded staging");
+    Ok((row_bytes, window))
+}
+
+/// Loading one rank of an already validated GQA checkpoint. The library shares
+/// one upload bank across ranks. Push pools coexist, mounted ranks load in order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GqaLoad {
+    pub sync_upload_bytes: usize,
+    /// Pinned transforms, excluding the receive ring. A nonzero pool also
+    /// requires one STEP_BYTES device scratch for the W8A16 jobs.
+    pub push_staging_bytes: usize,
+    /// A prefetched column slice is gathered into a temporary Vec per source.
+    pub mount_column_bytes: usize,
+}
+
+impl GqaLoad {
+    pub fn new(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
+        rank: usize, ranks: usize, pushed: bool) -> Result<Self> {
+        Ok(Self::with_windows(snapshot, cfg, representation, rank, ranks, pushed)?.0)
+    }
+
+    /// Combined target/draft receivers need the underlying steps, not a sum of pool limits.
+    pub fn with_windows(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
+        rank: usize, ranks: usize, pushed: bool)
+        -> Result<(Self, cuteafd_loader_placement::shared::dense_read::PushWindows)> {
+        use cuteafd_loader_placement::shared::dense_read::PushWindows;
+        let path = snapshot.join("model.safetensors");
+        let offsets = if pushed && representation == GlmDraftRepresentation::Fp8Only {
+            cuteafd_loader_io::read_safetensors_metadata(&path)?.into_iter()
+                .map(|t| (t.name, t.byte_offset)).collect::<std::collections::HashMap<_, _>>()
+        } else { Default::default() };
+        let mut windows = PushWindows::default();
+        let mut columns = 0;
+        let peak = std::cell::Cell::new(0usize);
+        gqa_weight_recipe_with_kind(cfg, rank, ranks, |_, shape| {
+            if !pushed {
+                let bytes = shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d)).context("draft tensor extent overflow")?;
+                peak.set(peak.get().max(bytes));
+            }
+            Ok(())
+        }, |parts, cols, axis, kind| {
+            let storage = gqa_matrix_storage(representation, kind);
+            let row_parts = if matches!(axis, Some(ShardAxis::Rows)) { ranks } else { 1 };
+            let col_parts = if matches!(axis, Some(ShardAxis::Columns)) { ranks } else { 1 };
+            ensure!(cols % col_parts == 0, "draft column shard cuts an element");
+            for &(name, rows) in parts {
+                ensure!(rows % row_parts == 0, "draft row shard cuts a tensor");
+                let rows = rows / row_parts;
+                if !pushed {
+                    // Mount uploads each rectangle before concatenation. NVFP4's
+                    // scale planes are smaller than its packed weight plane.
+                    let width = match storage {
+                        GqaMatrixStorage::Nvfp4W4a16 => cols / col_parts / 2,
+                        _ => (cols / col_parts).checked_mul(2).context("draft row width overflow")?,
+                    };
+                    let bytes = rows.checked_mul(width).context("draft source extent overflow")?;
+                    peak.set(peak.get().max(bytes));
+                    if col_parts > 1 { columns = columns.max(bytes); }
+                } else if storage == GqaMatrixStorage::Fp8 {
+                    // Push lands plain operands directly. Each pack step reads a
+                    // rectangle with the checkpoint's original (unsharded) stride.
+                    let (width, window) = fp8_pack_window(cols / col_parts)?;
+                    ensure!(rows % 16 == 0, "{name}: drafter FP8 source must hold whole 16-row tiles");
+                    let base = *offsets.get(name).with_context(|| format!("missing drafter matrix {name}"))?;
+                    let stride = width * col_parts;
+                    let first = if row_parts > 1 { rank * rows } else { 0 };
+                    let column = if col_parts > 1 { rank * width } else { 0 };
+                    for row in (0..rows).step_by(window) {
+                        let count = (rows - row).min(window);
+                        let start = base + ((first + row) * stride + column) as u64;
+                        let end = start + ((count - 1) * stride + width) as u64;
+                        windows.add(Some((&path, start..end)), count * width)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((Self {
+            sync_upload_bytes: peak.get().max(windows.largest_step()).min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES),
+            push_staging_bytes: windows.staging_bytes()?,
+            mount_column_bytes: columns,
+        }, windows))
+    }
 }
 
 /// Final immutable destinations, in the same order used by the serving binder.

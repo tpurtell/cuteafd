@@ -30,15 +30,9 @@ pub const VISION_PROJ: &str = "linear_proj.";
 /// Program widths (`core_width`) of the dense matrices: `fq0p5` through `fq6` and `plain8`.
 pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
-/// Vision tower geometry shared verbatim with Ling-3.2-flash (`qwen3_moe_vit` + `linear_proj`).
-pub const VISION_MAX_MERGED_ROWS: usize = 4096;
-const VISION_HIDDEN: usize = 1152;
-const VISION_INTERMEDIATE: usize = 4304;
-const VISION_MERGE_WIDTH: usize = 4 * VISION_HIDDEN;
-const VISION_PROJECTOR_HIDDEN: usize = 4096;
-const VISION_OUTPUT_WIDTH: usize = 4096;
-const VISION_CHUNK: usize = 4096;
-const VISION_BLAS_BYTES: usize = 4 * 1024 * 1024;
+pub use cuteafd_loader_placement::media::ling::{
+    MAX_MERGED_ROWS as VISION_MAX_MERGED_ROWS, expected_tensors as vision_tensor_shapes,
+};
 
 /// One tensor of a decoder layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -297,49 +291,11 @@ pub fn is_decoded_vision_matrix(name: &str) -> bool {
             })
 }
 
-/// All 333 vision + projector tensor names and shapes of `inclusionAI/Ling-3.3-flash`
-/// (identical to Ling-3.2-flash `qwen3_moe_vit` + `linear_proj`).
-pub fn vision_tensor_shapes() -> Vec<(String, Vec<usize>)> {
-    let mut out = vec![
-        ("model.visual.patch_embed.proj.weight".into(), vec![VISION_HIDDEN, 3, 2, 16, 16]),
-        ("model.visual.patch_embed.proj.bias".into(), vec![VISION_HIDDEN]),
-        ("model.visual.pos_embed.weight".into(), vec![2304, VISION_HIDDEN]),
-    ];
-    for layer in 0..27 {
-        for (tail, shape) in [
-            ("attn.qkv.weight", vec![3 * VISION_HIDDEN, VISION_HIDDEN]),
-            ("attn.qkv.bias", vec![3 * VISION_HIDDEN]),
-            ("attn.proj.weight", vec![VISION_HIDDEN, VISION_HIDDEN]),
-            ("attn.proj.bias", vec![VISION_HIDDEN]),
-            ("mlp.linear_fc1.weight", vec![VISION_INTERMEDIATE, VISION_HIDDEN]),
-            ("mlp.linear_fc1.bias", vec![VISION_INTERMEDIATE]),
-            ("mlp.linear_fc2.weight", vec![VISION_HIDDEN, VISION_INTERMEDIATE]),
-            ("mlp.linear_fc2.bias", vec![VISION_HIDDEN]),
-            ("norm1.weight", vec![VISION_HIDDEN]),
-            ("norm2.weight", vec![VISION_HIDDEN]),
-            ("norm1.bias", vec![VISION_HIDDEN]),
-            ("norm2.bias", vec![VISION_HIDDEN]),
-        ] {
-            out.push((format!("model.visual.blocks.{layer}.{tail}"), shape));
-        }
-    }
-    out.extend([
-        ("model.visual.merger.norm.weight".into(), vec![VISION_HIDDEN]),
-        ("model.visual.merger.norm.bias".into(), vec![VISION_HIDDEN]),
-        ("linear_proj.0.weight".into(), vec![VISION_PROJECTOR_HIDDEN, VISION_MERGE_WIDTH]),
-        ("linear_proj.0.bias".into(), vec![VISION_PROJECTOR_HIDDEN]),
-        ("linear_proj.2.weight".into(), vec![VISION_OUTPUT_WIDTH, VISION_PROJECTOR_HIDDEN]),
-        ("linear_proj.2.bias".into(), vec![VISION_OUTPUT_WIDTH]),
-    ]);
-    out
-}
-
 /// Packed vision weight arena (903,927,880 B) and scratch arena matching Ling's native `qwen3_moe_vit` layout.
 pub fn vision_arena_and_scratch(max_output_rows: usize) -> Result<(WeightArenaLayout, WeightArenaLayout)> {
-    ensure!(
-        (1..=VISION_MAX_MERGED_ROWS).contains(&max_output_rows),
-        "Ling-3.3 vision merged rows outside 1..={VISION_MAX_MERGED_ROWS}"
-    );
+    let scratch = cuteafd_loader_placement::media::ling::tower_scratch(
+        max_output_rows, "ling33.vision.scratch", "Ling-3.3 vision merged",
+    )?;
     let mut regions = Vec::with_capacity(334);
     for (name, shape) in vision_tensor_shapes() {
         let elems = shape
@@ -352,37 +308,6 @@ pub fn vision_arena_and_scratch(max_output_rows: usize) -> Result<(WeightArenaLa
     }
     regions.push(("rotary.inv_freq".into(), 18 * 4));
     let weights = WeightArenaLayout::new("ling33.vision.weights", regions)?;
-    let n = max_output_rows * 4;
-    let scratch_regions = [
-        ("x", n * VISION_HIDDEN * 4),
-        ("xt", n * VISION_HIDDEN * 4),
-        ("norm", n * VISION_HIDDEN * 2),
-        ("patches", n * 1536 * 2),
-        ("q", n * VISION_HIDDEN * 2),
-        ("k", n * VISION_HIDDEN * 2),
-        ("v", n * VISION_HIDDEN * 2),
-        ("attn", n * VISION_HIDDEN * 2),
-        ("output", max_output_rows * VISION_OUTPUT_WIDTH * 2),
-        ("qkv", VISION_CHUNK * VISION_HIDDEN * 3 * 4),
-        ("proj", VISION_CHUNK * VISION_HIDDEN * 4),
-        ("gu", VISION_CHUNK * VISION_INTERMEDIATE * 4),
-        ("mlp", VISION_CHUNK * VISION_INTERMEDIATE * 2),
-        ("fc1", VISION_CHUNK * VISION_PROJECTOR_HIDDEN * 4),
-        ("gelu", VISION_CHUNK * VISION_PROJECTOR_HIDDEN * 2),
-        ("fc2", VISION_CHUNK * VISION_OUTPUT_WIDTH * 4),
-        ("rgb", n * 16 * 16 * 3),
-        ("lut", 3 * 256 * 4),
-        ("hw_row", n * 2 * 4),
-        ("pos_indices", n * 4 * 4),
-        ("pos_weights", n * 4 * 4),
-        ("lse", VISION_MAX_MERGED_ROWS * 4 * 16 * 4),
-        ("cu_seqlens", 2 * 4),
-        ("blas", VISION_BLAS_BYTES),
-    ];
-    let scratch = WeightArenaLayout::new(
-        "ling33.vision.scratch",
-        scratch_regions.into_iter().map(|(name, bytes)| (name.into(), bytes)),
-    )?;
     Ok((weights, scratch))
 }
 

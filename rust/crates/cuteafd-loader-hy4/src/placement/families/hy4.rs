@@ -38,7 +38,6 @@ const WHOLE: LayerMode = LayerMode::Whole {
 /// Supported coordinator attention placements for Hy4:
 /// - `context` (default on 2 GPUs): context-split DSA across all 78 layers
 ///   (page-parity KV + IndexCache across GPUs, zero KV replication).
-/// - `layers`: contiguous whole-layer halves (39/39, one boundary hop, zero KV replication).
 /// - `heads`: explicit opt-in head-split across both GPUs (replicates KV + IndexCache).
 pub use cuteafd_loader_placement::placement::executor_modes::HY4;
 

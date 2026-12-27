@@ -18,7 +18,7 @@ use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::formats::fitq2::{
     rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging,
 };
-use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
+use cuteafd_loader_placement::placement::{fitq2_admission::{self, rising}, inventory::ProgramSet};
 use cuteafd_loader_placement::plan::{
     checkpoint::CheckpointView,
     fitq_decode::{self, Decision, RoutedPrograms},
@@ -373,10 +373,7 @@ impl Launch {
                 Bank::Fitq(bank) => {
                     let staged = bank.card_layers(&self.view, gpu, &order)?;
                     let lanes = resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes;
-                    let arenas = (1..=staged.len())
-                        .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
-                        .collect::<Result<Vec<_>>>()?;
-                    (arenas, lanes)
+                    (fitq2_admission::card_arenas(gpu, &staged)?, lanes)
                 }
                 Bank::Fp8(bank) => {
                     let regions = order.iter().map(|&layer| bank.regions(layer, cards, gpu)).collect::<Result<Vec<_>>>()?;
@@ -458,12 +455,7 @@ impl Launch {
                 }
                 let spark_layers = &order[held..];
                 let spark_classes = routed::classes_for_layers(&self.catalog.cfg, spark_layers);
-                let working = SparkWorkingSet {
-                    rtx_layers: sorted(&order[..held]),
-                    spark_layers: sorted(spark_layers),
-                    spark_ranks: sparks,
-                    prefill_lanes: 1,
-                };
+                let working = fitq2_admission::working_set(&order, held, sparks);
                 ranks
                     .iter()
                     .enumerate()
@@ -561,9 +553,8 @@ impl Launch {
     pub fn expert_bits(&self) -> Result<f64> {
         let Some(bank) = self.bank.fitq() else { return Ok(8.0) };
         let staged = bank.card_layers(&self.view, 0, &self.order())?;
-        let tiles = resident_accounting(&[], &[], &rising(&staged))?.routed_matrix_bytes.tiles * bank.cards as u64;
-        let (cfg, layers) = (&self.catalog.cfg, staged.len());
-        Ok((tiles * 8) as f64 / (layers * cfg.experts * 3 * cfg.hidden * cfg.moe_intermediate) as f64)
+        let cfg = &self.catalog.cfg;
+        fitq2_admission::expert_bits(&staged, bank.cards, cfg.experts, cfg.hidden, cfg.moe_intermediate)
     }
 
     /// Exact resident weight accounting (`other_bytes == 0`) for card 0 plus its routed experts
@@ -577,16 +568,8 @@ impl Launch {
             bank.card_layers(&self.view, 0, &order[..held])?
         };
         let card = &self.dense.cards[0];
-        let mut accounting = resident_accounting(&[], &card.staging, &rising(&staged))?;
-        let plain = (card.arena.payload_bytes() as u64)
-            .checked_sub(accounting.dense_matrix_bytes.total()?)
-            .context("Ling-3.3-flash dense arena is smaller than its encoded matrices")?;
-        let padding = card.arena.padding_bytes() as u64;
-        accounting.total_resident_bytes += plain + padding - accounting.dense_arena_alignment_bytes;
-        accounting.exact_bytes = plain;
-        accounting.dense_arena_alignment_bytes = padding;
-        accounting.validate()?;
-        Ok(accounting)
+        fitq2_admission::card_accounting(&card.arena, &card.staging, &staged,
+            "Ling-3.3-flash dense arena is smaller than its encoded matrices")
     }
 }
 
@@ -603,16 +586,4 @@ fn fp8_card_load(bank: &Fp8Bank, layers: &[usize], gpu: usize) -> Result<u64> {
         most = most.max(bank.load(layer, bank.cards, gpu)?.total());
     }
     Ok(most * bank.cards as u64)
-}
-
-fn sorted(layers: &[usize]) -> Vec<usize> {
-    let mut layers = layers.to_vec();
-    layers.sort_unstable();
-    layers
-}
-
-fn rising(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
-    let mut staged = staged.iter().collect::<Vec<_>>();
-    staged.sort_by_key(|(layer, _)| *layer);
-    staged.into_iter().map(|(_, plan)| plan).collect()
 }

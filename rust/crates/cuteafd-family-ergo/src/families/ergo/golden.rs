@@ -9,7 +9,7 @@ use super::{
 };
 use crate::shared::{
     golden_scores::{
-        ReferenceRows, RowMetrics, digest_f32, load_published_reference, read_u32_bin,
+        ReferenceRows, RowMetrics, digest_f32, read_u32_bin,
         score_window_direct_tail, scored_nll,
     },
     prefix::{HostBudget, PrefixArgs, Toggle},
@@ -253,6 +253,7 @@ impl BmsGolden {
 enum ReferenceSource {
     Published {
         reference: cuteafd_bench::reference::Reference,
+        dataset: serde_json::Value,
         windows: Vec<Window>,
     },
     Raw {
@@ -298,20 +299,19 @@ fn select_windows(
         None => fidelity_dataset::quick_windows(ref_set)?,
     };
     ensure!(!wins.is_empty(), "Ergo fidelity run selected zero windows");
+    let ids: BTreeSet<_> = wins.iter().map(|w| &w.id).collect();
+    ensure!(ids.len() == wins.len(), "duplicate Ergo fidelity window");
     Ok(wins)
 }
 
 fn open_reference(golden_dir: &Path, window: Option<&str>, vocab: usize) -> Result<ReferenceSource> {
     if golden_dir.join("manifest.json").is_file() {
-        let reference = load_published_reference(
-            golden_dir,
-            vocab,
-            fidelity_dataset::ERGO_CONFIG,
-            fidelity_dataset::ERGO_MANIFEST_SHA256,
-            "Ergo",
+        let (reference, dataset) = fidelity_dataset::load_pinned_config(
+            golden_dir, fidelity_dataset::ERGO_REVISION, fidelity_dataset::ERGO_CONFIG,
         )?;
+        ensure!(reference.vocab == vocab, "Ergo fidelity vocab {} != {vocab}", reference.vocab);
         let windows = select_windows(&reference, window)?;
-        Ok(ReferenceSource::Published { reference, windows })
+        Ok(ReferenceSource::Published { reference, dataset, windows })
     } else {
         let window_dir = match window {
             Some(w) => golden_dir.join(w),
@@ -478,6 +478,18 @@ fn golden_prefix_setup(resume: bool) -> (usize, PrefixArgs) {
     (max_sequences, prefix)
 }
 
+// Only the complete scored panel is eligible for paired full-tier prefill comparisons.
+fn published_tier<'a>(
+    reference: &cuteafd_bench::reference::Reference,
+    windows: &'a [Window],
+    scored: impl Iterator<Item = (&'a str, usize)>,
+) -> Result<&'static str> {
+    let expected = windows.iter().flat_map(|w| w.positions.iter().map(|p| (w.id.as_str(), p.pos)));
+    ensure!(scored.eq(expected), "Ergo scores differ from the selected reference rows");
+    // select_windows resolves every ID against this publication and rejects duplicates.
+    Ok(if windows.len() == reference.windows.len() { "full" } else { "quick" })
+}
+
 fn run_published<'r, 'a>(
     args: &GoldenArgs,
     cfg: &ErgoConfig,
@@ -487,6 +499,7 @@ fn run_published<'r, 'a>(
     view: &CheckpointView,
     checkpoint: &Checkpoint,
     reference: &cuteafd_bench::reference::Reference,
+    dataset: &serde_json::Value,
     windows: &[Window],
     kv: ErgoKvFormats,
 ) -> Result<()> {
@@ -571,6 +584,9 @@ fn run_published<'r, 'a>(
         cache.release(&family, &placement.pages)?;
         result?;
 
+        // Direct-tail scoring zips slices with reference positions in order.
+        ensure!(scored_slices.iter().map(|(pos, _)| *pos).eq(win.positions.iter().map(|p| p.pos)),
+            "Ergo logits differ from reference positions for {}", win.id);
         let mut scored_flat = Vec::with_capacity(scored_slices.len() * vocab);
         for (_, slice) in &scored_slices {
             scored_flat.extend_from_slice(slice);
@@ -637,7 +653,7 @@ fn run_published<'r, 'a>(
         family: Some("ergo".into()),
         set_sha256: reference.set_sha256.clone(),
         reference_sha256: fidelity_dataset::ERGO_MANIFEST_SHA256.into(),
-        tier: "quick".into(),
+        tier: published_tier(reference, windows, agg.records.iter().map(|r| (r.window.as_str(), r.position)))?.into(),
         path_shape: if args.decode {
             "decode-shaped"
         } else {
@@ -646,12 +662,7 @@ fn run_published<'r, 'a>(
         .into(),
         kl_kind: "reference-top1024-plus-tail".into(),
         verify_rows: args.decode.then_some(meta.shape.decode_rows),
-        dataset: Some(serde_json::json!({
-            "repository": fidelity_dataset::REPOSITORY,
-            "revision": fidelity_dataset::ERGO_REVISION,
-            "config": fidelity_dataset::ERGO_CONFIG,
-            "qualification": "independent-windows",
-        })),
+        dataset: Some(dataset.clone()),
         reference_selection: None,
         standard_balance: None,
         engine: "ergo-native".into(),
@@ -1233,7 +1244,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                 return run_resume_check(&args, cfg, adapter, library, &tokens);
             }
             match &source {
-                ReferenceSource::Published { reference, windows } => run_published(
+                ReferenceSource::Published { reference, dataset, windows } => run_published(
                     &args,
                     cfg,
                     adapter,
@@ -1242,6 +1253,7 @@ fn run_blocking(args: GoldenArgs) -> Result<()> {
                     &view,
                     input.checkpoint(),
                     reference,
+                    dataset,
                     windows,
                     kv,
                 ),
@@ -1325,6 +1337,31 @@ mod tests {
             ])?.args;
             run_blocking(args)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the published Ergo independent-window reference"]
+    fn installed_mul1_published_tier() -> Result<()> {
+        let dir = PathBuf::from(std::env::var("CUTEAFD_ERGO_REFERENCE_CONFIG")?);
+        let ReferenceSource::Published { reference, dataset, windows } =
+            open_reference(&dir, Some("all-quick"), 262_144)? else {
+                anyhow::bail!("published reference required")
+            };
+        assert_eq!(dataset["qualification"], "reference");
+        assert_eq!(dataset["root_checkpoint"]["id"], fidelity_dataset::ERGO_ROOT);
+        assert_eq!(dataset["text_checkpoint"], reference.checkpoint);
+        fn rows(w: &Window) -> impl Iterator<Item = (&str, usize)> {
+            w.positions.iter().map(|p| (w.id.as_str(), p.pos))
+        }
+        assert_eq!(published_tier(&reference, &windows, windows.iter().flat_map(rows))?, "quick");
+        let ids: Vec<_> = reference.windows.iter().rev().map(|w| w.id.as_str()).collect();
+        assert!(select_windows(&reference, Some(&format!("{0},{0}", ids[0]))).is_err());
+        let all = select_windows(&reference, Some(&ids.join(",")))?;
+        let keys = all.iter().flat_map(rows).collect::<Vec<_>>();
+        assert_eq!(keys.len(), 32_768);
+        assert_eq!(published_tier(&reference, &all, keys.iter().copied())?, "full");
+        assert!(published_tier(&reference, &all, keys.iter().copied().skip(1)).is_err());
         Ok(())
     }
 

@@ -364,7 +364,7 @@ fn host_embedding_qualification_physical() -> Result<()> {
     let _ = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())).try_init();
     let opened = super::open(&args.engine)?;
-    let result = opened.with_moe_engine_media_for(&args.engine, || Ok(Default::default()), None,
+    let result = opened.with_moe_engine_media_for(&args.engine, |_| Ok(Default::default()), None,
         MoeStartupMode::EmbeddingQualification, |engine| {
             ensure!(engine.use_graphs == plan.shape.graphs && !engine.bucketed, "qualification graph route changed");
             engine.drain_state()?;

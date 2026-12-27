@@ -1,6 +1,90 @@
 //! Physical serving owners shared by family recipes. Quotas and selector
 //! placement are resolved inputs; this module never chooses admission policy.
 use super::*;
+use crate::serving_capacity::WeightArenaLayout;
+use cuteafd_core::memory_layout::HostLayout;
+
+/// Fixed-size serving owners omit empty allocations from the contract.
+pub fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category, group: &str,
+    maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
+        ByteCurve::fixed(bytes, maximum), false, maximum))
+}
+
+pub fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
+    buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
+}
+
+/// Preserve family-defined upload splits and owner IDs.
+pub fn pinned(tables: Vec<(String, &str, std::ops::Range<usize>)>, group: &'static str, maximum: u64) -> Vec<Component> {
+    tables
+        .into_iter()
+        .filter_map(|(id, _, part)| {
+            buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)
+        })
+        .collect()
+}
+
+pub fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
+}
+
+pub fn physical_allowance(location: Location, bytes: u64, source: String, assumed: bool, maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT, source, assumed }) })
+}
+
+/// Replace each unconditional component’s activation with the selected placement condition.
+pub fn when(components: impl IntoIterator<Item = Component>, activation: &Activation) -> impl Iterator<Item = Component> {
+    let activation = activation.clone();
+    components.into_iter().map(move |component| Component { activation: activation.clone(), ..component })
+}
+
+pub fn spark_location(rank: usize) -> Location {
+    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+}
+
+/// Charge host and pinned owners together, replacing the prefix cache with its selected quota.
+pub fn host_ledger(solved: &ResolvedPlan, quota: u64, family: &str) -> Result<HostLayout, Refusal> {
+    use cuteafd_core::memory_layout::{Basis, Item, ItemLifetime};
+    let budget = solved.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
+        .ok_or_else(|| Refusal::InvalidFact(format!("{family} memory: no host budget")))?;
+    let available = budget.available()?;
+    let peak = solved.phases.iter().filter(|phase| phase.budget == budget.id)
+        .map(|phase| phase.owned + phase.opaque).max().unwrap_or(0);
+    let mut items = solved.items(Location::HOST)?;
+    items.extend(solved.items(Location::PINNED)?);
+    items.retain(|item| item.group != "host prefix cache");
+    let ready = items.iter().map(|item| item.bytes).sum::<u64>() + quota;
+    if peak > ready {
+        items.push(Item::new(Category::Staging, "load phase above retained host owners", "", peak - ready, Basis::Exact)
+            .with_lifetime(ItemLifetime::ReadyResident));
+    }
+    Ok(HostLayout { total_bytes: budget.physical_bytes, available_bytes: available, reserve_bytes: budget.headroom,
+        host_budget_bytes: quota, resident_bytes: peak.saturating_sub(quota), deferred_bytes: 0,
+        headroom_bytes: available.saturating_sub(peak), shortfall_bytes: peak.saturating_sub(available), items })
+}
+
+/// One end of an abortable peer exchange. Keep the aggregate receive
+/// owner used by startup reconciliation, but round the actual slot requests.
+/// Small slots and the word owners join the device's shared block pool.
+pub fn abortable_peer_components(prefix: &str, group: &str, location: Location, lifetime: Lifetime,
+    sizes: &[usize], diagnostics: bool, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let mut receives = crate::serving_capacity::peer_storage::peer_exchange_requests(sizes, diagnostics)
+        .map_err(|error| Refusal::InvalidFact(format!("{prefix}: {error}")))?;
+    let words = receives.split_off(sizes.len());
+    let total = receives.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+        .ok_or(Refusal::Overflow("peer receive slots"))?;
+    let mut components = Vec::new();
+    for (name, bytes) in std::iter::once(("recv", total))
+        .chain(["control", "progress"].into_iter().zip(words)).chain([("abort", 256)]) {
+        let owner = Allocation::buffer(format!("{prefix}.{name}"), location, bytes, lifetime, Category::Transport, group);
+        components.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum));
+    }
+    components.extend(request_list_tail(&format!("{prefix}.recv"), location, lifetime, receives, maximum)?);
+    Ok(components)
+}
 
 fn startup_graph_source(id: &str) -> String { format!("startup graphs: {id}") }
 
@@ -223,7 +307,7 @@ pub fn is_blas_occupancy(allocation: &Allocation) -> bool {
 /// borrowers are resident from the phase the allowance names: the conversion
 /// changes nothing in any phase budget, it only lets a Ready-time occupancy
 /// check see the bytes. The converted allocations persist under policy reserve
-/// overrides via [`is_blas_occupancy`]. V4.1 does this (#1635); the reserved
+/// overrides. V4.1 does this (#1635); the reserved
 /// form stays the default for families that create their pools later.
 pub fn blas_occupancy(components: Vec<Component>) -> Vec<Component> {
     components.into_iter().enumerate().map(|(index, mut component)| {
@@ -237,7 +321,7 @@ pub fn blas_occupancy(components: Vec<Component>) -> Vec<Component> {
         let allocation = Allocation::buffer(format!("blas.occupancy.{index}"), allowance.location,
             allowance.bytes, allowance.lifetime, Category::Runtime, allowance.source.clone());
         component.kind = ComponentKind::Allocation {
-            template: allocation, shape: Vec::new(), offset: None, deferred: false,
+            template: allocation, shape: Vec::new(), offset: None, deferred: false, replaceable: false,
         };
         component
     }).collect()
@@ -378,6 +462,24 @@ impl ServingOwners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_slots_round_separately_without_rounding_the_receive_owner_again() {
+        let gpu = Location::coordinator(0);
+        let slot = 2752 * 4096 * 4;
+        for slots in [12, 18] {
+            let mut components = abortable_peer_components("peer", "exchange", gpu, Lifetime::TARGET,
+                &vec![slot; slots], false, 1).unwrap();
+            fixed_request_tails(&mut components, 1, &[]).unwrap();
+            let tails = components.iter().filter_map(|component| match &component.kind {
+                ComponentKind::AllocationGranularity(owner) => Some(owner),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(tails.len(), 1);
+            assert_eq!(tails[0].requests(), vec![43 << 20; slots]);
+            assert_eq!(tails[0].bytes().unwrap(), (slots as u64) << 20);
+        }
+    }
 
     #[test]
     fn blas_borrowers_union_by_thread_device_and_backend_lifetime() {

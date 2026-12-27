@@ -653,6 +653,28 @@ mod default_tests {
         }
     }
 
+    #[test]
+    fn planned_context_and_pending_code_survive_gpu_reserve() {
+        use cuteafd_loader_placement::placement::planner::Location;
+        cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(200 << 20), unsampled_cards: true,
+            ..Default::default() }.scoped(|| {
+            let mut input = plan_inputs(&context_cfg());
+            input.attention = Some(AttentionPlacement::Heads);
+            let context_bytes = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
+            for (_, baseline) in &mut input.gpus {
+                *baseline = Baseline::Planned { context_bytes, loaded_bytes: 0 };
+            }
+            input.pending_code = vec![32 << 20; input.gpus.len()];
+            let admitted = prepare(&input).unwrap().admit(production_request(&input)).unwrap();
+            for (rank, code) in input.pending_code.iter().enumerate() {
+                let items = admitted.solved.items(Location::coordinator(rank as u8)).unwrap();
+                let bytes = |group| items.iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
+                assert_eq!(bytes("context+modules"), context_bytes);
+                assert_eq!(bytes("loaded code"), *code);
+            }
+        });
+    }
+
     /// The pre-weight base and the code still to load are named Runtime owners
     /// on every coordinator GPU, lead and peer alike: the planned allowance
     /// offline, the measured sample's occupancy in serve (#1614).

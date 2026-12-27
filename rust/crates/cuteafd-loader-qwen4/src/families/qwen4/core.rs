@@ -10,7 +10,7 @@ use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::C
 use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
-/// Trellis widths a compact Qwen4 MoE core view may store.
+/// Trellis widths of compact MC views. Native FITQ targets use `fitq2::FITQ2_DENSE_WIDTHS`.
 pub const COMPACT_CORE_WIDTHS: &[usize] = &[6, 8];
 
 const PREFIX: &str = "model.language_model.layers.";
@@ -117,7 +117,7 @@ pub fn expected(cfg: &Qwen4Config) -> BTreeMap<String, Vec<usize>> {
     }).collect()
 }
 
-/// The trellis core of a compact view (`k8-compact`, `k6-compact`): every keep-list
+/// The trellis core of a compact MC view (`k8-compact`, `k6-compact`): every keep-list
 /// projection stored as one EXL3 module at the view's width, all in the checkpoint's
 /// declared codebook (`codebook`; FITQ cores carry the width-bound FITQ codes). Whole
 /// projections only: every Qwen4 MoE layout places attention, GDN and the shared expert by

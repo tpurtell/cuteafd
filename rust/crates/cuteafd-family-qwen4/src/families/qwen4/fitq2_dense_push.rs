@@ -5,7 +5,8 @@ use crate::shared::memory::push_fitq2_dense::{
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_qwen4::{
-    families::qwen4::core, placement::families::qwen4::moe_plan::MountMode,
+    families::qwen4::{core, fitq2::FITQ2_DENSE_WIDTHS},
+    placement::families::qwen4::moe_plan::MountMode,
 };
 
 use super::super::fitq2_startup::OpenedFitq2;
@@ -167,7 +168,7 @@ impl<'v> DenseAdmission<'v> {
     fn contract_for(expected: &BTreeMap<String, Vec<usize>>) -> DenseContract<'_> {
         DenseContract {
             expected,
-            widths: core::COMPACT_CORE_WIDTHS,
+            widths: FITQ2_DENSE_WIDTHS,
             selection: None,
             split: &|_| Some(CoreSplit::Whole),
             headers: None,
@@ -445,6 +446,47 @@ impl Binding<'_> {
         )?;
         Ok(DeliveredCore { core, routed })
     }
+}
+
+#[test]
+fn half_step_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+    };
+    use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{
+        Qwen4Fitq2FixtureSpec, write_qwen4_fitq2_snapshot,
+    };
+
+    for (code, marker) in [
+        ("fq4p5", FITQ_Q3K4P5),
+        ("fq5", FITQ_Q3K5),
+        ("fq5p5", FITQ_Q3K5P5),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5);
+        spec.core_code = code;
+        write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        crate::shared::placement::fitq2_fixture::mark_namespace(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topology = Qwen4Fitq2Topology::new(
+            2, 2, 0, catalog.geometry.layers, 2048, 1, 64, MountMode::PushGroup,
+        )?;
+        // Admission prices each rank through the push recipe against its mounted layout.
+        let plan = DenseAdmission::plan(&view, &catalog, &topology, None)?;
+        for (rank, projections) in plan.binding.dense.iter().enumerate() {
+            assert!(!projections.is_empty());
+            assert!(projections.iter().all(|p| p.marker as usize == marker
+                && p.tile_transform == DenseTileTransform::Planar));
+            let demand = plan.host[rank];
+            assert!(demand.tail > 0 && demand.staging.table_bytes >= demand.tail);
+            // Planar payloads land directly. Only expanded signs need a staging buffer.
+            let max_sign = projections.iter().flat_map(|p| p.local_shape).max().unwrap();
+            assert_eq!(demand.staging.staging_bytes, max_sign * 2);
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -3083,6 +3083,18 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
     Ok(())
 }
 
+#[test]
+fn mock_exchange_rejects_intake_overflow_before_staging() -> Result<()> {
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    for (rows, reply_bytes) in [(usize::MAX, 1), (1, usize::MAX)] {
+        let error = test_support::MockExchange::new(&library, 0, 2, rows, reply_bytes, 1, 64, false, None)
+            .err().context("accepted an overflowing intake range")?;
+        assert!(error.to_string().contains("mock Spark intake byte extent overflow"));
+    }
+    Ok(())
+}
+
 /// Shared [`PrefillRequestPlanes`] + [`WaveSend`] helper:
 /// - Constructs per-slot `RequestPlane`s from `DeviceArena`s (`from_arenas`) and rejects
 ///   missing fields, overlapping slots, cross-device slots, and host-page overhang.

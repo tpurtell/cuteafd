@@ -3906,9 +3906,10 @@ def build_worklist(args, props):
         if name == "lfm3":
             if (props.major, props.minor) != (12, 0):
                 raise ValueError("LFM3 requires the SM120 RTX coordinator")
-            from lfm3_programs import programs as lfm3_programs
-            manifest["families"][name] = {"decode_rows": args.decode_rows, "prefill_rows": args.prefill_rows}
-            work += [(name, *item) for item in lfm3_programs(args.decode_rows, args.prefill_rows)]
+            import lfm3_programs
+            capacities = lfm3_programs.manifest_capacities(args.decode_rows, args.prefill_rows)
+            manifest["families"][name] = capacities
+            work += [(name, *item) for item in lfm3_programs.programs(**capacities)]
             continue
         if name == "ernie55f":
             continue  # append target standalone ops after existing families
@@ -4948,7 +4949,7 @@ def parse_args(argv=None):
     parser.add_argument("--fitq-a8-decode-families",
                         help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf,glm54)")
     parser.add_argument("--fitq-dense-codes",
-                        help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f, glmf, glm54 and ling33 get: "
+                        help="comma-separated FITQ codes besides fq6 and plain8 for hy4f, glmf, glm54 and ling33 (qwen4moe takes fq4p5, fq5 and fq5p5): "
                              "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "

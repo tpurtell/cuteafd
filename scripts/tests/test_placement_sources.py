@@ -374,7 +374,9 @@ def test_placement_worker_admission_refuses_all_compile_entrypoints_before_stagi
         assert not dest.exists() and not stage.exists()
 
 
-@pytest.mark.parametrize('mode,expected_workers', [('all', 2), ('v4', 3), ('target', 2)])
+@pytest.mark.parametrize('mode,expected_workers', [
+    ('all-programs', 8), ('all-heavy', 2), ('v4', 3), ('target', 2),
+])
 def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, mode, expected_workers):
     from types import SimpleNamespace
 
@@ -382,6 +384,7 @@ def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, 
     monkeypatch.setattr(publisher, 'placement_memory_available', lambda: 95 * 1024**3)
     monkeypatch.setenv('CUTEAFD_EXPORT_HOST_WORKERS', '16')
     monkeypatch.delenv('CUTEAFD_EXPORT_JOBS', raising=False)
+    monkeypatch.delenv('CUTEAFD_PLACEMENT_PROGRAM_WORKERS', raising=False)
     monkeypatch.setattr(publisher, 'source_hashes', lambda kind: {})
     monkeypatch.setattr(publisher, 'require_job_specs', lambda: None)
     monkeypatch.setattr(publisher, 'pmul_inputs', lambda: {})
@@ -389,13 +392,16 @@ def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, 
                         tmp_path / 'lock', {'revision': 'pinned', 'source_tree_sha256': 'pinned-tree'}))
     monkeypatch.setattr(publisher.compare, 'load_file', lambda name, path:
                         publisher if name == 'v4_publication_records' else SimpleNamespace(check_path=lambda p: None))
-    if mode == 'all':
-        monkeypatch.setattr(publisher, 'export_jobs', lambda: [('programs', 'exporter', ['--geometry', 'test'])])
+    if mode.startswith('all-'):
+        jobs = ([('programs', 'exporter', ['--geometry', 'test'])] if mode == 'all-programs'
+                else [('exl3/test', 'package_exl3_aot.py', [])])
+        monkeypatch.setattr(publisher, 'export_jobs', lambda: jobs)
         monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '')
         G = 1024**3
         receipt = publisher.placement_host_plan(128*G, 128*G, 2, 16)
         monkeypatch.setenv('PEERSWARM_PLACEMENT_ADMISSION', json.dumps(receipt))
         monkeypatch.setattr(publisher, 'placement_container_limits', lambda: 68*G)
+        monkeypatch.setattr(publisher, 'placement_cpu_limit', lambda: 16)
         publisher.sys.path.insert(0, str(ROOT / 'python/tools/lib'))
         import allocatable_memory
         monkeypatch.setattr(allocatable_memory, 'host_allocatable_memory', lambda: 64*G)
@@ -413,7 +419,7 @@ def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, 
     monkeypatch.setattr(publisher.compare, 'ThreadPoolExecutor', pool_probe)
     dest, stage = tmp_path / 'output', tmp_path / 'staging'
     with pytest.raises(PoolObserved):
-        if mode == 'all':
+        if mode.startswith('all-'):
             publisher.publish(dest, stage, 30, 8)
         elif mode == 'v4':
             publisher.compare.v4_placement_inputs(dest, stage, 30, 8)

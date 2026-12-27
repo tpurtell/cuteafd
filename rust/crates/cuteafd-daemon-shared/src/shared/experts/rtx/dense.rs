@@ -51,14 +51,10 @@ impl HostStaging {
     /// simultaneous fanout, not the footprint of a transitively overlapping chain.
     /// Cross-file transforms still charge their entire footprint separately.
     pub fn for_steps<'s>(steps: impl IntoIterator<Item = &'s [Rect]>, table_bytes: usize) -> Result<Self> {
-        use std::collections::BTreeMap;
-        let mut extents = BTreeMap::<std::path::PathBuf, Vec<(u64, u64, usize)>>::new();
-        let (mut total, mut fallback, mut largest) = (0usize, 0usize, 0usize);
+        let mut windows = cuteafd_loader_placement::shared::dense_read::PushWindows::default();
         for rects in steps {
             let bytes = rects.iter().try_fold(0usize, |sum, rect| sum.checked_add(rect.bytes())
                 .context("dense step size overflow"))?;
-            total = total.checked_add(bytes).context("dense staging footprint overflow")?;
-            largest = largest.max(bytes);
             let mut same_file = !rects.is_empty();
             let mut start = u64::MAX;
             let mut end = 0;
@@ -72,43 +68,10 @@ impl HostStaging {
                 end = end.max(rect.base.checked_add(((rect.rows.end - 1) * rect.row_bytes + rect.cols.end) as u64)
                     .context("dense source end overflow")?);
             }
-            if same_file {
-                // A strided or multi-rectangle transform stays open throughout
-                // its source envelope; holes can only make this bound larger.
-                extents.entry(rects[0].path.clone()).or_default().push((start, end, bytes));
-            } else {
-                fallback = fallback.checked_add(bytes).context("dense fallback staging overflow")?;
-            }
+            windows.add(same_file.then(|| (rects[0].path.as_path(), start..end)), bytes)?;
         }
-        let (mut fanout, mut frontiers) = (0usize, 0usize);
-        for entries in extents.values() {
-            // End events precede starts: touching half-open windows do not overlap.
-            let mut events = Vec::with_capacity(entries.len() * 2);
-            for &(first, last, bytes) in entries {
-                events.push((first, true, bytes));
-                events.push((last, false, bytes));
-            }
-            events.sort_unstable();
-            let (mut active, mut bytes, mut peak) = (0usize, 0usize, 0usize);
-            for (_, start, size) in events {
-                if start {
-                    active += 1;
-                    bytes = bytes.checked_add(size).context("dense overlap staging overflow")?;
-                    fanout = fanout.max(active);
-                    peak = peak.max(bytes);
-                } else { active -= 1; bytes -= size; }
-            }
-            frontiers = frontiers.checked_add(peak).context("dense frontier staging overflow")?;
-        }
-        // A delayed ring slot can strand windows on either side of its source
-        // interval for each overlapping recipe. Completed buffers stay in the
-        // pool only while the same bound has room; allocation evicts them first.
-        let window = cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES.checked_add(largest.checked_mul(2)
-            .context("dense boundary staging overflow")?).and_then(|bytes|
-                bytes.checked_mul(cuteafd_ffi::push_ring::DEFAULT_SLOTS)).and_then(|bytes|
-                bytes.checked_mul(fanout)).context("dense ring staging overflow")?;
-        let staging_bytes = fallback.checked_add(window).and_then(|bytes| bytes.checked_add(frontiers))
-            .context("dense pinned staging overflow")?.min(total);
+        let staging_bytes = windows.staging_bytes()?;
+        let largest = windows.largest_step();
         let bound = Self { staging_bytes, largest_step: largest, table_bytes };
         bound.bytes()?;
         Ok(bound)

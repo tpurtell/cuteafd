@@ -102,11 +102,11 @@ pub const FITQ2_SPARK_WORLDS: &[usize] = &[1, 2, 4, 8];
 /// Supported RTX coordinator world sizes.
 pub const FITQ2_RTX_WORLDS: &[usize] = &[1, 2];
 
-/// The catalog and arena planner can inspect checkpoints before their dense AOT exports exist.
-const DENSE_STORAGE_CODES: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
+/// Dense codes with native Qwen4 programs. Each projection still needs its exact bank entry.
+pub const FITQ2_DENSE_CORE_CODES: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8];
 
-/// Dense codes covered by the Qwen4 program bank. Keep execution gated separately.
-pub const FITQ2_DENSE_CORE_CODES: &[usize] = &[FITQ_Q4K6, 8];
+/// Native FITQ target widths for placement, mounted staging and push. Only fq6 uses a different storage marker.
+pub const FITQ2_DENSE_WIDTHS: &[usize] = &[FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, 6, 8];
 
 /// Decode/verify capacity specializations (strictly A16).
 pub const FITQ2_DECODE_CAPACITIES: &[u32] = &[1, 16, 80, 128];
@@ -227,7 +227,7 @@ impl Qwen4Fitq2CoreProjection {
     pub fn as_trellis_core_projection(&self) -> Result<CoreProjection> {
         let bits = self.marker as usize;
         ensure!(
-            DENSE_STORAGE_CODES.contains(&bits),
+            FITQ2_DENSE_CORE_CODES.contains(&bits),
             "{}: dense core marker {} unsupported; Qwen4 MoE FITQ 2.0 dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
             self.stem,
             self.marker
@@ -818,7 +818,7 @@ impl Qwen4Fitq2Catalog {
                         );
                         let code = *marker as usize;
                         ensure!(
-                            DENSE_STORAGE_CODES.contains(&code),
+                            FITQ2_DENSE_CORE_CODES.contains(&code),
                             "{name}: dense core code marker {code} ({}) unsupported; Qwen4 MoE FITQ 2.0 \
                              dense storage requires fq4p5, fq5, fq5p5, fq6 or plain8",
                             bits_tag(code)
@@ -2316,7 +2316,7 @@ pub struct Fitq2ExternalDraftBank<'a> {
 
 /// Fail-closed verification of all installed program keys for a Qwen4 MoE native FITQ 2.0 launch:
 /// 1. All 7 Qwen4 MoE compact-core stage programs (`EXPECTED_COMPACT_CORE_NAMES`) in `PROGRAMS.json`.
-/// 2. Dense `fq6` core programs (`fitq_q4k6`, `fitq_abi == 1`) via `CoreCharges::from_package`.
+/// 2. Dense core programs (exact codebook and marker, `fitq_abi == 1`) via `CoreCharges::from_package`.
 /// 3. Installed RTX (`rtx-tp1`/`rtx-tp2`) and Spark (`tp1-rank0`, `tp2-rank0..1`, `tp4-rank0..3`,
 ///    `tp8-rank0..7`) EXL3 routed-expert program banks, enforcing `#31367`, three-state
 ///    `a8_block_size`, `fitq_abi == 1`, and decode in A16 or its opt-in INT8 programs (`EXL3_DECODE`).
@@ -2584,7 +2584,7 @@ pub fn verify_program_bank_with_draft(
         }
     }
 
-    // 5. Verify dense `fq6` / `plain8` core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
+    // 5. Verify dense core programs in `PROGRAMS.json` (including `fitq_abi == 1`).
     let core_charges = {
         ensure!(
             !catalog.core_codes_present.is_empty()
@@ -2592,7 +2592,7 @@ pub fn verify_program_bank_with_draft(
                     .core_codes_present
                     .iter()
                     .all(|code| FITQ2_DENSE_CORE_CODES.contains(code)),
-            "Qwen4 MoE FITQ 2.0 dense core program verification requires fq6 or plain8 core \
+            "Qwen4 MoE FITQ 2.0 dense core program verification requires a supported core \
              (found codes {:?})",
             catalog.core_codes_present
         );
@@ -2743,7 +2743,7 @@ pub mod test_fixture {
         if name == "plain8" {
             return Ok((0, 0));
         }
-        let marker = DENSE_STORAGE_CODES.iter().copied()
+        let marker = FITQ2_DENSE_CORE_CODES.iter().copied()
             .find(|&m| cuteafd_loader_io::formats::fitq2::slots::code_kind(m) == Some(name))
             .with_context(|| format!("unsupported fixture core_code {name}"))?;
         let (_, words, unit) = code_spec(marker)?;
@@ -3477,8 +3477,7 @@ pub mod test_fixture {
         )
     }
 
-    /// Install a complete synthetic `PROGRAMS.json` for either `"fq6"` (`fitq_q4k6`, bits 6)
-    /// or `"plain8"` (`fitq_plain8`, bits 8) dense core, plus `exl3/exl3-qwen4moe-k<tag>-fitq/`
+    /// Install a complete synthetic `PROGRAMS.json` for the requested dense core, plus `exl3/exl3-qwen4moe-k<tag>-fitq/`
     /// across `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8` Sparks (`option_c_input_major`).
     pub fn install_fitq2_program_bank_for_core(
         root: &Path,
@@ -3553,6 +3552,9 @@ pub mod test_fixture {
         fs::create_dir_all(root)?;
         let manifest_path = root.join("PROGRAMS.json");
         let (core_bits, core_book) = match core_code {
+            "fq4p5" => (10345, "fitq_q3k4p5"),
+            "fq5" => (1035, "fitq_q3k5"),
+            "fq5p5" => (10355, "fitq_q3k5p5"),
             "fq6" => (6usize, "fitq_q4k6"),
             "plain8" => (8usize, "fitq_plain8"),
             other => bail!("unsupported synthetic program bank core_code {other}"),
@@ -5514,7 +5516,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         Ok(())
     }
 
-    fn check_half_step_core_memory_and_refusal(fq6_bank: &Path) -> Result<()> {
+    fn check_half_step_core_banks(fq6_bank: &Path) -> Result<()> {
         for (code, marker, tile) in [
             ("fq4p5", FITQ_Q3K4P5, 144usize),
             ("fq5", FITQ_Q3K5, 160),
@@ -5527,6 +5529,9 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
             assert_eq!(catalog.core_codes_present, BTreeSet::from([marker]));
+            let bank = install_fitq2_program_bank_for_core(
+                &dir.path().join("programs"), QWEN4_FITQ2_3BPW_PAIR, code, true, false, 1, true,
+            )?;
             for projection in catalog.core_projections.values() {
                 let [n, k] = projection.shape;
                 let tiles = n / 16 * (k / 16) * tile;
@@ -5537,6 +5542,15 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
                 let memory = Qwen4Fitq2CoreMemory::compute(&catalog, &topo, &topo.layer_owners(None)?)?;
                 assert_eq!(memory.ranks.len(), rtx);
                 assert!(memory.ranks.iter().all(|rank| rank.format == format!("fitq2-{code}")));
+                let (all, by_rank) = Qwen4Fitq2StagingPlan::dense_by_owner(&view, &catalog, &topo, None)?;
+                assert_eq!(by_rank.len(), rtx);
+                assert_eq!(all.len(), by_rank.iter().map(Vec::len).sum::<usize>());
+                assert!(all.iter().all(|p| p.marker as usize == marker));
+                for (request, expected) in [(Request::Exact, Policy::Exact), (Request::Auto, Policy::Int8)] {
+                    let verified = verify_program_bank(&catalog, &topo, &bank, request,
+                        SparkReplyFormat::Bf16, &vec![188; rtx])?;
+                    assert_eq!(verified.resolved_prefill.core, expected);
+                }
                 let err = verify_program_bank(&catalog, &topo, fq6_bank, Request::Auto,
                     SparkReplyFormat::Bf16, &vec![188; rtx]).unwrap_err();
                 assert!(err.to_string().contains("dense core program verification"), "{err:#}");
@@ -5664,7 +5678,7 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         assert!((1.9..=2.1).contains(&ratio_4_to_8), "expected ~2x reduction 4->8 Sparks, got {ratio_4_to_8:.3}");
 
         // Use the same verified fq6 bank with identical routed experts.
-        check_half_step_core_memory_and_refusal(&manifest)
+        check_half_step_core_banks(&manifest)
     }
 
     #[test]

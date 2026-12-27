@@ -7,6 +7,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
 
+def manifest_capacities(decode_rows: int, prefill_rows: int) -> dict[str, int]:
+    # The standard SM120 role shares the 4096-row programs between prefill and
+    # decode. Its head supports 128 rows even when mHC needs a 64-row route.
+    # Leave narrower diagnostic builds at their requested capacities.
+    if (decode_rows, prefill_rows) == (64, 4096):
+        decode_rows = 128
+    return {"decode_rows": decode_rows, "prefill_rows": prefill_rows}
+
+
 def programs(decode_rows, prefill_rows):
     from b12x.integration.cuteafd import lfm3, pointwise, rope
     from b12x.integration.cuteafd.gqa_bms_seal import (

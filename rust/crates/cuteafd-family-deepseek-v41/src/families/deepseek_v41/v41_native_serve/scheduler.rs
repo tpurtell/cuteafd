@@ -311,7 +311,7 @@ pub(super) fn prepare_prefix_cache<'a>(
     arenas: super::prefix::Arenas<'a>,
     draft: bool,
     admitted: &mut super::admission::Admitted,
-    staged: Option<crate::shared::prefix::cuda_copy::StagedChunks>,
+    staged: super::admission::StagedPrefix<'a>,
     shared_remote_ctx: Option<std::sync::Arc<cuteafd_transport::remote_arena::NativeArenaContext>>,
 ) -> Result<PrefixCache<'a>> {
     let prefix = &args.prefix;
@@ -333,7 +333,8 @@ pub(super) fn prepare_prefix_cache<'a>(
         admitted.host.prefix_bytes
     };
     let enabled = prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0;
-    ensure!(staged.is_none() || enabled && !spark_kv, "staged V4.1 prefix tier changed after admission");
+    ensure!(staged.snapshots.is_none(), "snapshot streams were not transferred to the V4.1 cache");
+    ensure!(staged.slabs.is_none() || enabled && !spark_kv, "staged V4.1 prefix tier changed after admission");
     let host = if enabled {
         // Fail closed under `local`/`auto` if `HOST_CACHE_PLACEMENT=spark` is set without an active Spark KV grant.
         let mut config = prefix.host_config_for_placement(
@@ -389,19 +390,14 @@ pub(super) fn prepare_prefix_cache<'a>(
                 crate::shared::prefix::HostCopyEngine::Remote,
             )?
         } else {
-            // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena
-            // is passed as a strong `Rc<Allocation<'a>>` in `owners`.
-            let mut engine = unsafe {
-                crate::shared::prefix::HostTier::build(
-                    cuteafd_core::remote_arena::HostCachePlacementMode::Local,
-                    lib.as_ref(),
-                    &[],
-                    owners,
-                    Vec::new(),
-                    None,
-                )
-            }?;
-            if let Some(slabs) = staged {
+            // All registered buffers have strong owners. Retain those owners
+            // through teardown, whether the copy queues were staged or not.
+            use crate::shared::prefix::HostCopyEngine;
+            let mut engine = match staged.copies {
+                Some(streams) => HostCopyEngine::Cuda(streams.register(owners)?),
+                None => HostCopyEngine::registered_owned(lib, owners)?,
+            };
+            if let Some(slabs) = staged.slabs {
                 ensure!(slabs.matches(config.chunk_bytes as usize, (config.bytes / config.chunk_bytes) as usize),
                     "V4.1 prefix geometry changed after admission");
                 engine.adopt(slabs)?;
@@ -422,7 +418,9 @@ pub(super) fn prepare_prefix_cache<'a>(
         }
     } else { None };
     let config = prefix_config_for(args, admitted, arenas.slots())?;
-    PrefixCache::new(arenas, config, host, layout)
+    let prefixes = PrefixCache::new(arenas, config, host, layout)?;
+    admitted.publish_capacity(prefixes.host_config().map_or(0, |config| config.bytes));
+    Ok(prefixes)
 }
 
 /// The per-second `stats` payload for the serving worker.
@@ -3477,20 +3475,6 @@ pub(super) fn console_round(tally: console::Tally, lane: usize, shared: bool, st
             let request = active[slot].as_ref().expect("round member remains active until retirement");
             (request.id(), masked, request.finished)
         }))
-}
-
-/// Publishes the resolved KV pool (the compressed source with the fewest
-/// tokens) and host-cache bytes for the benchmark's capacity record.
-pub fn publish_capacity(requests: &Requests<'_>, prefixes: &PrefixCache<'_>, max_tokens: Option<u64>) {
-    // A unit is one page of each ratio-two source (the binding ones): same tokens and pages as
-    // the per-source report before units.
-    let units = requests.cache().unit_capacity() as u64;
-    let tokens = (units > 0).then_some((units * crate::families::deepseek_v41::v41_backbone_cache::UNIT_TOKENS as u64,
-        units));
-    let host = prefixes.host_config().map_or(0, |config| config.bytes as u64);
-    if let Some((tokens, pages)) = tokens {
-        cuteafd_bench::context::set_kv(tokens, max_tokens, pages, "FP4 compressed (CSA/HCA) + FP8 window", host);
-    }
 }
 
 /// Occupancy gauges for the live console, read from host-side bookkeeping only.

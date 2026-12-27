@@ -46,12 +46,12 @@ use cuteafd_loader_placement::{
     },
     plan::{checkpoint::{Checkpoint, CheckpointTensor, CheckpointView, CoreView}, fitq_decode},
 };
-use cuteafd_loader_plan::plan::{encoder::EncoderKind, fitq_bank::package_root_beside};
+use cuteafd_loader_plan::plan::{encoder::{EncoderKind, EncoderPlacement}, fitq_bank::package_root_beside};
 use cuteafd_loader_qwen4::{
     families::qwen4::{
         config::Qwen4Architecture,
         fitq2::{
-            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint,
+            build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint, place_tower, tower_homes,
             solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
             resolve_decode, resolve_decode_and, bind_mtp_programs, MtpNative, MtpNativeFormat, Fitq2DraftAdmission,
             Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
@@ -811,7 +811,7 @@ pub fn admit_fitq2_live_memory(
     rtx_samples: &[Fitq2LiveRtxSample],
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
     draft: Option<Fitq2DraftAdmission<'_>>,
-) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
+) -> Result<(cuteafd_core::memory_layout::MemoryLayout, Option<EncoderPlacement>)> {
     let (total, available) = host_memory_before_process()?;
     admit_fitq2_live_memory_with_host_memory(
         args,
@@ -834,7 +834,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
     spark_samples: Option<&[Fitq2LiveSparkSample]>,
     host_memory: HostMemory,
     draft: Option<Fitq2DraftAdmission<'_>>,
-) -> Result<cuteafd_core::memory_layout::MemoryLayout> {
+) -> Result<(cuteafd_core::memory_layout::MemoryLayout, Option<EncoderPlacement>)> {
     ensure!(
         args.warm_prefix.is_none(),
         "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
@@ -904,7 +904,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         // LayoutOptions defaults would reserve an unallocated device mark arena.
         layout_opts.mimo_prefix_entries = 0;
     }
-    let (memory_layout, fits, hints) = solve_fitq2_memory_layout_with_draft(
+    let solve = |encoder: Option<&EncoderPlacement>| solve_fitq2_memory_layout_with_draft(
         &live_fitq2.catalog,
         &live_fitq2.topology,
         &live_fitq2.bank,
@@ -918,8 +918,17 @@ pub fn admit_fitq2_live_memory_with_host_memory(
             spark: spark_samples,
         },
         draft,
-        args.serving_encoder.as_ref(),
-    )?;
+        encoder,
+    );
+    let (encoder, (memory_layout, fits, hints)) = if let Some((mode, _)) = args.fitq2_vision {
+        let (homes, text) = tower_homes(&live_fitq2.view, live_fitq2.catalog.geometry.hidden, mode, &layout_opts.rtx_bytes)
+            .with_context(|| format!("VISION={mode}"))?;
+        let (home, solved) = place_tower(homes, text, mode, |home| solve(Some(home)))?;
+        tracing::info!(?mode, home = ?home.kind, reason = %home.reason, "Qwen4 FITQ vision placement");
+        (home.vision_on().then_some(home), solved)
+    } else {
+        (args.serving_encoder.clone(), solve(args.serving_encoder.as_ref())?)
+    };
     if !fits {
         let mut reasons: Vec<String> = hints.into_iter().map(|h| h.what).collect();
         // Only the plan falls back to 16 bits for memory; this start has bound its programs.
@@ -931,7 +940,7 @@ pub fn admit_fitq2_live_memory_with_host_memory(
             reasons.join("; ")
         );
     }
-    Ok(memory_layout)
+    Ok((memory_layout, encoder))
 }
 
 /// Build a logical [`Checkpoint`] indexing every active `Kind::Exact` record of a native
@@ -1534,8 +1543,8 @@ pub(super) mod tests {
                 selected.map(Fitq2DraftAdmission::NativeMtp),
             )
         };
-        let target = solve(free, None)?;
-        let combined = solve(free, Some(memory))?;
+        let (target, _) = solve(free, None)?;
+        let (combined, _) = solve(free, Some(memory))?;
         for layout in [&target, &combined] {
             assert!(layout.devices.iter().flat_map(|device| &device.items)
                 .all(|item| item.group != "prefix mark arena"));
@@ -3038,7 +3047,7 @@ pub(super) mod tests {
         let checkpoint = fitq2_exact_checkpoint(&live.view, cfg.layers)?;
         let admit = |args: &EngineArgs| -> Result<_> {
             let sample = Fitq2LiveRtxSample::with_startup_measurements(total - (1 << 30), total, 0, 512 << 20);
-            let memory = admit_fitq2_live_memory_with_host_memory(args, &live, &table, &[sample; 2], None, host, None)?;
+            let (memory, _) = admit_fitq2_live_memory_with_host_memory(args, &live, &table, &[sample; 2], None, host, None)?;
             let host = admit_fitq2_host_memory_with_sample(args, &cfg, &checkpoint, &live, 131_072, 65_536, host, None)?;
             Ok((memory, host))
         };
@@ -3087,6 +3096,35 @@ pub(super) mod tests {
         assert_eq!(admit(&args)?.1.load_staging_peak_bytes, text_host.load_staging_peak_bytes);
         // Card 0 limits the pool of this pair, and card 1 has room for the tower.
         assert!(pools[0] < text.pool_tokens && pools[1] == text.pool_tokens, "{pools:?} against {}", text.pool_tokens);
+        // A direct start uses the planner's ranking on the live samples. A busy
+        // second card moves the tower to rank 0, even with a fixed pool.
+        let direct = |mode, pool, free: [u64; 2]| {
+            let mut direct = args.clone();
+            direct.fitq2_vision = Some((mode, None));
+            direct.pool_tokens = pool;
+            let samples = free.map(|bytes| Fitq2LiveRtxSample::with_startup_measurements(bytes, total, 0, 512 << 20));
+            admit_fitq2_live_memory_with_host_memory(&direct, &live, &table, &samples, None, host, None)
+        };
+        let free = total - (1 << 30);
+        let (best, encoder) = direct(MediaMode::Auto, 0, [free; 2])?;
+        assert_eq!(best.pool_tokens, pools[1]);
+        assert_eq!(encoder.unwrap().kind, EncoderKind::Rtx { gpu: 1 });
+        let pinned = 1 << 20;
+        let (_, encoder) = direct(MediaMode::Auto, pinned, [free, free - (8 << 30)])?;
+        assert_eq!(encoder.unwrap().kind, EncoderKind::Rtx { gpu: 0 });
+        // Each card has space for the text model alone at this pool size.
+        let mut text_args = args.clone();
+        text_args.pool_tokens = pinned;
+        let (fixed, _) = admit(&text_args)?;
+        let tight = std::array::from_fn(|i| fixed.devices[i].used_bytes() - (512 << 20));
+        let (fallback, encoder) = direct(MediaMode::Auto, pinned, tight)?;
+        assert!(encoder.is_none());
+        assert!(fallback.devices.iter().flat_map(|card| &card.items).all(|item| item.format != "vision"));
+        assert!(direct(MediaMode::Rtx(None), pinned, tight).is_err());
+        std::fs::remove_file(dir.path().join("preprocessor_config.json"))?;
+        assert!(direct(MediaMode::Auto, 0, [free; 2])?.1.is_none());
+        let err = direct(MediaMode::Rtx(None), 0, [free; 2]).unwrap_err();
+        assert!(format!("{err:#}").contains("preprocessor_config.json"));
         for kind in [EncoderKind::Rtx { gpu: 2 }, EncoderKind::Spark { rank: 0 }] {
             args.serving_encoder = tower(kind);
             assert!(check_tower_home(&args).unwrap_err().to_string().contains("cannot run its vision tower"));
@@ -3179,7 +3217,7 @@ pub(super) mod tests {
         assert!(clean_fits);
 
         // (b) Idle GPU (`free == total - startup_resident`): zero double-charging of startup bytes!
-        let idle_layout = admit_fitq2_live_memory(
+        let (idle_layout, _) = admit_fitq2_live_memory(
             &args1,
             &live1,
             &table1,
@@ -3267,7 +3305,7 @@ pub(super) mod tests {
                 code2_1,
             ),
         ];
-        let idle2_layout = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None, None)?;
+        let (idle2_layout, _) = admit_fitq2_live_memory(&args2, &live2, &table2, &idle2_samples, None, None)?;
         assert!(idle2_layout.pool_tokens >= 32_768);
 
         // (c) GPU 0 idle, GPU 1 busy -> MUST refuse naming RTX rank 1!
@@ -3313,7 +3351,7 @@ pub(super) mod tests {
         )?;
         // Idle cards pass `sample_fitq2_rtx_live_memory` -> `admit_fitq2_live_memory`.
         let sampled_idle = sample_fitq2_rtx_live_memory(&devices, &inventory)?;
-        let sampled_idle_layout =
+        let (sampled_idle_layout, _) =
             admit_fitq2_live_memory(&args2, &live2, &table2, &sampled_idle, None, None)?;
         assert!(sampled_idle_layout.pool_tokens >= 32_768);
 
@@ -3994,7 +4032,7 @@ pub(super) mod tests {
         )?;
         let (ctx1, code1) = fitq2_rtx_modeled_startup_bytes(total, 1, 0);
         let startup1 = ctx1 + code1;
-        let layout1 = admit_fitq2_live_memory(
+        let (layout1, _) = admit_fitq2_live_memory(
             &args1,
             &live1,
             &table1,
@@ -4145,7 +4183,7 @@ pub(super) mod tests {
             Fitq2LiveSparkSample { free_bytes: spark_free, total_bytes: gb10 },
             Fitq2LiveSparkSample { free_bytes: spark_free, total_bytes: gb10 },
         ];
-        let layout_sp = admit_fitq2_live_memory(
+        let (layout_sp, _) = admit_fitq2_live_memory(
             &args_sp,
             &live_sp,
             &table_sp,
@@ -4444,7 +4482,7 @@ pub(super) mod tests {
                 Some(&args.manifest),
                 live.spark_reply,
             )?;
-            let layout = admit_fitq2_live_memory_with_host_memory(
+            let (layout, _) = admit_fitq2_live_memory_with_host_memory(
                 &args,
                 &live,
                 &table,
@@ -4895,7 +4933,7 @@ pub(super) mod tests {
                 "{label}: mismatched GPU draft admission must fail closed, got: {mismatch_gpu:#}"
             );
 
-            let layout = admit_fitq2_live_memory_with_host_memory(
+            let (layout, _) = admit_fitq2_live_memory_with_host_memory(
                 &args,
                 &live,
                 &table,
@@ -5182,7 +5220,7 @@ pub(super) mod tests {
                 Some(&args.manifest),
                 live.spark_reply,
             )?;
-            let layout = MemoryPolicy::default().scoped(|| {
+            let (layout, _) = MemoryPolicy::default().scoped(|| {
                 admit_fitq2_live_memory_with_host_memory(
                     &args,
                     &live,

@@ -23,7 +23,7 @@ fn int8_decode_device() -> Result<()> {
     let fitq2 = opened.fitq2.as_deref().context("expected a FITQ 2.0 checkpoint")?;
     let request = fitq2.topology.decode;
     ensure!(request.core == Policy::Int8 && request.routed == Policy::Int8, "expected --exl3-decode int8, got {request}");
-    opened.with_fitq2_moe_engine_media(&args, fitq2, None, || Ok(Default::default()), None, |engine| {
+    opened.with_fitq2_moe_engine_media(&args, fitq2, None, |_| Ok(Default::default()), None, |engine| {
         engine.prepare_serving_workspaces()?;
         engine.int8_decode_case(&dir)
     })
@@ -39,7 +39,7 @@ fn stacked_int8_decode_device() -> Result<()> {
     let opened = crate::families::qwen4::open(&args)?;
     let fitq2 = opened.fitq2.as_deref().context("expected a FITQ 2.0 checkpoint")?;
     ensure!(fitq2.topology.decode.core == Policy::Int8, "expected --exl3-decode int8, got {}", fitq2.topology.decode);
-    opened.with_fitq2_moe_engine_media(&args, fitq2, None, || Ok(Default::default()), None, |engine| {
+    opened.with_fitq2_moe_engine_media(&args, fitq2, None, |_| Ok(Default::default()), None, |engine| {
         engine.prepare_serving_workspaces()?;
         engine.stacked_int8_decode_case(&[1, 2, 4, 7, 8, 9, 16, 17, 32, 33, 64])
     })

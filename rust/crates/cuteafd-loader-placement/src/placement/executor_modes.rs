@@ -157,11 +157,13 @@ pub const HY4_FLASH: ExecutorModes = ExecutorModes {
     attention: AttentionPlacement::Context,
 };
 
+/// Hy4 splits every layer on two GPUs. Both ranks execute every attention
+/// and FFN, with no whole-layer handoff after the entry broadcast.
 pub const HY4: ExecutorModes = ExecutorModes {
     family: "hy4",
-    modes: &[LayerMode::HeadSplit, LayerMode::ContextSplit, WHOLE0, WHOLE1],
+    modes: &[LayerMode::HeadSplit, LayerMode::ContextSplit, WHOLE0],
     draft_experts: &[],
-    hops: true,
+    hops: false,
     attention: AttentionPlacement::Context,
 };
 

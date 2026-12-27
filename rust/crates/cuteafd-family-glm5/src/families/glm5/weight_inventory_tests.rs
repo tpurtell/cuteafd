@@ -368,6 +368,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, draft_physical::GlmDflashPhysicalLayout, draft_physical::gqa_checkpoint_arena_requests, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
     use cuteafd_loader_placement::{placement::planner::ComponentKind, placement::planner::Location, serving_capacity::WeightArenaLayout};
     use cuteafd_core::GqaPlaneKvLayout;
+    use cuteafd_loader_glm5::placement::families::glm5::local_physical::LocalStorage;
     let snapshot = installed("incoai--GLM-5.3-DFlash2", "425aa615ce320caac34400208b30808c8f14f76c")?;
     let cfg = GlmDflashConfig::read(&snapshot)?;
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
@@ -377,7 +378,13 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
         let requests = gqa_checkpoint_arena_requests(&snapshot, representation, 0, 1)?;
         let arena = WeightArenaLayout::new("glm/draft/0", requests)?;
         assert_eq!(arena.payload_bytes() as u64, logical);
-        let facts = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8)?;
+        let facts = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Mount)?;
+        assert_eq!(facts.sync_upload_bytes, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64);
+        let pushed = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Push)?;
+        let packed = representation == GlmDraftRepresentation::Fp8Only;
+        assert_eq!(pushed.sync_upload_bytes, if packed { 32 << 20 } else { 0 });
+        let pair = DraftFacts::gqa_tp2(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Push)?;
+        assert_eq!(pair.sync_upload_bytes, pushed.sync_upload_bytes);
         assert!(!facts.owners().iter().any(|owner| layout.weight_owners().any(|weight|
             owner.id == format!("glm.draft.{}", weight.id))), "no retired per-tensor charge");
         for home in facts.homes(2) {
@@ -401,7 +408,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     assert_eq!(generated.resident_weights.0, 0);
     let old = logical + generated.bytes as u64;
     assert_eq!(arena.payload_bytes() as u64, old);
-    let facts = DraftFacts::ml4(&layout)?;
+    let facts = DraftFacts::ml4(&layout, None)?;
     assert!(!facts.owners().iter().any(|owner| layout.immutable_arena_requests().iter().any(|(name, _)|
         owner.id == format!("glm.draft.{name}"))), "no retired ML4 immutable charge");
     for home in facts.homes(2) {
@@ -415,7 +422,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     }
     let tp2_layouts = cuteafd_loader_glm5::placement::families::glm5::ml4_tp2_draft_layouts(
         &snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
-    let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts)?;
+    let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts, None)?;
     let tp2_components = tp2_facts.tp2_components(1)?;
     for (rank, rank_layout) in tp2_layouts.iter().enumerate() {
         let id = format!("glm/draft/{rank}");
