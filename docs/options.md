@@ -1457,7 +1457,7 @@ whole-host anonymous growth cannot be attributed to this process from these logs
 | `--embedding-placement host\|gpu` | Same as `EMBEDDING=host\|gpu`. |
 | `--wip SLOT` | Serve a `./wip.sh` slot's artifacts. |
 | `--restart [--all]` | Replace running containers; `--all` also stops other instances. |
-| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `ling33`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
+| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables and the typical card baseline (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `ling33`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
 | `--rotate-console-secret` | Re-provision the console unlock secret. |
 
 `./stop.sh [--config FILE] [--all]` stops the containers for that config
@@ -1811,6 +1811,11 @@ plus `FAMILY_RESERVE` and the explicit per-coordinator-GPU `release padding` all
 not physical driver page tables or startup graph owners (including node padding).
 Startup and `cuteafd plan` print one line per device with the cap,
 weights, workspaces, every reserve component and the KV target, min, max and pool.
+A server samples what its cards hold before the weights. `cuteafd plan` cannot: that needs a CUDA context and
+the loaded programs, and an old server may still be on the card. It counts 559 MiB for the context, the program
+code by formula, and per card a `typical card baseline beyond the tables` of 68 MiB (110 MiB for NemoChonk and
+Ling, whose tables have no program code). With that its pool is no larger than the server's on a card that
+nothing else uses. `--card-memory-sample FILE` plans with a real sample instead.
 Sparks use each host's idle `/proc/meminfo` `MemAvailable` (GB10 unified
 memory reclaims clean file cache; neither `MemFree` nor CUDA free is capacity).
 The launcher refreshes a host-local idle sample when no GPU compute process is

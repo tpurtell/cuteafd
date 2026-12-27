@@ -1036,7 +1036,11 @@ pub fn apply_reserve_override(contract: &mut Contract, budgets: &mut [Budget]) {
     });
     for budget in budgets.iter_mut() {
         let Some(kind) = budget.locations.first().and_then(|location| kind(location.device)) else { continue };
-        if let Some(bytes) = policy.reserve_override(kind) { budget.headroom = bytes; }
+        if let Some(bytes) = policy.reserve_override(kind) {
+            // A plan's card baseline is physical occupancy, like a server's sample: the override keeps it.
+            let baseline = if kind == DeviceKind::Gpu && policy.unsampled_cards { budget.headroom.saturating_sub(bytes) } else { 0 };
+            budget.headroom = bytes + baseline;
+        }
     }
 }
 

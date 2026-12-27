@@ -123,10 +123,29 @@ pub fn family_constant(family: &str) -> u64 {
     }
 }
 
+/// The plan's name for [`untabled_baseline`].
+pub const UNTABLED_BASELINE: &str = "typical card baseline beyond the tables";
+
+/// What a card holds at the server's sample before weights, beyond the CUDA context and program code in
+/// the family's planning tables. Only a plan without a card sample counts it; elsewhere it is 0.
+///
+/// Measured on raptor from 2026-12-17 to 27 as sampled occupancy + pending code - tables, first / second card:
+/// Ling-3.3 42 / 53 MiB, GLM-5.4 48 / 57, GLM Flash 24 / 35, Hy4 and Hy4-flash 52 / 63, Qwen4 MoE 44 / 67, Kimi K3.1 24 / 35,
+/// V4.1 0 / 11. The modules hold 82 to 118 MiB, more than their formula says; the second card has 8 MiB more
+/// in use and 3 MiB less in total. NemoChonk (96 / 109) and Ling have no program code in their tables.
+pub fn untabled_baseline(family: &str) -> u64 {
+    if !MemoryPolicy::current().unsampled_cards { return 0; }
+    match family {
+        "nemochonk" | "ling3" => 110 << 20,
+        _ => 68 << 20,
+    }
+}
+
 /// The per-GPU named reserve a family's budgets keep free: `GPU_RESERVE`
 /// when set, else `FAMILY_RESERVE` (the key or the family constant) plus release padding.
+/// A plan without a card sample adds [`untabled_baseline`].
 pub fn gpu(family: &str) -> u64 {
-    MemoryPolicy::current().named_reserve(DeviceKind::Gpu, family_constant(family))
+    MemoryPolicy::current().named_reserve(DeviceKind::Gpu, family_constant(family)).saturating_add(untabled_baseline(family))
 }
 
 /// The per-Spark named reserve (`SPARK_RESERVE`, else 0).
@@ -135,13 +154,14 @@ pub fn spark() -> u64 {
 }
 
 /// Nonzero layout items for the named reserve: `GPU_RESERVE` when overridden,
-/// else separate `family reserve` and `release padding` components.
+/// else separate `family reserve` and `release padding` components, and a plan's [`untabled_baseline`].
 pub fn gpu_item(family: &str) -> Vec<cuteafd_core::memory_layout::Item> {
     use cuteafd_core::memory_layout::{Basis, Category, Item, ItemLifetime};
-    let bytes = gpu(family);
+    let untabled = untabled_baseline(family);
+    let bytes = gpu(family) - untabled;
     let name = if MemoryPolicy::current().gpu_reserve.is_some() { "GPU_RESERVE" } else { "family reserve" };
     let padding = MemoryPolicy::current().release_padding();
-    [(name, bytes.saturating_sub(padding)), ("release padding", padding)].into_iter()
+    [(name, bytes.saturating_sub(padding)), ("release padding", padding), (UNTABLED_BASELINE, untabled)].into_iter()
         .filter(|(_, bytes)| *bytes > 0)
         .map(|(name, bytes)| Item::new(Category::Reserved, name, "", bytes, Basis::Formula)
             .with_lifetime(ItemLifetime::PostReadyReserve)).collect()
@@ -181,7 +201,7 @@ fn categorize(device: String, cap_bytes: u64, items: &[cuteafd_core::memory_layo
             Category::Runtime | Category::Reserved => {
                 // Named by the item group's leading label (sources carry long evidence).
                 let name = item.group.split([':', ';', '(']).next().unwrap_or(&item.group).trim();
-                if include_policy_reserve || !matches!(name, "family reserve" | "release padding" | "GPU_RESERVE" | "SPARK_RESERVE") {
+                if include_policy_reserve || !matches!(name, "family reserve" | "release padding" | "GPU_RESERVE" | "SPARK_RESERVE" | UNTABLED_BASELINE) {
                     let entry = components.entry(name.to_owned()).or_default();
                     *entry = entry.saturating_add(item.bytes);
                 }
@@ -275,9 +295,9 @@ fn layout_bound_lines(layout: &cuteafd_core::memory_layout::MemoryLayout, family
     use cuteafd_core::memory_layout::DeviceKind as Layout;
     let pool = cuteafd_core::memory_policy::PoolBreakdown { kv, pool_tokens: layout.pool_tokens };
     layout.devices.iter().map(|device| {
-        let (kind, named) = match device.kind {
-            Layout::Rtx => (DeviceKind::Gpu, gpu(family)),
-            Layout::Spark => (DeviceKind::Spark, spark()),
+        let (kind, untabled, named) = match device.kind {
+            Layout::Rtx => (DeviceKind::Gpu, untabled_baseline(family), gpu(family) - untabled_baseline(family)),
+            Layout::Spark => (DeviceKind::Spark, 0, spark()),
         };
         let cap = match device.kind {
             Layout::Rtx => gpu_caps.get(device.index as usize).copied().unwrap_or(device.capacity_bytes),
@@ -285,7 +305,11 @@ fn layout_bound_lines(layout: &cuteafd_core::memory_layout::MemoryLayout, family
             Layout::Spark if device.worker_budget_bytes > 0 => device.worker_budget_bytes,
             Layout::Spark => device.capacity_bytes,
         };
-        let mut line = cuteafd_core::memory_policy::render_line(&breakdown(device.name(), kind, cap, named, &device.items), &pool);
+        let mut breakdown = breakdown(device.name(), kind, cap, named, &device.items);
+        if untabled > 0 {
+            breakdown.reserve.push(cuteafd_core::memory_policy::ReserveComponent { name: UNTABLED_BASELINE.into(), bytes: untabled });
+        }
+        let mut line = cuteafd_core::memory_policy::render_line(&breakdown, &pool);
         for graph in device.items.iter().filter(|item| item.group.starts_with("startup graphs: ")
             && item.group.contains("GRAPH_NODE_PADDING=")) {
             line.push_str(&format!("; {} (padding included, not a reserve)", graph.group));
@@ -403,6 +427,45 @@ mod tests {
         });
         MemoryPolicy { spark_reserve: Some(3), ..Default::default() }.scoped(|| {
             assert_eq!((spark(), spark_component(7), gpu_component(7)), (3, 0, 7));
+        });
+    }
+
+    #[test]
+    fn a_plan_without_a_card_sample_keeps_and_names_the_typical_baseline() {
+        use cuteafd_core::memory_layout::{Category, DeviceKind as Kind, DeviceLayout, MemoryLayout};
+        use crate::placement::planner::{search::apply_reserve_override, Baseline, Budget, Contract, Facts, Location, PhaseOrder, Refusal};
+        let padding = cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING;
+        assert_eq!((untabled_baseline("glm54"), gpu("glm54")), (0, padding), "a server and the planner tests count nothing");
+        let plan = MemoryPolicy { unsampled_cards: true, ..Default::default() };
+        plan.scoped(|| {
+            assert_eq!((gpu("glm54"), gpu("nemochonk"), spark()), (padding + (68 << 20), padding + (110 << 20), 0));
+            let items = gpu_item("glm54");
+            assert_eq!(items.iter().map(|item| item.bytes).sum::<u64>(), gpu("glm54"));
+            assert!(items.iter().any(|item| item.group == UNTABLED_BASELINE && item.category == Category::Reserved));
+            let device = |kind| DeviceLayout { kind, index: 0, capacity_bytes: 96 << 30, worker_budget_bytes: 0, kv_tokens: 0,
+                items: if kind == Kind::Rtx { items.clone() } else { vec![] } };
+            let layout = MemoryLayout { devices: vec![device(Kind::Rtx), device(Kind::Spark)], pool_tokens: 0, waste: vec![], notes: vec![] };
+            let lines = report_layout_lines(&layout, "glm54", &[96 << 30], None,
+                crate::placement::planner::Context::automatic(262_144), None, None).unwrap();
+            assert!(lines[0].contains("reserve 168MiB [family reserve 0MiB, release padding 100MiB, \
+                typical card baseline beyond the tables 68MiB]"), "{}", lines[0]);
+            assert!(!lines[1].contains(UNTABLED_BASELINE), "{}", lines[1]);
+        });
+        // GPU_RESERVE replaces the reserve, not what the card already holds.
+        MemoryPolicy { gpu_reserve: Some(9), ..plan }.scoped(|| {
+            assert_eq!((gpu("glm54"), gpu_item("glm54").len()), (9 + (68 << 20), 2));
+            let location = Location::coordinator(0);
+            let mut budgets = [Budget { id: "rtx0".into(), locations: vec![location], physical_bytes: 96 << 30, logical_bytes: 96 << 30,
+                headroom: gpu("glm54"), baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false } }];
+            let facts = Facts { allocation_granularity: vec![], driver_page_tables: vec![], resident_weights: vec![],
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT, allocations: vec![], deferred: vec![], sequential: vec![], reservations: vec![],
+                allowances: vec![] };
+            apply_reserve_override(&mut Contract::fixed(64, 1, 1, facts), &mut budgets);
+            assert_eq!(budgets[0].headroom, 9 + (68 << 20));
+            MemoryPolicy { gpu_reserve: Some(u64::MAX), ..plan }.scoped(|| {
+                budgets[0].headroom = gpu("glm54");
+                assert!(matches!(budgets[0].available(), Err(Refusal::Capacity { .. })), "too large, not wrapped");
+            });
         });
     }
 
