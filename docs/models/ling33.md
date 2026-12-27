@@ -5,7 +5,7 @@
 
 **Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
 no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which has run on two RTX with the same test package: [what has run on hardware](#what-has-run-on-hardware). The quality has
-not been measured, and no package has been published. The other numbers on this page are read from the checkpoint or calculated by the
+not been measured with the published packages. The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
 ## The model
@@ -25,10 +25,10 @@ Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compr
 
 ## Packages
 
-| Package | Weights | State on 2026-12-27 |
+| Package | Weights | State on 2026-12-28 |
 | --- | --- | --- |
-| FITQ 2.0, 4 bits per weight | 287.2 GB, calculated by the converter's bit plan | being encoded |
-| FITQ 2.0, 2 bits per weight | 147.7 GB, calculated by the converter's bit plan | being encoded in the same run |
+| [FITQ 2.0, 4 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw/tree/1c0a68c9df5c4274242aeceb5a975e1be661dd67) | 271.022 GiB on disk | Published, awaiting qualification |
+| [FITQ 2.0, 2 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw/tree/b905f8354be8aada1c3989eeaea73f4137f017ef) | 141.326 GiB on disk | Published, awaiting qualification |
 | FITQ 2.0, 2 bits, quick encoding for the first start | 152.2 GB, the folder on disk | encoded; only for tests of the engine. Its answers and its speed don't stand for the published packages |
 
 - The code can differ from layer to layer, between the experts of a layer, and between an expert's two matrices (`gate_up` and `down`).
@@ -79,8 +79,17 @@ So this model needs little KV per token, but every request and every snapshot ha
 
 ## Start it
 
-There is no example config yet, because no package is published. The model runs from a build slot. The launcher asks
-for no drafter unless `SPECULATOR=dspark` is set.
+Choose a [qualification config](../../examples/configs/README.md#families-under-qualification) and make its pinned
+snapshot available before building. For example, on two RTX without Sparks, run
+
+```sh
+config=examples/configs/ling33-fitq2-2bpw-min.config
+./wip.sh --slot ling33 --role coordinator --config "$config"
+./run.sh --config "$config" --wip ling33
+```
+
+For Spark layouts, replace the hostnames and lane addresses and build with `--role both`.
+The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
 

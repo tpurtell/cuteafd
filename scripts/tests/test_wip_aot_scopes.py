@@ -1729,6 +1729,34 @@ def _ling33_fitq2_snapshot(
     return root
 
 
+def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch) -> None:
+    release = _load_module("release_ling33_fitq", ROOT / "scripts/build/release-scope.py")
+    wip = release.scopes_module(ROOT)
+    monkeypatch.setattr(release, "scopes_module", lambda repo: wip)
+    monkeypatch.setattr(wip, "checkpoint_snapshot", lambda values: None)
+    registry = wip._load_fitq_aot_registry()
+    pins = {2: ("b905f8354be8aada1c3989eeaea73f4137f017ef", "M"),
+            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "H")}
+    for bits, size, rtx, sparks in ((2, "min", 2, 0), (2, "max", 2, 2), (4, "min", 1, 4), (4, "max", 2, 4)):
+        entry = {"config": f"examples/configs/ling33-fitq2-{bits}bpw-{size}.config", "set": {}}
+        family, values, scopes = release.entry_scopes(ROOT, entry, {})
+        revision, slot = pins[bits]
+        assert values["MODEL_ID"] == f"wrldsuksgo2mars/Ling-3.3-flash-FITQ2-{bits}bpw"
+        assert values["MODEL_REVISION"] == revision
+        assert values["RTX_GPUS"] == str(rtx)
+        assert values["COORDINATOR_GPUS"] == ("0,1" if rtx == 2 else "0")
+        assert values["SPARK_COUNT"] == str(sparks)
+        assert values["EXPERT_BACKEND"] == ("spark" if sparks else "local")
+        assert family == "ling33"
+        assert scopes["CUTEAFD_WIP_LING33_AOT"] == scopes["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+        tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot]]
+        packages = f"ling33_clamp10:exl3-k{tag}-fitq;ling33_unclamped:exl3-k{tag}-fitq"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == packages
+        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (packages if sparks else "")
+        assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (
+            f"ling33_clamp10:fitq={sparks};ling33_unclamped:fitq={sparks}" if sparks else "")
+
+
 def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_ling33", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_ling33", ROOT / "python/tools/lib/_fitq_aot.py")

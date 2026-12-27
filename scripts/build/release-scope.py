@@ -206,9 +206,15 @@ FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
 }
+# The two Ling-3.3 activation geometries share the routed slot class of each
+# published width map (scripts/tests/fixtures/fitq2-core-codes.json).
+LING33_OFFLINE_SLOTS = {
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'M',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'H',
+}
+LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4). GLM Flash also runs on eight, which no release ships.
-LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), 'glmf': (1, 2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
 
 
@@ -260,20 +266,30 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'ml4={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'mistral_large4', values, scopes
-        family, package = FITQ2_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')), (None, None))
+        pin = values.get('MODEL_ID'), values.get('MODEL_REVISION')
+        family, package = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))
+        if pin in LING33_OFFLINE_SLOTS:
+            family = 'ling33'
+            registry = wip._load_fitq_aot_registry()
+            menu = registry.FITQ_SLOT_CLASSES[LING33_OFFLINE_SLOTS[pin]]
+            tag = registry.FITQ_SLOT_TAGS[menu]
+            package = ';'.join(f'{g}:exl3-k{tag}-fitq' for g in sorted(LING33_EXPERTS))
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')
             scopes = wip.family_scopes([], wip.read_config)
             scopes[f'CUTEAFD_WIP_{wip.PROGRAM_SWITCHES[family]}_AOT'] = 'ON'
             if family == 'glm54':  # As config_scopes.
                 scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
+            if family == 'ling33' and values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                geometry = package.split(':')[0]
-                worlds = FITQ_ENGINE_WORLDS[geometry]
-                require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
-                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'{geometry}:fitq={count}'
+                geometries = sorted(pkg.split(':')[0] for pkg in tokens(package))
+                for geometry in geometries:
+                    worlds = FITQ_ENGINE_WORLDS[geometry]
+                    require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return family, values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
