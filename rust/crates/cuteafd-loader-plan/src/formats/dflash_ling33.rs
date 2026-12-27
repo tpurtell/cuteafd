@@ -187,7 +187,7 @@ impl MlaDraftRuntimeLayout {
                 .ok_or_else(|| unsupported("Ling-3.3 dSpark weight owner total overflow"))?;
         }
         // Ordered uploads keep one pinned backing per destination until library teardown; host rows and taps only
-        // for diagnostics. The weights come from the mount and never pass through the synchronous upload.
+        // for diagnostics.
         let metadata = ["context_positions", "context_slots", "positions", "anchors", "ids",
             "native_positions", "native_slots", "lengths", "query_offsets"];
         let staging: Vec<_> = owners.iter().filter(|o| metadata.contains(&o.id.as_str())
@@ -203,16 +203,20 @@ impl MlaDraftRuntimeLayout {
             resident_weights: ResidentWeights::default(), bytes: seq * native.drafts() * 8, alignment: 1, dtype: Bytes,
             shape: vec![2, seq, native.drafts(), 4], lifetime: MlaDraftLifetime::Runtime, shared_key: None,
             staging_for: None, on_use: false });
-        let upload = owners.iter().find(|o| o.id == "inverse_frequencies").map_or(0, |o| o.bytes);
-        owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
-            resident_weights: ResidentWeights::default(), bytes: upload, alignment: 1, dtype: Bytes,
-            shape: vec![upload], lifetime: MlaDraftLifetime::Library, shared_key: Some("library/sync-h2d".into()),
-            staging_for: None, on_use: false });
-        let layout = MlaDraftRuntimeLayout { kind: native.kind, parts: MlaDraftParts::ling33(), tp2_rank: None,
+        let mut layout = MlaDraftRuntimeLayout { kind: native.kind, parts: MlaDraftParts::ling33(), tp2_rank: None,
             hidden_stream: native.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h,
             target_vocab: cfg.vocab_size, target_taps: cfg.taps.clone(), capacity, weights, cache, paged_cache, program,
             fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
             weight_arena_requests: Vec::new(), context_split: false };
+        // The mounted load reads a source in windows into its pinned staging and uploads each window synchronously.
+        // The library keeps one bank as large as the largest such upload, shared by everything that loads this way;
+        // the rotary table goes the same way. The mount's own staging is `mount_bank_bytes`, during the load only.
+        let upload = layout.mount_step_bytes().map_err(|_| unsupported("Ling-3.3 dSpark mounted load geometry"))?
+            .max(layout.owners.iter().find(|o| o.id == "inverse_frequencies").map_or(0, |o| o.bytes));
+        layout.owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
+            resident_weights: ResidentWeights::default(), bytes: upload, alignment: 1, dtype: Bytes,
+            shape: vec![upload], lifetime: MlaDraftLifetime::Library, shared_key: Some("library/sync-h2d".into()),
+            staging_for: None, on_use: false });
         layout.resident_bytes()?;
         Ok(layout)
     }
@@ -240,6 +244,33 @@ mod tests {
         let cfg = config();
         MlaDraftRuntimeLayout::ling33(&cfg, GlmDraftCapacity::new(slots, sequences, cfg.block_size).unwrap(),
             262_144, 2_000_000, 148, format)
+    }
+
+    /// The attention export splits the keys 16 ways for any length, and its launch passes 16: the scratch is the
+    /// export's at every context, also where the ring has fewer than 16 pages.
+    #[test]
+    fn a_short_context_keeps_the_scratch_of_sixteen_parts() {
+        let cfg = config();
+        for context in [5usize, 64, 512, 960, 1024, 2048, 262_144] {
+            let layout = MlaDraftRuntimeLayout::ling33(&cfg, GlmDraftCapacity::new(1, 1, cfg.block_size).unwrap(), context,
+                16_384, 148, MlaKvLayout::Fp8).unwrap();
+            assert_eq!((layout.program().splits, layout.program().scratch_bytes()), (16, 67_371_008), "context {context}");
+            assert_eq!(layout.buffers().iter().find(|b| b.name == "native_scratch").unwrap().bytes, 67_371_008, "context {context}");
+            assert!(layout.program().chunks_per_split >= 1);
+            // The rings follow the real context: a request's keys and a block, in whole pages, up to the window's.
+            let ring = layout.cache().layers[0].rows_per_slot();
+            assert!(ring % 64 == 0 && ring <= 2112 && ring >= context.min(2048), "context {context}: ring {ring}");
+            // What a launch is given per request and per row does not depend on the context.
+            for (name, bytes) in [("lse", 64 * 64 * 4), ("lengths", 256), ("query_offsets", 256), ("query", 64 * 64 * 576 * 2)] {
+                assert_eq!(layout.buffers().iter().find(|b| b.name == name).unwrap().bytes, bytes, "context {context}: {name}");
+            }
+        }
+        // The other kinds split by the context, as before.
+        for (context, splits) in [(64usize, 1usize), (512, 8), (960, 15), (1024, 16), (262_144, 16)] {
+            for kind in [MlaDraftKind::Dflash2, MlaDraftKind::CausalDflash2, MlaDraftKind::Ml4Dspark, MlaDraftKind::Ml4DsparkTp2] {
+                assert_eq!(MlaDraftProgramLayout::for_kind(kind, context).unwrap().splits, splits, "{kind:?} at {context}");
+            }
+        }
     }
 
     /// One line a slot: the tensors as `draft_model.safetensors` names them (after `dspark.`), their dtype and shape
@@ -367,6 +398,15 @@ mod tests {
         assert_eq!(layout.weights.resident_bytes().unwrap(), LING33_DSPARK_CHECKPOINT_BYTES as u64 + 254);
         assert_eq!(layout.weight_arena_requests().iter().map(|(_, bytes)| *bytes as u64).sum::<u64>(),
             LING33_DSPARK_CHECKPOINT_BYTES as u64 + 254);
+        // One recipe for the arena: each request is a weight owner under its name with its allocated bytes, so the
+        // arena's exact view check takes what the load asks for. The checkpoint's raw bytes are counted apart.
+        let requests = layout.immutable_arena_requests();
+        assert_eq!(requests, layout.owners().iter().filter(|o| o.id.starts_with("weight."))
+            .map(|o| (o.id.clone(), o.bytes)).collect::<Vec<_>>());
+        assert_eq!(requests.iter().find(|(name, _)| name == "weight.confidence_head.proj.bias").unwrap().1, 256);
+        let arena = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new("ling33/draft/0", requests.clone()).unwrap();
+        assert_eq!(arena.payload_bytes() as u64, LING33_DSPARK_CHECKPOINT_BYTES as u64 + 254);
+        assert_eq!(cfg.checkpoint_total_bytes(), LING33_DSPARK_CHECKPOINT_BYTES);
         assert_eq!(layout.weights.bf16_codebooks, 2 * 157_184 * 256 * 2);
         assert_eq!(layout.weights.max_load_staging, 0);
     }
@@ -489,8 +529,11 @@ mod tests {
         let (itemized, peak) = layout.demands(0).unwrap();
         assert_eq!(peak.bytes, device);
         drop(itemized);
-        // Pinned on the host: the ordered uploads of the metadata, the landing, and the rotary table's upload.
-        assert_eq!(owner("host.sync_h2d").bytes, 256);
+        // Pinned on the host: the ordered uploads of the metadata, the landing, and the synchronous upload's bank. A
+        // mounted load uploads a source in windows of at most 32 MiB; a Markov table (80 MB) fills one.
+        let step = cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
+        assert_eq!((step, layout.mount_step_bytes().unwrap(), layout.mount_bank_bytes().unwrap()), (32 << 20, step, step));
+        assert_eq!((owner("host.sync_h2d").bytes, owner("host.sync_h2d").shared_key.as_deref()), (step, Some("library/sync-h2d")));
         assert_eq!(owner("host.ordered.context_positions").bytes, 2048 * 3 * 8);
         assert!(owner("host.ordered.taps").on_use && !owner("host.ordered.native_positions").on_use);
     }

@@ -157,6 +157,9 @@ impl MlaDraftKind {
     pub fn is_dflash(self) -> bool { matches!(self, Self::Dflash2 | Self::CausalDflash2) }
     /// The anchor's row drafts a token too: a block of `n` rows gives `n` tokens, not `n - 1`.
     pub fn anchor_drafts(self) -> bool { !self.is_dflash() }
+    /// Parts the attention export always splits the keys into, where it does not follow the context: Ling-3.3's
+    /// launch passes 16 for any length, and its scratch is laid out for 16.
+    pub fn fixed_splits(self) -> Option<usize> { (self == Self::Ling33Dspark).then_some(16) }
     pub fn selector_top_k(self) -> usize {
         match self {
             Self::Dflash2 => 16,
@@ -190,7 +193,7 @@ impl MlaDraftProgramLayout {
         if !(1..=1_048_576).contains(&context) { return Err(MlaDraftLayoutError); }
         let heads = kind.heads();
         let pages = context.div_ceil(Self::PAGE);
-        let splits = pages.min(16);
+        let splits = kind.fixed_splits().unwrap_or(pages.min(16));
         let align = |n: usize| n.div_ceil(1024) * 1024;
         let partial_output_bytes = if splits > 1 { align(Self::ROWS * heads * splits * 512 * 2) } else { 0 };
         let partial_lse_bytes = if splits > 1 { align(Self::ROWS * heads * splits * 4) } else { 0 };

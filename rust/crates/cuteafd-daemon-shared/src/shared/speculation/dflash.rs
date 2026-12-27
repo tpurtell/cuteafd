@@ -3036,14 +3036,20 @@ impl<'a> DflashDrafter<'a> {
             *self.workspace.borrow_mut() = Some(self.workspace(self.max_sequences)?);
         }
         self.prime_metadata()?;
+        // A window's worth of context and one block behind it, or what a shorter compiled context holds.
+        let primed = match &self.context {
+            DraftContext::Mla(context) => TAP_ROWS.min(context.layout.program().context.saturating_sub(self.cfg.block)),
+            DraftContext::Gqa(_) => TAP_ROWS,
+        };
+        ensure!(primed > 0, "the drafter's context holds no row before a block");
         if matches!(self.context, DraftContext::Mla(_)) { self.reset_context(0, 0)?; }
         self.library.cuda_zero_bytes(self.taps.buffer, self.taps.buffer.bytes)?;
-        let context_rows = (0..TAP_ROWS).map(|tap_row| ContextRow { tap_row, slot: 0,
+        let context_rows = (0..primed).map(|tap_row| ContextRow { tap_row, slot: 0,
             position: tap_row }).collect::<Vec<_>>();
         if paired { self.update(&context_rows)?; }
         else { self.update_with(&context_rows, || Ok(()))?; }
         if matches!(self.context, DraftContext::Mla(_)) {
-            for slot in 0..self.slots { self.reset_context(slot, TAP_ROWS)?; }
+            for slot in 0..self.slots { self.reset_context(slot, primed)?; }
         }
         // SAFETY: this drafter owns its live startup stream.
         unsafe { self.library.cuda_stream_synchronize(self.stream)?; }
@@ -3053,7 +3059,7 @@ impl<'a> DflashDrafter<'a> {
         };
         for count in 1..=self.max_sequences {
             let sequences = (0..count).map(|slot| DraftSeq { slot, anchor: self.cfg.mask_token,
-                position: TAP_ROWS, valid_from: TAP_ROWS }).collect::<Vec<_>>();
+                position: primed, valid_from: primed }).collect::<Vec<_>>();
             let head = |_: *const c_void, out: *mut f32, rows: usize, stream: *mut c_void| {
                 let bytes = rows * self.cfg.vocab * 4;
                 // SAFETY: initialized scratch logits precede selection on this stream.
@@ -3073,7 +3079,7 @@ impl<'a> DflashDrafter<'a> {
             }
             for count in packed_counts {
                 let sequences = (0..count).map(|slot| DraftSeq { slot, anchor: self.cfg.mask_token,
-                    position: TAP_ROWS, valid_from: TAP_ROWS }).collect::<Vec<_>>();
+                    position: primed, valid_from: primed }).collect::<Vec<_>>();
                 let depth = if count == 1 { 1 } else { self.cfg.drafts() };
                 let depths = vec![depth; count];
                 let head = |_: *const c_void, out: *mut f32, rows: usize, stream: *mut c_void| {

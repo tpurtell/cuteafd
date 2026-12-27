@@ -616,6 +616,43 @@ impl MlaDraftRuntimeLayout {
             .map_err(|_| unsupported("draft window mark overflow"))
     }
 
+    /// The most bytes one step of a mounted load reads into pinned staging and uploads: a window of at most
+    /// [`STEP_BYTES`](cuteafd_loader_placement::shared::dense_read::STEP_BYTES) of each source, or whole heads of an
+    /// absorbed `kv_b`. The library keeps a synchronous upload bank of this size.
+    pub fn mount_step_bytes(&self) -> anyhow::Result<usize> {
+        use anyhow::{ensure, Context};
+        use cuteafd_loader_placement::shared::dense_read::{ReadBatch, STEP_BYTES};
+        let mut step = 0;
+        for weight in &self.weight_destinations {
+            let element = weight.packing.element_bytes();
+            if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
+            if weight.packing == MlaDraftPacking::Uk {
+                let heads = weight.shape[0];
+                let shape = &weight.sources.first().context("draft Uk source")?.1;
+                ensure!(heads > 0 && shape.len() == 2 && shape[0] % heads == 0, "draft absorption source geometry");
+                let head = (shape[0] / heads).checked_mul(shape[1]).and_then(|n| n.checked_mul(element))
+                    .context("draft absorption head overflow")?;
+                let per = STEP_BYTES / head;
+                ensure!(per > 0, "draft absorption head exceeds the mount's bank");
+                step = step.max(per.min(heads) * head);
+            } else {
+                for (_, shape) in &weight.sources {
+                    let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
+                    let row = columns.iter().try_fold(element, |bytes, &n| bytes.checked_mul(n))
+                        .context("draft read row overflow")?;
+                    step = step.max(ReadBatch::new(rows, row, row, STEP_BYTES)?.packed_bytes);
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    /// The pinned staging one mount keeps while it reads every weight destination, one after the other.
+    pub fn mount_bank_bytes(&self) -> anyhow::Result<usize> {
+        let step = self.mount_step_bytes()?;
+        Ok(if step == 0 { 0 } else { step.max(cuteafd_loader_placement::shared::dense_read::PINNED_FLOOR_BYTES) })
+    }
+
     pub fn buffer_bytes(&self) -> Result<u64> {
         self.buffers.iter().try_fold(0u64, |sum, b| sum.checked_add(b.bytes as u64)
             .ok_or_else(|| unsupported("MLA draft buffer total overflow")))

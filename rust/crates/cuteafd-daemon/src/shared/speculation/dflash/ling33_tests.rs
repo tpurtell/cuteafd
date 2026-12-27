@@ -76,6 +76,12 @@ impl Loaded<'_, '_> {
 /// Loads the drafter with the checkpoint's real geometry on memory that exists, from a sparse file with the
 /// checkpoint's header; the weights are bound and recorded, not filled.
 fn with_ling33(slots: usize, sequences: usize, format: MlaKvLayout, verify: impl FnOnce(&Loaded<'_, '_>) -> Result<()>) -> Result<()> {
+    with_ling33_at(8192, slots, sequences, format, verify)
+}
+
+/// [`with_ling33`] for requests of at most `context` tokens.
+fn with_ling33_at(context: usize, slots: usize, sequences: usize, format: MlaKvLayout,
+    verify: impl FnOnce(&Loaded<'_, '_>) -> Result<()>) -> Result<()> {
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
     let fixture = Fixture::build_for_tests()?;
@@ -91,15 +97,14 @@ fn with_ling33(slots: usize, sequences: usize, format: MlaKvLayout, verify: impl
         t(name, if *dtype == cuteafd_core::DType::F32 { "F32" } else { "BF16" }, shape)).collect::<Vec<_>>());
     let source = weights::Source::open_file(&path)?;
     let layout = MlaDraftRuntimeLayout::ling33(&cfg, GlmDraftCapacity::new(slots, sequences, cfg.block_size)?,
-        8192, 16384, library.sm_count()?, format)?;
+        context, 16384, library.sm_count()?, format)?;
     let entries = programs::manifest_entries(format, 4096)?;
     fixture.register_programs(&library, &entries)?;
     let manifest = root.path().join("programs.json");
     std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries}))?)?;
     let programs = library.programs()?.with_manifest(&manifest)?;
+    // The arena is planned from the layout's own requests, the one recipe there is; its views are exact.
     let requests = layout.immutable_arena_requests();
-    assert_eq!(requests, cfg.arena_requests().into_iter().map(|(name, bytes)| (name, bytes.max(256))).collect::<Vec<_>>(),
-        "the layout's weights are the checkpoint's arena requests");
     let planned = WeightArenaLayout::new("ling33/draft/1", requests.clone())?;
     let arena = DeviceWeightArena::new(device, planned.clone(), crate::shared::memory::TEST_ARENA)?;
     let base = arena.view(&requests[0].0, requests[0].1)?.buffer.ptr as usize;
@@ -369,6 +374,26 @@ fn ling33_rotary_shift_and_window_reach_the_staged_tables() -> Result<()> {
                 assert_eq!(ring_row as usize, slot * RING + (place + row) % RING, "ring row of slot {slot}");
             }
         }
+        Ok(())
+    })
+}
+
+/// A context shorter than 16 pages: the launch still passes 16 parts, and the layout has the scratch for them, so the
+/// round's checks pass and the round launches.
+#[test]
+fn ling33_drafts_with_a_short_compiled_context() -> Result<()> {
+    with_ling33_at(512, 1, 1, MlaKvLayout::Fp8, |loaded| {
+        let drafter = loaded.drafter;
+        assert_eq!(loaded.buffer("native_scratch").bytes, 67_371_008);
+        drafter.reset_context(0, 0)?;
+        drafter.update(&(0..20).map(|row| ContextRow { tap_row: row, slot: 0, position: row }).collect::<Vec<_>>())?;
+        let sequences = [DraftSeq { slot: 0, anchor: drafter.cfg.mask_token, position: 20, valid_from: 0 }];
+        let mut drafts = Vec::new();
+        let round = loaded.launches(|| { drafts = draft(loaded, &sequences, None)?; Ok(()) })?;
+        assert_eq!(round.iter().map(|launch| (launch.index, launch.scalars.clone())).collect::<Vec<_>>(), expected_round(&[25]));
+        check_round_operands(loaded, &round, 1);
+        assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [25]);
+        assert_eq!(drafts[0].tokens.len(), 5);
         Ok(())
     })
 }
