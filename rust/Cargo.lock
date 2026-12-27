@@ -3599,7 +3599,7 @@ checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
 [[package]]
 name = "nest-push"
 version = "0.9.5"
-source = "git+https://github.com/tpurtell/sparknest?rev=154c7324a8226199a6803da5b80b98eeccaeb13b#154c7324a8226199a6803da5b80b98eeccaeb13b"
+source = "git+https://github.com/tpurtell/sparknest?rev=849f9868bcc9448943b1f9d54a9df535ca3fdaab#849f9868bcc9448943b1f9d54a9df535ca3fdaab"
 dependencies = [
  "libc",
  "nix",
