@@ -77,6 +77,7 @@ pub fn only_whole_blocks_are_drafted(fixture: &cuteafd_ffi::native_library_lifet
             Ok(draft_fixed(library, drafter, sequences, depths).with_context(|| format!("{left} rows before the end"))?
                 .into_iter().map(|draft| (draft.tokens, draft.features, draft.confidence)).collect())
         };
+        assert!(draft(&[end], Some(&[1, 1])).is_err(), "two depths for one sequence, {left} rows left");
         // Full depth, and then another depth for each; the one at the end has the larger.
         for depths in [None, Some([all, all / 2])] {
             let [end_depth, far_depth] = depths.unwrap_or([all; 2]);

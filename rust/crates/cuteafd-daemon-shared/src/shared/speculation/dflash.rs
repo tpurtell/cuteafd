@@ -3194,6 +3194,7 @@ impl<'a> DflashDrafter<'a> {
             DraftContext::Gqa(_) => None,
             DraftContext::Mla(context) => Some(context.layout.cache().layers[0].context()),
         };
+        ensure!(depths.is_none_or(|depths| depths.len() == sequences.len()), "draft depths are one for each sequence");
         // Host rows (`DraftInput::Rows`) need no selection: only a GQA drafter takes them, and it keeps every sequence.
         let count = sequences.len();
         draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
@@ -3820,6 +3821,7 @@ pub fn replay_with(drafter: &(impl ReplayDrafter + ?Sized), tokens: &[u32], gree
             let timer = std::time::Instant::now();
             let draft = draft(&[DraftSeq { slot: 0, anchor: tokens[p], position: p, valid_from: 0 }], &rows)?.remove(0);
             seconds.push(timer.elapsed().as_secs_f64());
+            ensure!(draft.len() >= drafts, "no whole draft at anchor {p}: the drafter's context ends before the replay does");
             if rows_seen.len() < 64 {
                 rows_seen.push(drafter.last_hidden(1)?.chunks_exact(2)
                     .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect::<Vec<f32>>());
