@@ -10,9 +10,11 @@ overrides that default; `--scope` selects families or cards for development buil
 while publication requires `all` and complete image inventories.
 
 Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
-`SPECULATOR=auto` selects `inclusionAI/Ling-3.3-flash-dspark` at
-`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`. Download it separately or use
-`SPECULATOR=off`. The launcher accepts `SPECULATOR_MODEL_ID` and
+`SPECULATOR` unset or `auto` serves without a drafter, because the server
+cannot run one yet (#1396). `SPECULATOR=dspark` selects
+`inclusionAI/Ling-3.3-flash-dspark` at
+`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`, which the server refuses until
+then. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
 layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the

@@ -173,18 +173,7 @@ impl Runner for Units<'_, '_> {
     }
 }
 
-/// What the drafter knows of a request (#1396).
-#[derive(Default)]
-pub struct DraftState {
-    anchor: Option<u32>,
-    ready: bool,
-}
-
-impl scheduler::DraftState for DraftState {
-    fn pending_rows(&self) -> usize { usize::from(self.ready && self.anchor.is_some()) }
-    fn close(&mut self, token: u32) { self.anchor = Some(token); }
-    fn restored(&mut self, _: usize) { self.ready = false; }
-}
+pub use crate::shared::draft::state::DraftState;
 
 /// The sizes the plan has fixed.
 #[derive(Debug, Clone, Copy)]

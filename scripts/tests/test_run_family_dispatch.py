@@ -4253,16 +4253,21 @@ def _ling33_config(suffix=""):
     return next(case["config"] for case in cases if case["name"].startswith(f"Ling-3.3-flash{suffix} @"))
 
 
-@pytest.mark.parametrize("rtx,sparks,spec", [(1, 4, ""), (2, 0, "SPECULATOR=off\n")])
+@pytest.mark.parametrize("rtx,sparks,spec", [
+    (1, 4, "SPECULATOR=dspark\n"), (2, 0, "SPECULATOR=off\n"), (1, 4, ""), (1, 4, "SPECULATOR=auto\n"),
+])
 def test_ling33_launch(tmp_path, rtx, sparks, spec):
+    # Until the server can run the drafter (#1396), only an explicit SPECULATOR=dspark selects it.
+    drafts = "dspark" in spec
     result = _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
         f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
         "PREFILL_ROWS=2752\nMLA_KV_CACHE=i8\nVISION=off\n", extra_args=("--wip", "ling33-test"),
-        stage_ling33_dspark=not spec,
+        stage_ling33_dspark=drafts,
     )
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
+    assert ("note: Ling-3.3 serves without a drafter" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
     serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
@@ -4271,8 +4276,8 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     assert "--mtp" not in serve and "--native-mtp-layers" not in plan
     assert "--prefill-packing exact" in serve
     assert ("--split-device 1" in serve) == (rtx == 2)
-    assert _kv_flag(plan, "--speculator") == ("off" if spec else "dspark")
-    if not spec:
+    assert _kv_flag(plan, "--speculator") == ("dspark" if drafts else "off")
+    if drafts:
         draft = _kv_flag(plan, "--drafter-snapshot")
         assert draft == _kv_flag(serve, "--draft")
         assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
@@ -4321,7 +4326,7 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
-    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=dspark\n" + override)
     assert result.returncode != 0, result.stderr
     assert f"hf download {model} --revision {revision}" in result.stderr
     assert "serve-ling33 --snapshot" not in result.stderr
@@ -4335,7 +4340,7 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
     result = _family_launch_result(
         tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
-        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
         f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
         "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
         "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
