@@ -102,7 +102,7 @@ for no drafter unless `SPECULATOR=dspark` is set.
 ## The drafter
 
 `inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
-`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501)**, so the default
+`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package: one pass of the drafter takes 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514). Whether it gains against no drafter is measured with the published packages**, so the default
 stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 

@@ -1160,7 +1160,7 @@ results.
 
 #### The drafter of Ling-3.3-flash
 
-`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501).** That is why `auto` means `off`.
+`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It has run on two RTX with the 2-bit test package: one pass of the drafter takes 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514). Whether it gains against no drafter is measured with the published packages.** Until then `auto` means `off`.
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
@@ -1169,6 +1169,8 @@ right. A launch that names the older revision is refused.
 - It proposes up to 4 tokens for each request. The model checks them in its next step and keeps those it would have
   chosen itself, so an answer is the model's own whether a proposal is right or not.
 - It is whole on one card: the only one, or the second of two. It reads the model after layers 56, 64 and 72.
+- Its routed experts run as one grouped program a layer, which reads each expert that a pass uses once, not once for
+  every row. With 16 requests a pass is two launches (12 and 4 requests), because the programs take 64 rows.
 - It keeps the last 2,048 positions of each request in rings of 2,112 rows on three layers. `DRAFT_KV_CACHE` sets
   their format, independent of `MLA_KV_CACHE`.
 - A request with fewer than 5 positions left in its context goes on without proposals.
