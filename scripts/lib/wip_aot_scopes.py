@@ -66,7 +66,7 @@ NATIVE_FP8_SLUGS = {
     'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214',
     'glm-5.3', 'glm-5.3-flash',
     'mimo-v2.6-flash', 'mimo-v2.6-flash-mopd', 'mimo-v2.6-pro', 'mimo-v2.6-pro-mopd',
-    'step-5-preview',
+    'step-5-preview', 'ling-3.3-flash',
 }
 
 
@@ -1321,22 +1321,26 @@ def family_scopes(cards, config_reader):
                     raise ValueError(f'GLM-5.4 Spark experts need 2 or 4 Sparks, not {count}')
                 counts.add(f'glm:fitq={count}')
         if family == 'ling33':
-            # Coordinator T2 CSA/KDA/MLA programs + shared Ling FFN/router + dual-activation FITQ 2.0 slot packages
-            # (`ling33_unclamped` for L4..63 silu, `ling33_clamp10` for L64..71 silu_post_clamp(10.0)).
             env['CUTEAFD_WIP_LING33_AOT'] = 'ON'
-            if not is_fitq2_card:
-                raise ValueError('Ling-3.3-flash WIP AOT currently supports FITQ 2.0 checkpoints only')
-            native, _ = fitq2_native_scopes(family, values)
-            scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
-            if count:
-                if count == 6:
-                    raise ValueError(
-                        'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
-                        '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
-                    )
-                if count not in (1, 2, 4):
-                    raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 0, 1, 2 or 4 Sparks, not {count}')
-                counts.update((f'ling33_unclamped:fitq={count}', f'ling33_clamp10:fitq={count}'))
+            if is_fitq2_card:
+                native, _ = fitq2_native_scopes(family, values)
+                scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
+                if count:
+                    if count == 6:
+                        raise ValueError(
+                            'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
+                            '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
+                        )
+                    if count not in (1, 2, 4):
+                        raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 0, 1, 2 or 4 Sparks, not {count}')
+                    counts.update((f'ling33_unclamped:fitq={count}', f'ling33_clamp10:fitq={count}'))
+            else:
+                fmt = config_quant_format(card_config) if card_config is not None else model_id_format(card_model)
+                if fmt != 'fp8' or not 0 <= count <= 8:
+                    raise ValueError('Ling-3.3-flash requires FITQ 2.0 or native FP8 (0..8 Sparks)')
+                scopes.update(f'{g}:fp8' for g in spark_packages.LING33_FP8_GEOMETRIES)
+                if count:
+                    counts.update(f'{scope}={count}' for scope in scopes)
         if family == 'hy4':
             env['CUTEAFD_WIP_HY4_AOT'] = 'ON'
             suffix = exl3_codebook_suffix(family, values)

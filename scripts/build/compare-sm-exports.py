@@ -115,11 +115,18 @@ EXL3_CAPACITIES = "1,16,80,128,256,1024,2048,2752,4096"
 # Kimi K3 merges up to three 2752-row wave units, so its packed extents reach
 # 8256 rows and its warp-specialized cells cover every capacity above 2752.
 EXL3_CAPACITIES_KIMIK3 = EXL3_CAPACITIES + ",5504,8256"
-ROUTED_GEOMETRIES = ("mimo", "mimop", "mimof", "glm", "glmf", "qwen4",
+_packages = load_file("spark_packages", ROOT / "python/tools/lib/spark_packages.py")
+LING33_FP8_GEOMETRIES = _packages.LING33_FP8_GEOMETRIES
+LING33_FP8_CAPACITIES = _packages.LING33_FP8_CAPACITIES
+ROUTED_GEOMETRIES = (*LING33_FP8_GEOMETRIES, "mimo", "mimop", "mimof", "glm", "glmf", "qwen4",
                      "glm_nvfp4", "glmf_nvfp4", "qwen4_nvfp4", "glmfdense_nvfp4",
                      "glm_nvfp4a4", "glmf_nvfp4a4", "qwen4_nvfp4a4", "glmfdense_nvfp4a4",
                      "step5", "step5_nvfp4", "step5_bf16", "minimax_nvfp4a4")
 EXL3_GEOMETRIES = ("dsv4p", "glm", "glmf", "qwen4", "kimik3", "ml4")
+
+
+def routed_capacities(geometry, default=FP8_MOE_CAPACITIES):
+    return LING33_FP8_CAPACITIES if geometry in LING33_FP8_GEOMETRIES else default
 
 
 def sha(data):
@@ -360,21 +367,21 @@ def jobs(scope):
         result.append((f"v41-nvfp4-{role}", "export_b12x_v41_nvfp4_aot.py",
                        ["--role", role, "--rows", V41_CAPACITIES, "--tile-m", "16", "--output-shards", "0"]))
     result.extend((f"routed-{geometry}", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES])
+                   ["--geometry", geometry, "--capacities", routed_capacities(geometry)])
                   for geometry in ROUTED_GEOMETRIES)
     result.extend((f"routed-{geometry}-tp2", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES, "--layouts", "tp2", "--exact-slices"])
+                   ["--geometry", geometry, "--capacities", routed_capacities(geometry), "--layouts", "tp2", "--exact-slices"])
                   for geometry in ROUTED_GEOMETRIES if not geometry.startswith("glmfdense"))
     result.append(("routed-mimop-tp6", "package_fp8_moe_aot.py",
                    ["--geometry", "mimop", "--capacities", FP8_MOE_CAPACITIES,
                     "--layouts", "tp6", "--exact-slices"]))
-    geometry_worlds = load_file("spark_packages", ROOT / "python/tools/lib/spark_packages.py").geometry_worlds
+    geometry_worlds = _packages.geometry_worlds
     for geometry in (geometry for geometry in ROUTED_GEOMETRIES if not geometry.startswith("glmfdense")):
         layouts = ",".join(f"tp{world}" for world in geometry_worlds(geometry))
         bf16_only = geometry.endswith(("_bf16", "_nvfp4", "_nvfp4a4"))
         for input_format in (("bf16",) if bf16_only else ("wire", "bf16")):
             result.append((f"routed-{geometry}-spark-{input_format}", "package_fp8_moe_aot.py",
-                           ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES,
+                           ["--geometry", geometry, "--capacities", routed_capacities(geometry),
                             "--layouts", layouts, "--exact-slices", "--role", "spark",
                             "--input", input_format]))
     for geometry, bits in (("qwen4", "4,5"), ("glm", "4,5"), ("glmf", "3,4"),

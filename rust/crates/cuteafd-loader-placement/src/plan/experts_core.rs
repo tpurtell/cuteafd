@@ -412,7 +412,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
     let mxfp8 = format == "mxfp8" && family == "inkling2";
     let mxfp4 = is_mxfp4_spark_package(family, format);
-    let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5");
+    let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5" | "ling33" | "ling33_post10");
     let bf16 = family == "step5" && format == "bf16";
     if !(exl3 || nvfp4 || mxfp4 || fp8 || bf16 || mxfp8) {
         return Err(SparkRecipeRefusal::UnknownPackage(package.into()));

@@ -312,6 +312,34 @@
    ]
   ],
   [
+   "fp8/fp8-ling33",
+   "package_fp8_moe_aot.py",
+   [
+    "--geometry",
+    "ling33",
+    "--capacities",
+    "1,16,64,128,256,1024,2752,4096",
+    "--layouts",
+    "tp1,tp2",
+    "--role",
+    "coordinator"
+   ]
+  ],
+  [
+   "fp8/fp8-ling33_post10",
+   "package_fp8_moe_aot.py",
+   [
+    "--geometry",
+    "ling33_post10",
+    "--capacities",
+    "1,16,64,128,256,1024,2752,4096",
+    "--layouts",
+    "tp1,tp2",
+    "--role",
+    "coordinator"
+   ]
+  ],
+  [
    "fp8/fp8-mimof",
    "package_fp8_moe_aot.py",
    [

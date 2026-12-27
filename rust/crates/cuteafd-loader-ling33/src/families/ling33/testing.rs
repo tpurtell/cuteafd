@@ -207,6 +207,57 @@ pub fn write_stock_package(
     });
 }
 
+/// Every tensor of the official FP8 checkpoint, as its headers have them: FP8 with block scales in KDA q, k, v, f, g
+/// and o, MLA q_a, q_b, kv_a and dense, and every FFN and expert; everything else as in the FITQ package's exact form.
+pub fn official_tensors(cfg: &Ling33Config) -> Vec<cuteafd_loader_placement::plan::testing::Tensor> {
+    use cuteafd_loader_placement::plan::testing::fp8;
+    let mut out = Vec::new();
+    for (name, tensor) in catalog::expected(cfg) {
+        let shape = tensor.shape;
+        let stem = name.strip_suffix(".weight").unwrap_or(&name);
+        match (tensor.role, tensor.forms) {
+            (Role::Expert { operand: Operand::GateUp, .. }, _) => {
+                let prefix = name.strip_suffix("gate_up").unwrap();
+                for projection in ["gate_proj", "up_proj"] {
+                    out.extend(fp8(&format!("{prefix}{projection}"), shape[0] / 2, shape[1], None));
+                }
+            }
+            (Role::Expert { .. }, _) => {
+                out.extend(fp8(&format!("{}down_proj", name.strip_suffix("down").unwrap()), shape[0], shape[1], None));
+            }
+            (Role::Layer { .. }, Forms::Core)
+            | (Role::Layer { operand: Operand::F | Operand::G | Operand::KvA, .. }, _) => {
+                out.extend(fp8(stem, shape[0], shape[1], None));
+            }
+            (_, Forms::F32) => out.push((name, "F32", shape)),
+            _ => out.push((name, "BF16", shape)),
+        }
+    }
+    out
+}
+
+/// The official checkpoint as `config.json` and one shard of real headers over a hole.
+pub fn write_official_snapshot(dir: &Path) {
+    let config = official_config();
+    let cfg = Ling33Config::from_hf(&config).unwrap();
+    cuteafd_loader_placement::plan::testing::write_snapshot(dir, &config, &official_tensors(&cfg), None);
+}
+
+#[test]
+fn official_tensors_are_those_of_the_published_headers() {
+    let tensors = official_tensors(&Ling33Config::from_hf(&official_config()).unwrap());
+    let bytes = |dtype: &str| tensors.iter().filter(|(_, d, _)| *d == dtype)
+        .map(|(_, _, shape)| shape.iter().product::<usize>()).sum::<usize>();
+    // inclusionAI/Ling-3.3-flash at dc830a57: 106,243 tensors and 105,078 block scales in 566,654,500,960 bytes.
+    assert_eq!((tensors.len(), tensors.iter().filter(|(name, ..)| name.ends_with("_scale_inv")).count()), (211_321, 105_078));
+    assert_eq!(bytes("F8_E4M3") + 2 * bytes("BF16") + 4 * bytes("F32"), 566_654_500_960);
+    let shape = |name: &str| tensors.iter().find(|(n, ..)| n == name).map(|(_, dtype, shape)| (*dtype, shape.clone())).unwrap();
+    // The last block of kv_a's 576 rows has 64.
+    assert_eq!(shape("model.layers.7.attention.kv_a_proj_with_mqa.weight"), ("F8_E4M3", vec![576, 4096]));
+    assert_eq!(shape("model.layers.7.attention.kv_a_proj_with_mqa.weight_scale_inv"), ("F32", vec![5, 32]));
+    assert_eq!(shape("model.layers.0.attention.f_proj.weight_scale_inv"), ("F32", vec![64, 32]));
+}
+
 /// All 10 dense FITQ 2.0 codes in `(codebook_name, core_width_bits, suffix)` form.
 const DENSE_CODE_SPECS: [(&str, usize, &str); 10] = [
     ("fitq_fq2", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2, "_fq2"),

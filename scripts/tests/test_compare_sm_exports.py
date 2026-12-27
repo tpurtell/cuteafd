@@ -1752,6 +1752,7 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
         (checkout / "scripts/build/compare-sm-exports.py").write_text(
             (ROOT / "scripts/build/compare-sm-exports.py").read_text()
         )
+    shutil.copy2(ROOT / "python/tools/lib/spark_packages.py", real_wt / "python/tools/lib/spark_packages.py")
     (real_wt / "python/tools/lib/v41_capacities.py").write_text(
         "TARGET_CAPACITIES = (1, 16)\nDRAFT_CAPACITIES = (1, 16)\nPROJECTION_CAPACITIES = (1, 16)\n"
     )
@@ -1815,7 +1816,7 @@ def placement_worktree(tmp_path, monkeypatch):
                  "scripts/build/package-pmul-programs.py",
                  "scripts/build/verify-sparkinfer-source.py", "scripts/build/placement-jobs.json",
                  "scripts/build/assert-build-filesystem.py", "python/tools/lib/v41_capacities.py",
-                 "rust/crates/cuteafd-core/src/dspark_verify.rs"):
+                 "python/tools/lib/spark_packages.py", "rust/crates/cuteafd-core/src/dspark_verify.rs"):
         target = repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, target)
@@ -2298,7 +2299,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
             'exl3/exl3-step5-k46', 'exl3/exl3-muse-k45', 'exl3/exl3-ml4-k45',
             'exl3/exl3-qwen4-k45', 'exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1',
             'exl3/exl3-ernie55f-k45-mul1', 'exl3/exl3-v41-k2p53-mul1', 'exl3/exl3-v41_dspark-k34-mul1',
-            'fp8/fp8-mimop', 'fp8/fp8-mimof'} <= names
+            'fp8/fp8-mimop', 'fp8/fp8-mimof', 'fp8/fp8-ling33', 'fp8/fp8-ling33_post10'} <= names
     for pkg, expected_bits in (
         ('exl3/exl3-hy4f-k45-mul1', '4,5'),
         ('exl3/exl3-hy4-k45-mul1', '4,5'),
@@ -2312,7 +2313,9 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert set(publisher.V41_MANIFESTS) <= names
     for name, exporter, extra in jobs:
         if name.startswith(('fp8/', 'bf16/')):
-            assert extra[extra.index('--capacities') + 1] == publisher.fp8_capacities()
+            expected = ('1,16,64,128,256,1024,2752,4096' if name.startswith('fp8/fp8-ling33')
+                        else publisher.fp8_capacities())
+            assert extra[extra.index('--capacities') + 1] == expected
         elif name.startswith('exl3/'):
             expected = (compare_sm.EXL3_CAPACITIES_KIMIK3 if name == 'exl3/exl3-kimik3-k23'
                         else compare_sm.EXL3_CAPACITIES)
@@ -2368,7 +2371,10 @@ def test_native_placement_jobs_follow_fp8_recipe_not_exl3_policy(monkeypatch):
     jobs = publisher.export_jobs()
     native = [extra for name, _, extra in jobs if name.startswith(('fp8/', 'bf16/'))]
     assert native
-    assert all(extra[extra.index('--capacities') + 1] == changed for extra in native)
+    for extra in native:
+        geometry = extra[extra.index('--geometry') + 1]
+        expected = compare_sm.LING33_FP8_CAPACITIES if geometry in ('ling33', 'ling33_post10') else changed
+        assert extra[extra.index('--capacities') + 1] == expected
     assert {name: extra[extra.index('--capacities') + 1]
             for name, _, extra in jobs if name.startswith('exl3/')} == exl3_before
 

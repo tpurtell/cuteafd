@@ -438,10 +438,25 @@ def test_ling33_shared_projection_union(ling3_env, monkeypatch):
     exporter, live, _ = ling3_env
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
     monkeypatch.setattr(ling33, "programs", lambda **kw: ())
+    def fp8(n, k, rows, output, static=False):
+        return (n, k, rows, output, static)
+
     work = []
-    ling33.append_projections(work, lambda k, n: (k, n))
+    ling33.append_projections(work, lambda k, n: (k, n), fp8)
     ctx = _context(("ling33",))
     ling33.append_live_work(work, ctx)
+    # The official checkpoint's dense FP8 matrices: q_a and kv_a apart, whole MLA on either card, and the
+    # KDA and FFN halves with F32 partials. Prefill is the static route only.
+    dense = {(1536, 4096, ""), (576, 4096, ""), (12288, 1536, ""), (4096, 8192, ""), (8192, 4096, ""),
+             (10240, 4096, ""), (4096, 10240, ""), (1280, 4096, ""), (4096, 1280, ""),
+             (4096, 4096, ""), (4096, 4096, "_f32"), (5120, 4096, ""), (4096, 5120, "_f32"),
+             (640, 4096, ""), (4096, 640, "_f32")}
+    native = {f"native_attention_n{n}_k{k}_{stage}" for n, k, out in dense for stage in (
+        f"m64{out}", f"m64{out}_live", f"m128{out}", f"m128{out}_live", f"m4096{out}_static")}
+    entries = [e for e in work if e[0] == "native_attention"]
+    assert {f"{f}_{s}" for f, s, *_ in entries} == native and len(entries) == len(native) == 75
+    assert {fn()[:2] for f, s, _, _, fn in entries if not s.endswith("_live")} == {(n, k) for n, k, _ in dense}
+    work = [e for e in work if e[0] != "native_attention"]
     expected = set()
     for family, dense, shared in (("ling3", 10240, 1280), ("ling32", 5120, 640)):
         expected.add(f"{family}_expert_input_quant")
@@ -459,10 +474,11 @@ def test_ling33_shared_projection_union(ling3_env, monkeypatch):
     mixed = [item for tp in (1, 2) for item in (
         *exporter.coordinator_ffn_programs(tp=tp), *exporter.expert_wire_programs(tp=tp))]
     mixed += live.ling3_live_twins(mixed)
-    ling33.append_projections(mixed, lambda k, n: (k, n))
+    exporter.append_ling3_native_fp8_projections(mixed, tps=(1, 2), compile_fp8=fp8)
+    ling33.append_projections(mixed, lambda k, n: (k, n), fp8)
     ling33.append_live_work(mixed, ctx)
     names = [f"{f}_{s}" for f, s, *_ in mixed]
-    assert expected <= set(names) and len(set(names)) == len(names)
+    assert expected | native <= set(names) and len(set(names)) == len(names)
 
 
 def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):

@@ -26,6 +26,15 @@ set(CUTEAFD_FP8_MOE_BF16_FAMILIES "" CACHE STRING
   "FP8 expert families (mimo;glm;...) that also get a BF16-input Spark package")
 list(GET CUDAToolkit_INCLUDE_DIRS 0 CUTEAFD_FP8_MOE_CUDA_INCLUDE)
 set(CUTEAFD_FP8_MOE_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/package_fp8_moe_aot.py")
+# The compiler, SM comparison and placement publisher read the same recipe.
+# Reconfigure on edits so the generated per-geometry stamps change too.
+if("ling33:fp8" IN_LIST CUTEAFD_EXPERT_FAMILIES OR "ling33_post10:fp8" IN_LIST CUTEAFD_EXPERT_FAMILIES)
+  set(fp8_registry "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/spark_packages.py")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fp8_registry}")
+  execute_process(COMMAND "${Python3_EXECUTABLE}" -I -c
+    "import runpy, sys; print(runpy.run_path(sys.argv[1])['LING33_FP8_CAPACITIES'])" "${fp8_registry}"
+    OUTPUT_VARIABLE ling33_fp8_capacities OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+endif()
 set(CUTEAFD_FP8_MOE_MANIFESTS)
 set(CUTEAFD_FP8_MOE_ENTRIES)
 foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
@@ -44,7 +53,7 @@ foreach(entry IN LISTS CUTEAFD_FP8_MOE_ENTRIES)
   if(NOT entry MATCHES ":(fp8|mxfp4|nvfp4|nvfp4a4|bf16|mxfp8)$")
     continue()
   endif()
-  if(entry MATCHES "^(mimo|mimop|mimof|glm|glmf|qwen4|step5):fp8$")
+  if(entry MATCHES "^(mimo|mimop|mimof|glm|glmf|qwen4|step5|ling33|ling33_post10):fp8$")
     set(geometry "${CMAKE_MATCH_1}")
     set(count_family "${CMAKE_MATCH_1}")
     set(package "${CMAKE_CURRENT_BINARY_DIR}/fp8/fp8-${geometry}")
@@ -95,7 +104,7 @@ foreach(entry IN LISTS CUTEAFD_FP8_MOE_ENTRIES)
     set(count_family "${CMAKE_MATCH_1}")
     set(package "${CMAKE_CURRENT_BINARY_DIR}/fp8/fp8-${CMAKE_MATCH_1}-${CMAKE_MATCH_2}")
   else()
-    message(FATAL_ERROR "FP8 expert family ${entry} must be (mimo|mimop|mimof|glm|glmf|qwen4):fp8 (mimof/mimop: MXFP4 weights) \
+    message(FATAL_ERROR "FP8 expert family ${entry} must be (mimo|mimop|mimof|glm|glmf|qwen4|step5|ling33|ling33_post10):fp8 (mimof/mimop: MXFP4 weights) \
 or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts) or inkling2:mxfp8 (MXFP8 W8A8) or inkling2:nvfp4a4 (native dynamic-amax NVFP4 W4A4)")
   endif()
   # Both roles carry exact layouts where TP slices differ in width; RTX TP2
@@ -137,15 +146,20 @@ or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts
      AND geometry STREQUAL "nemochonk_nano" AND CUTEAFD_FP8_MOE_ROLE STREQUAL "spark")
     list(APPEND requested_layouts --wip-nano-reply)
   endif()
+  set(capacities "${CUTEAFD_FP8_MOE_CAPACITIES}")
+  if(geometry MATCHES "^ling33(_post10)?$")
+    # ABI7 holds eight capacities. Keep m64 and both prefill wave sizes.
+    set(capacities "${ling33_fp8_capacities}")
+  endif()
   set(stamp "${CMAKE_CURRENT_BINARY_DIR}/fp8_moe_${geometry}.stamp")
-  file(GENERATE OUTPUT "${stamp}" CONTENT "abi=7|build=${CUTEAFD_BUILD_KIND}|role=${CUTEAFD_FP8_MOE_ROLE}|capacities=${CUTEAFD_FP8_MOE_CAPACITIES}|${exact_slices}|${requested_layouts}\n")
+  file(GENERATE OUTPUT "${stamp}" CONTENT "abi=7|build=${CUTEAFD_BUILD_KIND}|role=${CUTEAFD_FP8_MOE_ROLE}|capacities=${capacities}|${exact_slices}|${requested_layouts}\n")
   add_custom_command(
     OUTPUT "${package}/manifest.json"
     COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${package}"
     COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
       ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CUTEAFD_FP8_MOE_TOOL}" build
-      --role "${CUTEAFD_FP8_MOE_ROLE}" --geometry "${geometry}" --capacities "${CUTEAFD_FP8_MOE_CAPACITIES}" ${exact_slices} ${requested_layouts}
+      --role "${CUTEAFD_FP8_MOE_ROLE}" --geometry "${geometry}" --capacities "${capacities}" ${exact_slices} ${requested_layouts}
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/fp8_moe_exports/${geometry}" --output "${package}"
       --cxx "${CMAKE_CXX_COMPILER}" --cuda-include "${CUTEAFD_FP8_MOE_CUDA_INCLUDE}"
       --cuda-libdir "$<TARGET_FILE_DIR:CUDA::cudart>" --runtime "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}"
@@ -167,7 +181,7 @@ or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts
       COMMAND "${CMAKE_COMMAND}" -E rm -rf "${wire_package}"
       COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
         ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CUTEAFD_FP8_MOE_TOOL}" build
-        --role spark --input nvfp4 --geometry "${geometry}" --capacities "${CUTEAFD_FP8_MOE_CAPACITIES}" ${exact_slices} ${requested_layouts}
+        --role spark --input nvfp4 --geometry "${geometry}" --capacities "${capacities}" ${exact_slices} ${requested_layouts}
         --build-dir "${CMAKE_CURRENT_BINARY_DIR}/fp8_moe_exports_nvfp4w/${geometry}" --output "${wire_package}"
         --cxx "${CMAKE_CXX_COMPILER}" --cuda-include "${CUTEAFD_FP8_MOE_CUDA_INCLUDE}"
         --cuda-libdir "$<TARGET_FILE_DIR:CUDA::cudart>" --runtime "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}"
@@ -187,7 +201,7 @@ or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts
       COMMAND "${CMAKE_COMMAND}" -E rm -rf "${bf16_package}"
       COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
         ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CUTEAFD_FP8_MOE_TOOL}" build
-        --role spark --input bf16 --geometry "${geometry}" --capacities "${CUTEAFD_FP8_MOE_CAPACITIES}" ${exact_slices} ${requested_layouts}
+        --role spark --input bf16 --geometry "${geometry}" --capacities "${capacities}" ${exact_slices} ${requested_layouts}
         --build-dir "${CMAKE_CURRENT_BINARY_DIR}/fp8_moe_exports_bf16/${geometry}" --output "${bf16_package}"
         --cxx "${CMAKE_CXX_COMPILER}" --cuda-include "${CUTEAFD_FP8_MOE_CUDA_INCLUDE}"
         --cuda-libdir "$<TARGET_FILE_DIR:CUDA::cudart>" --runtime "${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}"
