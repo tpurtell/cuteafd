@@ -45,6 +45,10 @@ pub struct Plan<'p, M> {
     pub rows: usize,
     /// The rows that decode steps run with.
     pub buckets: &'p [usize],
+    /// BF16 `(k, n)` shapes (such as TP2 input-split `down_proj` / `o_proj` in a standalone family
+    /// build) whose `_live` twin is preferred when exported but optional when absent; the base
+    /// ordered-K16 program then computes the full bucket safely.
+    pub optional_bf16_live: BTreeSet<(usize, usize)>,
 }
 
 /// The rows of a decode step that count, as the card has them: of the whole step, and of its rows from 64 on. A step runs in a
@@ -105,7 +109,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     /// The programs are loaded on `device`.
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, weights: &impl Matrices<'a, Matrix = M>, plan: Plan<'_, M>) -> Result<Self> {
         let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, joined_bytes, prefill, decode, gpus,
-            rows, buckets } = plan;
+            rows, buckets, optional_bf16_live } = plan;
         let twins = |what: &str, missing: Vec<String>| twins(family, what, missing);
         let mut exact = BTreeSet::new();
         let mut encoded = BTreeMap::new();
@@ -123,7 +127,14 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
         let bf16 = device.run(|| {
             let mut bf16 = DraftProjections::load_base_only(programs, &Vec::from_iter(exact), rows)?;
-            twins("its BF16 matrices", bf16.bind_live(programs))?;
+            let optional_names: BTreeSet<String> = optional_bf16_live.iter()
+                .map(|&(k, n)| cuteafd_ffi::live_program_name(&cuteafd_ffi::draft_projection::ProjectionOutput::Bf16.program_name(k, n)))
+                .collect();
+            // Never ignore malformed or unloadable twins (`"{name} (...)"`); only plain absent optional twins.
+            let missing: Vec<String> = bf16.bind_live(programs).into_iter()
+                .filter(|issue| !optional_names.contains(issue))
+                .collect();
+            twins("its BF16 matrices", missing)?;
             Ok(bf16)
         })?;
         let scratch = layout.map(|layout| ProjectionLayout { extents: layout.extents.clone(), rows: layout.rows }.allocate_packed(device, scratch_tag))
@@ -227,24 +238,35 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
     }
 
-    /// This GPU's half of a matrix split by its inputs, in BF16 and before the output transform, for [`Self::join`].
-    /// `sum` takes the FP32 rows that it is rounded from.
+    /// This GPU's half of a matrix split by its inputs, in BF16 (before the output transform when encoded),
+    /// for [`Self::join`]. `sum` takes the FP32 rows that an encoded matrix is rounded from.
     ///
     /// # Safety
     /// As for [`Self::launch`].
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn half(&self, weights: &impl Matrices<'a, Matrix = M>, shape: [usize; 2], layer: usize, matrix: M, live: Option<Live>,
         rows: usize, input: Buffer, sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
-        let Loaded::Encoded(weight) = weights.matrix(layer, matrix)? else { bail!("layer {layer} {matrix:?}: two GPUs only share it encoded") };
         let count = rows * shape[1];
         ensure!(input.bytes >= rows * shape[0] * 2 && output.bytes >= count * 2, "layer {layer} {matrix:?}: {rows} rows do not fit");
-        self.core(weight, shape, live, rows, input, sum, stream)?;
-        let (narrow, _) = self.halves.as_ref().context("a half on one GPU")?;
-        let (from, to) = (Buffer { bytes: count * 4, ..sum }, Buffer { bytes: count * 2, ..output });
-        match live {
-            // SAFETY: the caller's contract; the count lies on the same device.
-            Some(live) => unsafe { retain_partial_live(narrow, from, to, rows, shape[1], live.all.live_rows_ptr(), stream) },
-            None => retain_partial(narrow, from, to, count, stream),
+        match weights.matrix(layer, matrix)? {
+            Loaded::Bf16(weight) => {
+                let output = Buffer { bytes: count * 2, ..output };
+                let live_ptr = live
+                    .filter(|_| self.bf16.has_live_shape(shape[0], shape[1]))
+                    .map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
+                // SAFETY: the caller's contract; the extents were checked.
+                Ok(unsafe { self.bf16.launch_live(input.ptr, weight.ptr, output, rows, shape[0], shape[1], live_ptr, stream)? })
+            }
+            Loaded::Encoded(weight) => {
+                self.core(weight, shape, live, rows, input, sum, stream)?;
+                let (narrow, _) = self.halves.as_ref().context("a half on one GPU")?;
+                let (from, to) = (Buffer { bytes: count * 4, ..sum }, Buffer { bytes: count * 2, ..output });
+                match live {
+                    // SAFETY: the caller's contract; the count lies on the same device.
+                    Some(live) => unsafe { retain_partial_live(narrow, from, to, rows, shape[1], live.all.live_rows_ptr(), stream) },
+                    None => retain_partial(narrow, from, to, count, stream),
+                }
+            }
         }
     }
 
@@ -255,12 +277,18 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn join(&self, weights: &impl Matrices<'a, Matrix = M>, shape: [usize; 2], layer: usize, matrix: M, rows: usize, halves: [Buffer; 2],
         sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
-        let Loaded::Encoded(weight) = weights.matrix(layer, matrix)? else { bail!("layer {layer} {matrix:?}: two GPUs only share it encoded") };
         let count = rows * shape[1];
         let of = |buffer: Buffer, bytes: usize| { ensure!(buffer.bytes >= bytes, "layer {layer} {matrix:?}: {rows} rows do not fit"); Ok(Buffer { bytes, ..buffer }) };
-        let (_, add) = self.halves.as_ref().context("a half on one GPU")?;
-        self.of(shape, weight)?.0.reduced(add, rows, of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, weight,
-            of(output, count * 2)?, stream)
+        let (narrow, add) = self.halves.as_ref().context("a half on one GPU")?;
+        let (a, b, sum, out) = (of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, of(output, count * 2)?);
+        match weights.matrix(layer, matrix)? {
+            Loaded::Bf16(_) => {
+                // SAFETY: halves and sum live on stream's device; extents were checked above.
+                unsafe { add.launch(a, b, sum, count, stream)?; }
+                retain_partial(narrow, sum, out, count, stream)
+            }
+            Loaded::Encoded(weight) => self.of(shape, weight)?.0.reduced(add, rows, a, b, sum, weight, out, stream),
+        }
     }
 
     /// `output = input * matrix`, both BF16 rows without gaps. On two GPUs `sum` is for a matrix split by its inputs, whose
@@ -277,7 +305,9 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         match weights.matrix(layer, matrix)? {
             // SAFETY: the caller's contract; the extents were checked.
             Loaded::Bf16(weight) => unsafe {
-                let count = live.map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
+                let count = live
+                    .filter(|_| self.bf16.has_live_shape(k, n))
+                    .map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
                 Ok(self.bf16.launch_live(input.ptr, weight.ptr, output, rows, k, n, count, stream)?)
             },
             Loaded::Encoded(weight) => {

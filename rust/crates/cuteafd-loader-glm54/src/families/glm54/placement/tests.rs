@@ -633,3 +633,81 @@ fn host_prefix_cache_quota_and_mark_slots_follow_shared_contract() {
         assert_eq!(auto_small.mark_slots, off.mark_slots, "{gpus} GPUs small-host Auto marks");
     }
 }
+
+/// Full `#37900` stock `fitq v2.0.1` (`--protect auto --head fq6 --vision fq6 --mtp fq6`) placement & admission on
+/// 1 RTX and 2 RTX with vision ON (both Spark-placed and RTX-placed), verifying exact `StillTowerInventory` bytes,
+/// `"vision Bf16Rows host decode"` location (`Spark` vs `HOST`), and `lm_head` `Bf16Rows` host-staging coverage.
+#[test]
+fn stock_fitq2_placement_admits_tp1_and_tp2_with_fq6_head_vision_and_bf16_shared_experts() {
+    use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+    use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+
+    let full = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let protect_auto = |name: &str| {
+        !name.contains(".layers.78.")
+            && (name.ends_with(".self_attn.q_a_proj.weight")
+                || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")
+                || name.ends_with(".self_attn.kv_b_proj.weight")
+                || name.contains(".mlp.shared_experts."))
+    };
+    testing::write_stock_fitq2(&full, dir.path(), protect_auto, |_| "fq6", |_| "fq4", false, |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    let checkpoint = Checkpoint::open_view(&view).unwrap();
+    let programs_dir = dir.path().join("programs");
+    std::fs::create_dir(&programs_dir).unwrap();
+    let programs = testing::install(&programs_dir, &catalog.cfg, catalog.routed_programs(&view).unwrap(), exported_scratch);
+
+    let inventory = StillTowerInventory::from_checkpoint(&checkpoint, 8000).unwrap();
+    assert_eq!((inventory.arena.bytes() as u64, inventory.scratch), (1_312_600_128, 955_753_216));
+    let expected_vision_decode = catalog.decoded_host_bytes(&view, catalog.vision().map(|(n, _)| n)).unwrap() as u64;
+    assert!(expected_vision_decode > 0);
+    assert_eq!(inventory.decoded_host_bytes, expected_vision_decode);
+
+    let expected_head_decode = Bf16Rows::host_bytes(&view.fitq2().unwrap().records[super::super::catalog::HEAD].kind, [154_880, 6144]).unwrap() as u64;
+
+    for (gpus, vision_mode, expected_kind) in [
+        (1usize, MediaMode::Auto, EncoderKind::Spark { rank: 0 }),
+        (2usize, MediaMode::Auto, EncoderKind::Spark { rank: 0 }),
+        (1usize, MediaMode::Rtx(None), EncoderKind::Rtx { gpu: 0 }),
+        // Card 0 carries embed_tokens + lm_head on TP2, so unpinned RTX vision lands on card 1.
+        (2usize, MediaMode::Rtx(None), EncoderKind::Rtx { gpu: 1 }),
+    ] {
+        let launch = Launch::open(&view, Arc::new(catalog.clone()), &LaunchRequest {
+            purpose: Purpose::Serve, programs: &programs, sms: &[188, 188][..gpus], sparks: 4, decode_rows: 64,
+            prefill_rows: 2752, waves: 3, context: 1 << 20, sequences: 16,
+            prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO,
+        }).unwrap();
+        assert!(launch.card_staging_bytes().unwrap() >= expected_head_decode);
+        let inputs = gather(&FactsRequest {
+            checkpoint: &checkpoint, launch: &launch, cards: Cards::Planned(vec![CARD; gpus]),
+            sparks: vec![SPARK; 4], explicit_context: false, pool_tokens: None, target_pool_tokens: None,
+            draft: None, vision: vision_mode, vision_replicas: 1, media_cache_bytes: None,
+            host: (256 * GIB, 240 * GIB), host_cache_bytes: None, prefix_entries: 32, prefix_mark_budget: GIB,
+            prefix_slots: Some(24), replies: SparkReplyFormats::default(), decode_graphs: true,
+            expert_usage: true, resident_weight_limit: None,
+        }).unwrap();
+        let solved = admit(&inputs).unwrap();
+        let placed = inputs.vision.as_ref().unwrap().admitted(&solved.solved).unwrap();
+        assert_eq!(placed.kind, expected_kind, "TP{gpus} {vision_mode:?}");
+        // Verify exact owner uniqueness and exact `"vision Bf16Rows host decode"` placement.
+        owners(&solved.solved);
+        let decodes: Vec<_> = solved.solved.facts.allocations.iter()
+            .filter(|a| a.group == "vision Bf16Rows host decode")
+            .collect();
+        assert_eq!(decodes.len(), 1, "TP{gpus} {vision_mode:?}");
+        assert_eq!(decodes[0].bytes, expected_vision_decode);
+        let want_loc = match expected_kind {
+            EncoderKind::Spark { rank } => spark_location(rank),
+            EncoderKind::Rtx { .. } => Location::HOST,
+            _ => unreachable!(),
+        };
+        assert_eq!(decodes[0].location, want_loc, "TP{gpus} {vision_mode:?}");
+        let fitq_lanes = solved.solved.facts.allocations.iter()
+            .find(|a| a.id == "glm54.mount.fitq2-lanes")
+            .unwrap();
+        assert!(fitq_lanes.bytes >= expected_head_decode);
+    }
+}
