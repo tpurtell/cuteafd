@@ -2690,8 +2690,9 @@ mod tests {
         })
     }
 
-    /// A pushed rank has to fit with the ring, the lists and the scratch of the push, in its configured budget and in what is
-    /// free. The buffers that a mount would read with count in neither. Short serving rings make the push the limit.
+    /// A pushed rank has to fit with the ring and the scratch of the push, in its configured budget and in what is free. The list
+    /// of what has to arrive counts in the budget only: it is there already when free memory is measured. The buffers that a mount
+    /// would read with count in neither. Short serving rings make the push the limit.
     #[test]
     fn a_pushed_fp8_rank_is_held_to_the_peak_of_its_push() -> Result<()> {
         use crate::shared::memory::{push_fp8::RankPlan, weight_arena::ExpectedCoverage};
@@ -2710,7 +2711,7 @@ mod tests {
                 config.model_admission.as_mut().unwrap().rings.depth = depth;
                 config
             }).collect::<Vec<_>>();
-            let (mut budgets, mut peaks, mut scratch) = (Vec::new(), Vec::new(), 0);
+            let (mut budgets, mut peaks, mut live, mut scratch) = (Vec::new(), Vec::new(), Vec::new(), 0);
             for config in &configs {
                 let plan = RankPlan::new(&catalog, &layers, config.world, config.rank, usize::MAX)?;
                 let resident = plan.layout.bytes();
@@ -2721,17 +2722,19 @@ mod tests {
                 assert_eq!(plan.coverage(catalog.fp8().unwrap(), root.path(), config.world, config.rank)?.heap_bytes(), lists);
                 assert!(lists > 0 && plan.host_scratch > 0);
                 let (load, serve) = (resident + ring + lists + plan.host_scratch + headroom, admitted.serve_peak_for(resident, headroom)?);
-                assert_eq!(load > serve, push_is_limit, "{load} at load, {serve} at serve");
+                assert_eq!(load - lists > serve, push_is_limit, "{load} at load, {serve} at serve");
                 assert!(admitted.load_peak > load.max(serve));
                 scratch = plan.host_scratch;
                 budgets.push(admitted);
                 peaks.push(load.max(serve));
+                live.push((load - lists).max(serve));
             }
-            let (free, cap) = (peaks[0].max(peaks[1]), budgets[0].load_peak.max(budgets[1].load_peak));
-            // Free memory for the push alone under a higher configured budget, one byte less of it, and a budget one byte short under
-            // plenty of memory. The last has no room for the scratch in what the caller admitted.
+            let (free, cap) = (live[0].max(live[1]), budgets[0].load_peak.max(budgets[1].load_peak));
+            // Exactly the free memory that the push still needs under a higher configured budget, and one byte less. Then exactly the
+            // budget under plenty of memory, and one byte less. The last has no room for the scratch in what the caller admitted.
             for (measured, last, read, offers, refusal) in [(free, cap, cap, true, String::new()),
                 (free - 1, cap, cap, false, format!("only {} bytes are available", free - 1)),
+                (2 * cap, peaks[1], cap, true, String::new()),
                 (2 * cap, peaks[1] - 1, cap, false, format!("only {} bytes are available", peaks[1] - 1)),
                 (2 * cap, cap, scratch - 1, false, format!("only {} bytes of read scratch", scratch - 1))] {
                 fixture.configure_memory_usage(&library, 0, 2 * measured, measured)?;

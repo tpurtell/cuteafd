@@ -74,9 +74,9 @@ pub(super) fn load_layers<'a>(
         let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
         let peak = plan.layout.bytes().checked_add(plan.spark_receiver_bytes(&expected)?).and_then(|bytes| bytes.checked_add(headroom))
             .context("Spark push load peak overflow")?;
-        // The configured budget first, then what is free now.
+        // The configured budget first, then what is free now. The coverage list is already resident in the live sample.
         super::check_worker_peaks(config.rank, super::LoadPath::Push, peak, admitted.serve_peak_for(plan.layout.bytes(), headroom)?, config.device_budget)?;
-        let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
+        let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak - expected.heap_bytes())?;
         tracing::info!(
             rank = config.rank,
             resident_bytes = plan.layout.bytes(),
