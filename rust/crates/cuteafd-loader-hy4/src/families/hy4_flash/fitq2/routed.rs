@@ -4,19 +4,19 @@
 //! go through it, so they refuse the same launches and take the same programs, sizes and tile order.
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use cuteafd_loader_placement::plan::fitq_decode::{self, Decode, NoInt8, RoutedPrograms};
+use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
-    bank_a8_decode, bank_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
+    bank_a8_decode, bank_ships_a8, check_spark_decode_layers, load_installed_manifests, offline_capacity_manifest, package_root_beside,
     pkg_root_has_spark_layouts, spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
 };
 use serde_json::Value;
@@ -141,27 +141,15 @@ impl RoutedBank {
 
     /// The INT8 decode programs of every Spark, against the `codes` of the checkpoint.
     fn check_spark_decode<I: Iterator<Item = usize>>(&self, order: &mut TileOrder, codes: impl Fn() -> I) -> Result<()> {
-        let (programs, rank_layout) = (self.spark_programs(), layout(self.routed, self.sparks, true));
-        for dir in (0..self.sparks).map(|rank| self.spark_dir(rank)) {
-            for capacity in int8_decode_capacities(programs, self.rows)? {
-                let export = rank_layout.check_installed(&dir, &programs.export(capacity), capacity,
-                    programs.slot_kernel(capacity), order)?;
-                programs.check_codes(capacity, &export, codes())?;
-            }
-        }
-        Ok(())
+        let codes = codes().collect();
+        (0..self.sparks).try_for_each(|rank| layout(self.routed, self.sparks, true)
+            .check_int8_decode(&self.spark_dir(rank), self.rows, self.spark_programs(), &codes, order))
     }
 
     /// Refuses a placement with expert `layers` on Sparks whose programs can't decode them in INT8. The cards alone run
     /// with such a build.
     pub fn check_spark_layers(&self, layers: usize) -> Result<()> {
-        match &self.spark_decode_refusal {
-            Some(why) if layers > 0 => bail!("{layers} expert layers are on Sparks, and this build has only some of the \
-                INT8 decode programs for them: {why}. Rebuild the Sparks' package {} with hy4f in CUTEAFD_FITQ_A8_DECODE \
-                (builds from before #1246 lack these programs), keep all experts on the cards with RTX_EXPERT_LAYERS=all, \
-                or decode them at 16 bits with {}=core:int8,rtx:exact", package_name(self.routed), fitq_decode::KEY),
-            _ => Ok(()),
-        }
+        check_spark_decode_layers(self.spark_decode_refusal.as_deref(), layers, "hy4f", &package_name(self.routed))
     }
 
     /// What the Sparks run, by row count. C6 has programs for the cards only.

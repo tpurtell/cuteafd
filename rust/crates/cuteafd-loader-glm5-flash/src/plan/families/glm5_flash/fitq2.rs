@@ -15,7 +15,7 @@ use cuteafd_loader_placement::{
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
-    plan::fitq_decode::{self, NoInt8},
+    plan::fitq_decode::{self, NoInt8, RoutedPrograms},
     plan::fitq_prefill::{Policy, Request},
     serving_capacity::WeightArenaLayout,
 };
@@ -65,11 +65,52 @@ fn tp2_package(programs: Fitq2RoutedPrograms, installed: &Path) -> Result<PathBu
     Ok(fitq_bank::package_root_beside(installed, &name)?.join("rtx-tp2"))
 }
 
-fn tp2_layout(routed: Fitq2RoutedPrograms) -> fitq_bank::RoutedLayout {
+/// One of `world` cards or Sparks that share each expert layer.
+fn rank_layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> Result<fitq_bank::RoutedLayout> {
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    fitq_bank::RoutedLayout {
-        geometry, width: geometry.intermediate as usize / 2, experts: geometry.experts as usize, routed, spark: false,
-    }
+    ensure!(matches!(world, 1 | 2 | 4 | 8), "GLM Flash FITQ experts are shared by 1, 2, 4 or 8 ranks, not by {world}");
+    Ok(fitq_bank::RoutedLayout {
+        geometry, width: geometry.intermediate as usize / world, experts: geometry.experts as usize, routed, spark,
+    })
+}
+
+/// Why the installed programs of the Sparks, one layout per rank, can't decode the experts in INT8 where the cards do.
+pub fn spark_decode_refusal(view: &CheckpointView, packages: &[&Path], programs: RoutedPrograms) -> Result<Option<String>> {
+    if programs.decode == Policy::Exact { return Ok(None); }
+    let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    let layout = rank_layout(routed, packages.len(), true)?;
+    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
+    let mut order = fitq_bank::TileOrder::default();
+    Ok(packages.iter().try_for_each(|dir| layout.check_int8_decode(dir, fitq_decode::MAX_ROWS as usize, programs, &codes, &mut order))
+        .err().map(|error| format!("{error:#}")))
+}
+
+/// Refuses expert `layers` on Sparks for the reason [`spark_decode_refusal`] gave.
+pub fn check_spark_decode_layers(view: &CheckpointView, refusal: Option<&str>, layers: usize) -> Result<()> {
+    let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    let package = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("glmf", routed.bits());
+    fitq_bank::check_spark_decode_layers(refusal, layers, "glmf", &package)
+}
+
+/// Why every expert layer goes on the cards of a launch with Sparks, for the reason [`spark_decode_refusal`] gave.
+pub fn cards_only(view: &CheckpointView, why: &str) -> Result<String> {
+    let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    Ok(format!("every expert layer has to go on the cards, because this build has only some of the INT8 decode programs for \
+        the Sparks: {why}. For layers on the Sparks, rebuild their package {} with glmf in CUTEAFD_FITQ_A8_DECODE, or decode \
+        the experts at 16 bits with {}=core:int8,rtx:exact",
+        cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("glmf", routed.bits()), fitq_decode::KEY))
+}
+
+/// What the executions of one of `world` Sparks allocate, from the exporter's recipe: a server build without the Sparks'
+/// programs has no files to read.
+pub fn spark_workspace(routed: Fitq2RoutedPrograms, world: usize, executions: &cuteafd_core::SparkExecutions,
+    programs: RoutedPrograms) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let layout = rank_layout(routed, world, true)?;
+    let recipe = if routed.abi().is_paired() { fitq_bank::OfflineRecipe::SparkPair } else { fitq_bank::OfflineRecipe::Slots { spark: true } };
+    fitq_bank::spark_program_workspace_bound(layout.geometry, executions, programs, |capacities| {
+        Ok(capacities.iter().map(|&capacity| fitq_bank::offline_capacity_manifest(layout.geometry, recipe, layout.width,
+            layout.experts, capacity, programs.prefill.routed_a8(capacity))).collect())
+    })
 }
 
 /// What a launch on two cards has for INT8 decode.
@@ -80,12 +121,12 @@ pub struct DecodeLaunch<'a> {
     /// The packages of the experts lie beside it: the program manifest or the native library.
     pub experts: &'a Path,
     pub decode_rows: usize,
-    pub spark_layers: bool,
     /// `DECODE_GRAPH_BUCKETS=on`.
     pub bucketed_graphs: bool,
 }
 
-/// The one decision on `EXL3_DECODE` for a launch on two cards. Plan and server ask it before they price or bind anything,
+/// The one decision on `EXL3_DECODE` for a launch on two cards. Experts on Sparks decode as those on the cards do; what the
+/// Sparks' programs lack is no reason for 16 bits, but refuses expert layers there ([`check_spark_decode_layers`]). Plan and server ask it before they price or bind anything,
 /// each with its own installed programs, and use only its answer from there on. `auto` decodes the dense core and the
 /// experts in INT8. Each part goes back to 16 bits by itself if this launch can't run it, if none of its programs is
 /// installed, or if the installed ones have no form of one of the experts' codes. A build with only some of a part's
@@ -103,7 +144,6 @@ pub fn resolve_decode(view: &CheckpointView, launch: &DecodeLaunch<'_>, request:
         }
         if decode.routed == Policy::Int8 {
             decode.check_routed_rows(launch.decode_rows)?;
-            decode.check_spark_layers(launch.spark_layers)?;
             check_int8_experts(view, launch.experts)?;
         }
         Ok(decode)
@@ -130,16 +170,11 @@ fn check_int8_core(view: &CheckpointView, launch: &DecodeLaunch<'_>) -> Result<(
 /// another layout is an error of its own, like a build with only some of them.
 fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
-    let (package, layout) = (tp2_package(programs, installed)?, tp2_layout(programs));
+    let package = tp2_package(programs, installed)?;
     fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
-    let policy = programs.rtx(Policy::Exact, Policy::Int8);
-    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
-    let mut order = fitq_bank::TileOrder::default();
-    fitq_decode::ROUTED_CAPACITIES.into_iter().try_for_each(|capacity| {
-        let manifest = layout.check_installed(&package, &policy.export(capacity), capacity, policy.slot_kernel(capacity),
-            &mut order)?;
-        policy.check_codes(capacity, &manifest, codes.iter().copied())
-    })
+    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
+    rank_layout(programs, 2, false)?.check_int8_decode(&package, fitq_decode::MAX_ROWS as usize,
+        programs.rtx(Policy::Exact, Policy::Int8), &codes, &mut fitq_bank::TileOrder::default())
 }
 
 pub(crate) fn admit_local(
@@ -169,7 +204,7 @@ pub(crate) fn admit_local(
     let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
-    let layout = tp2_layout(programs);
+    let layout = rank_layout(programs, 2, false)?;
     let mut order = fitq_bank::TileOrder::default();
     let mut manifests = Vec::new();
     for &capacity in &capacities {
@@ -212,7 +247,7 @@ fn attention_layer(stem: &str) -> Option<usize> {
     leaf.starts_with("self_attn.").then_some(layer)
 }
 
-pub(super) fn split(
+pub fn split(
     cfg: &GlmNextConfig,
     stem: &str,
     attention: AttentionPlacement,
@@ -1038,7 +1073,6 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
         crate::families::glm5_flash::core_admission::check_decode(
             decode,
             usize::try_from(decode_rows)?,
-            ctx.options.placement.spark_ranks() > 0,
         )?;
         // Which codes a slot package decodes at INT8 is for its installed programs to say (`exl3_workspace_with_decode`).
         if inv.routed_abi.is_paired() {
@@ -1785,22 +1819,27 @@ mod tests {
         let plan = |layout, placement| input.plan(&PlanOptions {
             placement, layout: Some(layout), draft_ownership: Some(DraftOwnership::None), ..Default::default()
         });
-        for layout in [
-            LayoutOptions { glmf_drafter_disabled: false, ..target.clone() },
+        let draft = tempfile::tempdir()?;
+        crate::plan::testing::write_dflash2(draft.path(), 8192);
+        let drafting = LayoutOptions { glmf_drafter_disabled: false, tp2_dflash: true,
+            glmf_drafter_snapshot: Some(draft.path().into()), ..target.clone() };
+        for layout in [&target, &drafting].into_iter().flat_map(|target| [
             LayoutOptions { host_embedding: true, ..target.clone() },
             LayoutOptions { decode_graphs: false, ..target.clone() },
-            LayoutOptions { glmf_drafter_disabled: false, tp2_dflash: true, ..target.clone() },
-        ] {
+        ]) {
             let report = plan(layout, ExpertPlacement::Local)?;
             assert!(!report.executable() && !report.wip_launchable());
             assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires local TP2")),
                 "{:?}", report.hints);
             assert!(report.unqualified_work_warnings.is_empty());
         }
-        let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, ..target.clone() };
-        for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
-            assert!(!report.executable() && !report.wip_launchable());
-            assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
+        for target in [target, drafting] {
+            let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, tp2_dflash: false,
+                ..target.clone() };
+            for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
+                assert!(!report.executable() && !report.wip_launchable());
+                assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
+            }
         }
         Ok(())
     }
@@ -1839,9 +1878,24 @@ mod tests {
         let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
         let spec = DeploymentSpec::from_report(&report, &launch)?;
         assert!(spec.executable && spec.spark_roles.is_empty());
+        let drafter_cards = |spec: &DeploymentSpec<'_>| spec.memory_layout.devices.iter().map(|card| card.items.iter()
+            .any(|item| item.category == cuteafd_core::memory_layout::Category::Drafter && item.bytes > 0)).collect::<Vec<_>>();
+        assert_eq!((spec.speculator, spec.report.tp2_dflash, drafter_cards(&spec)), ("off", Some(false), vec![false; 2]));
         assert_eq!(report.onboard_layers, Some(report.spec.as_ref().unwrap().moe_layers()));
-        options.layout.as_mut().unwrap().glmf_drafter_disabled = false;
-        assert!(!input.plan(&options)?.wip_launchable());
+        let pool = report.memory_layout.context("no layout")?.pool_tokens;
+        let layout = options.layout.as_mut().unwrap();
+        (layout.glmf_drafter_disabled, layout.tp2_dflash) = (false, true);
+        // What `cuteafd plan` passes for SPECULATOR=dflash2: an external drafter, so the package's own is not selected.
+        options.draft_ownership = Some(DraftOwnership::selected("glm5_flash", "dflash2"));
+        let report = input.plan_spark_count(&options, 0, Some(0))?;
+        assert!(report.executable(), "{:?}", report.hints);
+        let launch = DeploymentOptions { rtx_gpus: 2, speculator: "dflash2".into(), ..Default::default() };
+        let spec = DeploymentSpec::from_report(&report, &launch)?;
+        assert!(spec.executable && spec.spark_roles.is_empty());
+        assert_eq!((spec.speculator, spec.report.tp2_dflash, drafter_cards(&spec)), ("dflash2", Some(true), vec![true; 2]));
+        let drafting = report.memory_layout.context("no layout with the drafter")?.pool_tokens;
+        eprintln!("KV pool: {pool} tokens, {drafting} with the drafter");
+        assert!(drafting < pool);
         Ok(())
     }
 

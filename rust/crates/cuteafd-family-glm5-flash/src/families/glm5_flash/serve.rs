@@ -270,7 +270,7 @@ fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, speculato
 type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
 
 pub(super) fn open_serving(args: &super::EngineArgs, remote_vision: bool) -> Result<Opened> {
-    let local_target = args.local_experts && args.peers.is_none() && !args.tp2_dflash
+    let local_target = args.local_experts && args.peers.is_none()
         && args.expert_window.is_none() && !remote_vision;
     super::open_selected(args, local_target)
 }

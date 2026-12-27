@@ -64,6 +64,44 @@ pub(super) struct Rank {
 }
 
 impl Rank {
+    pub(super) fn delivery<'v>(
+        &self,
+        view: &'v CheckpointView,
+        device: i32,
+        package: &Path,
+        layers: &[usize],
+        workspace: RtxWorkspace,
+    ) -> Result<glmf_fitq2::RoutedDelivery<'v>> {
+        glmf_fitq2::RoutedDelivery::prepare(
+            view,
+            device,
+            package,
+            self.shard,
+            layers,
+            workspace,
+            self.budget,
+        )
+    }
+
+    pub(super) fn bind<'a>(
+        &self,
+        weights: Exl3Tp2Weights<'a>,
+        mapping: p::CoordinatorDevices<'_>,
+        rank: usize,
+    ) -> Result<Exl3Tp2<'a>> {
+        let lane = weights.execution()?;
+        let mut inventory = Inventory::new(
+            mapping,
+            "glmf.fitq2.workspace",
+            p::Lifetime::TARGET,
+            Category::Workspace,
+            "FITQ RTX workspace",
+        );
+        lane.allocation_receipts(&mut inventory, &rank.to_string())?;
+        self.verify(inventory.receipts.into_iter().map(|r| r.allocation))?;
+        Ok(lane)
+    }
+
     pub(super) fn verify(
         &self,
         allocations: impl IntoIterator<Item = p::Allocation>,
@@ -213,17 +251,7 @@ pub fn load_routed<'a>(
                 workspace,
                 spec.budget,
             )?;
-            let lane = weights.execution()?;
-            let mut inventory = Inventory::new(
-                mapping,
-                "glmf.fitq2.workspace",
-                p::Lifetime::TARGET,
-                Category::Workspace,
-                "FITQ RTX workspace",
-            );
-            lane.allocation_receipts(&mut inventory, &rank.to_string())?;
-            spec.verify(inventory.receipts.into_iter().map(|r| r.allocation))?;
-            Ok(lane)
+            spec.bind(weights, mapping, rank)
         })
         .collect()
 }
