@@ -102,8 +102,9 @@ For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2` and `SPARK_COUNT=0`.
 The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
 The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
 `TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
-parts decode in INT8. `SPECULATOR=dspark` is accepted for FITQ 2.0 packages too, but has not been tested with them. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
-4,416,512 to 4,082,688 tokens.
+parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
+4,416,512 to 4,082,688 tokens. Only the package itself has to be mounted, the drafter may load by push.
+`SPECULATOR=dspark` is accepted for FITQ 2.0 packages too, but has not been tested with them.
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At

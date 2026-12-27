@@ -2154,13 +2154,16 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     (target.speculation, target.drafter_bytes, target.drafter_weights.0) = (false, 0, 0);
     (target.expert_workspace, target.tp2_workspace) = (0, [0; 2]);
     let mut pools = Vec::new();
-    for split in [None, Some(true), Some(false)] {
+    // Last with a drafter that is pushed, for the same mounted target.
+    for (split, pushed) in [(None, false), (Some(true), false), (Some(false), false), (Some(true), true), (Some(false), true)] {
+        if pushed { push::mark_namespace(kit.draft.path())?; }
         let report = plan(split, kit.draft.path())?;
         assert!(report.hints.is_empty(), "{split:?}: {:?}", report.hints);
         let layout = report.memory_layout.as_ref().context("no layout")?;
         args.draft = split.map(|_| kit.draft.path().to_owned());
         args.tp2_dflash = split == Some(true);
         let (input, process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
+        assert_eq!(process.draft_push.is_some(), pushed);
         let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process)?;
         for (rank, (device, started)) in layout.devices.iter().zip(&admitted.placement.items).enumerate() {
             let drafter = |items: &[cuteafd_core::memory_layout::Item]| {
@@ -2176,6 +2179,8 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     }
     // The one MLA layer is on the second card, so a whole drafter costs this pool nothing.
     assert!(pools[1] < pools[0] && pools[1] < pools[2], "{pools:?}");
+    // How the drafter loads changes nothing after the load.
+    assert_eq!(pools[1..3], pools[3..], "{pools:?}");
 
     // A drafter that is missing, or lacks its weights, is refused by its path.
     let bare = kit.kit.path().join("bare-drafter");
@@ -2185,6 +2190,13 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
         let report = plan(Some(true), &snapshot)?;
         let named = format!("drafter {}: No such file", snapshot.display());
         assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(&named)), "{:?}", report.hints);
+    }
+
+    // A pushed target is refused for that, with a drafter or without one.
+    push::mark_namespace(view.snapshot())?;
+    for split in [None, Some(true), Some(false)] {
+        let report = plan(split, kit.draft.path())?;
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("push loading")), "{split:?}: {:?}", report.hints);
     }
     Ok(())
 }
