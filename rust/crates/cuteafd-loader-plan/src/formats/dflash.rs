@@ -7,6 +7,9 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, DsparkConfigError>;
 
+#[path = "dflash_ling33.rs"]
+mod ling33;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("DFlash2 top-k vocabulary {vocab} outside native int32 range 16..=2147483647")]
 pub struct DflashTopkVocabError { pub vocab: u64 }
@@ -162,7 +165,8 @@ impl MlaDraftBuffer {
             | "head_workspace" | "h" | "n" | "delta" | "reduced" | "gate_up" | "act" | "logits" | "markov_workspace"
             | "anchors" | "ids" | "tokens" | "positions" | "candidates" | "conv" | "dynamic" | "features"
             | "fp8_scratch" | "projected" | "q_residual" | "topk_workspace" | "unary" | "page_table"
-            | "intervals" | "partial" | "scratch" | "producer_cache" | "producer_slots" | "sink" => DrafterWorkspace,
+            | "intervals" | "partial" | "scratch" | "producer_cache" | "producer_slots" | "sink"
+            | "gate_logits" | "routed" | "topk_ids" | "topk_weights" | "confidence" | "confidence_raw" => DrafterWorkspace,
             _ => return None,
         })
     }
@@ -204,7 +208,16 @@ pub struct MlaDraftView {
     pub bytes: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MlaDraftPacking { Direct, Uk, Uv, GateUp, UnitScale }
+pub enum MlaDraftPacking { Direct, Uk, Uv, GateUp, UnitScale,
+    /// All sources one after the other, in their order.
+    Concat,
+    /// One F32 source as it is; every other packing reads and writes BF16.
+    F32 }
+
+impl MlaDraftPacking {
+    /// Bytes of one element of the sources and of the destination.
+    pub fn element_bytes(&self) -> usize { if *self == Self::F32 { 4 } else { 2 } }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlaDraftShardAxis { Rows, Columns }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,13 +265,18 @@ impl MlaDraftWeight {
         let source = |index: usize, read: &mut dyn FnMut(&str, &[usize]) -> anyhow::Result<Vec<u8>>| {
             let (name, shape) = &self.sources[index];
             let bytes = read(name, shape)?;
-            let expected = shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d))
+            let expected = shape.iter().try_fold(self.packing.element_bytes(), |n, &d| n.checked_mul(d))
                 .ok_or_else(|| anyhow::anyhow!("draft source extent overflow"))?;
             anyhow::ensure!(bytes.len() == expected, "draft source {name} byte extent differs from header");
             Self::slice_source(bytes, shape, self.shard)
         };
         let bytes = match self.packing {
-            MlaDraftPacking::Direct => source(0, read)?,
+            MlaDraftPacking::Direct | MlaDraftPacking::F32 => source(0, read)?,
+            MlaDraftPacking::Concat => {
+                let mut bytes = Vec::new();
+                for index in 0..self.sources.len() { bytes.extend(source(index, read)?); }
+                bytes
+            }
             MlaDraftPacking::GateUp => {
                 let mut bytes = source(0, read)?;
                 bytes.extend(source(1, read)?);
@@ -300,7 +318,7 @@ impl MlaDraftWeight {
                 bytes
             }
         };
-        anyhow::ensure!(bytes.len() == self.shape.iter().product::<usize>() * 2,
+        anyhow::ensure!(bytes.len() == self.shape.iter().product::<usize>() * self.packing.element_bytes(),
             "draft packed destination {} has wrong extent", self.owner);
         Ok(bytes)
     }
@@ -335,6 +353,12 @@ impl MlaDraftParts {
     /// Mistral Large 4's mtp_dspark: plain body, recurrent Markov head.
     pub fn ml4() -> Self {
         Self { convolved: false, selector_top_k: 0, q_residual: false, anchor_drafts: true, markov_norms: true,
+            separate_weights: false, host_landing: true }
+    }
+    /// Ling-3.3-flash's dSpark: plain body with a q-LoRA residual, every row drafts, vanilla Markov head without
+    /// row norms, tokens and scores land on the host.
+    pub fn ling33() -> Self {
+        Self { convolved: false, selector_top_k: 0, q_residual: true, anchor_drafts: true, markov_norms: false,
             separate_weights: false, host_landing: true }
     }
 }
@@ -1345,8 +1369,8 @@ impl MlaDflashConfig {
     }
 
     /// Drafted tokens per proposal: DFlash2's block holds the anchor (block - 1);
-    /// mtp_dspark predicts from the anchor too (block).
-    pub fn drafts(&self) -> usize { if self.is_ml4() { self.block } else { self.block - 1 } }
+    /// mtp_dspark and Ling-3.3's dSpark predict from the anchor too (block).
+    pub fn drafts(&self) -> usize { if self.kind.anchor_drafts() { self.block } else { self.block - 1 } }
 
     pub fn attention_scale(&self) -> f32 {
         ((self.mla.nope + self.mla.rope) as f64).sqrt().recip() as f32 * self.rotary.softmax_factor
@@ -1365,7 +1389,10 @@ impl MlaDflashConfig {
 
     /// Exact BF16 source shapes. Embedding and vocabulary head are borrowed
     /// from the target, matching the checkpoint's reference execution.
+    /// None for Ling-3.3's dSpark: its tensors are not all BF16 and are listed with their dtypes by
+    /// `Ling33DsparkConfig::checkpoint_tensors`.
     pub fn tensor_shapes(&self) -> Vec<(String, Vec<usize>)> {
+        if self.kind == cuteafd_core::coordinator_programs::MlaDraftKind::Ling33Dspark { return Vec::new(); }
         if self.is_ml4() {
             // The drafter ships in the target checkpoint under mtp_dspark.* (BF16),
             // always with full (unsharded) checkpoint headers.
@@ -1510,6 +1537,9 @@ impl MlaDflashConfig {
         let invalid = || unsupported("MLA draft runtime geometry/capacity outside native limits");
         if self.is_ml4() {
             return self.ml4_runtime_layout(capacity, compiled_context, target_pool_tokens, sm_count, cache_format);
+        }
+        if !self.kind.is_dflash() {
+            return Err(unsupported("Ling-3.3's dSpark layout is built from its own config (MlaDraftRuntimeLayout::ling33)"));
         }
         if capacity != GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, self.block)
             .map_err(|_| invalid())? || capacity.max_batch_sequences > 32

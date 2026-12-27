@@ -128,9 +128,11 @@ pub struct MlaDraftProgramLayout {
 /// Which native block-draft program set a drafter runs: the DFlash2 MLA draft
 /// (`mla_draft_*`, q-LoRA 1536 at hidden 7168) or Mistral Large 4's bundled
 /// mtp_dspark (`ml4_draft_*` whole 64 heads, `ml4_draft2_*` TP2 32 heads/rank:
-/// no q-LoRA, hidden 6144, block-anchored window).
+/// no q-LoRA, hidden 6144, block-anchored window), or Ling-3.3-flash's official dSpark
+/// (`ling33_dspark_*`: q-LoRA 1536 at hidden 4096, gated heads, routed experts, three rotary
+/// axes; its programs are launched by the drafter's steps, not by the shared block program).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MlaDraftKind { Dflash2, CausalDflash2, Ml4Dspark, Ml4DsparkTp2 }
+pub enum MlaDraftKind { Dflash2, CausalDflash2, Ml4Dspark, Ml4DsparkTp2, Ling33Dspark }
 
 impl MlaDraftKind {
     /// RadixArk's trained block is 5; causal path sampling extends verification
@@ -138,25 +140,38 @@ impl MlaDraftKind {
     pub const CAUSAL_VERIFY_ROWS: usize = 8;
 
     pub fn is_ml4(self) -> bool { matches!(self, Self::Ml4Dspark | Self::Ml4DsparkTp2) }
-    pub fn hidden(self) -> usize { if self.is_ml4() { 6144 } else { 7168 } }
+    pub fn hidden(self) -> usize {
+        match self {
+            Self::Dflash2 | Self::CausalDflash2 => 7168,
+            Self::Ml4Dspark | Self::Ml4DsparkTp2 => 6144,
+            Self::Ling33Dspark => 4096,
+        }
+    }
     pub fn heads(self) -> usize {
         match self {
-            Self::Dflash2 | Self::Ml4Dspark => 64,
+            Self::Dflash2 | Self::Ml4Dspark | Self::Ling33Dspark => 64,
             Self::CausalDflash2 => 96,
             Self::Ml4DsparkTp2 => 32,
         }
     }
-    pub fn is_dflash(self) -> bool { !self.is_ml4() }
+    pub fn is_dflash(self) -> bool { matches!(self, Self::Dflash2 | Self::CausalDflash2) }
+    /// The anchor's row drafts a token too: a block of `n` rows gives `n` tokens, not `n - 1`.
+    pub fn anchor_drafts(self) -> bool { !self.is_dflash() }
     pub fn selector_top_k(self) -> usize {
-        match self { Self::Dflash2 => 16, Self::CausalDflash2 => 32, Self::Ml4Dspark | Self::Ml4DsparkTp2 => 0 }
+        match self {
+            Self::Dflash2 => 16,
+            Self::CausalDflash2 => 32,
+            Self::Ml4Dspark | Self::Ml4DsparkTp2 | Self::Ling33Dspark => 0,
+        }
     }
 
-    /// Producer scratch at `rows`: DFlash2 [rows, 2112] q|kv_a then [rows, heads, 192] q;
+    /// Producer scratch at `rows`: DFlash2 and Ling-3.3 [rows, 2112] q|kv_a then [rows, heads, 192] q;
     /// mtp_dspark [rows, heads, 128] q then [rows, 576] kv_a.
     fn producer_scratch(self, rows: usize) -> usize {
         let align = |n: usize| n.div_ceil(1024) * 1024;
         match self {
-            Self::Dflash2 | Self::CausalDflash2 => align(rows * 2112 * 2) + align(rows * self.heads() * 192 * 2),
+            Self::Dflash2 | Self::CausalDflash2 | Self::Ling33Dspark =>
+                align(rows * 2112 * 2) + align(rows * self.heads() * 192 * 2),
             Self::Ml4Dspark | Self::Ml4DsparkTp2 => align(rows * self.heads() * 128 * 2) + align(rows * 576 * 2),
         }
     }

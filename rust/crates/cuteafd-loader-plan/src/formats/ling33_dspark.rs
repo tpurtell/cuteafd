@@ -358,48 +358,16 @@ impl Ling33DsparkConfig {
         Ok(total_bytes)
     }
 
-    /// Exact named weight-arena requests for the separate TP1 drafter arena (`"ling33/draft"`).
-    ///
-    /// Preserves native BF16/F32 storage with zero expansion: `q_a_proj + kv_a_proj_with_mqa`
-    /// pack into `attention.qkv_a`; `kv_b_proj [heads * 256, 512]` splits into `w_uk` transposed
-    /// to `[heads, 512, 128]` and `w_uv [heads, 128, 512]` (same total bytes);
-    /// `shared_experts.{gate,up}_proj` and `experts.{0..127}.{gate,up}_proj` stack into `gate_up`.
-    /// Also includes the load-time `markov_norms` (`vocab * 4` B) and `inv_freq` (`32 * 4` B) tables.
+    /// The named requests of the drafter's own weight arena (`"ling33/draft"`): one for each destination of
+    /// [`Self::weight_destinations`], under the name the shared drafter's loader asks the allocator for. Native
+    /// BF16 and F32 storage, nothing grows: `q_a_proj` and `kv_a_proj_with_mqa` are packed into `qkv_a`,
+    /// `kv_b_proj` is split into `uk` and `uv` of the same bytes, the experts' gate and up rows are stacked.
+    /// The rotary table is a buffer of the runtime layout; the vanilla Markov head has no row norms.
     pub fn arena_requests(&self) -> Vec<(String, usize)> {
-        let mut reqs = Vec::with_capacity(9 + self.layers * 16);
-        let mut add = |name: String, bytes: usize| reqs.push((name, bytes));
-        let p = |s: &str| format!("{LING33_DSPARK_PREFIX}{s}");
-
-        add(p("target_proj.weight"), self.hidden * self.taps.len() * self.hidden * 2);
-        add(p("target_norm.weight"), self.hidden * 2);
-        add(p("final_layernorm.weight"), self.hidden * 2);
-        add(p("markov_head.markov_w1.weight"), self.vocab_size * self.markov_rank * 2);
-        add(p("markov_head.markov_w2.weight"), self.vocab_size * self.markov_rank * 2);
-        add(p("confidence_head.proj.weight"), (self.hidden + self.markov_rank) * 2);
-        add(p("confidence_head.proj.bias"), 2);
-        add("markov_norms".into(), self.vocab_size * 4);
-        add("inv_freq".into(), (self.qk_rope_head_dim / 2) * 4);
-
-        for layer in 0..self.layers {
-            let l = |s: &str| p(&format!("layers.{layer}.{s}"));
-            add(l("input_layernorm.weight"), self.hidden * 2);
-            add(l("post_attention_layernorm.weight"), self.hidden * 2);
-            add(l("attention.qkv_a"), (self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim) * self.hidden * 2);
-            add(l("attention.q_a_layernorm.weight"), self.q_lora_rank * 2);
-            add(l("attention.kv_a_layernorm.weight"), self.kv_lora_rank * 2);
-            add(l("attention.q_b_proj.weight"), self.heads * self.qk_head_dim() * self.q_lora_rank * 2);
-            add(l("attention.w_uk"), self.heads * self.kv_lora_rank * self.qk_nope_head_dim * 2);
-            add(l("attention.w_uv"), self.heads * self.v_head_dim * self.kv_lora_rank * 2);
-            add(l("attention.g_proj.weight"), self.heads * self.hidden * 2);
-            add(l("attention.dense.weight"), self.hidden * self.heads * self.v_head_dim * 2);
-            add(l("mlp.gate.weight"), self.num_experts * self.hidden * 2);
-            add(l("mlp.gate.expert_bias"), self.num_experts * 4);
-            add(l("mlp.shared_experts.gate_up"), 2 * self.shared_expert_intermediate_size * self.hidden * 2);
-            add(l("mlp.shared_experts.down_proj.weight"), self.hidden * self.shared_expert_intermediate_size * 2);
-            add(l("mlp.experts.gate_up"), self.num_experts * 2 * self.moe_intermediate_size * self.hidden * 2);
-            add(l("mlp.experts.down"), self.num_experts * self.hidden * self.moe_intermediate_size * 2);
-        }
-        reqs
+        self.weight_destinations().into_iter().map(|weight| {
+            let bytes = weight.shape.iter().product::<usize>() * weight.packing.element_bytes();
+            (weight.owner, bytes)
+        }).collect()
     }
 }
 
@@ -814,7 +782,9 @@ mod tests {
             assert_eq!(layout.max_batch_rows, rows, "{slots} slots, {decode_rows} rows");
         }
         assert_eq!(layout.weights.id(), "ling33/draft");
-        assert!(layout.weight_arena_bytes() >= LING33_DSPARK_CHECKPOINT_BYTES + 157_184 * 4 + 128);
+        assert!(layout.weight_arena_bytes() >= LING33_DSPARK_CHECKPOINT_BYTES);
+        assert_eq!(cfg.arena_requests().iter().map(|(_, bytes)| bytes).sum::<usize>(), LING33_DSPARK_CHECKPOINT_BYTES);
+        assert_eq!(cfg.arena_requests().len(), 7 + 3 * 16);
         assert!(layout.weight_arena_bytes() < LING33_DSPARK_CHECKPOINT_BYTES + 2 * 1024 * 1024);
 
         let demands = layout.demands(0);
