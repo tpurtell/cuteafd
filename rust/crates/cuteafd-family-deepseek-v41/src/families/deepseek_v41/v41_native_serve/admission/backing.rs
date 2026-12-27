@@ -156,74 +156,9 @@ fn reprice_peer(facts: &mut Facts, budgets: &[Budget], forecast: u64, measured: 
     Ok(phases?)
 }
 
-/// Leave the pre-pool allowance in force until both groups have opened.
-/// The measured charge follows the adopted pool's other Ready owners.
-pub(in super::super) fn apply_late_streams(pool: &mut super::Admitted, bytes: u64) -> Result<()> {
-    let plan = &mut pool.solved;
-    let forecast = replace_late_streams(&mut plan.facts, bytes);
-    tracing::info!(gpu = 0, forecast, measured = bytes, "V4.1 late stream backing");
-    plan.phases = evaluate(&plan.facts, &plan.budgets)
-        .context("V4.1 capacity after measuring RTX0 snapshot and host streams")?;
-    pool.placement.items[0] = plan.items(Location::coordinator(0))?;
-    cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
-    Ok(())
-}
-
-fn replace_late_streams(facts: &mut Facts, bytes: u64) -> u64 {
-    use cuteafd_core::memory_layout::Category;
-    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::LATE_STREAM_SLABS;
-    use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Phase};
-    let gpu = Location::coordinator(0);
-    let mut forecast = 0;
-    facts.allowances.retain(|a| {
-        if a.location != gpu || !a.source.starts_with(LATE_STREAM_SLABS) { return true; }
-        forecast += a.bytes;
-        false
-    });
-    if bytes != 0 {
-        facts.allocations.push(Allocation::buffer("v41.measured.0.late-streams", gpu, bytes,
-            Lifetime { first: Phase::Ready, last: Phase::Growth }, Category::Runtime,
-            format!("{LATE_STREAM_SLABS}/gpu0")));
-    }
-    forecast
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn late_stream_measurement_replaces_only_the_snapshot_rank_allowance() -> Result<()> {
-        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::LATE_STREAM_SLABS;
-        use cuteafd_loader_placement::placement::planner::{Allowance, Baseline, Lifetime, PhaseOrder};
-        let page = SM120_ALLOCATION_GRANULARITY_BYTES;
-        let mut facts = Facts {
-            phase_order: PhaseOrder::DRAFT_THEN_TARGET,
-            allocations: vec![], resident_weights: vec![], deferred: vec![], sequential: vec![],
-            reservations: vec![], driver_page_tables: vec![], allocation_granularity: vec![],
-            allowances: (0..2).map(|rank| Allowance {
-                location: Location::coordinator(rank), bytes: page, lifetime: Lifetime::RESIDENT,
-                source: format!("{LATE_STREAM_SLABS}/gpu{rank}"), assumed: false,
-            }).collect(),
-        };
-        let budgets = [0, 1].map(|rank| Budget {
-            id: format!("GPU{rank}"), locations: vec![Location::coordinator(rank)],
-            physical_bytes: 2 * page, logical_bytes: page,
-            baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false }, headroom: 0,
-        });
-        evaluate(&facts, &budgets)?;
-        assert_eq!(replace_late_streams(&mut facts, 0), page);
-        assert_eq!(facts.allowances.len(), 1);
-        assert_eq!(facts.allowances[0].location, Location::coordinator(1));
-        assert!(facts.allocations.is_empty());
-        let mut over = facts.clone();
-        assert_eq!(replace_late_streams(&mut facts, page), 0);
-        assert_eq!(facts.allocations[0].bytes, page);
-        evaluate(&facts, &budgets)?;
-        replace_late_streams(&mut over, 2 * page);
-        assert!(matches!(evaluate(&over, &budgets), Err(Refusal::Capacity { .. })));
-        Ok(())
-    }
 
     #[test]
     fn peer_backing_overrun_preserves_capacity_refusal() -> Result<()> {
