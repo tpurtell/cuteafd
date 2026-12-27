@@ -281,7 +281,7 @@ impl<'a> MlaDraftStorage<'a> {
                 "MLA draft vocabulary workspace disagrees with admission");
         }
         let selector_bytes = layout.selector_workspace_bytes()?;
-        if layout.kind().is_dflash() {
+        if layout.parts().selector_top_k > 0 {
             ensure!(selector_bytes == expected("topk_workspace")?,
                 "MLA draft top-k workspace disagrees with admission");
             let drafted = layout.capacity().block_rows - layout.capacity().max_batch_sequences;
@@ -694,7 +694,8 @@ impl<'a> Workspace<'a> {
     fn admitted_mla(library: &'a NativeLibrary, cfg: &DflashConfig, sequences: usize, target_projection: TargetProjection,
         layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
         owners: &mut AdmittedBuffers<Dev<'a>>) -> Result<Self> {
-        let plain = layout.kind().is_ml4();
+        let parts = layout.parts();
+        let selector = parts.selector_top_k > 0;
         let head = if layout.has_head() {
             let head_workspace = owners.take("head_workspace")?;
             let head = if target_projection == TargetProjection::Bf16 {
@@ -703,21 +704,21 @@ impl<'a> Workspace<'a> {
                     cfg.hidden as u32, (sequences * cfg.block) as u32, cfg.vocab as u32,
                     cuteafd_ffi::programs::HeadMode::Gemm)? })
             } else { None };
-            let landing_bytes = if plain { layout.host_owner("host.landing")?.bytes }
+            let landing_bytes = if parts.host_landing { layout.host_owner("host.landing")?.bytes }
                 else { sequences * cfg.drafts() * 20 };
             Some(HeadWorkspace { head, _head_workspace: head_workspace, logits: owners.take("logits")?,
                 anchors: owners.take("anchors")?, ids: owners.take("ids")?, tokens: owners.take("tokens")?,
                 landing: crate::shared::memory::HostAllocation::new(library, landing_bytes, Tag::staging("shared/dflash-landing"))?,
-                unary: if plain { None } else { Some(owners.take("unary")?) },
-                candidates: if plain { None } else { Some(owners.take("candidates")?) },
-                projected: if plain { None } else { Some(owners.take("projected")?) },
-                features: if plain { None } else { Some(owners.take("features")?) },
-                topk_workspace: if plain { None } else { Some(owners.take("topk_workspace")?) },
+                unary: if selector { Some(owners.take("unary")?) } else { None },
+                candidates: if selector { Some(owners.take("candidates")?) } else { None },
+                projected: if selector { Some(owners.take("projected")?) } else { None },
+                features: if selector { Some(owners.take("features")?) } else { None },
+                topk_workspace: if selector { Some(owners.take("topk_workspace")?) } else { None },
             })
         } else { None };
-        let dflash = if plain { None } else { Some(DflashWorkspace {
+        let dflash = if parts.convolved { Some(DflashWorkspace {
             conv: owners.take("conv")?, dynamic: owners.take("dynamic")?,
-        }) };
+        }) } else { None };
         Ok(Self { sequences, dflash,
             h: owners.take("h")?, n: owners.take("n")?, delta: owners.take("delta")?,
             gate_up: owners.take("gate_up")?, act: owners.take("act")?,
@@ -725,7 +726,7 @@ impl<'a> Workspace<'a> {
             positions: owners.take("positions")?,
             attention: AttentionWorkspace::Mla(MlaWorkspace {
                 query: owners.take("query")?,
-                q_residual: if plain { None } else { Some(owners.take("q_residual")?) },
+                q_residual: if parts.q_residual { Some(owners.take("q_residual")?) } else { None },
                 attention: owners.take("attention")?, lse: owners.take("lse")?,
                 scratch: owners.take("native_scratch")?, lengths: owners.take("lengths")?,
                 query_offsets: owners.take("query_offsets")?, slots: owners.take("native_slots")?,
@@ -781,6 +782,44 @@ pub struct ContextRow {
     pub tap_row: usize,
     pub slot: usize,
     pub position: usize,
+}
+
+/// Where a row stands for the rotary embedding, on the axes T, H and W, when that is not its place in the sequence:
+/// behind a picture a model's positions run ahead of or behind its rows. The place in the sequence (`position` of a
+/// [`ContextRow`] or a [`DraftSeq`]) alone decides the ring row; a rotary position never does.
+pub type Rotary = [i64; 3];
+
+/// The positions a producer with one rotary axis reads for a context update: the rows' places in the sequence
+/// (`positions`, in tap-row order from `first`), or their rotary positions where the caller gives them.
+fn rotary_positions(positions: &[i64], first: usize, rows: &[ContextRow], rotary: Option<&[Rotary]>) -> Result<Vec<i64>> {
+    let mut staged = positions.to_vec();
+    let Some(rotary) = rotary else { return Ok(staged) };
+    ensure!(rotary.len() == rows.len(), "{} rotary positions for {} context rows", rotary.len(), rows.len());
+    for (row, at) in rows.iter().zip(rotary) {
+        ensure!(at[0] == at[1] && at[1] == at[2], "this drafter has one rotary axis, and row {} has {at:?}", row.tap_row);
+        *staged.get_mut(row.tap_row.wrapping_sub(first)).context("rotary position outside the update's tap rows")? = at[0];
+    }
+    Ok(staged)
+}
+
+/// A drafter split over two cards stages one set of positions for both halves and has no rotary positions apart from
+/// the rows' places: `rotary` (some were given) is refused for it, whichever entry point they came through.
+fn refuse_rotary_when_split(split: bool, rotary: bool) -> Result<()> {
+    ensure!(!(split && rotary), "a drafter split over two cards takes no rotary positions");
+    Ok(())
+}
+
+/// Moves the rotary positions of each sequence's block rows by that sequence's shift (`first`: the sequence of
+/// the first block in `positions`). Ring rows, page tables and lengths are not touched.
+fn shift_block_positions(positions: &mut [i64], first: usize, block: usize, shifts: Option<&[i64]>) -> Result<()> {
+    let Some(shifts) = shifts else { return Ok(()) };
+    for (sequence, rows) in positions.chunks_mut(block).enumerate() {
+        let shift = *shifts.get(first + sequence).context("a block without a rotary shift")?;
+        for position in rows {
+            *position = position.checked_add(shift).filter(|&at| at >= 0).context("rotary shift leaves the positions")?;
+        }
+    }
+    Ok(())
 }
 
 pub struct MlaContextUpdate {
@@ -2087,11 +2126,23 @@ impl<'a> DflashDrafter<'a> {
     /// Upload metadata before a remote tap wait is enqueued. `ready` orders
     /// the tap producer before the first context reader on this stream.
     pub fn update_with(&self, rows: &[ContextRow], ready: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.update_at(rows, None, ready)
+    }
+
+    /// [`Self::update`] for rows whose rotary positions (`rotary`, one for each of `rows`) are not their places in
+    /// the sequence. The ring rows follow `rows` alone.
+    pub fn update_rotary(&self, rows: &[ContextRow], rotary: &[Rotary]) -> Result<()> {
+        self.update_at(rows, Some(rotary), || Ok(()))
+    }
+
+    /// [`Self::update_with`], with the rows' rotary positions where they differ from their places in the sequence.
+    pub fn update_at(&self, rows: &[ContextRow], rotary: Option<&[Rotary]>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+        refuse_rotary_when_split(self.head_split.is_some(), rotary.is_some())?;
         if rows.is_empty() {
             return Ok(());
         }
         if let DraftContext::Mla(context) = &self.context {
-            return self.update_mla(context, rows, ready);
+            return self.update_mla(context, rows, rotary, ready);
         }
         let DraftContext::Gqa(context) = &self.context else { unreachable!() };
         let (first, last) = (rows.iter().map(|r| r.tap_row).min().unwrap(), rows.iter().map(|r| r.tap_row).max().unwrap());
@@ -2103,6 +2154,7 @@ impl<'a> DflashDrafter<'a> {
             positions[row.tap_row - first] = row.position as i64;
             slots[row.tap_row - first] = (row.slot * RING + row.position % RING) as i32;
         }
+        let positions = rotary_positions(&positions, first, rows, rotary)?;
         self.put(&self.context_positions, bytes_of(&positions))?;
         self.put(&context.slots, bytes_of(&slots))?;
         ready()?;
@@ -2564,9 +2616,12 @@ impl<'a> DflashDrafter<'a> {
         Ok(())
     }
 
-    fn update_mla(&self, context: &MlaContext<'_>, rows: &[ContextRow], ready: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn update_mla(&self, context: &MlaContext<'_>, rows: &[ContextRow], rotary: Option<&[Rotary]>,
+        ready: impl FnOnce() -> Result<()>) -> Result<()> {
         let (plan, reservations) = MlaContextUpdate::checked_paged(&mut context.state.borrow_mut(), &context.layout, rows)?;
+        // From here on a refusal gives the reserved pages back.
         let lease = MlaPageLease { context, library: self.library, stream: self.stream, reservations };
+        let positions = rotary_positions(&plan.positions, plan.first, rows, rotary)?;
         let workspace = self.workspace.borrow();
         let w = workspace.as_ref().context("MLA draft requires admitted workspace")?;
         let AttentionWorkspace::Mla(attention) = &w.attention else { anyhow::bail!("MLA draft workspace mismatch") };
@@ -2590,7 +2645,7 @@ impl<'a> DflashDrafter<'a> {
             }
             batches.push(chunks);
         }
-        self.put(&self.context_positions, bytes_of(&plan.positions))?;
+        self.put(&self.context_positions, bytes_of(&positions))?;
         self.put(&context.slots, bytes_of(&plan.slots[0]))?;
         ready()?;
         let span = self.timing.begin("context", None, n, self.stream)?;
@@ -3127,6 +3182,19 @@ impl<'a> DflashDrafter<'a> {
     /// Device input bridge for a drafter on another GPU. Existing same-device
     /// callers keep `draft_device`; the bridge must order input writes before
     /// returning and keep its owners alive through the draft's stream drain.
+    /// [`Self::draft_device_with`] for sequences whose block rows stand `shifts` ahead of their places in the sequence
+    /// for the rotary embedding.
+    pub fn draft_device_with_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], input: &InputLaunch<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.draft_at(sequences, Some(shifts), None, DraftInput::Launch(input), self.head_call(&head)?, true, true)
+    }
+
+    /// [`Self::draft_device`], with rotary shifts as [`Self::draft_device_with_rotary`].
+    pub fn draft_device_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], embedding: &TokenEmbedding<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.draft_at(sequences, Some(shifts), None, DraftInput::Table(embedding), self.head_call(&head)?, true, true)
+    }
+
     pub fn draft_device_with(&self, sequences: &[DraftSeq], input: &InputLaunch<'_>, head: TargetHead<'_>)
         -> Result<Vec<Draft>> {
         self.draft_from(sequences, None, DraftInput::Launch(input), self.head_call(&head)?, true)
@@ -3172,6 +3240,15 @@ impl<'a> DflashDrafter<'a> {
 
     fn draft_from_rank(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
+        self.draft_at(sequences, None, depths, input, head, serving, paired)
+    }
+
+    /// `shifts`: for each sequence, what its block rows' rotary positions are ahead of their places in the sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_at(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, depths: Option<&[usize]>, input: DraftInput<'_, '_>,
+        head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
+        refuse_rotary_when_split(self.head_split.is_some(), shifts.is_some())?;
+        ensure!(shifts.is_none_or(|shifts| shifts.len() == sequences.len()), "rotary shifts are one for each sequence");
         if matches!(head, HeadCall::Bf16(_)) {
             self.cfg.require_bf16_head_supported()?;
         }
@@ -3234,9 +3311,10 @@ impl<'a> DflashDrafter<'a> {
                 let mut all = Vec::with_capacity(self.layers.len());
                 for (index, layer) in self.layers.iter().enumerate() {
                     let DraftAttention::Mla(layer) = &layer.attention else { anyhow::bail!("MLA draft layer mismatch") };
-                    let chunks = state.block_batches(index, &requests,
+                    let mut chunks = state.block_batches(index, &requests,
                         &mla_lease.as_ref().expect("MLA lease").reservations,
                         context.layout.cache().layers[index].window().is_none())?;
+                    for chunk in &mut chunks { shift_block_positions(&mut chunk.positions, chunk.first_sequence, block, shifts)?; }
                     for chunk in &chunks {
                         let chunk_rows = chunk.positions.len();
                         let views = context.layout.block_views(chunk.first_sequence, chunk_rows)?;
@@ -3268,6 +3346,7 @@ impl<'a> DflashDrafter<'a> {
             tables[s_count + i] = seq.position.saturating_sub(seq.valid_from).min(RING) as i32;
             tables[2 * s_count + i] = seq.position as i32;
         }
+        shift_block_positions(&mut positions, 0, block, shifts)?;
         // Eager per-round launch: keep the arena capacity-sized, not this work bound.
         // A future graph path must read changing lengths on-device instead.
         let max_keys = tables[s_count..2 * s_count].iter().copied().max().unwrap() as usize + block;
@@ -3555,7 +3634,7 @@ impl<'a> DflashDrafter<'a> {
             let landing = |offset: usize, bytes: usize| cuteafd_ffi::CuteafdHostBuffer {
                 ptr: host.ptr.cast::<u8>().add(offset).cast(), bytes, ..host };
             let token_buffer = if let DraftContext::Mla(context) = &self.context {
-                if context.layout.kind().is_ml4() {
+                if context.layout.parts().host_landing {
                     let views = context.layout.result_views(s_count)?;
                     ensure!(views[1].offset + views[1].bytes <= w.head()?.landing.buffer.bytes,
                         "draft landing differs from admitted host view");
@@ -4528,6 +4607,53 @@ mod checkpoint_header_tests {
                 assert!(reused[..RING].iter().all(|&row| row == u64::MAX));
             }
         }
+    }
+
+    /// Rotary positions change what the producer reads as positions and nothing else: the ring rows and the next
+    /// frontier of an update are those of the rows' places in the sequence. Without them the staged positions are
+    /// the plan's own.
+    #[test]
+    fn rotary_positions_never_move_a_ring_row() {
+        let mut state = mla_cache_state();
+        state.reset(0, 0).unwrap();
+        state.reset(1, 0).unwrap();
+        // Tap rows 3 and 5 of slot 0, row 4 of slot 1: an update with a hole per slot.
+        let rows = [ContextRow { tap_row: 3, slot: 0, position: 0 }, ContextRow { tap_row: 5, slot: 0, position: 1 },
+            ContextRow { tap_row: 4, slot: 1, position: 0 }];
+        let plan = MlaContextUpdate::checked(&state, 2, &rows).unwrap();
+        assert_eq!(rotary_positions(&plan.positions, plan.first, &rows, None).unwrap(), plan.positions);
+        let rotary = [[40; 3], [41; 3], [7; 3]];
+        assert_eq!(rotary_positions(&plan.positions, plan.first, &rows, Some(&rotary)).unwrap(), [40, 7, 41]);
+        let again = MlaContextUpdate::checked(&state, 2, &rows).unwrap();
+        assert_eq!((&again.slots, again.next.frontier(0).unwrap(), again.next.frontier(1).unwrap()),
+            (&plan.slots, (0, 2), (0, 1)));
+        // One axis only, and one position for each row.
+        assert!(rotary_positions(&plan.positions, plan.first, &rows, Some(&[[40, 40, 41], [41; 3], [7; 3]])).is_err());
+        assert!(rotary_positions(&plan.positions, plan.first, &rows, Some(&rotary[..2])).is_err());
+    }
+
+    /// Rotary positions and a drafter split over two cards exclude each other; either alone is fine.
+    #[test]
+    fn a_split_drafter_refuses_rotary_positions() {
+        for (split, rotary) in [(false, false), (false, true), (true, false)] { refuse_rotary_when_split(split, rotary).unwrap(); }
+        assert!(refuse_rotary_when_split(true, true).unwrap_err().to_string().contains("split over two cards"));
+    }
+
+    /// A shift moves the block rows of its own sequence, also in a later chunk, and is refused if it leaves the
+    /// positions or is missing.
+    #[test]
+    fn a_rotary_shift_moves_only_its_sequences_block() {
+        let block: Vec<i64> = vec![100, 101, 102, 200, 201, 202];
+        let mut positions = block.clone();
+        shift_block_positions(&mut positions, 0, 3, None).unwrap();
+        assert_eq!(positions, block);
+        shift_block_positions(&mut positions, 0, 3, Some(&[0, -17])).unwrap();
+        assert_eq!(positions, [100, 101, 102, 183, 184, 185]);
+        let mut later = block.clone();
+        shift_block_positions(&mut later, 2, 3, Some(&[9, 9, 1, 2])).unwrap();
+        assert_eq!(later, [101, 102, 103, 202, 203, 204]);
+        assert!(shift_block_positions(&mut block.clone(), 0, 3, Some(&[0, -201])).is_err());
+        assert!(shift_block_positions(&mut block.clone(), 1, 3, Some(&[0, 0])).is_err());
     }
 
     #[test]

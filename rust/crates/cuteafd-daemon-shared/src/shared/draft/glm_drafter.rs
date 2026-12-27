@@ -5,7 +5,7 @@
 //! deref to the common executor.
 use crate::shared::draft::remote_dflash::RemoteDflash;
 use crate::shared::memory::device::Device;
-use crate::shared::speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, TargetHead};
+use crate::shared::speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, Rotary, TargetHead};
 use crate::shared::token_io::TokenEmbedding;
 use anyhow::{ensure, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -78,6 +78,21 @@ impl<'a> GlmDrafter<'a> {
 
     pub fn update(&self, rows: &[ContextRow]) -> Result<()> {
         match self { Self::Local(d) => d.update(rows), Self::Remote(d) => d.update(rows) }
+    }
+
+    /// [`Self::update`] for rows whose rotary positions are not their places in the sequence.
+    pub fn update_rotary(&self, rows: &[ContextRow], rotary: &[Rotary]) -> Result<()> {
+        match self { Self::Local(d) => d.update_rotary(rows, rotary), Self::Remote(d) => d.update_rotary(rows, rotary) }
+    }
+
+    /// [`Self::draft_device`] for sequences whose block rows stand `shifts` ahead of their places in the sequence for
+    /// the rotary embedding.
+    pub fn draft_device_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], embedding: &TokenEmbedding<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        match self {
+            Self::Local(d) => d.draft_device_rotary(sequences, shifts, embedding, head),
+            Self::Remote(d) => d.draft_device_rotary(sequences, shifts, embedding, head),
+        }
     }
 
     pub fn put_taps(&self, rows: &[u8]) -> Result<()> {
