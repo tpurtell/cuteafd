@@ -554,7 +554,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             process.native_load = Some(glmf::admission::NativeLoad::from_plans(&body, &vocabulary, &shared)?);
         }
         let selected = if let Some((view, _)) = fitq {
-            anyhow::ensure!(!process.push_required, "GLM Flash FITQ has no push loading yet: load the package from a mounted copy");
             fitq2::admit_local(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
