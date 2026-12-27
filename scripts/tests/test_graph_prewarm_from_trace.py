@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -2510,6 +2511,47 @@ def test_ling_census_keeps_cold_siblings_and_exact_routes(tmp_path, monkeypatch)
     document["cache"]["pending_capture"] = 1
     with pytest.raises(ValueError, match="settled"):
         MODULE.generate_ling3([document], 1)
+
+
+def test_ling33_census_counts_request_replays_by_bucket(tmp_path, monkeypatch):
+    def section(first, rows, spec, **cycles):
+        return {"site": "ling33.decode", "device": 0, "spans_devices": False, "capture_bytes": 100, "cycles": cycles,
+                "hits": sum(cycles.values()), "count": 1, "shape": f"Key {{ first: {first}, rows: {rows}, spec: {spec} }}"}
+
+    # The key's Rust fields, in the order that Debug prints them.
+    graphs = (SCRIPT.parents[2] / "rust/crates/cuteafd-family-ling33/src/families/ling33/graphs.rs").read_text()
+    key = graphs.split("pub struct Key {")[1].split("}")[0]
+    assert re.findall(r"pub (\w+):", key) == ["first", "rows", "spec"]
+
+    document = trace()
+    document.update(schema_version=2, graphs=[section(0, 8, "false", decode=5, other=2), section(9, 8, "false", decode=5),
+                                              section(9, 8, "true", verify=3), section(0, 64, "false", other=1)])
+    document["cache"].update(hard_stopped=False, pending_capture=0)
+    path, out = tmp_path / "trace.json", tmp_path / "census.json"
+    path.write_text(json.dumps(document))
+    monkeypatch.setattr("sys.argv", [str(SCRIPT), "--family", "ling33", "--ranks", "1", "--trace", str(path), "--output", str(out)])
+    MODULE.main()
+    rank, = json.loads(out.read_text())["ranks"]
+    assert rank["charged_bytes"] == document["cache"]["charged"]
+    assert rank["entries"] == [
+        dict(rows=8, spec=False, sections=2, replay_hits=10, capture_bytes=200),
+        dict(rows=8, spec=True, sections=1, replay_hits=3, capture_bytes=100),
+        dict(rows=64, spec=False, sections=1, replay_hits=0, capture_bytes=100)]
+    with pytest.raises(ValueError, match="one trace per rank"):
+        MODULE.generate_ling33([document], 2)
+    with pytest.raises(ValueError, match="distinct devices"):
+        MODULE.generate_ling33([document, document], 2)
+    for change, message in (({"spans_devices": True}, "isolated"), ({"site": "ling3.segment"}, "isolated"),
+                            ({"shape": "Key { first: 0, rows: 8, columns: 1 }"}, "graph key"),
+                            ({"shape": "Key { first: 9, rows: 8, spec: false }"}, "duplicate")):
+        invalid = copy.deepcopy(document)
+        invalid["graphs"][0].update(change)
+        with pytest.raises(ValueError, match=message):
+            MODULE.generate_ling33([invalid], 1)
+    idle = copy.deepcopy(document)
+    idle["graphs"] = [section(0, 64, "false", other=1)]
+    with pytest.raises(ValueError, match="no Ling-3.3 request replays"):
+        MODULE.generate_ling33([idle], 1)
 
 
 def test_glm54_table_keys_and_placement_requirements():

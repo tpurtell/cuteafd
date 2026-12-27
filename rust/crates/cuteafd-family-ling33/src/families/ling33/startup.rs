@@ -217,7 +217,6 @@ impl Planned {
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
             prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(), "Ling-3.3 launch");
-        tracing::info!("Ling-3.3 has no prefix cache yet (#1399): every request is computed in full");
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -225,7 +224,7 @@ impl Planned {
             .value("mla-kv-cache", self.launch.kv_cache)
             .value("kda-state", self.launch.kda_state.label())
             .value("speculator", "off")
-            .value("prefix-cache-entries", 0)
+            .value("prefix-cache-entries", args.prefix.prefix_cache_entries)
             .publish();
         ResolvedSettings::placement(placement).publish();
         cuteafd_bench::context::set_kv(placement.pool_tokens, placement.max_pool_tokens_no_onboard, placement.pool_tokens / PAGE_ROWS as u64,

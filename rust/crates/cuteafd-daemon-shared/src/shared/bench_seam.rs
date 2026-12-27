@@ -30,6 +30,7 @@ pub const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("ernie55_flash", "serve-ernie55f", None),
     ("ergo", "serve-ergo", Some("ergo-golden")),
     ("ling3", "serve-ling3", Some("ling3-golden")),
+    ("ling33", "serve-ling33", Some("ling33-golden")),
     ("lfm3", "serve-lfm3", Some("lfm3-golden")),
     ("nemochonk", "serve-nemochonk", Some("nemochonk-golden")),
 ];

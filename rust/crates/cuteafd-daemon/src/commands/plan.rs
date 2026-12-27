@@ -930,8 +930,8 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("decode_graphs") {
         if let Some(value) = get("DECODE_GRAPHS") {
-            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "DECODE_GRAPHS must be on or off");
-            args.decode_graphs = value.clone();
+            anyhow::ensure!(matches!(value.as_str(), "on" | "off" | "auto"), "DECODE_GRAPHS must be on or off");
+            args.decode_graphs = value.clone(); // Which family takes auto: `resolve_family_config`.
         }
     }
     if !args.explicit_settings.contains("decode_graph_buckets") {
@@ -1470,8 +1470,12 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
-    // Other families default to on. GLM-5.4 does not before a run with real weights has shown the gain.
-    if family == "glm54" && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
+    // Other families default to on. GLM-5.4 and Ling-3.3 do not before a run with real weights has shown the gain.
+    if matches!(family, "glm54" | "ling33") && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
+    if args.decode_graphs == "auto" {
+        anyhow::ensure!(family == "ling33", "DECODE_GRAPHS must be on or off");
+        args.decode_graphs = "on".into(); // As the launcher plans it: the server records graphs where it can.
+    }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()
@@ -1485,7 +1489,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)");
     }
     let glm = matches!(family, "glm5" | "mistral_large4");
-    if glm || matches!(family, "muse_glimmer" | "glm54") {
+    if glm || matches!(family, "muse_glimmer" | "glm54" | "ling33") {
         anyhow::ensure!(get("PREFILL_BATCH_TOKENS").is_none(), "unused configuration key: PREFILL_BATCH_TOKENS");
         if let Some(value) = get("MEDIA_CACHE_BYTES").filter(|_| args.media_cache_bytes.is_none()) {
             args.media_cache_bytes = Some(crate::shared::prefix::parse_bytes(value).map_err(anyhow::Error::msg)?);
@@ -4110,6 +4114,30 @@ mod tests {
         let cfg = config.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
         resolve_family_config(&mut request, family, &cfg)?;
         Ok(request.kv)
+    }
+
+    /// As the launcher and the servers: these two run without graphs until they are asked for.
+    #[test]
+    fn decode_graphs_are_planned_where_the_family_records_them_unasked() {
+        let planned = |family: &str, config: &[(&str, &str)]| -> Result<String> {
+            let mut request = args(std::path::Path::new("/model"), 6, false);
+            let cfg = config.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            resolve_config(&mut request, &cfg)?;
+            resolve_family_config(&mut request, family, &cfg)?;
+            Ok(request.decode_graphs)
+        };
+        for (family, graphs) in [("glm54", "off"), ("ling33", "off"), ("ling3", "on"), ("glm5", "on")] {
+            assert_eq!(planned(family, &[]).unwrap(), graphs, "{family}");
+            for asked in ["on", "off"] {
+                assert_eq!(planned(family, &[("DECODE_GRAPHS", asked)]).unwrap(), asked, "{family}");
+            }
+        }
+        // Only Ling-3.3's server and launcher take auto.
+        assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto")]).unwrap(), "on");
+        for (family, asked) in [("glm54", "auto"), ("glm5", "auto"), ("ling33", "true")] {
+            let error = planned(family, &[("DECODE_GRAPHS", asked)]).unwrap_err().to_string();
+            assert_eq!(error, "DECODE_GRAPHS must be on or off", "{family} {asked}");
+        }
     }
 
     #[test]

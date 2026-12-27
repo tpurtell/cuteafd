@@ -83,6 +83,8 @@ fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
             vision: &mut args.vision, audio: None }),
         Commands::ServeGlm54(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
             vision: &mut args.engine.media.vision, audio: None }),
+        Commands::ServeLing33(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
+            vision: &mut args.engine.media.vision, audio: None }),
         _ => None,
     }
 }
@@ -675,6 +677,35 @@ mod media_defaults_tests {
         );
         let mut cmd = media_command("serve-nemochonk", text_only.path());
         assert!(super::resolve_serve_media(&mut cmd, MediaMode::Rtx(Some(0)), MediaMode::Off).is_err());
+        Ok(())
+    }
+
+    /// Ling-3.3's tower follows `--vision` in front of `serve` too, and is off for a checkpoint without one.
+    #[test]
+    fn ling33_media_resolution_sets_the_tower_that_the_engine_plans() -> anyhow::Result<()> {
+        let (bundled, text) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        std::fs::write(bundled.path().join("config.json"), r#"{"model_type":"bailing_hybrid","vision_config":{"depth":28}}"#)?;
+        std::fs::write(text.path().join("config.json"), r#"{"model_type":"bailing_hybrid"}"#)?;
+        let planned = |command: super::Commands| {
+            let super::Commands::ServeLing33(args) = command else { unreachable!() };
+            args.engine.media.vision
+        };
+        for mode in [MediaMode::Auto, MediaMode::Rtx(Some(0)), MediaMode::Spark(Some(0)), MediaMode::Off] {
+            let mut command = media_command("serve-ling33", bundled.path());
+            assert_eq!(super::resolve_serve_media(&mut command, mode, MediaMode::Auto)?, (mode, MediaMode::Off));
+            assert_eq!(planned(command), mode);
+        }
+        let mut command = media_command("serve-ling33", text.path());
+        assert_eq!(super::resolve_serve_media(&mut command, MediaMode::Auto, MediaMode::Auto)?, (MediaMode::Off, MediaMode::Off));
+        assert_eq!(planned(command), MediaMode::Off);
+        assert!(super::resolve_serve_media(&mut media_command("serve-ling33", text.path()), MediaMode::Rtx(Some(0)), MediaMode::Off).is_err());
+        // What the launcher passes behind the command reaches the same place.
+        for name in ["serve-glm54", "serve-ling33"] {
+            let matches = super::commands::family::command().try_get_matches_from(["cuteafd", name, "--snapshot", "/model",
+                "--native-lib", "/native.so", "--vision", "off"])?;
+            let cli = <super::Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
+            assert_eq!(cli.vision, Some(MediaMode::Off), "{name}");
+        }
         Ok(())
     }
 
@@ -2294,7 +2325,7 @@ fn parse_startup_cli(initial: clap::ArgMatches) -> Result<Option<ParsedStartup>>
             if let Err(error) = cli::resolve_tp2_dflash(&mut cli.command, &matches) {
                 clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string()).exit();
             }
-            if let Err(error) = commands::family::refuse_unresolved_decode_graph_buckets(&matches) {
+            if let Err(error) = commands::family::refuse_unresolved_decode_graph_buckets(&matches, &cli.command) {
                 clap::Error::raw(clap::error::ErrorKind::ValueValidation, error.to_string()).exit();
             }
             if let Some(Err(error)) = cli
@@ -2861,7 +2892,7 @@ fn main() -> Result<()> {
 async fn occupied_serve_address_precedes_model_setup() -> Result<()> {
     let held = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = held.local_addr()?.to_string();
-    for family in ["serve-glm54", "serve-ergo", "serve-native"] {
+    for family in ["serve-glm54", "serve-ling33", "serve-ergo", "serve-native"] {
         let matches = commands::family::command().try_get_matches_from([
             "cuteafd", family, "--listen", &address, "--snapshot", "/missing-model",
             "--native-lib", "/missing-library",

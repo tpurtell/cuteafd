@@ -99,7 +99,7 @@ pub struct EngineArgs {
     /// KV records have programs for row buckets.
     #[arg(long = "decode-graphs", value_enum, default_value_t)]
     pub graphs: Graphs,
-    /// What `--decode-graphs` comes to, once [`Self::check`] has settled it.
+    /// [`Self::records_graphs`], once [`Self::check`] has settled it.
     #[arg(skip)]
     pub decode_graphs: bool,
     /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
@@ -133,6 +133,15 @@ pub enum Graphs {
 impl EngineArgs {
     pub fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
 
+    /// Whether `--decode-graphs` comes to graphs with the KV records of this launch.
+    pub fn records_graphs(&self) -> bool {
+        match self.graphs {
+            Graphs::False => false,
+            Graphs::Auto => !self.mla_kv_cache.is_bms(),
+            Graphs::True => true,
+        }
+    }
+
     /// Refuses what no package and no machine could make possible, and settles the options that depend on others.
     pub fn check(&mut self) -> Result<()> {
         let gpus = self.devices().len();
@@ -143,11 +152,7 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        self.decode_graphs = match self.graphs {
-            Graphs::False => false,
-            Graphs::Auto => !self.mla_kv_cache.is_bms(),
-            Graphs::True => true,
-        };
+        self.decode_graphs = self.records_graphs();
         launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
