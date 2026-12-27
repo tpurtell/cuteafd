@@ -45,7 +45,6 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
         manifest: &args.manifest,
         experts: &args.native_lib,
         decode_rows: args.resolved_decode_rows(),
-        spark_layers: args.peers.is_some(),
         bucketed_graphs: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
     }, args.fitq_decode)?;
     args.fitq_decode = decision.decode.into();
@@ -266,7 +265,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         let bank = if installed {
             SparkBank::Installed(&spark_packages)
         } else {
-            SparkBank::Remote(programs)
+            SparkBank::Remote
         };
         solve_split(
             view,

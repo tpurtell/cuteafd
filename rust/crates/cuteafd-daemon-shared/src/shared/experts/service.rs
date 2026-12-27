@@ -1183,7 +1183,7 @@ impl Experts {
                     ensure!(!programs.prefill.routed() || source.family != "nemochonk",
                         "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
                     crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
-                        source.geometry, &source.view, programs, source.tiers.iter().copied(),
+                        source.abi, &source.view, programs, source.tiers.iter().copied(),
                     )?;
                     if programs.staging_policy().routed() {
                         source
@@ -3658,16 +3658,11 @@ mod fitq2_service_tests {
                 }
             }
         }
-        // A separated coordinator has no local SM121 package. It must reject
-        // unsupported checkpoint codes before relying on a remote workspace quote.
+        // Class H's own INT8 decode has no fq5 and fq5p5: the Spark refuses it before it reads a weight.
         for code in ["fq5", "fq5p5"] {
             let dir = tempfile::tempdir()?;
             write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), code)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let working = SparkWorkingSet { spark_layers: vec![1], spark_ranks: 2, ..Default::default() };
-            let err = crate::shared::placement::SparkAdmission::plan_fitq2_remote_workers(
-                &view, geometry, &working, 2, model.clone(), programs, &[]).err().context("unsupported code admitted")?;
-            assert!(err.is::<NoInt8>(), "{err:#}");
             if code == "fq5" {
                 use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5, fitq2::slots::SlotClass};
 
@@ -3679,9 +3674,14 @@ mod fitq2_service_tests {
                 let id = WorkerIdentity::from_view_programs(&view, geometry, cfg.spark_world()?, None, None)?;
                 let selection = WorkerSelection::new(id, &[1])?;
                 let int8 = selection.clone().with_model(model.clone())?.with_fitq_programs(programs)?;
-                let err = experts.admit_selection(&mut cfg, &int8).unwrap_err();
+                experts.admit_selection(&mut cfg, &int8)?;
+                let (package, order) = (tempfile::tempdir()?, ExpertTileOrder::InputMajor);
+                crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package(package.path(), geometry, 2, 1,
+                    SlotClass::H, order, &[1, 80, 128, 256], "bf16", false)?;
+                crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode(package.path(), geometry, 2,
+                    [SlotClass::H; 2], order, true)?;
+                let err = source.validate_package_and_tile_order(&cfg, package.path()).unwrap_err();
                 assert!(err.is::<NoInt8>(), "{err:#}");
-                assert!(cfg.fitq_programs.is_none() && cfg.selected_layers.is_none());
 
                 let exact = selection.with_model(ModelAdmission {
                     executions: cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?,
@@ -4144,6 +4144,47 @@ mod fitq2_service_tests {
                 assert!(src.validate_package_and_tile_order(&cfg, bad_n64.path()).is_err());
             }
         }
+
+        // INT8 decode (#1378), fq5 with class X's program: plan and Spark take the same programs, bytes and layers.
+        use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode, placement::SparkAdmission};
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{routed_programs, spark_workspace};
+        use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
+        let (geometry, order) = (ExpertGeometry::GLM5_FLASH, ExpertTileOrder::InputMajor);
+        let dir = tempfile::tempdir()?;
+        write_glmf(dir.path(), &[(43, &["fq2p5", "fq3", "fq3p5"]), (44, &["fq4", "fq4p5", "fq5"])])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let routed = routed_programs(&view)?.context("no experts")?;
+        for (world, prefill) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Int8), (world, Policy::Exact)]) {
+            let programs = RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false };
+            let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
+                &programs.capacities(Exl3RowPolicy::for_geometry(geometry), 4096)?, Some(64), 256, 2)?;
+            assert_eq!(executions.decode[0].compiled_capacity, 64);
+            let model = ModelAdmission::for_clients(geometry, SparkEndpoint { ring_depth: None, capacity: 256,
+                ingress: SparkIngress::Fp8K32, partial_reply_bytes: None }, rings, 1, executions)?;
+            for rank in 0..world {
+                let at = format!("{world} Sparks, rank {rank}, {prefill} prefill");
+                let mut cfg = test_service_config(dir.path().to_path_buf(), dir.path().join("libcuteafd_native.so"), None, world, rank)?;
+                (cfg.capacity, cfg.bf16_ingress) = (256, false);
+                let experts = Experts::open(&cfg, &view, "glm5_flash")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+                let identity = WorkerIdentity::from_view_programs(&view, geometry, crate::shared::spark_topology::world(world)?, None, None)?;
+                experts.admit_selection(&mut cfg, &WorkerSelection::new(identity, &[43, 44])?.with_model(model.clone())?
+                    .with_fitq_programs(programs)?)?;
+                let package = source.package_directory(&cfg)?;
+                write_spark_fitq2_slot_package(&package, geometry, world, 1, SlotClass::H, order, &[1, 80, 128, 256], "bf16", true)?;
+                write_slot_a8_decode(&package, geometry, world, [SlotClass::H, SlotClass::X], order, true)?;
+                assert_eq!(source.validate_package_and_tile_order(&cfg, &package)?, order, "{at}");
+                let (_, plan) = source.plan_rank_staging(&cfg, order)?;
+                let own = SparkAdmission::fitq2_workspace(&model, geometry, world, 1, rank, &package, programs, order, &plan.residencies)?;
+                assert_eq!(own, spark_workspace(routed, world, &model.executions, programs)?, "{at}");
+                // A Spark whose own build lacks a program, or fq5 in it, refuses by name.
+                std::fs::remove_dir_all(package.join("m16-a8-decode"))?;
+                let refusal = || format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());
+                assert!(refusal().contains("m16-a8-decode"), "{at}: {}", refusal());
+                write_slot_a8_decode(&package, geometry, world, [SlotClass::H; 2], order, true)?;
+                assert!(refusal().contains("slot class H") && refusal().contains("fq5"), "{at}: {}", refusal());
+            }
+        }
         Ok(())
     }
 
@@ -4458,25 +4499,22 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// Class X's INT8 decode has fq5 and fq5p5, but only Hy4-flash's Sparks bind it. The other families refuse the codes
-    /// by name before they look at their programs.
+    /// Pair programs have no INT8 decode of fq5 and fq5p5, whatever the family. Slot programs answer for themselves.
     #[test]
-    fn only_hy4_flash_sparks_leave_the_codes_of_int8_decode_to_their_programs() -> Result<()> {
+    fn only_paired_packages_refuse_the_codes_of_int8_decode_by_name() -> Result<()> {
         use crate::shared::experts::exl3::fitq2::check_spark_decode_tiers;
         use cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture;
-        use cuteafd_loader_placement::plan::fitq_decode::{NoInt8, RoutedPrograms};
+        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedAbi::{Paired, Slots}, plan::fitq_decode::{NoInt8, RoutedPrograms}};
 
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
         for code in ["fq5", "fq5p5"] {
             let dir = tempfile::tempdir()?;
             fixture::write_with(dir.path(), |name| name.contains(".mlp.experts.").then_some(code), |_| {});
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            check_spark_decode_tiers(ExpertGeometry::HY4_FLASH, &view, int8, [])?;
-            for geometry in [ExpertGeometry::GLM5_FLASH, ExpertGeometry::QWEN4_MOE, ExpertGeometry::NEMOCHONK_NANO, ExpertGeometry::GLM5] {
-                let error = check_spark_decode_tiers(geometry, &view, int8, []).unwrap_err();
-                assert!(error.is::<NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"), "{}: {error:#}", geometry.key());
-                check_spark_decode_tiers(geometry, &view, Policy::Int8.into(), [])?;
-            }
+            check_spark_decode_tiers(Slots, &view, int8, [])?;
+            let error = check_spark_decode_tiers(Paired, &view, int8, []).unwrap_err();
+            assert!(error.is::<NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"), "{error:#}");
+            check_spark_decode_tiers(Paired, &view, Policy::Int8.into(), [])?;
         }
         Ok(())
     }

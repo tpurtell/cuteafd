@@ -1450,7 +1450,7 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
                 let programs = routed_programs(&view)?.unwrap();
                 let (_, _, remote) = solve_split(
                     &view, input.clone(), 188, &[devices[0].id, devices[1].id],
-                    (local > 0).then_some(package.path()), SparkBank::Remote(programs),
+                    (local > 0).then_some(package.path()), SparkBank::Remote,
                     programs.rtx(Policy::Exact, Policy::Exact),
                     ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
                         .with_spark_capacities(vec![96 << 30; 2]), local > 0,
@@ -1509,11 +1509,11 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
 /// Full CPU `admit_split` + `service::glmf_fitq2::mount` for a GLM Flash FITQ 2.0 3-code
 /// heterogeneous slot checkpoint on Spark TP2 (`SM121`, `bf16` sums, `native_info_version: 4`),
 /// verifying exact assignment, exact measured device + pinned workspace bytes (including
-/// `slot_sentinel`), worker count, and zero device-free leaks.
+/// `slot_sentinel`), worker count, and zero device-free leaks, at 16 bits and with INT8 decode of fq5.
 #[test]
 fn glmf_fitq2_slot_spark_worker_mount() -> Result<()> {
     use crate::shared::{
-        experts::service::glmf_fitq2::mount,
+        experts::{rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_a8_decode}, service::glmf_fitq2::mount},
         placement::fitq2_fixture::write_spark_fitq2_slot_package,
     };
     use cuteafd_core::ExpertGeometry;
@@ -1537,57 +1537,144 @@ fn glmf_fitq2_slot_spark_worker_mount() -> Result<()> {
         library: &library,
         id: 0,
     };
-    let dir = tempfile::tempdir_in(fixture.directory())?;
-    checkpoint_with_routed_codes(
-        dir.path(),
-        &[(42, &["fq1p25", "fq1p75", "fq2"]), (44, &["fq2"])],
-    )?;
+    for (class, codes, decode) in [(SlotClass::L, ["fq1p25", "fq1p75", "fq2"], Policy::Exact), (SlotClass::H, ["fq5", "fq4p5", "fq4"], Policy::Int8)] {
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        checkpoint_with_routed_codes(
+            dir.path(),
+            &[(42, &codes), (44, &codes[..1])],
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let package = tempfile::tempdir_in(fixture.directory())?;
+        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
+        write_spark_fitq2_slot_package(
+            package.path(),
+            geometry,
+            2,
+            1,
+            class,
+            ExpertTileOrder::InputMajor,
+            &capacities,
+            "bf16",
+            false,
+        )?;
+        let programs = RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false };
+        let _modules = if decode == Policy::Int8 {
+            write_slot_a8_decode(package.path(), geometry, 2, [class, SlotClass::X], ExpertTileOrder::InputMajor, true)?;
+            let install = |capacities: &[u32], class| install_cpu_slot_modules(&capacities.iter()
+                .map(|&capacity| package.path().join(programs.export(capacity))).collect::<Vec<_>>(), geometry, 2, class, 2);
+            install(&[1, 16, 64], SlotClass::X)?.into_iter().chain(install(&[256], class)?).collect()
+        } else {
+            cpu_slot_modules(package.path(), &capacities, class, false, 2, 2)?
+        };
+        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = 2;
+        input.onboard = Onboard::Layers(0);
+        input.prefill_lanes = 2;
+        input.prefill_rows = 256;
+        input.drafter_bytes = 0;
+        input.drafter_weights.0 = 0;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+            .with_spark_capacities(vec![96 << 30; 2]);
+        let (_, _, admission) = admit_split(
+            &view,
+            input,
+            188,
+            &[1, 0],
+            None,
+            &[package.path(); 2],
+            programs,
+            process,
+        )?;
+        let selection = admission.selection_for_test();
+        let model = selection.model().unwrap();
+        let world = SparkWorld::canonical(2)?;
+        let mounted = mount(device, &view, selection, world, 1, package.path(), 96 << 30)?;
+        assert_eq!(mounted.assignment, admission.admitted().1[1]);
+        assert_eq!(mounted.workspace, admission.execution_owners().unwrap()[1]);
+        assert_eq!(mounted.workers.len(), model.executions.owners().count());
+        drop(mounted);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    }
+    Ok(())
+}
+
+/// #1378: the experts on 1, 2 and 4 Sparks decode in INT8 beside those on the cards, fq5 with class X's program. Plan and
+/// selection take the same programs, and the exporter's recipe has the bytes of the installed files. A build whose Sparks
+/// lack a program or a code runs on the cards alone and refuses layers on the Sparks by name.
+#[test]
+fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
+    use crate::shared::{experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode},
+        placement::fitq2_fixture::write_spark_fitq2_slot_package};
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{H, X};
+    use cuteafd_loader_placement::placement::Onboard;
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let (dir, cards) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    checkpoint_with_routed_codes(dir.path(), &PUBLISHED_MIXES)?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let package = tempfile::tempdir_in(fixture.directory())?;
-    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
-    write_spark_fitq2_slot_package(
-        package.path(),
-        geometry,
-        2,
-        1,
-        SlotClass::L,
-        ExpertTileOrder::InputMajor,
-        &capacities,
-        "bf16",
-        false,
-    )?;
-    let _modules = cpu_slot_modules(package.path(), &capacities, SlotClass::L, false, 2, 2)?;
-    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-    input.spark_ranks = 2;
-    input.onboard = Onboard::Layers(0);
-    input.prefill_lanes = 2;
-    input.prefill_rows = 256;
-    input.drafter_bytes = 0;
-    input.drafter_weights.0 = 0;
-    input.expert_workspace = 0;
-    input.tp2_workspace = [0; 2];
-    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
-        .with_spark_capacities(vec![96 << 30; 2]);
-    let (_, _, admission) = admit_split(
-        &view,
-        input,
-        188,
-        &[1, 0],
-        None,
-        &[package.path(); 2],
-        Policy::Exact,
-        process,
-    )?;
-    let selection = admission.selection_for_test();
-    let model = selection.model().unwrap();
-    let world = SparkWorld::canonical(2)?;
-    let mounted = mount(device, &view, selection, world, 1, package.path(), 96 << 30)?;
-    assert_eq!(mounted.assignment, admission.admitted().1[1]);
-    assert_eq!(mounted.workspace, admission.execution_owners().unwrap()[1]);
-    assert_eq!(mounted.workers.len(), model.executions.owners().count());
-    drop(mounted);
-    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    let caps = [1, 80, 128, 256];
+    write_rtx_slot_package(cards.path(), geometry, 2, H, INPUT_MAJOR, [12, 0], "fp32", &caps, true, true)?;
+    write_slot_a8_decode(cards.path(), geometry, 2, [H, X], INPUT_MAJOR, false)?;
+    for world in [1usize, 2, 4] {
+        let sparks = tempfile::tempdir()?;
+        let ranks: Vec<_> = (0..world).map(|rank| sparks.path().join(format!("tp{world}-rank{rank}"))).collect();
+        for rank in &ranks {
+            write_spark_fitq2_slot_package(rank, geometry, world, 1, H, INPUT_MAJOR, &caps, "bf16", true)?;
+            write_slot_a8_decode(rank, geometry, world, [H, X], INPUT_MAJOR, true)?;
+        }
+        let packages: Vec<_> = ranks.iter().map(|rank| rank.as_path()).collect();
+        let admit = |onboard, bank: SparkBank<'_>, prefill, decode| {
+            let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+            input.spark_ranks = world;
+            input.onboard = onboard;
+            input.prefill_rows = 256;
+            input.prefill_lanes = 1;
+            input.expert_workspace = 0;
+            input.tp2_workspace = [0; 2];
+            input.drafter_bytes = 0;
+            input.drafter_weights.0 = 0;
+            let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(vec![96 << 30; world]);
+            let local = onboard != Onboard::Layers(0);
+            let policy = routed_programs(&view)?.context("no experts")?.rtx(prefill, decode);
+            solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, policy, process, local)
+                .map(|(admitted, _, workers)| (admitted.working, workers))
+        };
+        let installed = || SparkBank::Installed(&packages);
+        for (prefill, decode) in [(Policy::Int8, Policy::Int8), (Policy::Exact, Policy::Int8), (Policy::Int8, Policy::Exact)] {
+            for local in [0, 1] {
+                let at = format!("{world} Sparks, {local} layers on the cards, {prefill} prefill, {decode} decode");
+                let [here, remote] = [installed(), SparkBank::Remote].map(|bank| admit(Onboard::Layers(local), bank, prefill, decode)
+                    .with_context(|| at.clone()));
+                let ((working, here), (_, remote)) = (here?, remote?);
+                assert_eq!(working.spark_layers, [41, 42, 43, 44][local..], "{at}");
+                let (here, remote) = (here.unwrap(), remote.unwrap());
+                let programs = RoutedPrograms { prefill, decode, c6_decode: false };
+                assert_eq!(here.selection_for_test().fitq_programs(), Some(programs), "{at}");
+                assert_eq!(remote.selection_for_test().fitq_programs(), Some(programs), "{at}");
+                assert_eq!(here.execution_owners(), remote.execution_owners(), "{at}");
+            }
+        }
+        // The last Spark's build lacks a program, or holds class H's own, which has no fq5.
+        let last = ranks.last().unwrap();
+        for (class, named) in [(None, "m16-a8-decode"), (Some(H), "fq5")] {
+            match class {
+                None => std::fs::remove_dir_all(last.join("m16-a8-decode"))?,
+                Some(class) => write_slot_a8_decode(last, geometry, world, [H, class], INPUT_MAJOR, true)?,
+            }
+            for local in [0, 1] {
+                let error = admit(Onboard::Layers(local), installed(), Policy::Int8, Policy::Int8).err().context("started")?;
+                let error = format!("{error:#}");
+                for part in [&format!("{} expert layers are on Sparks", 4 - local), named, last.to_str().unwrap(), "exl3-glmf-k",
+                    "RTX_EXPERT_LAYERS=all", "EXL3_DECODE=core:int8,rtx:exact"] { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
+                admit(Onboard::Layers(local), installed(), Policy::Int8, Policy::Exact)?;
+            }
+            let (working, workers) = admit(Onboard::Auto, installed(), Policy::Int8, Policy::Int8)?;
+            assert!(working.rtx_layers == [41, 42, 43, 44] && workers.is_none(), "{world} Sparks: {working:?}");
+        }
+    }
     Ok(())
 }
 

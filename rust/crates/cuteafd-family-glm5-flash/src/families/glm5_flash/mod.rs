@@ -806,8 +806,7 @@ mod draft_cli_tests {
         assert_eq!(rtx_selection(&routed_args), RtxSelectionPolicy::Int8Decode);
         let snap = std::path::Path::new("/hub/models--org--GLM-5.3-Flash-FITQ2/snapshots/abc");
         routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
-        for rows in [64, 65, 128] { check_decode(routed_args.fitq_decode, rows, false).unwrap(); }
-        assert!(check_decode(routed_args.fitq_decode, 64, true).is_err());
+        for rows in [64, 65, 128] { check_decode(routed_args.fitq_decode, rows).unwrap(); }
         assert!(routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::Mul1)).is_err());
 
         for flag in ["int8", "core:int8"] {
@@ -815,12 +814,7 @@ mod draft_cli_tests {
             dense_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
             assert!(dense_args.fitq_decode.opt_in().core.dense());
             assert_eq!(rtx_selection(&dense_args) == RtxSelectionPolicy::Int8Decode, flag == "int8");
-            for rows in [64, 128, 129] {
-                for sparks in [false, true] {
-                    assert_eq!(check_decode(dense_args.fitq_decode, rows, sparks).is_ok(),
-                        rows <= 128 && !(flag == "int8" && sparks));
-                }
-            }
+            for rows in [64, 128, 129] { assert_eq!(check_decode(dense_args.fitq_decode, rows).is_ok(), rows <= 128); }
         }
     }
 
@@ -3083,7 +3077,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
-        check_decode(args.fitq_decode, args.resolved_decode_rows(), false)?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows())?;
         // The installed programs answer for a slot package's codes (`fitq2::rtx_requests`).
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()).filter(|exl3| exl3.fitq2_abi.is_paired()) {
             args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
@@ -3886,7 +3880,9 @@ impl Opened {
             reported_prefill(args, &core, self.experts.as_ref(), rtx_tp, !spark_layers.is_empty())?
         };
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
-        check_decode(args.fitq_decode, args.resolved_decode_rows(), !spark_layers.is_empty())?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows())?;
+        // The Sparks decode native FITQ 2.0 packages alone in INT8.
+        if !fitq2 { args.fitq_decode.opt_in().check_spark_layers(!spark_layers.is_empty())?; }
         let (decode, decode_default) = if fitq2 { fitq2::runtime::reported_decode(args, &self.view) }
             else { (args.fitq_decode.opt_in().to_string(), "exact".into()) };
         cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode, &decode_default);

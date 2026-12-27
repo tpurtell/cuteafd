@@ -19,7 +19,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, layer_leaf, routed_programs,
+    DenseRank, HEAD, check_spark_decode_layers, layer_leaf, routed_programs, spark_decode_refusal, spark_workspace,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -198,7 +198,8 @@ pub fn admit_auto<'a>(
 #[derive(Clone, Copy)]
 enum SparkBank<'a> {
     Installed(&'a [&'a std::path::Path]),
-    Remote(cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms),
+    /// This build holds no layouts of the Sparks.
+    Remote,
 }
 
 fn solve_split<'a>(
@@ -228,7 +229,9 @@ fn solve_split<'a>(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
-        Default::default()
+        // The Sparks hold every layer, and their programs answer for the codes.
+        let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
+        (Vec::new(), codes.into_values().flatten().collect())
     } else {
         rtx_requests(
             view,
@@ -238,10 +241,15 @@ fn solve_split<'a>(
         )?
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let backend = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(geometry));
+    let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let (backend, programs) = (SparkBackend::Exl3(ladder), policy.for_sparks());
+    let refusal = match bank {
+        SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
+        SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
+    };
     let executions = admit_family(
         "glm5_flash",
-        &backend.exports(),
+        &programs.capacities(ladder, 4096)?,
         Some(backend.decode_handoff_rows(u32::try_from(input.decode_rows)?)),
         input.prefill_rows,
         input.prefill_lanes,
@@ -251,27 +259,13 @@ fn solve_split<'a>(
     };
     // A coordinator-only build has no SM121 manifests. Price the same
     // exporter recipe for each TP rank and check the worker's actual owners
-    // against that bound in the shared handshake.
-    let remote = match bank {
-        SparkBank::Installed(_) => None,
-        SparkBank::Remote(programs) => {
-            use cuteafd_loader_plan::plan::fitq_bank::{
-                OfflineRecipe, offline_capacity_manifest, spark_workspace_bound,
-            };
-            let width = geometry.intermediate as usize;
-            let world = input.spark_ranks;
-            ensure!(matches!(world, 1 | 2 | 4 | 8) && width % world == 0, "invalid GLM Flash FITQ Spark TP width");
-            let recipe = if programs.abi().is_paired() {
-                OfflineRecipe::SparkPair
-            } else {
-                OfflineRecipe::Slots { spark: true }
-            };
-            Some(spark_workspace_bound(geometry, &executions, |caps| {
-                Ok(caps.iter().map(|&cap| offline_capacity_manifest(
-                    geometry, recipe, width / world, geometry.experts as usize,
-                    cap, policy.prefill.routed_a8(cap),
-                )).collect())
-            })?)
+    // against that bound in the shared handshake. An installed bank without the
+    // INT8 decode programs is priced the same way: the cards may take every layer.
+    let recipe = match bank {
+        SparkBank::Installed(_) if refusal.is_none() => None,
+        _ => {
+            let routed = routed_programs(view)?.context("missing FITQ routed programs")?;
+            Some(spark_workspace(routed, input.spark_ranks, &executions, programs)?)
         }
     };
     admit_workers(
@@ -287,9 +281,8 @@ fn solve_split<'a>(
         process,
         |link| {
             let model = model(link)?;
-            let SparkBank::Installed(spark_packages) = bank else {
-                return Ok(vec![remote.context("missing Spark workspace bound")?; link.ranks]);
-            };
+            if let Some(bytes) = recipe { return Ok(vec![bytes; link.ranks]); }
+            let SparkBank::Installed(spark_packages) = bank else { unreachable!("a remote bank is priced by the recipe") };
             spark_packages
                 .iter()
                 .enumerate()
@@ -300,13 +293,14 @@ fn solve_split<'a>(
                         link.ranks,
                         rank,
                         package,
-                        policy.prefill,
+                        programs,
                         cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
                     )
                 })
                 .collect()
         },
         |working, link, ranks, caps| {
+            check_spark_decode_layers(view, refusal.as_deref(), working.spark_layers.len())?;
             let model = model(link)?;
             let admission = match bank {
                 SparkBank::Installed(spark_packages) => {
@@ -316,18 +310,18 @@ fn solve_split<'a>(
                         })
                     }).collect::<Result<Vec<_>>>()?;
                     SparkAdmission::plan_fitq2(
-                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                        view, geometry, working, link.ranks, model, programs, &inputs,
                     )?
                 }
-                SparkBank::Remote(_) => {
-                    let workspace_bound = remote.context("missing Spark workspace bound")?;
+                SparkBank::Remote => {
+                    let workspace_bound = recipe.context("missing Spark workspace bound")?;
                     let inputs = ranks.iter().enumerate().map(|(rank, plans)| {
                         Ok(Fitq2RemoteSparkRankInput {
                             plans, workspace_bound, device_budget: usize::try_from(caps[rank])?,
                         })
                     }).collect::<Result<Vec<_>>>()?;
                     SparkAdmission::plan_fitq2_remote_workers(
-                        view, geometry, working, link.ranks, model, policy.prefill, &inputs,
+                        view, geometry, working, link.ranks, model, programs, &inputs,
                     )?
                 }
             };

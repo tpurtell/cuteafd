@@ -131,14 +131,14 @@ impl Routed {
         // Independent manifest inventory used by the executable planner for EP1.
         let programs =
             routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
-        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.prefill.routed())?;
+        let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.staging_policy().routed())?;
         for (rank, &device) in rtx.devices.iter().enumerate() {
             let routed = plan_routed_staging_abi(
                 view,
                 ranks,
                 rank,
                 false,
-                rtx.policy.prefill.routed(),
+                rtx.policy.staging_policy().routed(),
                 ExpertTileOrder::InputMajor,
                 programs.abi(),
             )?;
@@ -574,13 +574,6 @@ fn admit_target<'a>(
         ));
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
-    if workspace.policy.decode == Policy::Int8 {
-        fitq_decode::Decode {
-            core: Policy::Exact,
-            routed: Policy::Int8,
-        }
-        .check_spark_layers(!admitted.working.spark_layers.is_empty())?;
-    }
     admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));

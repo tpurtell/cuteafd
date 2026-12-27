@@ -412,8 +412,10 @@ impl SparkAdmission {
                 .require_a8()
                 .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
         }
-        fitq2::check_spark_decode_tiers(geometry, view, programs,
-            ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
+        let plans = || ranks.iter().flat_map(|r| r.plans);
+        if let Some(plan) = plans().next() {
+            fitq2::check_spark_decode_tiers(plan.abi, view, programs, plans().flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
+        }
         model.validate(geometry)?;
         let selection = Self::selection(view, geometry, working, world, &model, None, None)?
             .with_fitq_programs(programs)?;

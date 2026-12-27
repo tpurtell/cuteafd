@@ -18,6 +18,7 @@ use cuteafd_loader_placement::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -220,6 +221,17 @@ impl RoutedLayout {
         Ok(())
     }
 
+    /// Check the INT8 decode programs that an executor of `rows` rows binds from a rank layout, and that they decode the
+    /// checkpoint's `codes`.
+    pub fn check_int8_decode(&self, dir: &Path, rows: usize, programs: RoutedPrograms, codes: &BTreeSet<usize>,
+        order: &mut TileOrder) -> Result<()> {
+        for &capacity in RoutedPrograms::int8_decode_capacities(rows) {
+            let manifest = self.check_installed(dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), order)?;
+            programs.check_codes(capacity, &manifest, codes.iter().copied()).with_context(|| dir.display().to_string())?;
+        }
+        Ok(())
+    }
+
     /// Check one installed export.
     pub fn check_installed(&self, dir: &Path, export: &str, capacity: u32, kernel: SlotKernel, order: &mut TileOrder)
         -> Result<Value> {
@@ -351,6 +363,18 @@ impl RoutedLayout {
             );
         }
         Ok(tile_order)
+    }
+}
+
+/// Refuses a placement with expert `layers` on Sparks whose installed programs can't decode them in INT8, for the reason
+/// `refusal`. Only the placement decides whether the Sparks hold experts at all: the cards alone run with such a build.
+pub fn check_spark_decode_layers(refusal: Option<&str>, layers: usize, family: &str, package: &str) -> Result<()> {
+    match refusal {
+        Some(why) if layers > 0 => bail!("{layers} expert layers are on Sparks, and this build has only some of the INT8 \
+            decode programs for them: {why}. Rebuild the Sparks' package {package} with {family} in CUTEAFD_FITQ_A8_DECODE, \
+            keep all experts on the cards with RTX_EXPERT_LAYERS=all, or decode them at 16 bits with \
+            {}=core:int8,rtx:exact", fitq_decode::KEY),
+        _ => Ok(()),
     }
 }
 

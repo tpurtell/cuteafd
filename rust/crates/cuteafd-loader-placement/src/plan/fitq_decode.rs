@@ -282,6 +282,9 @@ impl From<Policy> for RoutedPrograms {
     fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact, c6_decode: false } }
 }
 impl RoutedPrograms {
+    /// What the Sparks run beside cards that run these. C6 has programs for the cards only.
+    pub fn for_sparks(self) -> Self { Self { c6_decode: false, ..self } }
+
     /// Staged weights serve both paths, so either INT8 program needs the A8 checkpoint contract.
     pub fn staging_policy(self) -> Policy {
         if self.decode.routed() { Policy::Int8 } else { self.prefill }
