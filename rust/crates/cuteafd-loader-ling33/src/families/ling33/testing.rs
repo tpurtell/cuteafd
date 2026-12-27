@@ -1936,7 +1936,7 @@ mod tests {
             assert!(dev.items.iter().all(|i| i.group != "other"), "found forbidden 'other' scope on {:?}", dev.name());
         }
 
-        // Verify 0-Spark gather + admit + plan_transfer run cleanly (no Sparks required, per T7 §1.5!).
+        // Verify 0-Spark gather + admit_by_route run cleanly (no Sparks required, per T7 §1.5!).
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Arc::new(Catalog::open(&view).unwrap());
         let launch = Launch::open(
@@ -1982,7 +1982,6 @@ mod tests {
         })
         .unwrap();
         assert!(!inputs.weight_load.is_empty());
-        let prior = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
         // Verify planned logical allocation bytes match CacheLayout::bytes / index_bytes / pool_logical_bytes
         // to the exact byte at multiple explicit pool sizes (#45725).
         for pool_tokens in [32_768u64, 65_536, 131_072] {
@@ -2022,7 +2021,7 @@ mod tests {
                 );
             }
         }
-        let transferred = admission::plan_transfer(&launch, &inputs, prior).unwrap();
+        let transferred = admission::admit_by_route(&launch, &inputs, Default::default(), Default::default()).unwrap();
         assert_eq!(transferred.placement.onboard_layers, 68);
 
         // 2. 2bpw also fits 1xRTX + 1 Spark (EP1xTP1)!

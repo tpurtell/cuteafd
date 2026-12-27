@@ -946,11 +946,25 @@ mod tests {
 
                     // Both peaks lie under the plan's, and the push path's as well: its ring is smaller than the mount's pinned buffer.
                     let page_tables = spark_arena_driver_overhead_bytes(charge.experts);
-                    let most = charge.experts + charge.runtime + page_tables + charge.owners + charge.load;
-                    assert_eq!(charge.owners + charge.load, charge.owners.max(host + pinned), "{case}");
+                    assert_eq!(charge.load, host + pinned, "{case}");
+                    let most = charge.experts + charge.runtime + page_tables + charge.owners.max(charge.load);
                     assert!(peak.load_peak.max(peak.serve_peak) as u64 <= most, "{case}");
                     assert!((cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES) as u64 <= pinned, "{case}");
-                    eprintln!("{case}: experts {} owners {} (workspace {} + {io}) host {host} pinned {pinned} load beyond {}; worker load {} serve {}",
+                    // A budget for serving and not for the mount's reader: only a push that SparkNest requires starts in it.
+                    if (sparks, held, rank) == (4, 18, 0) {
+                        assert!(peak.load_peak > peak.serve_peak, "{case}");
+                        config.device_budget = peak.serve_peak;
+                        for push in [false, true] {
+                            let error = admitted.check_budget(&config, push).unwrap_err().to_string();
+                            assert!(error.contains("exceed budget"), "{error}");
+                        }
+                        super::super::tests::sparknest_namespace(&snapshot)?;
+                        assert!(admitted.check_budget(&config, false).is_err());
+                        admitted.check_budget(&config, true)?;
+                        config.device_budget -= 1;
+                        assert!(admitted.check_budget(&config, true).is_err());
+                    }
+                    eprintln!("{case}: experts {} owners {} (workspace {} + {io}) host {host} pinned {pinned} load {}; worker load {} serve {}",
                         charge.experts, charge.owners, planned.total().unwrap(), charge.load, peak.load_peak, peak.serve_peak);
                 }
             }

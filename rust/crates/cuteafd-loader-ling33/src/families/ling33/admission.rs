@@ -399,14 +399,16 @@ pub fn register_push_planner(planner: PushPlanner) {
         .expect("Ling-3.3-flash push planner already registered");
 }
 
-/// Plan SparkNest push transfer if the snapshot requires push.
+/// [`admit`] by the route of the snapshot's weights. One that SparkNest pushes never has to fit as a mounted one.
 /// Unlike GLM-5.4, 0-Spark launches (e.g. 2bpw on 2x RTX) are pushed too (`T7` §1.5).
-pub fn plan_transfer(launch: &Launch, inputs: &Ling33Inputs, prior: Admitted) -> Result<Admitted> {
+pub fn admit_by_route(launch: &Launch, inputs: &Ling33Inputs, onboard: Onboard, replies: SparkReplyFormats) -> Result<Admitted> {
     use cuteafd_loader_placement::push_load::{namespace, required_namespace};
     let snapshot = launch.view.snapshot();
     if required_namespace(snapshot, namespace(snapshot))?.is_none() {
-        return Ok(prior);
+        return admit(launch, inputs, onboard, replies);
     }
+    let inputs = &inputs.without_reader();
+    let prior = admit(launch, inputs, onboard, replies)?;
     ensure!(
         matches!(launch.shape.gpus, 1 | 2)
             && (inputs.sparks == 0 || prior.placement.onboard_layers < inputs.routed.len()),

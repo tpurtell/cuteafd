@@ -112,7 +112,7 @@ fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
 
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(register_push_planner);
-        let offline = admission::plan_transfer(&mounted.launch, &mounted.inputs, mounted.admitted.clone())?;
+        let offline = admission::admit_by_route(&mounted.launch, &mounted.inputs, fixture.args.onboard(68).0, SparkReplyFormats::default())?;
         assert!(offline.solved == pushed.admitted.solved, "`cuteafd plan` and the server plan a push differently");
     }
     Ok(())

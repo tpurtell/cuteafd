@@ -182,7 +182,8 @@ pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
     pub runtime: u64,
-    /// What loading takes beyond `owners`. The worker frees it before it allocates those, and admits the larger of both.
+    /// Host memory of the loader: the reader of a mounted checkpoint or the receiver of a push. The worker frees it before it
+    /// allocates `owners`, and admits the larger of both.
     pub load: u64,
 }
 
@@ -506,7 +507,7 @@ impl Launch {
                                 loads[held..].iter().map(|load| load.total()).max().unwrap_or(0),
                             ),
                         };
-                        Ok(SparkCharge { experts: experts.bytes() as u64, owners, runtime, load: load.saturating_sub(owners) })
+                        Ok(SparkCharge { experts: experts.bytes() as u64, owners, runtime, load })
                     })
                     .collect()
             })

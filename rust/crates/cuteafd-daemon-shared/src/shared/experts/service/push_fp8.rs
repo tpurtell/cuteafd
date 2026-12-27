@@ -70,6 +70,8 @@ pub(super) fn load_layers<'a>(
         // Execution scratch is allocated only after the weight transaction completes.
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
         let peak = super::push::load_peak(plan.layout.bytes(), plan.host_scratch, read_scratch, headroom)?;
+        // The configured budget first, then what is free now.
+        super::check_worker_peaks(config.rank, super::LoadPath::Push, peak, admitted.serve_peak_for(plan.layout.bytes(), headroom)?, config.device_budget)?;
         let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
         tracing::info!(
             rank = config.rank,

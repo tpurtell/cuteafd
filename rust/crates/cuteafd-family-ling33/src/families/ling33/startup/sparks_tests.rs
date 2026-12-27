@@ -74,8 +74,8 @@ fn every_layout_of_cards_and_sparks_is_planned_and_admitted() -> Result<()> {
             let (held, remote) = (planned.on_cards(), planned.on_sparks());
             assert_eq!(held.iter().chain(&remote).copied().collect::<Vec<_>>(), (4..72).collect::<Vec<_>>(), "{case}");
             assert!(!remote.is_empty() && planned.inputs.links.len() == 1, "{case}: {} layers on the cards", held.len());
-            let charged = |rank: usize| planned.inputs.weight_load.iter().any(|owner| owner.id == format!("ling33.push.{rank}.spark_pinned"));
-            assert!((0..sparks).all(|rank| charged(rank) == pushed), "{case}");
+            // A push has its receiver on every Spark, and a mounted package what the serving owners cover.
+            assert!(planned.inputs.spark_experts[held.len()].iter().all(|charge| (charge.load > 0) == pushed), "{case}");
 
             let classes = classes_for_layers(&planned.launch.catalog.cfg, &remote);
             let model = planned.spark_model()?;

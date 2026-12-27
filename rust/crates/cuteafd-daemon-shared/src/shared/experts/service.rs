@@ -2561,6 +2561,42 @@ mod tests {
         Ok(())
     }
 
+    type PushLoad<'l> = dyn Fn(&NativeExpertServiceConfig, &SparkAdmissionBudget, &mut std::net::TcpStream) -> Result<bool> + Sync + 'l;
+
+    /// Every rank offers to one driver, which stops the group. Returns the outcome, each rank's error and how many
+    /// offers the driver prepared.
+    fn offer_group(configs: &[NativeExpertServiceConfig], budgets: &[SparkAdmissionBudget], load: &PushLoad)
+        -> Result<(cuteafd_core::push_outcome::Outcome, Vec<anyhow::Error>, usize)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let prepared = AtomicUsize::new(0);
+        let (outcome, errors) = std::thread::scope(|scope| -> Result<_> {
+            let mut drivers = Vec::new();
+            let mut workers = Vec::new();
+            for (config, admitted) in configs.iter().zip(budgets) {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let driver = std::net::TcpStream::connect(listener.local_addr()?)?;
+                let (mut worker, _) = listener.accept()?;
+                for stream in [&driver, &worker] {
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+                    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+                }
+                drivers.push(driver);
+                workers.push(scope.spawn(move || load(config, admitted, &mut worker)));
+            }
+            let outcome = cuteafd_transport::worker_selection::push::coordinate_outcome(&mut drivers, |offers| {
+                prepared.store(offers.len(), Ordering::SeqCst);
+                anyhow::bail!("fixture stops the group before any rank joins")
+            })?;
+            let errors = workers.into_iter().map(|worker| match worker.join() {
+                Ok(Ok(pushed)) => panic!("rank finished a push (pushed={pushed}) without a committed group"),
+                Ok(Err(error)) => error,
+                Err(_) => panic!("rank panicked"),
+            }).collect::<Vec<_>>();
+            Ok((outcome, errors))
+        })?;
+        Ok((outcome, errors, prepared.into_inner()))
+    }
+
     /// Two Spark ranks run a real push loader against one group driver over
     /// the offer protocol. `plan` gives a rank's pushed arena and push load
     /// peak. Live allocatable memory covers every load peak; one rank's serve
@@ -2572,7 +2608,6 @@ mod tests {
     ) -> Result<()> {
         use crate::shared::experts::rtx::push::PushStartupError;
         use cuteafd_core::push_outcome::Outcome;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let configs = (0..2).map(|rank| {
             let mut config = config(2, rank);
             config.snapshot = snapshot.into();
@@ -2600,32 +2635,7 @@ mod tests {
         let load = &load;
         for over in [1, 0] {
             let budgets = [admitted(0, 0)?, admitted(1, over)?];
-            let prepared = AtomicUsize::new(0);
-            let (outcome, errors) = std::thread::scope(|scope| -> Result<_> {
-                let mut drivers = Vec::new();
-                let mut workers = Vec::new();
-                for (config, admitted) in configs.iter().zip(&budgets) {
-                    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-                    let driver = std::net::TcpStream::connect(listener.local_addr()?)?;
-                    let (mut worker, _) = listener.accept()?;
-                    for stream in [&driver, &worker] {
-                        stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-                        stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
-                    }
-                    drivers.push(driver);
-                    workers.push(scope.spawn(move || load(config, admitted, &mut worker)));
-                }
-                let outcome = cuteafd_transport::worker_selection::push::coordinate_outcome(&mut drivers, |offers| {
-                    prepared.store(offers.len(), Ordering::SeqCst);
-                    anyhow::bail!("fixture stops the group before any rank joins")
-                })?;
-                let errors = workers.into_iter().map(|worker| match worker.join() {
-                    Ok(Ok(pushed)) => panic!("rank finished a push (pushed={pushed}) without a committed group"),
-                    Ok(Err(error)) => error,
-                    Err(_) => panic!("rank panicked"),
-                }).collect::<Vec<_>>();
-                Ok((outcome, errors))
-            })?;
+            let (outcome, errors, prepared) = offer_group(&configs, &budgets, load)?;
             // A rank that may not mount names the coordinator's own cause.
             let uncommitted = |error: &anyhow::Error, cause: &str| matches!(error.downcast_ref::<PushStartupError>(),
                 Some(PushStartupError::Uncommitted(Some(named))) if named.contains(cause))
@@ -2636,7 +2646,7 @@ mod tests {
             if over == 1 {
                 // The refusal declines the group while planning: the driver never
                 // prepares, and the admitted rank leaves Begin uncommitted.
-                assert_eq!(prepared.load(Ordering::SeqCst), 0, "a declined group was prepared");
+                assert_eq!(prepared, 0, "a declined group was prepared");
                 assert_eq!(failures.len(), 1, "{failures:?}");
                 let (rank, reason) = &failures[0];
                 assert_eq!(*rank, Some(1), "{reason}");
@@ -2647,7 +2657,7 @@ mod tests {
                 assert!(format!("{:#}", errors[0]).contains("Spark worker push needs"), "{:#}", errors[0]);
             } else {
                 // Exactly live memory admits: both ranks offer to the driver.
-                assert_eq!(prepared.load(Ordering::SeqCst), 2, "{failures:?}");
+                assert_eq!(prepared, 2, "{failures:?}");
                 assert_eq!(failures, vec![(None, "push setup: fixture stops the group before any rank joins".into())]);
                 assert!(errors.iter().all(|error| uncommitted(error,
                     "push setup: fixture stops the group before any rank joins")), "{errors:?}");
@@ -2680,6 +2690,47 @@ mod tests {
             let scratch = plan(config)?.host_scratch;
             Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, scratch, admitted, stream)?.is_some())
         })
+    }
+
+    /// A pushed rank has to fit with the ring and the lists of the push, in its configured budget and in what is free. The
+    /// buffers that a mount would read with count in neither.
+    #[test]
+    fn a_pushed_fp8_rank_is_held_to_the_peak_of_its_push() -> Result<()> {
+        use cuteafd_core::push_outcome::Outcome;
+        use cuteafd_loader_placement::formats::fp8_experts::{ExpertFormat, Slicing};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(), ExpertFormat::Fp8Block128, false)?;
+        sparknest_namespace(root.path())?;
+        let layers = [(1, Slicing::Padded), (2, Slicing::Padded)];
+        let mut configs = (0..2).map(|rank| NativeExpertServiceConfig { snapshot: root.path().into(), ..config(2, rank) }).collect::<Vec<_>>();
+        let (mut budgets, mut peaks) = (Vec::new(), Vec::new());
+        for config in &configs {
+            let plan = crate::shared::memory::push_fp8::RankPlan::new(&catalog, &layers, config.world, config.rank, usize::MAX)?;
+            let resident = plan.layout.bytes();
+            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), resident)?;
+            let admitted = spark_admission_budget(config, resident, 0, 1 << 30, plan.host_scratch, 0)?;
+            let peak = push::load_peak(resident, plan.host_scratch, plan.host_scratch, headroom)?.max(admitted.serve_peak_for(resident, headroom)?);
+            assert!(admitted.load_peak > peak);
+            budgets.push(admitted);
+            peaks.push(peak);
+        }
+        let load = |config: &NativeExpertServiceConfig, admitted: &SparkAdmissionBudget, stream: &mut std::net::TcpStream| {
+            Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, admitted.load_peak, admitted, stream)?.is_some())
+        };
+        let (free, cap) = (peaks[0].max(peaks[1]), budgets[0].load_peak.max(budgets[1].load_peak));
+        // Free memory for the push alone under a higher configured budget, then a budget one byte short under plenty of memory.
+        for (measured, last, offers) in [(free, cap, 2), (2 * cap, peaks[1] - 1, 0)] {
+            fixture.configure_memory_usage(&library, 0, 2 * measured, measured)?;
+            (configs[0].device_budget, configs[1].device_budget) = (cap, last);
+            let (outcome, errors, prepared) = offer_group(&configs, &budgets, &load)?;
+            assert_eq!(prepared, offers, "{errors:?}");
+            let Outcome::Fallback { group: None, failures } = outcome else { panic!("the driver stops the group: {outcome:?}") };
+            assert_eq!(failures[0].0, (offers == 0).then_some(1), "{failures:?}");
+            assert_eq!(format!("{:#}", errors[1]).contains(&format!("only {last} bytes are available")), offers == 0, "{:#}", errors[1]);
+        }
+        Ok(())
     }
 
     #[test]

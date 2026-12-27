@@ -74,7 +74,8 @@ packages, and for those with enough Sparks. **Planned and tested on the CPU: it 
 - It runs with 1 to 8 Sparks if they have the memory. Every Spark has a part of every expert. Where the 10 blocks of 128 rows
   don't divide evenly, as with 4 Sparks, the larger parts change from layer to layer.
 
-What the planner calculates with every option at its default (27 December 2026, not measured). It takes 115 GiB for each Spark:
+What the planner calculates with every option at its default (27 December 2026, not measured). It takes 115 GiB for each Spark. The
+last column is for a checkpoint that is read through the mount; a push from SparkNest takes up to 0.6 GiB less while loading:
 
 | Layout | Expert layers on the cards, of 68 | Most used on a Spark |
 | --- | --- | --- |

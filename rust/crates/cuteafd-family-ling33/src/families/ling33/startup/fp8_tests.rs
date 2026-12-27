@@ -1,6 +1,8 @@
 //! A start from the vendor's FP8 checkpoint, as far as it runs without a card.
 use super::{tests::{machine, Fixture}, *};
 use crate::families::ling33::experts::fp8::tests::install;
+use crate::shared::experts::rtx::push::ring_bytes;
+use cuteafd_loader_placement::placement::planner::Phase;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn peers(sparks: usize) -> (String, Vec<SocketAddr>) {
@@ -141,6 +143,36 @@ fn a_pushed_fp8_checkpoint_keeps_its_placement() -> Result<()> {
     Ok(())
 }
 
+/// A Spark that receives a push has no reader. Its receiver is gone before it allocates what it serves with, so Sparks with
+/// exactly the memory for serving take a push, and not a mounted start.
+#[test]
+fn a_push_needs_no_memory_for_the_reader_of_the_mount() -> Result<()> {
+    let fixture = Fixture::official(2, &["--peers", &peers(4).0])?;
+    let used = |planned: &Planned, phase: Phase| (0..4).map(|rank| {
+        let id = format!("spark{rank}");
+        planned.admitted.solved.phases.iter().find(|row| row.budget == id && row.phase == phase).map(|row| row.owned + row.opaque)
+    }).collect::<Option<Vec<_>>>().context("no Spark in the plan");
+    let mounted = fixture.planned()?;
+    let serving = used(&mounted, Phase::Ready)?;
+    assert!(used(&mounted, Phase::Load)?.iter().zip(&serving).all(|(load, serving)| load > serving));
+    let machine = |short: u64| Machine { sparks: serving.iter().map(|bytes| bytes - short).collect(), ..machine(&fixture.args) };
+    let refused = |short: u64| -> Result<()> {
+        let error = format!("{:#}", fixture.planned_on(machine(short)).err().context("planned")?);
+        ensure!(error.contains("Ling-3.3 does not fit") && error.contains("spark1 lacks"), "{error}");
+        Ok(())
+    };
+    refused(0)?;
+
+    fixture.in_sparknest(true)?;
+    let pushed = fixture.planned_on(machine(0))?;
+    assert_eq!(pushed.admitted.solved.decisions, mounted.admitted.solved.decisions);
+    assert_eq!((used(&pushed, Phase::Load)?, used(&pushed, Phase::Ready)?), (serving.clone(), serving.clone()));
+    for charge in &pushed.inputs.spark_experts[pushed.on_cards().len()] {
+        assert!(charge.load > ring_bytes()? as u64 && charge.load < charge.owners, "{charge:?}");
+    }
+    refused(1)
+}
+
 /// The vendor's checkpoint runs on 1 to 8 Sparks, also where a FITQ package has no programs. Past that the start ends before
 /// a card is touched. Four Sparks with one card hold it not quite, which the start says by name.
 #[test]
@@ -150,8 +182,12 @@ fn a_layout_without_room_or_programs_is_refused_by_name() -> Result<()> {
     assert!(error.contains("0 to 8 Sparks, not on 9"), "{error}");
 
     let fixture = Fixture::official(1, &["--peers", &peers(4).0])?;
-    let error = format!("{:#}", fixture.planned().err().context("one card with four Sparks")?);
-    assert!(error.contains("Ling-3.3 does not fit") && error.contains("spark"), "{error}");
+    // From the mount and by push, with the 8 layers that the limit of weights leaves the card.
+    for pushed in [false, true] {
+        if pushed { fixture.in_sparknest(true)?; }
+        let error = format!("{:#}", fixture.planned().err().context("one card with four Sparks")?);
+        assert!(error.contains("Ling-3.3 does not fit") && error.contains("8 expert layers on the cards, spark0 lacks"), "{error}");
+    }
     let more = Machine { sparks: vec![120 << 30; 4], ..machine(&fixture.args) };
     assert!(fixture.planned_on(more)?.launch.bank.fp8().is_some());
     Ok(())

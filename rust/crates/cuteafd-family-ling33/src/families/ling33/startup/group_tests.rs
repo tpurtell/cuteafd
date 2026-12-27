@@ -1,5 +1,6 @@
 use super::*;
 use crate::families::ling33::weights::tests::{package, plan, Package, Planned, BPW2, BPW4};
+use cuteafd_loader_ling33::families::ling33::placement::spark_location;
 use cuteafd_loader_placement::placement::planner::{evaluate, Baseline, Budget, Device as Place, Facts, PhaseOrder};
 use crate::families::ling33::weights::{mount_host_bytes, Card};
 use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout};
@@ -58,14 +59,14 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
         host += push.tail_bytes() + push.pinned_bytes() + push.coverage_bytes(package.view.snapshot())?;
     }
     assert_eq!(total(|owner| [Location::HOST, Location::PINNED].contains(&owner.location)), host);
-    let mut remote = 0;
-    for (rank, layers) in experts.sparks.iter().enumerate() {
-        assert!(bytes(&format!("{rank}.spark_signs")) > 0 && bytes(&format!("{rank}.spark_coverage")) > 0);
+    let remote = experts.sparks.iter().map(|layers| {
         let refs = layers.iter().collect::<Vec<_>>();
         let push = RoutedPush::new(&refs, 0)?;
-        remote += push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(package.view.snapshot())?;
-    }
-    assert_eq!(total(|owner| matches!(owner.location.device, Place::Spark(_))), remote);
+        assert!(push.tail_bytes() > 0 && push.coverage_bytes(package.view.snapshot())? > 0);
+        Ok((push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(package.view.snapshot())?) as u64)
+    }).collect::<Result<Vec<_>>>()?;
+    assert_eq!((receivers.sparks.len(), &receivers.sparks), (sparks, &remote));
+    assert_eq!(total(|owner| matches!(owner.location.device, Place::Spark(_))), 0);
     assert!(matches!(&receivers.sets, Sets::Fitq(sets) if sets.len() == usize::from(on_cards > 0)));
     check_budgets(&receivers.charges);
     Ok(())
@@ -188,7 +189,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     // The tower's group is smaller than the engine's, then larger.
     for tower in [tower(1 << 20), tower(8 << 30)] {
         let pushed = admit(&plan.inputs, tower)?;
-        assert_eq!(pushed.inputs.weight_load.iter().filter(|owner| matches!(owner.location.device, Place::Spark(_))).count(), 3 * sparks);
+        assert!(pushed.inputs.spark_experts[held].len() == sparks && pushed.inputs.spark_experts[held].iter().all(|charge| charge.load > ring_bytes().unwrap() as u64));
         let host = pushed.inputs.weight_load.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location));
         loads.push((host.map(|owner| owner.bytes).sum::<u64>(), 2 * ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
 

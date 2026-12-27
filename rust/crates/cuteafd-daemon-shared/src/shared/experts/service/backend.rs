@@ -886,6 +886,19 @@ pub(super) struct Fp8Admission {
     pub(super) peak: super::SparkAdmissionBudget,
 }
 
+impl Fp8Admission {
+    /// Against the configured budget, before anything is allocated. `peak` loads through the mount, which a required push never
+    /// does: `push_fp8` checks what that takes.
+    pub(super) fn check_budget(&self, config: &NativeExpertServiceConfig, push: bool) -> Result<()> {
+        use crate::shared::experts::rtx::push::PushPolicy;
+        let (peak, budget) = (&self.peak, config.device_budget);
+        let mounts = !push || !matches!(PushPolicy::for_snapshot(&config.snapshot), Ok(PushPolicy::Required));
+        ensure!((!mounts || peak.load_peak <= budget) && peak.serve_peak <= budget,
+            "native expert groups exceed budget: load {} serve {} budget {budget}", peak.load_peak, peak.serve_peak);
+        Ok(())
+    }
+}
+
 pub(super) fn admit_fp8(config: &NativeExpertServiceConfig, geometry: cuteafd_core::ExpertGeometry, device: i32,
     groups: &[super::modules::Fp8Group]) -> Result<Fp8Admission> {
     let mut totals = ExpertGroupBytes::default();
@@ -946,11 +959,10 @@ pub(super) fn load_fp8<'a>(
         super::super::fp8::validate_reply_formats(group.tensors.format(), cuteafd_core::spark_reply::requested())?;
     }
     let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
-    let Fp8Admission { totals, budgets, workspace, layout, peak } = admit_fp8(config, cuteafd_core::expert_geometry(), device.id, &groups)?;
+    let admission = admit_fp8(config, cuteafd_core::expert_geometry(), device.id, &groups)?;
+    admission.check_budget(config, push.is_some())?;
+    let Fp8Admission { totals, budgets, workspace, layout, peak } = admission;
     let workspace = workspace.total().context("native owner workspace overflow")?;
-    ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
-        "native expert groups exceed budget: load {} serve {} budget {}",
-        peak.load_peak, peak.serve_peak, config.device_budget);
 
     tracing::info!(groups = groups.len(), resident = totals.resident, scratch = totals.scratch,
         host = totals.host, pinned = totals.pinned, workspace, "native expert groups admitted before allocation");

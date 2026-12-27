@@ -597,11 +597,11 @@ impl Ling33Inputs {
             card.available_bytes += ROOM;
         }
         wide.pool = cuteafd_loader_placement::placement::prepare_pool(smallest).map_err(invalid)?;
-        let missing = |held: usize| {
+        let missing = |held: usize, resident_weight_limit: Option<ResidentWeights>| {
             let solved = wide
                 .admit(Request {
                     onboard: Pin::Exact(held as u64),
-                    resident_weight_limit: None,
+                    resident_weight_limit,
                     ..request.clone()
                 })?
                 .solved;
@@ -628,7 +628,12 @@ impl Ling33Inputs {
                 let (mut fits, mut full) = (0, all);
                 while full - fits > 1 {
                     let middle = (fits + full) / 2;
-                    if missing(middle)?.iter().any(|(budget, _)| budget.starts_with("rtx")) {
+                    // Neither the cards' memory nor the limit of their weights may be passed.
+                    let full_cards = match missing(middle, request.resident_weight_limit) {
+                        Err(Refusal::ResidentWeightLimit { .. }) => true,
+                        missing => missing?.iter().any(|(budget, _)| budget.starts_with("rtx")),
+                    };
+                    if full_cards {
                         full = middle;
                     } else {
                         fits = middle;
@@ -637,7 +642,7 @@ impl Ling33Inputs {
                 fits
             }
         };
-        let missing = missing(held)?;
+        let missing = missing(held, None)?;
         Ok((!missing.is_empty()).then(|| Shortfall { pool_tokens: self.pool.floor(), held, missing }))
     }
 
@@ -1065,6 +1070,15 @@ impl Ling33Inputs {
         Ok(out)
     }
 
+    /// Without what reads a mounted checkpoint, for a launch whose weights are pushed.
+    pub fn without_reader(&self) -> Self {
+        let mut inputs = Self { weight_load: Vec::new(), ..self.clone() };
+        for charge in inputs.spark_experts.iter_mut().flatten() {
+            charge.load = 0;
+        }
+        inputs
+    }
+
     fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let mut out = Vec::new();
         for (rank, charge) in self.spark_experts[held].iter().enumerate() {
@@ -1092,10 +1106,10 @@ impl Ling33Inputs {
             out.extend(buffer(
                 format!("ling33.spark.{rank}.load.{held}"),
                 location,
-                charge.load,
+                charge.load.saturating_sub(charge.owners),
                 Lifetime { first: Phase::Load, last: Phase::Load },
                 Category::Staging,
-                "host memory that reads the mounted checkpoint",
+                "what loading takes beyond the serving owners",
                 maximum,
             ));
             out.push(Component {

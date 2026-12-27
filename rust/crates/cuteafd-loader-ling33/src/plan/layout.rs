@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit, gather, plan_transfer, Cards, FactsRequest, TooSmall},
+    admission::{admit_by_route, gather, Cards, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::{Catalog, Format},
     launch::{self, Bank, Launch, LaunchRequest},
@@ -165,8 +165,7 @@ fn fill(
     options: &LayoutOptions,
     onboard: Onboard,
 ) -> Result<MemoryLayout> {
-    let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
-    let admitted = plan_transfer(launch, inputs, admitted)?;
+    let admitted = admit_by_route(launch, inputs, onboard, options.spark_reply_formats)?;
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));

@@ -19,6 +19,7 @@ use crate::shared::{
     qwen::{scheduler::Prompt, Encoder},
     vision::still::Ready,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
+    experts::rtx::push::PushPolicy,
     memory::{budget, device::Device, weight_arena::DeviceWeightArena},
     memory_report,
     peer_split::probed_device,
@@ -97,11 +98,13 @@ impl Planned {
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()) })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
+        let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
+        // A push replaces the reader of the mount, so a pushed launch need not fit with that.
+        let inputs = if policy == PushPolicy::Required { inputs.without_reader() } else { inputs };
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
             Err(error) => error,
         })?;
-        let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
             Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
             None => (inputs, admitted, None),
