@@ -2074,6 +2074,18 @@ def ling33_manifest_ok(manifest):
     return all({170, 188} <= sms for sms in card_planned.values())
 
 
+def ling33_missing_fp8_programs(manifest):
+    """What the official FP8 checkpoint of Ling-3.3-flash needs and ``manifest`` lacks, by the exporter's own list."""
+    tools = str(Path(__file__).resolve().parents[2] / 'python/tools/aot')
+    sys.path.insert(0, tools)
+    try:
+        from live_programs.ling33 import fp8_program_names
+        wanted = fp8_program_names()
+    finally:
+        sys.path.remove(tools)
+    return sorted(wanted - {p.get('name') for p in manifest.get('programs', []) if isinstance(p, dict)})
+
+
 def check_programs(family, path, role='coordinator', *,
                    require_spark: bool = False,
                    native_lib: Path | None = None,
@@ -2127,6 +2139,12 @@ def check_programs(family, path, role='coordinator', *,
             f'T2/shared programs, SM120 _sm170/_sm188 sparse MLA decode card plans, or carries '
             f'unsupported m128 INT8 decode programs; enable CUTEAFD_WIP_LING33_AOT=ON and rebuild'
         )
+    # Every Ling-3.3 slot has the FITQ programs, so only the build's scope says that it has to run the FP8 checkpoint.
+    if (family == 'ling33' and slot_label == 'coordinator'
+            and 'ling33:fp8' in os.environ.get('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', '').split(';')):
+        missing = ling33_missing_fp8_programs(manifest)
+        if missing:
+            raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks FP8 programs {missing}')
     if family == 'ling3':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ling3', 'ling32'} - present

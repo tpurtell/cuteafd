@@ -481,6 +481,31 @@ def test_ling33_shared_projection_union(ling3_env, monkeypatch):
     assert expected | native <= set(names) and len(set(names)) == len(names)
 
 
+@pytest.mark.parametrize("prefill_rows", (2048, 4096))
+def test_ling33_fp8_prefill_is_m4096_static_at_every_prefill_rows(ling3_env, monkeypatch, tmp_path, prefill_rows):
+    from live_programs import ling33
+
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION, pinned.LOCK_DATA = "test", {"revision": "test", "source_tree_sha256": "0" * 64}
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.delitem(sys.modules, "export_b12x_dsv4_aot", raising=False)
+    import export_b12x_dsv4_aot as union
+
+    monkeypatch.setattr(ling33, "programs", lambda **kw: ())
+    # The worklist names the other families' geometries, but builds nothing of them here.
+    kernels = ModuleType("b12x.integration.cuteafd")
+    kernels.__getattr__ = lambda name: SimpleNamespace(name=name)
+    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
+    args = union.parse_args(["--output-dir", str(tmp_path), "--geometry", "ling33", "--prefill-rows", str(prefill_rows)])
+    _, work = union.build_worklist(args, SimpleNamespace(major=12, minor=0, multi_processor_count=188))
+    fp8 = {suffix: factory for family, suffix, _, _, factory in work if family == "native_attention"}
+    static = {suffix for suffix in fp8 if suffix.endswith("_static")}
+    assert static == {f"n{n}_k{k}_m4096{'_f32' if output == 'f32' else ''}_static" for n, k, output in ling33.fp8_shapes()}
+    # The rows that compile_native_attention_projection takes.
+    assert {fp8[suffix].args[2] for suffix in static} == {4096}
+    assert {factory.args[2] for suffix, factory in fp8.items() if suffix not in static} == {64, 128}
+
+
 def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
     exporter, live, _ = ling3_env
     torch = sys.modules["torch"]
