@@ -19,7 +19,7 @@ use crate::shared::{memory::device::Stream, memory_report::ready::hash_file, pre
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::RefPagePool;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, io::Write, path::{Path, PathBuf}, rc::Rc};
 
 /// Rows whose states are kept: the last ones.
@@ -168,16 +168,17 @@ fn record(backend: &Served<'_>, recording: &RefCell<Recording>, tokens: &[u32], 
     Ok(Dump { tokens: tokens.to_vec(), hidden, experts, top_ids, top_values, topk: cfg.topk, kept: TOP.min(cfg.vocab) })
 }
 
-/// Writes a new safetensors file. The workspace reads such files and has no writer for several tensors outside of tests.
+/// Writes a new safetensors file in recording order.
 fn write(path: &Path, dump: &Dump, facts: &[(&str, String)]) -> Result<()> {
-    let (mut header, mut data) = (Map::new(), Vec::<u8>::new());
-    header.insert("__metadata__".into(), facts.iter().map(|(name, value)| (name.to_string(), json!(value))).collect::<Map<_, _>>().into());
+    let metadata = facts.iter().map(|(name, value)| (name.to_string(), Value::String(value.clone()))).collect();
+    let mut header = cuteafd_core::safetensors::Header::new(metadata);
+    let mut data = Vec::<u8>::new();
     let mut add = |name: String, dtype: &str, columns: Option<usize>, values: &mut dyn Iterator<Item = [u8; 4]>| {
         let first = data.len();
         data.extend(values.flatten());
         let numbers = (data.len() - first) / 4;
         let shape = columns.map_or_else(|| vec![numbers], |columns| vec![numbers / columns, columns]);
-        header.insert(name, json!({ "dtype": dtype, "shape": shape, "data_offsets": [first, data.len()] }));
+        header.add(name, dtype, &shape, data.len() - first);
     };
     add("tokens".into(), "I32", None, &mut dump.tokens.iter().map(|token| token.to_le_bytes()));
     for (layer, states) in dump.hidden.iter().enumerate() {
@@ -188,10 +189,10 @@ fn write(path: &Path, dump: &Dump, facts: &[(&str, String)]) -> Result<()> {
     }
     add("logits.top_ids".into(), "I32", Some(dump.kept), &mut dump.top_ids.iter().map(|id| id.to_le_bytes()));
     add("logits.top_values".into(), "F32", Some(dump.kept), &mut dump.top_values.iter().map(|value| value.to_le_bytes()));
-    let mut header = serde_json::to_vec(&Value::Object(header))?;
-    header.resize(header.len().next_multiple_of(8), b' ');
+    let prefix = header.prefix()?;
     let mut file = std::fs::File::create_new(path).with_context(|| format!("creating {}", path.display()))?;
-    for part in [&(header.len() as u64).to_le_bytes()[..], &header, &data] { file.write_all(part)?; }
+    file.write_all(&prefix)?;
+    file.write_all(&data)?;
     file.sync_all().with_context(|| format!("writing {}", path.display()))
 }
 

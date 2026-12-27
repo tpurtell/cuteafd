@@ -254,19 +254,12 @@ impl InputSample {
             ("topk_ids", "I32", vec![rows, self.topk as usize], &ids),
             ("topk_weights", "F32", vec![rows, self.topk as usize], &weights),
         ];
-        let mut header = serde_json::Map::new();
-        header.insert("__metadata__".into(), metadata.into());
-        let mut offset = 0usize;
+        let mut header = cuteafd_core::safetensors::Header::new(metadata);
         for (name, dtype, shape, data) in &tensors {
-            header.insert((*name).into(), serde_json::json!({"dtype": dtype, "shape": shape,
-                "data_offsets": [offset, offset + data.len()]}));
-            offset += data.len();
+            header.add((*name).into(), dtype, shape, data.len());
         }
-        let mut text = serde_json::to_vec(&serde_json::Value::Object(header))?;
-        text.resize(text.len().next_multiple_of(8), b' ');
-        let mut out = Vec::with_capacity(8 + text.len() + offset);
-        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-        out.extend_from_slice(&text);
+        let mut out = header.prefix()?;
+        out.reserve(tensors.iter().map(|(_, _, _, data)| data.len()).sum());
         for (_, _, _, data) in &tensors {
             out.extend_from_slice(data);
         }
@@ -560,6 +553,9 @@ mod tests {
         assert_eq!(header["topk_ids"]["dtype"], "I32");
         let data = &bytes[8 + header_len..];
         assert_eq!(data.len(), 16 + 16 + 16);
+        assert_eq!(header["x"]["data_offsets"], serde_json::json!([0, 16]));
+        assert_eq!(header["topk_ids"]["data_offsets"], serde_json::json!([16, 32]));
+        assert_eq!(header["topk_weights"]["data_offsets"], serde_json::json!([32, 48]));
         let ids = header["topk_ids"]["data_offsets"].as_array().unwrap();
         let start = ids[0].as_u64().unwrap() as usize;
         assert_eq!(i32::from_le_bytes(data[start + 12..start + 16].try_into().unwrap()), 4);
