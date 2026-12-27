@@ -26,6 +26,8 @@ const DECLARATIONS: &[(&str, &str)] = &[
     ("families/inkling2_mini/cache.rs", "OpenPageRows::of(self.bank.layout.kv_format.bms_layout().is_some(), true)"),
     ("families/lfm3/prefix.rs", "OpenPageRows::of(first.layout.bms.is_some(), true)"),
     ("families/mimo_v2/prefix.rs", "OpenPageRows::of(self.engine.bms.is_some(), true)"),
+    // Marks carry the slot's staging behind its states (prefix.rs, `move_open_page`).
+    ("families/ling33/prefix.rs", "OpenPageRows::of(engine.bms_pages(), true)"),
     // Drafter or standalone BMS marks carry every rank's open-page segment (`copy_open_pages`),
     // whenever admission gave the cache mark slots (#493).
     ("families/minimax_m3/prefix.rs", "OpenPageRows::of(bms, mark_slots > 0)"),

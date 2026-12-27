@@ -7,7 +7,7 @@ use crate::families::ling33::{engine::{ExpertCall, StepHost}, host::{Call, Excha
 /// The experts of layer 1 are on the GPUs, those of 2 and 3 with the Sparks.
 const REMOTE: &[usize] = &[2, 3];
 
-fn with_sparks(gpus: usize, waves: usize) -> Setup { Setup { gpus, waves, plan: |_, planned| planned, marks: MARKS, sparks: REMOTE } }
+fn with_sparks(gpus: usize, waves: usize) -> Setup { Setup { gpus, waves, plan: |_, planned| planned, marks: MARKS, sparks: REMOTE, kv: cuteafd_core::MlaKvLayout::Fp8 } }
 
 /// What the link was asked since the last time.
 fn exchanged(rig: &Rig<'_>) -> Vec<Exchange> {

@@ -122,7 +122,7 @@ impl Case {
                 out.extend(resolve(std::slice::from_ref(staged)).err().map(|error| format!("GPU {gpu} of {gpus}: {error:#}")));
             }
             let mut seen = BTreeSet::new();
-            for op in Schedule::new(cfg, gpus, &[]).ops {
+            for op in Schedule::over(cfg, gpus, &[], args.mla_kv_cache).ops {
                 let Op::ProjectStack { layer, matrices, .. } = op else { continue };
                 let [left, right] = matrices.as_slice() else { continue };
                 let staged = |&which| {
@@ -167,7 +167,7 @@ impl Case {
         };
         let catalog = catalog::Catalog::open(&self.view)?;
         let cfg = &catalog.cfg;
-        let (decode_rows, schedule) = (args.resolved_decode_rows()?, Schedule::new(cfg, gpus, &[]));
+        let (decode_rows, schedule) = (args.resolved_decode_rows()?, Schedule::over(cfg, gpus, &[], args.mla_kv_cache));
         let decode = Route::decode(decode_rows)?;
         let quantize = Fp8QuantizeGrid::new(sm as usize, None)?;
         let mut out = Vec::new();

@@ -6,7 +6,7 @@ const LIMITS: Limits = Limits { rows: 2752, waves: 3, logit_rows: 256 };
 
 fn rows_of(rows: &[usize]) -> Vec<usize> {
     let spans = rows.iter().enumerate().map(|(slot, &rows)| Span { slot, units: &[], start: 64, rows, positions: &[] }).collect::<Vec<_>>();
-    units(&spans, &LIMITS, 1, 72).map_or(Vec::new(), |units| units.iter().map(|unit| unit.rows.len()).collect())
+    units(&spans, &LIMITS, 1, 72, false).map_or(Vec::new(), |units| units.iter().map(|unit| unit.rows.len()).collect())
 }
 
 #[test]
@@ -14,7 +14,7 @@ fn a_long_prompt_has_several_units_and_short_ones_share_one() {
     assert_eq!(rows_of(&[6000]), [2752, 2752, 496]);
     assert_eq!(rows_of(&[700, 30, 1]), [731]);
     assert!(rows_of(&[2700, 53]).is_empty() && rows_of(&[]).is_empty());
-    assert_eq!(scored_calls(100, 40).collect::<Vec<_>>(), [0..40, 40..80, 80..100]);
+    assert_eq!(scored_calls(0, 100, 40, false).collect::<Vec<_>>(), [0..40, 40..80, 80..100]);
 }
 
 /// Records what the executor asks for.
@@ -29,8 +29,9 @@ struct Log {
 impl Runner for Log {
     type Frame = usize;
     fn route(&self, _: usize) -> FfnRoute { FfnRoute::Spark }
-    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>]) -> Result<usize> {
+    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>], ends: &[usize]) -> Result<usize> {
         let span = &spans[0];
+        assert_eq!(ends, [6100]);
         self.begun.push((span.start, span.rows, span.positions[0], span.units.len()));
         Ok(unit.index)
     }

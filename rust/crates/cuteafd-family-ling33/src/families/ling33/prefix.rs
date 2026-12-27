@@ -1,14 +1,17 @@
 //! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
 //! behind is more than its units: recurrent states, convolution tails and open blocks. A snapshot keeps a copy of them, its
-//! mark, so a request goes on only where a snapshot ends, and from there as if it had computed every row itself. Units and
+//! mark, so a request goes on only where a snapshot ends, and from there as if it had computed every row itself. With BMS
+//! records the mark also has the BF16 rows of the open page, which only become records with the page's last row. Units and
 //! marks have copies in pinned main memory if the plan admitted some. A plan without marks keeps no snapshots.
 use super::{engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
+    bms_kernels::copy_open_page,
+    bms_mla::open_pages::page_parts,
     memory::{device::{Allocation, Stream}, Tag},
     prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity};
+use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::{ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_PAGE_BYTES, INDEX_SCALE_BYTES}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_hostcache::copy::DeviceRange;
@@ -21,6 +24,8 @@ struct Card<'a> {
     cache: Cache<'a>,
     /// The planner's: where a mark lies in the arena, and its parts in the mark.
     layout: StateLayout,
+    /// BMS records: the layout of a page.
+    bms: Option<BmsPageLayout>,
     /// Recurrent states, convolution tails and open blocks of all slots.
     live: [Rc<Allocation<'a>>; 3],
     /// `ling33.r{gpu}.marks`, if the plan has marks.
@@ -30,7 +35,8 @@ struct Card<'a> {
 }
 
 impl Card<'_> {
-    /// Every part of mark `mark` with its place in slot `slot`, in the order of the mark.
+    /// Every part of mark `mark` with its place in slot `slot`, in the order of the mark. Behind them are the rows of the open
+    /// page ([`Self::move_open_page`]).
     fn parts(&self, mark: usize, slot: usize) -> Result<Vec<(Buffer, Buffer)>> {
         let layout = &self.layout;
         // The layout would panic.
@@ -47,19 +53,40 @@ impl Card<'_> {
         states.chain(convs).chain(blocks).collect()
     }
 
+    /// With BMS records, the rows of slot `slot`'s open page and their place in mark `mark`. Behind row `len` they are zero in
+    /// the mark, so that the same sequence always gives the same bytes.
+    fn move_open_page(&self, copies: &PrefixCopies<'_>, mark: usize, slot: usize, len: usize, capture: bool) -> Result<()> {
+        let Some(open) = &self.cache.open else { return Ok(()) };
+        let arena = self.arena.as_ref().context("Ling-3.3 has no prefix marks")?.buffer;
+        let saved = self.layout.mark_parts(mark).bms_rows;
+        let saved = view(arena, saved.start, saved.len())?;
+        // SAFETY: views of allocations that the cards hold until `copies` has ended.
+        unsafe { copy_open_page(copies, self.stream.device.library, self.layout.gpu, open.segment(), open.slot(slot)?, saved, len, capture) }
+    }
+
+    /// What a record page keeps of its first `rows` rows, as offsets in the page and bytes: their records, and with BMS
+    /// records the headers behind all of them.
+    fn records(&self, rows: usize) -> Vec<(usize, usize)> {
+        self.bms.map_or_else(|| vec![(0, rows * self.cache.layout.page_bytes / PAGE_ROWS)], |page| page_parts(page, rows).into())
+    }
+
     /// What unit `unit` holds of its first `rows` rows, in every MLA layer of this GPU: their records, and the keys and
     /// the scales of their complete blocks. An open block is in the mark. Pieces that touch are one.
     fn unit(&self, unit: u32, rows: usize) -> Result<Vec<Buffer>> {
         let layout = &self.cache.layout;
         let unit = unit as usize;
         ensure!(unit < layout.history_pages / UNIT_PAGES && rows <= UNIT_ROWS, "Ling-3.3 has no unit {unit} of {rows} rows on GPU {}", layout.gpu);
-        let (record, blocks) = (layout.page_bytes / PAGE_ROWS, pools::blocks(rows));
+        let blocks = pools::blocks(rows);
         let mut pieces: Vec<Buffer> = Vec::new();
         for bank in 0..layout.banks {
             let page = layout.index_bank(bank).start + unit * layout.index_page_bytes;
-            for piece in [view(self.cache.records(), layout.bank(bank).start + unit * UNIT_PAGES * layout.page_bytes, rows * record)?,
-                view(self.cache.keys(), page, blocks * INDEX_KEY_BYTES)?,
-                view(self.cache.keys(), page + INDEX_PAGE_BLOCKS * INDEX_KEY_BYTES, blocks * INDEX_SCALE_BYTES)?] {
+            let first = layout.bank(bank).start + unit * UNIT_PAGES * layout.page_bytes;
+            let records = (0..rows.div_ceil(PAGE_ROWS)).flat_map(|at| self.records(PAGE_ROWS.min(rows - at * PAGE_ROWS)).into_iter()
+                .map(move |(part, bytes)| (first + at * layout.page_bytes + part, bytes)))
+                .map(|(at, bytes)| view(self.cache.records(), at, bytes)).collect::<Result<Vec<_>>>()?;
+            let keys = [view(self.cache.keys(), page, blocks * INDEX_KEY_BYTES)?,
+                view(self.cache.keys(), page + INDEX_PAGE_BLOCKS * INDEX_KEY_BYTES, blocks * INDEX_SCALE_BYTES)?];
+            for piece in records.into_iter().chain(keys) {
                 match pieces.last_mut() {
                     Some(last) if last.ptr.wrapping_byte_add(last.bytes) == piece.ptr => last.bytes += piece.bytes,
                     _ if piece.bytes > 0 => pieces.push(piece),
@@ -88,14 +115,17 @@ impl<'a> Cards<'a> {
             let layout = gpu.states.layout.clone();
             ensure!(layout.marks == marks, "Ling-3.3's states are planned for {} prefix marks on GPU {}, not {marks}", layout.marks, layout.gpu);
             let cache = gpu.cache.clone();
-            // A page of records one behind the other, and the index page of the programs.
-            ensure!(layout.bms_open_mark_bytes()? == 0 && !cache.layout.kv_cache.is_bms() && cache.layout.index_page_bytes == INDEX_PAGE_BYTES,
-                "Ling-3.3's prefix cache copies no BMS pages yet, and index pages of {INDEX_PAGE_BYTES} bytes");
+            ensure!(cache.layout.index_page_bytes == INDEX_PAGE_BYTES, "Ling-3.3's prefix cache copies index pages of {INDEX_PAGE_BYTES} bytes");
+            // Without BMS pages a page is its records one behind the other. A mark has the open page of every MLA layer.
+            let bms = cache.layout.kv_cache.bms_page(engine.cfg.qk_rope_dim, PAGE_ROWS);
+            ensure!(bms.is_none_or(|page| page.stride() == cache.layout.page_bytes)
+                && layout.bms_open_mark_bytes()? == cache.open.as_ref().map_or(0, |open| open.segment().bytes()) && bms.is_some() == cache.open.is_some(),
+                "Ling-3.3's snapshots differ from the plan of {} pages", cache.layout.kv_cache);
             let arena = match layout.marks_bytes()? {
                 0 => None,
                 bytes => Some(Rc::new(Allocation::new(gpu.stream.device, bytes, Tag::prefix("ling33/marks"))?)),
             };
-            Ok(Card { cache, layout, live: gpu.states.saved(), arena, stream: gpu.stream.clone() })
+            Ok(Card { cache, layout, bms, live: gpu.states.saved(), arena, stream: gpu.stream.clone() })
         }).collect::<Result<Vec<_>>>()?;
         let readers = engine.gpus.iter().map(|gpu| vec![Reader { device: gpu.stream.device.id, stream: gpu.stream.raw }]).collect();
         Ok(Self { copies: PrefixCopies::new(engine.lead().stream.device.library, readers)?, cards })
@@ -119,19 +149,21 @@ impl<'a> Cards<'a> {
         self.cards.iter().filter_map(|card| Some(Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.as_ref()?.raw_buffer()))).collect()
     }
 
-    /// Slot `slot`'s states, convolution tails and open blocks go into `mark`, behind the steps already queued.
-    pub fn capture(&self, mark: MarkSlot, slot: usize) -> Result<()> { self.copy(mark, slot, true) }
+    /// The states, convolution tails, open blocks and open page of slot `slot`, whose sequence ends at `len`, go into `mark`,
+    /// behind the steps already queued.
+    pub fn capture(&self, mark: MarkSlot, slot: usize, len: usize) -> Result<()> { self.copy(mark, slot, len, true) }
 
     /// `mark` replaces all that slot `slot` has of an earlier sequence, before the next step reads it.
-    pub fn restore(&self, mark: MarkSlot, slot: usize) -> Result<()> { self.copy(mark, slot, false) }
+    pub fn restore(&self, mark: MarkSlot, slot: usize, len: usize) -> Result<()> { self.copy(mark, slot, len, false) }
 
-    fn copy(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+    fn copy(&self, mark: MarkSlot, slot: usize, len: usize, capture: bool) -> Result<()> {
         let mut copies = Vec::new();
         for (gpu, card) in self.cards.iter().enumerate() {
             copies.extend(card.parts(mark.0 as usize, slot)?.into_iter().map(|(saved, live)| if capture { (gpu, saved, live) } else { (gpu, live, saved) }));
         }
         // SAFETY: views of allocations that `cards` holds until `copies` has ended; a mark and a slot never overlap.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        self.cards.iter().try_for_each(|card| card.move_open_page(&self.copies, mark.0 as usize, slot, len, capture))
     }
 
     /// The first rows of a unit go into another one, which nobody reads yet.
@@ -198,7 +230,7 @@ impl<'a> Kept<'a> {
         let cards = Cards::new(engine, sizes.marks)?;
         let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes: cards.mark_bytes()?,
             draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform,
-            open_page: OpenPageRows::NoBmsPages };
+            open_page: cuteafd_core::prefix::OpenPageRows::of(engine.bms_pages(), true) };
         Ok(Self { cards, layout, identity: identity(&engine.cfg, &engine.lead().states.layout), table, state_rows: engine.state_rows(),
             context: sizes.context, host_bytes: sizes.host_bytes })
     }
@@ -248,6 +280,10 @@ impl PrefixFamily for Kept<'_> {
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
     fn placement_slot(&self, placement: &Placement) -> Option<usize> { Some(placement.slot) }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
+    /// A page of BMS records is written once more when it is full, so nobody shares an open one.
+    fn write_frontier(&self, len: usize) -> usize {
+        if matches!(self.layout.open_page, OpenPageRows::NoBmsPages) { len } else { cuteafd_core::bms_write_frontier(len) }
+    }
 
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
         // Nothing has written the new units, so no queued work looks their index pages up in another place.
@@ -275,14 +311,14 @@ impl PrefixFamily for Kept<'_> {
         if len == 0 || placement.len != len || states != len {
             return Err(format!("a Ling-3.3 snapshot at {len} of slot {}, which ends at {} and has its states at {states}", placement.slot, placement.len).into());
         }
-        Ok(self.cards.capture(mark, placement.slot)?)
+        Ok(self.cards.capture(mark, placement.slot, len)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
         self.check(placement, len)?;
         match mark {
             Some(mark) if len > 0 => {
-                self.cards.restore(mark, placement.slot)?;
+                self.cards.restore(mark, placement.slot, len)?;
                 self.state_rows[placement.slot].set(len);
             }
             None if len == 0 => {}

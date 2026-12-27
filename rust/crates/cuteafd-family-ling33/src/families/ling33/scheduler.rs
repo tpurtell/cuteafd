@@ -9,6 +9,7 @@ use super::{
     tables::{text_positions, Kept, Span},
 };
 use crate::shared::{
+    bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -161,9 +162,9 @@ struct Units<'r, 'a> {
 impl Runner for Units<'_, '_> {
     type Frame = (Frame, Job);
     fn route(&self, layer: usize) -> FfnRoute { if self.host.on_card(layer) { FfnRoute::Local } else { FfnRoute::Spark } }
-    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame> {
         for pair in self.host.pairs() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
-        Ok((self.engine.begin_prefill(unit.slot, self.table, spans)?, self.rows.job(unit, false)?))
+        Ok((self.engine.begin_prefill(unit.slot, self.table, spans, ends)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
@@ -340,7 +341,8 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// server's list has no taps without a drafter, and the launches of the list stay as they are.
     pub(super) fn tap_every_layer(&mut self, taps: Box<dyn Taps + 'a>) {
         let engine = &mut self.engine;
-        engine.list = Schedule::new(&engine.cfg, engine.gpus.len(), &(1..=engine.cfg.layers).collect::<Vec<_>>());
+        let kv = engine.lead().cache.layout.kv_cache;
+        engine.list = Schedule::over(&engine.cfg, engine.gpus.len(), &(1..=engine.cfg.layers).collect::<Vec<_>>(), kv);
         self.host.borrow_mut().taps = Some(taps);
     }
 
@@ -404,7 +406,7 @@ impl<'a, M: Media, X: Snapshots<'a>> Backend<'a, M, X> {
     pub fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
         mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
         use scheduler::Backend as _;
-        for rows in prefill::scored_calls(tokens.len(), self.sizes.prefill.logit_rows) {
+        for rows in prefill::scored_calls(placement.len, tokens.len(), self.sizes.prefill.logit_rows, self.engine.bms_pages()) {
             let first = rows.start;
             each(first, self.prefill_device(placement, &tokens[rows.clone()], rows.len(), pool)?.context("no logits to score")?)?;
         }
@@ -529,6 +531,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
         Ok(Some(logits))
     }
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.bms_pages().then_some(self) }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         let contexts = contexts.to_vec();
@@ -557,6 +560,14 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         if speculative { self.guarded(|_| self.engine.commit(&kept, rows))?; }
         for seq in verified { seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows); }
         Ok(())
+    }
+}
+
+/// The scheduler seals what a round has accepted, before the rows of the next one.
+impl<M, X> BmsPageSealer for Backend<'_, M, X> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(site == SealSite::Commit, "Ling-3.3's prefill seals its own pages");
+        self.guarded(|_| self.engine.seal_committed(seals))
     }
 }
 
