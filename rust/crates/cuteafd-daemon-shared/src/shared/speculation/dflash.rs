@@ -802,6 +802,13 @@ fn rotary_positions(positions: &[i64], first: usize, rows: &[ContextRow], rotary
     Ok(staged)
 }
 
+/// A drafter split over two cards stages one set of positions for both halves and has no rotary positions apart from
+/// the rows' places: `rotary` (some were given) is refused for it, whichever entry point they came through.
+fn refuse_rotary_when_split(split: bool, rotary: bool) -> Result<()> {
+    ensure!(!(split && rotary), "a drafter split over two cards takes no rotary positions");
+    Ok(())
+}
+
 /// Moves the rotary positions of each sequence's block rows by that sequence's shift (`first`: the sequence of
 /// the first block in `positions`). Ring rows, page tables and lengths are not touched.
 fn shift_block_positions(positions: &mut [i64], first: usize, block: usize, shifts: Option<&[i64]>) -> Result<()> {
@@ -2125,12 +2132,12 @@ impl<'a> DflashDrafter<'a> {
     /// [`Self::update`] for rows whose rotary positions (`rotary`, one for each of `rows`) are not their places in
     /// the sequence. The ring rows follow `rows` alone.
     pub fn update_rotary(&self, rows: &[ContextRow], rotary: &[Rotary]) -> Result<()> {
-        ensure!(self.head_split.is_none(), "a drafter split over two cards takes no rotary positions");
         self.update_at(rows, Some(rotary), || Ok(()))
     }
 
     /// [`Self::update_with`], with the rows' rotary positions where they differ from their places in the sequence.
     pub fn update_at(&self, rows: &[ContextRow], rotary: Option<&[Rotary]>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+        refuse_rotary_when_split(self.head_split.is_some(), rotary.is_some())?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -2612,8 +2619,9 @@ impl<'a> DflashDrafter<'a> {
     fn update_mla(&self, context: &MlaContext<'_>, rows: &[ContextRow], rotary: Option<&[Rotary]>,
         ready: impl FnOnce() -> Result<()>) -> Result<()> {
         let (plan, reservations) = MlaContextUpdate::checked_paged(&mut context.state.borrow_mut(), &context.layout, rows)?;
-        let positions = rotary_positions(&plan.positions, plan.first, rows, rotary)?;
+        // From here on a refusal gives the reserved pages back.
         let lease = MlaPageLease { context, library: self.library, stream: self.stream, reservations };
+        let positions = rotary_positions(&plan.positions, plan.first, rows, rotary)?;
         let workspace = self.workspace.borrow();
         let w = workspace.as_ref().context("MLA draft requires admitted workspace")?;
         let AttentionWorkspace::Mla(attention) = &w.attention else { anyhow::bail!("MLA draft workspace mismatch") };
@@ -3239,8 +3247,8 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn draft_at(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
-        ensure!(shifts.is_none_or(|shifts| shifts.len() == sequences.len() && !(paired && self.head_split.is_some())),
-            "rotary shifts are one for each sequence, and not for a drafter split over two cards");
+        refuse_rotary_when_split(self.head_split.is_some(), shifts.is_some())?;
+        ensure!(shifts.is_none_or(|shifts| shifts.len() == sequences.len()), "rotary shifts are one for each sequence");
         if matches!(head, HeadCall::Bf16(_)) {
             self.cfg.require_bf16_head_supported()?;
         }
@@ -4622,6 +4630,13 @@ mod checkpoint_header_tests {
         // One axis only, and one position for each row.
         assert!(rotary_positions(&plan.positions, plan.first, &rows, Some(&[[40, 40, 41], [41; 3], [7; 3]])).is_err());
         assert!(rotary_positions(&plan.positions, plan.first, &rows, Some(&rotary[..2])).is_err());
+    }
+
+    /// Rotary positions and a drafter split over two cards exclude each other; either alone is fine.
+    #[test]
+    fn a_split_drafter_refuses_rotary_positions() {
+        for (split, rotary) in [(false, false), (false, true), (true, false)] { refuse_rotary_when_split(split, rotary).unwrap(); }
+        assert!(refuse_rotary_when_split(true, true).unwrap_err().to_string().contains("split over two cards"));
     }
 
     /// A shift moves the block rows of its own sequence, also in a later chunk, and is refused if it leaves the

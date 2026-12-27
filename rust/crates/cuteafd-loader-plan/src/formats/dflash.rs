@@ -385,7 +385,7 @@ impl MlaDraftContextLayout {
 /// The native selector's workspace for `top_k` candidates a row; a head without a selector (`top_k` 0) has none.
 pub fn draft_selector_workspace_bytes(top_k: usize, drafted: usize) -> Result<usize> {
     if top_k == 0 { return Ok(0); }
-    drafted.checked_mul(64 * top_k * 8).map(|bytes| bytes.max(256))
+    top_k.checked_mul(64 * 8).and_then(|row| row.checked_mul(drafted)).map(|bytes| bytes.max(256))
         .ok_or_else(|| unsupported("draft selector workspace overflow"))
 }
 
@@ -2338,6 +2338,10 @@ mod tests {
                 sequences * 15 * 8192);
         }
         assert!(draft_selector_workspace_bytes(Dflash2.selector_top_k(), usize::MAX).is_err());
+        // Every factor is checked: a width that overflows alone, and one that overflows with the rows.
+        assert!(draft_selector_workspace_bytes(usize::MAX / 256, 1).is_err());
+        assert!(draft_selector_workspace_bytes(usize::MAX / 1024, 3).is_err());
+        assert_eq!(draft_selector_workspace_bytes(usize::MAX / 512, 0).unwrap(), 256);
     }
 
     #[test]
