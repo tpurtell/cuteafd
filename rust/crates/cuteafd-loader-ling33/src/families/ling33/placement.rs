@@ -40,9 +40,10 @@ use cuteafd_loader_plan::{
 /// Ling-3.3-flash decodes on one lane.
 pub const LANES: u64 = 1;
 
-/// What the driver takes on each card after the sample: GLM-5.4's measured figures (#1212) until Ling-3.3 has its own. A start
-/// whose cards use more than the plan is refused.
-fn late_driver_bytes(gpus: usize) -> u64 { if gpus == 1 { 12 << 20 } else { 20 << 20 } }
+/// What the driver takes on each card after the sample: GLM-5.4's measured figures (#1212) until Ling-3.3 has its own. With
+/// `graphs` one card takes what two do: GLM-5.4's runs with graphs measured 14 to 18 MiB. A start whose cards use more than the
+/// plan is refused.
+fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 12 << 20 } else { 20 << 20 } }
 
 /// Bundled `qwen3_moe_vit` + `linear_proj` still/video vision tower for the joint solver
 /// (Spark-first under `VISION=auto`, RTX fallback, or Off).
@@ -910,7 +911,7 @@ impl Ling33Inputs {
         ));
         out.extend(physical_allowance(
             location,
-            late_driver_bytes(self.gpus()),
+            late_driver_bytes(self.gpus(), self.graph_reserve[gpu].bytes > 0),
             format!("ling33/driver-after-sample/gpu{gpu}"),
             true,
             maximum,

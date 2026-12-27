@@ -4300,6 +4300,17 @@ def test_ling33_implicit_inventory_can_step_down(tmp_path, rtx, selected):
     assert sum("cuteafd expertd-native" in line for line in lines) == selected
 
 
+@pytest.mark.parametrize("key,serve_value,plan_value", [("", "false", "off"), ("DECODE_GRAPHS=auto\n", "auto", "on"),
+                                                       ("DECODE_GRAPHS=on\n", "true", "on")])
+def test_ling33_graphs_are_off_until_asked_for(tmp_path, key, serve_value, plan_value):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == (serve_value, plan_value)
+
+
 def test_ling33_drafter_as_primary_refused(tmp_path):
     result = _family_launch_result(tmp_path, _ling33_config("-dspark"), "inclusionAI/Ling-3.3-flash-dspark", "")
     assert result.returncode != 0 and "the drafter of Ling-3.3-flash" in result.stderr, result.stderr
@@ -4356,6 +4367,30 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "EXL3_DECODE=auto -> int8" in result.stderr
     assert "CUTEAFD_EXL3_DECODE=int8" in shlex.split(serve)
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
+
+
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+@pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
+    ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("", "off", "false", None),
+    ("DECODE_GRAPHS=off\n", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("DECODE_GRAPHS=auto\n", "on", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "auto", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "off", None, "ling33 records its decode graphs per row bucket"),
+    ("DECODE_GRAPHS=on\n", "on", "true", None),
+    ("DECODE_GRAPHS=on\n", "off", None, "ling33 records its decode graphs per row bucket"),
+])
+def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, buckets, serve_value, refusal):
+    result = _ling33_launch(
+        tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE=i8\n{graphs}DECODE_GRAPH_BUCKETS={buckets}\n")
+    if refusal:
+        assert result.returncode == 2 and refusal in result.stderr, result.stderr
+        assert "serve-ling33 --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(serve, "--mla-kv-cache")) == (serve_value, "i8")
+    assert "--decode-graph-buckets" not in serve
 
 
 @pytest.mark.parametrize("setting,message", [
