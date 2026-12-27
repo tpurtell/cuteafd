@@ -37,7 +37,7 @@ use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, 
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_ling33::{families::ling33::{
     admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, cache::PAGE_ROWS, catalog::Catalog, launch::{self, Launch, LaunchRequest},
-    placement::{Admitted, Ling33Inputs}, programs::Purpose, routed, Ling33Config}, plan::ID};
+    placement::{Admitted, Ling33Inputs}, programs::Purpose, routed::{self, RoutedBank}, Ling33Config}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
@@ -67,6 +67,11 @@ pub struct Planned {
     pub prefill: PrefillPlan,
     /// The receivers of the weights, if the snapshot is pushed. Whoever loads takes them.
     pub transfer: Option<Transfer>,
+}
+
+/// The routed experts of a FITQ package. The vendor's checkpoint is only planned so far.
+fn fitq(launch: &Launch) -> Result<&RoutedBank> {
+    launch.bank.fitq().context("the official FP8 checkpoint of Ling-3.3-flash can be planned but not served yet (#1393); serve a FITQ 2.0 package")
 }
 
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
@@ -170,7 +175,7 @@ impl Planned {
     fn spark_model(&self) -> Result<ModelAdmission> {
         let shape = &self.launch.shape;
         spark_start::model(routed::GEOMETRY, shape.most_rows(),
-            routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves, self.launch.bank.programs)?)
+            self.launch.spark_executions()?)
     }
 
     /// The admission of `peers` for the layers the plan left to them, from the package's headers. None if it left none.
@@ -179,7 +184,7 @@ impl Planned {
         if working.spark_layers.is_empty() { return Ok(None); }
         ensure!(!peers.is_empty(), "Ling-3.3's plan leaves layers {:?} to Sparks that this launch does not have", working.spark_layers);
         let launch = &self.launch;
-        experts::admit_sparks(&launch.view, &launch.catalog.cfg, &launch.bank, &working, self.spark_model()?,
+        experts::admit_sparks(&launch.view, &launch.catalog.cfg, fitq(launch)?, &working, self.spark_model()?,
             &budget::available(&self.admitted.solved, "spark", peers.len())?).map(Some)
     }
 
@@ -209,7 +214,7 @@ impl Planned {
     /// Says what this launch runs, and records it for the server's reports.
     pub fn publish(&self, args: &EngineArgs) {
         let (shape, placement) = (&self.launch.shape, &self.admitted.placement);
-        for (phase, Decode { core, routed }) in self.launch.activations() {
+        for (phase, Decode { core, routed }) in self.launch.activations().into_iter().flatten() {
             let bits = |policy: Policy| if policy.is_int8() { "INT8" } else { "16 bits, as asked for" };
             tracing::info!(phase, core = %core, experts = %routed, "Ling-3.3 activations in {phase}: dense core {}, routed experts {}; LM head 16 bits",
                 bits(core), bits(routed));
@@ -230,7 +235,7 @@ impl Planned {
         ResolvedSettings::placement(placement).publish();
         cuteafd_bench::context::set_kv(placement.pool_tokens, placement.max_pool_tokens_no_onboard, placement.pool_tokens / PAGE_ROWS as u64,
             &self.launch.kv_cache.to_string(), self.inputs.host_prefix.quota_bytes);
-        for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.launch.activations()) {
+        for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.launch.activations().into_iter().flatten()) {
             set_resolved_with_default(name, &runs.to_string(), &Policy::Int8.to_string());
         }
     }
@@ -248,9 +253,9 @@ impl Planned {
             "toolchain": crate::shared::BUILD_TOOLCHAIN,
             "native_sha256": hash_file(&args.native_lib)?,
             "programs_sha256": hash_file(&args.manifest)?,
-            "layout": format!("{} RTX/{} Sparks; context/{}; C{}; pool/{}", shape.gpus, self.launch.bank.sparks, solved.served_context(), shape.sequences, solved.pool_tokens),
+            "layout": format!("{} RTX/{} Sparks; context/{}; C{}; pool/{}", shape.gpus, self.launch.bank.sparks(), solved.served_context(), shape.sequences, solved.pool_tokens),
             "devices": inventory.gpus,
-            "spark_world": self.launch.bank.sparks,
+            "spark_world": self.launch.bank.sparks(),
             "onboard_layers": self.admitted.placement.onboard_layers,
             "weights": if self.transfer.is_some() { "push" } else { "mount" },
             "prefill": solved.decisions.prefill,
@@ -328,7 +333,7 @@ fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>,
     let (engine, arenas) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
     // One set of experts a card, or none on any.
     let arenas = arenas.into_iter().flatten().collect();
-    Ok((engine, experts::adopt_cards(devices, &planned.launch.view, &planned.launch.bank, checked, arenas)?))
+    Ok((engine, experts::adopt_cards(devices, &planned.launch.view, fitq(&planned.launch)?, checked, arenas)?))
 }
 
 /// Every refusal that needs no card, before the library is loaded and a card is touched. Returns the Sparks that count,
@@ -372,6 +377,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         ensure!(probed_device(&library, first, Some(second))? == Some(second), "Ling-3.3 on two cards needs peer access between cards {first} and {second}");
     }
     let (launch, prefill) = open(args, &view, &sms)?;
+    fitq(&launch)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
     let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
@@ -391,15 +397,15 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
 
     let held = planned.on_cards();
     // Both from headers only: nothing is loaded anywhere before every card and every Spark has been checked.
-    let checked = experts::check_cards(&view, &planned.launch.catalog.cfg, &planned.launch.bank, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
+    let checked = experts::check_cards(&view, &planned.launch.catalog.cfg, fitq(&planned.launch)?, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
     let admission = planned.admit_sparks(peers)?;
     let remote = admission.is_some();
     if !remote && !peers.is_empty() {
         tracing::info!(?peers, "Ling-3.3 starts without its Sparks: the plan has room for every expert layer on the cards");
     }
     let transfer = planned.transfer.take();
-    let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission|
-        Peers::Sparks { admission, peers, tile_order: planned.launch.bank.tile_order });
+    let tile_order = fitq(&planned.launch)?.tile_order;
+    let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission| Peers::Sparks { admission, peers, tile_order });
     // Check the vision peers and start the admitted tower before asking any Spark to load
     // experts. Its push staging is sequential with the engine's, as charged by group::price.
     let tower = planned.inputs.vision.as_ref();
@@ -422,7 +428,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         None => mounted_with_sparks(admission, peers, || {
             let engine = planned.mounted(&programs, &devices)?;
-            Ok((engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?))
+            Ok((engine, experts::mount_cards(&devices, &view, fitq(&planned.launch)?, checked)?))
         })?,
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());

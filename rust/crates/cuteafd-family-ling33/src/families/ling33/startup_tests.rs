@@ -136,9 +136,9 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
     let planned = fixture.planned()?;
     assert_eq!((planned.launch.kda_state.label(), planned.launch.kv_cache.to_string().as_str()), ("bf16", "i8"));
     assert_eq!(planned.inputs.kda_state.label(), "bf16");
-    for (phase, Decode { core, routed }) in planned.launch.activations() { assert!(core.is_int8() && routed.is_int8(), "{phase}"); }
+    for (phase, Decode { core, routed }) in planned.launch.activations().unwrap() { assert!(core.is_int8() && routed.is_int8(), "{phase}"); }
     let exact = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS, "--exl3-decode", "core:exact,rtx:int8"])?.planned()?;
-    let [_, (_, decode)] = exact.launch.activations();
+    let [_, (_, decode)] = exact.launch.activations().unwrap();
     assert!(!decode.core.is_int8() && decode.routed.is_int8());
     Ok(())
 }
@@ -148,7 +148,7 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
 #[test]
 fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Result<()> {
     let planned = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all"])?.planned()?;
-    assert_eq!((planned.launch.bank.sparks, planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
+    assert_eq!((planned.launch.bank.sparks(), planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
     assert!(planned.admit_sparks(&[])?.is_none());
     let budgets = budget::available(&planned.admitted.solved, "rtx", 2)?;
     assert!(budgets.len() == 2 && budgets.iter().all(|&bytes| bytes > 0 && bytes <= 96 << 30), "{budgets:?}");

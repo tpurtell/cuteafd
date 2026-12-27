@@ -73,21 +73,21 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
     let (launch, prefill) = open(&args, &view, &vec![188; gpus])?;
     // Before the plan, which counts the buffers they list.
-    let _modules = install_card_programs(&launch.bank)?;
+    let _modules = install_card_programs(launch.bank.fitq().unwrap())?;
     let cards = measured[..gpus].iter().map(|&(total, used)| MeasuredCard { physical: total, limit: total, free: total - used, pending_code: PENDING_CODE }).collect();
     let machine = Machine { cards: Cards::Measured(cards), sparks: Vec::new(), host: (256 << 30, 240 << 30) };
     let planned = budget::with_resident_weight_limit(ResidentWeights(measured[0].0), || Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default()))?;
     let (solved, launch, held) = (&planned.admitted.solved, &planned.launch, planned.on_cards());
     ensure!(held == (4..72).collect::<Vec<_>>(), "on the cards: {held:?}");
 
-    let checked = experts::check_cards(&view, &launch.catalog.cfg, &launch.bank, &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
+    let checked = experts::check_cards(&view, &launch.catalog.cfg, launch.bank.fitq().unwrap(), &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
     let engine = planned.open_engine(&programs, &devices, |gpu, device| {
         let card = Card::of(launch, gpu);
         weights_push::adopt(&card, &DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("ling33/weights"))?)
     })?;
     let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
         arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
-    let experts = experts::adopt_cards(&devices, &view, &launch.bank, checked, arenas)?;
+    let experts = experts::adopt_cards(&devices, &view, launch.bank.fitq().unwrap(), checked, arenas)?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 

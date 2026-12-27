@@ -4,11 +4,11 @@ use super::ID;
 use crate::families::ling33::{
     admission::{admit, gather, plan_transfer, Cards, FactsRequest, TooSmall},
     cache::KdaState,
-    catalog::Catalog,
-    launch::{self, Launch, LaunchRequest},
+    catalog::{Catalog, Format},
+    launch::{self, Bank, Launch, LaunchRequest},
     placement::{spark_location, Ling33Inputs},
     programs::Purpose,
-    routed,
+    routed, routed_fp8,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
@@ -24,6 +24,13 @@ const GIB: f64 = (1u64 << 30) as f64;
 
 fn empty(note: String) -> MemoryLayout {
     MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes: vec![note] }
+}
+
+/// The official checkpoint has not run yet, on any layout.
+fn untested(format: Format, inputs: &Ling33Inputs) -> Option<String> {
+    (format == Format::Fp8).then(|| {
+        format!("Ling-3.3-flash: the official FP8 checkpoint is untested on {} RTX and {} Spark(s)", inputs.shape.gpus, inputs.sparks)
+    })
 }
 
 pub(super) fn layout(
@@ -50,7 +57,10 @@ pub(super) fn layout(
             let how = error
                 .downcast_ref::<TooSmall>()
                 .map_or(
-                    "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX), 1, 2, or 4 Sparks.",
+                    match catalog.format {
+                        Format::Fitq2 => "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX), 1, 2, or 4 Sparks.",
+                        Format::Fp8 => "The official Ling-3.3-flash checkpoint runs on 1 or 2 RTX cards with up to 8 Sparks.",
+                    },
                     |err| &err.remedy,
                 )
                 .to_owned();
@@ -75,7 +85,7 @@ fn with_sparks(
         !options.host_embedding,
         "Ling-3.3-flash keeps its embedding on card 0; use --embedding-placement gpu"
     );
-    routed::check_sparks(sparks)?;
+    Bank::check_sparks(catalog.format, sparks)?;
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
     let prefill = match resolve_prefill(input, report, options, sparks, limits) {
@@ -160,16 +170,15 @@ fn fill(
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));
-    let [(_, prefill), (_, decode)] = launch.activations();
-    report.exl3_decode = Some(launch.decode_decision.clone());
+    report.exl3_decode = launch.decode_decision.clone();
     report.phase_ledger = Some(SolvedPhaseLedger::from(&admitted.solved));
     report.host_budget_bytes = inputs.host_prefix.quota_bytes;
     report.host_ledger = Some(crate::families::ling33::placement::host_ledger(
         &admitted.solved,
         inputs.host_prefix.quota_bytes,
     )?);
-    if let Some(inventory) = &mut report.fitq2 {
-        inventory.expert_tile_order = Some(launch.bank.tile_order);
+    if let (Some(inventory), Some(bank)) = (&mut report.fitq2, launch.bank.fitq()) {
+        inventory.expert_tile_order = Some(bank.tile_order);
         inventory.resident_accounting = Some(launch.accounting(held)?);
     }
 
@@ -209,8 +218,16 @@ fn fill(
             inputs.shape.prefill_rows,
             inputs.shape.waves
         ),
-        format!("Ling-3.3-flash: activations in prefill {prefill}, in decode {decode}"),
+        match launch.activations() {
+            Some([(_, prefill), (_, decode)]) => {
+                format!("Ling-3.3-flash: activations in prefill {prefill}, in decode {decode}")
+            }
+            None => "Ling-3.3-flash: official FP8 weights as stored, with 16-bit inputs".into(),
+        },
     ];
+    if let Some(note) = untested(launch.catalog.format, inputs) {
+        notes.push(note);
+    }
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
             Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());
@@ -249,14 +266,19 @@ fn fill(
         });
     }
     if inputs.sparks > 0 {
-        let (ep, tp) = routed::ep_tp(inputs.sparks)?;
+        let (split, worlds) = match launch.catalog.format {
+            Format::Fitq2 => {
+                let (ep, tp) = routed::ep_tp(inputs.sparks)?;
+                (format!("EP{ep}xTP{tp}"), routed::SPARK_WORLDS.to_vec())
+            }
+            Format::Fp8 => (format!("TP{}", inputs.sparks), (1..=routed_fp8::MAX_SPARKS).collect()),
+        };
         notes.push(format!(
-            "Sparks: {} of {} expert layers on {} ranks (EP{ep}xTP{tp}), widest {:.2} GiB; worlds {:?}",
+            "Sparks: {} of {} expert layers on {} ranks ({split}), widest {:.2} GiB; worlds {worlds:?}",
             inputs.routed.len() - held,
             inputs.routed.len(),
             inputs.sparks,
             widest as f64 / GIB,
-            routed::SPARK_WORLDS
         ));
     }
     let pool_tokens = placed.pool_tokens;

@@ -859,7 +859,7 @@ pub fn fp8moe_scratch_bytes(manifest: &Value, layout: &str, rows: u64)
         return Err(invalid("unsupported weight storage"));
     }
     match activation {
-        Some("silu_bf16_product" | "silu_post_clamp_fp32_product") if alpha == 1.0 && beta == 0.0 => (),
+        Some("silu_bf16_product" | "silu_fp32_once" | "silu_post_clamp_fp32_product") if alpha == 1.0 && beta == 0.0 => (),
         Some("swigluoai") if matches!(weights, Some("nvfp4" | "nvfp4a4")) && alpha > 0.0 && limit > 0.0 => (),
         Some("situ") if matches!(weights, Some("mxfp8" | "nvfp4" | "nvfp4a4"))
             && alpha == 1.0 && beta == 0.0 && limit == 0.0 => (),

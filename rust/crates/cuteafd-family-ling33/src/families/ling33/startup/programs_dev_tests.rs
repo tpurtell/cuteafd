@@ -85,16 +85,16 @@ impl Case {
         };
         if let Some(launch) = &launch {
             // `auto` gives way to 16 bits without an error, and a pair without its program to two launches.
-            for (phase, runs) in launch.activations() {
+            for (phase, runs) in launch.activations().into_iter().flatten() {
                 println!("{} GPU(s), {phase}: {runs}", self.gpus());
             }
-            out.extend(launch.decode_decision.why_exact.iter().map(|why| format!("auto gave way to 16 bits: {why}")));
+            out.extend(launch.decode_decision.iter().flat_map(|decision| &decision.why_exact).map(|why| format!("auto gave way to 16 bits: {why}")));
             out.extend(launch.dense.cards.iter().flat_map(|card| &card.unstacked_pairs).map(|pair| format!("gate and up take two launches: {pair}")));
         }
         out.extend(self.bound(&manifest, launch.as_ref())?);
         if let Some(launch) = launch.as_ref().filter(|_| self.exported) {
             let devices = (0..self.gpus() as i32).collect::<Vec<_>>();
-            out.extend(experts::check_cards(&self.view, &launch.catalog.cfg, &launch.bank, &launch.order(), &devices, &vec![usize::MAX / 2; self.gpus()]).err()
+            out.extend(experts::check_cards(&self.view, &launch.catalog.cfg, launch.bank.fitq().context("a FITQ package")?, &launch.order(), &devices, &vec![usize::MAX / 2; self.gpus()]).err()
                 .map(|error| format!("experts on the cards: {error:#}")));
         }
         let mut seen = BTreeSet::new();

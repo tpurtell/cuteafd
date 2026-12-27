@@ -682,7 +682,9 @@ impl Fp8ExpertTensors {
             }
         }
         let activations = crate::plan::checkpoint::header_policy::fp8_routed_activations(&checkpoint)?;
-        let ling3 = crate::plan::checkpoint::header_policy::ling_routed_meta(&checkpoint.config)?;
+        // Ling-3.3 has the same two activations and packages like every other family's, no class banks.
+        let ling3 = crate::plan::checkpoint::header_policy::ling_routed_meta(&checkpoint.config)?
+            .filter(|_| crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config) == Some("ling3"));
         let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, consolidated_ungated_mxfp4, dynamic_nvfp4: false,
             format: ExpertFormat::Fp8Block128, package_family: crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config),
             tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations, ling3,
@@ -780,6 +782,15 @@ impl Fp8ExpertTensors {
         self.tensors.len()
     }
 
+    /// The package of `layer`, where a checkpoint has one for each activation. Every other checkpoint has one for its geometry.
+    pub fn layer_package_family(&self, layer: usize) -> Result<Option<&'static str>> {
+        if self.package_family != Some("ling33") { return Ok(None); }
+        let activation = self.activation(layer).with_context(|| format!("layer {layer} of Ling-3.3 has no routed experts"))?;
+        let found = cuteafd_core::ExpertGeometry::LING33_FP8_PACKAGES.iter().find(|(geometry, _)| geometry.activation() == activation);
+        Ok(Some(found.with_context(|| format!("layer {layer}: no FP8 package has {activation:?}"))?.1))
+    }
+
+    /// The class banks of Ling-3.2-flash's experts.
     pub fn ling3(&self) -> Option<&crate::family_options::LingRoutedMeta> {
         self.ling3.as_ref()
     }

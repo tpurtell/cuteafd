@@ -1,14 +1,15 @@
-//! One launch of a Ling-3.3-flash FITQ 2.0 package: its catalog and every program it runs,
+//! One launch of Ling-3.3-flash, from a FITQ 2.0 package or the vendor's FP8 checkpoint: its catalog and every program it runs,
 //! checked from files, and what they allocate.
 //!
 //! The memory planner and the engine both open [`Launch`], so they refuse the same launches and
 //! price the exact same buffers and programs.
 use super::{
     cache::{KdaState, StateLayout},
-    catalog::Catalog,
+    catalog::{Catalog, Format},
     dense::{DenseCore, DensePrecision},
     programs::{lists, Purpose, StepPrograms, Twins, LIVE},
     routed::{self, RoutedBank, RoutedRequest},
+    routed_fp8::{self, Fp8Bank, Fp8Load},
     step::{StepLayout, StepShape},
 };
 use crate::plan::LING33;
@@ -103,10 +104,56 @@ pub struct Launch {
     pub kda_state: KdaState,
     pub shape: StepShape,
     pub precision: DensePrecision,
-    pub decode_decision: Decision,
+    /// What `EXL3_DECODE` came to. `None` for the vendor's checkpoint, whose programs leave no choice.
+    pub decode_decision: Option<Decision>,
     pub dense: DenseCore,
     pub steps: StepPrograms,
-    pub bank: RoutedBank,
+    pub bank: Bank,
+}
+
+/// The routed experts of a launch, in the form the checkpoint has them.
+#[derive(Debug, Clone)]
+pub enum Bank {
+    Fitq(RoutedBank),
+    Fp8(Fp8Bank),
+}
+
+impl Bank {
+    pub fn cards(&self) -> usize {
+        match self {
+            Self::Fitq(bank) => bank.cards,
+            Self::Fp8(bank) => bank.cards,
+        }
+    }
+
+    pub fn sparks(&self) -> usize {
+        match self {
+            Self::Fitq(bank) => bank.sparks,
+            Self::Fp8(bank) => bank.sparks,
+        }
+    }
+
+    pub fn fitq(&self) -> Option<&RoutedBank> {
+        match self {
+            Self::Fitq(bank) => Some(bank),
+            Self::Fp8(_) => None,
+        }
+    }
+
+    pub fn fp8(&self) -> Option<&Fp8Bank> {
+        match self {
+            Self::Fitq(_) => None,
+            Self::Fp8(bank) => Some(bank),
+        }
+    }
+
+    /// Refuses a number of Sparks that has no programs, before anything is opened.
+    pub fn check_sparks(format: Format, sparks: usize) -> Result<()> {
+        match format {
+            Format::Fitq2 => routed::check_sparks(sparks),
+            Format::Fp8 => routed_fp8::check_sparks(sparks),
+        }
+    }
 }
 
 /// Onboarded routed experts on the coordinator cards, indexed by prefix length of [`Launch::order`].
@@ -127,6 +174,8 @@ pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
     pub runtime: u64,
+    /// What loading takes beyond `owners`. The worker frees it before it allocates those.
+    pub load: u64,
 }
 
 impl Launch {
@@ -138,6 +187,9 @@ impl Launch {
         let programs: serde_json::Value = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", request.programs.display()))?;
 
+        if catalog.format == Format::Fp8 {
+            return Self::open_fp8(view, catalog, request, &programs);
+        }
         let manifest = view.fitq2().context("Ling-3.3-flash needs a FITQ 2.0 manifest")?;
         let prefill_req = request.prefill.for_a8_block(manifest.a8)?;
         let decode_req = request.decode.for_a8_block(manifest.a8)?;
@@ -148,35 +200,8 @@ impl Launch {
         };
         let core_prefill = prefill_req.fitq_core();
 
-        let has_live = request.purpose == Purpose::Serve
-            || lists(&programs, |name| {
-                (name.starts_with("ling33_") || name.starts_with("ling332_")) && name.ends_with(LIVE)
-            });
-
         // Resolve step programs first (independent of INT8 dense/routed decode choice).
-        let resolve_steps = |twins| {
-            StepPrograms::resolve_with(
-                &catalog.cfg,
-                request.kv_cache,
-                request.kda_state,
-                &programs,
-                request.sms,
-                shape.decode_rows,
-                twins,
-            )
-        };
-        let planned_steps = if has_live { None } else { Some(resolve_steps(Twins::Planned)?) };
-        let steps = match planned_steps
-            .filter(|s| !lists(&programs, |name| name.ends_with(LIVE) && s.names.contains(name)))
-        {
-            Some(s) => s,
-            None => resolve_steps(Twins::Listed)?,
-        };
-        let twins = if has_live || lists(&programs, |name| name.ends_with(LIVE) && steps.names.contains(name)) {
-            Twins::Listed
-        } else {
-            Twins::Planned
-        };
+        let (steps, twins) = Self::steps(&catalog, request, &programs)?;
 
         // Resolve INT8 decode (`EXL3_DECODE=auto` defaults to INT8 via `Request::resolve`, #1377).
         let ((bank, dense, precision, resolved_decode), why_exact) = decode_req.resolve(|decode| {
@@ -213,20 +238,79 @@ impl Launch {
             kda_state: request.kda_state,
             shape,
             precision,
-            decode_decision: Decision { decode: resolved_decode, why_exact },
+            decode_decision: Some(Decision { decode: resolved_decode, why_exact }),
             dense,
             steps,
-            bank,
+            bank: Bank::Fitq(bank),
         })
     }
 
-    /// Resolved activations of prefill and decode (`dense core` and `routed experts`).
-    pub fn activations(&self) -> [(&'static str, fitq_decode::Decode); 2] {
+    /// The vendor's checkpoint: every FP8 matrix runs as stored, with one program for each number of rows.
+    fn open_fp8(
+        view: &CheckpointView,
+        catalog: Arc<Catalog>,
+        request: &LaunchRequest<'_>,
+        programs: &serde_json::Value,
+    ) -> Result<Self> {
+        let shape = request.shape();
+        let (steps, twins) = Self::steps(&catalog, request, programs)?;
+        let precision = DensePrecision { prefill: Policy::Exact, decode: Policy::Exact };
+        let dense = DenseCore::resolve_with(&catalog, view, programs, &shape, precision, twins)?;
+        let bank = Fp8Bank::open(view, &catalog, request.programs, shape.gpus, request.sparks, shape.most_rows())?;
+        Ok(Self {
+            view: view.clone(),
+            catalog,
+            kv_cache: request.kv_cache,
+            kda_state: request.kda_state,
+            shape,
+            precision,
+            decode_decision: None,
+            dense,
+            steps,
+            bank: Bank::Fp8(bank),
+        })
+    }
+
+    /// The step programs, and whether the build lists their live twins.
+    fn steps(catalog: &Catalog, request: &LaunchRequest<'_>, programs: &serde_json::Value) -> Result<(StepPrograms, Twins)> {
+        let has_live = request.purpose == Purpose::Serve
+            || lists(programs, |name| {
+                (name.starts_with("ling33_") || name.starts_with("ling332_")) && name.ends_with(LIVE)
+            });
+        let resolve_steps = |twins| {
+            StepPrograms::resolve_with(
+                &catalog.cfg,
+                request.kv_cache,
+                request.kda_state,
+                programs,
+                request.sms,
+                request.decode_rows,
+                twins,
+            )
+        };
+        let planned_steps = if has_live { None } else { Some(resolve_steps(Twins::Planned)?) };
+        let steps = match planned_steps
+            .filter(|s| !lists(programs, |name| name.ends_with(LIVE) && s.names.contains(name)))
+        {
+            Some(s) => s,
+            None => resolve_steps(Twins::Listed)?,
+        };
+        let twins = if has_live || lists(programs, |name| name.ends_with(LIVE) && steps.names.contains(name)) {
+            Twins::Listed
+        } else {
+            Twins::Planned
+        };
+        Ok((steps, twins))
+    }
+
+    /// Resolved activations of prefill and decode (`dense core` and `routed experts`) of a FITQ package.
+    pub fn activations(&self) -> Option<[(&'static str, fitq_decode::Decode); 2]> {
+        let bank = self.bank.fitq()?;
         let runs = |core, routed| fitq_decode::Decode { core, routed };
-        [
-            ("prefill", runs(self.precision.prefill, self.bank.programs.prefill)),
-            ("decode", runs(self.precision.decode, self.bank.programs.decode)),
-        ]
+        Some([
+            ("prefill", runs(self.precision.prefill, bank.programs.prefill)),
+            ("decode", runs(self.precision.decode, bank.programs.decode)),
+        ])
     }
 
     /// Programs whose code is loaded before device memory is sampled.
@@ -271,19 +355,29 @@ impl Launch {
     /// Compute both [`CardExperts`] and mounted host staging bytes in a single staging pass per card.
     pub(crate) fn card_experts_and_staging(&self) -> Result<(CardExperts, u64)> {
         let order = self.order();
-        let mut arenas = Vec::with_capacity(self.bank.cards);
+        let cards = self.bank.cards();
+        let mut arenas = Vec::with_capacity(cards);
         let mut mount_bytes = 0u64;
-        for gpu in 0..self.bank.cards {
-            let staged = self.bank.card_layers(&self.view, gpu, &order)?;
-            let lanes = resident_accounting(&[], &self.dense.cards[gpu].staging, &rising(&staged))?
-                .peak_transient_staging_bytes;
-            mount_bytes = mount_bytes
-                .max(lanes)
-                .max(self.dense.cards[gpu].exact_mount_host_bytes)
-                .max(self.dense.cards[gpu].decoded_host_bytes as u64);
-            let card_arenas = (1..=staged.len())
-                .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
-                .collect::<Result<Vec<_>>>()?;
+        for gpu in 0..cards {
+            let card = &self.dense.cards[gpu];
+            let (card_arenas, staging) = match &self.bank {
+                Bank::Fitq(bank) => {
+                    let staged = bank.card_layers(&self.view, gpu, &order)?;
+                    let lanes = resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes;
+                    let arenas = (1..=staged.len())
+                        .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
+                        .collect::<Result<Vec<_>>>()?;
+                    (arenas, lanes)
+                }
+                Bank::Fp8(bank) => {
+                    let regions = order.iter().map(|&layer| bank.regions(layer, cards, gpu)).collect::<Result<Vec<_>>>()?;
+                    let arenas = (1..=regions.len())
+                        .map(|held| Fp8Bank::arena(gpu as i32, &regions[..held]))
+                        .collect::<Result<Vec<_>>>()?;
+                    (arenas, fp8_card_load(bank, &order, gpu)?)
+                }
+            };
+            mount_bytes = mount_bytes.max(staging).max(card.exact_mount_host_bytes).max(card.decoded_host_bytes as u64);
             arenas.push(card_arenas);
         }
         // Compute per-class-set workspace once (at most 2 subsets: `[Unclamped]` for `held <= 60`,
@@ -296,9 +390,16 @@ impl Launch {
             let entry = match by_classes.get(&classes) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let [ws_scratch, ws_output] = self.bank.card_workspace_for(&classes)?;
-                    let reqs = self.bank.card_scratch_for(&classes)?;
-                    let built = ([ws_scratch as u64, ws_output as u64], reqs);
+                    let built = match &self.bank {
+                        Bank::Fitq(bank) => {
+                            let [ws_scratch, ws_output] = bank.card_workspace_for(&classes)?;
+                            ([ws_scratch as u64, ws_output as u64], bank.card_scratch_for(&classes)?)
+                        }
+                        Bank::Fp8(bank) => {
+                            let workspace = bank.card_workspace(&classes)?;
+                            (workspace, vec![workspace[0]])
+                        }
+                    };
                     by_classes.insert(classes, built.clone());
                     built
                 }
@@ -322,16 +423,11 @@ impl Launch {
 
     /// `[held][rank]`: what each Spark rank allocates when cards hold the first `held` layers of [`Self::order`].
     pub fn spark_charges(&self) -> Result<Vec<Vec<SparkCharge>>> {
-        let (order, sparks) = (self.order(), self.bank.sparks);
+        let (order, sparks) = (self.order(), self.bank.sparks());
         if sparks == 0 {
             return Ok(vec![Vec::new(); order.len() + 1]);
         }
-        let executions = routed::spark_executions(
-            self.shape.prefill_rows,
-            self.shape.decode_rows,
-            self.shape.waves,
-            self.bank.programs,
-        )?;
+        let executions = self.spark_executions()?;
         let endpoint = cuteafd_core::SparkEndpoint {
             ring_depth: None,
             capacity: self.shape.most_rows().try_into()?,
@@ -341,9 +437,8 @@ impl Launch {
         let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks)?;
         let runtime =
             cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
-        let staged_by_rank: Vec<_> = (0..sparks)
-            .map(|rank| self.bank.spark_layers(&self.view, rank, &order))
-            .collect::<Result<_>>()?;
+        // For each rank, what its last layers take, by the number of layers the cards hold.
+        let ranks: Vec<_> = (0..sparks).map(|rank| self.spark_layers(rank, &order)).collect::<Result<_>>()?;
         let mut ws_cache =
             std::collections::BTreeMap::<(usize, Vec<routed::ActivationClass>), u64>::new();
 
@@ -360,19 +455,20 @@ impl Launch {
                     spark_ranks: sparks,
                     prefill_lanes: 1,
                 };
-                staged_by_rank
+                ranks
                     .iter()
                     .enumerate()
-                    .map(|(rank, staged)| {
+                    .map(|(rank, layers)| {
                         let key = (rank, spark_classes.clone());
                         let workspace = match ws_cache.get(&key) {
                             Some(&bytes) => bytes,
                             None => {
-                                let bytes = self
-                                    .bank
-                                    .spark_workspace_for(rank, &executions, &spark_classes)?
-                                    .total()
-                                    .context("Spark workspace overflow")?;
+                                let bytes = match &self.bank {
+                                    Bank::Fitq(bank) => bank.spark_workspace_for(rank, &executions, &spark_classes)?,
+                                    Bank::Fp8(bank) => bank.spark_workspace(&executions, spark_classes.len())?,
+                                }
+                                .total()
+                                .context("Spark workspace overflow")?;
                                 ws_cache.insert(key, bytes);
                                 bytes
                             }
@@ -389,13 +485,38 @@ impl Launch {
                         .into_iter()
                         .try_fold(0u64, u64::checked_add)
                         .context("Spark owners overflow")?;
-                        let experts =
-                            rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?.bytes() as u64;
-                        Ok(SparkCharge { experts, owners, runtime })
+                        let (experts, load) = match layers {
+                            SparkLayers::Fitq(staged) => (rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?, 0),
+                            SparkLayers::Fp8(regions, loads) => (
+                                Fp8Bank::arena(0, &regions[held..])?,
+                                loads[held..].iter().map(|load| load.total()).max().unwrap_or(0),
+                            ),
+                        };
+                        Ok(SparkCharge { experts: experts.bytes() as u64, owners, runtime, load: load.saturating_sub(owners) })
                     })
                     .collect()
             })
             .collect()
+    }
+
+    pub fn spark_executions(&self) -> Result<cuteafd_core::SparkExecutions> {
+        let shape = &self.shape;
+        match &self.bank {
+            Bank::Fitq(bank) => {
+                routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves, bank.programs)
+            }
+            Bank::Fp8(_) => routed_fp8::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves),
+        }
+    }
+
+    fn spark_layers(&self, rank: usize, layers: &[usize]) -> Result<SparkLayers> {
+        Ok(match &self.bank {
+            Bank::Fitq(bank) => SparkLayers::Fitq(bank.spark_layers(&self.view, rank, layers)?),
+            Bank::Fp8(bank) => SparkLayers::Fp8(
+                layers.iter().map(|&layer| bank.regions(layer, bank.sparks, rank)).collect::<Result<_>>()?,
+                layers.iter().map(|&layer| bank.load(layer, bank.sparks, rank)).collect::<Result<_>>()?,
+            ),
+        })
     }
 
     /// Peak host staging bytes to load any card from a mounted package (max of FITQ2 lane staging,
@@ -407,9 +528,13 @@ impl Launch {
             .iter()
             .enumerate()
             .try_fold(0u64, |most, (rank, card)| {
-                let staged = self.bank.card_layers(&self.view, rank, &order)?;
-                let lanes = resident_accounting(&[], &card.staging, &rising(&staged))?
-                    .peak_transient_staging_bytes;
+                let lanes = match &self.bank {
+                    Bank::Fitq(bank) => {
+                        let staged = bank.card_layers(&self.view, rank, &order)?;
+                        resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes
+                    }
+                    Bank::Fp8(bank) => fp8_card_load(bank, &order, rank)?,
+                };
                 Ok(most
                     .max(lanes)
                     .max(card.exact_mount_host_bytes)
@@ -419,9 +544,9 @@ impl Launch {
 
     /// Average bits per routed expert weight (tiles only, excluding scales and signs).
     pub fn expert_bits(&self) -> Result<f64> {
-        let staged = self.bank.card_layers(&self.view, 0, &self.order())?;
-        let tiles = resident_accounting(&[], &[], &rising(&staged))?.routed_matrix_bytes.tiles
-            * self.bank.cards as u64;
+        let Some(bank) = self.bank.fitq() else { return Ok(8.0) };
+        let staged = bank.card_layers(&self.view, 0, &self.order())?;
+        let tiles = resident_accounting(&[], &[], &rising(&staged))?.routed_matrix_bytes.tiles * bank.cards as u64;
         let (cfg, layers) = (&self.catalog.cfg, staged.len());
         Ok((tiles * 8) as f64 / (layers * cfg.experts * 3 * cfg.hidden * cfg.moe_intermediate) as f64)
     }
@@ -430,10 +555,11 @@ impl Launch {
     /// (or Spark 0's routed experts when `held == 0` and Sparks are active).
     pub fn accounting(&self, held: usize) -> Result<ResidentAccounting> {
         let order = self.order();
-        let staged = if held == 0 && self.bank.sparks > 0 {
-            self.bank.spark_layers(&self.view, 0, &order)?
+        let bank = self.bank.fitq().context("only a FITQ 2.0 package has this accounting")?;
+        let staged = if held == 0 && bank.sparks > 0 {
+            bank.spark_layers(&self.view, 0, &order)?
         } else {
-            self.bank.card_layers(&self.view, 0, &order[..held])?
+            bank.card_layers(&self.view, 0, &order[..held])?
         };
         let card = &self.dense.cards[0];
         let mut accounting = resident_accounting(&[], &card.staging, &rising(&staged))?;
@@ -447,6 +573,21 @@ impl Launch {
         accounting.validate()?;
         Ok(accounting)
     }
+}
+
+/// What one Spark holds, layer by layer in the order of [`Launch::order`].
+enum SparkLayers {
+    Fitq(Vec<(usize, RoutedLayerStaging)>),
+    Fp8(Vec<Vec<(String, usize)>>, Vec<Fp8Load>),
+}
+
+/// Host memory that loading the FP8 experts of all cards takes, if both cards load at the same time.
+fn fp8_card_load(bank: &Fp8Bank, layers: &[usize], gpu: usize) -> Result<u64> {
+    let mut most = 0;
+    for &layer in layers {
+        most = most.max(bank.load(layer, bank.cards, gpu)?.total());
+    }
+    Ok(most * bank.cards as u64)
 }
 
 fn sorted(layers: &[usize]) -> Vec<usize> {

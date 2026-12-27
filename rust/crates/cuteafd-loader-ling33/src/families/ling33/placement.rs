@@ -739,6 +739,13 @@ impl Ling33Inputs {
                 "scratch of the encoded dense matrices",
             );
         }
+        add(
+            format!("ling33.dense.{gpu}.fp8_scratch"),
+            location,
+            card.fp8_scratch,
+            Category::Workspace,
+            "scratch of the FP8 dense matrices",
+        );
         if let Some(scratch) = &card.head_scratch {
             for (name, bytes) in scratch.storage().map_err(refusal)?.owners {
                 add(
@@ -851,8 +858,10 @@ impl Ling33Inputs {
         }
 
         if self.gpus() == 2 {
-            // TP2 KDA `o_proj` and FFN `down_proj` BF16 partial exchange (2 alternating receive slots).
-            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 2, peer_wait_diagnostics())
+            // TP2 KDA `o_proj` and FFN `down_proj` partial exchange (2 alternating receive slots): BF16 halves of a FITQ
+            // package, F32 halves of the FP8 checkpoint.
+            let value = if card.fp8.is_empty() { 2 } else { 4 };
+            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * value, peer_wait_diagnostics())
                 .map_err(refusal)?;
             for (name, bytes) in [
                 ("recv.0", peer.receive_bytes),
@@ -1080,6 +1089,15 @@ impl Ling33Inputs {
                     maximum,
                 ));
             }
+            out.extend(buffer(
+                format!("ling33.spark.{rank}.load.{held}"),
+                location,
+                charge.load,
+                Lifetime { first: Phase::Load, last: Phase::Load },
+                Category::Staging,
+                "host memory that reads the mounted checkpoint",
+                maximum,
+            ));
             out.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(charge.experts, maximum),

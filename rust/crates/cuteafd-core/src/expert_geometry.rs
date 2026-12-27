@@ -502,6 +502,8 @@ impl ExpertGeometry {
     pub const LING33_UNCLAMPED: Self = Self { hidden: 4096, experts: 512, topk: 8, intermediate: 1280, layers: 72, activation: ExpertActivation::SiluFp32Once };
     /// Ling-3.3-flash's routed layers 64..72: clamped at 10 after the SiLU.
     pub const LING33_CLAMP10: Self = Self { activation: ExpertActivation::SiluPostClamp10, ..Self::LING33_UNCLAMPED };
+    /// The FP8 packages of Ling-3.3-flash's own checkpoint: a layer needs the one with its activation.
+    pub const LING33_FP8_PACKAGES: [(Self, &'static str); 2] = [(Self::LING33_UNCLAMPED, "ling33"), (Self::LING33_CLAMP10, "ling33_post10")];
 
     /// Ling-3.2-flash routed geometry for one decode activation class:
     /// `once0-v1` (FP32-once SiLU, layers before 64) or `post10-v1` (post-SiLU

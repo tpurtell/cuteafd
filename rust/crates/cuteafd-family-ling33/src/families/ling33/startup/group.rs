@@ -38,15 +38,16 @@ pub struct Experts<const N: usize> {
 impl<const N: usize> Experts<N> {
     /// The first `held` routed layers of the launch's order are on the cards.
     pub fn of(launch: &Launch, inputs: &Ling33Inputs, held: usize) -> Result<Self> {
+        let bank = launch.bank.fitq().context("Ling-3.3 pushes only the experts of a FITQ package so far (#1393)")?;
         let (cards, remote) = inputs.routed.split_at_checked(held).context("Ling-3.3 holds more layers than it has")?;
         let rising = |layers: &[usize]| { let mut layers = layers.to_vec(); layers.sort_unstable(); layers };
         let layers = |staged: Vec<(usize, RoutedLayerStaging)>| staged.into_iter().map(|(_, layer)| layer).collect::<Vec<_>>();
         let (mut on_cards, mut admitted) = (Vec::new(), [0; N]);
         for (gpu, admitted) in admitted.iter_mut().enumerate() {
-            on_cards.push(layers(launch.bank.card_layers(&launch.view, gpu, &rising(cards))?));
+            on_cards.push(layers(bank.card_layers(&launch.view, gpu, &rising(cards))?));
             if held > 0 { *admitted = inputs.card_experts.arenas[gpu][held - 1].bytes(); }
         }
-        let sparks = (0..inputs.sparks).map(|rank| Ok(layers(launch.bank.spark_layers(&launch.view, rank, &rising(remote))?))).collect::<Result<_>>()?;
+        let sparks = (0..inputs.sparks).map(|rank| Ok(layers(bank.spark_layers(&launch.view, rank, &rising(remote))?))).collect::<Result<_>>()?;
         Ok(Self { cards: on_cards.try_into().expect("one per card"), admitted, sparks })
     }
 }

@@ -7,7 +7,7 @@ use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
 use crate::shared::memory::{DeviceAllocation, TEST};
 use cuteafd_core::{ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample, SparkRuntimeInventory};
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture as Library;
-use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, ep_tp, ActivationClass}, testing};
+use cuteafd_loader_ling33::families::ling33::{launch::Bank, routed::{classes_for_layers, ep_tp, ActivationClass}, testing};
 use cuteafd_transport::{expert::SparkWorld, worker_selection::{acknowledge_model_admission, receive_worker_selection, reject_worker_selection,
     WorkerIdentity, WorkerSelection}};
 use std::{cell::Cell, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, sync::mpsc, time::{Duration, Instant}};
@@ -29,7 +29,7 @@ fn on(cards: usize, sparks: usize, code: Code, flags: &[&str]) -> Result<Fixture
 
 /// The Sparks' programs of both packages as the exporter writes them, where the build of `planned` has them.
 fn export_sparks(planned: &Planned) -> Result<()> {
-    let bank = &planned.launch.bank;
+    let bank = planned.launch.bank.fitq().unwrap();
     let (groups, halves) = ep_tp(bank.sparks)?;
     for rank in 0..bank.sparks {
         for held in ActivationClass::ALL {
@@ -50,7 +50,8 @@ fn export_sparks(planned: &Planned) -> Result<()> {
 /// The admission of the plan's Sparks, with their programs installed here or, as on a coordinator's build, only there.
 fn admitted(planned: &mut Planned, peers: &[SocketAddr], installed: bool) -> Result<SparkAdmission> {
     if installed { export_sparks(planned)?; }
-    planned.launch.bank.sparks_installed = installed;
+    let Bank::Fitq(bank) = &mut planned.launch.bank else { unreachable!() };
+    bank.sparks_installed = installed;
     let admission = planned.admit_sparks(peers)?.context("no admission")?;
     ensure!(admission.execution_owners_are_upper_bounds() != installed, "the admission of installed programs is exact");
     Ok(admission)
@@ -69,7 +70,7 @@ fn every_layout_of_cards_and_sparks_is_planned_and_admitted() -> Result<()> {
             if pushed { fixture.in_sparknest(true)?; }
             let mut planned = fixture.planned().with_context(|| case.clone())?;
             let receivers = match &planned.transfer { None => 0, Some(Transfer::Single(_)) => 1, Some(Transfer::Pair(_)) => 2 };
-            assert_eq!((planned.launch.bank.sparks, receivers), (sparks, if pushed { cards } else { 0 }), "{case}");
+            assert_eq!((planned.launch.bank.sparks(), receivers), (sparks, if pushed { cards } else { 0 }), "{case}");
             let (held, remote) = (planned.on_cards(), planned.on_sparks());
             assert_eq!(held.iter().chain(&remote).copied().collect::<Vec<_>>(), (4..72).collect::<Vec<_>>(), "{case}");
             assert!(!remote.is_empty() && planned.inputs.links.len() == 1, "{case}: {} layers on the cards", held.len());
@@ -86,7 +87,7 @@ fn every_layout_of_cards_and_sparks_is_planned_and_admitted() -> Result<()> {
                 assert_eq!((layers, assignments.len()), (remote.clone(), sparks), "{case}");
                 let owners = admission.execution_owners().context("the admission keeps no workspace")?;
                 for (rank, assignment) in assignments.iter().enumerate() {
-                    let workspace = planned.launch.bank.spark_workspace_for(rank, &model.executions, &classes)?;
+                    let workspace = planned.launch.bank.fitq().unwrap().spark_workspace_for(rank, &model.executions, &classes)?;
                     assert_eq!((assignment.rank as usize, owners[rank].total()), (rank, workspace.total()), "{case}, Spark {rank}");
                     let serve = assignment.resident_bytes + assignment.io.serve_owners(owners[rank])?;
                     assert!(assignment.resident_bytes > 0 && serve <= budgets[rank] as u64, "{case}, Spark {rank}: {serve} of {}", budgets[rank]);
@@ -179,7 +180,7 @@ fn a_spark_with_too_little_memory_holds_less_or_is_refused() -> Result<()> {
     export_sparks(&planned)?;
     let working = SparkWorkingSet { rtx_layers: planned.on_cards(), spark_layers: planned.on_sparks(), spark_ranks: 2, prefill_lanes: 1 };
     let launch = &planned.launch;
-    let error = experts::admit_sparks(&launch.view, &launch.catalog.cfg, &launch.bank, &working, planned.spark_model()?, &[110 << 30, 4 << 30])
+    let error = experts::admit_sparks(&launch.view, &launch.catalog.cfg, launch.bank.fitq().unwrap(), &working, planned.spark_model()?, &[110 << 30, 4 << 30])
         .err().context("admitted on 4 GiB")?;
     assert!(format!("{error:#}").contains("rank 1"), "{error:#}");
     Ok(())
@@ -191,7 +192,7 @@ fn a_spark_with_too_little_memory_holds_less_or_is_refused() -> Result<()> {
 fn sparks_without_a_layer_are_not_admitted() -> Result<()> {
     let fixture = on(2, 2, BPW2, &["--rtx-expert-layers", "all"])?;
     let planned = fixture.planned()?;
-    assert_eq!((planned.launch.bank.sparks, planned.on_sparks()), (0, Vec::new()), "two cards hold the 2 bpw package");
+    assert_eq!((planned.launch.bank.sparks(), planned.on_sparks()), (0, Vec::new()), "two cards hold the 2 bpw package");
     assert!(planned.admit_sparks(&fixture.args.peers)?.is_none());
     let with = on(1, 2, BPW4, &[])?.planned()?;
     let error = with.admit_sparks(&[]).err().context("admitted no Sparks")?.to_string();

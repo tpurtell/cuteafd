@@ -184,7 +184,7 @@ pub(super) fn plan_against_cards(counts: &[usize], decode_rows: &[usize]) -> Res
                 let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs,
                     sms: &[188, 188][..cards], sparks: 0, decode_rows, prefill_rows: ROWS, waves: 1, context: 1 << 17, sequences: 4,
                     kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, prefill, decode })?;
-                let bank = &launch.bank;
+                let bank = launch.bank.fitq().unwrap();
                 assert_eq!(([bank.programs.prefill == Policy::Int8, bank.programs.decode == Policy::Int8], bank.rows), (int8, ROWS), "{case}");
                 write_exported_buffers(bank)?;
                 let (planned, order, packages) = (launch.card_experts()?, launch.order(), bank.card_packages(cfg));
