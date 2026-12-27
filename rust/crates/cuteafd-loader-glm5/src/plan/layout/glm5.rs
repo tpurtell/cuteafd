@@ -502,6 +502,8 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     let slots = serving_draft_context_slots(sequences, concurrency, options.draft_context_slots.map(|n| n as usize));
     let host_enabled = crate::families::glm5::host_prefix_enabled(gpus, attention,
         options.host_cache_bytes != Some(0), options.mimo_prefix_entries);
+    // The coordinator records both target and drafter in the target snapshot's push group.
+    let storage = glm::local_physical::LocalStorage::for_snapshot(&checkpoint.snapshot)?;
     let mut draft_mark_bytes = 0;
     let draft = if options.glm5_drafter_disabled {
         anyhow::ensure!(!options.tp2_dflash, "TP2 DFlash requires an active DFlash2 drafter");
@@ -512,12 +514,12 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
             let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4_tp2(&layouts)?;
+            let facts = DraftFacts::ml4_tp2(&layouts, storage)?;
             (facts, layouts[0].clone())
         } else {
             let layout = glm::ml4_draft_layout(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4(&layout)?;
+            let facts = DraftFacts::ml4(&layout, storage)?;
             (facts, layout)
         };
         draft_mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
@@ -531,9 +533,9 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         if options.tp2_dflash {
             anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
-            DraftFacts::gqa_tp2(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache)?
+            DraftFacts::gqa_tp2(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
         } else {
-            DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache)?
+            DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
         }
     };
     // One mark: a window-ring drafter's windows and, on BMS pages, the open page's staging (#419).

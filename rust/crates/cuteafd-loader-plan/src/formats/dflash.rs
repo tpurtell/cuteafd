@@ -620,17 +620,23 @@ impl MlaDraftRuntimeLayout {
     /// [`STEP_BYTES`](cuteafd_loader_placement::shared::dense_read::STEP_BYTES) of each source, or whole heads of an
     /// absorbed `kv_b`. The library keeps a synchronous upload bank of this size.
     pub fn mount_step_bytes(&self) -> anyhow::Result<usize> {
+        Ok(self.mount_windows()?.0)
+    }
+
+    /// Largest packed upload and full-row cache. Only column shards need the latter.
+    fn mount_windows(&self) -> anyhow::Result<(usize, usize)> {
         use anyhow::{ensure, Context};
         use cuteafd_loader_placement::shared::dense_read::{ReadBatch, STEP_BYTES};
-        let mut step = 0;
+        let (mut step, mut cached) = (0, 0);
         for weight in &self.weight_destinations {
             let element = weight.packing.element_bytes();
             if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
             if weight.packing == MlaDraftPacking::Uk {
                 let heads = weight.shape[0];
                 let shape = &weight.sources.first().context("draft Uk source")?.1;
-                ensure!(heads > 0 && shape.len() == 2 && shape[0] % heads == 0, "draft absorption source geometry");
-                let head = (shape[0] / heads).checked_mul(shape[1]).and_then(|n| n.checked_mul(element))
+                let total = heads.checked_mul(weight.shard.map_or(1, |s| s.ranks)).context("draft head count overflow")?;
+                ensure!(total > 0 && shape.len() == 2 && shape[0] % total == 0, "draft absorption source geometry");
+                let head = (shape[0] / total).checked_mul(shape[1]).and_then(|n| n.checked_mul(element))
                     .context("draft absorption head overflow")?;
                 let per = STEP_BYTES / head;
                 ensure!(per > 0, "draft absorption head exceeds the mount's bank");
@@ -640,17 +646,43 @@ impl MlaDraftRuntimeLayout {
                     let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
                     let row = columns.iter().try_fold(element, |bytes, &n| bytes.checked_mul(n))
                         .context("draft read row overflow")?;
-                    step = step.max(ReadBatch::new(rows, row, row, STEP_BYTES)?.packed_bytes);
+                    let (rows, width) = match weight.shard {
+                        Some(MlaDraftShard { axis: MlaDraftShardAxis::Rows, ranks, .. }) => (rows / ranks, row),
+                        Some(MlaDraftShard { axis: MlaDraftShardAxis::Columns, ranks, .. }) => (rows, row / ranks),
+                        None => (rows, row),
+                    };
+                    let batch = ReadBatch::new(rows, row, width, STEP_BYTES)?;
+                    step = step.max(batch.packed_bytes);
+                    cached = cached.max(batch.cached_bytes);
                 }
             }
         }
-        Ok(step)
+        Ok((step, cached))
+    }
+
+    /// ML4 generates per-layer BF16 unit scales and the FP32 rotary table on either
+    /// route. Only a mount also uploads the checkpoint through the library bank.
+    pub fn ml4_upload_bytes(&self, pushed: bool) -> anyhow::Result<usize> {
+        use anyhow::Context;
+        let rotary = self.owners.iter().find(|owner| owner.id == "inverse_frequencies")
+            .context("ML4 draft rotary table missing")?.shape.iter().product::<usize>() * 4;
+        let scales = self.weight_destinations.iter().filter(|w| w.packing == MlaDraftPacking::UnitScale)
+            .map(|w| w.shape.iter().product::<usize>() * 2).max().unwrap_or(0);
+        let checkpoint = if pushed { 0 } else { self.mount_step_bytes()? };
+        Ok(rotary.max(scales).max(checkpoint).min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES))
+    }
+
+    /// The reader reuses pinned staging and a full-row cache across destinations.
+    pub fn mount_staging(&self) -> anyhow::Result<cuteafd_loader_placement::shared::dense_read::MountLoad> {
+        use cuteafd_loader_placement::shared::dense_read::{MountLoad, PINNED_FLOOR_BYTES};
+        let (step, cached) = self.mount_windows()?;
+        let pinned = if step == 0 { 0 } else { step.max(PINNED_FLOOR_BYTES) };
+        Ok(MountLoad { pinned_source: pinned as u64, full_row_cache: cached as u64, ..Default::default() })
     }
 
     /// The pinned staging one mount keeps while it reads every weight destination, one after the other.
     pub fn mount_bank_bytes(&self) -> anyhow::Result<usize> {
-        let step = self.mount_step_bytes()?;
-        Ok(if step == 0 { 0 } else { step.max(cuteafd_loader_placement::shared::dense_read::PINNED_FLOOR_BYTES) })
+        Ok(self.mount_staging()?.pinned_source as usize)
     }
 
     pub fn buffer_bytes(&self) -> Result<u64> {
@@ -1830,18 +1862,16 @@ impl MlaDflashConfig {
                 bytes: seq * self.drafts() * 4, alignment: 1, dtype: U32, shape: vec![seq, self.drafts()],
                 lifetime: MlaDraftLifetime::Runtime, shared_key: None, staging_for: None, on_use: false });
         }
-        let largest_upload = owners.iter().filter(|o| o.domain == MlaDraftDomain::Device
-            && (o.id.starts_with("weight.") || o.id == "inverse_frequencies"))
-            .map(|o| o.bytes).max().unwrap_or(0);
-        owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
+        let mut layout = MlaDraftRuntimeLayout { kind: self.kind, parts: MlaDraftParts::ml4(), tp2_rank, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
+            target_taps: self.taps.clone(), capacity, weights, cache, paged_cache, program,
+            fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
+            weight_arena_requests: Vec::new(), context_split: false };
+        let largest_upload = layout.ml4_upload_bytes(false).map_err(|_| unsupported("ML4 draft mounted load geometry"))?;
+        layout.owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
             resident_weights: cuteafd_loader_placement::placement::ResidentWeights::default(),
             bytes: largest_upload, alignment: 1, dtype: Bytes, shape: vec![largest_upload],
             lifetime: MlaDraftLifetime::Library, shared_key: Some("library/sync-h2d".into()),
             staging_for: None, on_use: false });
-        let layout = MlaDraftRuntimeLayout { kind: self.kind, parts: MlaDraftParts::ml4(), tp2_rank, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
-            target_taps: self.taps.clone(), capacity, weights, cache, paged_cache, program,
-            fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
-            weight_arena_requests: Vec::new(), context_split: false };
         layout.resident_bytes()?;
         Ok(layout)
     }
@@ -2502,7 +2532,7 @@ mod tests {
             let lazy: usize = ordered.iter().filter(|o| o.on_use).map(|o| o.bytes).sum();
             assert_eq!(mandatory, 32768 + (sequences*3*8).max(256) + 4*256 + 2*512 + 3*(slots*34*4).max(256));
             assert_eq!(lazy, 2048*5*6144*2 + sequences*3*6144*2);
-            assert_eq!(layout.host_owner("host.sync_h2d")?.bytes, 603_979_776);
+            assert_eq!(layout.host_owner("host.sync_h2d")?.bytes, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES);
             eprintln!("{label}: ordered={mandatory} lazy={lazy} landing={} shared_sync={} device_owners={} device_bytes={}",
                 layout.host_owner("host.landing")?.bytes, layout.host_owner("host.sync_h2d")?.bytes,
                 allocated.len(), allocated.values().sum::<usize>());

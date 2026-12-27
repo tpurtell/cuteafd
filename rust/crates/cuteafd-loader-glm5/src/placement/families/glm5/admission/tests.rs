@@ -216,7 +216,7 @@ fn packed_draft_is_charged_once_during_push_target_load() {
         let layout = GlmDflashPhysicalLayout::new(&draft, representation,
             GlmDraftCapacity::new(20, 16, draft.block).unwrap(), 188, 0,
             cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
-        let mut facts = DraftFacts::from_gqa(&layout).unwrap();
+        let mut facts = DraftFacts::from_gqa(&layout, LocalStorage::Push).unwrap();
         let old = facts.weights.iter().map(|owner| owner.weights.0).sum::<u64>();
         facts.pack_arena(gqa_arena_requests(&draft, representation, 0, 1).unwrap()).unwrap();
         let arena = facts.arena.as_ref().unwrap();
@@ -255,7 +255,7 @@ fn draft_facts_preserve_owner_ids_resources_and_serial_fp8_sources() {
     use cuteafd_loader_plan::{draft_representation::GlmDraftRepresentation::Bf16Only, draft_representation::GlmDraftRepresentation::Fp8Only};
     for representation in [Bf16Only, Fp8Only] {
         let layout = gqa_layout(representation);
-        let facts = DraftFacts::from_gqa(&layout).unwrap();
+        let facts = DraftFacts::from_gqa(&layout, LocalStorage::Mount).unwrap();
         assert_eq!(facts.owners, layout.allocations("glm.draft", Location::coordinator(0)));
         let ids = facts.owners.iter().map(|owner| owner.id.as_str()).collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), facts.owners.len());
@@ -298,7 +298,7 @@ fn draft_facts_preserve_owner_ids_resources_and_serial_fp8_sources() {
 fn draft_home_is_one_solve_choice_that_balances_and_charges_its_bridge() {
     use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::Fp8Only;
     let cfg = cfg();
-    let facts = DraftFacts::from_gqa(&gqa_layout(Fp8Only)).unwrap();
+    let facts = DraftFacts::from_gqa(&gqa_layout(Fp8Only), LocalStorage::Mount).unwrap();
     assert!(facts.bridge().is_empty() && facts.homes(2) == [0], "GPU1 needs the bridge inventory");
     let mut facts = facts;
     facts.bridge = DraftFacts::bridge_demands(256, 64, 2, 64).unwrap();
@@ -355,7 +355,14 @@ fn ml4_draft_facts_preserve_native_owners_and_share_the_library_upload_bank() {
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
     let layout = cfg.runtime_layout(Bf16Only, GlmDraftCapacity::new(20, 16, 3).unwrap(),
         1 << 20, 1 << 21, 188, 0, cuteafd_core::MlaKvLayout::Fp8).unwrap();
-    let facts = DraftFacts::ml4(&layout).unwrap();
+    let facts = DraftFacts::ml4(&layout, LocalStorage::Mount).unwrap();
+    assert_eq!(facts.sync_upload_bytes, 32 << 20);
+    let pushed = DraftFacts::ml4(&layout, LocalStorage::Push).unwrap();
+    assert_eq!(pushed.sync_upload_bytes, 32 << 20, "a million positions fill the shared bank even on push");
+    assert!(!pushed.owners.iter().any(|o| o.id.starts_with("glm.draft.load.mount")));
+    let short = cfg.runtime_layout(Bf16Only, layout.capacity(), 16384, 1 << 21, 188, 0, cuteafd_core::MlaKvLayout::Fp8).unwrap();
+    assert_eq!(DraftFacts::ml4(&short, LocalStorage::Push).unwrap().sync_upload_bytes, 16384 * 64 * 4);
+    assert_eq!(DraftFacts::ml4(&short, LocalStorage::Mount).unwrap().sync_upload_bytes, 32 << 20);
     let retained = layout.owners().iter().filter(|owner| !layout.is_immutable_buffer(&owner.id)
         && !owner.on_use && owner.shared_key.as_deref() != Some("library/sync-h2d")).collect::<Vec<_>>();
     assert_eq!(facts.owners.len(), retained.len() + 1);
@@ -400,10 +407,16 @@ fn ml4_tp2_draft_facts_split_arenas_charge_standalone_tails_and_omit_bridge() {
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2, markov_rank: 512 };
     let cap = GlmDraftCapacity::new(20, 16, 3).unwrap();
     let layouts = [
-        cfg.ml4_tp2_runtime_layout(0, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
-        cfg.ml4_tp2_runtime_layout(1, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(0, cap, 16384, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(1, cap, 16384, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
     ];
-    let facts = DraftFacts::ml4_tp2(&layouts).unwrap().with_window_marks(16 * 1024 * 1024);
+    let pushed = DraftFacts::ml4_tp2(&layouts, LocalStorage::Push).unwrap();
+    assert_eq!(pushed.sync_upload_bytes, 16384 * 64 * 4);
+    assert!(!pushed.owners.iter().any(|o| o.id.starts_with("glm.draft.load.mount")));
+    let mounted = DraftFacts::ml4_tp2(&layouts, LocalStorage::Mount).unwrap();
+    assert_eq!(mounted.sync_upload_bytes, 32 << 20);
+    assert!(mounted.owners.iter().any(|o| o.id == "glm.draft.load.mount.row_cache" && o.bytes == 64 << 20));
+    let facts = mounted.with_window_marks(16 * 1024 * 1024);
     assert!(facts.is_tp2());
     assert!(facts.homes(2).is_empty());
     assert!(facts.bridge().is_empty());
@@ -461,8 +474,20 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
     let cfg = GlmDsaConfig::from_hf(&target_config).unwrap();
     let capacity = GlmDraftCapacity::new(20, 16, draft_cfg.block).unwrap();
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
-        let facts = DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0,
-            cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
+        let kv = cuteafd_core::GqaPlaneKvLayout::Fp8;
+        let facts = DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Mount).unwrap();
+        for (mount, push) in [
+            (facts.clone(), DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Push).unwrap()),
+            (DraftFacts::gqa(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Mount).unwrap(),
+             DraftFacts::gqa(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Push).unwrap()),
+        ] {
+            assert_eq!(mount.sync_upload_bytes, 256 * 512 * 2, "one BF16 source, even for fused FP8 gate/up");
+            assert!(mount.prefetch.is_some());
+            assert_eq!(mount.loading.is_empty(), representation == GlmDraftRepresentation::Bf16Only);
+            assert_eq!(push.sync_upload_bytes, 0);
+            assert!(push.prefetch.is_none() && push.loading.is_empty());
+            assert_eq!(push.owners, mount.owners);
+        }
         assert!(facts.is_tp2());
         assert!(facts.homes(2).is_empty());
         assert!(facts.weights.is_empty());
@@ -570,16 +595,20 @@ fn native_load_keeps_exact_banks_and_serializes_ranks_without_host_cache_double_
 fn production_native_sync_bank_is_one_maximum_not_one_copy_per_rank_or_layer() {
     let cfg = cfg();
     let prefill = PrefillShape { rows: 128, waves: 3 };
-    let mut input = production_input(&cfg, 2, 4, prefill);
-    input.sync_upload_bytes = 4096;
-    input.target.native_load = Some(NativeLoad { gpus: 2, sync_upload_bytes: 8192,
-        coarse_overcharge_bytes: 0, groups: vec![] });
-    let prepared = input.prepare().unwrap();
-    let solved = prepared.admit(request()).unwrap().solved;
-    let banks = solved.facts.allocations.iter().filter(|owner| owner.id == "glm.load.sync_h2d")
-        .collect::<Vec<_>>();
-    assert_eq!(banks.len(), 1);
-    assert_eq!(banks[0].bytes, 8192.max(4096 * cfg.qk_rope_head_dim as u64 * 4));
+    for (target, draft, expected) in [(4096, 0, 8192.max(4096 * cfg.qk_rope_head_dim as u64 * 4)),
+        (4096, 4 << 20, 4 << 20), (16 << 20, 4 << 20, 16 << 20), (256 << 20, 4 << 20, 32 << 20)] {
+        let mut input = production_input(&cfg, 2, 4, prefill);
+        input.target.native_load = Some(NativeLoad { gpus: 2, sync_upload_bytes: 8192,
+            coarse_overcharge_bytes: 0, groups: vec![] });
+        input.sync_upload_bytes = target;
+        input.draft.sync_upload_bytes = draft;
+        let solved = input.prepare().unwrap().admit(request()).unwrap().solved;
+        let banks = solved.facts.allocations.iter().filter(|owner| owner.id == "glm.load.sync_h2d")
+            .collect::<Vec<_>>();
+        assert_eq!(banks.len(), 1);
+        assert_eq!(banks[0].bytes, expected);
+        assert_eq!(banks[0].lifetime, Lifetime { first: Phase::Load, last: Phase::PostTargetKv });
+    }
 }
 
 #[test]

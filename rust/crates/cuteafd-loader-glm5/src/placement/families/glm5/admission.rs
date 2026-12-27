@@ -1,5 +1,5 @@
 //! GLM physical component composition and the common plan/serve assembler.
-//! Loading provenance never changes an owner's charge or its activation.
+use super::local_physical::LocalStorage;
 use super::{PAGE_ROWS, weights::WeightInventory};
 use super::{buffers::{FLOOR, TargetBuffers}, exchanges::ExchangeBuffers, hooks::HookBuffers};
 use crate::families::glm5::GlmDsaConfig;
@@ -525,15 +525,15 @@ impl DraftFacts {
     pub fn gqa(snapshot: &std::path::Path,
         representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
         capacity: cuteafd_loader_plan::draft_representation::GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
+        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout, storage: LocalStorage)
         -> anyhow::Result<Self> {
         let layout = cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout::read(
             snapshot, representation, capacity, sm_count, fp8_mode, kv_cache)?;
-        let mut facts = Self::from_gqa(&layout)?;
+        let mut facts = Self::from_gqa(&layout, storage)?;
         facts.pack_arena(cuteafd_loader_plan::draft_physical::gqa_checkpoint_arena_requests(
             snapshot, representation, 0, 1)?)?;
-        facts.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?);
         let cfg = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(snapshot)?;
+        if storage == LocalStorage::Mount { facts.gqa_prefetch(snapshot, &cfg, representation, 1)?; }
         facts.bridge = Self::bridge_demands(cfg.hidden, cfg.vocab, cfg.taps.len(), capacity.block_rows)?;
         Ok(facts)
     }
@@ -543,7 +543,7 @@ impl DraftFacts {
     pub fn gqa_tp2(snapshot: &std::path::Path,
         representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation,
         capacity: cuteafd_loader_plan::draft_representation::GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
+        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout, storage: LocalStorage)
         -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         use cuteafd_core::memory_layout::Category;
@@ -564,11 +564,10 @@ impl DraftFacts {
                 immutable.insert(format!("{prefix}.{}", owner.id));
                 rank_weights = rank_weights.checked_add(owner.bytes)
                     .context("GLM TP2 draft logical weight overflow")?;
-                facts.sync_upload_bytes = facts.sync_upload_bytes.max(owner.bytes);
+                if storage == LocalStorage::Push { continue; }
                 if let Some(matrix) = owner.id.strip_suffix(".values") {
                     let bytes = owner.bytes.checked_mul(2)
                         .context("GLM TP2 draft BF16 source overflow")?.max(256);
-                    facts.sync_upload_bytes = facts.sync_upload_bytes.max(bytes);
                     source.members.push(Allocation::buffer(
                         format!("glm.draft.load.rank.{rank}.{matrix}.source"),
                         location, bytes,
@@ -587,11 +586,40 @@ impl DraftFacts {
             facts.tp2_arenas.push((arena, rank_weights));
             if !source.members.is_empty() { facts.loading.push(source); }
         }
-        facts.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?);
+        if storage == LocalStorage::Mount {
+            let cfg = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(snapshot)?;
+            facts.gqa_prefetch(snapshot, &cfg, representation, 2)?;
+        }
         Ok(facts)
     }
 
-    fn from_gqa(layout: &cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout)
+    // A prefetched load uploads one source rectangle at a time, including before FP8
+    // conversion. Rank zero covers all replicated/sharded shapes and the selector.
+    // Push records destinations and pack steps directly and never opens this bank.
+    fn gqa_prefetch(&mut self, snapshot: &std::path::Path, cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
+        representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation, ranks: usize) -> anyhow::Result<()> {
+        use cuteafd_loader_plan::draft_representation::{gqa_matrix_storage, GqaMatrixStorage};
+        self.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?);
+        let peak = std::cell::Cell::new(0);
+        cuteafd_loader_plan::draft_physical::gqa_weight_recipe_with_kind(cfg, 0, ranks,
+            |_, shape| {
+                peak.set(peak.get().max(shape.iter().product::<usize>() * 2));
+                Ok(())
+            },
+            |parts, cols, axis, kind| {
+                let split = if axis.is_some() { ranks } else { 1 };
+                let width = match gqa_matrix_storage(representation, kind) {
+                    GqaMatrixStorage::Nvfp4W4a16 => cols / 2,
+                    GqaMatrixStorage::Bf16 | GqaMatrixStorage::Fp8 => cols * 2,
+                };
+                for (_, rows) in parts { peak.set(peak.get().max(rows * width / split)); }
+                Ok(())
+            })?;
+        self.sync_upload_bytes = peak.get().min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES) as u64;
+        Ok(())
+    }
+
+    fn from_gqa(layout: &cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout, storage: LocalStorage)
         -> anyhow::Result<Self> {
         use anyhow::Context;
         use cuteafd_core::memory_layout::Category;
@@ -602,10 +630,9 @@ impl DraftFacts {
             let mut weight = ResidentWeight::from_allocation(owner, cuteafd_loader_placement::placement::ResidentWeights(owner.bytes));
             weight.id = format!("glm.draft.{}", owner.id);
             facts.weights.push(weight);
-            facts.sync_upload_bytes = facts.sync_upload_bytes.max(owner.bytes);
+            if storage == LocalStorage::Push { continue; }
             if let Some(matrix) = owner.id.strip_suffix(".values") {
                 let bytes = owner.bytes.checked_mul(2).context("GLM draft BF16 source overflow")?.max(256);
-                facts.sync_upload_bytes = facts.sync_upload_bytes.max(bytes);
                 source.members.push(Allocation::buffer(format!("glm.draft.load.{matrix}.source"),
                     Location::coordinator(0), bytes,
                     Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
@@ -618,18 +645,15 @@ impl DraftFacts {
 
     /// ML4 owns a different native representation, not the standard GQA layout.
     /// Lazy diagnostic inputs are absent from normal device-input serving.
-    pub fn ml4(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> anyhow::Result<Self> {
-        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype, formats::dflash::MlaDraftPacking};
-        use anyhow::{ensure, Context};
+    pub fn ml4(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout, storage: LocalStorage) -> anyhow::Result<Self> {
+        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype};
+        use anyhow::ensure;
         use cuteafd_core::memory_layout::Category;
         ensure!(layout.kind() == cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark,
             "GLM ML4 facts require the bundled mtp_dspark layout");
         let mut facts = Self::default();
         for owner in layout.owners().iter().filter(|owner| !owner.on_use) {
-            if owner.shared_key.as_deref() == Some("library/sync-h2d") {
-                facts.sync_upload_bytes = facts.sync_upload_bytes.max(owner.bytes as u64);
-                continue;
-            }
+            if owner.shared_key.as_deref() == Some("library/sync-h2d") { continue; }
             let mut allocation = Allocation::buffer(format!("glm.draft.{}", owner.id),
                 match owner.domain { MlaDraftDomain::Device => Location::coordinator(0),
                     MlaDraftDomain::HostPinned => Location::PINNED }, owner.bytes as u64,
@@ -644,34 +668,7 @@ impl DraftFacts {
             }
             facts.owners.push(allocation);
         }
-        // One DenseLoad::Mount is reused for all bundled weight destinations.
-        let mut pinned = 0;
-        for weight in layout.weight_destinations() {
-            if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
-            if weight.packing == MlaDraftPacking::Uk {
-                let heads = weight.shape[0];
-                let shape = &weight.sources.first().context("ML4 Uk source")?.1;
-                ensure!(heads > 0 && shape.len() == 2 && shape[0] % heads == 0, "ML4 absorption source geometry");
-                let head = (shape[0] / heads).checked_mul(shape[1]).and_then(|n| n.checked_mul(2))
-                    .context("ML4 absorption head overflow")?;
-                let per = cuteafd_loader_placement::shared::dense_read::STEP_BYTES / head;
-                ensure!(per > 0, "ML4 absorption head exceeds Mount bank");
-                pinned = pinned.max((per.min(heads) * head).max(cuteafd_loader_placement::shared::dense_read::PINNED_FLOOR_BYTES));
-            } else {
-                for (_, shape) in &weight.sources {
-                    let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
-                    let row = columns.iter().try_fold(2usize, |bytes, &n| bytes.checked_mul(n))
-                        .context("ML4 draft read row overflow")?;
-                    pinned = pinned.max(cuteafd_loader_placement::shared::dense_read::ReadBatch::new(rows, row, row,
-                        cuteafd_loader_placement::shared::dense_read::STEP_BYTES)?.pinned_bytes());
-                }
-            }
-        }
-        if pinned > 0 {
-            facts.owners.push(Allocation::buffer("glm.draft.load.mount", Location::PINNED, pinned as u64,
-                Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
-                "ML4 bundled draft Mount bank"));
-        }
+        facts.ml4_load(std::slice::from_ref(layout), storage)?;
         facts.bridge = Self::bridge_demands(layout.target_hidden(), layout.target_vocab(),
             layout.target_taps().len(), layout.capacity().block_rows)?;
         facts.pack_arena(layout.immutable_arena_requests())?;
@@ -681,13 +678,11 @@ impl DraftFacts {
     /// Fixed two-GPU tensor-parallel ML4 mtp_dspark owners: 32 attention heads
     /// and half FFN intermediate per rank, replicated context/KV/norms, RNN
     /// Markov head and masks on GPU0, reusing the target's peer exchange.
-    pub fn ml4_tp2(layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2]) -> anyhow::Result<Self> {
-        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype, formats::dflash::MlaDraftPacking, formats::dflash::MlaDraftShardAxis};
+    pub fn ml4_tp2(layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2], storage: LocalStorage) -> anyhow::Result<Self> {
+        use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype};
         use anyhow::{ensure, Context};
         use cuteafd_core::memory_layout::Category;
         let mut facts = Self::default();
-        let mut pinned = 0usize;
-        let mut row_cache = 0usize;
         for (rank, layout) in layouts.iter().enumerate() {
             ensure!(layout.kind() == cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2
                 && layout.tp2_rank() == Some(rank),
@@ -699,10 +694,7 @@ impl DraftFacts {
             let mut rank_weights = 0u64;
             let mut removed = 0u64;
             for owner in layout.owners().iter().filter(|owner| !owner.on_use) {
-                if owner.shared_key.as_deref() == Some("library/sync-h2d") {
-                    facts.sync_upload_bytes = facts.sync_upload_bytes.max(owner.bytes as u64);
-                    continue;
-                }
+                if owner.shared_key.as_deref() == Some("library/sync-h2d") { continue; }
                 if layout.is_immutable_buffer(&owner.id) {
                     rank_weights = rank_weights.checked_add(owner.resident_weights.0)
                         .context("ML4 TP2 draft logical weight overflow")?;
@@ -725,57 +717,39 @@ impl DraftFacts {
             ensure!(removed == arena.payload_bytes() as u64,
                 "ML4 TP2 draft rank {rank} immutable owners differ from shared arena requests: {removed}/{}",
                 arena.payload_bytes());
-            for weight in layout.weight_destinations() {
-                if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
-                if weight.packing == MlaDraftPacking::Uk {
-                    let heads = weight.shape[0];
-                    let ranks = weight.shard.map_or(1, |s| s.ranks);
-                    let shape = &weight.sources.first().context("ML4 TP2 Uk source")?.1;
-                    let total_heads = heads * ranks;
-                    ensure!(heads > 0 && shape.len() == 2 && shape[0] % total_heads == 0,
-                        "ML4 TP2 absorption source geometry");
-                    let head = (shape[0] / total_heads).checked_mul(shape[1]).and_then(|n| n.checked_mul(2))
-                        .context("ML4 TP2 absorption head overflow")?;
-                    let per = cuteafd_loader_placement::shared::dense_read::STEP_BYTES / head;
-                    ensure!(per > 0, "ML4 TP2 absorption head exceeds Mount bank");
-                    pinned = pinned.max((per.min(heads) * head).max(cuteafd_loader_placement::shared::dense_read::PINNED_FLOOR_BYTES));
-                } else {
-                    for (_, shape) in &weight.sources {
-                        let (mut rows, mut slice_row, full_row) = if shape.len() >= 2 {
-                            let row = shape[1..].iter().try_fold(2usize, |b, &n| b.checked_mul(n))
-                                .context("ML4 TP2 draft read row overflow")?;
-                            (shape[0], row, row)
-                        } else {
-                            let row = shape.iter().try_fold(2usize, |b, &n| b.checked_mul(n))
-                                .context("ML4 TP2 draft read row overflow")?;
-                            (1, row, row)
-                        };
-                        if let Some(shard) = weight.shard {
-                            match shard.axis {
-                                MlaDraftShardAxis::Rows => rows /= shard.ranks,
-                                MlaDraftShardAxis::Columns => slice_row /= shard.ranks,
-                            }
-                        }
-                        let batch = cuteafd_loader_placement::shared::dense_read::ReadBatch::new(rows, full_row, slice_row,
-                            cuteafd_loader_placement::shared::dense_read::STEP_BYTES)?;
-                        pinned = pinned.max(batch.pinned_bytes());
-                        row_cache = row_cache.max(batch.cached_bytes);
-                    }
-                }
-            }
             facts.tp2_arenas.push((arena, rank_weights));
         }
+        facts.ml4_load(layouts, storage)?;
+        Ok(facts)
+    }
+
+    fn ml4_load(&mut self, layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout],
+        storage: LocalStorage) -> anyhow::Result<()> {
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader_placement::shared::dense_read::MountLoad;
+        let mut mount = MountLoad::default();
+        for layout in layouts {
+            let upload = match storage {
+                LocalStorage::Push => layout.ml4_upload_bytes(true)?,
+                LocalStorage::Mount => {
+                    mount.merge(layout.mount_staging()?);
+                    layout.host_owner("host.sync_h2d")?.bytes
+                }
+            };
+            self.sync_upload_bytes = self.sync_upload_bytes.max(upload as u64);
+        }
+        let (pinned, row_cache) = (mount.pinned_source, mount.full_row_cache);
         if pinned > 0 {
-            facts.owners.push(Allocation::buffer("glm.draft.load.mount", Location::PINNED, pinned as u64,
+            self.owners.push(Allocation::buffer("glm.draft.load.mount", Location::PINNED, pinned,
                 Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
-                "ML4 TP2 bundled draft Mount bank"));
+                "ML4 bundled draft Mount bank"));
         }
         if row_cache > 0 {
-            facts.owners.push(Allocation::buffer("glm.draft.load.mount.row_cache", Location::HOST, row_cache as u64,
+            self.owners.push(Allocation::buffer("glm.draft.load.mount.row_cache", Location::HOST, row_cache,
                 Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, Category::Staging,
-                "ML4 TP2 bundled draft Mount full-row cache"));
+                "ML4 bundled draft Mount full-row cache"));
         }
-        Ok(facts)
+        Ok(())
     }
 
     fn pack_arena(&mut self, requests: Vec<(String, usize)>) -> anyhow::Result<()> {
@@ -1226,7 +1200,8 @@ impl<'a> ProductionInput<'a> {
                 .max(weights.core_loading.sync_upload_bytes)
                 .max(self.context.checked_mul(self.cfg.qk_rope_head_dim as u64)
                     .and_then(|bytes| bytes.checked_mul(4)).ok_or_else(|| invalid("rotary upload overflow"))?)
-                .max(filler.map_or(0, |batch| batch.packed_bytes as u64));
+                .max(filler.map_or(0, |batch| batch.packed_bytes as u64))
+                .min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64);
             let lifetime = Lifetime { first: Phase::Load, last: Phase::PostTargetKv };
             let owners = [
                 ("glm.load.sync_h2d", sync),
