@@ -1859,7 +1859,7 @@ mod prefill_plan_tests {
         Ok(())
     }
 
-    fn build_k4_glmf_fixture(m4096_scratch_bytes: u64) -> (tempfile::TempDir, std::path::PathBuf, serde_json::Value) {
+    pub(super) fn build_k4_glmf_fixture(m4096_scratch_bytes: u64) -> (tempfile::TempDir, std::path::PathBuf, serde_json::Value) {
         let mut cfg = testing::glm5_flash_config(45);
         cfg["text_config"]["layer_types"] = json!((0..45).map(|l|
             if l % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }).collect::<Vec<_>>());
@@ -2111,7 +2111,7 @@ mod prefill_plan_tests {
         args.index_cache = engine::IndexCache::Compact;
         args.kda_fp8 = fp8::KdaFp8::Off;
         let inputs = build_glmf_admission_inputs(
-            &args, &cfg, cfg.layers, false, spark_ranks == 0,
+            &args, &cfg, cfg.layers, false, false, spark_ranks == 0,
             placement::planner::Context::resolve(131_072, None), attention,
             engine::IndexCache::Compact, 16,
             vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
@@ -2723,6 +2723,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
     cfg: &'a GlmNextConfig,
     layers: usize,
     native: bool,
+    core_split_input: bool,
     local_tp2_exl3: bool,
     context: cuteafd_loader_placement::placement::planner::Context,
     attention: engine::GlmfAttention,
@@ -2768,7 +2769,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
         prefill_lanes: lanes as u64,
         prefill_rows: args.prefill_rows as u64,
         decode_rows: decode_program_rows as u64,
-        partial_bytes: if args.kda_fp32_partials { 4 } else { 2 },
+        partial_bytes: cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::peer_value_bytes(args.kda_fp32_partials, core_split_input),
         max_context: args.max_context as u64,
         sequences: sequences.min(decode_program_rows) as u64,
         speculation,
@@ -3370,7 +3371,7 @@ impl Opened {
                 && !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)
         };
         let mut inputs = build_glmf_admission_inputs(
-            args, &self.cfg, layers, self.native, local_tp2_exl3 && core_charge.is_none(),
+            args, &self.cfg, layers, self.native, core_charge.as_ref().is_some_and(|core| core.split_input()), local_tp2_exl3 && core_charge.is_none(),
             context, attention, index, marks,
             inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),

@@ -62,7 +62,7 @@ use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader_glm5_flash::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
-use cuteafd_loader_glm5_flash::{serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
+use cuteafd_loader_glm5_flash::{serving_capacity::glmf_graphs, serving_capacity::glmf_lane_bytes, serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::glmf_temporary_bytes, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
 use cuteafd_loader_placement::family_options::KdaStateStorage;
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
@@ -109,6 +109,16 @@ pub use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfAttentio
 pub(super) const HC: usize = 4;
 
 fn decode_peer_bytes(rows: usize, hidden: usize) -> usize { rows * HC * hidden * 2 }
+
+/// The exchange between the two cards of a head split, in the slots and sizes the planner charges
+/// ([`glmf_graphs::peer_exchange_bytes`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn peer_exchange<'a>(library: &'a NativeLibrary, ranks: [RankDevice; 2], waves: usize, rows: usize, hidden: usize,
+    value_bytes: u64, output_shard: bool, decode_rows: usize) -> Result<PeerExchange<'a>> {
+    PeerExchange::new_abortable(library, ranks, usize::try_from(glmf_graphs::peer_slots(waves as u64, output_shard))?,
+        usize::try_from(glmf_graphs::peer_slot_bytes(rows as u64, hidden as u64, value_bytes))?,
+        decode_peer_bytes(decode_rows, hidden))
+}
 
 pub const PAGE_ROWS: usize = 64;
 /// Rows of the decode-route programs (`_m64`).
@@ -2980,15 +2990,10 @@ impl<'a> GlmfEngine<'a> {
         validate_attention_shares(execution, self.weights.layers.iter().map(|layer| layer.attention_share), 0, 2)?;
         validate_attention_shares(execution, layers.iter().map(|layer| layer.attention_share), 1, 2)?;
         let rows = self.prefill_rows.max(self.decode_rows);
-        let exchange = PeerExchange::new_abortable(self.library, [RankDevice { device: self.device, stream: self.stream },
-            RankDevice { device, stream }], if self.kda_output_shard { 6 } else { 4 } * self.prefill_waves,
-            rows * self.cfg.hidden * (self.partial_bytes()
-                + if self.weights.layers.iter().chain(&layers).flat_map(|l| l.core.values())
-                    .any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
-                    || self.weights.layers.iter().chain(&layers).any(|layer|
-                        layer.attention_native.values().any(|w| w.layout.ranks > 1
-                            && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) { 2 } else { 0 }),
-            decode_peer_bytes(self.decode_rows, self.cfg.hidden))?;
+        let exchange = peer_exchange(self.library, [RankDevice { device: self.device, stream: self.stream },
+            RankDevice { device, stream }], self.prefill_waves, rows, self.cfg.hidden,
+            glmf_graphs::peer_value_bytes(self.kda_fp32_partials, core::split_input(self.weights.layers.iter().chain(&layers))),
+            self.kda_output_shard, self.decode_rows)?;
         exchange.trace_identity("glmf-target-main");
         // Compact state belongs only to whole MLA owners, or to both context halves.
         ensure!(self.index_cache == IndexCache::Keys || self.context_mode.is_some()
@@ -4354,8 +4359,10 @@ impl<'a> GlmfEngine<'a> {
             layer.attention == GlmNextAttention::Kda && layer.has("w_in_fp8")
     }
 
-    fn partial_bytes(&self) -> usize {
-        if self.kda_fp32_partials { 4 } else { 2 }
+    /// Where a slot of the exchange between the cards holds a split core's partials: behind the ordinary ones.
+    fn core_receive_offset(&self) -> Result<usize> {
+        Ok(usize::try_from(glmf_graphs::peer_slot_bytes(self.prefill_rows.max(self.decode_rows) as u64, self.cfg.hidden as u64,
+            glmf_graphs::peer_value_bytes(self.kda_fp32_partials, false)))?)
     }
 
     fn full_kda_norm(&self, w: &Workspace<'_>) -> *mut c_void {

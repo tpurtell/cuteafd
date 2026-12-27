@@ -62,10 +62,26 @@ pub fn bootstrap_bytes(gpus: usize, sparks: bool, rank: usize) -> u64 {
 
 pub use cuteafd_loader_placement::{serving_capacity::decode_graph_key::GraphGeometry, serving_capacity::decode_graph_key::MIN_PAGE_STRIDE, serving_capacity::decode_graph_key::decode_page_stride, serving_capacity::decode_graph_key::decode_strides};
 
-/// Every exchange slot owns its payload, completion word and native control storage.
-pub fn peer_exchange_bytes(lanes: u64, rows: u64, hidden: u64, partial_bytes: u64, output_shard: bool) -> u64 {
-    let slots = lanes * if output_shard { 6 } else { 4 };
-    slots * (rows.max(64) * hidden * partial_bytes).max(256) + ((slots + 1) * 16).max(256)
+/// Bytes per value of the BF16 rows a core split at its input receives behind the ordinary partials.
+pub const CORE_PARTIAL_BYTES: u64 = 2;
+
+/// Receive slots of the exchange between two cards: four per prefill lane, six with the KDA output shard.
+pub fn peer_slots(lanes: u64, output_shard: bool) -> u64 { lanes * if output_shard { 6 } else { 4 } }
+
+/// Bytes per value in one receive slot: the partial itself (BF16, or FP32 for KDA partials kept at FP32), and
+/// behind it [`CORE_PARTIAL_BYTES`] where a core matrix is split at its input.
+pub fn peer_value_bytes(kda_fp32_partials: bool, core_split_input: bool) -> u64 {
+    (if kda_fp32_partials { 4 } else { 2 }) + if core_split_input { CORE_PARTIAL_BYTES } else { 0 }
+}
+
+/// Bytes of `rows` rows at `value_bytes` ([`peer_value_bytes`]) in one receive slot.
+pub fn peer_slot_bytes(rows: u64, hidden: u64, value_bytes: u64) -> u64 { rows * hidden * value_bytes }
+
+/// What one card allocates for the exchange: every slot's payload and the completion words. The abort word is
+/// a request of its own.
+pub fn peer_exchange_bytes(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> u64 {
+    let slots = peer_slots(lanes, output_shard);
+    slots * peer_slot_bytes(rows, hidden, value_bytes).max(256) + ((slots + 1) * 16).max(256)
 }
 
 #[cfg(test)]

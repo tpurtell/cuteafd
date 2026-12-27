@@ -2429,3 +2429,65 @@ fn glmf_fitq2_exported_kit_decodes_the_published_mixes_in_int8() -> Result<()> {
     }
     Ok(())
 }
+
+/// The exchange between two cards takes what the plan charges, with a core split at its input (its partials cross
+/// behind the ordinary ones) and with a core that has no such split.
+#[test]
+fn glmf_two_cards_allocate_the_exchange_the_plan_charges() -> Result<()> {
+    use crate::shared::{memory::device::{Device, Stream}, peer_split::RankDevice};
+    use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, serving_capacity::glmf_graphs};
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+    use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
+    let kit = DecodeKit::new()?;
+    let (plain, manifest, steps) = super::super::prefill_plan_tests::build_k4_glmf_fixture(4096 * 64);
+    // The kit's build has the core's programs only and not every row count: add the steps' and the other counts.
+    crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package(&kit.package, cuteafd_core::ExpertGeometry::GLM5_FLASH, 2,
+        cuteafd_loader_io::formats::fitq2::slots::SlotClass::H, INPUT_MAJOR, [12, 0], "fp32", &cuteafd_core::EXL3_CAPACITIES, true, true)?;
+    let mut both = steps.clone();
+    for (key, value) in kit.dense.as_object().unwrap() {
+        match (both.get_mut(key), value) {
+            (Some(serde_json::Value::Array(known)), serde_json::Value::Array(more)) => known.extend(more.iter().cloned()),
+            (Some(serde_json::Value::Object(known)), serde_json::Value::Object(more)) => known.extend(more.clone()),
+            _ => both[key] = value.clone(),
+        }
+    }
+    std::fs::write(kit.manifest(), serde_json::to_vec(&both)?)?;
+    let plain = cuteafd_loader_plan::plan::PlanInput::open_with_families(plain.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.peer_wait_timeouts(&library)?;
+    for id in [0, 1] { fixture.configure_memory(&library, id, 8 << 30)?; }
+    let streams = [Stream::new(Device { library: &library, id: 0 })?, Stream::new(Device { library: &library, id: 1 })?];
+    let ranks = [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw });
+    for (input, manifest, split) in [(&kit.input, kit.manifest(), true), (&plain, manifest, false)] {
+        let cfg = GlmNextConfig::from_hf(&input.checkpoint().config)?;
+        let core = CoreInventory::for_decode(&cfg, input.checkpoint(), Policy::Exact)?;
+        let mut crosses = false;
+        for layer in 0..cfg.layers {
+            crosses |= core.layer_weights(&cfg, layer, 2, None)?.iter().flat_map(|w| w.values()).any(|w| w.side == TrellisSide::Input);
+        }
+        assert_eq!(crosses, split);
+        let report = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: true,
+                workspace_manifest: Some(manifest), fitq_prefill: "exact".parse().map_err(anyhow::Error::msg)?, ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(report.placement_supported, "{:?}", report.hints);
+        let (rows, waves) = (report.prefill_unit_rows.context("rows")? as usize, report.prefill_waves.context("waves")? as usize);
+        let exchange = super::super::engine::peer_exchange(&library, ranks, waves, rows, cfg.hidden,
+            glmf_graphs::peer_value_bytes(false, crosses), false, 64)?;
+        let memory = report.memory_layout.as_ref().context("no memory layout")?;
+        for rank in 0..2 {
+            let charged: u64 = memory.devices[rank].items.iter()
+                .filter(|item| ["peer exchange", "peer abort word"].contains(&item.group.as_str())).map(|item| item.bytes).sum();
+            let allocated: u64 = exchange.allocation_buffers().iter().filter(|(owner, name, _)| *owner == rank && name != "peer.progress")
+                .map(|(.., buffer)| buffer.bytes as u64).sum();
+            assert_eq!(charged, allocated, "card {rank}, core split at its input: {split}");
+        }
+    }
+    Ok(())
+}
