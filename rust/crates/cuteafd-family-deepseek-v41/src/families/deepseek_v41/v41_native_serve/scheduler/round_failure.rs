@@ -629,6 +629,18 @@ pub(super) mod tests {
         assert_eq!(source.matches("round_failure::retire_done(").count(), 1);
     }
 
+    #[test]
+    fn first_request_is_reconciled_after_serial_retirement_before_idle() {
+        let source = include_str!("../scheduler.rs");
+        let (_, serve) = source.split_once("pub(super) fn serve<").unwrap();
+        let (boundary, _) = serve.split_once("time_idle_wait(").unwrap();
+        let observe = boundary.find("device::observe_completed(").unwrap();
+        let retire = boundary.find("round_failure::retire_done(").unwrap();
+        let sample = boundary.find("requests.reconcile_completed()").unwrap();
+        assert!(observe < retire && retire < sample,
+            "a single request must be sampled on its own joined retirement boundary");
+    }
+
     /// The reset classification: only a failure that may have left a wave in
     /// flight resets; the client-gone text is the untyped string it replaced.
     #[test]
