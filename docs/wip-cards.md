@@ -372,9 +372,13 @@ and arms for cleanup. Source worktrees are retained for inspection.
   deterministic timed windows per concurrency level per pass and aggregates by
   statistical median across clean windows (or all windows flagged `contaminated`
   if all `K` remained dirty), reporting clean/dirty counts, retries, and any
-  matched-arm output-text differences in `summary.md`. Because `K` windows send
-  `K` distinct prompt sets with different decode speeds, asymmetric clean-window
-  filtering (when `K > 1`) leaves two arms' headlines on different prompt
+  matched-arm output-text differences in `summary.md`. The report lists these
+  differences even for throttled repeats (`output_differs_repeats`). If an
+  otherwise eligible repeat has different output on the compared windows,
+  it retains its per-arm readings but drops out of `Ratio` and `Paired %`
+  (`output_excluded_repeats`).
+  Because `K` windows send `K` distinct prompt sets with different decode speeds,
+  asymmetric clean-window filtering (when `K > 1`) leaves the arms on different prompt
   subsets. For `K > 1`, pairing (`matched_window_pair` / `matched_attempt_pair`)
   therefore restricts both arms to the intersection of windows that are clean in
   both arms with matching `prompt_sha256` (checking per-window `output_sha256`
@@ -384,8 +388,9 @@ and arms for cleanup. Source worktrees are retained for inspection.
   retry attempt indices
   (`attempt 0` with `0`, `k` with `k`, because a retry decodes into a warm
   mapped-table cache). When every window is clean, prompt-matched, and
-  attempt-matched, `Ratio` and `Paired %` keep the row headline values; when
-  clean subsets or retry attempts differ, both `Ratio` (`matched_ratio`) and
+  attempt-matched with no known output difference, `Ratio` and `Paired %`
+  keep the row headline values. When clean subsets or retry attempts differ,
+  both `Ratio` (`matched_ratio`) and
   `Paired %` use the exact same clean, prompt-matched, attempt-matched window
   subset (recorded under `paired_deltas[].clean_window_subsets` and
   `paired_deltas[].retry_attempt_windows`). A repeat with 0 common clean windows
