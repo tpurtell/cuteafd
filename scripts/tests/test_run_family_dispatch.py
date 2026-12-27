@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 import pytest
-from launcher_sandbox import copy_input, serialized_stub_log
+from launcher_sandbox import DOCKER_STARTED_CONTAINER, copy_input, serialized_stub_log
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
@@ -1414,8 +1414,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                 stream.write('case "$*" in *spark_tp_roles*|*"python3 -"*"tp"[1-8]*) echo "${STUB_SPARK_ROLES:-tp2}" ;; *"docker container inspect"*) exit 1 ;; esac\n')
         if tool == "docker":
             stub = (bin_dir / tool).read_text()
-            intercept = ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
-                         'inspect*State.Status*) echo running; exit 0 ;; '
+            intercept = DOCKER_STARTED_CONTAINER + ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
                          'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
                          'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
             if native_fixture is not None and not wip:
