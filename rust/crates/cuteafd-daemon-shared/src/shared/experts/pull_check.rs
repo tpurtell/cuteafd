@@ -14,7 +14,7 @@ pub const TABLE: usize = CATALOG + PIECE;
 pub const TABLE_WORDS: usize = 4;
 pub const CAPACITY: usize = (ARENA - TABLE) / 8;
 /// Bytes of experts a Spark checksums when it opens its ring.
-pub const COVERED: u64 = 1 << 30;
+pub const COVERED: u64 = 256 << 20;
 
 fn mix(value: u64) -> u64 {
     let mut x = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -49,14 +49,15 @@ fn piece_sum<'a>(rank: u8, layer: u32, expert: u32, strides: [usize; 4], piece: 
 
 #[derive(Debug, Clone, PartialEq)]
 struct LayerSums { id: u32, strides: [usize; 4], experts: Vec<Vec<u64>> }
-/// One Spark's sums: per layer the plane strides and, for the experts it covers, a sum per piece.
+/// One Spark's sums: its launch rank, and per layer the plane strides and, for the experts it
+/// covers, a sum per piece.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Table(Vec<LayerSums>);
+pub struct Table { rank: u8, layers: Vec<LayerSums> }
 impl Table {
     /// Covers experts in layer order until `covered` bytes or the arena's room are used.
     /// `read(layer, expert, plane)` gives the expert's part of that plane.
     pub fn build(rank: u8, layers: &[(u32, usize, [usize; 4])], covered: u64, mut read: impl FnMut(u32, u32, usize) -> Result<Vec<u8>>) -> Result<Self> {
-        let (mut table, mut bytes, mut words) = (Vec::new(), 0u64, 1);
+        let (mut table, mut bytes, mut words) = (Vec::new(), 0u64, 2);
         for &(id, experts, strides) in layers {
             let total = strides.iter().sum::<usize>() as u64;
             let count = pieces(total) as usize;
@@ -71,25 +72,29 @@ impl Table {
             }
             table.push(layer);
         }
-        Ok(Self(table))
+        Ok(Self { rank, layers: table })
     }
 
+    /// The rank the Spark's worker was launched with.
+    pub fn rank(&self) -> u8 { self.rank }
+
     pub fn covered(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.0.iter().flat_map(|layer| (0..layer.experts.len() as u32).map(move |expert| (layer.id, expert)))
+        self.layers.iter().flat_map(|layer| (0..layer.experts.len() as u32).map(move |expert| (layer.id, expert)))
     }
 
     pub fn words(&self) -> Vec<u64> {
-        let mut words = vec![self.0.len() as u64];
-        for layer in &self.0 {
+        let mut words = vec![u64::from(self.rank), self.layers.len() as u64];
+        for layer in &self.layers {
             words.extend([u64::from(layer.id), layer.experts.len() as u64]);
             words.extend(layer.strides.map(|stride| stride as u64));
         }
-        words.extend(self.0.iter().flat_map(|layer| layer.experts.iter().flatten()));
+        words.extend(self.layers.iter().flat_map(|layer| layer.experts.iter().flatten()));
         words
     }
 
     pub fn parse(words: &[u64]) -> Result<Self> {
-        let (&layers, mut rest) = words.split_first().context("empty checksum table")?;
+        let (&[rank, layers], mut rest) = words.split_first_chunk::<2>().context("empty checksum table")?;
+        ensure!(rank < 8, "checksum table of rank {rank}");
         let mut table = Vec::new();
         for _ in 0..layers {
             let [id, experts, s0, s1, s2, s3, tail @ ..] = rest else { bail!("checksum table ends in a layer header") };
@@ -105,13 +110,13 @@ impl Table {
             }
         }
         ensure!(rest.is_empty(), "checksum table has {} words too many", rest.len());
-        Ok(Self(table))
+        Ok(Self { rank: rank as u8, layers: table })
     }
 
     /// Checks what Spark `rank` delivered for (`layer`, `expert`): `share` must be the
     /// expert's parts of the four planes, back to back. Returns the pieces compared.
     pub fn verify(&self, rank: u8, layer: u32, expert: u32, share: &[u8]) -> Result<usize> {
-        let sums = self.0.iter().find(|candidate| candidate.id == layer).context("the table does not hold the layer")?;
+        let sums = self.layers.iter().find(|candidate| candidate.id == layer).context("the table does not hold the layer")?;
         let expected = sums.experts.get(expert as usize).context("the table does not cover the expert")?;
         ensure!(share.len() == sums.strides.iter().sum::<usize>(), "{} B delivered, the Spark's layout says {}", share.len(), sums.strides.iter().sum::<usize>());
         let starts = [0, sums.strides[0], sums.strides[0] + sums.strides[1], sums.strides[0] + sums.strides[1] + sums.strides[2]];
@@ -139,7 +144,7 @@ mod tests {
     fn a_delivered_share_is_bound_to_rank_layer_expert_plane_offset_and_length() {
         let sums = table(2);
         assert_eq!(Table::parse(&sums.words()).unwrap(), sums);
-        assert_eq!(sums.covered().count(), 6);
+        assert_eq!((sums.rank(), sums.covered().count()), (2, 6));
         assert_eq!(sums.verify(2, 3, 1, &share(3, 1)).unwrap(), 2, "two pieces of 512 KiB");
         // A selection that is consistent in itself but not what was asked for.
         assert!(sums.verify(2, 3, 1, &share(3, 2)).is_err(), "another expert's bytes");

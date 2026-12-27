@@ -437,7 +437,13 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Joins this engine to its port's read budget (`PortBudget::for_port`). Callers take a
     /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
     /// completion or a proven drain; a drain that proves nothing closes the port.
+    ///
+    /// # Panics
+    /// If the budget is for another RDMA device or port than this engine's.
     pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) {
+        if let (Some(mine), Some(its)) = (self.backend.rdma_port(), budget.port()) {
+            assert!(mine == its, "the port budget of {}:{} was attached to an engine on {}:{}", its.0, its.1, mine.0, mine.1);
+        }
         self.port_budget = Some(budget);
     }
 

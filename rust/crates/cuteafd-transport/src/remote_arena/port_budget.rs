@@ -147,7 +147,7 @@ impl Inner {
     }
 }
 
-pub struct PortBudget { inner: Mutex<Inner> }
+pub struct PortBudget { inner: Mutex<Inner>, port: Option<(String, u32)> }
 impl std::fmt::Debug for PortBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PortBudget").field("limits", &self.limits()).finish() }
 }
@@ -180,8 +180,9 @@ impl Drop for Waiting {
 }
 
 impl PortBudget {
-    pub fn new(base: Limits) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
+    pub fn new(base: Limits) -> Arc<Self> { Self::build(base, None) }
+    fn build(base: Limits, port: Option<(String, u32)>) -> Arc<Self> {
+        Arc::new(Self { port, inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
             written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, draining: Vec::new(), pressure: None }) })
     }
     /// The port's limits on an idle port, for all engines together: what the prefix engine
@@ -192,10 +193,12 @@ impl PortBudget {
         static PORTS: OnceLock<Mutex<Vec<(String, u32, Arc<PortBudget>)>>> = OnceLock::new();
         let mut ports = PORTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = ports.iter().find(|entry| entry.0 == device && entry.1 == port) { return Arc::clone(&found.2); }
-        let budget = Self::new(Limits::IDLE);
+        let budget = Self::build(Limits::IDLE, Some((device.into(), port)));
         ports.push((device.into(), port, Arc::clone(&budget)));
         budget
     }
+    /// The RDMA device and port this budget is for; `None` for one made with `new`.
+    pub fn port(&self) -> Option<(&str, u32)> { self.port.as_ref().map(|port| (port.0.as_str(), port.1)) }
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// The port monitor whose state narrows the limits for every engine.

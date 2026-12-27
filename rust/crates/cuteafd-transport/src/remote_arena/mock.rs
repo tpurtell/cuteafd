@@ -2186,6 +2186,21 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
+    fn a_port_budget_attaches_only_to_engines_on_its_port() {
+        let dev = format!("mock-ra-budget-{}", std::process::id());
+        let engine = |port: u32| {
+            let mut backend = MockRemoteArenaBackend::new(1, 4, 65_536, 65_536);
+            backend.set_rdma_port(dev.clone(), port);
+            RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_| {})).unwrap()
+        };
+        let budget = crate::remote_arena::port_budget::PortBudget::for_port(&dev, 1);
+        assert_eq!(budget.port(), Some((dev.as_str(), 1)));
+        engine(1).attach_port_budget(Arc::clone(&budget));
+        let other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine(2).attach_port_budget(Arc::clone(&budget))));
+        assert!(other.is_err(), "another port's engine took the budget");
+    }
+
+    #[test]
     fn remote_arena_engine_accounts_own_port_write_and_read_posted_vs_completed_bytes() {
         let dev = format!("mock-ra-own-{}", std::process::id());
         let mut backend = MockRemoteArenaBackend::new(2, 16, 65_536, 65_536);

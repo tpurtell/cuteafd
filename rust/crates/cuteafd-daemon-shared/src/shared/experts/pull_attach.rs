@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 pub const ENV: &str = "EXPERT_PULL";
 /// How long the Sparks get to open their rings and the first transfers to complete.
 const ATTACH: Duration = Duration::from_secs(10);
+/// The same when the Sparks first build their checksum tables (the hardware test).
+const ATTACH_WITH_TABLES: Duration = Duration::from_secs(90);
 
 static STAMPS: OnceLock<Stamps> = OnceLock::new();
 /// The wave workers' stamps; `None` while the expert pull is off.
@@ -149,7 +151,7 @@ fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar
 /// Starts a new epoch on every ring, waits until each Spark has taken it, and reads the
 /// catalogs and, with `tables`, the checksum tables.
 fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>, tables: bool) -> Result<(Vec<Catalog>, Vec<Table>)> {
-    let deadline = Instant::now() + ATTACH;
+    let deadline = Instant::now() + if tables { ATTACH_WITH_TABLES } else { ATTACH };
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64 | 1;
     for rank in 0..link.ranks() { transfer(link, rank, Op::Write { index: ring::EPOCH, words: [epoch, 0, 0], count: 1 }, deadline)?; }
     let (mut catalogs, mut sums) = (Vec::with_capacity(link.ranks()), Vec::new());
@@ -170,7 +172,9 @@ fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>, tables: bo
             ensure!(words > 0 && words <= check::CAPACITY, "Spark rank {rank}: a checksum table of {words} words (its worker needs {} set)", super::pull_diag::ENV);
             let table: Vec<u64> = read(link, rank, registrar, check::TABLE, words * 8, deadline)?.chunks_exact(8)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes"))).collect();
-            sums.push(Table::parse(&table).with_context(|| format!("Spark rank {rank}"))?);
+            let table = Table::parse(&table).with_context(|| format!("Spark rank {rank}"))?;
+            ensure!(table.rank() as usize == rank, "the Spark at position {rank} of the peer list was launched as rank {}", table.rank());
+            sums.push(table);
         }
     }
     Ok((catalogs, sums))
