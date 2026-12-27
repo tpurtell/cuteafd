@@ -160,9 +160,9 @@ pub struct MemoryPolicy {
     pub gpu_cap: Option<u64>,
     /// Total per-Spark ceiling (`SPARK_MEMORY_CAP`); `None` is the family's Spark default.
     pub spark_cap: Option<u64>,
-    /// Whole GPU reserve (`GPU_RESERVE`); zeroes every built-in GPU component.
+    /// `GPU_RESERVE` replaces the GPU policy reserve, including release padding.
     pub gpu_reserve: Option<u64>,
-    /// Whole Spark reserve (`SPARK_RESERVE`); zeroes every built-in Spark component.
+    /// `SPARK_RESERVE` replaces the Spark policy reserve. Physical driver costs remain charged.
     pub spark_reserve: Option<u64>,
     /// Per-GPU named reserve (`FAMILY_RESERVE`); `None` is the family constant.
     pub family_reserve: Option<u64>,

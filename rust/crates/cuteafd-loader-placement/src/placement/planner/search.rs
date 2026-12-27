@@ -1006,10 +1006,9 @@ impl Search<'_> {
     }
 }
 
-/// `GPU_RESERVE` / `SPARK_RESERVE` replace a device kind's whole reserve:
-/// anonymous runtime/reserved allocations and opaque allowances are dropped,
-/// and the budget keeps the override free instead. Physical driver costs,
-/// graph owners and named sampled occupancy survive: they are not reserves.
+/// `GPU_RESERVE` / `SPARK_RESERVE` replace policy reserves with explicit headroom.
+/// Keep fixed occupancy (planned context, pending code and BLAS), sampled
+/// occupancy, driver costs and graph owners charged in their original phases.
 pub fn apply_reserve_override(contract: &mut Contract, budgets: &mut [Budget]) {
     use cuteafd_core::memory_policy::{DeviceKind, MemoryPolicy};
     let policy = MemoryPolicy::current();

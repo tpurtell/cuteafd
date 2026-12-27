@@ -2763,14 +2763,18 @@ mod tests {
         assert_eq!(placement.layers.iter().map(|layer| layer.experts).collect::<Vec<_>>(),
             vec![ExpertHome::RtxTp2; 4]);
         drop(lazy);
-        let serving = build();
-        let placement = dual_placement(&serving).unwrap();
+        let mut serving = build();
+        serving.pending_code_bytes = [32 << 20, 34 << 20];
+        let placement = cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }
+            .scoped(|| dual_placement(&serving)).unwrap();
         let reserves: Vec<_> = (0..2)
             .map(|gpu| qwen_resolve_reserve(QwenGraphShapeKey::Dual0Spark, gpu).unwrap().bytes).collect();
         // Rank 0 (25 segments, largest capture 2 MiB -> 112+4 = 116 MiB) and
         // rank 1 (24 segments, largest capture 4 MiB -> 112+8 = 120 MiB) carry independent reserves.
         assert_ne!(reserves[0], reserves[1]);
         for gpu in 0..2 {
+            assert_eq!(placement.items[gpu].iter().filter(|item| item.group == "loaded code")
+                .map(|item| item.bytes).collect::<Vec<_>>(), [serving.pending_code_bytes[gpu]]);
             assert_eq!(placement.items[gpu].iter().filter(|item| item.group == format!("graph reserve: qwen4.graphs.{gpu}"))
                 .map(|item| item.bytes).collect::<Vec<_>>(), vec![reserves[gpu]]);
             // TP2: each device's breakdown carries one canonical graph row.
