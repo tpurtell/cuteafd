@@ -3623,8 +3623,12 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3 defaults to its separate, pinned dSpark checkpoint.
-if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
+# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. The server cannot run it yet (#1396), so nothing
+# selects it unless SPECULATOR=dspark asks for it.
+if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=off
+  echo "note: Ling-3.3 serves without a drafter: the server cannot run inclusionAI/Ling-3.3-flash-dspark yet (#1396)" >&2
+fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=dflash2

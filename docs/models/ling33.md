@@ -79,12 +79,8 @@ So this model needs little KV per token, but every request and every snapshot ha
 
 ## Start it
 
-There is no example config yet, because no package is published. The model runs from a build slot. This setting is
-needed, because the launcher's default asks for the drafter, which the server refuses until it has one:
-
-```bash
-SPECULATOR=off
-```
+There is no example config yet, because no package is published. The model runs from a build slot. The launcher asks
+for no drafter unless `SPECULATOR=dspark` is set, which the server refuses until it has one.
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
 
@@ -92,7 +88,7 @@ SPECULATOR=off
 
 | Setting | Here |
 | --- | --- |
-| `SPECULATOR` | `off`. The server has no drafter yet |
+| `SPECULATOR` | `off`, also for `auto`. The server has no drafter yet |
 | `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are refused |
