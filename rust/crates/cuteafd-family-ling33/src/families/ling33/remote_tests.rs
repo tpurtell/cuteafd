@@ -88,6 +88,9 @@ fn prompts_in_one_unit_are_one_call_of_several_requests() -> Result<()> {
 fn units_in_flight_have_as_many_calls_out_as_the_link_has_slots() -> Result<()> {
     for gpus in [1, 2] {
         on_cards(with_sparks(gpus, 2), |mut rig| {
+            let (fixture, library) = rig.fixture();
+            rig.backend.engine.drain()?;
+            fixture.forget_peer_operations(library)?;
             let wires = [rig.address(1, Buf::Wire)?, rig.address(2, Buf::Wire)?];
             assert_ne!(wires[0], wires[1]);
             let mut request = rig.request(0, 700)?;
@@ -115,6 +118,17 @@ fn units_in_flight_have_as_many_calls_out_as_the_link_has_slots() -> Result<()> 
             assert!(out.is_empty() && most == 2, "{gpus} GPUs: {most} calls out at once in {log:?}");
             assert_eq!(seen_planes.len(), 2, "{gpus} GPUs: both prefill slots must be used");
 
+            if gpus == 2 {
+                // Each remote join pushes GPU 1's own wave directly, including the short tail.
+                let pushes = fixture.peer_operations(library)?;
+                for (slot, wire) in wires.into_iter().enumerate() {
+                    let shared = rig.address_on(1, slot + 1, Buf::Shared)?;
+                    let bytes = pushes.iter().filter(|op| op.src == shared).map(|op| op.bytes).collect::<Vec<_>>();
+                    let expected = log.iter().filter(|call| call.request_plane == Some(wire)).map(|call| call.rows * rig.cfg().hidden * 2);
+                    assert_eq!(bytes, expected.collect::<Vec<_>>());
+                }
+            }
+
             // The self-test's run of one unit after the other has one call out at a time in the same launch (slot 0 only).
             let mut other = rig.request(1, 700)?;
             rig.backend.prefill_alone(&mut other, &text(600), &rig.pages)?;
@@ -128,7 +142,7 @@ fn units_in_flight_have_as_many_calls_out_as_the_link_has_slots() -> Result<()> 
 /// What the host refuses: a second call while one is out, a reply of other rows than the call's, and a reply to nothing.
 /// The second GPU sends nothing and takes its part of the shared expert as its sum, which the first adds the reply to.
 #[test]
-fn the_host_keeps_one_call_per_step_and_the_second_gpu_copies_its_part() -> Result<()> {
+fn the_host_keeps_one_call_per_step_and_the_second_gpu_leaves_half_untouched() -> Result<()> {
     on_cards(with_sparks(2, 1), |rig| {
         let engine = &rig.backend.engine;
         let call = |gpu: usize, layer: usize, rows: usize| -> Result<ExpertCall> {
@@ -172,9 +186,9 @@ fn the_host_keeps_one_call_per_step_and_the_second_gpu_copies_its_part() -> Resu
             let mut host = rig.backend.host();
             Call { engine, host: &mut *host, job: &mut job }.land(second, streams[1])?;
         }
-        let mut sum = vec![0u8; bytes];
-        rig.backend.read(1, view(second.out, 0, bytes)?, &mut sum)?;
-        assert!(sum == part, "the second GPU's sum is not its part of the shared expert");
+        let mut half = vec![0xff; bytes];
+        rig.backend.read(1, view(second.out, 0, bytes)?, &mut half)?;
+        assert!(half.iter().all(|&byte| byte == 0), "GPU 1 copied its shared expert before the join");
         assert!(exchanged(&rig).is_empty());
         Ok(())
     })
