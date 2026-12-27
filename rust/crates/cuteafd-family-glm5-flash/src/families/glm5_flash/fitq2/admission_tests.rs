@@ -1,6 +1,7 @@
 //! Native expert geometry, two routed layers and sparse checkpoint files.
 use super::*;
 use cuteafd_loader_glm5_flash::{
+    plan::testing::glm5_flash_vision_tensors,
     families::glm5_flash::GlmNextConfig, placement::families::glm5_flash::fixture::inputs,
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
@@ -8,6 +9,7 @@ use cuteafd_loader_placement::{
     placement::{inventory, planner::Location},
     plan::{checkpoint::CoreView, fitq_prefill::Policy},
 };
+use cuteafd_loader_plan::plan::{MediaMode, layout::LayoutOptions};
 use serde_json::json;
 use std::path::Path;
 
@@ -30,10 +32,10 @@ fn checkpoint_with_routed_codes(dir: &Path, routed: &[(i64, &[&str])]) -> Result
 }
 
 fn generate_target(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>) -> Result<()> {
-    generate_target_with_head(dir, routed, full, Some(("fq6", [8192, 4096])))
+    generate_target_with_head(dir, routed, full, Some(("fq6", [8192, 4096])), usize::MAX)
 }
 
-fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>, head: Option<(&str, [usize; 2])>)
+fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option<&GlmNextConfig>, head: Option<(&str, [usize; 2])>, tower: usize)
     -> Result<()> {
     let mut linears: Vec<_> = head.map(|(code, shape)| FixtureLinearSpec {
         record_name: "lm_head.weight".into(),
@@ -119,7 +121,7 @@ fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option
             });
         }
         tensors.extend(cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_tensors()
-            .into_iter().map(|(name, shape)| (format!("model.visual.{name}"), "BF16", shape, -1)));
+            .into_iter().take(tower).map(|(name, shape)| (format!("model.visual.{name}"), "BF16", shape, -1)));
         tensors.push(("model.language_model.norm.weight".into(), "BF16", vec![cfg.hidden], -1));
         for layer in 0..cfg.layers {
             runtime::raw_operands(cfg, layer, |_, name, shape, _| {
@@ -1929,7 +1931,7 @@ fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
         (None, Some("missing FITQ target head"))] {
         let dir = tempfile::tempdir_in(fixture.directory())?;
         let (mut args, cfg) = tp2_launch(dir.path(), native_lib.clone())?;
-        generate_target_with_head(dir.path(), &TP2_ROUTED, Some(&cfg), head)?;
+        generate_target_with_head(dir.path(), &TP2_ROUTED, Some(&cfg), head, usize::MAX)?;
         if refusal.is_none() { scale_head(dir.path())?; }
         (args.draft, args.tp2_dflash) = (Some(draft.path().to_owned()), true);
         let start = || -> Result<_> {
@@ -1993,14 +1995,17 @@ struct DecodeKit {
 }
 
 impl DecodeKit {
-    fn new() -> Result<Self> {
+    fn new() -> Result<Self> { Self::build(usize::MAX) }
+
+    /// The package with the first `tower` tensors of the vision tower.
+    fn build(tower: usize) -> Result<Self> {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package;
         use cuteafd_loader_glm5_flash::families::glm5_flash::{core::CoreInventory, core_admission::{fixture, STACK_GROUPS}};
         use cuteafd_loader_io::{Exl3Codebook, formats::{dense_trellis::TrellisSide, exl3_storage::FITQ_Q4K6, fitq2::slots::SlotClass::H}};
         let snapshot = tempfile::tempdir()?;
         checkpoint_with_routed_codes(snapshot.path(), &PUBLISHED_MIXES)?;
         let cfg = GlmNextConfig::from_hf(&CheckpointView::select(snapshot.path(), CoreView::Original)?.config()?)?;
-        generate_target(snapshot.path(), &PUBLISHED_MIXES, Some(&cfg))?;
+        generate_target_with_head(snapshot.path(), &PUBLISHED_MIXES, Some(&cfg), Some(("fq6", [8192, 4096])), tower)?;
         let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(snapshot.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
         // Whole and split matrices, as MLA layers have them on two cards.
         let core = CoreInventory::for_decode(&cfg, input.checkpoint(), Policy::Int8)?;
@@ -2038,6 +2043,19 @@ impl DecodeKit {
             cuteafd_core::ExpertGeometry::GLM5_FLASH, 2, [cuteafd_loader_io::formats::fitq2::slots::SlotClass::H, class], INPUT_MAJOR, false)
     }
 
+    /// Install the kit's dense programs beside the family's published step programs, which a plan needs.
+    fn publish(&self) -> Result<()> {
+        let mut manifest = self.dense.clone();
+        let published = cuteafd_core::paths::placement_inputs_manifest().context("no published programs")?;
+        let mut published: serde_json::Value = serde_json::from_slice(&std::fs::read(published)?)?;
+        manifest["capacities"] = published["capacities"].take();
+        let programs = manifest["programs"].as_array_mut().context("dense programs")?;
+        let own: std::collections::BTreeSet<_> = programs.iter().map(|p| p["name"].to_string()).collect();
+        programs.extend(published["programs"].as_array_mut().context("programs")?.drain(..)
+            .filter(|p| p["name"].as_str().is_some_and(|name| name.starts_with("glmf")) && !own.contains(&p["name"].to_string())));
+        Ok(std::fs::write(self.manifest(), serde_json::to_vec(&manifest)?)?)
+    }
+
     fn program(&self, capacity: u32) -> std::path::PathBuf { self.package.join(format!("m{capacity}-a8-decode")) }
 
     /// Install the dense programs, those for INT8 decode where `has` says so for a matrix's shape or a stack's name.
@@ -2053,6 +2071,19 @@ impl DecodeKit {
         Ok(std::fs::write(self.manifest(), serde_json::to_vec(&dense)?)?)
     }
 
+    /// The whole plan for two cards of `card` bytes with all experts on them.
+    fn plan(&self, card: u64, vision: MediaMode, layout: LayoutOptions) -> Result<cuteafd_loader_plan::plan::PlanReport> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, spec::DraftOwnership};
+        Ok(self.input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(layout.decode_rows), vision,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![card; 2], head_split: true,
+                decode_graphs: true, workspace_manifest: Some(self.manifest()), ..layout
+            }),
+            ..Default::default()
+        })?)
+    }
+
     /// What `asked` comes to, as the decode and why a part is not INT8, or the refusal. The plan and the server give the
     /// same, each from the installed programs, and settling the answer again changes nothing. A drafter's verify rows are
     /// within the decode rows, so it changes nothing either.
@@ -2063,24 +2094,16 @@ impl DecodeKit {
     }
 
     fn settle_with(&self, asked: &str, extra: &[&str], drafter: bool) -> Result<std::result::Result<(String, Option<String>), String>> {
-        use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
         let mut args = super::super::draft_cli_tests::parse(
             &[&["--split-device", "1", "--local-experts", "--exl3-decode", asked], extra].concat());
         args.native_lib = self.kit.path().join("libcuteafd_native.so");
         args.manifest = self.manifest();
         args.draft = drafter.then(|| self.draft.path().to_owned());
         args.tp2_dflash = drafter;
-        let rows = u32::try_from(args.resolved_decode_rows())?;
-        let report = self.input.plan(&PlanOptions {
-            placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(rows),
-            layout: Some(LayoutOptions {
-                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: !drafter,
-                glmf_drafter_snapshot: args.draft.clone(), tp2_dflash: drafter,
-                decode_graphs: true, workspace_manifest: Some(self.manifest()), decode_rows: rows,
-                decode_graph_buckets: args.decode_graph_buckets.into(),
-                fitq_decode: asked.parse().map_err(anyhow::Error::msg)?, ..Default::default()
-            }),
-            ..Default::default()
+        let report = self.plan(inventory::PRO_TOTAL_BYTES, MediaMode::Auto, LayoutOptions {
+            decode_rows: u32::try_from(args.resolved_decode_rows())?, decode_graph_buckets: args.decode_graph_buckets.into(),
+            glmf_drafter_disabled: !drafter, glmf_drafter_snapshot: args.draft.clone(), tp2_dflash: drafter,
+            fitq_decode: asked.parse().map_err(anyhow::Error::msg)?, ..Default::default()
         })?;
         let view = self.input.checkpoint().view.as_ref().unwrap();
         let warning = super::super::serve::fitq2_serving_warning(&args, view);
@@ -2265,6 +2288,61 @@ fn glmf_fitq2_plan_and_server_settle_decode_alike() -> Result<()> {
         kit.refuses(&["auto", "int8"], &[], &["m16-a8-decode", named])?;
         assert!(!kit.settle("auto", &[])?.unwrap_err().contains("16 bits"));
         kit.runs(&[("exact", "exact"), ("core:int8", CORE)], &[])?;
+    }
+    Ok(())
+}
+
+/// The whole plan puts the tower of a package on the card asked for and charges it there. `auto` goes without it rather
+/// than below the smallest pool. An explicit request that can't be met is refused by name.
+#[test]
+fn glmf_fitq2_plan_places_and_charges_the_tower() -> Result<()> {
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+    const TOWER: u64 = 1_128_026_176 + 791_907_584;
+    let whole = glm5_flash_vision_tensors().len();
+    for tower in [whole, whole - 1, 0] {
+        let kit = DecodeKit::build(tower)?;
+        kit.publish()?;
+        // The encoder's card, what it's charged on each card, and the pool; or the refusal.
+        let plan = |card: u64, vision| -> Result<std::result::Result<(Option<usize>, [u64; 2], u64), String>> {
+            let report = kit.plan(card, vision, LayoutOptions { decode_rows: 64, force_gpu_embedding: true, glmf_drafter_disabled: true,
+                fitq_prefill: "exact".parse().unwrap(), ..Default::default() })?;
+            assert_eq!(report.vision, vision);
+            if !report.fits || !report.placement_supported {
+                return Ok(Err(report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("\n")));
+            }
+            let layout = report.memory_layout.as_ref().context("no layout")?;
+            let charged = [0, 1].map(|card| layout.devices[card].items.iter()
+                .filter(|item| item.group.starts_with("vision ")).map(|item| item.bytes).sum());
+            let encoder = report.encoder.context("no encoder")?;
+            assert_eq!(encoder.admitted_bytes(), charged.iter().sum::<u64>());
+            Ok(Ok((match encoder.kind { EncoderKind::Rtx { gpu } => Some(gpu), EncoderKind::Off => None, kind => panic!("{kind:?}") },
+                charged, layout.pool_tokens)))
+        };
+        let (large, small) = (inventory::PRO_TOTAL_BYTES, 12 << 30);
+        for card in [large, small] {
+            let off = plan(card, MediaMode::Off)?.map_err(anyhow::Error::msg)?;
+            assert_eq!((off.0, off.1), (None, [0; 2]), "{tower} tensors");
+            let auto = plan(card, MediaMode::Auto)?;
+            match tower {
+                0 => assert_eq!(auto, Ok(off)),
+                n if n < whole => assert!(auto.unwrap_err().contains("resident tower needs")),
+                _ if card == small => assert_eq!(auto, Ok(off)),
+                _ => assert_eq!(auto.map(|(on, charged, _)| (on, charged)), Ok((Some(0), [TOWER, 0]))),
+            }
+            for (gpu, charged) in [(0, [TOWER, 0]), (1, [0, TOWER])] {
+                let asked = plan(card, MediaMode::Rtx(Some(gpu)))?;
+                match tower {
+                    0 => assert!(asked.unwrap_err().contains("no model.visual tensors")),
+                    n if n < whole => assert!(asked.unwrap_err().contains("resident tower needs")),
+                    _ if card == small => assert!(asked.unwrap_err().contains("cannot fit")),
+                    _ => {
+                        let asked = asked.map_err(anyhow::Error::msg)?;
+                        assert_eq!((asked.0, asked.1), (Some(gpu), charged));
+                        assert!(asked.2 <= off.2);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
