@@ -119,15 +119,15 @@ pub fn spark_workspace(routed: Fitq2RoutedPrograms, world: usize, executions: &c
 /// The Spark counts the experts run on.
 pub const SPARK_WORLDS: [usize; 4] = [1, 2, 4, 8];
 
-/// The Spark and card programs of a package's experts.
-pub fn expert_contract(view: &CheckpointView) -> Result<cuteafd_loader_plan::plan::family::ExpertContract> {
+/// The Spark and card programs of a package's experts, for a launch on `cards`.
+pub fn expert_contract(view: &CheckpointView, cards: usize) -> Result<cuteafd_loader_plan::plan::family::ExpertContract> {
     let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("glmf", routed.bits());
     Ok(cuteafd_loader_plan::plan::family::ExpertContract {
         package: name.replacen("exl3-glmf-", "glmf:exl3-", 1),
         block: 128,
         spark_worlds: SPARK_WORLDS.to_vec(),
-        local: Ok("GLM Flash FITQ 2.0 experts split over two cards".into()),
+        local: Ok(if cards == 1 { "GLM Flash FITQ 2.0 experts whole on one card" } else { "GLM Flash FITQ 2.0 experts split over two cards" }.into()),
     })
 }
 

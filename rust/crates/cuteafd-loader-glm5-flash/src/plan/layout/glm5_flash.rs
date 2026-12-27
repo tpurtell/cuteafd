@@ -30,7 +30,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
     let physical_sparks = report.placement.spark_ranks();
     if let Some(view) = input.checkpoint().view.as_ref().filter(|view| view.fitq2().is_some()) {
-        match fitq2::expert_contract(view) {
+        match fitq2::expert_contract(view, options.rtx_bytes.len()) {
             Ok(contract) => report.experts = Some(contract),
             Err(error) => {
                 report.refuse_placement(format!("{error:#}"), "Use a package whose experts GLM Flash runs.");
