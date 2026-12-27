@@ -179,9 +179,26 @@ extern "C" int32_t cuteafd_v41_fp8_initialize_scratch(void* kernel, void* scratc
       !span(alpha,4,c,d) || (a<d && c<b)) return cudaErrorInvalidValue;
   return cuteafd_v41_fp8_initialize_storage(scratch, v->info.scratch_bytes, alpha, stream);
 }
+#ifdef CUTEAFD_TEST_V41_GROUPED_GOLDEN
+#include "cuteafd_v41_sparse_attention.h"
+int32_t test_v41_grouped_output(const uint16_t*,const float*,const uint64_t*,const int32_t*,
+    const cuteafd_v41_sparse_kv_t&,const uint64_t*,int,const float*,uint8_t*,uint8_t*,uint8_t*,cudaStream_t);
+struct SparsePrefill {
+  const float* sink;
+  const uint64_t* metadata;
+  const int32_t* selected;
+  const cuteafd_v41_sparse_kv_t* view;
+  const uint64_t* begins;
+};
+static int32_t launch_grouped(const SparsePrefill* sparse, void* kernel, const uint16_t* source, const float* frequencies, const uint8_t* weight,
+    const uint8_t* packed_scales, void* scratch, uint64_t bytes, const float* alpha,
+    uint16_t* output, int32_t rows, void* stream)
+#else
 extern "C" int32_t cuteafd_v41_fp8_launch_rope(void* kernel, const uint16_t* source, const float* frequencies, const uint8_t* weight,
     const uint8_t* packed_scales, void* scratch, uint64_t bytes, const float* alpha,
-    uint16_t* output, int32_t rows, void* stream) {
+    uint16_t* output, int32_t rows, void* stream)
+#endif
+ {
   auto* v = handle(kernel); int status = device_matches(v); if (status) return status;
   if (rows <= 0 || uint32_t(rows) > v->info.capacity_rows || bytes < v->info.scratch_bytes) return cudaErrorInvalidValue;
   if (frequencies && v->groups != 8) return cudaErrorInvalidValue;
@@ -200,6 +217,17 @@ extern "C" int32_t cuteafd_v41_fp8_launch_rope(void* kernel, const uint16_t* sou
   // Both row/group quantizers stride by the live grid; retain exported buffers.
   int grid = std::min<int>(v->grids[rows-1], 4 * v->device_sms);
   void* quant_args[] = {&x,&a,&sr,&sm,&rows,&grid,&stream,&status};
+#ifdef CUTEAFD_TEST_V41_GROUPED_GOLDEN
+  // The host descriptor is consumed synchronously. Only device addresses are
+  // captured, with the same lifetime as the preceding validated BF16 launch.
+  if (sparse) {
+    if (!frequencies || !sparse->view || !sparse->sink || !sparse->metadata || !sparse->selected ||
+        v->info.input_dim != 32768 || v->info.output_dim != 8192) return cudaErrorInvalidValue;
+    status = test_v41_grouped_output(source, sparse->sink, sparse->metadata, sparse->selected,
+        *sparse->view, sparse->begins, rows, frequencies, static_cast<uint8_t*>(a),
+        static_cast<uint8_t*>(sr), static_cast<uint8_t*>(sm), static_cast<cudaStream_t>(stream));
+  } else
+#endif
   if (v->groups == 1) v->quant.launch(quant_args,8);
   else {
     int unused_length=frequencies?rows*64:1;
@@ -220,6 +248,20 @@ extern "C" int32_t cuteafd_v41_fp8_launch_rope(void* kernel, const uint16_t* sou
   return cuteafd_v41_fp8_reduce_splits(static_cast<const float*>(c), output,
       rows, v->info.output_dim, v->split_slices, stream);
 }
+
+#ifdef CUTEAFD_TEST_V41_GROUPED_GOLDEN
+extern "C" int32_t cuteafd_v41_fp8_launch_rope(void* kernel, const uint16_t* source, const float* frequencies, const uint8_t* weight,
+    const uint8_t* packed_scales, void* scratch, uint64_t bytes, const float* alpha,
+    uint16_t* output, int32_t rows, void* stream) {
+  return launch_grouped(nullptr,kernel,source,frequencies,weight,packed_scales,scratch,bytes,alpha,output,rows,stream);
+}
+extern "C" int32_t cuteafd_v41_grouped_golden(const SparsePrefill* sparse, void* kernel,
+    const uint16_t* query, const float* frequencies, const uint8_t* weight, const uint8_t* packed_scales,
+    void* scratch, uint64_t bytes, const float* alpha, uint16_t* output, int32_t rows, void* stream) {
+  if (!sparse) return cudaErrorInvalidValue;
+  return launch_grouped(sparse,kernel,query,frequencies,weight,packed_scales,scratch,bytes,alpha,output,rows,stream);
+}
+#endif
 
 extern "C" int32_t cuteafd_v41_fp8_launch(void* kernel, const uint16_t* source, const uint8_t* weight,
     const uint8_t* packed_scales, void* scratch, uint64_t bytes, const float* alpha,

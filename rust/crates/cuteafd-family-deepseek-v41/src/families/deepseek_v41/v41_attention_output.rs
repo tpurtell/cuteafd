@@ -569,7 +569,35 @@ impl AttentionOutputWave<'_, '_> {
     unsafe fn enqueue(&mut self, rows: u32) -> Result<()> {
         unsafe { self.enqueue_on(rows, self.storage.stream.raw) }
     }
-    unsafe fn enqueue_grouped_on(&mut self, rows: u32, stream: *mut std::ffi::c_void) -> Result<()> {
+    pub(super) fn supports_grouped_golden(&self) -> bool {
+        matches!((&self.storage.backend, &self.weights.backend),
+            (OutputStorageBackend::Fp8 { .. }, OutputWeightsBackend::Fp8 { .. }))
+    }
+
+    /// # Safety
+    /// The lane retains all sparse inputs, weights and scratch on the producer
+    /// stream through completion and any subsequent graph replays.
+    pub(super) unsafe fn enqueue_grouped_golden(&mut self,
+        attention: &super::v41_sparse_attention::QueuedSparseAttention,
+        prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, split: bool, stream: *mut std::ffi::c_void,
+    ) -> Result<Option<CuteafdDeviceBuffer>> {
+        if !self.supports_grouped_golden() { return Ok(None); }
+        ensure!(self.weights.has_wo_b() != split && attention.layer == self.weights.layer
+            && attention.rows <= self.capacity as usize && attention.values.device_id == self.b(0).device_id,
+            "grouped golden projection origin differs");
+        let rows = attention.rows as u32;
+        unsafe {
+            // Preserve the observable BF16 input plane for both full and split
+            // projections, even though the fused producer reads the query.
+            self.storage.stream.library.copy_d2d_async(self.b(0), attention.values, attention.values.bytes, stream)?;
+            self.enqueue_grouped_on(rows, stream, Some(prefill))?;
+            if !split { self.enqueue_output_b(rows, stream)?; }
+        }
+        let plane = if split { 1 } else { 2 };
+        Ok(Some(CuteafdDeviceBuffer { bytes: attention.rows * ROW_BYTES[plane], ..self.b(plane) }))
+    }
+    unsafe fn enqueue_grouped_on(&mut self, rows: u32, stream: *mut std::ffi::c_void,
+        prefill: Option<&cuteafd_ffi::V41GroupedPrefill<'_>>) -> Result<()> {
         unsafe {
             self.norm.backbone_frequencies(
                 self.b(3),
@@ -583,6 +611,10 @@ impl AttentionOutputWave<'_, '_> {
                     OutputStorageBackend::Fp8 { grouped, grouped_scratch, alpha, .. },
                     OutputWeightsBackend::Fp8 { tensors, grouped_scales, .. },
                 ) => {
+                    if let Some(prefill) = prefill {
+                        return prefill.project(grouped, self.b(4), tensors.get(&self.weights.names[0])?,
+                            grouped_scales.buffer, grouped_scratch.buffer, alpha.buffer, self.b(1), rows, stream);
+                    }
                     grouped.launch_rope(
                         self.b(0),
                         self.b(4),
@@ -610,7 +642,12 @@ impl AttentionOutputWave<'_, '_> {
     unsafe fn enqueue_on(&mut self,rows:u32,stream:*mut std::ffi::c_void)->Result<()> {
         ensure!(self.weights.has_wo_b(), "split output-B requires TP2 execution");
         unsafe {
-            self.enqueue_grouped_on(rows,stream)?;
+            self.enqueue_grouped_on(rows,stream,None)?;
+            self.enqueue_output_b(rows, stream)
+        }
+    }
+    unsafe fn enqueue_output_b(&mut self, rows: u32, stream: *mut std::ffi::c_void) -> Result<()> {
+        unsafe {
             match (&self.storage.backend, &self.weights.backend) {
                 (
                     OutputStorageBackend::Fp8 { kernel, scratch, alpha, .. },
@@ -888,7 +925,7 @@ impl AttentionOutputWave<'_, '_> {
             "split output prefix differs");
         unsafe {
             self.storage.stream.library.copy_d2d_async(self.b(0),attention.values,attention.values.bytes,stream)?;
-            self.enqueue_grouped_on(attention.rows as u32,stream)?;
+            self.enqueue_grouped_on(attention.rows as u32,stream,None)?;
         }
         Ok(CuteafdDeviceBuffer {bytes:attention.rows*ROW_BYTES[1],..self.b(1)})
     }
