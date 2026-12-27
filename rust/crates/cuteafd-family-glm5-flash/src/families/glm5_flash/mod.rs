@@ -1792,7 +1792,7 @@ mod prefill_plan_tests {
     #[test]
     fn fitq2_warning_matches_plan_after_launch_resolves_auto() -> Result<()> {
         use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-            generate_dense_checkpoint, local_serving_warning, set_activation_block,
+            generate_dense_checkpoint, serving_warning, set_activation_block,
         };
         use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_decode, fitq_prefill};
         let dir = tempfile::tempdir()?;
@@ -1807,31 +1807,32 @@ mod prefill_plan_tests {
             set_activation_block(dir.path(), Some(block))?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let manifest = view.fitq2().unwrap();
-            let planned = local_serving_warning(manifest, 64, prefill, fitq_decode::Decode::EXACT);
+            let planned = serving_warning(manifest, 0, 64, prefill, fitq_decode::Decode::EXACT);
             assert!(planned.format().starts_with("[UNQUALIFIED_WORK] area=fitq2_serving family=glm5_flash "));
             assert_eq!(planned.cell, format!("2xRTX+0xSpark/weights={}/rows=64/prefill={prefill}/decode=exact",
                 manifest.weights_sha256));
             for &decode in asked {
                 args.fitq_decode = decode;
-                assert_eq!(super::serve::fitq2_serving_warning(&args, &view)?, planned);
+                assert_eq!(super::serve::fitq2_serving_warning(&args, &view, 0)?, planned);
             }
         }
         Ok(())
     }
 
     #[test]
-    fn fitq2_public_startup_requires_a_local_tp2_target() -> Result<()> {
+    fn fitq2_public_startup_requires_two_cards_and_all_experts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint(dir.path())?;
         let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
             "--native-lib", "/native", "--split-device", "1"])?.engine;
         let refusal = |args: &EngineArgs| super::serve::open_serving(args, false).err().unwrap().to_string();
-        assert!(refusal(&args).contains("full local TP2 target"));
+        assert!(refusal(&args).contains("requires all its experts"));
         args.local_experts = true;
-        assert!(super::serve::open_serving(&args, true).err().unwrap().to_string().contains("full local TP2 target"));
-        args.peers = Some("127.0.0.1:1".into());
-        assert!(refusal(&args).contains("full local TP2 target"));
-        args.peers = None;
+        let sparks = EngineArgs { local_experts: false, peers: Some("127.0.0.1:1".into()), ..args.clone() };
+        for args in [&args, &sparks] {
+            assert!(super::serve::open_serving(args, true).err().unwrap().to_string().contains("vision tower on a card"));
+            assert!(!refusal(args).contains("requires all its experts"));
+        }
         // The same with a drafter, on both cards or on the first.
         let draft = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), 8192);
@@ -3000,7 +3001,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     let mut resolved = args.clone();
     let fitq2 = view.fitq2().is_some();
     if fitq2 {
-        ensure!(allow_fitq2, "GLM Flash FITQ requires a full local TP2 target without Spark workers");
+        ensure!(allow_fitq2, "GLM Flash FITQ requires all its experts, on the cards or on Sparks, and the vision tower on a card");
         ensure!(args.split_device.is_some() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");

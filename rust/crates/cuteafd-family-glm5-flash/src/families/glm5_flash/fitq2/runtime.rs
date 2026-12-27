@@ -8,7 +8,7 @@ use crate::shared::{
 use cuteafd_loader_glm5_flash::{
     families::glm5_flash::{GlmNextAttention, GlmNextConfig, core::CoreInventory},
     placement::families::glm5_flash::embedding_home,
-    plan::families::glm5_flash::fitq2::EMBEDDING,
+    plan::families::glm5_flash::fitq2::{EMBEDDING, InstalledExperts, Routing, needs_rtx},
 };
 use cuteafd_loader_placement::{placement::{LayerMode, Placement}, plan::fitq_decode};
 use std::collections::HashMap;
@@ -73,65 +73,30 @@ fn resolve_prefill_activations(
     Ok(())
 }
 
-struct Routing {
-    block: cuteafd_loader_io::formats::fitq2::A8Block,
-    programs: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms,
-    rtx_a8: Option<bool>,
-    spark_a8: Option<bool>,
-}
-
-impl Routing {
-    // The GLM split planner uses one routed staging format for both homes.
-    // Auto uses INT8 for slots only when every participating home ships it.
-    fn policy(&self, request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<Policy> {
-        use cuteafd_loader_io::Exl3Codebook;
-        let codebook = Some(Exl3Codebook::FitqF32);
-        let rtx = self.rtx_a8.map(|a8| request.routed_for(codebook, a8)).transpose()?;
-        let Some(a8) = self.spark_a8 else {
-            return rtx.context("missing FITQ routed program bank");
-        };
-        let spark = if self.programs.abi().is_paired() {
-            request.routed_for_spark_tiers(codebook, self.programs.bits(), true, a8)?
+fn reported_prefill(routing: &Routing, args: &super::super::EngineArgs, rtx: bool, sparks: bool) -> Result<(String, String)> {
+    cuteafd_loader_placement::plan::fitq_prefill::reported(args.fitq_prefill, |request| {
+        // reported() also evaluates an independent Auto default on explicit launches.
+        let request = if routing.block.require_a8().is_ok() {
+            request
         } else {
-            request.routed_for_spark_slots(true, a8)?
+            cuteafd_loader_placement::plan::fitq_prefill::Request::Exact
         };
-        Ok(if rtx == Some(Policy::Exact) {
-            Policy::Exact
-        } else {
-            spark
-        })
-    }
-
-    fn selection(&self, args: &super::super::EngineArgs) -> Result<RoutedPrograms> {
-        let request = args.fitq_prefill;
-        Ok(self.programs.rtx(self.policy(request)?, args.fitq_decode.opt_in().routed))
-    }
-
-    fn reported_prefill(&self, args: &super::super::EngineArgs, rtx: bool, sparks: bool) -> Result<(String, String)> {
-        cuteafd_loader_placement::plan::fitq_prefill::reported(args.fitq_prefill, |request| {
-            // reported() also evaluates an independent Auto default on explicit launches.
-            let request = if self.block.require_a8().is_ok() {
-                request
-            } else {
-                cuteafd_loader_placement::plan::fitq_prefill::Request::Exact
-            };
-            let request = request.for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
-            let routed = self.policy(request)?;
-            let mut parts = vec![("core", request.fitq_core())];
-            if rtx {
-                parts.push(("rtx", routed));
-            }
-            if sparks {
-                parts.push(("sparks", routed));
-            }
-            Ok(parts)
-        })
-    }
+        let request = request.for_decode_rows(u32::try_from(args.program_decode_rows())?)?;
+        let routed = routing.policy(request)?;
+        let mut parts = vec![("core", request.fitq_core())];
+        if rtx {
+            parts.push(("rtx", routed));
+        }
+        if sparks {
+            parts.push(("sparks", routed));
+        }
+        Ok(parts)
+    })
 }
 
 impl Pending<'_> {
     pub fn reported_prefill(&self, args: &super::super::EngineArgs, rtx: bool) -> Result<(String, String)> {
-        self.routing.reported_prefill(args, rtx, self.workers.is_some())
+        reported_prefill(&self.routing, args, rtx, self.workers.is_some())
     }
 }
 
@@ -155,11 +120,6 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     sms: usize,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Pending<'a>)> {
-    use crate::shared::experts::exl3::aot_layout_directory_for;
-    use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
-
-    let block = view.fitq2().context("missing FITQ manifest")?.a8;
     let mut resolved = args.clone();
     resolve_activations(&mut resolved, view)?;
     let args = &resolved;
@@ -193,37 +153,11 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let selected = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
     ensure!(&selected == cfg, "FITQ launch configuration differs from checkpoint");
     validate_geometry(&input)?;
-    let programs = routed_programs(view)?.context("missing FITQ routed programs")?;
-    let package = aot_layout_directory_for(&args.native_lib, programs.bits(), Exl3Codebook::FitqF32, "rtx-tp2");
-    use cuteafd_loader_placement::placement::Onboard;
-    use cuteafd_loader_plan::plan::fitq_bank::pkg_root_has_spark_layouts;
     let world = input.spark_ranks;
-    let needs_rtx = world == 0 || input.onboard != Onboard::Layers(0);
-    let root = package.parent().context("missing FITQ package root")?;
-    let installed = world > 0 && root.try_exists()? && pkg_root_has_spark_layouts(root, world)?;
-    let spark_dirs: Vec<_> = (0..world)
-        .filter(|_| installed)
-        .map(|rank| root.join(format!("tp{world}-rank{rank}")))
-        .collect();
-    let spark_packages = spark_dirs.iter().map(|p| p.as_path()).collect::<Vec<_>>();
-    let routing = Routing {
-        block,
-        programs,
-        rtx_a8: needs_rtx
-            .then(|| package_ships_a8(&package))
-            .transpose()?,
-        spark_a8: if world == 0 {
-            None
-        } else {
-            // Remote packages validate their selected exports at worker startup.
-            let mut ships = true;
-            for dir in &spark_dirs {
-                ships &= package_ships_a8(dir)?;
-            }
-            Some(ships)
-        },
-    };
-    let policy = routing.selection(args)?;
+    let needs_rtx = needs_rtx(&input);
+    let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, world, needs_rtx)?;
+    let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
+    let policy = routing.selection(args.fitq_prefill, args.fitq_decode.opt_in())?;
     let decode = args.fitq_decode.opt_in();
     let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(
         cuteafd_loader_glm5_flash::FAMILIES,
@@ -272,11 +206,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         let (admitted, plans) = local(process)?;
         (admitted, plans, None)
     } else {
-        let bank = if installed {
-            SparkBank::Installed(&spark_packages)
-        } else {
-            SparkBank::Remote
-        };
+        let bank = spark_packages.as_deref().map_or(SparkBank::Remote, SparkBank::Installed);
         solve_split(
             view,
             input,
@@ -695,9 +625,9 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
                 continue;
             }
             result?;
-            let policy = routing.selection(&args)?;
+            let policy = routing.selection(args.fitq_prefill, args.fitq_decode.opt_in())?;
             let core = args.core_precision();
-            let (actual, default) = routing.reported_prefill(&args, true, false)?;
+            let (actual, default) = reported_prefill(&routing, &args, true, false)?;
             let auto = if allowed { "int8" } else { "exact" };
             assert_eq!(default, auto);
             assert_eq!(actual, match prefill { "auto" => auto, "core:int8" => "int8", other => other });
@@ -745,12 +675,12 @@ fn glmf_fitq2_slot_prefill_obeys_both_homes_and_decode_rows() -> Result<()> {
             let mut args = parse(&["--decode-rows", rows]);
             resolve_prefill_activations(&mut args, routing.block)?;
             assert!(args.core_precision().fitq.dense());
-            assert_eq!(routing.selection(&args)?.prefill.dense(), ships);
+            assert_eq!(routing.selection(args.fitq_prefill, args.fitq_decode.opt_in())?.prefill.dense(), ships);
             let expected = if ships { "int8" } else { "core:int8,rtx:exact,sparks:exact" };
-            assert_eq!(routing.reported_prefill(&args, true, true)?, (expected.into(), expected.into()));
+            assert_eq!(reported_prefill(&routing, &args, true, true)?, (expected.into(), expected.into()));
             args.fitq_prefill = "core:int8,rtx:exact".parse().unwrap();
             resolve_prefill_activations(&mut args, routing.block)?;
-            assert_eq!(routing.selection(&args)?.prefill, Policy::Exact);
+            assert_eq!(routing.selection(args.fitq_prefill, args.fitq_decode.opt_in())?.prefill, Policy::Exact);
         }
     }
     Ok(())

@@ -20,7 +20,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, cards_only, check_spark_decode_layers, layer_leaf, routed_programs, spark_decode_refusal, spark_workspace,
+    DenseRank, HEAD, Split, layer_leaf, routed_programs, spark_decode_refusal, spark_executions, spark_workspace, split_experts,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -220,8 +220,6 @@ fn solve_split<'a>(
 )> {
     use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
-    use cuteafd_loader_placement::placement::Onboard;
-    use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
     use cuteafd_transport::worker_selection::ModelAdmission;
     if let SparkBank::Installed(packages) = bank {
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
@@ -231,18 +229,11 @@ fn solve_split<'a>(
         SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
         SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
     };
-    let layers = input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count();
-    if let Onboard::Layers(count) = input.onboard {
-        check_spark_decode_layers(view, refusal.as_deref(), layers.saturating_sub(count))?;
-    }
-    // Decided before the solver: it fills the KV pool first and gives the Sparks layers that the cards could hold, and with
-    // several prefill waves it has no candidate without Spark layers.
-    if refusal.is_some() || input.onboard == Onboard::Layers(layers) {
+    if let Split::Cards(why) = split_experts(view, &input, refusal.as_deref())? {
         input.spark_ranks = 0;
         let admitted = admit_local(view, input, sms, devices, rtx_package.context("missing RTX package")?, policy, process);
-        let (admitted, plans) = match refusal {
+        let (admitted, plans) = match why {
             Some(why) => {
-                let why = cards_only(view, &why)?;
                 let admitted = admitted.with_context(|| why.clone())?;
                 tracing::warn!("{why}");
                 admitted
@@ -268,15 +259,7 @@ fn solve_split<'a>(
         )?
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let backend = SparkBackend::Exl3(ladder);
-    let executions = admit_family(
-        "glm5_flash",
-        &programs.capacities(ladder, 4096)?,
-        Some(backend.decode_handoff_rows(u32::try_from(input.decode_rows)?)),
-        input.prefill_rows,
-        input.prefill_lanes,
-    )?;
+    let executions = spark_executions(&input, programs)?;
     let model = |link: cuteafd_loader_placement::placement::SparkEndpointOwners| {
         ModelAdmission::new(vec![link.endpoint], link.rings, executions.clone())
     };

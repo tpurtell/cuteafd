@@ -17,6 +17,7 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
 };
 pub use spark::{admit_workers, pinned_prefix};
+pub(crate) use spark::plan_workers;
 use std::{collections::BTreeMap, rc::Rc};
 
 /// Logical ranks index placement. Physical CUDA ordinals identify arena receipts.

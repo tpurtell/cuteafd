@@ -25,8 +25,10 @@ use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
 mod mtp;
 
 /// Record the selected public launch separately from earlier private target runs.
-pub fn local_serving_warning(
+/// `sparks` hold expert layers.
+pub fn serving_warning(
     manifest: &Manifest,
+    sparks: usize,
     decode_rows: u32,
     prefill: Request,
     decode: fitq_decode::Decode,
@@ -34,7 +36,7 @@ pub fn local_serving_warning(
     cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "fitq2_serving",
         "glm5_flash",
-        format!("2xRTX+0xSpark/weights={}/rows={decode_rows}/prefill={prefill}/decode={decode}", manifest.weights_sha256),
+        format!("2xRTX+{sparks}xSpark/weights={}/rows={decode_rows}/prefill={prefill}/decode={decode}", manifest.weights_sha256),
         "Public GLM Flash FITQ 2.0 serving awaits generated-row verification for this configuration",
     )
 }
@@ -68,7 +70,7 @@ fn tp2_package(programs: Fitq2RoutedPrograms, installed: &Path) -> Result<PathBu
 /// One of `world` cards or Sparks that share each expert layer.
 fn rank_layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> Result<fitq_bank::RoutedLayout> {
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    ensure!(matches!(world, 1 | 2 | 4 | 8), "GLM Flash FITQ experts are shared by 1, 2, 4 or 8 ranks, not by {world}");
+    ensure!(SPARK_WORLDS.contains(&world), "GLM Flash FITQ experts are shared by 1, 2, 4 or 8 ranks, not by {world}");
     Ok(fitq_bank::RoutedLayout {
         geometry, width: geometry.intermediate as usize / world, experts: geometry.experts as usize, routed, spark,
     })
@@ -111,6 +113,124 @@ pub fn spark_workspace(routed: Fitq2RoutedPrograms, world: usize, executions: &c
         Ok(capacities.iter().map(|&capacity| fitq_bank::offline_capacity_manifest(layout.geometry, recipe, layout.width,
             layout.experts, capacity, programs.prefill.routed_a8(capacity))).collect())
     })
+}
+
+/// The Spark counts the experts run on.
+pub const SPARK_WORLDS: [usize; 4] = [1, 2, 4, 8];
+
+/// The Spark and card programs of a package's experts.
+pub fn expert_contract(view: &CheckpointView) -> Result<cuteafd_loader_plan::plan::family::ExpertContract> {
+    let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("glmf", routed.bits());
+    Ok(cuteafd_loader_plan::plan::family::ExpertContract {
+        package: name.replacen("exl3-glmf-", "glmf:exl3-", 1),
+        block: 128,
+        spark_worlds: SPARK_WORLDS.to_vec(),
+        local: Ok("GLM Flash FITQ 2.0 experts split over two cards".into()),
+    })
+}
+
+/// What the installed packages of the experts run, for both homes of a launch. A home that takes no part has `None`.
+pub struct Routing {
+    pub block: cuteafd_loader_io::formats::fitq2::A8Block,
+    pub programs: Fitq2RoutedPrograms,
+    pub rtx_a8: Option<bool>,
+    pub spark_a8: Option<bool>,
+}
+
+impl Routing {
+    // The cards and the Sparks use one routed staging format.
+    // Auto uses INT8 for slots only when every participating home ships it.
+    pub fn policy(&self, request: Request) -> Result<Policy> {
+        let codebook = Some(cuteafd_loader_io::Exl3Codebook::FitqF32);
+        let rtx = self.rtx_a8.map(|a8| request.routed_for(codebook, a8)).transpose()?;
+        let Some(a8) = self.spark_a8 else {
+            return rtx.context("missing FITQ routed program bank");
+        };
+        let spark = if self.programs.abi().is_paired() {
+            request.routed_for_spark_tiers(codebook, self.programs.bits(), true, a8)?
+        } else {
+            request.routed_for_spark_slots(true, a8)?
+        };
+        Ok(if rtx == Some(Policy::Exact) { Policy::Exact } else { spark })
+    }
+
+    pub fn selection(&self, prefill: Request, decode: fitq_decode::Decode) -> Result<RoutedPrograms> {
+        Ok(self.programs.rtx(self.policy(prefill)?, decode.routed))
+    }
+}
+
+/// The packages of the experts installed beside the program manifest or the native library.
+pub struct InstalledExperts {
+    pub rtx: PathBuf,
+    /// One per Spark. A server build for the cards alone has none; each Spark then checks its own.
+    pub sparks: Option<Vec<PathBuf>>,
+    pub routing: Routing,
+}
+
+impl InstalledExperts {
+    /// `needs_rtx`: the cards may hold expert layers ([`needs_rtx`]).
+    pub fn find(view: &CheckpointView, installed: &Path, sparks: usize, needs_rtx: bool) -> Result<Self> {
+        use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
+        let programs = routed_programs(view)?.context("missing FITQ routed programs")?;
+        let rtx = tp2_package(programs, installed)?;
+        let root = rtx.parent().context("missing FITQ package root")?;
+        let packages = (sparks > 0 && root.try_exists()? && fitq_bank::pkg_root_has_spark_layouts(root, sparks)?)
+            .then(|| (0..sparks).map(|rank| root.join(format!("tp{sparks}-rank{rank}"))).collect::<Vec<_>>());
+        let mut spark_a8 = (sparks > 0).then_some(true);
+        for package in packages.iter().flatten() {
+            spark_a8 = spark_a8.map(|ships| Ok::<_, anyhow::Error>(ships & package_ships_a8(package)?)).transpose()?;
+        }
+        let routing = Routing {
+            block: view.fitq2().context("missing FITQ manifest")?.a8,
+            programs,
+            rtx_a8: needs_rtx.then(|| package_ships_a8(&rtx)).transpose()?,
+            spark_a8,
+        };
+        Ok(Self { rtx, sparks: packages, routing })
+    }
+
+    pub fn spark_dirs(&self) -> Option<Vec<&Path>> {
+        self.sparks.as_ref().map(|dirs| dirs.iter().map(PathBuf::as_path).collect())
+    }
+}
+
+/// Whether the cards may hold expert layers, so that their package has to be installed.
+pub fn needs_rtx(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> bool {
+    input.spark_ranks == 0 || input.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0)
+}
+
+/// Where a launch with Sparks may put its expert layers.
+pub enum Split {
+    /// All on the cards, for the reason given if it isn't the launch's own wish.
+    Cards(Option<String>),
+    /// The solver decides, or keeps the wanted number on the cards.
+    Shared,
+}
+
+/// Decided before the solver: it fills the KV pool first and gives the Sparks layers that the cards could hold, and with
+/// several prefill waves it has no candidate without Spark layers. `refusal` is [`spark_decode_refusal`]'s.
+pub fn split_experts(view: &CheckpointView, input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    refusal: Option<&str>) -> Result<Split> {
+    use cuteafd_loader_placement::placement::Onboard;
+    let layers = input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count();
+    if let Onboard::Layers(count) = input.onboard {
+        check_spark_decode_layers(view, refusal, layers.saturating_sub(count))?;
+    }
+    Ok(match refusal {
+        Some(why) => Split::Cards(Some(cards_only(view, why)?)),
+        None if input.onboard == Onboard::Layers(layers) => Split::Cards(None),
+        None => Split::Shared,
+    })
+}
+
+/// What every Spark executes for this launch.
+pub fn spark_executions(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>, programs: RoutedPrograms)
+    -> Result<cuteafd_core::SparkExecutions> {
+    use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
+    let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH);
+    let handoff = SparkBackend::Exl3(ladder).decode_handoff_rows(u32::try_from(input.decode_rows)?);
+    admit_family("glm5_flash", &programs.capacities(ladder, 4096)?, Some(handoff), input.prefill_rows, input.prefill_lanes)
 }
 
 /// What a launch on two cards has for INT8 decode.
@@ -177,38 +297,62 @@ fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
         programs.rtx(Policy::Exact, Policy::Int8), &codes, &mut fitq_bank::TileOrder::default())
 }
 
-pub(crate) fn admit_local(
+/// The plan's admission. It makes the server's decisions with the server's functions, for the programs installed here.
+pub(crate) fn admit(
     view: &CheckpointView,
-    input: crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    mut input: crate::placement::families::glm5_flash::GlmfInputs<'_>,
     sms: usize,
     options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
     process: crate::placement::families::glm5_flash::admission::ProcessOwners,
 ) -> Result<crate::placement::families::glm5_flash::admission::AdmittedGlmf> {
-    use crate::placement::families::glm5_flash::admission::fitq2::{Rtx, admit_rtx};
-    use cuteafd_loader_io::Exl3Codebook;
-    use cuteafd_loader_placement::{
-        placement::rtx_onboard::package_ships_a8,
-        serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes},
-    };
+    use crate::placement::families::glm5_flash::admission::fitq2::{admit_rtx, plan_workers};
 
     validate_geometry(input.cfg)?;
-    // The planner numbers the two visible ranks locally. Runtime binds physical devices.
-    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && options.head_split,
-        "GLM Flash FITQ local admission requires two RTX ranks and no Sparks");
+    ensure!(input.gpus.len() == 2 && options.head_split, "GLM Flash FITQ admission requires two RTX ranks");
+    let needs_rtx = needs_rtx(&input);
+    let installed = InstalledExperts::find(view, installed_programs(options), input.spark_ranks, needs_rtx)?;
+    let policy = installed.routing.selection(options.fitq_prefill, options.fitq_decode.opt_in())?;
+    if input.spark_ranks == 0 {
+        let rtx = rtx(view, &input, &installed.rtx, policy, true)?;
+        return Ok(admit_rtx(view, input, sms, rtx, process)?.0);
+    }
+    let programs = policy.for_sparks();
+    let refusal = installed.spark_dirs().map(|dirs| spark_decode_refusal(view, &dirs, programs)).transpose()?.flatten();
+    if let Split::Cards(why) = split_experts(view, &input, refusal.as_deref())? {
+        input.spark_ranks = 0;
+        let rtx = rtx(view, &input, &installed.rtx, policy, true)?;
+        let admitted = admit_rtx(view, input, sms, rtx, process);
+        return Ok(match why { Some(why) => admitted.context(why)?, None => admitted? }.0);
+    }
+    let rtx = rtx(view, &input, &installed.rtx, policy, needs_rtx)?;
+    let workspace = spark_workspace(installed.routing.programs, input.spark_ranks, &spark_executions(&input, programs)?, programs)?;
+    plan_workers(view, input, sms, rtx, process, |link| Ok(vec![workspace; link.ranks]))
+}
+
+/// The cards' part of the experts, priced from the installed programs. The planner numbers the two visible ranks locally;
+/// the server binds physical devices.
+fn rtx(
+    view: &CheckpointView,
+    input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    package: &Path,
+    policy: RoutedPrograms,
+    needs_rtx: bool,
+) -> Result<crate::placement::families::glm5_flash::admission::fitq2::Rtx<'static>> {
+    use crate::placement::families::glm5_flash::admission::fitq2::Rtx;
+    use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes};
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
-    let book = Exl3Codebook::FitqF32;
-    let package = tp2_package(programs, installed_programs(options))?;
-    let prefill = options.fitq_prefill.routed_for(Some(book), package_ships_a8(&package)?)?;
-    let policy = programs.rtx(prefill, options.fitq_decode.opt_in().routed);
     let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
+    if !needs_rtx {
+        return Ok(Rtx { devices: &[0, 1], policy, requests: Vec::new(), int8_codes: codes.into_iter().collect() });
+    }
     let layout = rank_layout(programs, 2, false)?;
     let mut order = fitq_bank::TileOrder::default();
     let mut manifests = Vec::new();
     for &capacity in &capacities {
-        let meta = layout.check_installed(&package, &policy.export(capacity), capacity,
+        let meta = layout.check_installed(package, &policy.export(capacity), capacity,
             policy.slot_kernel(capacity), &mut order)?;
         policy.check_export(capacity, &meta)?;
         policy.check_codes(capacity, &meta, codes.iter().copied())?;
@@ -223,13 +367,12 @@ pub(crate) fn admit_local(
         physical.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &capacities,
     )?;
     requests.push(("output".into(), exl3_rtx_output_bytes(rows, input.cfg.hidden as u64)?));
-    let rtx = Rtx {
+    Ok(Rtx {
         devices: &[0, 1],
         policy,
         requests: requests.into_iter().map(|(name, n)| Ok((name, usize::try_from(n)?))).collect::<Result<_>>()?,
         int8_codes: codes.into_iter().collect(),
-    };
-    Ok(admit_rtx(view, input, sms, rtx, process)?.0)
+    })
 }
 
 pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
@@ -1829,14 +1972,14 @@ mod tests {
         ]) {
             let report = plan(layout, ExpertPlacement::Local)?;
             assert!(!report.executable() && !report.wip_launchable());
-            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires local TP2")),
+            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires two RTX cards")),
                 "{:?}", report.hints);
             assert!(report.unqualified_work_warnings.is_empty());
         }
         for target in [target, drafting] {
             let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, tp2_dflash: false,
                 ..target.clone() };
-            for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(2))?] {
+            for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(3))?] {
                 assert!(!report.executable() && !report.wip_launchable());
                 assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
             }

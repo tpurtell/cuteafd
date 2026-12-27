@@ -180,7 +180,7 @@ pub fn admit_workers<'a, T>(
     input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
-    mut process: ProcessOwners,
+    process: ProcessOwners,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
     bind: impl FnOnce(
         &GlmfWorkingSet,
@@ -189,6 +189,60 @@ pub fn admit_workers<'a, T>(
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
+    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } = solve(view, input, sms, rtx, process, quote)?;
+    if admitted.working.spark_layers.is_empty() {
+        return Ok((admitted, plans, None));
+    }
+    let world = owners.len();
+    let expected = &candidates[&admitted.working.rtx_layers.len()];
+    let (selection, assignments, actual) = bind(&admitted.working, endpoints, &ranks, &caps)?;
+    ensure!(
+        expected.len() == world && assignments.len() == world && actual == owners,
+        "FITQ Spark workspace changed after placement"
+    );
+    for (rank, assignment) in expected.iter().zip(assignments) {
+        ensure!(
+            assignment.rank as usize == rank.rank
+                && assignment.resident_bytes == rank.resident
+                && assignment.io == rank.io
+                && assignment.slices.len() == admitted.working.spark_layers.len(),
+            "FITQ Spark assignment mismatch"
+        );
+    }
+    Ok((admitted, plans, Some(selection)))
+}
+
+/// The same placement for a plan, which has no workers to bind.
+pub(crate) fn plan_workers(
+    view: &CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    process: ProcessOwners,
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+) -> Result<AdmittedGlmf> {
+    Ok(solve(view, input, sms, rtx, process, quote)?.admitted)
+}
+
+/// The solved split. `ranks` holds each Spark's staged layers of the selected suffix.
+struct Solved<'a> {
+    admitted: AdmittedGlmf,
+    plans: Vec<DenseRank<'a>>,
+    candidates: Rc<BTreeMap<usize, Vec<Rank>>>,
+    ranks: Vec<Vec<RoutedLayerStaging>>,
+    endpoints: SparkEndpointOwners,
+    owners: Vec<SparkWorkspaceBytes>,
+    caps: Vec<u64>,
+}
+
+fn solve<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    mut process: ProcessOwners,
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+) -> Result<Solved<'a>> {
     let first = match input.onboard {
         Onboard::Auto => 0,
         Onboard::Layers(_) => pinned_prefix(&input)?,
@@ -302,7 +356,8 @@ pub fn admit_workers<'a, T>(
         .context("missing solved FITQ Spark split")?;
     if admitted.working.spark_layers.is_empty() {
         ensure!(expected.is_empty(), "unexpected idle Spark owners");
-        return Ok((admitted, plans, None));
+        ranks.clear();
+        return Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps });
     }
     let start = count.checked_sub(first).context("invalid FITQ prefix")?;
     ensure!(
@@ -312,19 +367,5 @@ pub fn admit_workers<'a, T>(
     for layers in &mut ranks {
         layers.drain(..start);
     }
-    let (selection, assignments, actual) = bind(&admitted.working, endpoints, &ranks, &caps)?;
-    ensure!(
-        expected.len() == world && assignments.len() == world && actual == owners,
-        "FITQ Spark workspace changed after placement"
-    );
-    for (rank, assignment) in expected.iter().zip(assignments) {
-        ensure!(
-            assignment.rank as usize == rank.rank
-                && assignment.resident_bytes == rank.resident
-                && assignment.io == rank.io
-                && assignment.slices.len() == admitted.working.spark_layers.len(),
-            "FITQ Spark assignment mismatch"
-        );
-    }
-    Ok((admitted, plans, Some(selection)))
+    Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps })
 }

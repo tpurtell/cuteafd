@@ -29,14 +29,21 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
     exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
     let physical_sparks = report.placement.spark_ranks();
+    if let Some(view) = input.checkpoint().view.as_ref().filter(|view| view.fitq2().is_some()) {
+        match fitq2::expert_contract(view) {
+            Ok(contract) => report.experts = Some(contract),
+            Err(error) => {
+                report.refuse_placement(format!("{error:#}"), "Use a package whose experts GLM Flash runs.");
+                return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![] };
+            }
+        }
+    }
     let routed = model.spec().moe_layers();
     let onboard_setting = options.resolve_onboard(routed);
     let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_experts = report.spark_ranks > 0 && !all_onboarded
-        && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
-            model.spec().moe.as_ref().is_some_and(|moe|
-                cuteafd_loader_placement::plan::experts_core::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())));
+        && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract| contract.spark_worlds.contains(&report.spark_ranks)));
     let remote_world = if remote_experts { report.spark_ranks } else { 0 };
     let explicit_waves = requested_prefill_waves(options);
 
@@ -105,6 +112,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         items: vec![], kv_tokens: 0 }).collect();
     let mut pool = 0;
     let mut waste = Vec::new();
+    let mut fitq_sparks = Vec::new();
     let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet)> {
         // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
         let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
@@ -126,9 +134,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((view, manifest)) = fitq {
-            anyhow::ensure!(ranks == 2 && physical_sparks == 0
+            anyhow::ensure!(ranks == 2
                 && !options.host_embedding && options.decode_graphs && exlr8.is_none(),
-                "GLM Flash FITQ requires local TP2, GPU embedding and decode graphs");
+                "GLM Flash FITQ requires two RTX cards, GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             let programs = fitq2::installed_programs(options);
@@ -493,7 +501,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let hardware = EncoderHardware { v41: false,
             gpus: options.rtx_bytes[..ranks].iter().map(|&total| EncoderGpuBudget {
                 free_bytes: total.saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("glm5_flash")), kv_target_bytes: 0 }).collect(),
-            sparks: (0..physical_sparks).map(|rank| {
+            // The server keeps the tower of a FITQ package on the cards.
+            sparks: (0..if fitq.is_some() { 0 } else { physical_sparks }).map(|rank| {
                 let physical = options.spark_capacity(rank);
                 let free_bytes = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
                     .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
@@ -555,7 +564,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         }
         let selected = if let Some((view, _)) = fitq {
             anyhow::ensure!(!process.push_required, "GLM Flash FITQ requires a mounted checkpoint");
-            fitq2::admit_local(view, inputs, sms as usize, options, process)?
+            fitq2::admit(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
         };
@@ -577,6 +586,16 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 scratch: 0, replicas: vec![], shortfall: 0, reason });
         }
         report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&selected.solved));
+        if fitq.is_some() {
+            // The solver charged every owner on these Sparks.
+            for rank in 0..selected.working.spark_ranks {
+                let capacity = options.spark_capacity(rank);
+                let items = selected.solved.items(placement::planner::Location {
+                    device: placement::planner::Device::Spark(rank as u8), domain: placement::planner::Domain::Managed })?;
+                fitq_sparks.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: capacity,
+                    worker_budget_bytes: capacity, kv_tokens: 0, items });
+            }
+        }
         report.host_budget_bytes = quota;
         notes.push(format!("exact-row graph reserve by GPU: {:?} bytes (lazy capture)",
             selected.graphs.charges()));
@@ -588,7 +607,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         notes.push(format!("selected Spark ranks {}, prefill lanes {}, layers {:?}",
             working.spark_ranks, working.prefill_lanes, working.spark_layers));
         // The engine refuses these at startup; the plan must not report them as placeable.
-        cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.and_then(|c| c.exl3()).map(|exl3| exl3.codebook()),
+        let codebook = if fitq.is_some() { Some(cuteafd_loader_io::Exl3Codebook::FitqF32) }
+            else { catalog.and_then(|c| c.exl3()).map(|exl3| exl3.codebook()) };
+        cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, codebook,
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
         crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
         // The Sparks decode native FITQ 2.0 packages alone in INT8.
@@ -606,8 +627,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
                 report.native_serving_admitted = true;
-                let warning = fitq2::local_serving_warning(
-                    manifest, options.decode_rows, options.fitq_prefill, options.fitq_decode.opt_in(),
+                let warning = fitq2::serving_warning(
+                    manifest, working.spark_ranks, options.decode_rows, options.fitq_prefill, options.fitq_decode.opt_in(),
                 );
                 notes.push(warning.format());
                 report.unqualified_work_warnings.push(warning);
@@ -655,7 +676,14 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             notes.push(reason);
         }
     }
-    if let Some(working) = selected.filter(|working| working.spark_ranks > 0 && exlr8.is_none()) {
+    if let Some(widest) = fitq_sparks.iter().map(|spark: &DeviceLayout|
+        spark.items.iter().filter(|item| item.category == Category::Experts).map(|item| item.bytes).sum::<u64>()).max() {
+        let total = report.components.iter().filter(|c| c.component == Component::RoutedExpert).map(|c| c.bytes).sum::<u64>();
+        report.spark_rank_share = widest as f64 / total.max(1) as f64;
+    }
+    let native_fitq = !fitq_sparks.is_empty();
+    devices.append(&mut fitq_sparks);
+    if let Some(working) = selected.filter(|working| working.spark_ranks > 0 && exlr8.is_none() && !native_fitq) {
         let total = report.components.iter().filter(|c| c.component == Component::RoutedExpert).map(|c| c.bytes).sum::<u64>();
         let routed = model.spec().moe_layers().max(1);
         let remaining = total.saturating_sub(total / routed as u64 * working.rtx_layers.len() as u64);
