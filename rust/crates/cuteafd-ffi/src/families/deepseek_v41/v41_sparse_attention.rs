@@ -150,8 +150,7 @@ impl V41GroupedPrefill<'_> {
         let status = unsafe { (self.launch)(&inputs, kernel.handle.as_ptr(), self.query.ptr.cast(),
             frequencies.ptr.cast(), weight.ptr.cast(), scales.ptr.cast(), scratch.ptr, scratch.bytes as u64,
             alpha.ptr.cast(), output.ptr.cast(), rows as i32, stream) };
-        ensure!(status == 0, "grouped golden launch status {status}");
-        Ok(())
+        crate::cuda_status_to_result("grouped golden projection", status)
     }
 }
 
