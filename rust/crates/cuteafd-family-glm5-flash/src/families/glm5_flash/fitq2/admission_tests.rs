@@ -118,6 +118,8 @@ fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option
                 sign_in: match shape[1] { 4096 => "hidden", 2048 => "intermediate", 256 => "mla", _ => unreachable!() }.into(),
             });
         }
+        tensors.extend(cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_tensors()
+            .into_iter().map(|(name, shape)| (format!("model.visual.{name}"), "BF16", shape, -1)));
         tensors.push(("model.language_model.norm.weight".into(), "BF16", vec![cfg.hidden], -1));
         for layer in 0..cfg.layers {
             runtime::raw_operands(cfg, layer, |_, name, shape, _| {
@@ -167,6 +169,18 @@ fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option
         "index_head_dim":128,"index_n_heads":2,"index_kpool":4,
         "linear_attn_config":{"num_heads":16,"head_dim":128,"short_conv_kernel_size":4,"gate_lower_bound":-5.0}
     });
+    let config = if full.is_some() {
+        json!({
+            "architectures": config["architectures"], "model_type":"glm5_next",
+            "quantization_config": config["quantization_config"], "text_config": config,
+            "vision_config": {
+                "depth":24,"hidden_size":1024,"intermediate_size":4096,"num_heads":16,
+                "out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
+                "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,
+                "hidden_act":"silu","rms_norm_eps":1e-5,"swiglu_limit":10.0
+            }
+        })
+    } else { config };
     std::fs::write(path, serde_json::to_vec(&config)?)?;
     Ok(())
 }
@@ -1728,7 +1742,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", false)?;
     let _modules = cpu_modules(&package, 128, 4)?;
     let input = tp2_input(&cfg);
-    let draft = tempfile::tempdir()?;
+    let draft = tempfile::tempdir_in(fixture.directory())?;
     cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), cfg.vocab_size);
     let mut pools = Vec::new();
     for drafter in [None, Some(true), Some(false)] {
@@ -1757,7 +1771,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
             }
         }
         pools.push(admitted.placement.pool_tokens);
-        let mounted = pending.mount(&cfg, &admitted, &devices)?;
+        let mounted = pending.mount(&cfg, &admitted, &devices, Default::default())?;
         for layers in [&mounted.model.layers, &mounted.peer] {
             assert_eq!(layers.len(), cfg.layers);
             assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
@@ -1774,6 +1788,57 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         let error = runtime::prepare_tp2(&args, &view, input, 188, process).err().context("started")?;
         assert!(error.to_string().contains("drafter owners differ from the launch"), "{launch:?} {planned:?}: {error}");
     }
+    // How the target loads decides, not the drafter: a mounted target takes a drafter that is pushed.
+    push::mark_namespace(draft.path())?;
+    for split in [true, false] {
+        (args.draft, args.tp2_dflash) = (Some(draft.path().to_owned()), split);
+        let (input, process) = with_drafter(&args, input.clone(), draft.path(), Some(split))?;
+        assert!(process.draft_push.is_some() && !process.push_required);
+        let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+        let scratch = |rank| admitted.solved.facts.allocations.iter().any(|a| a.id == format!("glmf.draft.push.scratch.{rank}"));
+        assert_eq!([0, 1].map(scratch), [true, split]);
+        assert!(pending.push.is_none());
+        pending.mount(&cfg, &admitted, &devices, Default::default())?;
+    }
+    // A pushed target takes none yet, from wherever it comes.
+    push::mark_namespace(dir.path())?;
+    for split in [true, false] {
+        args.tp2_dflash = split;
+        let (input, mut process) = with_drafter(&args, input.clone(), draft.path(), Some(split))?;
+        process.push_required = true;
+        let error = runtime::prepare_tp2(&args, &view, input, 188, process).err().context("started")?.to_string();
+        assert!(error.contains("push loading of the target does not take a drafter"), "{split}: {error}");
+    }
+    (args.draft, args.tp2_dflash) = (None, false);
+    let (input, mut process) = with_drafter(&args, input, draft.path(), None)?;
+    process.push_required = true;
+    let tower = crate::shared::vision::TowerSpec::glm_flash_view(&view, 4096)?;
+    process.encoders.push(cuteafd_loader_plan::plan::encoder::EncoderPlacement {
+        kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: 1 },
+        weights: tower.native.weight_bytes,
+        scratch: cuteafd_loader_glm5_flash::plan::layout::glm5_flash::GLM_FLASH_ENCODER_SCRATCH_BYTES,
+        replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
+    });
+    let (mut pushed, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    assert!(pending.push.is_some() && pending.workers.is_none());
+    let owners = &pushed.solved.facts.allocations;
+    assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
+    // Both cards receive together. Their transforms fit inside each card's
+    // ring footprint and start only after that ring has been unregistered.
+    let ring = crate::shared::experts::rtx::push::ring_bytes()? as u64;
+    for rank in 0..2 {
+        for name in ["pinned_peak", "tables", "routed_tail", "routed_coverage"] {
+            let id = format!("glmf.fitq2.push.{rank}.{name}");
+            let mut matches = owners.iter().filter(|a| a.id == id);
+            let owner = matches.next().with_context(|| id.clone())?;
+            assert!(matches.next().is_none() && owner.bytes > 0, "{id}");
+            if name == "pinned_peak" {
+                assert_eq!(owner.bytes, ring);
+                assert_eq!(owner.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+            }
+        }
+    }
+    pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
     Ok(())
 }
 
@@ -1853,7 +1918,7 @@ fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
             let (mut input, process) = with_drafter(&args, tp2_input(&cfg), draft.path(), Some(true))?;
             input.blas_head = runtime::blas_head(&args, &opened.view);
             let (admitted, pending) = runtime::prepare_tp2(&args, &opened.view, input, 188, process)?;
-            Ok(matches!(pending.mount(&cfg, &admitted, &devices)?.model.head, super::super::head::GlmfHead::Bf16(_)))
+            Ok(matches!(pending.mount(&cfg, &admitted, &devices, Default::default())?.model.head, super::super::head::GlmfHead::Bf16(_)))
         };
         match (start(), refusal) {
             (Ok(bf16), None) => assert!(bf16, "{head:?}"),
@@ -1868,7 +1933,7 @@ fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
 /// formats and sizes come from `args`, as at a start.
 fn with_drafter<'a>(args: &super::super::EngineArgs, mut input: GlmfInputs<'a>, dir: &Path, split: Option<bool>)
     -> Result<(GlmfInputs<'a>, ProcessOwners)> {
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{drafter_inventory, drafter_tp2_inventory};
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{admission::DraftPush, drafter_inventory, drafter_tp2_inventory};
     use cuteafd_loader_plan::{draft_physical::draft_device_requests,
         draft_representation::{GlmDraftRepresentation, flash_draft_capacity}};
     let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
@@ -1888,6 +1953,7 @@ fn with_drafter<'a>(args: &super::super::EngineArgs, mut input: GlmfInputs<'a>, 
         input.drafter_requests = draft_device_requests(&config, slots, batch, &[188; 2], format, linear, args.draft_kv_cache)?;
     }
     process.draft(dir, format, 2, split)?;
+    process.draft_push = DraftPush::for_snapshot(dir, format)?.map(|push| push.for_tp(1 + usize::from(split))).transpose()?;
     Ok((input, process))
 }
 

@@ -990,7 +990,7 @@ impl DenseSink {
     /// Every record, finishes included (leaves the sink empty).
     pub fn take_all(&self) -> Records {
         Records { host_operands: Vec::new(), operands: self.operands.take(), steps: self.steps.take(), finishes: self.finishes.take(),
-            peer_copies: self.peer_copies.take() }
+            peer_copies: self.peer_copies.take(), media: Vec::new() }
     }
 }
 
@@ -1124,6 +1124,8 @@ pub struct Records {
     pub steps: Vec<Step>,
     pub finishes: Vec<Finish>,
     pub peer_copies: Vec<PeerCopy>,
+    /// A cloned record set carries the same pending media owners to the receiver.
+    pub media: Vec<crate::shared::vision::push::Receipt>,
 }
 
 impl Records {
@@ -1134,6 +1136,7 @@ impl Records {
         self.steps.extend(other.steps);
         self.finishes.extend(other.finishes);
         self.peer_copies.extend(other.peer_copies);
+        self.media.extend(other.media);
     }
 
     /// Runs every finish on its GPU (after all operands landed), drained.

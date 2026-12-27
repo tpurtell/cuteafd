@@ -892,7 +892,7 @@ mod tests {
     }
 }
 
-const GLM_FLASH_ENCODER_SCRATCH_BYTES: u64 = 791_907_584;
+pub const GLM_FLASH_ENCODER_SCRATCH_BYTES: u64 = 791_907_584;
 /// (`serving_capacity::glmf_*`, which the engine sizes its buffers from).
 #[allow(clippy::too_many_arguments)]
 fn glmf_step_workspace(manifest: &serde_json::Value, checkpoint: &cuteafd_loader_placement::plan::Checkpoint, placement: &ExpertPlacement,

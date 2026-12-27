@@ -295,7 +295,7 @@ pub fn admit_workers<'a, T>(
         );
     }
     let candidates = Rc::new(candidates);
-    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone())?;
+    let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), None)?;
     let count = admitted.working.rtx_layers.len();
     let expected = candidates
         .get(&count)

@@ -78,6 +78,10 @@ impl<'v> RoutedDelivery<'v> {
         Ok(Self { view, device, check, layers })
     }
 
+    pub fn layers(&self) -> Vec<&RoutedLayerStaging> {
+        self.layers.iter().map(|(_, plan)| plan).collect()
+    }
+
     pub fn set(&self, tail_bytes: usize, pinned_bytes: usize) -> Result<RtxSet> {
         RtxSet::new(
             self.view.snapshot(),
