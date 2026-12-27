@@ -125,14 +125,15 @@ def entries_for(repo, matrix, scope):
                 entries.append(dict(name=f'qwen4-moe-fitq-export-tp{world}', family='qwen4_moe',
                                     fitq_packages=packages, set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         if payload.get('export_glmf_fitq2') is True:
-            # The 4bpw cal-v5 and auto targets both use H (X for INT8 decode).
-            # Their uniform fq4 and fq6 NextN banks share the K4 pair.
+            # The 4bpw cal-v5 and auto targets both use H (X for INT8 decode), on the cards and the Sparks.
+            # Their uniform fq4 and fq6 NextN banks share the K4 pair and stay on the cards.
             registry = scopes_module(repo)._load_fitq_aot_registry()
-            tags = (registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']],
-                    registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR])
-            entries.append(dict(name='glmf-fitq2-export', family='glm5_flash',
-                                coordinator_only=[f'glmf:exl3-k{tag}-fitq' for tag in tags],
-                                set={'RTX_GPUS': '2', 'SPARK_COUNT': '0'}))
+            target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']]}-fitq"
+            draft = f'glmf:exl3-k{registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR]}-fitq'
+            for world in FITQ_ENGINE_WORLDS['glmf']:
+                entries.append(dict(name=f'glmf-fitq2-export-tp{world}', family='glm5_flash',
+                                    coordinator_only=[target, draft], spark_experts=target,
+                                    set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         # Card retirement does not drop previously released programs. Preserve
         # the v6 export recipes for retired checkpoints in complete releases.
         floor = matrix.with_name(Path(V6_MATRIX).name)
@@ -205,9 +206,9 @@ FITQ2_OFFLINE_PACKAGES = {
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
-# (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4).
+# (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4). GLM Flash also runs on eight, which no release ships.
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
-FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
+FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), 'glmf': (1, 2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -217,6 +218,8 @@ def entry_scopes(repo, entry, environ=None):
         scopes['CUTEAFD_WIP_GLMF_AOT'] = 'ON'
         scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
         scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = ';'.join(entry['coordinator_only'])
+        scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = entry['spark_experts']
+        scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f"glmf:fitq={entry['set']['SPARK_COUNT']}"
         return entry['family'], entry['set'], scopes
     if 'fitq_packages' in entry:
         scopes = wip.family_scopes([], wip.read_config)

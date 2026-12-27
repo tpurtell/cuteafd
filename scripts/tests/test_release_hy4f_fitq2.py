@@ -54,8 +54,8 @@ def _package(root, item, contract, role, layouts, without=None):
                 file.write_bytes(b"x")
                 files[f"{directory}/{name}"] = {"bytes": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
     path.mkdir(parents=True, exist_ok=True)
-    manifest = {"schema": "cuteafd.exl3-package.v1", "role": "spark" if role == "expert" else role, "geometry": "hy4f",
-                "codebook": "fitq", "fitq_abi": 1, "variants": variants, "files": files}
+    manifest = {"schema": "cuteafd.exl3-package.v1", "role": "spark" if role == "expert" else role,
+                "geometry": contract["geometry"], "codebook": "fitq", "fitq_abi": 1, "variants": variants, "files": files}
     (path / "manifest.json").write_text(json.dumps(manifest))
     return path / "manifest.json", manifest
 
@@ -152,19 +152,35 @@ def test_the_wanted_capacities_are_those_of_a_regular_build(release):
     assert tuple(map(int, capacities.split(";"))) == release.EXL3_CAPACITIES
 
 
-def test_glmf_fitq2_release_exports_target_and_nextn_on_rtx_only(release, monkeypatch):
+def test_glmf_fitq2_release_exports_the_target_for_cards_and_sparks_and_nextn_for_cards(release, monkeypatch, tmp_path):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     matrix = ROOT / release.DEFAULT_MATRIX
     target = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
     draft = "glmf:exl3-k4q4k6-fitq"
     env, _ = release.derive(ROOT, matrix, "all", {})
     key = "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
-    assert release.tokens(env[key]) == {target, draft}
-    assert not release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"]) & {target, draft}
-    assert "glmf:fitq=" not in env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"]
-    entry, = (e for e in release.requirements(ROOT, matrix, "all") if e["name"] == "glmf-fitq2-export")
-    assert entry["dual"] and not entry["spark_experts"]
-    assert set(entry["experts"]) == {target, draft}
-    programs = entry["fitq_slot_packages"][target]["programs"]["coordinator"]
-    assert {"m1-a8-decode", "m16-a8-decode", "m64-a8-decode"} <= set(programs)
+    assert release.tokens(env[key]) == {draft}
+    assert release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"]) & {target, draft} == {target}
+    counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
+    assert {count for count in counts if count.startswith("glmf:fitq=")} == {"glmf:fitq=1", "glmf:fitq=2", "glmf:fitq=4"}
+    entries = [e for e in release.requirements(ROOT, matrix, "all") if e["name"].startswith("glmf-fitq2-export")]
+    assert [entry["spark_count"] for entry in entries] == [1, 2, 4]
+    for entry in entries:
+        assert entry["dual"] and entry["spark_experts"] == [target] and set(entry["experts"]) == {target, draft}
+        contract = entry["fitq_slot_packages"][target]
+        layouts = {"coordinator": ["rtx-tp1", "rtx-tp2"],
+                   "expert": [f"tp{entry['spark_count']}-rank{rank}" for rank in range(entry["spark_count"])]}
+        assert entry["spark_layouts"][target] == layouts["expert"]
+        for role, names in layouts.items():
+            assert {"m1-a8-decode", "m16-a8-decode", "m64-a8-decode"} <= set(contract["programs"][role])
+        # A Spark build without the INT8 decode programs is refused.
+        alone = {**entry, "programs": []}
+        alone.pop("fitq_dense_int8_decode", None)
+        root = tmp_path / entry["name"]
+        _package(root, target, contract, "expert", layouts["expert"])
+        release.check_inventory(root, "expert", [alone], symbols=set())
+        missing = f"{layouts['expert'][-1]}/m64-a8-decode"
+        _package(root, target, contract, "expert", layouts["expert"], without=missing)
+        with pytest.raises(ValueError, match=missing):
+            release.check_inventory(root, "expert", [alone], symbols=set())
     assert not release.derive(ROOT, matrix, "glm5_flash", {})[0][key]
