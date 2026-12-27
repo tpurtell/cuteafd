@@ -2,8 +2,8 @@
 """Engine backend byte-exact gate: one conversation as Chat Completions,
 Anthropic Messages and OpenAI Responses against a served cuteafd model.
 
-Greedy (temperature 0), thinking off and on, a plain turn, a tool-call turn
-(the reply must call the tool) and an image turn when the model has vision.
+Greedy (temperature 0), thinking off and on, a plain turn, tool and tool-result
+turns, and an image turn when the model has vision.
 Each case first sends an untimed one-token warm-up, so the three protocols
 decode from the same prefix-cache restore. Per case it compares, across the
 three protocols:
@@ -15,7 +15,10 @@ three protocols:
 
 Usage: engine-byte-exact.py --url http://127.0.0.1:PORT --key-file KEY
        [--log SERVER_LOG] [--image PNG] [--out results.json]
-No keys are printed. Exit 0 only when every case matches.
+Add --ling33-replay with --log on an isolated local Ling-3.3 server to
+exercise Claude Code, parallel tool observations and strict Responses.
+Calls are checked, never executed. No keys are printed.
+Exit 0 only when every case matches.
 """
 import argparse
 import base64
@@ -24,6 +27,8 @@ import re
 import sys
 import time
 import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def post(url, key, path, body, headers=None):
@@ -174,6 +179,80 @@ def log_size(log):
         return f.seek(0, 2)
 
 
+def ling33_cases(max_tokens):
+    root = Path(__file__).resolve().parents[2] / "rust/crates/cuteafd-api/src/openai"
+    template = json.loads((root / "fixtures/claude-code-request.json").read_text())
+    hf = json.loads((root / "chat/ling3/fixtures/ling33.json").read_text())
+    user, assistant, *observations = next(c["messages"] for c in hf["cases"] if c["name"] == "reversed")
+    calls = [{"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": c["function"]["arguments"]}
+             for c in assistant["tool_calls"]]
+    results = [{"type": "tool_result", "tool_use_id": r["tool_call_id"], "content": r["content"]}
+               for r in observations]
+    if len(calls) != 2 or [r["tool_use_id"] for r in results] != [c["id"] for c in reversed(calls)]:
+        raise ValueError("Expected two reversed Ling-3.3 observations")
+
+    limit = min(64, max_tokens)
+    yield "claude-code", "/v1/messages", dict(template, stream=False, max_tokens=limit)
+    # Keep the client system blocks, effort and thinking settings. Replay
+    # the recorded calls under their own schema without invoking a tool.
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+    tools = [*template["tools"], {"name": "get", "input_schema": schema}]
+    history = [user, *[m for m in template["messages"] if m["role"] == "system"],
+               {"role": "assistant", "content": calls}]
+    swapped = [dict(r, content=s["content"]) for r, s in zip(results, reversed(results))]
+    for name, blocks in [("warm", results), ("reversed", results), ("ordered", results[::-1]), ("swapped", swapped)]:
+        yield name, "/v1/messages", dict(template, stream=False, temperature=0, tools=tools,
+                                         max_tokens=1 if name == "warm" else limit,
+                                         messages=[*history, {"role": "user", "content": blocks}])
+
+    # The ordinary tool case permits a model to answer in prose. Force a
+    # named function and separately require the same object as a JSON reply.
+    request = responses_body([("user", "Use the number 1 as n.")], False, None, False, limit)
+    schema = dict(schema, additionalProperties=False)
+    named = {"type": "function", "name": "get"}
+    yield "strict-call", "/v1/responses", dict(request, tools=[dict(named, strict=True, parameters=schema)],
+                                               tool_choice=named, parallel_tool_calls=False)
+    fmt = {"type": "json_schema", "name": "number", "strict": True, "schema": schema}
+    yield "strict-json", "/v1/responses", dict(request, text={"format": fmt})
+
+
+def ling33_replay(args, key):
+    runs, failures = {}, []
+    for name, path, body in ling33_cases(args.max_tokens):
+        messages = path == "/v1/messages"
+        headers = {"anthropic-version": "2023-06-01"} if messages else None
+        before = log_size(args.log)
+        reply = post(args.url, key, path, body, headers)
+        out = normalize_messages(reply) if messages else normalize_responses(reply)
+        time.sleep(0.3)
+        seen = admitted(args.log, before)
+        if len(seen) != 1 or int(seen[0][0]) != out["input_tokens"] or out["output_tokens"] <= 0:
+            raise ValueError(f"{name}: expected a single matching admission and nonempty generation, got {seen}")
+        status = reply["stop_reason"] if messages else reply["status"]
+        if not messages and status != "completed":
+            failures.append(f"{name} response status {status}")
+        runs[name] = {"prompt": seen[0], "output": out, "status": status}
+        print(f"{name:12s} prompt={seen[0]} out={out['output_tokens']}", flush=True)
+    if runs["reversed"] != runs["ordered"]:
+        failures.append("parallel observation order changed the prompt or output")
+    if runs["reversed"]["prompt"][1] == runs["swapped"]["prompt"][1]:
+        failures.append("swapping result values did not change the prompt hash")
+
+    def valid(obj):
+        return isinstance(obj, dict) and obj.keys() == {"n"} and type(obj["n"]) is int
+
+    calls = runs["strict-call"]["output"]["calls"]
+    if len(calls) != 1 or calls[0][0] != "get" or not valid(calls[0][1]):
+        failures.append("expected a single forced get call with an integer argument")
+    try:
+        obj = json.loads(runs["strict-json"]["output"]["text"])
+    except json.JSONDecodeError:
+        obj = None
+    if not valid(obj):
+        failures.append("expected a strict JSON object with one integer field n")
+    return runs, failures
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -182,13 +261,20 @@ def main():
     parser.add_argument("--image")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--out")
+    parser.add_argument("--ling33-replay", action="store_true", help="include local Ling-3.3 tool and schema checks")
     args = parser.parse_args()
+    if args.ling33_replay and (not args.log or urlsplit(args.url).hostname not in ("localhost", "127.0.0.1", "::1")):
+        parser.error("--ling33-replay requires --log and a loopback --url")
     key = open(args.key_file).read().strip()
     record = get(args.url, key, "/v1/models")["data"][0]
     model = record["id"]
     vision = bool((record.get("capabilities") or {}).get("vision"))
     image = base64.b64encode(open(args.image, "rb").read()).decode() if args.image and vision else None
     results, failures = [], []
+    if args.ling33_replay:
+        if "ling-3.3" not in model.lower():
+            parser.error("--ling33-replay requires a Ling-3.3 server")
+        replay, failures = ling33_replay(args, key)
     for name, turns, tools, case_image in cases(image):
         for thinking in (False, True):
             row = {"case": name, "thinking": thinking}
@@ -228,6 +314,8 @@ def main():
                   f"in={reference['input_tokens']} out={reference['output_tokens']} calls={reference['calls']} "
                   f"text={reference['text'][:60]!r}", flush=True)
     summary = {"model": model, "vision": vision, "cases": results, "failures": failures}
+    if args.ling33_replay:
+        summary["ling33_replay"] = replay
     if args.out:
         with open(args.out, "w") as f:
             json.dump(summary, f, indent=1)
