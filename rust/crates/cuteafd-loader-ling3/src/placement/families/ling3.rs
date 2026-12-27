@@ -241,12 +241,8 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
             let slots = usize::try_from(workspace::peer_slots(s.prefill.waves))
                 .map_err(|_| Refusal::Overflow("ling3 peer exchange"))?;
-            let peer = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(slots, receive, s.peer_diagnostics)
-                .map_err(refusal)?;
-            for (name, bytes) in [("peer.recv", peer.receive_bytes * slots), ("peer.control", peer.control_bytes),
-                ("peer.progress", peer.progress_bytes)] {
-                owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
-            }
+            components.extend(p::serving::abortable_peer_components(&at("peer"), "TP2 peer exchange",
+                location, live, &vec![receive; slots], s.peer_diagnostics, maximum)?);
         }
         if gpu == head {
             owners.push(("ling3.head.blas".into(), cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,

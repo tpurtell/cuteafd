@@ -66,6 +66,26 @@ pub fn host_ledger(solved: &ResolvedPlan, quota: u64, family: &str) -> Result<Ho
         headroom_bytes: available.saturating_sub(peak), shortfall_bytes: peak.saturating_sub(available), items })
 }
 
+/// One end of an abortable peer exchange. Keep the aggregate receive
+/// owner used by startup reconciliation, but round the actual slot requests.
+/// Small slots and the word owners join the device's shared block pool.
+pub fn abortable_peer_components(prefix: &str, group: &str, location: Location, lifetime: Lifetime,
+    sizes: &[usize], diagnostics: bool, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    let mut receives = crate::serving_capacity::peer_storage::peer_exchange_requests(sizes, diagnostics)
+        .map_err(|error| Refusal::InvalidFact(format!("{prefix}: {error}")))?;
+    let words = receives.split_off(sizes.len());
+    let total = receives.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+        .ok_or(Refusal::Overflow("peer receive slots"))?;
+    let mut components = Vec::new();
+    for (name, bytes) in std::iter::once(("recv", total))
+        .chain(["control", "progress"].into_iter().zip(words)).chain([("abort", 256)]) {
+        let owner = Allocation::buffer(format!("{prefix}.{name}"), location, bytes, lifetime, Category::Transport, group);
+        components.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum));
+    }
+    components.extend(request_list_tail(&format!("{prefix}.recv"), location, lifetime, receives, maximum)?);
+    Ok(components)
+}
+
 fn startup_graph_source(id: &str) -> String { format!("startup graphs: {id}") }
 
 /// Executable residency is opaque driver storage, not a ledger allocation.
@@ -442,6 +462,24 @@ impl ServingOwners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_slots_round_separately_without_rounding_the_receive_owner_again() {
+        let gpu = Location::coordinator(0);
+        let slot = 2752 * 4096 * 4;
+        for slots in [12, 18] {
+            let mut components = abortable_peer_components("peer", "exchange", gpu, Lifetime::TARGET,
+                &vec![slot; slots], false, 1).unwrap();
+            fixed_request_tails(&mut components, 1, &[]).unwrap();
+            let tails = components.iter().filter_map(|component| match &component.kind {
+                ComponentKind::AllocationGranularity(owner) => Some(owner),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(tails.len(), 1);
+            assert_eq!(tails[0].requests(), vec![43 << 20; slots]);
+            assert_eq!(tails[0].bytes().unwrap(), (slots as u64) << 20);
+        }
+    }
 
     #[test]
     fn blas_borrowers_union_by_thread_device_and_backend_lifetime() {
