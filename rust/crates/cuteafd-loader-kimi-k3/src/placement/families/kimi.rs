@@ -875,8 +875,11 @@ impl Recipe for KimiRecipe {
                     ResidentWeight::from_allocation(&owner, ResidentWeights(fixed.weights)),
                     ByteCurve::fixed(fixed.weights, self.maximum_pages)));
             }
-            contract.components.push(Component::allocation(owner,
-                ByteCurve::fixed(fixed.bytes, self.maximum_pages), false, self.maximum_pages));
+            contract.components.push(if matches!(fixed.group.as_str(), allocation::CONTEXT_ESTIMATE | allocation::GRAPH_RESERVE) {
+                Component::fixed_occupancy(owner, self.maximum_pages)
+            } else {
+                Component::allocation(owner, ByteCurve::fixed(fixed.bytes, self.maximum_pages), false, self.maximum_pages)
+            });
         }
         if self.hop_spec.row_bytes > 0 {
             for (option, modes) in profiles.iter().enumerate() {
@@ -1430,6 +1433,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn planned_context_and_graphs_survive_gpu_reserve() {
+        let bytes = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
+        cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), unsampled_cards: true,
+            ..Default::default() }.scoped(|| {
+            let mut recipe = recipe();
+            recipe.fixed.push(FixedOwner { rank: 0, category: Category::Runtime,
+                group: allocation::CONTEXT_ESTIMATE.into(), bytes, weights: 0,
+                lifetime: Lifetime::RESIDENT, basis: Basis::Estimated });
+            let graphs = allocation::graph_reserve_demands(
+                crate::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 1, true).unwrap();
+            assert!(graphs[0].bytes > 0);
+            recipe.fixed.extend(graphs.iter().map(FixedOwner::ready));
+            let admitted = recipe.admit(single(), budgets(&[(96 << 30, 96 << 30)], 0, &[0], &[]).unwrap()).unwrap();
+            let items = admitted.solved.items(Location::coordinator(0)).unwrap();
+            for (group, expected) in [(allocation::CONTEXT_ESTIMATE, bytes), (allocation::GRAPH_RESERVE, graphs[0].bytes)] {
+                assert_eq!(items.iter().filter(|item| item.group == group)
+                    .map(|item| item.bytes).collect::<Vec<_>>(), [expected], "{group}");
+            }
+        });
     }
 
     #[test]

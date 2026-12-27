@@ -1316,6 +1316,49 @@ pub mod tests {
     }
 
     #[test]
+    fn gpu_reserve_keeps_the_planned_or_sampled_context_once() {
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
+        let total = inventory::PRO_TOTAL_BYTES;
+        let arch = ArchContext::coordinator(total, None);
+        let mut planned = inputs(&cfg, 2, total);
+        planned.context = planner::Context::automatic(planned.max_context);
+        // Header plans charge selected programs separately from the context.
+        for (rank, (_, baseline)) in planned.gpus.iter_mut().enumerate() {
+            *baseline = Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 };
+            planned.pending_code[rank] = inventory::loaded_code_allowance("glmf", "exl3", true,
+                rank as u8, &arch, None).bytes;
+        }
+        for unsampled_cards in [true, false] {
+            for bytes in [0, 200 << 20] {
+                let run = |policy: MemoryPolicy| policy.scoped(|| {
+                    let mut input = if unsampled_cards { planned.clone() } else { sampled(&planned) };
+                    input.headroom_bytes = reserve::gpu("glm5_flash");
+                    contract(&input).unwrap().solved
+                });
+                // The same explicit headroom without replacing built-in reserves.
+                let reference = run(MemoryPolicy { unsampled_cards, family_reserve: Some(bytes),
+                    memory_padding: Some(0), ..Default::default() });
+                let actual = run(MemoryPolicy { unsampled_cards, gpu_reserve: Some(bytes),
+                    ..Default::default() });
+                for rank in 0..2 {
+                    let items = actual.items(planner::Location::coordinator(rank)).unwrap();
+                    let contexts = items.iter().filter(|item| item.group == "context+modules"
+                        || sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
+                    assert_eq!(contexts.len(), 1, "gpu{rank}, unsampled={unsampled_cards}, reserve={bytes}");
+                    assert_eq!(contexts[0].bytes, arch.context_bytes);
+                    assert_eq!(contexts[0].group == "context+modules", unsampled_cards);
+                    assert_eq!(actual.budgets[rank as usize].headroom, bytes + if unsampled_cards { 68 << 20 } else { 0 });
+                }
+                assert_eq!(actual.pool_tokens, reference.pool_tokens);
+                assert_eq!(actual.decisions, reference.decisions);
+                assert_eq!(actual.facts, reference.facts);
+                assert_eq!(actual.phases, reference.phases);
+            }
+        }
+    }
+
+    #[test]
     fn planner_equals_runtime_glm5_flash() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
         for (ranks, capacity) in [(1, 32 << 30), (1, inventory::PRO_TOTAL_BYTES), (2, inventory::PRO_TOTAL_BYTES)] {

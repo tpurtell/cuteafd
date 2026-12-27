@@ -287,7 +287,7 @@ pub fn is_blas_occupancy(allocation: &Allocation) -> bool {
 /// borrowers are resident from the phase the allowance names: the conversion
 /// changes nothing in any phase budget, it only lets a Ready-time occupancy
 /// check see the bytes. The converted allocations persist under policy reserve
-/// overrides via [`is_blas_occupancy`]. V4.1 does this (#1635); the reserved
+/// overrides. V4.1 does this (#1635); the reserved
 /// form stays the default for families that create their pools later.
 pub fn blas_occupancy(components: Vec<Component>) -> Vec<Component> {
     components.into_iter().enumerate().map(|(index, mut component)| {
@@ -301,7 +301,7 @@ pub fn blas_occupancy(components: Vec<Component>) -> Vec<Component> {
         let allocation = Allocation::buffer(format!("blas.occupancy.{index}"), allowance.location,
             allowance.bytes, allowance.lifetime, Category::Runtime, allowance.source.clone());
         component.kind = ComponentKind::Allocation {
-            template: allocation, shape: Vec::new(), offset: None, deferred: false,
+            template: allocation, shape: Vec::new(), offset: None, deferred: false, replaceable: false,
         };
         component
     }).collect()
