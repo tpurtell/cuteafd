@@ -338,7 +338,12 @@ fn real_one_card_push_matches_mount() -> Result<()> {
         let layer = [layer(prefix)?];
         eprintln!("codes {mix:?}: {prefix}, {} bytes", layer[0].arena_bytes);
         // The dense target is the same each time: with its bytes once, afterwards the experts alone.
-        if at == 0 { check_group(&view, &library, None, 0, &layer)?; } else { crate::shared::memory::push_fitq2::check_landing(&snapshot, &layer)?; }
+        if at > 0 { crate::shared::memory::push_fitq2::check_landing(&snapshot, &layer)?; continue; }
+        with_contract::<_, 1>(&view, None, 0, |plans, contract, [demand]| {
+            eprintln!("dense core, embedding and head: {} bytes", plans[0].layout().bytes());
+            push_fitq2_dense::check_group_landing(&view, [plans[0].layout().clone()], contract, [demand.staging.bytes()?], &layer,
+                |n| mounted(&library, &plans[n]))
+        })?;
     }
     Ok(())
 }

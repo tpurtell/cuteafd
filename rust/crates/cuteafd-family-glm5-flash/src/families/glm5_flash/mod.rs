@@ -1829,9 +1829,10 @@ mod prefill_plan_tests {
         assert!(refusal(&args).contains("requires all its experts"));
         args.local_experts = true;
         let sparks = EngineArgs { local_experts: false, peers: Some("127.0.0.1:1".into()), ..args.clone() };
-        for args in [&args, &sparks] {
+        let one_card = EngineArgs { split_device: None, ..sparks.clone() };
+        for args in [&args, &sparks, &one_card] {
             assert!(super::serve::open_serving(args, true).err().unwrap().to_string().contains("vision tower on a card"));
-            assert!(!refusal(args).contains("requires all its experts"));
+            assert!(!["requires all its experts", "TP2 target"].iter().any(|named| refusal(args).contains(named)));
         }
         // The same with a drafter, on both cards or on the first.
         let draft = tempfile::tempdir()?;

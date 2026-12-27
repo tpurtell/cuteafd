@@ -309,22 +309,24 @@ impl Group<'_> {
     pub(crate) fn check_refusals(
         mut self,
         admitted: &mut AdmittedGlmf,
-        devices: &[Device<'_>; 2],
+        devices: &[Device<'_>],
         package: &std::path::Path,
         plans: &[DenseRank<'_>],
         spec: &crate::shared::vision::TowerSpec,
     ) -> Result<()> {
         let tower = self.tower.context("missing RTX tower")?;
-        assert_eq!(tower.rank, 1);
-        let records = crate::shared::vision::push::tests::vision_records(devices[1].id, spec)?;
+        let last = devices.last().context("no card")?;
+        assert_eq!(tower.rank, devices.len() - 1);
+        let records = crate::shared::vision::push::tests::vision_records(last.id, spec)?;
         Tower::validate(Some(tower), devices, &records)?;
         assert!(Tower::validate(None, devices, &records).is_err());
         assert!(Tower::validate(Some(tower), devices, &Records::default()).is_err());
-        assert!(Tower::validate(Some(tower), &[devices[1], devices[0]], &records).is_err());
+        let others: Vec<_> = devices.iter().map(|device| Device { id: device.id ^ 1, ..*device }).collect();
+        assert!(Tower::validate(Some(tower), &others, &records).is_err());
         let layout = crate::shared::experts::rtx::dense::RankLayout::new(
             records.operands,
             records.steps,
-            devices[1].id,
+            last.id,
         )?;
         assert_eq!(layout.host_staging, tower.staging);
         assert_eq!(
@@ -341,7 +343,7 @@ impl Group<'_> {
         let err = prepare(
             self.view,
             admitted,
-            &devices.map(|d| d.id),
+            &devices.iter().map(|d| d.id).collect::<Vec<_>>(),
             package,
             plans,
             self.attention,
