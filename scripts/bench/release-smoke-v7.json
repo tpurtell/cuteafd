@@ -889,8 +889,8 @@
         "EXPERT_PORT": "27000",
         "EXPERT_BACKEND": "local",
         "SPECULATOR": "mtp",
-        "MODEL_ID": "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1",
-        "MODEL_REVISION": "888306bd3996d6317758c07df50622829259ad17"
+        "MODEL_ID": "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1",
+        "MODEL_REVISION": "73a050c27b8c488c65acd6d1c74e45ff02be5fab"
       }
     },
     {

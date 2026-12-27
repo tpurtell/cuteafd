@@ -676,8 +676,7 @@ fn prefill(from: usize, rows: usize) -> Vec<(usize, usize)> { (from..from + rows
 /// that computed it. With main memory for snapshots and without. Off unless asked for, and nothing for a short system
 /// part.
 ///
-/// Not here: a cut that would fall into the rows of an image. The shared plan moves it in front of the image; a test with
-/// this family's images belongs here once it serves them (#1401).
+/// With this family's images: [`a_new_conversation_with_an_image_goes_on_at_the_first_user_message`] and the two tests behind it.
 #[test]
 fn a_new_conversation_goes_on_at_the_first_user_message() -> Result<()> {
     const SYSTEM: usize = 1101;
@@ -764,5 +763,129 @@ fn a_request_goes_on_at_the_start_of_one_of_the_last_messages() -> Result<()> {
         assert_eq!(calls, [[prefill(0, first), cold.clone()].concat(), [vec![(second, end - second)], steps(end, 4)].concat(),
             [vec![(reply, second - reply), (second, end - second)], steps(end, 4)].concat(), cold], "host {host}");
     }
+    Ok(())
+}
+
+/// The same with an image in the first user message, with main memory for snapshots and without. Another conversation
+/// behind the same tools and system prompt goes on at the first user message, whatever its image is, and runs the rows of
+/// the image behind the snapshot at their places in the grid ([`Rows`] compares every row of every call). Behind the first
+/// user message two conversations share nothing unless image and text are the same: another image under the same text
+/// goes on at the first user message and no further.
+#[test]
+fn a_new_conversation_with_an_image_goes_on_at_the_first_user_message() -> Result<()> {
+    const SYSTEM: usize = 1101;
+    let [first, second] = pictures()?;
+    let conversation = |salt: usize| format!("{}{USER}[:]{}", text(SYSTEM, 9), text(200, salt));
+    // The markers are a row each, and the image has its rows between them.
+    let prompt = SYSTEM + USER.len() + 2 + first.tokens + 200;
+    for host in [HOST, 0] {
+        let from = if host > 0 { "host" } else { "device" };
+        let (calls, encoded) = serve_media(shared(host, Some(PointBoundaries::Auto)), 8, tower(0), |client| {
+            let cold = client.picture(&conversation(1), &first).reply();
+            assert_eq!((cold.prompt, cold.hit, cold.source), (prompt, 0, "miss"), "host {host}");
+            let other = client.picture(&conversation(2), &first).reply();
+            assert_eq!((other.prompt, other.hit, other.source), (prompt, SYSTEM, from), "host {host}");
+            let changed = client.picture(&conversation(1), &second).reply();
+            assert_eq!((changed.prompt, changed.hit, changed.source), (prompt, SYSTEM, from), "host {host}");
+            let again = client.picture(&conversation(1), &first).reply();
+            assert_eq!((again.prompt, again.hit), (prompt, prompt), "host {host}");
+            // A conversation without an image shares the same start.
+            let plain = client.ask(&format!("{}{USER}{}", text(SYSTEM, 9), text(200, 1)), 4);
+            assert_eq!((plain.prompt, plain.hit, plain.source), (SYSTEM + USER.len() + 200, SYSTEM, from), "host {host}");
+            let cache = client.rest(5, 0);
+            eprintln!("host {host}, after five: {cache}");
+            assert_eq!(numbers(&cache, ["lookups", "hits", "exact_hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped"]),
+                [5, 4, 1, (3 * SYSTEM + prompt) as u64, 0, 0, 0], "host {host}: {cache}");
+        })?;
+        eprintln!("host {host}, calls: {calls:?}");
+        // Only the prompt that was there in full needed no image encoded.
+        assert_eq!(encoded, (3, 0), "host {host}");
+        let behind = [prefill(SYSTEM, prompt - SYSTEM), steps(prompt, 4)].concat();
+        let plain = SYSTEM + USER.len() + 200;
+        assert_eq!(calls, [[prefill(0, SYSTEM), behind.clone()].concat(), behind.clone(), behind, steps(prompt, 4),
+            [prefill(SYSTEM, plain - SYSTEM), steps(plain, 4)].concat()], "host {host}");
+    }
+    Ok(())
+}
+
+/// An image in front of the first user message, in the part that conversations share. The snapshot at the first user message
+/// has the image in it: a conversation with the same image goes on there, and its rows behind the image are at the places
+/// that follow the grid. One with another image at that place shares nothing, although every token is the same.
+#[test]
+fn a_shared_start_behind_an_image_is_shared_only_with_that_image() -> Result<()> {
+    let [first, second] = pictures()?;
+    let conversation = |salt: usize| format!("{}[:]{}{USER}{}", text(800, 9), text(300, 8), text(200, salt));
+    let system = 800 + 2 + first.tokens + 300;
+    let prompt = system + USER.len() + 200;
+    for host in [HOST, 0] {
+        let from = if host > 0 { "host" } else { "device" };
+        let (calls, encoded) = serve_media(shared(host, Some(PointBoundaries::Auto)), 8, tower(0), |client| {
+            let cold = client.picture(&conversation(1), &first).reply();
+            assert_eq!((cold.prompt, cold.hit, cold.source), (prompt, 0, "miss"), "host {host}");
+            let other = client.picture(&conversation(2), &first).reply();
+            assert_eq!((other.prompt, other.hit, other.source), (prompt, system, from), "host {host}");
+            let changed = client.picture(&conversation(3), &second).reply();
+            assert_eq!((changed.prompt, changed.hit, changed.source), (prompt, 0, "miss"), "host {host}");
+            // The second image has its own start by now.
+            let its_own = client.picture(&conversation(4), &second).reply();
+            assert_eq!((its_own.prompt, its_own.hit, its_own.source), (prompt, system, from), "host {host}");
+            let cache = client.rest(4, 0);
+            eprintln!("host {host}, after four: {cache}");
+            assert_eq!(numbers(&cache, ["lookups", "hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped"]),
+                [4, 2, 2 * system as u64, 0, 0, 0], "host {host}: {cache}");
+        })?;
+        eprintln!("host {host}, calls: {calls:?}");
+        // Where the snapshot has the image, nothing is encoded again.
+        assert_eq!(encoded, (2, 0), "host {host}");
+        let behind = [prefill(system, prompt - system), steps(prompt, 4)].concat();
+        let cold = [prefill(0, system), behind.clone()].concat();
+        assert_eq!(calls, [cold.clone(), behind.clone(), cold, behind], "host {host}");
+    }
+    Ok(())
+}
+
+/// No snapshot ends inside an image. A client goes away while the first unit of its prompt is computed, which ends in
+/// the middle of an image of 320 rows: nothing is kept, and the client that comes back computes all of it. (The 129 rows
+/// in front of the image could be kept; the loop skips the capture instead.) A client that goes away one unit later,
+/// behind the image, leaves a snapshot with the image in it, and the one that comes back goes on there, at the places
+/// that follow the grid.
+#[test]
+fn a_client_that_leaves_inside_an_image_leaves_no_snapshot() -> Result<()> {
+    let [image, _] = ramps(640, 512)?;
+    assert_eq!(image.tokens, 320);
+    // The opening marker is row 128, the image is rows 129 to 448, and the units end at rows 256 and 512.
+    let (inside, behind, rows) = (format!("{}[:]{}", text(128, 1), text(300, 2)), format!("{}[:]{}", text(128, 5), text(300, 6)), 128 + 2 + 320 + 300);
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
+    let (calls, _) = serve_media(plan, 8, tower(0), |client| {
+        let leave = |prompt: &str, at: usize| {
+            let (mut request, events) = native_request(prompt, 4);
+            request.media.push(image.clone());
+            *client.leaving.lock().unwrap() = Some((at, events));
+            client.queue.blocking_send(request).expect("the scheduler runs");
+        };
+        // At rest once the cache has looked up `lookups` requests: before that the loop has not seen the one that leaves.
+        let rest = |lookups: u64, requests: u64, parked: u64| loop {
+            let cache = client.rest(requests, parked);
+            if cache["lookups"] == lookups { break cache; }
+            std::thread::yield_now();
+        };
+        leave(&inside, 0);
+        let cache = rest(1, 0, 0);
+        eprintln!("after the client left inside the image: {cache}");
+        assert_eq!(numbers(&cache, ["capture_skips", "captures_prompt", "pages_retained"]), [1, 0, 0], "{cache}");
+        let back = client.picture(&inside, &image).reply();
+        assert_eq!((back.prompt, back.hit), (rows, 0));
+        leave(&behind, 256);
+        let cache = rest(3, 1, 1);
+        eprintln!("after the client left behind the image: {cache}");
+        let back = client.picture(&behind, &image).reply();
+        assert_eq!((back.prompt, back.hit), (rows, 512));
+        let cache = client.rest(2, 1);
+        assert_eq!(numbers(&cache, ["restore_failures", "capture_skips"]), [0, 1], "{cache}");
+    })?;
+    eprintln!("calls: {calls:?}");
+    let cold = [prefill(0, rows), steps(rows, 4)].concat();
+    assert_eq!((calls[0][0], &calls[1], calls[2][0]), ((0, 256), &cold, (0, 256)));
+    assert_eq!(calls[3], [vec![(512, rows - 512)], steps(rows, 4)].concat());
     Ok(())
 }

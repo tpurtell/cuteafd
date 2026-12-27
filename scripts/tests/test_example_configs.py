@@ -91,6 +91,7 @@ CHECKPOINTS = {
     "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
+    "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1": {**QWEN, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1": {**QWEN, "quantization_config": {"quant_method": "exl3"}},
     "nvidia/Qwen3.8-Flash-Next-NVFP4": {**QWEN, "quantization_config": {"quant_method": "modelopt", **NVFP4_GROUPS}},
     "Qwen/Qwen3.5-9B": {"model_type": "qwen3_5", "text_config": {
@@ -887,7 +888,19 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         assert identity not in cards
         cards.add(identity)
     # Kimi K3 Core-K6 left the current manifest with its weights (#1351); v6 stays as history.
-    kept = {(e["family"], _effective(e, v6)["MODEL_ID"], len(e["gpus"]), len(e["sparks"]))
+    # #1484: qwen38-exl3-min switched from deleted PLE-FP8-v1 (historical v6/v9 card) to K4.25-v1.
+    qwen4_retired = "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1"
+    qwen4_active = "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1"
+    qwen4_active_rev = "73a050c27b8c488c65acd6d1c74e45ff02be5fab"
+    qwen_entry, = [e for e in v7["entries"] if e["name"] == "qwen38-exl3-min"]
+    assert qwen_entry["set"]["MODEL_ID"] == qwen4_active
+    assert qwen_entry["set"]["MODEL_REVISION"] == qwen4_active_rev
+    assert keys(ROOT / qwen_entry["config"])["MODEL_ID"] == qwen4_active
+    assert keys(ROOT / qwen_entry["config"])["MODEL_REVISION"] == qwen4_active_rev
+    kept = {(e["family"],
+             qwen4_active if e["name"] == "qwen38-exl3-min" and _effective(e, v6)["MODEL_ID"] == qwen4_retired
+             else _effective(e, v6)["MODEL_ID"],
+             len(e["gpus"]), len(e["sparks"]))
             for e in v6["entries"] if e["name"] not in V7_RETIREMENTS | {"kimi-k3-max"}}
     assert cards == kept | {("hy4_flash", HY4_MC, 1, n) for n in (1, 4)} | {
         ("inkling2_mini", "thinkingmachines/Inkling-2-Mini", 1, 0),
@@ -896,7 +909,8 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         ("hy4", HY4_FULL_MC, 1, 4),
         ("hy4", HY4_FULL_MC, 2, 6),
     }
-    primary = {(f, m, g) for f, m, g, n in cards if (f, m) not in V9_RETIRED_CELLS}
+    primary = {(f, qwen4_retired if (f, m) == ("qwen4", qwen4_active) else m, g)
+               for f, m, g, n in cards if (f, m) not in V9_RETIRED_CELLS}
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}

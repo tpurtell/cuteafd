@@ -244,7 +244,8 @@ impl<'a> DeploymentSpec<'a> {
     fn build(report: &'a PlanReport, options: &'a DeploymentOptions,
         native: Option<&'a crate::plan::exlr8_native_plan::NativePlan>) -> Result<Self> {
         let family = report.family.as_deref().context("deployment requires a recognized family")?;
-        let memory_layout = report.memory_layout.as_ref().context("deployment requires a memory layout")?;
+        let memory_layout = report.memory_layout.as_ref().with_context(|| format!("deployment requires a memory layout: {}",
+            report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ")))?;
         ensure!((1..=2).contains(&options.rtx_gpus), "deployment requires one or two RTX GPUs");
         let layers = report.spark_expert_layers();
         let ranks = report.spark_expert_world();
@@ -517,6 +518,7 @@ mod tests {
                 notes: Vec::new(),
             }),
             card_memory_sample: None,
+            untabled_baseline_bytes: 0,
             memory_policy_lines: Vec::new(),
             solver_placement: None,
             solved_spark_expert_layers: None,

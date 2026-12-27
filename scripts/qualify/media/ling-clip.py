@@ -21,6 +21,16 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--pan-rgb", type=Path, help="verified apple.jpg pan from decode_file_pan")
+    args = parser.parse_args()
+    if args.backend == "cpu":
+        from cpu_reference import disable_thp
+        disable_thp()
+
 import numpy as np
 from PIL import Image
 from safetensors import safe_open
@@ -195,9 +205,4 @@ def main(out, backend, pan_rgb=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--pan-rgb", type=Path, help="verified apple.jpg pan from decode_file_pan")
-    args = parser.parse_args()
     main(args.output, args.backend, args.pan_rgb)

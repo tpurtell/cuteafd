@@ -17,6 +17,14 @@ unit of the v8 cards it measured about 11% faster 8K prefill with flat C1
 decode, and an 8% smaller KV pool. Options and limits:
 [ERNIE 5.5 Flash](../options.md#ernie-55-flash).
 
+The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the K4 package
+on 1 RTX + 2 Sparks, `k6-compact` and dSpark, prompts of about 11,500 tokens with 9,300 in front of the first user
+message: a second conversation started in 22% of the cold time (0.59 instead of 2.70 s), with the same results as a cold
+run. The first one with a new beginning took 3.1% (0.08 s) longer. These are medians of the 5 or 6 pairs during which the
+power limit of the card held still; all 11 pairs give 23% and 3.1%. Two RTX and the other core views take the same path but
+have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns it off.
+
 | Layout | Starting config |
 |---|---|
 | 1 RTX PRO 6000 + 2 Sparks | [Min](../../examples/configs/ernie55-flash-exl3-k4-mc-min.config) |

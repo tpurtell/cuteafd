@@ -806,8 +806,7 @@ mod draft_cli_tests {
         assert_eq!(rtx_selection(&routed_args), RtxSelectionPolicy::Int8Decode);
         let snap = std::path::Path::new("/hub/models--org--GLM-5.3-Flash-FITQ2/snapshots/abc");
         routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
-        for rows in [64, 65, 128] { check_decode(routed_args.fitq_decode, rows, false).unwrap(); }
-        assert!(check_decode(routed_args.fitq_decode, 64, true).is_err());
+        for rows in [64, 65, 128] { check_decode(routed_args.fitq_decode, rows).unwrap(); }
         assert!(routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::Mul1)).is_err());
 
         for flag in ["int8", "core:int8"] {
@@ -815,12 +814,7 @@ mod draft_cli_tests {
             dense_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
             assert!(dense_args.fitq_decode.opt_in().core.dense());
             assert_eq!(rtx_selection(&dense_args) == RtxSelectionPolicy::Int8Decode, flag == "int8");
-            for rows in [64, 128, 129] {
-                for sparks in [false, true] {
-                    assert_eq!(check_decode(dense_args.fitq_decode, rows, sparks).is_ok(),
-                        rows <= 128 && !(flag == "int8" && sparks));
-                }
-            }
+            for rows in [64, 128, 129] { assert_eq!(check_decode(dense_args.fitq_decode, rows).is_ok(), rows <= 128); }
         }
     }
 
@@ -1838,15 +1832,18 @@ mod prefill_plan_tests {
         args.peers = Some("127.0.0.1:1".into());
         assert!(refusal(&args).contains("full local TP2 target"));
         args.peers = None;
-        args.draft = Some(dir.path().to_owned());
-        assert!(refusal(&args).contains("TP2 target"));
-        args.draft = None;
-        assert!(refusal(&EngineArgs { tp2_dflash: true, ..args.clone() }).contains("full local TP2 target"));
-        assert!(refusal(&EngineArgs { skip_experts: true, ..args.clone() }).contains("TP2 target"));
-        assert!(refusal(&EngineArgs { decode_graphs: false, ..args.clone() }).contains("decode graphs"));
-        let mut host = args.clone();
-        host.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Host;
-        assert!(refusal(&host).contains("GPU embedding"));
+        // The same with a drafter, on both cards or on the first.
+        let draft = tempfile::tempdir()?;
+        cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), 8192);
+        for (drafter, tp2_dflash) in [(None, false), (Some(draft.path().to_owned()), true), (Some(draft.path().to_owned()), false)] {
+            let args = EngineArgs { draft: drafter, tp2_dflash, ..args.clone() };
+            assert!(refusal(&EngineArgs { skip_experts: true, ..args.clone() }).contains("TP2 target"));
+            assert!(refusal(&EngineArgs { decode_graphs: false, ..args.clone() }).contains("decode graphs"));
+            assert!(refusal(&EngineArgs { split_device: None, ..args.clone() }).contains("TP2 target"));
+            let mut host = args;
+            host.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Host;
+            assert!(refusal(&host).contains("GPU embedding"));
+        }
         args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(128);
         for block in [64.into(), serde_json::Value::Null] {
             cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block(dir.path(), Some(block))?;
@@ -3004,7 +3001,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     let fitq2 = view.fitq2().is_some();
     if fitq2 {
         ensure!(allow_fitq2, "GLM Flash FITQ requires a full local TP2 target without Spark workers");
-        ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
+        ensure!(args.split_device.is_some() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
@@ -3043,7 +3040,8 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         })?;
     }
     if let Some(snapshot) = &args.draft {
-        if !native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head")) {
+        // A FITQ package's own mount checks its head, which it may store encoded and load as BF16.
+        if !native && !fitq2 && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head")) {
             let head = checkpoint.tensors.iter().find(|t| t.meta.name == "lm_head.weight")
                 .context("DFlash target has no supported vocabulary head")?;
             crate::shared::speculation::dflash::check_target_head_source(&head.meta, cfg.hidden, cfg.vocab_size)?;
@@ -3083,7 +3081,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
-        check_decode(args.fitq_decode, args.resolved_decode_rows(), false)?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows())?;
         // The installed programs answer for a slot package's codes (`fitq2::rtx_requests`).
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()).filter(|exl3| exl3.fitq2_abi.is_paired()) {
             args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
@@ -3393,7 +3391,7 @@ impl Opened {
                 engine::GlmfAttention { first_owner: attention.first_owner ^ 1, ..attention })?);
         }
         let geometry = if fitq2 {
-            ensure!(split && core_charge.is_some() && args.draft.is_none(),
+            ensure!(split && core_charge.is_some(),
                 "GLM Flash FITQ startup requires two local ranks and a selected core");
             inputs.representation.head = head::GlmfHeadFormat::Auto;
             let routed = self.cfg.dense[..layers].iter().filter(|&&dense| !dense).count();
@@ -3886,7 +3884,9 @@ impl Opened {
             reported_prefill(args, &core, self.experts.as_ref(), rtx_tp, !spark_layers.is_empty())?
         };
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
-        check_decode(args.fitq_decode, args.resolved_decode_rows(), !spark_layers.is_empty())?;
+        check_decode(args.fitq_decode, args.resolved_decode_rows())?;
+        // The Sparks decode native FITQ 2.0 packages alone in INT8.
+        if !fitq2 { args.fitq_decode.opt_in().check_spark_layers(!spark_layers.is_empty())?; }
         let (decode, decode_default) = if fitq2 { fitq2::runtime::reported_decode(args, &self.view) }
             else { (args.fitq_decode.opt_in().to_string(), "exact".into()) };
         cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode, &decode_default);
@@ -4018,7 +4018,8 @@ impl Opened {
         let mut native_push = None;
         let mut coordinator_push = None;
         let admission = if let Some(pending) = fitq_pending.as_mut() {
-            ensure!(push_policy == PushPolicy::Mount, "GLM Flash FITQ requires mounted weights");
+            ensure!(pending.push.is_some() == (push_policy == PushPolicy::Required),
+                "GLM Flash FITQ delivery policy changed after admission");
             if let Some(workers) = pending.workers.take() {
                 let peers = args.peers.as_deref().context("missing FITQ Spark peers")?
                     .split(',').map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
@@ -4146,7 +4147,7 @@ impl Opened {
         let mut fitq_lanes = None;
         let (embedding, ((model, mut shares), tp2)) = if let Some(pending) = fitq_pending {
             let loaded = crate::shared::placement::load_while_admitting(admission, ||
-                pending.mount(&self.cfg, &admitted, &devices))?;
+                pending.mount(&self.cfg, &admitted, &devices, media))?;
             fitq_lanes = loaded.lanes;
             (loaded.embedding, ((loaded.model, vec![loaded.peer]), None))
         } else if let Some(native) = &native_admission {

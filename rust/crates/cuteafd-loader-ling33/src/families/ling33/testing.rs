@@ -1977,6 +1977,27 @@ mod tests {
         let transferred = admission::plan_transfer(&launch, &inputs, prior).unwrap();
         assert_eq!(transferred.placement.onboard_layers, 68);
 
+        // The two cards of job #38962 as its server sampled them: the tables plan a larger pool than that sample gives,
+        // the plan command does not.
+        let sample = |rank: usize, total: u64, free: u64| format!(
+            "runtime inventory device={rank} family=\"ling33\" total_bytes={total} free_bytes={free} sms=188 phase=PreWeight\n\
+             loaded code reserved beside admission device={rank} family=\"ling33\" pending_bytes=71303168\n");
+        let log = sample(0, 101_973_491_712, 101_278_023_680) + &sample(1, 101_970_345_984, 101_266_489_344);
+        let pool = |sampled: bool| {
+            let mut options = options.clone();
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![101_973_491_712, 101_970_345_984];
+            layout.card_memory_samples = sampled.then(||
+                cuteafd_loader_plan::plan::card_memory::CardMemorySamples::parse_log("server.log", &log).unwrap());
+            let report = input.plan(&options).unwrap();
+            assert!(report.fits, "{:?}", report.hints);
+            assert_eq!(report.card_memory_sample.is_some(), sampled);
+            report.solver_placement.unwrap().pool_tokens
+        };
+        let (tables, server) = (pool(false), pool(true));
+        let command = cuteafd_core::memory_policy::MemoryPolicy { unsampled_cards: true, ..Default::default() }.scoped(|| pool(false));
+        assert!(command <= server && server < tables, "command {command}, server {server}, tables {tables}");
+
         // 2. 2bpw also fits 1xRTX + 1 Spark (EP1xTP1)!
         let ep1tp1 = input
             .plan(&PlanOptions {

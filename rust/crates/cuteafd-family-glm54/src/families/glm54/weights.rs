@@ -82,11 +82,11 @@ pub fn matrix_shape(cfg: &GlmLoopConfig, layer: usize, matrix: Matrix, gpus: usi
 /// What goes into one region, encoded matrices aside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fill {
-    /// The `rows` of a tensor with `stride` bytes a row, from byte `at` of the region on.
-    Slice { region: String, at: usize, part: PhysicalPart, stride: usize, rows: Range<usize> },
+    /// Byte `columns` of `rows` from a tensor with `stride` bytes a row, from byte `at` of the region on.
+    Slice { region: String, at: usize, part: PhysicalPart, stride: usize, rows: Range<usize>, columns: Range<usize> },
     /// `kv_b` of these heads, taken apart into its two regions.
     KvB { tensor: String, part: PhysicalPart, heads: Range<usize> },
-    /// An `int8row` matrix, which the host decodes.
+    /// A host-decoded matrix (`int8row` embedding, input-rotated `lm_head`, or decoded `kv_a`), via `Bf16Rows`.
     Rows { tensor: String },
     /// cos and sin of every position.
     Angles,
@@ -96,7 +96,7 @@ impl Fill {
     /// The regions it writes, with the bytes in each.
     pub fn bytes(&self, cfg: &GlmLoopConfig, regions: &BTreeMap<String, usize>) -> Vec<(String, usize)> {
         match self {
-            Self::Slice { region, rows, stride, .. } => vec![(region.clone(), rows.len() * stride)],
+            Self::Slice { region, rows, columns, .. } => vec![(region.clone(), rows.len() * columns.len())],
             Self::KvB { tensor, heads, .. } => KV_B.iter().zip([cfg.qk_nope_head_dim, cfg.v_head_dim])
                 .map(|(half, dim)| (format!("{tensor}.{half}"), heads.len() * dim * cfg.kv_lora_rank * 2)).collect(),
             Self::Rows { tensor } => vec![(tensor.clone(), regions.get(tensor).copied().unwrap_or(0))],
@@ -132,18 +132,22 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
             let found = catalog.get(&tensor)?;
             let element = match &found.stored {
                 Stored::Exact(dtype) => if *dtype == cuteafd_core::DType::F32 { 4 } else { 2 },
-                Stored::Int8Row => { out.push(Fill::Rows { tensor }); at = extent.bytes(); continue; }
+                Stored::Int8Row | Stored::Decoded { .. } => { out.push(Fill::Rows { tensor }); at = extent.bytes(); continue; }
                 Stored::Fitq { .. } => bail!("{tensor} is encoded and has no region of its own"),
             };
             let (height, stride) = match found.shape[..] { [n, k] => (n, k * element), _ => (1, found.shape.iter().product::<usize>() * element) };
             let split = core_split(tensor.strip_suffix(".weight").unwrap_or(&tensor), AttentionPlacement::Context);
-            let rows = match split.filter(|_| gpus > 1) {
-                Some(CoreSplit::Output) => gpu * (height / gpus)..(gpu + 1) * (height / gpus),
-                Some(CoreSplit::Input) => bail!("{tensor}: only an encoded matrix can be split by its inputs"),
-                Some(CoreSplit::Whole) | None => 0..height,
+            let (rows, columns) = match split.filter(|_| gpus > 1) {
+                Some(CoreSplit::Output) => (gpu * (height / gpus)..(gpu + 1) * (height / gpus), 0..stride),
+                Some(CoreSplit::Input) => {
+                    ensure!(stride % (gpus * element) == 0, "{tensor}: {gpus} cards cannot split {stride}-byte rows");
+                    let width = stride / gpus;
+                    (0..height, gpu * width..(gpu + 1) * width)
+                }
+                Some(CoreSplit::Whole) | None => (0..height, 0..stride),
             };
-            let bytes = rows.len() * stride;
-            out.push(Fill::Slice { region: region.clone(), at, part: part(&tensor)?, stride, rows });
+            let bytes = rows.len() * columns.len();
+            out.push(Fill::Slice { region: region.clone(), at, part: part(&tensor)?, stride, rows, columns });
             at += bytes;
         }
         ensure!(at == extent.bytes(), "{region}: {at} bytes for a region of {}", extent.bytes());
@@ -193,12 +197,30 @@ pub fn stage(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context
     let mut window = Vec::new();
     for fill in fills {
         match fill {
-            Fill::Slice { region, at, part, stride, rows } => {
-                for start in rows.clone().step_by((WINDOW / stride).max(1)) {
-                    let count = (WINDOW / stride).max(1).min(rows.end - start);
-                    window.resize(count * stride, 0);
-                    reader.read_exact_at(part, (start * stride) as u64, &mut window)?;
-                    sink.write_view(region, at + (start - rows.start) * stride, &window)?;
+            Fill::Slice { region, at, part, stride, rows, columns } => {
+                let width = columns.len();
+                if *columns == (0..*stride) {
+                    let batch = (WINDOW / stride).max(1);
+                    for start in rows.clone().step_by(batch) {
+                        let count = batch.min(rows.end - start);
+                        window.resize(count * stride, 0);
+                        reader.read_exact_at(part, (start * stride) as u64, &mut window)?;
+                        sink.write_view(region, at + (start - rows.start) * stride, &window)?;
+                    }
+                } else {
+                    let batch = (WINDOW / (stride + width)).max(1);
+                    let mut packed = Vec::new();
+                    for start in rows.clone().step_by(batch) {
+                        let count = batch.min(rows.end - start);
+                        window.resize(count * stride, 0);
+                        reader.read_exact_at(part, (start * stride) as u64, &mut window)?;
+                        packed.clear();
+                        packed.reserve(count * width);
+                        for row in window.chunks_exact(*stride) {
+                            packed.extend_from_slice(&row[columns.clone()]);
+                        }
+                        sink.write_view(region, at + (start - rows.start) * width, &packed)?;
+                    }
                 }
             }
             Fill::KvB { tensor, part, heads } => {

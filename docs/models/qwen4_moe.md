@@ -43,6 +43,13 @@ and individual E4M3 FP8 routed expert projections with FP32 128×128 block scale
   depends on the row count ([FITQ INT8 prefill](../options.md#fitq-int8-prefill)). `PREFILL_ROWS`
   moves the splits, so fidelity and A/B cards that are compared must use the
   same value.
+- The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+  more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with
+  FITQ2-K3 on 1 RTX, DFlash2 and FP8 KV, prompts of about 11,500 tokens with 9,300 in front of the first user message:
+  a second conversation started in 21% of the cold time (0.11 instead of 0.53 s), with the same results as a cold run.
+  The first one with a new beginning took 1.6% (8 ms) longer; both are medians of 5 pairs. The other checkpoints,
+  native MTP, two RTX, Sparks and prompts with images take the same path but have not been measured.
+  `PREFIX_POINT_BOUNDARIES=0` turns it off.
 - KV precision: `GQA_KV_CACHE=fp8|bf16|i8|i8:i4|i4|i4m|i8:i4m|i4mr` (default
   `fp8`), forwarded as `--gqa-kv-cache`. Every layout admits with its own native
   record programs and record bytes. Opt-in BMS (`i4m`, `i8:i4m`, and rotated
@@ -246,6 +253,11 @@ The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 Full release builds include all Qwen4 MoE FITQ 2.0 expert packages in the build registry.
 A WIP build selects the package from the checkpoint named in its config.
+A FITQ 2.0 package with its complete BF16 vision tower serves images from an RTX. `VISION=auto` takes the card that leaves
+the larger KV pool. It serves text only when the package has no complete tower or no valid
+`preprocessor_config.json`, or the pool floor leaves no room; the launcher then prints `vision auto disabled:` with the
+reason. `VISION=rtx` or `rtx:N` is refused in those cases.
+`VISION=spark` is not supported with FITQ 2.0.
 Decode defaults to INT8 when the package includes INT8 decode programs, for the dense core and for the
 experts, on RTX and on Sparks. Experts with `fq5` or `fq5p5` codes have no such programs and decode at
 16 bits beside an INT8 core. With 2 Sparks, INT8 decode measured the same quality as 16 bits and shorter decode

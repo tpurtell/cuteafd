@@ -11,6 +11,7 @@ use clap::Parser;
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ling33::families::ling33::{testing::official_config, Ling33Config};
+use serde_json::json;
 use std::cell::Cell;
 
 /// Rows of the prompt, and the ones among them whose states are kept.
@@ -60,7 +61,12 @@ fn with_records(gpus: usize, kv: MlaKvLayout, run: impl for<'a> FnOnce(Rig<'a>) 
 fn read(path: &Path) -> Result<(Value, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
     let end = 8 + u64::from_le_bytes(bytes[..8].try_into()?) as usize;
-    Ok((serde_json::from_slice(&bytes[8..end])?, bytes[end..].to_vec()))
+    assert_eq!(end % 8, 0);
+    let header: Value = serde_json::from_slice(&bytes[8..end])?;
+    let mut expected = serde_json::to_vec(&header)?;
+    expected.resize(expected.len().next_multiple_of(8), b' ');
+    assert_eq!(&bytes[8..end], expected.as_slice());
+    Ok((header, bytes[end..].to_vec()))
 }
 
 /// Both files have every layer once, in the right shapes, with the numbers that were in the buffers of GPU 0 at the end of the
@@ -80,7 +86,7 @@ fn a_file_has_the_numbers_of_every_layer() -> Result<()> {
             let dir = tempfile::tempdir()?;
             for decoded in [false, true] {
                 row.set(if decoded { FIRST } else { 0 });
-                let dump = record(&rig.backend, &recording, &text(), decoded, usize::from(decoded))?;
+                let dump = record(&rig.backend, &recording, &text(), decoded, usize::from(decoded), None)?;
                 let path = dir.path().join(format!("{decoded}.safetensors"));
                 write(&path, &dump, &[("mode", "test".into())])?;
                 assert!(write(&path, &dump, &[]).is_err(), "a file that is there is written over");
@@ -130,6 +136,63 @@ fn a_file_has_the_numbers_of_every_layer() -> Result<()> {
     Ok(())
 }
 
+/// The places of a prompt with an image: T, H and W of row `row`, each another number.
+struct Places(Cell<usize>);
+
+impl RowPositions for Places {
+    fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
+        self.0.set(self.0.get() + 1);
+        Ok((start..start + rows).flat_map(|row| [row as i64, 1000 + row as i64, 2000 + row as i64]).collect())
+    }
+}
+
+/// With an image the request runs with the image's rows and its places, prefilled and decoded, and the file also has what
+/// the tower gave for the rows of the image and the places of all rows, one axis after the other.
+#[test]
+fn a_file_with_an_image_has_what_the_tower_gave_and_the_places_of_the_rows() -> Result<()> {
+    use cuteafd_engine::media::EmbeddingCache;
+    use cuteafd_loader_io::media::ImageKey;
+    with_gpus(1, |mut rig| {
+        let hidden = rig.cfg().hidden;
+        let recording = attach(&mut rig.backend);
+        // Six rows of an image from row 10 on, each number of them another BF16 value.
+        let (key, features) = (ImageKey([7; 32]), (0..6 * hidden).flat_map(|n| (0x3c00 + n as u16 % 512).to_le_bytes()).collect::<Vec<u8>>());
+        let mut cache = EmbeddingCache::new(features.len());
+        let pin = cache.reserve(key, features.len())?;
+        let mut media = RequestMedia::new(vec![cuteafd_core::MediaSpan { start: 10, len: 6, key: key.into() }], hidden, ROWS)?;
+        media.attach(cache.complete(key, features.clone().into())?)?;
+        drop(pin);
+        let places = Rc::new(Places(Cell::new(0)));
+        let seen = Seen { media, positions: places.clone() };
+        let dir = tempfile::tempdir()?;
+        for decoded in [false, true] {
+            let asked = places.0.get();
+            let dump = record(&rig.backend, &recording, &text(), decoded, usize::from(decoded), Some(&seen))?;
+            // The calls of the request asked for their rows' places, and the file for all of them once.
+            assert!(places.0.get() >= asked + 2, "decoded {decoded}: {} calls for places", places.0.get() - asked);
+            let path = dir.path().join(format!("{decoded}.safetensors"));
+            write(&path, &dump, &[])?;
+            let (header, data) = read(&path)?;
+            let part = |name: &str| -> (&Value, &[u8]) {
+                let entry = &header[name];
+                (entry, &data[entry["data_offsets"][0].as_u64().unwrap() as usize..entry["data_offsets"][1].as_u64().unwrap() as usize])
+            };
+            let (entry, bytes) = part("projected");
+            assert_eq!((&entry["dtype"], &entry["shape"]), (&json!("F32"), &json!([6, hidden])));
+            assert!(bytes == features.chunks_exact(2).flat_map(|value| bf16(value).to_le_bytes()).collect::<Vec<_>>(), "decoded {decoded}");
+            let (entry, bytes) = part("positions");
+            assert_eq!((&entry["dtype"], &entry["shape"]), (&json!("I32"), &json!([3, ROWS])));
+            let wanted = [0, 1000, 2000].into_iter().flat_map(|axis| (0..ROWS as i32).flat_map(move |row| (axis + row).to_le_bytes())).collect::<Vec<_>>();
+            assert!(bytes == wanted, "decoded {decoded}");
+            assert_eq!(header["layer.0.hidden"]["shape"], json!([KEPT, hidden]));
+        }
+        // Without an image the file has neither.
+        let plain = record(&rig.backend, &recording, &text(), false, 0, None)?;
+        assert!(plain.vision.is_none());
+        Ok(())
+    })
+}
+
 /// Every launch with its operands, and every copy between the GPUs, is the same with the dump and without it, in the same
 /// order. Without it the list has no taps. The decoded rows go over the end of a page, which BMS records seal there.
 #[test]
@@ -172,7 +235,7 @@ fn the_launches_are_the_same_with_the_dump_and_without() -> Result<()> {
             assert_eq!(seals.iter().filter(|&&at| at > prefilled).count(), if kv.is_bms() { 2 } else { 0 }, "{kv} on {gpus} GPUs");
             let recording = attach(&mut rig.backend);
             for (decoded, without) in [false, true].into_iter().zip(&without) {
-                let with = queued(&rig, &mut || record(&rig.backend, &recording, &text(), decoded, 0).map(drop))?;
+                let with = queued(&rig, &mut || record(&rig.backend, &recording, &text(), decoded, 0, None).map(drop))?;
                 assert!(!with.0.is_empty() && with.1.is_empty() == (gpus == 1));
                 // Which receive buffer an exchange uses goes on from call to call, so both have to begin with the same one.
                 assert!(with == *without, "other launches or copies with {kv} on {gpus} GPUs, decoded {decoded}");
@@ -256,9 +319,9 @@ fn a_dump_is_one_unit_and_short_ones_keep_every_logit() -> Result<()> {
         let kept = rig.cfg().vocab.min(TOP);
         for (rows, scored) in [(KEPT, KEPT), (21, 21), (MOST, 64)] {
             let tokens = (0..rows as u32).map(|n| 3 + n % 200).collect::<Vec<_>>();
-            assert_eq!(record(&rig.backend, &recording, &tokens, false, 0)?.top_ids.len(), scored * kept);
+            assert_eq!(record(&rig.backend, &recording, &tokens, false, 0, None)?.top_ids.len(), scored * kept);
         }
-        assert!(record(&rig.backend, &recording, &[1; MOST + 1], false, 0).is_err());
+        assert!(record(&rig.backend, &recording, &[1; MOST + 1], false, 0, None).is_err());
         Ok(())
     })
 }

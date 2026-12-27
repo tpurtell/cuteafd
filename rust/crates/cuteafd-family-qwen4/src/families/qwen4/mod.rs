@@ -3130,12 +3130,7 @@ impl Opened {
             args.warm_prefix.is_none(),
             "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
         );
-        ensure!(
-            args.serving_encoder.is_none()
-                && args.planner_media_weights.is_none()
-                && args.planner_media_cache_bytes == 0,
-            "Qwen4 MoE native FITQ 2.0 does not enable bundled vision serving"
-        );
+        fitq2_startup::check_tower_home(args)?;
         ensure!(
             args.token_io.embed_placement == EmbedPlacement::Gpu,
             "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
@@ -3582,7 +3577,7 @@ impl Opened {
             kv: args.kv_format,
             fitq_prefill: live_fitq2.bank.resolved_prefill.core,
             fitq_decode: live_fitq2.topology.decode,
-            vision: false,
+            vision: args.serving_encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
         })
         .unmeasured()
         {
@@ -3608,18 +3603,18 @@ impl Opened {
             active_spark_world,
             spark_sessions.as_deref(),
             &spark_witnesses,
-            None,
+            args.serving_encoder.as_ref(),
         )?;
         inventory.record(
             self.cfg.family_id(),
             &inventory.gpus.iter().map(|g| g.free_bytes).collect::<Vec<_>>(),
         );
 
+        // The weights of this start are mounted. Only the tower can bring push records, which land in a group of their own.
         let media_records = media()?;
-        ensure!(
-            media_records.operands.is_empty() && media_records.steps.is_empty(),
-            "Qwen4 MoE native FITQ 2.0 received unexpected media records"
-        );
+        if !media_records.operands.is_empty() || !media_records.steps.is_empty() {
+            crate::shared::experts::rtx::push::load_alone_with_records(&args.snapshot, &devices, media_records, || Ok(()))?;
+        }
 
         // 4. Post-admission allocation: streams, preplanned dense/exact arenas, #1061 core mount,
         //    RTX Exl3Tp2Weights::load_fitq2, SparkAdmission::plan_fitq2, and Qwen4Engine setup.

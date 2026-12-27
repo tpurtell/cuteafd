@@ -779,6 +779,9 @@ impl<'a> Gpu<'a> {
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
 
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
+
     /// A buffer of a step's own arena.
     pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
         named(self.waves.get(wave).with_context(|| format!("Ling-3.3 has no wave {wave}"))?, name)

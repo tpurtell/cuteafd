@@ -174,6 +174,10 @@ pub struct MemoryPolicy {
     pub kv_target: Option<u64>,
     pub kv_min: Option<u64>,
     pub kv_max: Option<u64>,
+    /// Set by `cuteafd plan` when it has no card sample: each GPU also keeps free what a real card
+    /// holds beyond the planner's tables (`placement::reserve::untabled_baseline`). A server samples its cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsampled_cards: bool,
 }
 
 static INSTALLED: OnceLock<MemoryPolicy> = OnceLock::new();
