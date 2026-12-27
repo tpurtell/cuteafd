@@ -1752,6 +1752,7 @@ def test_default_source_root_resolves_worktree_alias_and_preserves_override(tmp_
         (checkout / "scripts/build/compare-sm-exports.py").write_text(
             (ROOT / "scripts/build/compare-sm-exports.py").read_text()
         )
+    shutil.copy2(ROOT / "python/tools/lib/spark_packages.py", real_wt / "python/tools/lib/spark_packages.py")
     (real_wt / "python/tools/lib/v41_capacities.py").write_text(
         "TARGET_CAPACITIES = (1, 16)\nDRAFT_CAPACITIES = (1, 16)\nPROJECTION_CAPACITIES = (1, 16)\n"
     )
@@ -1815,7 +1816,7 @@ def placement_worktree(tmp_path, monkeypatch):
                  "scripts/build/package-pmul-programs.py",
                  "scripts/build/verify-sparkinfer-source.py", "scripts/build/placement-jobs.json",
                  "scripts/build/assert-build-filesystem.py", "python/tools/lib/v41_capacities.py",
-                 "rust/crates/cuteafd-core/src/dspark_verify.rs"):
+                 "python/tools/lib/spark_packages.py", "rust/crates/cuteafd-core/src/dspark_verify.rs"):
         target = repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, target)
