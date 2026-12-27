@@ -29,7 +29,7 @@ fn units_and_marks_are_what_the_plan_charges_and_none_overlap() -> Result<()> {
         on_cards(with(gpus, kv), |rig| {
             let engine = rig.backend.engine();
             let kept = Cards::new(engine, MARKS)?;
-            let planned = host_cache_geometry(&engine.cfg, gpus, kv, KdaState::F32)?;
+            let planned = host_cache_geometry(&engine.cfg, gpus, kv, KdaState::F32, 0)?;
             assert_eq!((kept.marks(), kept.mark_bytes()? as u64, kept.unit_bytes()? as u64), (MARKS, planned.mark_bytes, planned.page_bytes));
             let owners = kept.owners();
             for (gpu, owner) in owners.iter().enumerate() {
@@ -559,7 +559,7 @@ fn options_owners_and_eviction_follow_the_plan() -> Result<()> {
         assert_eq!(owners.iter().map(|owner| (owner.id.clone(), owner.card, owner.bytes as usize)).collect::<Vec<_>>(),
             (0..2).map(|gpu| (format!("ling33.r{gpu}.marks"), Some(gpu as i32), engine.gpus[gpu].states.layout.marks_bytes().unwrap())).collect::<Vec<_>>());
         let layout = family.layout();
-        let (counted, planned) = (layout.host_geometry(), host_cache_geometry(&engine.cfg, 2, MlaKvLayout::Fp8, KdaState::F32)?);
+        let (counted, planned) = (layout.host_geometry(), host_cache_geometry(&engine.cfg, 2, MlaKvLayout::Fp8, KdaState::F32, 0)?);
         assert_eq!((counted.unit_rows, counted.page_bytes, counted.mark_bytes, counted.draft_bytes + counted.draft_page_bytes),
             (planned.unit_rows, planned.page_bytes, planned.mark_bytes, 0));
         assert_eq!((layout.pages, layout.rule, layout.mark_store, layout.page_owners), (engine.layout.units(), ReuseRule::EXACT, MarkStore::Arena, PageOwners::Uniform));
@@ -613,8 +613,8 @@ fn a_snapshot_comes_back_from_main_memory_and_only_into_the_same_states() -> Res
             // An engine whose recurrent states are in BF16 reads none of it.
             let states = &rig.backend.engine().lead().states.layout;
             let (same, half) = (family.identity, identity(&rig.backend.engine().cfg, &StateLayout { kda: cuteafd_loader_ling33::families::ling33::cache::KdaLayout {
-                state: KdaState::Bf16, ..states.kda.clone() }, ..states.clone() }));
-            assert!(same != half && same == identity(&rig.backend.engine().cfg, states));
+                state: KdaState::Bf16, ..states.kda.clone() }, ..states.clone() }, None));
+            assert!(same != half && same == identity(&rig.backend.engine().cfg, states, None));
             family.identity = half;
             let cold = admit(&rig, &family, &mut cache, &tokens, 1)?;
             assert_eq!((cold.resume, cache.stats().host_promotions), (0, 0));

@@ -96,7 +96,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     };
 
     let (budgets, code) = budgets_and_code("glm54", "GLM-5.4", &request.cards,
-        &request.sparks, request.host, &launch.program_set());
+        &request.sparks, request.host, &vec![launch.program_set(); gpus]);
 
     let graph_reserve = (0..gpus).map(|gpu| Ok(if !request.decode_graphs { graph_reserve::disabled(gpu) } else {
         graph_reserve::current_working_set(gpu, graph_working_set(&launch.plan, gpus, gpu, shape.decode_rows))?

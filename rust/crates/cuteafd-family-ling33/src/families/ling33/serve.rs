@@ -48,7 +48,8 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
         let (prefix, context) = (runtime.planned.prefix(&engine.prefix), backend.geometry().max_context);
         let health = runtime.media.encoder().inner.health_handle();
         let preparer = runtime.preparer.clone();
-        schedule(backend, &engine.snapshot, receive, stats, engine.max_sequences, Drafts::None, engine.draft_length, eos, args.decode_share, &prefix,
+        let drafts = runtime.planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });
+        schedule(backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut runtime.media, preparer.as_deref(),
             crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1), || {
                 backend.require_live()?;
@@ -63,7 +64,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
 
 pub async fn run(mut args: ServeArgs, loading: api::LoadingListener) -> Result<()> {
     args.engine.check()?;
-    args.engine.draft_length.report_inactive(false);
+    args.engine.draft_length.report_inactive(args.engine.draft.is_some());
     let api = args.api.load()?;
     let snapshot = args.engine.snapshot.clone();
     // Ling-3.3-flash has Ling-3.2's chat template, markers and end tokens, and the package carries the model's own files.

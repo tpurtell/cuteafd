@@ -6,6 +6,7 @@ pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod dense;
+pub mod draft;
 pub mod launch;
 pub mod placement;
 pub mod programs;

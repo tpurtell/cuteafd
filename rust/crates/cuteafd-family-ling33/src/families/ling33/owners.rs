@@ -1,6 +1,6 @@
 //! Every allocation that the engine and its host side really made, under its name in the memory plan, so that a start
 //! can compare plan and reality.
-use crate::shared::memory::{owners::Names, receipts::Inventory};
+use crate::shared::memory::{owners::{arena_roots, Names}, receipts::Inventory};
 use anyhow::Result;
 use cuteafd_loader_ling33::families::ling33::placement::route_check;
 use cuteafd_loader_placement::placement::planner::{Receipt, ResolvedPlan};
@@ -26,9 +26,10 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
     NAMES.experts(devices, layers, list)
 }
 
-/// Compares `owners` and the receipts of `others` (drafter, prefix marks) on `devices` with `plan`.
-pub fn check(owners: Vec<Owner>, others: Vec<Receipt>, plan: &ResolvedPlan, devices: &[i32]) -> Result<()> {
-    NAMES.check(owners, || Ok(others), plan, devices)
+/// Compares `owners` and what the drafter has allocated (`draft`) on `devices` with `plan`, which has the arena of the
+/// drafter's weights as one owner.
+pub fn check(owners: Vec<Owner>, draft: Vec<Receipt>, plan: &ResolvedPlan, devices: &[i32]) -> Result<()> {
+    NAMES.check(owners, || arena_roots(draft), plan, devices)
 }
 
 #[cfg(test)]

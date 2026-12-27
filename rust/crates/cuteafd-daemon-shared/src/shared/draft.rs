@@ -18,6 +18,7 @@ pub mod remote_dflash;
 pub mod report;
 pub mod state;
 pub mod timing;
+pub mod window_marks;
 
 /// Explicit device timing profiles.
 pub fn timing_profile() -> bool {

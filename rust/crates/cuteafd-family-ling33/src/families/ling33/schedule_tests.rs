@@ -3,6 +3,7 @@
 //! request, in the statistics the loop publishes when it rests, and in the rows that the backend was asked to run.
 use super::{fixture::{on_cards_with, Rig, Setup, MARKS}, *};
 use crate::families::ling33::{prefix::tests::{served, HOST}, tables::text_positions};
+use anyhow::bail;
 use crate::shared::{
     loop_abort::LoopAbortConfig,
     prefill_share::DecodeShareArgs,

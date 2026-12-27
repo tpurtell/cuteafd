@@ -6,7 +6,7 @@
 //! One launch of the block programs takes at most 64 rows of whole blocks; fuse and context records also come for
 //! 4,096 rows (a prefill's tapped rows). The `_live` twins are not bound: the draft pass runs as single launches.
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use std::ffi::c_void;
 
@@ -115,6 +115,44 @@ fn check_spec(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: u
     }
     for key in flags { ensure!(g[*key] == true, "{name}: {key} is {}, not true", g[*key]); }
     Ok(())
+}
+
+/// One entry of a `PROGRAMS.json` as the program table holds it once a library is open. Metadata that is not what the
+/// exporter writes is refused, not read as a default.
+fn spec_of(entry: &serde_json::Value) -> Result<ProgramSpec> {
+    let name = entry["name"].as_str().context("a program without a name")?;
+    let list = |key: &str| entry[key].as_array().with_context(|| format!("{name}: no {key}"));
+    let scratch = match entry.get("scratch_bytes_at_capacity") {
+        None => std::collections::HashMap::new(),
+        Some(scratch) => scratch.as_object().with_context(|| format!("{name}: scratch_bytes_at_capacity is no object"))?.iter()
+            .map(|(pointer, bytes)| Ok((pointer.clone(), bytes.as_u64().with_context(|| format!("{name}: scratch {pointer} of {bytes} bytes"))?)))
+            .collect::<Result<_>>()?,
+    };
+    Ok(ProgramSpec { name: name.to_owned(),
+        pointers: list("pointers")?.iter().map(|pointer| pointer["name"].as_str().map(str::to_owned)
+            .with_context(|| format!("{name}: a pointer without a name"))).collect::<Result<_>>()?,
+        scalar_kinds: list("scalars")?.iter().map(|s| match s["type"].as_str() {
+            Some("int32") => Ok(b'i'), Some("int64") => Ok(b'l'), Some("float32") => Ok(b'f'),
+            other => bail!("{name}: scalar of type {other:?}") }).collect::<Result<_>>()?,
+        scratch,
+        capacity_rows: entry["capacity_rows"].as_u64().and_then(|rows| rows.try_into().ok())
+            .with_context(|| format!("{name}: capacity_rows is {}", entry["capacity_rows"]))?,
+        geometry: entry["geometry"].clone() })
+}
+
+/// [`validate_manifest`] for the thirteen programs that `cache_format` rings select from `list`, a `PROGRAMS.json`:
+/// for a plan, where no library is open. A missing entry is named, so that it ends the plan and not the load; so is
+/// one that the list has twice, which a library refuses when the list is attached.
+pub fn validate_list(list: &serde_json::Value, cache_format: MlaKvLayout) -> Result<usize> {
+    let entries = list["programs"].as_array().context("the program list has no programs")?;
+    let specs = names(cache_format)?.iter().map(|name| {
+        let mut found = entries.iter().filter(|entry| entry["name"] == name.as_str());
+        let entry = found.next().with_context(|| format!("the program list has no {name}"))?;
+        ensure!(found.next().is_none(), "the program list has {name} more than once");
+        spec_of(entry)
+    }).collect::<Result<Vec<_>>>()?;
+    let specs: Vec<&ProgramSpec> = specs.iter().collect();
+    validate_manifest(specs.try_into().map_err(|_| anyhow::anyhow!("thirteen programs"))?, cache_format)
 }
 
 /// Checks the thirteen entries of [`names`], in that order, and returns the context the attention was compiled for.
@@ -518,15 +556,7 @@ mod tests {
     use serde_json::json;
 
     fn specs(cache_format: MlaKvLayout) -> Vec<ProgramSpec> {
-        manifest_entries(cache_format, 4096).unwrap().into_iter().map(|entry| ProgramSpec {
-            name: entry["name"].as_str().unwrap().to_owned(),
-            pointers: entry["pointers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
-            scalar_kinds: entry["scalars"].as_array().unwrap().iter().map(|s| match s["type"].as_str().unwrap() {
-                "int32" => b'i', "int64" => b'l', "float32" => b'f', other => panic!("{other}") }).collect(),
-            scratch: entry["scratch_bytes_at_capacity"].as_object().unwrap().iter()
-                .map(|(name, bytes)| (name.clone(), bytes.as_u64().unwrap())).collect(),
-            capacity_rows: entry["capacity_rows"].as_u64().unwrap() as u32,
-            geometry: entry["geometry"].clone() }).collect()
+        manifest_entries(cache_format, 4096).unwrap().iter().map(|entry| spec_of(entry).unwrap()).collect()
     }
 
     fn validate(specs: &[ProgramSpec], cache_format: MlaKvLayout) -> Result<usize> {
@@ -555,6 +585,33 @@ mod tests {
             "ling33_dspark_router_m64", "ling33_dspark_moe_m64", "ling33_dspark_shared_ffn_m64",
             "ling33_dspark_markov_greedy_s64", "ling33_dspark_confidence_s64"]);
         for format in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4m] { assert!(names(format).is_err()); }
+    }
+
+    /// A kit that lacks one of the selected programs ends the plan, by that program's name.
+    #[test]
+    fn a_list_without_one_selected_program_is_refused_by_name() {
+        for format in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
+            let entries = manifest_entries(format, 4096).unwrap();
+            assert_eq!(validate_list(&json!({"programs": entries}), format).unwrap(), 4096);
+            for name in names(format).unwrap() {
+                let rest: Vec<_> = entries.iter().filter(|entry| entry["name"] != name.as_str()).collect();
+                let error = validate_list(&json!({"programs": rest}), format).unwrap_err();
+                assert!(format!("{error:#}").contains(&format!("no {name}")), "{error:#}");
+            }
+        }
+        // Twice in the list, or with metadata that the exporter does not write: refused, not read as something else.
+        let entries = manifest_entries(MlaKvLayout::Fp8, 4096).unwrap();
+        let twice: Vec<_> = entries.iter().chain(&entries[..1]).collect();
+        assert!(format!("{:#}", validate_list(&json!({"programs": twice}), MlaKvLayout::Fp8).unwrap_err()).contains("more than once"));
+        for (key, value, says) in [("capacity_rows", json!(1u64 << 32), "capacity_rows"), ("capacity_rows", json!("64"), "capacity_rows"),
+            ("scratch_bytes_at_capacity", json!({"scratch": -1}), "scratch"), ("pointers", json!([{"dtype": "uint8"}]), "pointer without a name")] {
+            let mut bad = entries.clone();
+            bad[0][key] = value;
+            assert!(format!("{:#}", validate_list(&json!({"programs": bad}), MlaKvLayout::Fp8).unwrap_err()).contains(says), "{key}");
+        }
+        // The programs of other rings are no substitute.
+        let fp8 = json!({"programs": manifest_entries(MlaKvLayout::Fp8, 4096).unwrap()});
+        assert!(format!("{:#}", validate_list(&fp8, MlaKvLayout::I8).unwrap_err()).contains("ling33_dspark_context_kv_i8_m64"));
     }
 
     #[test]

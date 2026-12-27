@@ -20,7 +20,8 @@ const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
 
 /// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
 pub(super) fn machine(args: &EngineArgs) -> Machine {
-    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30) }
+    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30),
+        sms: vec![188; args.devices().len()] }
 }
 
 impl Fixture {
@@ -63,6 +64,46 @@ impl Fixture {
         if complete { setxattr(shard.context("no shard")?, "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
         Ok(())
     }
+}
+
+/// What the daemon installs at its start for a plan of a push. Once for all tests.
+fn registered() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(register_push_planner);
+}
+
+/// The drafter is a snapshot of its own. Mounted, the plan has the reader's bank while the drafter loads. Pushed, it
+/// has a receive ring for each card and what the push stages, priced from the drafter's headers, and nothing else of
+/// the plan changes.
+#[test]
+fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
+    use crate::shared::experts::rtx::push::ring_bytes;
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Location};
+    registered();
+    for cards in [1, 2] {
+        let dir = tempfile::tempdir()?;
+        crate::families::ling33::draft::tests::snapshot(dir.path())?;
+        let fixture = Fixture::on(cards, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
+        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?);
+        std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+        let loads = |planned: &Planned| planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.load."))
+            .map(|owner| (owner.id.clone(), owner.location, owner.bytes, owner.lifetime)).collect::<Vec<_>>();
+        let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+
+        let mounted = fixture.planned()?;
+        let drafter = &mounted.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
+        assert_eq!(loads(&mounted), [("ling33.draft.load.mount".to_owned(), Location::PINNED, drafter.layout.mount_bank_bytes()? as u64, only)]);
+
+        setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        let pushed = fixture.planned()?;
+        let staged = crate::families::ling33::draft::push_staging(drafter)?.bytes()?;
+        assert!(staged > 0, "the drafter's push stages nothing");
+        assert_eq!(loads(&pushed), [("ling33.draft.load.push".to_owned(), Location::PINNED, (cards * ring_bytes()? + staged) as u64, only)], "{cards} cards");
+        assert!(pushed.transfer.is_none(), "the package is mounted");
+        assert_eq!((&pushed.admitted.solved.decisions, pushed.admitted.solved.pool_tokens), (&mounted.admitted.solved.decisions, mounted.admitted.solved.pool_tokens));
+    }
+    Ok(())
 }
 
 fn charged(planned: &Planned, part: &str) -> u64 {
@@ -110,11 +151,28 @@ fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
         let host = |planned: &Planned| planned.admitted.solved.remaining("host", Phase::Load);
         assert!(host(&pushed).is_some() && host(&pushed) != host(&mounted), "{:?}", host(&pushed));
 
-        static REGISTER: std::sync::Once = std::sync::Once::new();
-        REGISTER.call_once(register_push_planner);
+        registered();
         let offline = admission::admit_by_route(&mounted.launch, &mounted.inputs, fixture.args.onboard(68).0, SparkReplyFormats::default())?;
         assert!(offline.solved == pushed.admitted.solved, "`cuteafd plan` and the server plan a push differently");
     }
+    Ok(())
+}
+
+/// A launch that drafts and whose list lacks one of the drafter's programs has no plan: the drafter is loaded last,
+/// and the start would end only there.
+#[test]
+fn a_drafting_launch_without_one_of_its_programs_has_no_plan() -> Result<()> {
+    registered();
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let fixture = Fixture::on(1, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
+    let lost = "ling33_dspark_router_m64";
+    let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
+    list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?
+        .into_iter().filter(|entry| entry["name"] != lost));
+    std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+    let error = fixture.planned().err().context("a plan without the drafter's router")?;
+    assert!(format!("{error:#}").contains(&format!("no {lost}")), "{error:#}");
     Ok(())
 }
 

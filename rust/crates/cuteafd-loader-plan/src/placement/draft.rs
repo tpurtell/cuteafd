@@ -59,6 +59,50 @@ pub fn remote_dflash_bridge_demands(hidden: u64, vocab: u64, taps: u64, rows: u6
     Ok(MovableDemands { placement_gpu: 1, demands })
 }
 
+/// One allocation of a remote drafter's bridge: its name below the family's `<family>.draft.bridge.`, its GPU, bytes,
+/// category and group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeOwner {
+    pub leaf: String,
+    pub gpu: u8,
+    pub bytes: u64,
+    pub category: cuteafd_core::memory_layout::Category,
+    pub group: String,
+}
+
+/// The allocations behind [`remote_dflash_bridge_demands`], as the shared bridge names them: the staging buffers on
+/// GPU 0, and on each GPU the exchange's receive slots, control, progress and abort.
+pub fn remote_dflash_bridge_owners(demands: &[Demand]) -> anyhow::Result<Vec<BridgeOwner>> {
+    use cuteafd_loader_placement::serving_capacity::{peer_wait_diagnostics, PeerStorageLayout};
+    let mut out = Vec::new();
+    for demand in demands {
+        let mut add = |leaf: String, bytes: u64| out.push(BridgeOwner { leaf, gpu: demand.gpu, bytes,
+            category: demand.category, group: demand.group.clone() });
+        if demand.group == "DFlash bridge exchange" {
+            let diagnostics = peer_wait_diagnostics();
+            let peer = PeerStorageLayout::new(BRIDGE_SLOTS as usize, BRIDGE_SLOT_BYTES, diagnostics)?;
+            let names = (0..BRIDGE_SLOTS as usize).map(|slot| (format!("recv.{slot}"), peer.receive_bytes))
+                .chain([("control".into(), peer.control_bytes), ("progress".into(), peer.progress_bytes), ("abort".into(), 256)])
+                .collect::<Vec<_>>();
+            let total: u64 = names.iter().map(|(_, bytes)| *bytes as u64).sum();
+            anyhow::ensure!(diagnostics || total == demand.bytes,
+                "remote draft bridge exchange totals {total} B, expected {}", demand.bytes);
+            for (name, bytes) in names { add(format!("exchange.{}.{name}", demand.gpu), bytes as u64); }
+            continue;
+        }
+        add(match demand.group.as_str() {
+            "DFlash bridge taps" => "taps",
+            "DFlash bridge input ids" => "ids",
+            "DFlash bridge gathered input" => "input",
+            "DFlash bridge normalized hidden" => "hidden",
+            "DFlash bridge logits" => "logits",
+            "DFlash bridge head scratch" => "head_workspace",
+            other => anyhow::bail!("unknown remote draft bridge demand {other}"),
+        }.into(), demand.bytes);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrafterDemand {
     /// `Drafter` for owned weights; `DsparkExperts` for stage experts loaded

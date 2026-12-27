@@ -741,15 +741,17 @@ impl MarkLayout {
 /// Host prefix cache geometry shared by offline admission and live prefix retention (`T8b`):
 /// - `unit_rows = 256` (`INDEX_TOKENS_PER_PAGE`: 4 MLA record pages `4u..=4u+3` + 1 CSA index page `u`)
 /// - `page_bytes = sum_gpu CacheLayout::unit_bytes()` (`1,587,456 B` across all 9 MLA layers with FP8 records)
-/// - `mark_bytes = sum_gpu MarkLayout::bytes()` (`273,546,000 B` FP32 KDA / `141,425,424 B` BF16 KDA, non-BMS)
+/// - `mark_bytes = sum_gpu MarkLayout::bytes()` (`273,546,000 B` FP32 KDA / `141,425,424 B` BF16 KDA, non-BMS), and
+///   `draft_mark`, the drafter's part of a mark, if the launch drafts
 pub fn host_cache_geometry(
     cfg: &Ling33Config,
     gpus: usize,
     kv_cache: MlaKvLayout,
     kda_state: KdaState,
+    draft_mark: usize,
 ) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
     let mut unit_bytes = 0u64;
-    let mut mark_bytes = 0u64;
+    let mut mark_bytes = draft_mark as u64;
     for gpu in 0..gpus {
         let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, INDEX_RATIO, 1)?;
         unit_bytes = unit_bytes

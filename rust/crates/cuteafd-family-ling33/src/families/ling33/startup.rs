@@ -3,6 +3,7 @@
 //! [`Planned`] is the one place that decides. It opens the same launch and gathers the same facts as `cuteafd plan --layout`,
 //! and everything that is built afterwards takes its sizes, formats and activations from it, never from the options.
 use super::{
+    draft::Drafter,
     engine::Engine,
     experts::{self, Checked, OnCards},
     host::Host,
@@ -15,6 +16,7 @@ use super::{
     weights_push::{Peers, Routed},
 };
 use crate::shared::{
+    draft::report,
     experts::rtx::push,
     qwen::{scheduler::Prompt, Encoder},
     vision::still::Ready,
@@ -37,7 +39,7 @@ use cuteafd_core::{memory_layout::ArenaTag, memory_policy::MemoryPolicy, spark_r
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, NativeLibrary};
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_ling33::{families::ling33::{
-    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, cache::PAGE_ROWS, catalog::{Catalog, Format}, launch::{self, Bank, Launch, LaunchRequest},
+    admission::{self, Cards, DraftFacts, FactsRequest, MeasuredCard, TooSmall}, cache::PAGE_ROWS, catalog::{Catalog, Format}, draft::DraftHome, launch::{self, Bank, Launch, LaunchRequest},
     placement::{Admitted, Ling33Inputs}, programs::Purpose, routed, Ling33Config}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
@@ -58,6 +60,8 @@ pub struct Machine {
     pub sparks: Vec<u64>,
     /// Total and available bytes of the host.
     pub host: (u64, u64),
+    /// SMs of each card.
+    pub sms: Vec<u32>,
 }
 
 /// The launch as the memory plan has settled it.
@@ -96,7 +100,10 @@ impl Planned {
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
             prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
-            resident_weight_limit: Some(budget::resident_weight_limit()) })?;
+            resident_weight_limit: Some(budget::resident_weight_limit()),
+            // Only a launch that names a drafter has one in its plan.
+            draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
+                programs: &args.manifest })  })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         // A push replaces the reader of the mount, so a pushed launch need not fit with that.
@@ -123,6 +130,12 @@ impl Planned {
     pub fn on_cards(&self) -> Vec<usize> { self.layers(true) }
     pub fn on_sparks(&self) -> Vec<usize> { self.layers(false) }
 
+    /// The boundaries at which the drafter reads the target.
+    pub fn taps(&self) -> &[usize] { self.inputs.draft.as_ref().map_or(&[], |draft| draft.drafter.taps.boundaries()) }
+
+    /// Tokens the drafter offers for a step.
+    pub fn drafts(&self) -> Option<usize> { self.inputs.draft.as_ref().map(|draft| draft.drafter.config.drafts_per_proposal()) }
+
     /// Record pages of every MLA layer.
     pub fn pages(&self) -> Result<usize> { Ok(usize::try_from(self.admitted.placement.pool_tokens)? / PAGE_ROWS) }
 
@@ -141,7 +154,7 @@ impl Planned {
     fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
         load: impl FnMut(usize, Device<'a>) -> Result<Weights<'a>>) -> Result<Engine<'a>> {
         let (sizes, mut load) = (self.sizes()?, load);
-        Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, &[], |gpu, device, _| load(gpu, device))
+        Engine::open(programs, devices, &self.launch, self.pages()?, sizes.slots, sizes.marks, self.taps(), |gpu, device, _| load(gpu, device))
     }
 
     /// The engine as planned on `devices`, with the dense weights read through the mount.
@@ -208,7 +221,16 @@ impl Planned {
         let table = engine.index_table()?;
         let media = RequestProcessor { still, vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
         let memory = Memory { plan: self.admitted.solved.clone(), devices: args.devices() };
+        // After the target's upload bank is gone: the drafter's mounted load grows the one that stays.
+        let devices = engine.gpus.iter().map(|gpu| gpu.stream.device).collect::<Vec<_>>();
+        let drafter = self.inputs.draft.as_ref().map(|draft| Drafter::start(library, programs, &draft.drafter, &engine, &host,
+            |load| push::load_alone(&draft.drafter.snapshot, &devices, load))).transpose().context("Ling-3.3's drafter")?;
         let mut backend = Backend::new(engine, host, table, media, Keep, sizes, memory, args.prefill_packing);
+        if let (Some(drafter), Some(draft)) = (drafter, &self.inputs.draft) {
+            backend.attach_drafter(drafter);
+            let (lead, placed) = match draft.drafter.home { DraftHome::Gpu0 => (0, report::Placement::Whole), DraftHome::Gpu1 => (1, report::Placement::Remote) };
+            report::publish(report::admitted(report::Kind::Dspark, placed, lead, &args.devices(), &self.admitted.solved)?);
+        }
         if args.decode_graphs { backend.record_graphs(&self.inputs.graph_reserve)?; }
         Ok(backend)
     }
@@ -233,7 +255,7 @@ impl Planned {
             .value("max-context-tokens", self.admitted.solved.served_context())
             .value("mla-kv-cache", self.launch.kv_cache)
             .value("kda-state", self.launch.kda_state.label())
-            .value("speculator", "off")
+            .value("speculator", if self.inputs.draft.is_some() { "dspark" } else { "off" })
             .value("prefix-cache-entries", args.prefix.prefix_cache_entries)
             .publish();
         ResolvedSettings::placement(placement).publish();
@@ -277,7 +299,7 @@ pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>,
     backend.engine().at_start(|| backend.first_step()).context("Ling-3.3's first step")?;
     let memory = backend.memory();
     let experts = owners::experts(&memory.devices, held, |inventory| backend.host().card_receipts(inventory))?;
-    owners::check([backend.owners()?, experts].concat(), Vec::new(), &memory.plan, &memory.devices)
+    owners::check([backend.owners()?, experts].concat(), backend.draft_receipts()?, &memory.plan, &memory.devices)
 }
 
 /// A launch that is ready to run.
@@ -382,17 +404,22 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     }
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
-    let wanted = launch.program_set();
+    // By card: the drafter's programs are code of its home card.
+    let rings = args.draft.as_ref().map(|_| args.draft_kv_cache);
+    // The library's own entries of the drafter, before a weight is read: `load_matching` passes over a missing one.
+    if let Some(rings) = rings { cuteafd_ffi::ling33_draft::Ling33Draft::validate(&programs, rings).context("the drafter's programs")?; }
+    let wanted = (0..ids.len()).map(|gpu| launch.program_set_on(gpu, rings)).collect::<Result<Vec<_>>>()?;
     let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
-        let (loaded, skipped) = programs.load_matching(|name| wanted.names.iter().any(|wanted| wanted == name))?;
+        let wanted = &ids.iter().zip(&wanted).find(|(&card, _)| card == id).context("programs for a card that is not the launch's")?.1.names;
+        let (loaded, skipped) = programs.load_matching(|name| wanted.iter().any(|wanted| wanted == name))?;
         tracing::info!(device = id, loaded, skipped, "Ling-3.3 programs loaded");
         if ids.len() == 2 { library.peer_exchange_initialize()?; }
         Ok(())
     })?;
     let policy = MemoryPolicy::current();
     let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
-        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, launch.bank.label(), &wanted)? })).collect::<Result<_>>()?;
-    let mut planned = Planned::solve(args, launch, prefill, Machine { cards: Cards::Measured(cards), sparks, host }, replies)?;
+        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, launch.bank.label(), &wanted[rank])? })).collect::<Result<_>>()?;
+    let mut planned = Planned::solve(args, launch, prefill, Machine { cards: Cards::Measured(cards), sparks, host, sms }, replies)?;
     let solved = planned.admitted.solved.clone();
     planned.publish(args);
     reserve::log_plan(&solved, ID);

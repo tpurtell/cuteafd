@@ -25,7 +25,7 @@ use cuteafd_loader_placement::placement::{
     PreparedSparkLink, ResidentWeights, SparkEndpointOwners, SparkIntakeCandidates, TerminalHome, Tp2Range,
 };
 use cuteafd_loader_placement::serving_capacity::{peer_wait_diagnostics, PackedRoutes, PeerStorageLayout, WeightArenaLayout};
-use cuteafd_loader_plan::{placement::{draft::{BRIDGE_SLOTS, BRIDGE_SLOT_BYTES}, still_encoder::StillEncoder}, plan::encoder::EncoderKind};
+use cuteafd_loader_plan::{placement::{draft::remote_dflash_bridge_owners, still_encoder::StillEncoder}, plan::encoder::EncoderKind};
 
 /// GLM-5.4 decodes on one lane.
 pub const LANES: u64 = 1;
@@ -127,35 +127,10 @@ impl Draft {
         };
         out.extend(buffer("glm54.draft.load.sync_h2d", Location::PINNED, upload as u64, load,
             Category::Staging, "synchronous drafter uploads", maximum));
-        for demand in &self.drafter.bridge {
-            let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
-            if demand.group == "DFlash bridge exchange" {
-                let diagnostics = peer_wait_diagnostics();
-                let peer = PeerStorageLayout::new(BRIDGE_SLOTS as usize, BRIDGE_SLOT_BYTES, diagnostics).map_err(refusal)?;
-                let names = (0..BRIDGE_SLOTS as usize).map(|slot| (format!("recv.{slot}"), peer.receive_bytes))
-                    .chain([("control".into(), peer.control_bytes), ("progress".into(), peer.progress_bytes), ("abort".into(), 256)])
-                    .collect::<Vec<_>>();
-                let total: u64 = names.iter().map(|(_, bytes)| *bytes as u64).sum();
-                if !diagnostics && total != demand.bytes {
-                    return Err(invalid(format!("remote draft bridge exchange totals {total} B, expected {}", demand.bytes)));
-                }
-                for (name, bytes) in names {
-                    out.extend(buffer(format!("glm54.draft.bridge.exchange.{}.{name}", demand.gpu), Location::coordinator(demand.gpu),
-                        bytes as u64, lifetime, demand.category, &demand.group, maximum));
-                }
-                continue;
-            }
-            let leaf = match demand.group.as_str() {
-                "DFlash bridge taps" => "taps",
-                "DFlash bridge input ids" => "ids",
-                "DFlash bridge gathered input" => "input",
-                "DFlash bridge normalized hidden" => "hidden",
-                "DFlash bridge logits" => "logits",
-                "DFlash bridge head scratch" => "head_workspace",
-                other => return Err(invalid(format!("unknown remote draft bridge demand {other}"))),
-            };
-            out.extend(buffer(format!("glm54.draft.bridge.{leaf}"), Location::coordinator(demand.gpu),
-                demand.bytes, lifetime, demand.category, &demand.group, maximum));
+        let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
+        for owner in remote_dflash_bridge_owners(&self.drafter.bridge).map_err(refusal)? {
+            out.extend(buffer(format!("glm54.draft.bridge.{}", owner.leaf), Location::coordinator(owner.gpu), owner.bytes,
+                lifetime, owner.category, &owner.group, maximum));
         }
         Ok(out)
     }

@@ -249,7 +249,7 @@ fn size_prefix_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &PrefixAr
         let cache_format = cuteafd_core::MlaKvLayout::ml4_draft(Some(args.draft_kv_cache))?;
         let layout = cuteafd_loader_glm5::placement::families::glm5::ml4_draft_layout(&args.snapshot,
             args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1, cache_format)?;
-        cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes(&layout)?
+        layout.prefix_mark_bytes()?
     } else { 0 };
     let mark_bytes = draft + bms.map_or(0, |segment| segment.bytes());
     if mark_bytes == 0 { return Ok(()); }
@@ -1809,7 +1809,7 @@ mod draft_tests {
             let mut rule = args.prefix.mark_rule(args.max_sequences.unwrap());
             rule.host = false;
             assert_eq!(resolved.args.prefix_mark_slots, rule.slots(
-                cuteafd_loader_glm5::placement::families::glm5::draft_window_mark_bytes(&layout)?));
+                layout.prefix_mark_bytes()?));
             assert!(resolved.args.prefix_mark_slots > census.last().unwrap().1);
 
             let pool_context = crate::shared::context::pool_context("glm5", resolved.context, 524_288);
