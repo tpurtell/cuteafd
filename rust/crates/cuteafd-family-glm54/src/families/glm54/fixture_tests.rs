@@ -326,17 +326,14 @@ fn load_fixture_drafter<'a>(
     programs: &'a Programs<'a>,
     engine: &Engine<'a>,
     admitted: &cuteafd_loader_glm54::families::glm54::draft::LoopDrafter,
-) -> Result<Drafter<'a>> {
+) -> Result<(Drafter<'a>, dense::Records)> {
     let target = Target {
         embedding: engine.lead().weights.embedding()?,
         bf16_head: matches!(engine.lead().weights.head()?, super::weights::Loaded::Bf16(_)),
         gpu0: engine.lead().rank_device(),
         gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()),
     };
-    let (drafter, _) = dense::recording(|| {
-        Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax)
-    })?;
-    Ok(drafter)
+    dense::recording(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax))
 }
 
 fn prime_fixture_drafter(
@@ -541,7 +538,7 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
                 let expected_arena = format!("glm54/draft/{}", ids[usize::from(gpus == 2)]);
                 ensure!(error.contains(&expected_arena) && error.contains("glm54.draft.workspace.h"), "{error}");
 
-                let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+                let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
                 host.drafter = Some(drafter);
                 // Before workspace allocation + prime_metadata, missing draft workspaces/uploads must fail readiness.
                 let unprimed = host.draft_receipts(&ids)?;
@@ -693,7 +690,7 @@ fn backend_check_memory_reconciles_remote_drafter() -> Result<()> {
         with_programs_extent(&deployment, true, &[], true, |fixture, library, programs, engine, mut host| {
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
-            let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+            let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
             prime_fixture_drafter(library, ids[0], &drafter, planned_draft.drafter.capacity.max_batch_sequences)?;
             host.drafter = Some(drafter);
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: ids.clone() };
@@ -714,7 +711,7 @@ fn backend_check_memory_reconciles_remote_drafter() -> Result<()> {
             with_programs_extent(&deployment, true, &[], true, |fixture, library, programs, engine, mut host| {
                 let sizes = planned.sizes()?;
                 let window = engine.window_pool(sizes.slots)?;
-                let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+                let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
                 prime_fixture_drafter(library, ids[0], &drafter, planned_draft.drafter.capacity.max_batch_sequences)?;
                 host.drafter = Some(drafter);
                 host.usage = None;
@@ -1158,6 +1155,66 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn draft_load_peak_follows_the_draft_snapshot() -> Result<()> {
+    use crate::shared::experts::rtx::push;
+    use cuteafd_loader_glm54::families::glm54::placement::Draft;
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Phase, ResolvedPlan};
+    use rustix::fs::{setxattr, XattrFlags};
+    let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    for (gpus, fp8) in [(1, true), (2, true), (2, false)] {
+        let options = if fp8 { &DRAFT[..] } else { &["--draft", "drafter", "--draft-fp8", "false"][..] };
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, options)?;
+        let planned = &deployment.planned;
+        let mounted = &planned.admitted.solved;
+        let draft = &planned.inputs.draft.as_ref().unwrap().drafter;
+        let file = std::fs::metadata(draft.snapshot.join("model.safetensors"))?.len();
+        let files = |plan: &ResolvedPlan| plan.facts.allowances.iter()
+            .filter(|a| a.source == "the drafter's weight file").map(|a| (a.location, a.bytes, a.lifetime)).collect::<Vec<_>>();
+        assert_eq!(files(mounted), [(Location::HOST, file, load)]);
+        let sources = |plan: &ResolvedPlan| plan.facts.sequential.iter()
+            .filter(|g| g.id == "glm54.draft.load").map(|g| g.peak()).collect::<Vec<_>>();
+        assert_eq!(sources(mounted), if fp8 { vec![2 * 5 * 6144 * 6144] } else { vec![] });
+        let staging = |plan: &ResolvedPlan| plan.facts.allocations.iter().filter_map(|a| {
+            let name = a.id.strip_prefix("glm54.draft.load.")?;
+            assert_eq!(a.lifetime, load);
+            Some((name.to_owned(), (a.location, a.bytes)))
+        }).collect::<BTreeMap<_, _>>();
+        assert_eq!(staging(mounted), BTreeMap::from([("sync_h2d".into(), (Location::PINNED, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64))]));
+
+        // Only the drafter enters the push namespace. The target stays mounted.
+        setxattr(&draft.snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        let mut inputs = planned.inputs.clone();
+        inputs.draft = Some(Draft::new(draft.clone())?);
+        let (onboard, _) = deployment.args.onboard(inputs.routed.len());
+        let pushed = inputs.admit(inputs.request(onboard, SparkReplyFormats::default()))?.solved;
+        assert!(files(&pushed).is_empty() && sources(&pushed).is_empty());
+        for budget in &mounted.budgets {
+            for phase in [Phase::Load, Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
+                assert_eq!(mounted.remaining(&budget.id, phase), pushed.remaining(&budget.id, phase));
+            }
+        }
+        with_programs_extent(&deployment, true, &[], true, |_, library, programs, engine, _| {
+            let (_drafter, records) = load_fixture_drafter(library, programs, &engine, draft)?;
+            let home = (gpus - 1) as u8;
+            let rank = dense::RankLayout::new(records.operands, records.steps, home.into())?;
+            let mut expected = BTreeMap::new();
+            for gpu in 0..gpus {
+                expected.insert(format!("ring.{gpu}"), (Location::PINNED, push::ring_bytes()? as u64));
+            }
+            assert_eq!(!rank.steps.is_empty(), fp8);
+            if fp8 {
+                expected.insert("steps".into(), (Location::PINNED, rank.host_staging.bytes()? as u64));
+                expected.insert("sync_h2d".into(), (Location::PINNED, rank.host_staging.largest_step as u64));
+                expected.insert("scratch".into(), (Location::coordinator(home), dense::STEP_BYTES as u64));
+            }
+            assert_eq!(staging(&pushed), expected);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// How the weights of the drafter get on the card.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Weights { Mounted, Pushed }
@@ -1204,6 +1261,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
             let ids = deployment.args.devices();
             let named = |allocation: &Allocated| (allocation.id.clone(), (allocation.location, allocation.bytes));
             let of_drafter = |allocation: &&Allocated| allocation.view.is_none() && allocation.location != Location::HOST
+                && allocation.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, deployment.planned.admitted.solved.facts.phase_order)
                 && (allocation.id.starts_with("glm54/draft/") || allocation.id.starts_with("glm54.draft."));
             let receipts = drafter.allocation_receipts(CoordinatorDevices::new(&ids)?)?;
             let found = receipts.iter().map(|receipt| &receipt.allocation).filter(of_drafter).map(named).collect::<BTreeMap<_, _>>();

@@ -42,7 +42,7 @@ fn refused(what: impl Into<String>, how: impl Into<String>) -> Refused {
 /// - 2x RTX ContextSplit (`ATTENTION_PLACEMENT=auto|context`, with `SPECULATOR=off` or
 ///   default `TP2_DFLASH=on`)
 ///
-/// BF16 and FP8 launches are unaffected and continue to work identically to `dev`.
+/// The executor must support the placement for every record, including BF16 and FP8.
 pub fn validate_kv_launch(
     kv_format: MlaKvLayout,
     gpus: usize,
@@ -50,28 +50,20 @@ pub fn validate_kv_launch(
     dfly2: bool,
     tp2_dflash: bool,
 ) -> Result<(), Refused> {
-    if kv_format.int().is_none() {
-        return Ok(());
-    }
-    if gpus == 2 {
-        match attention {
-            AttentionPlacement::Heads => {
-                return Err(refused(
-                    format!(
-                        "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=heads"
-                    ),
-                    "Use ATTENTION_PLACEMENT=auto or context (ContextSplit) with integer MLA_KV_CACHE, or MLA_KV_CACHE=fp8 or bf16.",
-                ));
-            }
-            AttentionPlacement::Layers => {
-                return Err(refused(
-                    format!(
-                        "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=layers"
-                    ),
-                    "Use ATTENTION_PLACEMENT=auto or context (ContextSplit) with integer MLA_KV_CACHE, or MLA_KV_CACHE=fp8 or bf16.",
-                ));
-            }
-            AttentionPlacement::Context => {}
+    hy4::HY4.check_attention(Some(attention), gpus, gpus == 2).map_err(|error| {
+        refused(
+            format!("Hy4 ATTENTION_PLACEMENT={attention} refused for MLA_KV_CACHE={kv_format}: {error}"),
+            "Use ATTENTION_PLACEMENT=auto.",
+        )
+    })?;
+    if gpus == 2 && kv_format.int().is_some() {
+        if attention == AttentionPlacement::Heads {
+            return Err(refused(
+                format!(
+                    "Hy4 2-GPU integer MLA_KV_CACHE={kv_format} does not support ATTENTION_PLACEMENT=heads"
+                ),
+                "Use ATTENTION_PLACEMENT=auto or context (ContextSplit) with integer MLA_KV_CACHE, or MLA_KV_CACHE=fp8 or bf16.",
+            ));
         }
         if dfly2 && !tp2_dflash {
             return Err(refused(

@@ -108,8 +108,11 @@ impl StepShape {
             Wave::Decode => (self.decode_rows, self.decode_rows),
             Wave::Prefill { .. } => (self.prefill_rows, self.sequences),
         };
-        let mut out = vec![
-            ("step_header", 256),
+        let mut out = Vec::new();
+        if wave == Wave::Decode {
+            out.push(("step_header", 256));
+        }
+        out.extend([
             ("positions_3d", rows * 3 * 8),
             ("seq_positions", rows * 8),
             ("kv_slots", rows * 8),
@@ -117,11 +120,15 @@ impl StepShape {
             ("kda_slots", rows * 4),
             ("seq_first", rows * 4),
             ("pool_lengths", rows * 4),
-            ("ids", rows * 4),
-            ("select", rows * 8),
+        ]);
+        // Only the lead GPU embeds tokens and scatters media rows.
+        if self.lead() {
+            out.extend([("ids", rows * 4), ("select", rows * 8)]);
+        }
+        out.extend([
             ("page_table", table_rows * kv_pages * ENTRY),
             ("pool_table", table_rows * pool_pages * ENTRY),
-        ];
+        ]);
         if wave == Wave::Decode {
             // Compact KDA + CSA tail commit tables: `[3, sequences]` i32.
             out.push(("tables", 3 * self.sequences * 4));

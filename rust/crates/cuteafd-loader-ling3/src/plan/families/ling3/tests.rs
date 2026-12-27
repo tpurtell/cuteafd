@@ -1454,6 +1454,25 @@ fn worker_transport_matches_admission_once_per_rank() {
 }
 
 #[test]
+fn tp2_peer_charges_each_wave_and_decode_slot_and_one_abort_word() {
+    let mut s = settings(&cfg(), 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+    s.prefill = p::PrefillShape { rows: 2752, waves: 3 };
+    s.peer_diagnostics = true;
+    let plan = solve(2, 2, &s, 110 * GIB).unwrap();
+    for rank in 0..2 {
+        let id = format!("ling3.r{rank}.peer");
+        let slot = 2752 * 256 * 4;
+        assert_eq!(owner(&plan, &format!("{id}.recv")), 8 * slot);
+        assert_eq!(owner(&plan, &format!("{id}.control")), 256);
+        assert_eq!(owner(&plan, &format!("{id}.abort")), 256);
+        assert!(owner(&plan, &format!("{id}.progress")) >= 256);
+        let tail = plan.facts.allocation_granularity.iter().find(|o| o.id == format!("{id}.recv.tail")).unwrap();
+        assert_eq!(tail.requests(), vec![slot; 8]);
+        assert_eq!(tail.bytes().unwrap(), 8 * ((4 << 20) - slot));
+    }
+}
+
+#[test]
 fn tp2_stream_slabs_charge_peer_abort_stream_on_both_coordinator_gpus() {
     let dir = tiny_snapshot(false);
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();

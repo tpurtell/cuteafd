@@ -450,11 +450,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or meta.get('warp_specialized') is not True or meta.get('decode_schedule') is not None
                         or not meta.get('objects')))):
                 raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
-            if a8:
-                core = meta['objects'][0]
-                slots = set(core.get('pointer_slots', ())) | set(core.get('scalar_slots', ()))
-                if slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}:
-                    raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate sum: {directory}')
+            if meta['capacity'] > 128:
+                check_mul1_qualification_fc2(meta, directory)
         a8_decode = 'a8_decode' in meta
         if (a8_decode or schedule == A8_DECODE_SCHEDULE) and not a8_decode_contract(manifest, variant, meta):
             raise ValueError(f'EXL3 invalid FITQ INT8 decode contract: {directory}')
@@ -1600,6 +1597,28 @@ def check_mul1_a8_qualification(geometry, role, codebook, bits, capacities):
             or not isinstance(capacities, list) or not all(type(c) is int and 1 <= c <= 4096 for c in capacities)
             or not any(c > 128 for c in capacities)):
         raise ValueError('MUL1 A8 qualification requires native SM120 coordinator prefill profiles')
+
+
+def check_mul1_qualification_fc2(meta: dict, directory: str) -> None:
+    # Both arms reuse rotation_gate for one FP16 row per token/expert route.
+    # Packed route table padding does not contribute to the FC2 extent.
+    rows, hidden = meta['capacity'] * meta['top_k'], meta['hidden']
+    buffers = meta.get('buffers')
+    for name in ('rotation_gate', 'fc2'):
+        spec = buffers.get(name) if isinstance(buffers, dict) else None
+        if (not isinstance(spec, dict) or spec.get('allocation') != 'rotation_gate'
+                or spec.get('dtype') != 'torch.float16' or spec.get('zero_on_create') is not False
+                or spec.get('shape') != [rows, hidden] or spec.get('bytes') != rows * hidden * 2):
+            raise ValueError(f'EXL3 MUL1 A8 qualification requires FP16 FC2 rows in rotation_gate: {directory}/{name}')
+    objects = meta['objects']
+    if (not isinstance(objects, list) or len(objects) != 2
+            or not all(isinstance(obj, dict) and isinstance(obj.get('pointer_slots'), list) for obj in objects)):
+        raise ValueError(f'EXL3 MUL1 A8 qualification requires FC2 core and sum pointers: {directory}')
+    core, reduction = objects
+    slots = set(core['pointer_slots']) | set(core.get('scalar_slots', ()))
+    if ('fc2' not in core['pointer_slots'] or not {'fc2_ptr', 'output_ptr'} <= set(reduction['pointer_slots'])
+            or slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}):
+        raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate FC2 sum: {directory}')
 
 
 def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int) -> bool:

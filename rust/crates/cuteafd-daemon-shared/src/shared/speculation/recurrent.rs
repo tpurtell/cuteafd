@@ -1,5 +1,5 @@
 //! One target-independent recurrent block drafter over shared cache/TP2 owners.
-use super::{recurrent_forward::Rank,recurrent_cache::ContextBank,dflash::{Draft,DraftSeq},gqa_tp2::GqaHeadSplit};
+use super::{recurrent_forward::Rank,recurrent_cache::ContextBank,dflash::{draft_whole_blocks,Draft,DraftSeq},gqa_tp2::GqaHeadSplit};
 use anyhow::{ensure,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::{cell::Cell,rc::Rc};
@@ -62,6 +62,11 @@ impl<'a> Drafter<'a> {
     }
     pub fn draft(&self,sequences:&[DraftSeq],embedding:Buffer,embed_norm:Buffer,select:impl FnOnce(usize,Buffer)->Result<Buffer>)->Result<Vec<Draft>> {
         ensure!(self.live.get(),"recurrent drafter is terminal");
+        let config=&self.lead.config.transformer;
+        draft_whole_blocks(sequences,config.block,Some(config.max_position),|sequences,_|
+            self.draft_blocks(sequences,embedding,embed_norm,select))
+    }
+    fn draft_blocks(&self,sequences:&[DraftSeq],embedding:Buffer,embed_norm:Buffer,select:impl FnOnce(usize,Buffer)->Result<Buffer>)->Result<Vec<Draft>> {
         let result=(||{
             let pages=self.context.state.borrow().pages(sequences)?;
             let anchors=sequences.iter().map(|seq|seq.anchor.to_le_bytes()).flatten().collect::<Vec<_>>();

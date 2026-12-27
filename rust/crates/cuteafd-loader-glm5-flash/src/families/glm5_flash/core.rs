@@ -833,6 +833,35 @@ mod tests {
             let expected = receive_suffix_bytes(4096,cfg.hidden,3,output_shard)?;
             assert_eq!(expected,if output_shard { 6 } else { 4 } * 3 * 4096 * cfg.hidden * 2);
             assert!(charges.ranks.iter().all(|r| r.receive_suffix == expected));
+            // Even without native KDA, split input projections extend the same
+            // physical slots as the partials. The control buffer is separate.
+            use crate::placement::families::glm5_flash as glmf;
+            let mut input = glmf::tests::inputs(&cfg, 2, 96 << 30);
+            input.native_core = Some(&charges);
+            input.prefill_lanes = 3;
+            input.representation.output_shard = output_shard;
+            for partial in [2, 4] {
+                input.partial_bytes = partial;
+                let facts = glmf::facts(&input)?;
+                let slots = if output_shard { 18 } else { 12 };
+                let mut requests = vec![4096 * cfg.hidden as u64 * (partial + 2); slots];
+                requests.push(((slots as u64 + 1) * 16).max(256));
+                for gpu in 0..2 {
+                    let mut peer = facts.fixed.iter().filter(|row| row.demand.gpu == gpu
+                        && row.demand.group == "peer exchange");
+                    let row = peer.next().unwrap();
+                    assert_eq!(row.demand.bytes, requests.iter().sum::<u64>());
+                    assert_eq!(row.requests, requests);
+                    assert!(peer.next().is_none());
+                }
+            }
+            input.prefill_lanes = 2;
+            assert!(glmf::facts(&input).is_err());
+            input.prefill_lanes = 3;
+            let mut stale = charges.clone();
+            stale.ranks[1].receive_suffix = 0;
+            input.native_core = Some(&stale);
+            assert!(glmf::facts(&input).is_err());
             for (rank, requests) in charges.ranks.iter().zip(charges.requests()) {
                 assert_eq!(rank.owned_bytes(cfg.hidden)?, requests.iter().sum::<u64>());
             }

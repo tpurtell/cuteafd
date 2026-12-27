@@ -2113,7 +2113,7 @@ mod prefill_plan_tests {
         args.index_cache = engine::IndexCache::Compact;
         args.kda_fp8 = fp8::KdaFp8::Off;
         let inputs = build_glmf_admission_inputs(
-            &args, &cfg, cfg.layers, false, false, spark_ranks == 0,
+            &args, &cfg, None, cfg.layers, false, spark_ranks == 0,
             placement::planner::Context::resolve(131_072, None), attention,
             engine::IndexCache::Compact, 16,
             vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
@@ -2723,9 +2723,9 @@ fn exl3_tp2_workspace(args: &EngineArgs, catalog: &cuteafd_loader_placement::Off
 pub(crate) fn build_glmf_admission_inputs<'a>(
     args: &EngineArgs,
     cfg: &'a GlmNextConfig,
+    native_core: Option<&'a cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>,
     layers: usize,
     native: bool,
-    core_split_input: bool,
     local_tp2_exl3: bool,
     context: cuteafd_loader_placement::placement::planner::Context,
     attention: engine::GlmfAttention,
@@ -2755,6 +2755,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
     let onboard = runtime_onboard(args, native, routed, experts.len());
     Ok(admission::GlmfInputs {
+        native_core,
         decode_graphs: args.decode_graphs,
         target_pool_tokens: None,
         resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
@@ -2771,7 +2772,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
         prefill_lanes: lanes as u64,
         prefill_rows: args.prefill_rows as u64,
         decode_rows: decode_program_rows as u64,
-        partial_bytes: cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::peer_value_bytes(args.kda_fp32_partials, core_split_input),
+        partial_bytes: if args.kda_fp32_partials { 4 } else { 2 },
         max_context: args.max_context as u64,
         sequences: sequences.min(decode_program_rows) as u64,
         speculation,
@@ -3373,7 +3374,7 @@ impl Opened {
                 && !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)
         };
         let mut inputs = build_glmf_admission_inputs(
-            args, &self.cfg, layers, self.native, core_charge.as_ref().is_some_and(|core| core.split_input()), local_tp2_exl3 && core_charge.is_none(),
+            args, &self.cfg, core_charge.as_ref(), layers, self.native, local_tp2_exl3 && core_charge.is_none(),
             context, attention, index, marks,
             inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),

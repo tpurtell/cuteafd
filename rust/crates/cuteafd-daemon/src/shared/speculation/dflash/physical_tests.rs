@@ -6,7 +6,7 @@ use crate::shared::speculation::weights;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_daemon_shared::shared::speculation::dflash::physical_tests::{
-    assert_arena_bindings, with_mla_arena_fixture, with_mla_arena_fixture_config,
+    assert_arena_bindings, only_whole_blocks_are_drafted, with_mla_arena_fixture, with_mla_arena_fixture_config,
     with_mla_arena_fixture_precision, with_mla_fixture,
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
@@ -510,7 +510,12 @@ fn complete_mla_fp8_arena_covers_actual_loader_scale_views_and_bounded_steps() -
 
 #[test]
 fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
-    ml4_loaded(false).map(|_| ())
+    with_ml4_drafter(false, |_, _, _| Ok(()))
+}
+
+#[test]
+fn ml4_sequence_at_the_end_of_the_context_goes_on_without_drafts() -> Result<()> {
+    with_ml4_drafter(true, only_whole_blocks_are_drafted)
 }
 
 /// The programs that one context update over two producer launches and one draft launch: their order, their scalars and
@@ -570,13 +575,16 @@ fn mla_drafter_launches_are_pinned() -> Result<()> {
         found += &update_and_draft_launches(fixture, library, drafter, &format!("DFlash2, load {load}, {} rings", layout.cache_format().label()))?;
         Ok(())
     })?;
-    found += &ml4_loaded(true)?;
+    found += &with_ml4_drafter(true, |fixture, library, drafter| {
+        update_and_draft_launches(fixture, library, drafter, "Mistral Large 4")
+    })?;
     same_as_pin(&found, include_str!("mla_draft_launches.txt"), "mla-draft-launches.txt")
 }
 
-/// Loads the synthetic Mistral Large 4 drafter and checks its arena. With `real` on memory that exists, and then it also
-/// returns [`update_and_draft_launches`].
-fn ml4_loaded(real: bool) -> Result<String> {
+/// Loads the synthetic Mistral Large 4 drafter and checks its arena. With `real` it is on memory that exists, has two
+/// sequences in a batch and goes to `verify`.
+fn with_ml4_drafter<T: Default>(real: bool, verify: impl FnOnce(&cuteafd_ffi::native_library_lifetime_fixture::Fixture, &NativeLibrary,
+    &DflashDrafter<'_>) -> Result<T>) -> Result<T> {
     use cuteafd_loader_glm5::{families::mistral_large4::Ml4Config, families::mistral_large4::dspark::Ml4DsparkConfig};
     use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
     use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
@@ -599,7 +607,7 @@ fn ml4_loaded(real: bool) -> Result<String> {
         .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
     let source = crate::shared::speculation::weights::Source::open(root.path())?;
     let layout = native.runtime_layout(GlmDraftRepresentation::Bf16Only,
-        GlmDraftCapacity::new(2, 1, 3)?, 8192, 16384, library.sm_count()?, 0,
+        GlmDraftCapacity::new(2, if real { 2 } else { 1 }, 3)?, 8192, 16384, library.sm_count()?, 0,
         cuteafd_core::MlaKvLayout::Fp8)?;
     let p = layout.program();
     let mut entries = [(6144, 256), (128, 6144)].into_iter().map(|(k, n)| serde_json::json!({
@@ -656,7 +664,7 @@ fn ml4_loaded(real: bool) -> Result<String> {
     assert!(!records.operands.is_empty());
     assert_arena_bindings(&planned, &requests, &bound);
     assert!(bound.iter().any(|(name, _, _)| name == "markov_norms"));
-    let found = if real { device.run(|| update_and_draft_launches(&fixture, &library, &drafter, "Mistral Large 4"))? } else { String::new() };
+    let found = if real { device.run(|| verify(&fixture, &library, &drafter))? } else { T::default() };
     drop(arena);
     let devices = CoordinatorDevices::new(&[1])?;
     let common = drafter.allocation_receipts(devices, "draft")?;

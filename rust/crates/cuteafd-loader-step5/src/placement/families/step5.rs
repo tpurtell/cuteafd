@@ -779,8 +779,8 @@ impl Recipe for Step5Recipe<'_> {
                     ByteCurve::fixed(demand.resident_weights.0, self.maximum_pages),
                 ));
             }
-            contract.components.push(Component::allocation(owner,
-                ByteCurve::fixed(demand.bytes, self.maximum_pages), false, self.maximum_pages));
+            // All fixed demands, including pending program code, are physical.
+            contract.components.push(Component::fixed_occupancy(owner, self.maximum_pages));
         }
         for rank in 0..self.gpus {
             let unit = self

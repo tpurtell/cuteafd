@@ -104,8 +104,8 @@ def main(argv=None):
                         help='path to PeerSwarm SQLite database (default: <state_dir>/work/peerswarm.db)')
     parser.add_argument('--ssh-connect-timeout', type=int, default=8,
                         help='SSH ConnectTimeout in seconds for remote build hosts (default 8)')
-    parser.add_argument('--remote-timeout', type=int, default=420,
-                        help='per-host remote plan timeout in seconds (default 420)')
+    parser.add_argument('--remote-timeout', type=int, default=900,
+                        help='per-host remote plan timeout in seconds (default 900)')
     parser.add_argument('--apply-timeout', type=int, default=1800,
                         help='per-host remote apply timeout in seconds (default 1800)')
     args = parser.parse_args(argv)

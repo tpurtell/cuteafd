@@ -338,7 +338,8 @@ impl<'a> Weights<'a> {
                         modules.take_fitq2_modules()?,
                         Exl3Worker::input_format(config.model_admission.as_ref())?,
                         Some(extent),
-                    )?;
+                    )?
+                    .for_rank(config.spark_world()?, config.rank)?;
                     return Ok(Execution::Exl3(execution));
                 }
                 let directory = modules.exl3_directory(config, plan);
@@ -353,7 +354,8 @@ impl<'a> Weights<'a> {
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
                     Some(extent),
-                )?;
+                )?
+                .for_rank(config.spark_world()?, config.rank)?;
                 Execution::Exl3(execution)
             }
             Self::ErgoMxfp4(weights) => Execution::ErgoMxfp4(super::ergo_mxfp4::Worker::new(

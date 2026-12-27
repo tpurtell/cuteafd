@@ -2416,6 +2416,10 @@ pub mod test_support {
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
+            let geometry = SlotGeometry::new(slots, unit_rows)?;
+            let intake_bytes = slots.checked_mul(unit_rows)
+                .and_then(|rows| rows.checked_mul(reply_row_bytes))
+                .context("mock Spark intake byte extent overflow")?;
             let captured = Arc::new(Mutex::new(Vec::new()));
             let max_layout = RouteStaging::new(unit_rows, topk, wire_row_bytes)?;
             let arenas: Vec<_> = (0..slots)
@@ -2432,10 +2436,9 @@ pub mod test_support {
             library.cuda_set_device(device_id)?;
             let intake_range = crate::shared::memory::DeviceAllocation::new(
                 library,
-                slots * unit_rows * reply_row_bytes,
+                intake_bytes,
                 crate::shared::memory::TEST,
             )?;
-            let geometry = SlotGeometry::new(slots, unit_rows)?;
             let storage = std::rc::Rc::new(ExchangeStorage {
                 control: HostAllocation::new(
                     library,
