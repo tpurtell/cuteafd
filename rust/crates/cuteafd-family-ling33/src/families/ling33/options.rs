@@ -73,10 +73,10 @@ pub struct EngineArgs {
     /// `KDA_STATE`: the recurrent state of the KDA layers, `f32` or `bf16`.
     #[arg(long, default_value = "f32", value_parser = parse_kda_state)]
     pub kda_state: KdaState,
-    /// `EXL3_PREFILL`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact`).
+    /// `EXL3_PREFILL`. `auto` is INT8. `exact` is 16 bits, `core:exact` only in the dense core.
     #[arg(long, env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub exl3_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE`. `auto` is INT8. Only the dense core can run at 16 bits (`core:exact,rtx:int8`).
+    /// `EXL3_DECODE`. `auto` is INT8. `exact` is 16 bits, `core:exact,rtx:int8` only in the dense core.
     #[arg(long, env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub exl3_decode: fitq_decode::Request,
     /// Expert layers on the cards: `auto`, a number, or `all`.
