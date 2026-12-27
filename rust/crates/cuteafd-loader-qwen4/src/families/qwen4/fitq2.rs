@@ -2701,6 +2701,8 @@ pub mod test_fixture {
         /// `F8_E4M3`) on each active PLE layer (set `false` only when attaching a custom
         /// multi-shard PLE table immediately after writing the snapshot).
         pub include_default_ple_shard: bool,
+        /// How many tensors of the vision tower the package holds (all: `vision_tensors`).
+        pub vision_tensors: usize,
     }
 
     impl Qwen4Fitq2FixtureSpec {
@@ -2716,6 +2718,7 @@ pub mod test_fixture {
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
                 include_default_ple_shard: true,
+                vision_tensors: 0,
             }
         }
 
@@ -2731,6 +2734,7 @@ pub mod test_fixture {
                 include_mtp: true,
                 routed_codes_by_contiguous_ep_half: false,
                 include_default_ple_shard: true,
+                vision_tensors: 0,
             }
         }
     }
@@ -2931,6 +2935,13 @@ pub mod test_fixture {
             "Qwen4Fitq2FixtureSpec.routed_codes must be non-empty"
         );
         fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
+        if spec.vision_tensors > 0 {
+            fs::write(dir.join("preprocessor_config.json"), serde_json::to_vec(&json!({
+                "size": {"longest_edge": 16_777_216, "shortest_edge": 65_536},
+                "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+            }))?)?;
+        }
 
         let total_shards = 4usize; // 10 layers per shard keeps each shard header compact and fast.
         let mut shards: Vec<ShardBuilder> = (0..total_shards)
@@ -3140,6 +3151,10 @@ pub mod test_fixture {
                     -1,
                     "native",
                 );
+            }
+
+            for (name, shape) in super::super::moe_fp8::vision_tensors(h).into_iter().take(spec.vision_tensors) {
+                add_exact(0, name, shape, -1, "native");
             }
 
             if let Some((core, codes)) = draft {

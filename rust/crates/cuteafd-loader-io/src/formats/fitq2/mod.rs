@@ -465,6 +465,15 @@ impl Manifest {
             addendum,
         })
     }
+
+    /// The shard and header of each tensor under `prefix`, by its logical name. All must be stored unquantized.
+    pub fn exact_tensors(&self, prefix: &str) -> Result<BTreeMap<&str, (&str, &SafetensorsTensorMetadata)>> {
+        self.records.iter().filter(|(name, _)| name.starts_with(prefix)).map(|(name, record)| {
+            ensure!(record.kind == Kind::Exact, "{name} needs an exact tensor");
+            let data = record.parts.get("data").with_context(|| format!("{name} missing exact data"))?;
+            Ok((name.as_str(), (record.shard.as_str(), data)))
+        }).collect()
+    }
 }
 
 pub fn unpack_signs(bits: &[u8], n: usize) -> Result<Vec<i8>> {
