@@ -525,6 +525,41 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in parsed
 
 
+def test_fitq2_qwen4_moe_dense_codes_are_checked_per_checkpoint(tmp_path, monkeypatch):
+    wip = _load_module("wip_aot_scopes_qwen4_dense", SCRIPT)
+    key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
+    for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+        snap = _write_fitq2_snapshot(tmp_path / code, family="qwen4_moe", routed_codes=("fq3p5",), core_code=code)
+        card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+        # A union may request fq4 for a second family, but that cannot enable a Qwen4 fq4 matrix.
+        monkeypatch.setenv(key, "fq4;fq4p5;fq5;fq5p5")
+        if code == "fq4":
+            with pytest.raises(ValueError, match="unsupported Qwen4 MoE core linear code 'fq4'"):
+                wip.config_scopes(card)
+        else:
+            assert wip.config_scopes(card)[0] == "qwen4_moe"
+            monkeypatch.delenv(key)
+            with pytest.raises(ValueError, match=f"has code '{code}', which needs {key}"):
+                wip.config_scopes(card)
+
+
+def test_qwen4_release_dense_codes_for_mounted_target(tmp_path, monkeypatch):
+    release = _load_module("qwen4_dense_release", ROOT / "scripts/build/release-scope.py")
+    snap = _write_fitq2_snapshot(tmp_path / "snap", family="qwen4_moe", routed_codes=("fq3p5",), core_code="fq4p5")
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [{"name": "qwen", "family": "qwen4_moe",
+                       "set": {"MODEL_ID": str(snap), "RTX_GPUS": 1, "SPARK_COUNT": 0}}]}))
+    wip = "CUTEAFD_WIP_FITQ_DENSE_CODES"
+    key = "CUTEAFD_RELEASE_FITQ_DENSE_CODES"
+    monkeypatch.setenv(wip, "fq5")
+    assert release.derive(ROOT, matrix, "qwen", {})[0][key] == "fq4p5;fq5;fq5p5"
+    with pytest.raises(ValueError, match="codes fq4 have no program"):
+        release.derive(ROOT, matrix, "qwen", {key: "fq4"})
+    mixed = release.derive(ROOT, matrix, "qwen", {key: "fq4", "CUTEAFD_RELEASE_GLMF_AOT": "ON"})[0]
+    assert mixed[key] == ";".join(release.FITQ_DENSE_CODES)
+    assert os.environ[wip] == "fq5"
+
+
 def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_all12", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")

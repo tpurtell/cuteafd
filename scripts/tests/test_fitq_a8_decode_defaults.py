@@ -364,7 +364,8 @@ def _dense_live(dense, families, header, monkeypatch, live):
 def _release_codes(dense, families):
     """The codes that a release of these families has besides fq6 and plain8."""
     release = _load_module("fitq_dense_codes_release_scope", RELEASE_SCOPE)
-    return release.FITQ_DENSE_CODES if set(families) & set(dense.FITQ_EXTRA_FAMILIES) else ()
+    return tuple(code for code in release.FITQ_DENSE_CODES
+                 if any(code in dense.fitq_extra_codes(family) for family in families))
 
 
 def _build_of(dense, families, monkeypatch, codes=None):
@@ -651,13 +652,13 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
         monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
     needs = {name: {**release.fitq_dense_int8_decode(ROOT)[name], "codes": []}}  # None of them is one a release has to have.
-    header, programs = _build_of(dense, (name,), monkeypatch, codes)
     if name == "qwen4moe":
+        with pytest.raises(ValueError, match="have no program in the dense families qwen4moe"):
+            _build_of(dense, (name,), monkeypatch, codes)
         codes = tuple(code for code in codes if code in ("fq4p5", "fq5", "fq5p5"))
         if not codes:
-            assert not any(row["codebook"] in {book for book, _ in dense.FITQ_EXTRA_CODES.values()}
-                           for row in header["row_policies"])
             return
+    header, programs = _build_of(dense, (name,), monkeypatch, codes)
     rows, stacks = header["row_policies"], header["a8_decode_stacks"]
     int8 = [row for row in rows if "a8_decode_program" in row]
     books = {dense.FITQ_EXTRA_CODES[code] for code in codes}
@@ -725,7 +726,9 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     assert derived(other)[key] == ""
     for switch in switches:
         name = f"CUTEAFD_RELEASE_{switch}"
-        assert derived(other, **{name: "ON"})[key] == ";".join(codes)
+        selected = derived(other, **{name: "ON"})[key]
+        assert selected == ("fq4p5;fq5;fq5p5" if switch == "QWEN4_MOE_AOT" else ";".join(codes))
+        assert derived(other, **{name: "ON", "CUTEAFD_RELEASE_QWEN4_MOE_AOT": "ON"})[key] == selected
         assert derived("explicit", **{name: "ON"})[key] == ""
         assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"
 

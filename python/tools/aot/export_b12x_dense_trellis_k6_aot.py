@@ -24,6 +24,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
+from _fitq_aot import QWEN4_MOE_EXTRA_DENSE_CODES
 
 # (name, K, N, shard side): side 1 = output units, side 2 = input units.
 # Whole/replicated tensors use output units, as their EXL3 payload is unsliced.
@@ -610,7 +611,7 @@ FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "glm54", "ling33", "qwen4moe")
 def fitq_extra_codes(family):
     """Qwen4 has three additional target widths. A union build may request other families' codes too."""
     if family == "qwen4moe":
-        return ("fq4p5", "fq5", "fq5p5")
+        return QWEN4_MOE_EXTRA_DENSE_CODES
     return tuple(FITQ_EXTRA_CODES) if family in FITQ_EXTRA_FAMILIES else ()
 
 
@@ -1109,13 +1110,16 @@ def fitq_a8_programs(shapes, shared):
 
 
 def fitq_extra_families(families, codes):
-    """The dense `families` that can have programs in the extra FITQ `codes`; refuses an unknown code or no family."""
+    """Require at least one active owner per code before adding any programs."""
     unknown = sorted(set(codes) - set(FITQ_EXTRA_CODES))
     if unknown:
         raise ValueError(f"no extra dense FITQ code {', '.join(unknown)}; takes {', '.join(FITQ_EXTRA_CODES)}")
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
+    if unowned:
+        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
 
 

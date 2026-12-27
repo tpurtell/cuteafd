@@ -161,17 +161,13 @@ from contextlib import contextmanager
 
 
 @contextmanager
-def _scoped_hf_environ(environ):
-    if environ is None or environ is os.environ:
-        yield
-        return
-    overrides = {
-        key: str(val) for key, val in environ.items()
-        if key.startswith('HF_') or key == 'CUTEAFD_NAMESPACE_ROOT'
-    }
-    if not overrides:
-        yield
-        return
+def _release_card_environ(environ):
+    # A mounted checkpoint goes through the WIP reader before we know the release's family union.
+    # Use the release catalog for that check. The reader still checks the checkpoint's own family.
+    overrides = {'CUTEAFD_WIP_FITQ_DENSE_CODES': ';'.join(FITQ_DENSE_CODES)}
+    if environ is not None and environ is not os.environ:
+        overrides.update({key: str(val) for key, val in environ.items()
+                          if key.startswith('HF_') or key == 'CUTEAFD_NAMESPACE_ROOT'})
     saved = {key: os.environ.get(key) for key in overrides}
     try:
         os.environ.update(overrides)
@@ -235,7 +231,7 @@ def entry_scopes(repo, entry, environ=None):
     # Resource reservations do not override smoke's config/set topology.
     if entry.get('family'):
         values['FAMILY'] = entry['family']
-    with _scoped_hf_environ(environ):
+    with _release_card_environ(environ):
         package = QWEN4_MOE_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', 'qwen4_moe') == 'qwen4_moe', 'conflicting pinned Qwen4 family')
@@ -408,8 +404,15 @@ def derive(repo, matrix, scope='all', environ=None):
                 value = value.replace(',', ';')
             result[key] = ';'.join(sorted(tokens(result[key]) | tokens(value)))
     # An explicit scope names its own codes. CMake refuses codes in a build without one of the families.
-    if scope != 'explicit' and any(result[PREFIX + switch] == 'ON' for switch in FITQ_DENSE_CODE_SWITCHES):
-        result[PREFIX + 'FITQ_DENSE_CODES'] = ';'.join(FITQ_DENSE_CODES)
+    active = {switch for switch in FITQ_DENSE_CODE_SWITCHES if result[PREFIX + switch] == 'ON'}
+    if scope != 'explicit' and active:
+        codes = FITQ_DENSE_CODES
+        if active == {'QWEN4_MOE_AOT'}:
+            codes = scopes_module(repo)._load_fitq_aot_registry().QWEN4_MOE_EXTRA_DENSE_CODES
+        unowned = sorted(tokens(result[PREFIX + 'FITQ_DENSE_CODES']) - set(codes))
+        if unowned:
+            raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the selected release families")
+        result[PREFIX + 'FITQ_DENSE_CODES'] = ';'.join(codes)
     if scope == 'all':
         # Card scopes are intentionally narrow. A complete release must instead
         # expose every alias backed by its enabled families' width-class objects.
