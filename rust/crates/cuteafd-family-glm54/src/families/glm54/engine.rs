@@ -815,6 +815,9 @@ impl<'a> Gpu<'a> {
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
 
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
+
     fn bms(&self) -> Result<&Bms<'a>> { self.bms.as_ref().context("GLM-5.4 has no BMS records") }
 
     fn half(&self) -> Result<&Half<'a>> { self.half.as_ref().context("GLM-5.4 on one GPU has no such buffers") }
