@@ -181,6 +181,9 @@ def export_jobs(ernie55f_target=False):
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = registry.fitq_slot_classes("glm")
     experts.update(f"glm:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
+    # Ling-3.3's layers have two activation classes, a package each, and the 4-bit checkpoint's experts are class H.
+    slots = registry.fitq_slot_classes("ling33_clamp10")
+    experts.update(f"{geometry}:exl3-k{registry.FITQ_SLOT_TAGS[slots['H']]}-fitq" for geometry in registry.LING33_EXPERTS)
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
     # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
     experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
@@ -189,16 +192,17 @@ def export_jobs(ernie55f_target=False):
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
                   "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano",
-                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2"]
+                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2",
+                  "ling33"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
-        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,ling33",
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
-        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk",
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")

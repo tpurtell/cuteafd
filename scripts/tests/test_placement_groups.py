@@ -74,11 +74,11 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 15 and len(dense.shapes_for(families)) == 370
+    assert len(families) == 16 and len(dense.shapes_for(families)) == 387
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 116
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 129
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -98,7 +98,10 @@ def test_dense_union_and_package_owners():
     # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
     glm = [name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")]
     assert [assigned[name] for name in glm] == ["glm", "glm"]
-    slots = hy4f + glm
+    # Ling-3.3's: slot class H (4 bits), a package for each activation class.
+    ling = [name for name in assigned if name.startswith("exl3/exl3-ling33_")]
+    assert [assigned[name] for name in ling] == ["ling33", "ling33"]
+    slots = hy4f + glm + ling
     ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
     assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
     assert len(assigned) == 30 + len(packages) + len(slots) + len(ling_fp8)

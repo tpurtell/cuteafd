@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import dataclasses
 from functools import partial
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,7 @@ import re
 import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -504,6 +508,141 @@ def test_ling33_fp8_prefill_is_m4096_static_at_every_prefill_rows(ling3_env, mon
     # The rows that compile_native_attention_projection takes.
     assert {fp8[suffix].args[2] for suffix in static} == {4096}
     assert {factory.args[2] for suffix, factory in fp8.items() if suffix not in static} == {64, 128}
+
+
+def _ling33_step_programs():
+    """The names in `required` of the Ling-3.3 loader (`programs.rs`), at every KV format, KDA state, number of cards
+    and decode width it takes. The planner asks for them without the live twins (`Twins::Planned`)."""
+    source = (ROOT / "rust/crates/cuteafd-loader-ling33/src/families/ling33/programs.rs").read_text()
+    constants = {"LIVE": "", "PREFILL_CAPACITY": re.search(r"PREFILL_CAPACITY: usize = (\d+);", source)[1]}
+    assert 'LIVE: &str = "_live"' in source
+    tags = re.findall(r'MlaKvLayout::\w+ => "(\w+)"', source)
+    assert len(tags) == 8
+    body = re.search(r"pub fn required\(.*?\n}\n", source, re.S)[0]
+    either = re.compile(r"\n    if kv_cache\.is_bms\(\) \{(.*?)\n    \} else \{(.*?)\n    \}", re.S)
+    loop = re.compile(r"\n    for stem in \[(.*?)\] \{(.*?)\n    \}", re.S)
+    literal = re.compile(r'add\((?:format!\()?"([^"]+)"(?:\.into\(\)|, ([^()]+)\)|\))\);')
+    config = {"cfg.hidden": 4096, "cfg.experts": 512}
+    found = set()
+    for tag, state, gpus, rows in itertools.product(tags, ("", "_bf16"), (1, 2), (64, 128)):
+        if tag.startswith("i4m") and rows > 64:
+            continue  # `check_record`: BMS decodes at most 64 rows.
+        values = dict(constants, tag=tag, s_tag=state, decode=rows, heads=64, dense_w=10240 // gpus, shared_w=1280 // gpus,
+                      kda_prefix="ling332" if gpus == 2 else "ling33", ling_prefix="ling32" if gpus == 2 else "ling3")
+        text = either.sub(lambda m: m[1] if tag.startswith("i4m") else m[2], body)
+        text = loop.sub(lambda m: "".join(m[2].replace("{stem}", stem) for stem in re.findall(r'format!\("([^"]+)"\)', m[1])), text)
+        names = literal.findall(text)
+        assert len(names) == text.count("add(") and len(names) > 20, "a name in `required` that this test cannot read"
+        found |= {name.format(*(config[arg] for arg in filter(None, args.split(", "))), **values) for name, args in names}
+    return found
+
+
+def _ling33_inventories(monkeypatch):
+    """Ling-3.3's two inventories out of the pinned SparkInfer: their lists, without the CuTe kernels they compile."""
+    kernels = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd"
+    record = {"i8:bf16": "i8", "i4:bf16": "i4", "i4m:bf16": "i4m"}
+
+    @dataclasses.dataclass(frozen=True)
+    class Csa:
+        kv_cache: str = "fp8"
+        kv_cache_tag = property(lambda self: record.get(self.kv_cache, self.kv_cache.replace(":", "_")))
+        is_bms = property(lambda self: self.kv_cache.startswith("i4m"))
+
+    @dataclasses.dataclass(frozen=True)
+    class Dspark(Csa):
+        name: str = "ling33_dspark"
+        heads: int = 64
+
+    formats = ("bf16", "fp8", "i8:bf16", "i8:i8", "i4:bf16", "i4:i8", "i4m:bf16", "i4m:i8")
+    known = dict(replace=dataclasses.replace, partial=partial, LING33_CSA=Csa(), LING33_CSA_TP2=Csa(), LING3_KDA=1, LING3_KDA_TP2=2,
+                 LING33_MLA_ALL_KV_FORMATS=formats, LING33_MLA_BASE_KV_FORMATS=formats[:6], KV_BMS_SEAL_ROWS=64,
+                 LING33_DSPARK=Dspark(), LING33_DSPARK_KV_FORMATS=formats[:4], _check_geom=lambda geometry: None)
+    for module, inventory in (("ling33_csa", "ling33_core_program_inventory"), ("ling33_dspark", "ling33_dspark_program_inventory")):
+        tree = ast.parse((kernels / f"{module}.py").read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == inventory)
+        future = ast.parse("from __future__ import annotations").body
+        compilers = {node.id: (lambda *args, **kwargs: None) for node in ast.walk(function)
+                     if isinstance(node, ast.Name) and node.id.startswith("compile_")}
+        stub = ModuleType(f"b12x.integration.cuteafd.{module}")
+        vars(stub).update(known, **compilers)
+        exec(compile(ast.Module([*future, function], []), str(kernels / f"{module}.py"), "exec"), vars(stub))
+        monkeypatch.setitem(sys.modules, stub.__name__, stub)
+
+
+def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling3_env, monkeypatch, tmp_path):
+    """The programs that the placement export lists, against what a plan of Ling-3.3 asks for on one and two cards:
+    FITQ 2.0 in INT8 and in 16 bits (dense codes fq6 and plain8), and the official FP8 checkpoint."""
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION, pinned.LOCK_DATA = "test", {"revision": "test", "source_tree_sha256": "0" * 64}
+    pinned.SOURCE = ROOT / "third_party/sparkinfer"
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.delitem(sys.modules, "export_b12x_dsv4_aot", raising=False)
+    import export_b12x_dense_trellis_k6_aot as dense
+    import export_b12x_dsv4_aot as union
+    from live_programs import ling33
+
+    # Nothing here calls a compiler.
+    kernels = ModuleType("b12x.integration.cuteafd")
+    kernels.__getattr__ = lambda name: (lambda *args, **kwargs: None)
+    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split", "v41_mul1_decode"):
+        monkeypatch.setitem(sys.modules, f"{kernels.__name__}.{name}", MagicMock())
+    monkeypatch.setattr(dense, "v41_programs", lambda families, arch: [])  # V4.1's own programs, no matrix of Ling-3.3
+    _ling33_inventories(monkeypatch)
+
+    jobs = {name: args for name, _, args in json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]}
+    option = lambda args, flag: args[args.index(flag) + 1]
+    args = union.parse_args(["--output-dir", str(tmp_path), *jobs["programs"]])
+    # The job's other geometries are other families' programs and need more of SparkInfer than its lists.
+    args.geometry = ",".join(name for name in args.geometry.split(",") if name in ("dense_trellis_k6", "ling33"))
+    args.p3c_k3_kv = False
+    header, work = union.build_worklist(args, SimpleNamespace(major=12, minor=0, multi_processor_count=188))
+    listed = {union.program_stem(family, suffix, op) for family, suffix, op, *_ in work}
+    assert len(listed) == len(work)
+    assert not {name for name in listed if name.endswith("_live")}, "the planner stands in for live twins only if there are none"
+
+    steps = _ling33_step_programs()
+    assert {"ling332_kda_commit_c_m64", "ling33_sparse_mla_decode_h64_i4m_i8_m64", "ling32_swiglu_split_i5120"} <= steps
+    assert steps - listed == set()
+    bf16 = {f"draft_bf16_k{k}_n{n}" for k, n in ling33.bf16_shapes()}
+    fp8 = {name for name in ling33.fp8_program_names() if not name.endswith("_live")}
+    assert len(bf16) == 18 and len(fp8) == 45 and (bf16 | fp8) - listed == set()
+
+    # The loader finds a dense matrix by its size and code: core, input and output in 16 bits, and INT8 for both phases.
+    table = header["families"]["dense_trellis_k6"]
+    rows = {(row["input_features"], row["output_features"], row["sharded_side"], row.get("bits", 6), row["codebook"]): row
+            for row in table["row_policies"]}
+    for name, k, n, side in dense.LING33_SHAPES:
+        for bits, book in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
+            row = rows[(k, n, side, bits, book)]
+            keys = ["native_program", "native_input", "output_program"]
+            if not name.endswith(dense.LM_HEADS):  # The head runs in 16 bits.
+                keys += ["a8_program", "a8_decode_input", "a8_decode_program"]
+            assert {f"dense_trellis_k6_{row[key]}" for key in keys} <= listed, (name, book)
+    spec = importlib.util.spec_from_file_location("ling33_placement_scope", ROOT / "scripts/build/release-scope.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    monkeypatch.setattr(release, "FITQ_DENSE_A8_DECODE_LIVE_ONLY", ())
+    programs = [{"family": "dense_trellis_k6", "name": name} for name in listed]
+    # The matrices and the stacks, and every family that shares a size with Ling-3.3 keeps all of its own.
+    needs = dense.fitq_a8_decode_needs(tuple(option(jobs["programs"], "--fitq-a8-decode-families").split(",")))
+    assert "ling33" in needs
+    release.check_fitq_dense_int8_decode(needs, table, programs, list(needs))
+
+    # The experts: a package for each activation class, of the slot class of the 4-bit checkpoint, INT8 decode included.
+    source = (ROOT / "rust/crates/cuteafd-loader-ling33/src/families/ling33/routed.rs").read_text()
+    classes = re.findall(r'Self::\w+ => "(ling33_\w+)"', source)
+    spec = importlib.util.spec_from_file_location("ling33_placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
+    registry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(registry)
+    menu = registry.FITQ_SLOT_CLASSES["H"]
+    assert len(classes) == 2
+    for geometry in classes:
+        package = jobs[f"exl3/exl3-{geometry}-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"]
+        assert option(package, "--geometry") == geometry and option(package, "--bits") == ",".join(map(str, menu))
+        assert "--fitq-a8-decode" in package and "--layouts" not in package  # both layouts, rtx-tp1 and rtx-tp2
+    for geometry in ("ling33", "ling33_post10"):
+        assert option(jobs[f"fp8/fp8-{geometry}"], "--layouts") == "tp1,tp2"
 
 
 def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
