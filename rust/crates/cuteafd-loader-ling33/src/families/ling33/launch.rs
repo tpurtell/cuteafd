@@ -235,6 +235,16 @@ impl Launch {
         }
     }
 
+    /// [`Self::program_set`] of card `gpu`. The drafter's programs, for rings in `rings`, are loaded on its home card
+    /// only, and only by a launch that drafts.
+    pub fn program_set_on(&self, gpu: usize, rings: Option<MlaKvLayout>) -> Result<ProgramSet> {
+        let set = self.program_set();
+        match rings.filter(|_| usize::from(super::draft::DraftHome::of(self.shape.gpus).gpu()) == gpu) {
+            Some(rings) => Ok(set.with_names(&["ling33"], cuteafd_ffi::ling33_draft::names(rings)?.iter().map(String::as_str))),
+            None => Ok(set),
+        }
+    }
+
     pub fn on_card(&self, gpu: usize) -> StepShape {
         StepShape { gpu, ..self.shape }
     }

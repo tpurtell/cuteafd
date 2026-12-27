@@ -1484,11 +1484,11 @@ mod tests {
         assert_eq!(c1.unit_bytes().unwrap(), 705_536);
         assert_eq!(c0.unit_bytes().unwrap() + c1.unit_bytes().unwrap(), 1_587_456);
         for gpus in [1usize, 2] {
-            let geom_f32 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::F32).unwrap();
+            let geom_f32 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::F32, 0).unwrap();
             assert_eq!(geom_f32.unit_rows, INDEX_TOKENS_PER_PAGE as u64);
             assert_eq!(geom_f32.page_bytes, 1_587_456);
             assert_eq!(geom_f32.mark_bytes, 273_546_000);
-            let geom_bf16 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::Bf16).unwrap();
+            let geom_bf16 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::Bf16, 0).unwrap();
             assert_eq!(geom_bf16.unit_rows, 256);
             assert_eq!(geom_bf16.page_bytes, 1_587_456);
             assert_eq!(geom_bf16.mark_bytes, 141_425_424);
@@ -1931,6 +1931,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         assert!(!inputs.weight_load.is_empty());
@@ -2216,6 +2217,7 @@ mod tests {
                 decode_graphs: true,
                 expert_usage: false,
                 resident_weight_limit: None,
+                draft: None,
             })
             .unwrap();
             let req = inputs.request(cuteafd_loader_placement::placement::Onboard::Auto, Default::default());
@@ -2405,6 +2407,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         let admitted_tp2 = inputs_tp2
@@ -2509,6 +2512,7 @@ mod tests {
                 decode_graphs: true,
                 expert_usage: false,
                 resident_weight_limit: None,
+                draft: None,
             })
             .unwrap()
         };
@@ -2563,6 +2567,7 @@ mod tests {
             decode_graphs: true,
             expert_usage: false,
             resident_weight_limit: None,
+            draft: None,
         })
         .unwrap();
         let admitted_1m = inputs_1m

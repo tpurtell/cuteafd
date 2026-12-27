@@ -154,7 +154,7 @@ impl V41Fp8Plan<'_> {
         self.output_reduction
     }
 
-    fn select(&self, rows: u32) -> Result<&(V41Fp8Kernel<'_>, usize)> {
+    pub(super) fn select(&self, rows: u32) -> Result<&(V41Fp8Kernel<'_>, usize)> {
         ensure!(
             rows > 0 && rows <= self.info.capacity_rows,
             "FP8 rows exceed planned capacity"
@@ -165,7 +165,7 @@ impl V41Fp8Plan<'_> {
             .context("FP8 capacity plan missing")
     }
 
-    fn scratch_slice(
+    pub(super) fn scratch_slice(
         &self,
         mut buffer: CuteafdDeviceBuffer,
         kernel: &V41Fp8Kernel<'_>,

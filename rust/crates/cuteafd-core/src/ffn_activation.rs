@@ -32,6 +32,19 @@ impl FfnActivation {
         !matches!(self, Self::Relu2 | Self::ClampedRelu2 { .. })
     }
 
+    /// The EXL3 manifest's `activation` field. Plain SiLU and Ling's once0 banks
+    /// share a name despite their different rounding contracts.
+    pub const fn exl3_manifest_name(self) -> &'static str {
+        match self {
+            Self::SiluBf16Product { .. } | Self::SiluFp32Once => "silu",
+            Self::SiluPostClampFp32Product { .. } => "silu_post_clamp",
+            Self::SwigluOai { .. } => "swigluoai",
+            Self::Situ { .. } => "situ",
+            Self::Relu2 => "relu2",
+            Self::ClampedRelu2 { .. } => "clamped_relu2",
+        }
+    }
+
     pub fn validate(self) -> Result<Self, &'static str> {
         let bad = |value: f32| !value.is_finite() || value <= 0.0;
         match self {
@@ -129,6 +142,8 @@ mod tests {
     fn unclamped_fp32_once_is_not_plain_bf16_product() {
         let once = FfnActivation::SiluFp32Once;
         let plain = FfnActivation::SiluBf16Product { limit: None };
+        assert_eq!(once.exl3_manifest_name(), "silu");
+        assert_eq!(plain.exl3_manifest_name(), "silu");
         assert_eq!(once.validate(), Ok(once));
         assert!(once.is_gated());
         let mut distinct = false;
@@ -144,6 +159,7 @@ mod tests {
     #[test]
     fn post_clamp_and_single_rounding_are_distinct() {
         let step5 = FfnActivation::SiluPostClampFp32Product { limit: 7.0 };
+        assert_eq!(step5.exl3_manifest_name(), "silu_post_clamp");
         assert_eq!(step5.evaluate(8.0, 1.0), 7.0);
         assert_eq!(step5.evaluate(8.0, 9.0), 49.0);
         assert_eq!(step5.evaluate(8.0, -9.0), -49.0);
@@ -170,6 +186,7 @@ mod tests {
     #[test]
     fn oai_matches_clamped_reference_and_validates_parameters() {
         let oai = FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 };
+        assert_eq!(oai.exl3_manifest_name(), "swigluoai");
         for gate in [-80.0f32, -8.0, -1.0, 0.0, 1.0, 7.0, 80.0] {
             for up in [-80.0f32, -7.0, -1.0, 0.0, 7.0, 80.0] {
                 let g = gate.min(7.0);
@@ -190,6 +207,7 @@ mod tests {
     #[test]
     fn situ_matches_reference_formula() {
         let situ = FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) };
+        assert_eq!(situ.exl3_manifest_name(), "situ");
         // Values from the pinned reference SituAndMul, evaluated in FP64 then
         // rounded once to BF16 (FP32 intermediates agree at BF16 output).
         let reference = |a: f64, b: f64| {
@@ -210,6 +228,7 @@ mod tests {
     #[test]
     fn relu2_is_ungated_and_squares_bf16_relu() {
         let act = FfnActivation::Relu2;
+        assert_eq!(act.exl3_manifest_name(), "relu2");
         assert!(!act.is_gated());
         assert!(FfnActivation::SiluBf16Product { limit: None }.is_gated());
         assert!(act.validate().is_ok());
@@ -226,6 +245,7 @@ mod tests {
     #[test]
     fn clamped_relu2_is_ungated_validates_limit_and_matches_formula() {
         let act = FfnActivation::ClampedRelu2 { limit: 16.0 };
+        assert_eq!(act.exl3_manifest_name(), "clamped_relu2");
         assert!(!act.is_gated());
         assert_eq!(act.validate(), Ok(act));
         for bad in [0.0, -16.0, f32::NAN, f32::INFINITY] {

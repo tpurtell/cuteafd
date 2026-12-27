@@ -71,6 +71,10 @@ pub fn host_ledger(solved: &ResolvedPlan, quota: u64, family: &str) -> Result<Ho
 /// Small slots and the word owners join the device's shared block pool.
 pub fn abortable_peer_components(prefix: &str, group: &str, location: Location, lifetime: Lifetime,
     sizes: &[usize], diagnostics: bool, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    if prefix.is_empty() || maximum == 0
+        || !matches!(location, Location { device: Device::Coordinator(_), domain: Domain::Device }) {
+        return Err(Refusal::InvalidFact("invalid abortable peer owner".into()));
+    }
     let mut receives = crate::serving_capacity::peer_storage::peer_exchange_requests(sizes, diagnostics)
         .map_err(|error| Refusal::InvalidFact(format!("{prefix}: {error}")))?;
     let words = receives.split_off(sizes.len());
@@ -462,6 +466,19 @@ impl ServingOwners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_components_require_a_named_coordinator_device_and_pool_domain() {
+        let gpu = Location::coordinator(0);
+        for (prefix, location, maximum) in [
+            ("", gpu, 1), ("peer", gpu, 0), ("peer", Location::HOST, 1),
+            ("peer", Location { domain: Domain::Managed, ..gpu }, 1),
+            ("peer", Location { device: Device::Spark(0), ..gpu }, 1),
+        ] {
+            assert!(matches!(abortable_peer_components(prefix, "exchange", location, Lifetime::TARGET,
+                &[256], false, maximum), Err(Refusal::InvalidFact(_))));
+        }
+    }
 
     #[test]
     fn peer_slots_round_separately_without_rounding_the_receive_owner_again() {

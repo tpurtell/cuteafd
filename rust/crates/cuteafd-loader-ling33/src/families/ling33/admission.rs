@@ -3,7 +3,8 @@
 use super::{
     cache::{host_cache_geometry, CacheLayout, INDEX_RATIO, PAGE_ROWS},
     launch::Launch,
-    placement::{spark_links, Admitted, Ling33Inputs, Ling33Vision, Shortfall},
+    draft::{DraftHome, DraftRequest, Ling33Drafter},
+    placement::{spark_links, Admitted, Draft, Ling33Inputs, Ling33Vision, Shortfall},
     routed,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -19,6 +20,19 @@ use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_plan::plan::MediaMode;
 
 pub use cuteafd_loader_placement::placement::fitq2_admission::{Cards, MeasuredCard};
+
+/// The drafter a launch was given.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftFacts<'a> {
+    /// Snapshot of `inclusionAI/Ling-3.3-flash-dspark`.
+    pub snapshot: &'a std::path::Path,
+    /// `DRAFT_KV_CACHE`.
+    pub kv_cache: cuteafd_core::MlaKvLayout,
+    /// SMs of each card, as the launch has them.
+    pub sms: &'a [u32],
+    /// The installed `PROGRAMS.json`: it has to list the programs of these rings.
+    pub programs: &'a std::path::Path,
+}
 
 pub struct FactsRequest<'a> {
     pub checkpoint: &'a Checkpoint,
@@ -42,10 +56,19 @@ pub struct FactsRequest<'a> {
     pub decode_graphs: bool,
     pub expert_usage: bool,
     pub resident_weight_limit: Option<ResidentWeights>,
+    /// None: the launch does not draft.
+    pub draft: Option<DraftFacts<'a>>,
 }
 
 /// Provisional decode-graph working set for Ling-3.3-flash (scaled from Ling-3.2's measured SM120
 /// W1 working set of 402 MiB @ 64 rows until Ling-3.3's W1 graph census lands in T10b).
+///
+/// It is the same with a drafter, and nothing has shown that it is enough then (#1396). A launch that drafts makes a
+/// second graph for every section with a launch that is told of rows that may be rejected: for one bucket 68 more
+/// beside 77 on one card, with 994 launches beside 1,093, and 68 beside 145 on the first of two cards
+/// (`the_graphs_of_the_official_launch_are_counted` in the family's start tests). What they take only a card
+/// measures. Until one has, the start logs each bucket the reserve has no room for and runs its other sections as
+/// single launches, at the same results.
 pub fn graph_working_set(gpus: usize, decode_rows: usize) -> WorkingSet {
     const MIB: u64 = 1 << 20;
     let base_mib = if gpus == 1 { 402u64 } else { 440u64 };
@@ -94,10 +117,26 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts.clone())
         .context("the KV pool of Ling-3.3-flash")?;
 
+    // Whole on one card: the first of one, the second of two. Every request keeps a ring.
+    let draft = request.draft.map(|facts| {
+        // Here, and not when the drafter is loaded: by then the whole target is on the cards.
+        let list = std::fs::read(facts.programs).with_context(|| format!("reading {}", facts.programs.display()))?;
+        cuteafd_ffi::ling33_draft::validate_list(&serde_json::from_slice(&list)?, facts.kv_cache)
+            .with_context(|| format!("{} lacks a program for {} rings", facts.programs.display(), facts.kv_cache.program_tag()))?;
+        let home = DraftHome::of(gpus);
+        let sms = *facts.sms.get(home.gpu() as usize).context("the drafter's card has no SM count")? as usize;
+        let drafter = Ling33Drafter::open(cfg, &DraftRequest { snapshot: facts.snapshot, home, context_slots: shape.sequences,
+            sequences: shape.sequences, kv_cache: facts.kv_cache, context: shape.context, sms })?;
+        let push = draft_push(&drafter, gpus)?;
+        Draft::new(drafter, push)
+    }).transpose().context("the drafter of Ling-3.3-flash")?;
+
     // Host prefix cache is planned in 256-token units (4 MLA KV record pages + 1 CSA index page)
     // and mark slots follow the shared sum-over-cards rule (`total_mark_bytes`, #45909).
     let host_cache = request.host_cache_bytes != Some(0) && request.prefix_entries > 0;
-    let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state)?;
+    // A mark has the drafter's rings too, so fewer marks fit a budget.
+    let draft_mark = draft.as_ref().map_or(Ok(0), |draft| draft.drafter.mark_bytes())?;
+    let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state, draft_mark)?;
     let host_total = request.host.0;
     let quota = if !host_cache {
         0
@@ -125,8 +164,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         }),
     };
 
+    let programs = (0..gpus).map(|gpu| launch.program_set_on(gpu, request.draft.map(|facts| facts.kv_cache))).collect::<Result<Vec<_>>>()?;
     let (budgets, code) = budgets_and_code("ling33", "Ling-3.3-flash", &request.cards,
-        &request.sparks, request.host, &launch.program_set());
+        &request.sparks, request.host, &programs);
 
     let graph_reserve = (0..gpus)
         .map(|gpu| {
@@ -187,6 +227,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         mark_slots: mark_slots_usize,
         weight_load,
         vision,
+        draft,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
             layers: cfg.layers,
             experts: cfg.experts,
@@ -277,6 +318,23 @@ pub fn register_push_planner(planner: PushPlanner) {
     PUSH_PLANNER
         .set(planner)
         .expect("Ling-3.3-flash push planner already registered");
+}
+
+// Installed with the push planner: what a push of the drafter's own snapshot takes in main memory on `cards` cards.
+type DraftPush = fn(&Ling33Drafter, usize) -> Result<u64>;
+static DRAFT_PUSH: std::sync::OnceLock<DraftPush> = std::sync::OnceLock::new();
+
+pub fn register_draft_push(price: DraftPush) {
+    DRAFT_PUSH.set(price).expect("the price of a pushed Ling-3.3 drafter is already registered");
+}
+
+/// Main memory of the drafter's push. None: its snapshot is mounted. The drafter is a snapshot of its own, so it can
+/// be pushed beside a mounted package, and mounted beside a pushed one.
+fn draft_push(drafter: &Ling33Drafter, cards: usize) -> Result<Option<u64>> {
+    use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+    if required_namespace(&drafter.snapshot, namespace(&drafter.snapshot))?.is_none() { return Ok(None); }
+    let price = DRAFT_PUSH.get().context("a pushed drafter of Ling-3.3-flash is priced by the daemon")?;
+    price(drafter, cards).map(Some)
 }
 
 /// Plan SparkNest push transfer if the snapshot requires push.

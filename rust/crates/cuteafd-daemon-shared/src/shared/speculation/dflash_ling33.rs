@@ -180,6 +180,21 @@ impl<'a> DraftSteps<'a> for Ling33Steps<'a> {
     }
 }
 
+/// `source` with the dtype that the checkpoint's header has for each tensor.
+fn typed_source<'s>(checkpoint: &Ling33DsparkConfig, source: &'s dyn Fn(&str, &[usize], DType) -> Result<crate::shared::experts::rtx::dense::Rect>)
+    -> impl Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect> + 's {
+    let dtypes: HashMap<String, DType> = checkpoint.checkpoint_tensors().into_iter().map(|(name, dtype, _)| (name, dtype)).collect();
+    move |name, shape| source(name, shape, dtypes.get(name).with_context(|| format!("{name} is not a tensor of the drafter"))?.clone())
+}
+
+/// What a push of [`DflashDrafter::load_ling33_with`]'s weights stages in main memory, from the headers alone.
+pub fn ling33_push_staging(checkpoint: &Ling33DsparkConfig, layout: &MlaDraftRuntimeLayout,
+    source: &dyn Fn(&str, &[usize], DType) -> Result<crate::shared::experts::rtx::dense::Rect>)
+    -> Result<crate::shared::experts::rtx::dense::HostStaging> {
+    crate::shared::speculation::weights::mla_push_staging(layout.weight_destinations(), &checkpoint.draft_config()?.mla,
+        &typed_source(checkpoint, source))
+}
+
 impl<'a> DflashDrafter<'a> {
     /// Ling-3.3-flash's official dSpark drafter, whole on the current card. `source(name, shape, dtype)` selects a
     /// tensor of `draft_model.safetensors` by the name, shape and dtype its header has; embedding and vocabulary head
@@ -209,11 +224,7 @@ impl<'a> DflashDrafter<'a> {
         // No GEMM of this kind runs through the shared projections.
         let projections = cuteafd_ffi::draft_projection::DraftProjections::load(programs, &[], 0)?;
         let mut owners = MlaDraftStorage::allocate_with(library, layout.clone(), &mut allocate)?.into_owners()?;
-        let dtypes: HashMap<String, DType> = checkpoint.checkpoint_tensors().into_iter()
-            .map(|(name, dtype, _)| (name, dtype)).collect();
-        let typed = |name: &str, shape: &[usize]| -> Result<crate::shared::experts::rtx::dense::Rect> {
-            source(name, shape, dtypes.get(name).with_context(|| format!("{name} is not a tensor of the drafter"))?.clone())
-        };
+        let typed = typed_source(checkpoint, source);
         let dense = DenseLoad::mount(library);
         crate::shared::speculation::weights::mla_weights_into(&dense, layout.weight_destinations(), &native.mla,
             |name| Ok(owners.owners.get(name).context("draft weight owner missing")?.buffer), &typed, stream)?;

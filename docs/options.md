@@ -10,11 +10,11 @@ overrides that default; `--scope` selects families or cards for development buil
 while publication requires `all` and complete image inventories.
 
 Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
-`SPECULATOR` unset or `auto` serves without a drafter, because the server
-cannot run one yet (#1396). `SPECULATOR=dspark` selects
+`SPECULATOR` unset or `auto` serves without a drafter until a run on the
+cards has shown what the drafter gains (#1396). `SPECULATOR=dspark` selects
 `inclusionAI/Ling-3.3-flash-dspark` at
-`209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`, which the server refuses until
-then. The launcher accepts `SPECULATOR_MODEL_ID` and
+`75169994ab632375fed7c84011b090390ab04abc`, and `DRAFT_KV_CACHE` the format
+of its rings. The launcher accepts `SPECULATOR_MODEL_ID` and
 `SPECULATOR_MODEL_REVISION` for explicit drafter selection. Ling-3.3 has no native MTP.
 Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
 layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the
@@ -139,8 +139,16 @@ reserves are **114 MiB** on BF16 (`W1=14 MiB`, soft 110 MiB, `other_bytes=0`)
 and **158 MiB** on FITQ2-K6 (`W1=46 MiB`, soft 142 MiB, `other_bytes=0`) at
 `DECODE_ROWS=64`, scaling to **128 MiB** / **204 MiB** at `DECODE_ROWS=128`.
 Fixed-width mode (`DECODE_GRAPH_BUCKETS=off`) uses 4 MiB on BF16 (measured) and
-16 MiB on FITQ2-K6 (provisional). TP2 uses a provisional per-rank estimate
-(16 MiB unbucketed; 104 MiB BF16 / 158 MiB FITQ2 floor at 7 buckets). The
+16 MiB on FITQ2-K6 (provisional). On TP2 with BF16 and
+`DECODE_ROWS=64`, explicit bucketing charges **192 MiB** per rank (88 MiB
+resident, 184 MiB soft cap, 8 MiB capture headroom). The override minimum
+remains 104 MiB per rank because both ranks reached 88 MiB before prewarm
+finished. Use `GPU_GRAPH_RESERVE` alone to override this working-set policy.
+For wider TP2 BF16 buckets, the scaled D64 working set sets a floor on the
+provisional default. At `DECODE_ROWS=128` the default is **280 MiB** per rank
+and explicit overrides still require at least 134 MiB per rank.
+TP2 fixed-width and seven-bucket FITQ2 estimates remain provisional at
+16 MiB and 158 MiB per rank respectively. The
 vocabulary head (`lm_head` + softcap) always executes outside capture at exact
 `live_rows`.
 `GPU_GRAPH_RESERVE` overrides the total on each selected device and is checked
@@ -623,6 +631,7 @@ Build-time pilots require a native rebuild. Configure these options with CMake.
 | CMake option | Family | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `CUTEAFD_ENABLE_V41_PREFILL_REG_Q` | V4.1 | `-DCUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON` (default `OFF`) | Keeps queries and FP32 accumulators in registers and stages packed FP4 tiles for unsplit 64-head FP4-source prefill above the V4.1 draft-vocabulary row ceiling (`V41_VOCAB_ROWS`, 256). Preserves 64-key softmax order. | 96 KiB of dynamic shared memory per CTA and 246 registers per thread on SM120 with CUDA 13.2. Full-model routes and SM121 remain unqualified. |
+| `CUTEAFD_TEST_V41_GROUPED_GOLDEN` | V4.1 | `-DCUTEAFD_TEST_V41_GROUPED_GOLDEN=ON` (default `OFF`, requires register-Q and FP8 AOT with TMA off) | Tests fused inverse RoPE and MXFP8 quantization for grouped WO-A on the V4.1 MXFP4 encoder. Requires a single request, 64 heads, FP4 source selection and 257–4096 prefill rows. | Runs attention twice to preserve the BF16 output. Use a kernel trace to confirm coverage. This fidelity pilot is unsuitable for timing. |
 | `CUTEAFD_ENABLE_V41_PREFILL_TMA` | V4.1 | `-DCUTEAFD_ENABLE_V41_PREFILL_TMA=ON` (default `OFF`, requires `CUTEAFD_ENABLE_V41_PREFILL_REG_Q=ON`) | Uses two bulk TMA transfers per valid aligned FP4 key for value and scale staging. Mixed window tiles and unaligned inputs retain direct loads. | Adds an 8-byte shared barrier per CTA. Experimental, pending GPU correctness and timing checks. |
 
 Qwen 3.8 Flash Next accepts `--decode-graph-buckets on` directly on the daemon for
@@ -1097,9 +1106,8 @@ tokens, and video is refused.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
-with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded. With
-`./run.sh --wip SLOT`, set `SPECULATOR=off`: the launcher's default asks for the dSpark drafter, which the server refuses
-until it has one.
+with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded.
+A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has run with that test package only.
 
 | Option | Default | Accepted |
 | --- | --- | --- |
@@ -1121,7 +1129,8 @@ until it has one.
 | `--prefix-cache-entries` (`PREFIX_CACHE_ENTRIES`) | `auto` | `auto`, a number; `0` keeps no snapshots and plans no marks and no main memory for them |
 | `--host-cache-bytes` (`HOST_CACHE_BYTES`) | `auto` | `auto`, a size; `0` keeps the snapshots on the cards alone |
 | `--prefix-point-boundaries` (`PREFIX_POINT_BOUNDARIES`) | none; the launcher passes `0` | `auto`, a number: see below |
-| `--draft` | none | refused: no drafter is built in |
+| `--draft` (`SPECULATOR=dspark`) | none | the snapshot of the dSpark drafter: see [below](#the-drafter-of-ling-33-flash) |
+| `--draft-kv-cache` (`DRAFT_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 
@@ -1148,6 +1157,34 @@ for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is 
 20 MiB a card for the driver; both are estimates from Ling-3.2 and GLM-5.4 until Ling-3.3 has run with graphs. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
+
+#### The drafter of Ling-3.3-flash
+
+`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501).** That is why `auto` means `off`.
+
+The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
+first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
+right. A launch that names the older revision is refused.
+
+- It proposes up to 4 tokens for each request. The model checks them in its next step and keeps those it would have
+  chosen itself, so an answer is the model's own whether a proposal is right or not.
+- It is whole on one card: the only one, or the second of two. It reads the model after layers 56, 64 and 72.
+- It keeps the last 2,048 positions of each request in rings of 2,112 rows on three layers. `DRAFT_KV_CACHE` sets
+  their format, independent of `MLA_KV_CACHE`.
+- A request with fewer than 5 positions left in its context goes on without proposals.
+- A snapshot of the prefix cache keeps its request's rings, so a request that goes on from it drafts with that
+  context. A mark on the drafter's card is 16 bytes and three rings longer for that (4.0 MiB with `fp8`, 7.0 MiB with
+  `bf16`), and a snapshot in main memory as much. A launch with a drafter doesn't read the snapshots in main memory
+  of one without, nor the other way round.
+- Planned with the 2-bit test package on two RTX without Sparks, 16 requests at once: the second card holds 12.24 GiB
+  for the drafter (12.29 GiB with `bf16` rings), the first 0.10 GiB for the exchange with it. The KV pool is
+  2,011,392 tokens instead of 4,649,472, because the experts stay divided evenly and the second card has less room
+  left. With `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 2,968,832 instead of 6,868,480.
+- With decode graphs a launch that drafts makes more of them: steps whose rows may be rejected have graphs of their
+  own. On one card that is 145 graphs a bucket instead of 77, with nearly twice the launches in them. The graph
+  reserve is the same as without a drafter, and whether it is enough has not been measured.
+- A drafter from SparkNest is pushed. The plan then counts a receive ring for each card and the push's staging in
+  main memory while the drafter loads (about 0.3 GiB on two cards).
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
 packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.
@@ -1962,7 +1999,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `PREFIX_CACHE_ENTRIES` | `auto` | `auto`, non-negative | Snapshot entries; auto derives from context × concurrency. |
 | `PREFIX_CACHE_MARK_MIB` | unset | MiB | Recurrent/ring state device mark budget (default 2048 MiB). With host retention, explicit `local`/`spark` and `auto -> local` keep 2 device staging marks; on DeepSeek V4.1 `auto -> spark`, admission reserves the full host-off mark count (at least 2) so a live Spark KV attach fallback to `off` retains full GPU prefix snapshots. |
 | `PREFIX_PARTIAL` | `off` | `on`, `off` | MiMo approximate partial reuse; off keeps exact restores only. V4.1 always uses its official bounded replay for partial divergence (approximate encoder SWA; 128 tokens, extended before overlapping images). Both pick the snapshot that leaves the fewest rows to prefill or replay; an exact restore wins a tie. A retained entry whose positional mark is gone restores by bounded replay from its own pages. Approximation is a label only (`ApproximateReplay`, `approximate_lineage_hits`), scoped to the replay's shared frontier: pages before it keep content identities and host dedup. Exact restores copy the retained state byte-exactly. Other families restore exact snapshot frontiers only and refuse `on`. |
-| `PREFIX_POINT_BOUNDARIES` | `1`; Hy4-flash, GLM Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash and Step-5 `auto`; every other family that accepts it `0` | `auto`, `0`, `1`; GLM-5.4 also `2` | A number asks for a snapshot in front of each of the last messages, `auto` for none of those, on GLM-5.4 for one; both ask for the one in front of the first user message where the family has it. `serve` takes the same values as `--prefix-point-boundaries`; without it, the one in front of the first user message is on for Hy4-flash, dense Qwen, GLM Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash and Step-5 only. On GLM-5.4, `auto` and `1` take one in front of the start of the answer, and `2` also one in front of the last message; each costs up to one more prefill unit and 3.5 MB (one card, FP8 KV). In 18 recorded Claude Code requests `1` and `2` computed the same tokens, `2` with 17 more units and snapshots. `1` gives up one case: if a long document stands in an earlier message and only the last question changes, the document is computed again. Dense Qwen and Flash Next retain the exact state before the generation message so chat histories can omit prior reasoning. This splits prefill and costs one extra snapshot per eligible prompt (about 115 MiB of additional host writes on Flash Next with MTP and FP8 KV). **Hy4-flash, dense Qwen, GLM 5.3 Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash and Step-5** also keep a snapshot in front of the first user message, so that a new conversation with the same tools and system prompt goes on from there (#1298, #1304). It is on unless this key is `0`, is taken only when that part has at least 1,024 tokens and was not restored, and costs one more prefill unit and one mark (9.9 MiB on Hy4-flash, 147 MiB on Qwen3.8-27B, 141 MiB on GLM 5.3 Flash, 14 to 21 MiB on MiMo, 62 MiB on Qwen4 MoE with FP8 KV, 41 MiB on Muse Glimmer with INT8 KV, 56 MiB on NemoChonk Flash, 40 MiB on ERNIE 5.5 Flash, 53 MiB on Step-5, none on GLM 5.3 and 3.5 MB on GLM-5.4 with FP8 KV) per distinct system part. Prefill units are cut there and counted anew, so a prompt with such a system part can give slightly different results than in releases without this snapshot; all other prompts keep their units. A prompt that goes on from this point runs the same units after it as a cold run. After a hit on a shorter prefix, the units up to the point can be cut differently from a cold run; from the point on they are the same. A prompt that goes on from a later snapshot counts its units from there, in every family; with INT8 prefill that can change the wording of an answer, not its quality (#1416 measured it on GLM-5.4). On GLM-5.4 the one in front of the first user message is on by TJ's decision (Ask #428), with these numbers (K3 package, one RTX and two Sparks, prompts of about 11,500 tokens with 9,300 in front of the first user message, run with `2`, #1304): a later session took 28.7% of the time of a cold prompt (2.1 instead of 7.3 s), and the first prompt with a new system part took 8.2% (0.56 s) longer than one of the same length without. These are medians of 19 pairs; the power limit of the card moved during most of them, so the test's own limits (45% and +5%) were not judged. A later start with the default `auto` (#38409, same package, hosts and prompt lengths) gave 28.5% (2.1 instead of 7.4 s) and 6.6% (about 0.5 s), medians of 8 pairs, with the power limit moving during some of them. An explicit `1` was not run; it gives the same setting as `auto` on GLM-5.4. Not measured on GLM-5.4: prompts with images, two RTX and the K4 package. On Step-5 it is on by decision too (Ask #435): the first prompt with a new system part took 5.4% (0.24 s) longer, a later session 27.5% of the cold time ([its page](models/step5.md#shared-start-of-new-conversations)). Set `0` to keep only the usual prompt and turn snapshots. The families whose default is `0` can take the same snapshot with `auto` (#1389). It has not run on their hardware yet. Ling-3.3-flash is one of them ([its section](#ling-33-flash-serving) says what a snapshot costs there). Mistral Large 4 shares GLM 5.3's keys but has no such point, so the key does nothing there. |
+| `PREFIX_POINT_BOUNDARIES` | `1`; Hy4-flash, GLM Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash, Step-5 and Kimi K3.1 / K3 `auto`; every other family that accepts it `0` | `auto`, `0`, `1`; GLM-5.4 also `2` | A number asks for a snapshot in front of each of the last messages, `auto` for none of those, on GLM-5.4 for one; both ask for the one in front of the first user message where the family has it. `serve` takes the same values as `--prefix-point-boundaries`; without it, the one in front of the first user message is on for Hy4-flash, dense Qwen, GLM Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash, Step-5 and Kimi K3.1 / K3 only. On GLM-5.4, `auto` and `1` take one in front of the start of the answer, and `2` also one in front of the last message; each costs up to one more prefill unit and 3.5 MB (one card, FP8 KV). In 18 recorded Claude Code requests `1` and `2` computed the same tokens, `2` with 17 more units and snapshots. `1` gives up one case: if a long document stands in an earlier message and only the last question changes, the document is computed again. Dense Qwen and Flash Next retain the exact state before the generation message so chat histories can omit prior reasoning. This splits prefill and costs one extra snapshot per eligible prompt (about 115 MiB of additional host writes on Flash Next with MTP and FP8 KV). **Hy4-flash, dense Qwen, GLM 5.3 Flash, GLM 5.3, GLM-5.4, MiMo, Qwen4 MoE, Muse Glimmer, NemoChonk, ERNIE 5.5 Flash, Step-5 and Kimi K3.1 / K3** also keep a snapshot in front of the first user message, so that a new conversation with the same tools and system prompt goes on from there (#1298, #1304). It is on unless this key is `0`, is taken only when that part has at least 1,024 tokens and was not restored, and costs one more prefill unit and one mark (9.9 MiB on Hy4-flash, 147 MiB on Qwen3.8-27B, 141 MiB on GLM 5.3 Flash, 14 to 21 MiB on MiMo, 62 MiB on Qwen4 MoE with FP8 KV, 41 MiB on Muse Glimmer with INT8 KV, 56 MiB on NemoChonk Flash, 40 MiB on ERNIE 5.5 Flash, 53 MiB on Step-5, 450 MiB on Kimi K3.1, none on GLM 5.3 and 3.5 MB on GLM-5.4 with FP8 KV) per distinct system part. Prefill units are cut there and counted anew, so a prompt with such a system part can give slightly different results than in releases without this snapshot; all other prompts keep their units. A prompt that goes on from this point runs the same units after it as a cold run. After a hit on a shorter prefix, the units up to the point can be cut differently from a cold run; from the point on they are the same. A prompt that goes on from a later snapshot counts its units from there, in every family; with INT8 prefill that can change the wording of an answer, not its quality (#1416 measured it on GLM-5.4). On GLM-5.4 the one in front of the first user message is on by TJ's decision (Ask #428), with these numbers (K3 package, one RTX and two Sparks, prompts of about 11,500 tokens with 9,300 in front of the first user message, run with `2`, #1304): a later session took 28.7% of the time of a cold prompt (2.1 instead of 7.3 s), and the first prompt with a new system part took 8.2% (0.56 s) longer than one of the same length without. These are medians of 19 pairs; the power limit of the card moved during most of them, so the test's own limits (45% and +5%) were not judged. A later start with the default `auto` (#38409, same package, hosts and prompt lengths) gave 28.5% (2.1 instead of 7.4 s) and 6.6% (about 0.5 s), medians of 8 pairs, with the power limit moving during some of them. An explicit `1` was not run; it gives the same setting as `auto` on GLM-5.4. Not measured on GLM-5.4: prompts with images, two RTX and the K4 package. On Step-5 it is on by decision too (Ask #435): the first prompt with a new system part took 5.4% (0.24 s) longer, a later session 27.5% of the cold time ([its page](models/step5.md#shared-start-of-new-conversations)). On Kimi it is on by decision too (Ask #437): on K3.1 the first prompt with a new system part took 7.4% (0.76 s) longer, a later session 25.4% of the cold time; K3 has not been measured ([its page](models/kimi_k3.md#shared-start-of-new-conversations)). Set `0` to keep only the usual prompt and turn snapshots. The families whose default is `0` can take the same snapshot with `auto` (#1389). It has not run on their hardware yet. Ling-3.3-flash is one of them ([its section](#ling-33-flash-serving) says what a snapshot costs there). Mistral Large 4 shares GLM 5.3's keys but has no such point, so the key does nothing there. |
 | `GLM5_FLASH_PREFIX_MARKS` | unset | `arena`, `pool` | GLM Flash KDA state marks. |
 | `GLM5_FLASH_KDA_STATE` | `f32` | `f32`, `bf16`, `bf16-tile` | GLM Flash only. Both BF16 modes require one GPU without a head split. `bf16-tile` rounds the recurrent state after each 16-row prefill tile. Ling supports only `f32` and `bf16` state. |
 | `GLM5_FLASH_INDEX_CACHE` | `auto` | `keys`, `compact` | GLM Flash index cache; auto picks compact on one GPU. |
@@ -2804,7 +2841,7 @@ has):
 | `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in), `i4m` (opt-in BMS pages) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages), `i8:i4mr` (opt-in V-only rotated BMS) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1–2× RTX, 0–8 Sparks) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS) | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` (MLA SWA-512 record; RoPE follows `MLA_KV_CACHE`) | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8` | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗; Qwen4 MoE: `fp8` (default), `bf16`, `i8` | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗; Qwen4 MoE: `fp8` (default), `bf16`, `i8` | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ | ✗ | `fp8` (default), `bf16`, `i8` |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
@@ -3144,7 +3181,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `MLA_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ |
 | `PREFIX_CACHE_ENTRIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_CACHE_MARK_MIB` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ (MoE variant only) | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_PARTIAL` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ | ✓ |
@@ -3300,9 +3337,10 @@ two-RTX serving qualification completes (#1856).
 `cuteafd plan --config FILE` and the launcher share deterministic GLM Flash index,
 replay and draft-linear defaults. Plan reports `resolved_settings` with explicit,
 config or auto-rule provenance, plus `planning_inputs` identifying simulated or
-explicit device capacity and estimated runtime owners. The plan
-`--coordinator-weight-budget-gib` default follows this capacity (including
-`--gpu-memory-cap`); the launcher passes Qwen occupancy as an explicit adjusted
+explicit device capacity and estimated runtime owners. Direct serving and
+`cuteafd plan` default `--coordinator-weight-budget-gib` to the coordinator
+capacity (`--gpu-memory-cap` or the RTX PRO 6000 total of 94.97 GiB without a
+card sample). The launcher passes Qwen occupancy as an explicit adjusted
 capacity. Explicit weight ceilings override that derivation. For ERNIE this
 per-RTX limit covers packed target, dSpark and locally resident expert weights.
 The shared planner reserves the KV pool before selecting optional expert layers.
@@ -3326,6 +3364,10 @@ and refuses one for a kind of cache the family does not store.
 Qwen4 MoE FITQ 2.0 uses one prefill wave of up to 4,096 rows when all
 expert layers run on RTX, including launches with a Spark dedicated to a
 sidecar. With remote expert layers the default is three waves of 2,752 rows.
+For a bundled FITQ 2.0 vision tower, `VISION=auto` tries Spark expert workers
+first, then RTX, then text only. `VISION=spark` requires the requested
+`VISION_REPLICAS` to fit on distinct expert workers. `VISION=spark:N` also
+pins the first copy to worker N. A sidecar-only Spark cannot host the tower.
 
 Qwen4 MoE admits every supported shape through the shared planner, like the
 other families: each RTX's live pre-weight sample is charged once as a named

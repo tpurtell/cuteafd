@@ -522,7 +522,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
             let facts = DraftFacts::ml4(&layout, (storage == LocalStorage::Push).then_some(checkpoint))?;
             (facts, layout)
         };
-        draft_mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
+        draft_mark_bytes = mark_layout.prefix_mark_bytes()? as u64;
         facts
     } else {
         let snapshot = glm5_drafter_snapshot(options)?;
@@ -1412,7 +1412,7 @@ mod tests {
             cuteafd_loader_plan::draft_representation::serving_draft_context_slots(
                 on.glm_draft_sequences() as usize, on.resolved_concurrency("mistral_large4") as usize, None),
             on.glm_draft_sequences() as usize, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap();
-        let mark = crate::placement::families::glm5::draft_window_mark_bytes(&layout).unwrap() as u64;
+        let mark = layout.prefix_mark_bytes().unwrap() as u64;
         assert_eq!(mark, 16 + layout.window_mark_bytes().unwrap() as u64);
         assert_eq!(warm - cold, 7 * mark);
         on.prefix_slots = None;

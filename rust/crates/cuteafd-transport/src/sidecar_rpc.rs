@@ -3173,6 +3173,23 @@ mod tests {
         (secret, plan_hash, hex)
     }
 
+    /// Wait for the server's background `cuteafd-sc-io` handler tasks to drop their
+    /// `AsrBytePermit` after flushing the final response frame over TCP.
+    async fn wait_for_semaphore_drain(server: &SidecarRpcServer, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let snap = server.byte_semaphore().snapshot();
+            if snap == (0, 0) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "byte semaphore did not drain to (0, 0) within {timeout:?}: snapshot={snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[test]
     fn auth_secret_file_enforces_0600_and_redacts_debug() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3398,7 +3415,7 @@ mod tests {
             let res = t.await??;
             assert_eq!(res.text, "ok:4800000samples");
         }
-        assert_eq!(server.byte_semaphore().snapshot(), (0, 0));
+        wait_for_semaphore_drain(&server, Duration::from_secs(2)).await;
         Ok(())
     }
 
@@ -3709,11 +3726,7 @@ mod tests {
         stalled.write_all(&[0u8; 13]).await?;
         stalled.flush().await?;
         // Keep `stalled` open past upload_timeout: server MUST release permit cleanly!
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server.byte_semaphore().snapshot() != (0, 0) {
-            assert!(Instant::now() < deadline, "stalled upload never released byte permit");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_semaphore_drain(&server, Duration::from_secs(5)).await;
         assert!(server.cancel_metrics().snapshot().mid_upload >= 1);
         drop(stalled);
 
@@ -3807,7 +3820,7 @@ mod tests {
             }
         }
         assert_eq!(encode_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(server.byte_semaphore().snapshot(), (0, 0));
+        wait_for_semaphore_drain(&server, Duration::from_secs(2)).await;
         Ok(())
     }
 

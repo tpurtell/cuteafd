@@ -328,8 +328,8 @@ fn check_target_arena_report(input: &testing::BudgetedPlanInput, report: &PlanRe
             let roots = device.items.iter().filter(|item| item.group == "weight arena").collect::<Vec<_>>();
             assert_eq!(roots.len(), 1, "one target root per physical GPU");
             assert_eq!(roots[0].bytes, bytes);
-            assert_eq!(device.items.iter().filter(|item| item.group == "allocation granularity")
-                .map(|item| item.bytes).sum::<u64>(), tail);
+            assert_eq!(device.items.iter().filter(|item| item.group == "allocation granularity"
+                && item.category == roots[0].category).map(|item| item.bytes).sum::<u64>(), tail);
             assert!(!placement.items[gpu].iter().any(|item| matches!(item.group.as_str(),
                 "token embedding" | "lm head (K6)" | "final norm" |
                 "Muse native attention values and block scales") || item.group.starts_with("layer weights (")),
@@ -742,11 +742,12 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
         unit_rows: report.prefill_unit_rows.unwrap(), waves: report.prefill_waves.unwrap(),
         span_rows: report.prefill_span_rows.unwrap() };
     let placement = report.solver_placement.as_ref().unwrap();
-    let mut pinned = ServingOwners {
+    let serving = ServingOwners {
         selector: SelectorOwners { location: Location::coordinator(1),
             capacity: crate::families::muse_spark::lane::HEAD_ROWS, vocab: cfg.vocab_size, device_sampling: true },
         prefix: HostPrefixOwners { quota_bytes: host.host_budget_bytes, chunk_bytes: chunk },
-    }.allocations().unwrap().into_iter().filter(|owner| owner.location == Location::PINNED).collect::<Vec<_>>();
+    }.allocations().unwrap();
+    let mut pinned = serving.iter().filter(|owner| owner.location == Location::PINNED).cloned().collect::<Vec<_>>();
     let cutoff = crate::families::muse_spark::replies::Cutoff::with_formats(opts.muse_partial_bf16_max_rows,
         crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS, opts.spark_reply_formats).unwrap();
     let transport = crate::placement::families::muse_spark::host_transport(&cfg, prefill, cutoff, slots as usize, 6).unwrap();
@@ -764,7 +765,16 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
         let id = format!("rtx{gpu}");
         let tails = placement.items[gpu].iter().filter(|item| item.group == "allocation granularity")
             .map(|item| item.bytes).sum::<u64>();
+        use cuteafd_loader_placement::placement::planner::{SUB_MIB_POOL_GROUP, SM120_SHARED_REQUEST_BYTES,
+            SM120_ALLOCATION_GRANULARITY_BYTES};
+        let ready_pool = placement.items[gpu].iter().filter(|item| item.group.starts_with(SUB_MIB_POOL_GROUP))
+            .map(|item| item.bytes).sum::<u64>();
         for row in ledger.phases.iter().filter(|row| row.budget == id) {
+            // Before Warmup, the selector's small requests have not joined the resident pool.
+            let absent = serving.iter().filter(|owner| owner.location == Location::coordinator(gpu as u8)
+                && owner.bytes <= SM120_SHARED_REQUEST_BYTES
+                && !owner.lifetime.contains(row.phase, PhaseOrder::TARGET_THEN_DRAFT)).map(|a| a.bytes).sum::<u64>();
+            let pool = (ready_pool + absent) % SM120_ALLOCATION_GRANULARITY_BYTES;
             let mappings = pinned.iter().filter(|owner| owner.lifetime.contains(row.phase, PhaseOrder::TARGET_THEN_DRAFT))
                 .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>().next_multiple_of(2 << 20);
             // The retired opaque runtime constant is replaced by the measured
@@ -775,8 +785,8 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal(input: &testing::B
             let slabs = cuteafd_loader_placement::placement::planner::cuda_stream_slab_bytes(peak_live).unwrap();
             // The resident graph reserve (an untraced onboarding count charges the Muse x ranks envelope).
             let graphs = crate::serving_capacity::muse_graphs::policy(2, placement.onboard_layers, gpu, true, false).unwrap().bytes;
-            assert_eq!(row.opaque, slabs + tails + mappings + graphs,
-                "driver stream slabs, target arena tail, physical pinned mappings and graph reserve at {:?}", row.phase);
+            assert_eq!(row.opaque, slabs + tails + pool + mappings + graphs,
+                "stream slabs, allocation tails, small pool, pinned mappings and graphs on {id} at {:?}", row.phase);
         }
         let ready_mappings = pinned.iter().filter(|owner| owner.lifetime.contains(Phase::Ready, PhaseOrder::TARGET_THEN_DRAFT))
             .map(|owner| driver_page_table_bytes(owner.bytes)).sum::<u64>().next_multiple_of(2 << 20);

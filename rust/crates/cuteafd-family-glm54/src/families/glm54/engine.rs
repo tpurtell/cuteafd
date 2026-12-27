@@ -48,7 +48,7 @@ pub struct ExpertCall {
     pub scratch: Buffer,
     /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
     pub shared: Buffer,
-    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
+    /// Takes routed experts + `shared` when the call lands. Unused on GPU 1 when the Sparks answer GPU 0.
     pub out: Buffer,
 }
 
@@ -58,6 +58,8 @@ pub trait StepHost {
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()>;
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()>;
+    /// Whether both ranks compute routed contributions for this physical layer.
+    fn on_card(&self, physical: usize) -> bool;
     /// `hidden` is the complete stream before logical layer `boundary`.
     fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, stream: *mut c_void) -> Result<()>;
     /// `input` are the rows after the final norm.
@@ -504,6 +506,30 @@ impl<'a> Engine<'a> {
             Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, frame.wave, stream),
             Op::Tap { boundary } => host.tap(boundary, buffer(Buf::Hidden)?, rows, stream),
             Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
+            Op::Join { join, output } => {
+                let halves = &self.exchange.as_ref().context("GLM-5.4 exchanges nothing on one GPU")?.halves;
+                let turn = gpu.half()?.turns.next();
+                // On a Spark layer GPU 1's part is already final in this wave's Shared.
+                // Its stream orders both the push and local add before the wave can be reused.
+                let own = match join {
+                    Join::Experts { physical } if n == 1 && !host.on_card(physical) => buffer(Buf::Shared)?,
+                    _ => buffer(Buf::Half)?,
+                };
+                let values = rows * self.cfg.hidden;
+                halves.push(n, turn, own.ptr, values * 2)?;
+                halves.wait(n, turn)?;
+                let received = halves.recv_buffer(n, turn)?;
+                let parts = if n == 0 { [own, received] } else { [received, own] };
+                match join {
+                    Join::Experts { .. } => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
+                    Join::Matrix { layer, matrix } => {
+                        let sum = named(&gpu.step, "reduction")?;
+                        let shape = matrix_shape(&self.cfg, layer, matrix, self.gpus.len());
+                        // SAFETY: the stream wait orders the peer rows, and both buffers live until drain.
+                        unsafe { gpu.projections.join(&gpu.weights, shape, layer, matrix, rows, parts, sum, buffer(output)?, stream) }
+                    }
+                }
+            }
             _ => self.local(gpu, frame, op),
         }
     }
@@ -570,7 +596,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
+            Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Join { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
             Op::Seal { bank, second, after } => {
                 let (bms, seals) = (gpu.bms()?, frame.seals.as_ref().context("a seal outside of prefill")?);
                 bms.seal(&gpu.cache.layout, seals, bank, second, after)
@@ -603,23 +629,6 @@ impl<'a> Engine<'a> {
                     Swap::Queries => attention.wait_query(n, slot).map(drop),
                     Swap::Candidates => attention.wait_candidates(n, slot).map(drop),
                     Swap::Heads => attention.wait_partial(n, slot).map(drop),
-                }
-            }
-            Op::Join { join, output } => {
-                let halves = &exchange()?.halves;
-                let turn = gpu.half()?.turns.next();
-                let (own, values) = (buffer(Buf::Half)?, count * self.cfg.hidden);
-                halves.push(n, turn, own.ptr, values * 2)?;
-                halves.wait(n, turn)?;
-                let received = halves.recv_buffer(n, turn)?;
-                let parts = if n == 0 { [own, received] } else { [received, own] };
-                match join {
-                    Join::Sum => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
-                    Join::Matrix { layer, matrix } => {
-                        let sum = sum()?.context("a half on one GPU")?;
-                        // SAFETY: as above; the wait has ordered the other GPU's rows.
-                        unsafe { gpu.projections.join(&gpu.weights, shape_of(layer, matrix), layer, matrix, count, parts, sum, buffer(output)?, stream) }
-                    }
                 }
             }
             Op::Gather { bank, keys, second } => {

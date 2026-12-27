@@ -15,7 +15,9 @@ pub mod reconcile;
 
 pub fn register_inputs(matches: &clap::ArgMatches, policy: &cuteafd_core::memory_policy::MemoryPolicy, weight_budget: Option<f64>) {
     let mut inputs = serde_json::to_value(policy).unwrap_or(Value::Null).as_object().cloned().unwrap_or_default();
-    inputs.insert("coordinator_weight_budget_gib".into(), json!(weight_budget.unwrap_or(80.0)));
+    let budget = cuteafd_core::launch_settings::coordinator_weight_budget(weight_budget, None,
+        super::memory::budget::coordinator_capacity(policy));
+    inputs.insert("coordinator_weight_budget_gib".into(), json!(budget.value));
     // Allowlist only numeric/enum reservation inputs; never arbitrary arguments,
     // paths, credentials, prompts, or an environment dump.
     if let Some((_, args)) = matches.subcommand() {

@@ -777,14 +777,15 @@ pub fn sample_fitq2_rtx_live_memory(
     Ok(samples)
 }
 
-/// This start runs the vision tower on one of its RTX cards.
-pub(super) fn check_tower_home(args: &EngineArgs) -> Result<()> {
-    let rtx = 1 + usize::from(args.split_device.is_some());
-    let on = match args.serving_encoder.as_ref().map(|encoder| &encoder.kind) {
-        None | Some(EncoderKind::Off) => false,
-        Some(EncoderKind::Rtx { gpu }) if *gpu < rtx => true,
-        Some(kind) => anyhow::bail!("Qwen4 MoE native FITQ 2.0 cannot run its vision tower on {kind:?} with {rtx} RTX"),
-    };
+/// A sidecar-only Spark has no expert process to serve the tower.
+pub(super) fn check_tower_home(args: &EngineArgs, topology: &Qwen4Fitq2Topology) -> Result<()> {
+    let on = args.serving_encoder.as_ref().is_some_and(|encoder| encoder.vision_on());
+    if let Some(encoder) = &args.serving_encoder {
+        let workers = if topology.has_spark_layers() { topology.spark_ranks } else { 0 };
+        cuteafd_loader_qwen4::placement::families::qwen4::encoder::validate_tower_home(
+            encoder, topology.rtx_ranks, workers,
+        )?;
+    }
     ensure!(args.planner_media_weights.is_none() && (on || args.planner_media_cache_bytes == 0),
         "Qwen4 MoE media weights/cache require a planned serving_encoder");
     Ok(())
@@ -921,8 +922,11 @@ pub fn admit_fitq2_live_memory_with_host_memory(
         encoder,
     );
     let (encoder, (memory_layout, fits, hints)) = if let Some((mode, _)) = args.fitq2_vision {
-        let (homes, text) = tower_homes(&live_fitq2.view, live_fitq2.catalog.geometry.hidden, mode, &layout_opts.rtx_bytes)
+        let (mut homes, text) = tower_homes(&live_fitq2.view, live_fitq2.catalog.geometry.hidden, mode, &layout_opts, table)
             .with_context(|| format!("VISION={mode}"))?;
+        // Direct starts have no remote encoder handshake. A launcher-selected
+        // Spark tower already has a fixed placement in serving_encoder.
+        homes.retain(|home| matches!(home.kind, EncoderKind::Rtx { .. }));
         let (home, solved) = place_tower(homes, text, mode, |home| solve(Some(home)))?;
         tracing::info!(?mode, home = ?home.kind, reason = %home.reason, "Qwen4 FITQ vision placement");
         (home.vision_on().then_some(home), solved)
@@ -1103,7 +1107,7 @@ fn assess_fitq2_host(
         args.draft.is_some() == external_dflash.is_some(),
         "Qwen4 MoE native FITQ 2.0 host admission requires matching external DFlash2 draft"
     );
-    check_tower_home(args)?;
+    check_tower_home(args, &live_fitq2.topology)?;
     ensure!(
         args.token_io.embed_placement == EmbedPlacement::Gpu,
         "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0"
@@ -3020,6 +3024,87 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn fitq2_start_spark_tower_reconciles_before_expert_admission() -> Result<()> {
+        use super::super::media;
+        use crate::shared::placement::preweight::SparkPreweight;
+        use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
+        use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
+        use cuteafd_transport::worker_selection::{PreweightMemorySample, PreweightSamplePhase};
+
+        let (dir, bank) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) })?;
+        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let cfg = Qwen4Config::read(dir.path())?;
+        let mut args = make_args(dir.path(), &manifest, &["--peers", &spark_peers(2),
+            "--max-context-tokens", "32768", "--pool-tokens", "0"])?;
+        let live = prepare_fitq2_execution_gate(&args, &cfg, CheckpointView::select(dir.path(), CoreView::Original)?,
+            MountMode::DirectMount, &[188])?;
+        let table = Qwen4Fitq2MemoryTable::build(&live.catalog, &live.topology, None, args.fitq_prefill, Some(&args.manifest),
+            live.spark_reply)?;
+        // Exercise the worker's tower reader as well as the coordinator's.
+        let max_tokens = cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS;
+        let spec = crate::shared::vision::TowerSpec::from_view(&live.view, max_tokens)?;
+        let (coord, width) = media::validated_tower_spec(dir.path(), cfg.architecture,
+            cuteafd_loader_plan::plan::MediaMode::Spark(Some(1)))?.unwrap();
+        assert_eq!(spec.encoder_id("revision", 121), coord.encoder_id("revision", 121));
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 1 }, replicas: vec![], weights: spec.native.weight_bytes,
+            scratch: encoder::qwen_vision_scratch_bytes(max_tokens as u64, width), reason: "test".into(), shortfall: 0,
+        };
+        let planned = encoder::spark_planned_vision(&placement, 1)?;
+        let native = planned.native_ledger_bytes();
+        let resident = planned.total_resident_bytes();
+        let total = 130_594_156_544;
+        let pre = 120 << 30;
+        let sample = |rank, reserved| PreweightMemorySample {
+            rank, world: 2, session_id: 0x3001 + rank as u64, device_id: 0, device_name: "NVIDIA GB10".into(),
+            arch: "sm_121".into(), sm_major: 12, sm_minor: 1, physical_bytes: total, free_bytes: pre - reserved,
+            phase: if reserved == 0 { PreweightSamplePhase::PreMediaPreweight } else { PreweightSamplePhase::PostMediaPreweight },
+            pre_media_free_bytes: (reserved > 0).then_some(pre), media_reserved_bytes: reserved, source: format!("spark{rank}"),
+        };
+        let probe = |reserved| SparkPreweight::from_samples(vec![sample(0, 0), sample(1, reserved)]);
+        let workers = probe(native)?;
+        for bad in [0, native - 1] {
+            assert!(media::spark_budgets(&probe(bad)?, 2, Some(&placement), None).is_err());
+        }
+        assert!(media::spark_budgets(&workers, 2, None, None).is_err());
+        let (budgets, witnesses) = media::spark_budgets(&workers, 2, Some(&placement), None)?;
+        let available = pre - reserve::spark();
+        assert_eq!(media::expert_budget(&budgets[0], &witnesses[0])?, available);
+        assert_eq!(media::expert_budget(&budgets[1], &witnesses[1])?, available - resident);
+        assert_eq!(witnesses[1].planned_vision_bytes, Some(resident));
+        assert_eq!(witnesses[1].admitted_free_bytes, pre);
+        let samples = witnesses.iter().map(|w| Fitq2LiveSparkSample {
+            free_bytes: w.admitted_free_bytes, total_bytes: w.physical_bytes,
+        }).collect::<Vec<_>>();
+        let rtx = Fitq2LiveRtxSample::with_startup_measurements(95 << 30, 96 << 30, 0, 512 << 20);
+        let host = HostMemory { total: 256 << 30, available: 200 << 30 };
+        let admit = |args: &EngineArgs| admit_fitq2_live_memory_with_host_memory(
+            args, &live, &table, &[rtx], Some(&samples), host, None);
+        let (text, _) = admit(&args)?;
+        let mut direct = args.clone();
+        direct.fitq2_vision = Some((cuteafd_loader_plan::plan::MediaMode::Auto, None));
+        let (_, local) = admit(&direct)?;
+        assert_eq!(local.context("direct vision tower")?.kind, EncoderKind::Rtx { gpu: 0 });
+        args.serving_encoder = Some(placement);
+        check_tower_home(&args, &live.topology)?;
+        assert_eq!(tower_push_bytes(&args, &cfg)?, 0);
+        let (memory, selected) = admit(&args)?;
+        assert_eq!(selected.context("planned remote tower")?.kind, EncoderKind::Spark { rank: 1 });
+        assert_eq!(memory.pool_tokens, text.pool_tokens);
+        for (index, device) in memory.devices.iter().enumerate() {
+            assert_eq!(device.used_bytes(), text.devices[index].used_bytes() + if index == 2 { resident } else { 0 });
+        }
+        for rank in [1, 2] {
+            args.serving_encoder.as_mut().unwrap().replicas = vec![rank];
+            assert!(check_tower_home(&args, &live.topology).is_err());
+            assert!(admit(&args).is_err());
+        }
+        Ok(())
+    }
+
     /// The start prices the tower from the package's headers and charges it on its card and its embeddings on the host.
     #[test]
     fn fitq2_start_admits_the_tower_and_its_embedding_cache() -> Result<()> {
@@ -3127,7 +3212,7 @@ pub(super) mod tests {
         assert!(format!("{err:#}").contains("preprocessor_config.json"));
         for kind in [EncoderKind::Rtx { gpu: 2 }, EncoderKind::Spark { rank: 0 }] {
             args.serving_encoder = tower(kind);
-            assert!(check_tower_home(&args).unwrap_err().to_string().contains("cannot run its vision tower"));
+            assert!(check_tower_home(&args, &live.topology).is_err());
         }
         Ok(())
     }

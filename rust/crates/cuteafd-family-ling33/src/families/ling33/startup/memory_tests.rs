@@ -9,9 +9,12 @@ use crate::families::ling33::{experts::tests::install_card_programs, owners::Own
 use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena}, memory_report::ready, token_io::TokenSelector};
 use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::{planner::{Allocation, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
+use cuteafd_loader_placement::{formats::fitq2::{rank_arena_layout, RoutedLayerStaging}, placement::{planner::{Allocation, CoordinatorDevices, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
 use rustix::fs::{setxattr, XattrFlags};
 use std::{collections::BTreeSet, path::Path, sync::{Mutex, Weak}};
+
+/// The drafter's weights are gigabytes of address space, so only one test at a time has them.
+static MEMORY: Mutex<()> = Mutex::new(());
 
 /// By card its bytes and those in use before the first weight: the first real start's (#1398, run 38276).
 const MEASURED: [(u64, u64); 2] = [(101_973_491_712, 695_468_032), (101_970_345_984, 703_856_640)];
@@ -61,7 +64,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let programs = own.path().join(build.programs.file_name().context("no list of programs")?);
     let (snapshot, programs) = (build.dir.path().display().to_string(), programs.display().to_string());
     let mut line = vec!["ling33-golden", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--rtx-expert-layers", "all", "--vision", "off"];
-    if gpus == 2 { line.extend(["--split-device", "1"]); }
+    if gpus == 2 && !flags.contains(&"--split-device") { line.extend(["--split-device", "1"]); }
     let mut args = Line::try_parse_from(line.iter().chain(flags))?.args;
     args.check()?;
     if let Err(set) = cuteafd_core::set_expert_geometry(routed::GEOMETRY) { ensure!(set == routed::GEOMETRY, "geometry {set:?}"); }
@@ -71,16 +74,22 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
     fixture.extent_only(&library)?;
-    for (gpu, &(total, used)) in measured[..gpus].iter().enumerate() {
-        fixture.configure_memory_usage(&library, gpu as i32, total as usize, used as usize)?;
+    let ids = args.devices();
+    for (&id, &(total, used)) in ids.iter().zip(&measured[..gpus]) {
+        fixture.configure_memory_usage(&library, id, total as usize, used as usize)?;
     }
     fixture.configure_device_identity(&library, 188, 12, 0, "")?;
     fixture.configure_device_flags(&library, 0)?;
     fixture.peer_ordering_model(&library)?;
     fixture.immediate_copies(&library)?;
+    if args.draft.is_some() {
+        // The list of a launch with a drafter has the drafter's programs too.
+        let mut list = read(&args.manifest)?;
+        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(args.draft_kv_cache, 4096)?);
+        std::fs::write(&args.manifest, serde_json::to_vec(&list)?)?;
+    }
     fixture.register_programs(&library, read(&args.manifest)?["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
-    let ids = args.devices();
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_for_sms(&args.manifest, 188))?;
 
@@ -89,7 +98,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     // Before the plan, which counts the buffers they list.
     let _modules = install_card_programs(&launch.bank)?;
     let cards = measured[..gpus].iter().map(|&(total, used)| MeasuredCard { physical: total, limit: total, free: total - used, pending_code: PENDING_CODE }).collect();
-    let machine = Machine { cards: Cards::Measured(cards), sparks: Vec::new(), host: (256 << 30, 240 << 30) };
+    let machine = Machine { cards: Cards::Measured(cards), sparks: Vec::new(), host: (256 << 30, 240 << 30), sms: vec![188; gpus] };
     let planned = budget::with_resident_weight_limit(ResidentWeights(measured[0].0), || Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default()))?;
     let (solved, launch, held) = (&planned.admitted.solved, &planned.launch, planned.on_cards());
     ensure!(held == (4..72).collect::<Vec<_>>(), "on the cards: {held:?}");
@@ -99,8 +108,9 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
         let card = Card::of(launch, gpu);
         weights_push::adopt(&card, &DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("ling33/weights"))?)
     })?;
-    let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
-        arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
+    // A push names a card's arena by the card's number, which the plan's layout has only for the cards 0 and 1 in order.
+    let arenas = devices.iter().zip(&checked).map(|(&device, card)| arrived(device,
+        &rank_arena_layout(device.id, "fitq2", &card.layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?, &card.layers)).collect::<Result<_>>()?;
     let experts = experts::adopt_cards(&devices, &view, &launch.bank, checked, arenas)?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
@@ -257,6 +267,115 @@ fn server(gpus: usize, flags: &[&str]) -> Result<()> {
         backend.require_live()?;
         runtime.check_ready().with_context(|| what.clone())?;
         for gpu in 0..gpus { assert_eq!(allocated(gpu)?, planned_on(planned, gpu, |_| false) + LOADED_PROGRAMS, "{what}, GPU {gpu}"); }
+        Ok(())
+    })
+}
+
+/// The server with the drafter: whole on the only card, and on the second of two behind the bridge. Every buffer of
+/// the drafter is the plan's, and the cards hold the plan's bytes. Without `--draft` the same launch has none of it.
+#[test]
+fn the_server_with_a_drafter_on_one_card_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &[]) }
+#[test]
+fn the_server_with_a_drafter_on_two_cards_holds_what_its_plan_says() -> Result<()> { drafting(2, "fp8", &[]) }
+#[test]
+fn the_server_with_a_drafter_and_bms_pages_holds_what_its_plan_says() -> Result<()> { drafting(2, "i8", &[]) }
+/// The plan counts the cards from 0 and the arena of the drafter's weights has its card's number in its name.
+#[test]
+fn the_server_with_a_drafter_on_card_1_alone_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &["--device", "1"]) }
+#[test]
+fn the_server_with_a_drafter_on_two_cards_in_reverse_order_holds_what_its_plan_says() -> Result<()> {
+    drafting(2, "fp8", &["--device", "1", "--split-device", "0"])
+}
+
+fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
+    let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let (path, what) = (dir.path().display().to_string(), format!("{gpus} GPUs {cards:?}, rings in {rings}"));
+    let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072", "--draft", &path, "--draft-kv-cache", rings];
+    if rings == "i8" { flags.extend(["--mla-kv-cache", "i4m"]); }
+    flags.extend(cards);
+    started(mounted()?, gpus, &flags, |args, runtime, allocated| {
+        let (planned, backend) = (runtime.planned, &runtime.backend);
+        let drafter = backend.drafter()?;
+        assert_eq!((drafter.common.is_remote(), planned.drafts(), planned.taps()), (gpus == 2, Some(5), &[56, 64, 72][..]), "{what}");
+        let (_family, _cache) = backend.prefix_cache(&planned.prefix(&args.prefix), args.max_sequences)?;
+        let geometry = backend.geometry();
+        let mut selector = TokenSelector::new(backend.library(), args.token_io.token_select, geometry.vocab_size, geometry.decode_rows)?;
+        backend.selector_ready(&mut selector)?;
+        backend.require_live()?;
+        runtime.check_ready().with_context(|| what.clone())?;
+        for gpu in 0..gpus { assert_eq!(allocated(gpu)?, planned_on(planned, gpu, |_| false) + LOADED_PROGRAMS, "{what}, GPU {gpu}"); }
+        // A snapshot keeps its request's rings: the drafter's part of the marks is on its card, and the comparison had it.
+        let marks = backend.owners()?.into_iter().filter(|owner| owner.id.contains("draft_mark")).map(|owner| (owner.id, owner.card)).collect::<Vec<_>>();
+        assert_eq!(marks, [(format!("ling33.r{}.draft_marks", gpus - 1), backend.memory().devices.last().copied()),
+            ("ling33.host.draft_mark_header".to_owned(), None)], "{what}");
+
+        // Each of the drafter's buffers is compared: one that is missing or a byte short is named.
+        let (receipts, memory) = (backend.draft_receipts()?, backend.memory());
+        let home = Location::coordinator(gpus as u8 - 1);
+        assert!(receipts.iter().filter(|receipt| receipt.allocation.location == home).count() > 20, "{what}: {} receipts", receipts.len());
+        for n in 0..receipts.len() {
+            if receipts[n].allocation.view.is_some() { continue; }
+            let id = &receipts[n].allocation.id;
+            let (mut lost, mut short) = (receipts.clone(), receipts.clone());
+            lost.remove(n);
+            short[n].allocation.bytes -= 1;
+            for (how, receipts) in [("missing", lost), ("short", short)] {
+                let error = owners::check(everything(&runtime)?, receipts, &memory.plan, &memory.devices).err()
+                    .with_context(|| format!("{what}: nobody notices that {id} is {how}"))?;
+                assert!(format!("{error:#}").contains(id.as_str()), "{what}: {error:#}");
+            }
+        }
+        // And the plan names nothing of the drafter that it has not allocated.
+        // The arena of the weights has its card's number in its name, as the comparison maps it.
+        let facts = &CoordinatorDevices::new(&memory.devices)?.remap_plan_weight_arenas(&memory.plan)?.facts;
+        let named = facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.") || owner.id.starts_with("ling33/draft/"))
+            .filter(|owner| owner.view.is_none() && owner.lifetime.contains(Phase::Ready, facts.phase_order)).map(|owner| owner.id.clone()).collect::<BTreeSet<_>>();
+        let found = receipts.iter().filter(|receipt| receipt.allocation.view.is_none()).map(|receipt| receipt.allocation.id.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(named, found, "{what}");
+        Ok(())
+    })
+}
+
+/// What the decode graphs of the official model are, by card and for one of the seven buckets, without a drafter and
+/// with one: the count that the reserve of a real start is read against (`card/LIMITS.txt` of #1396). The bytes of a
+/// graph are a card's to measure. Every section with a launch that is told of rows that may be rejected has a second
+/// graph, and only a launch that drafts makes those: on one card they nearly double the launches that graphs hold. The
+/// drafter's three taps end no section that was not ended before, and take two launches out of the graphs of a card.
+#[test]
+fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
+    use crate::families::ling33::graphs::{census, sections};
+    let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir()?;
+    crate::families::ling33::draft::tests::snapshot(dir.path())?;
+    let path = dir.path().display().to_string();
+    // Graphs and their launches for rows that are final, then those more for rows that may be rejected.
+    for (gpus, drafter, expected) in [(1, false, vec![(77, 1095, 68, 996)]), (1, true, vec![(77, 1093, 68, 994)]),
+        (2, false, vec![(145, 1051, 68, 539), (143, 1040, 67, 532)]), (2, true, vec![(145, 1049, 68, 537), (143, 1038, 67, 530)])] {
+        let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072"];
+        if drafter { flags.extend(["--draft", &path]); }
+        started(mounted()?, gpus, &flags, |_, runtime, _| {
+            let backend = &runtime.backend;
+            let cut = sections(&backend.engine().list, gpus, &backend.host().onboard);
+            let counted = (0..gpus).map(|gpu| census(&cut, gpu)).map(|c| (c.graphs, c.launches, c.spec_graphs, c.spec_launches)).collect::<Vec<_>>();
+            let buckets = cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(backend.sizes().decode_rows).len();
+            assert_eq!((buckets, counted), (7, expected), "{gpus} cards, drafter {drafter}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A launch that names no drafter has none: no owner, no tap, no byte.
+#[test]
+fn a_launch_without_a_drafter_plans_nothing_of_one() -> Result<()> {
+    started(mounted()?, 2, &["--max-sequences", "4", "--max-context-tokens", "131072"], |_, runtime, _| {
+        let (planned, backend) = (runtime.planned, &runtime.backend);
+        assert!(backend.drafter().is_err() && backend.draft_receipts()?.is_empty() && backend.host().taps.is_none());
+        assert_eq!((planned.drafts(), planned.taps()), (None, &[][..]));
+        let facts = &planned.admitted.solved.facts;
+        assert!(!facts.allocations.iter().any(|owner| owner.id.contains("draft")), "the plan has a drafter's owners");
         Ok(())
     })
 }
