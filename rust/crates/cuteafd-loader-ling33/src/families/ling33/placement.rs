@@ -36,6 +36,7 @@ use cuteafd_loader_plan::{
         MediaMode,
     },
 };
+use std::collections::BTreeMap;
 
 /// Ling-3.3-flash decodes on one lane.
 pub const LANES: u64 = 1;
@@ -110,11 +111,14 @@ impl Ling33Vision {
         Ok(Some(Self { weights, scratch, candidates, media_cache, decoded_host_bytes }))
     }
 
+    /// `decodes_on_host`: a tower on a card reads the mount and decodes in the host's memory. A tower on a Spark always
+    /// decodes in that Spark's.
     pub fn extend(
         &self,
         variables: &mut Vec<Variable>,
         components: &mut Vec<Component>,
         maximum: u64,
+        decodes_on_host: bool,
     ) -> Result<(), Refusal> {
         let variable = variables.len();
         variables.push(Variable::Encoder(encoder::solver_options(
@@ -267,7 +271,7 @@ impl Ling33Vision {
                         maximum,
                     ));
                 }
-                if matches!(placement.kind, EncoderKind::Rtx { .. }) && self.decoded_host_bytes > 0 {
+                if decodes_on_host && matches!(placement.kind, EncoderKind::Rtx { .. }) && self.decoded_host_bytes > 0 {
                     owners.push(Component::allocation(
                         Allocation::buffer(
                             format!("{}.decode.{option}", self.weights.id()),
@@ -303,6 +307,17 @@ impl Ling33Vision {
     }
 }
 
+/// What a push takes on the coordinator with some placements only. A placement whose receivers aren't priced yet is charged
+/// too little and never too much, so nothing that fits is ruled out by the receivers of another placement.
+#[derive(Debug, Clone, Default)]
+pub struct PushLoad {
+    /// The receivers of the cards' experts, by the number of routed layers there.
+    pub experts: BTreeMap<usize, Vec<Allocation>>,
+    /// Host bytes that push the vision tower to a card, once priced. That group lands before the engine's, so only what it
+    /// takes beyond the engine's is charged, and only with the tower on a card.
+    pub tower: Option<u64>,
+}
+
 /// Everything the shared placement solver needs for one Ling-3.3-flash launch.
 #[derive(Debug, Clone)]
 pub struct Ling33Inputs {
@@ -320,8 +335,10 @@ pub struct Ling33Inputs {
     /// Per-card state layouts (KDA state/conv, CSA 1,680 B tails, KDA/CSA replay, marks).
     pub states: Vec<StateLayout>,
     pub mark_slots: usize,
-    /// Host staging allocations for loading weights (mount by default; replaced by T7 push planner).
+    /// What loading the weights takes with every placement: the reader of a mount, or the receivers of a push's dense weights.
     pub weight_load: Vec<Allocation>,
+    /// The rest of a push. `None` for a mounted checkpoint.
+    pub push: Option<PushLoad>,
     pub vision: Option<Ling33Vision>,
     /// Physical routed layers (`4..72`) in onboarding order.
     pub routed: Vec<usize>,
@@ -1072,11 +1089,51 @@ impl Ling33Inputs {
 
     /// Without what reads a mounted checkpoint, for a launch whose weights are pushed.
     pub fn without_reader(&self) -> Self {
-        let mut inputs = Self { weight_load: Vec::new(), ..self.clone() };
+        let mut inputs = Self { weight_load: Vec::new(), push: Some(PushLoad::default()), ..self.clone() };
         for charge in inputs.spark_experts.iter_mut().flatten() {
             charge.load = 0;
         }
         inputs
+    }
+
+    /// The receivers of the cards' experts, and what the tower's push takes beyond the engine's.
+    fn push_load(&self, push: &PushLoad, onboard: usize, encoder: Option<usize>, maximum: u64) -> Vec<Component> {
+        let component = |owner: Allocation, activation: Activation| {
+            let bytes = ByteCurve::fixed(owner.bytes, maximum);
+            Component { activation, ..Component::allocation(owner, bytes, false, maximum) }
+        };
+        let mut out = Vec::new();
+        for (&held, receivers) in &push.experts {
+            out.extend(receivers.iter().cloned().map(|mut owner| {
+                owner.id = format!("{}.{held}", owner.id);
+                component(owner, Activation::choice(onboard, held))
+            }));
+        }
+        let (Some(tower), Some(encoder), Some(vision)) = (push.tower, encoder, &self.vision) else { return out };
+        let on_cards = vision.candidates.iter().enumerate()
+            .filter(|(_, home)| matches!(home.kind, EncoderKind::Rtx { .. }))
+            .map(|(option, _)| Choice { variable: encoder, option })
+            .collect::<Vec<_>>();
+        for held in 0..=self.routed.len() {
+            let engine = self.weight_load.iter().chain(push.experts.get(&held).into_iter().flatten())
+                .filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
+                .map(|owner| owner.bytes)
+                .sum::<u64>();
+            if tower <= engine || on_cards.is_empty() {
+                continue;
+            }
+            let owner = Allocation::buffer(
+                format!("ling33.push.tower.{held}"),
+                Location::PINNED,
+                tower - engine,
+                Lifetime { first: Phase::Load, last: Phase::Load },
+                Category::Staging,
+                "what the vision tower's push takes beyond the engine's",
+            );
+            let held = Choice { variable: onboard, option: held };
+            out.push(component(owner, Activation { clauses: on_cards.iter().map(|&home| vec![held, home]).collect() }));
+        }
+        out
     }
 
     fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
@@ -1237,9 +1294,14 @@ impl Recipe for Ling33Inputs {
             };
             components.extend(checks.components(&self.routed, |_| 1, onboard, maximum));
         }
+        let mut encoder = None;
         if let Some(vision) = &self.vision {
-            vision.extend(&mut variables, &mut components, maximum)?;
+            encoder = Some(variables.len());
+            vision.extend(&mut variables, &mut components, maximum, self.push.is_none())?;
             vision.require_spark_worker(&variables, &mut requires);
+        }
+        if let Some(push) = &self.push {
+            components.extend(self.push_load(push, onboard, encoder, maximum));
         }
         fixed_request_tails(&mut components, maximum, &[])?;
         components.extend(pooled_small_request_selections(

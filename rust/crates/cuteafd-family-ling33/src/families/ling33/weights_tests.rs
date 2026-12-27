@@ -631,7 +631,7 @@ fn check_official_group<const N: usize>(layers: &[usize]) -> Result<()> {
     let experts = |admitted: [usize; N]| Fp8Experts { bank: &bank, cards: layers.to_vec(), admitted, sparks: Vec::new() };
     if !layers.is_empty() { assert!(Receivers::plan_fp8(&group, &experts(admitted.map(|bytes| bytes - 1))).is_err()); }
     let receivers = Receivers::plan_fp8(&group, &experts(admitted))?;
-    let tables = |rank: usize| receivers.charges.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"));
+    let tables = |rank: usize| receivers.expert_charges.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"));
     assert!((0..N).all(|rank| tables(rank) != layers.is_empty()));
     let Sets::Fp8(sets) = receivers.sets else { bail!("FP8 experts were planned as something else") };
     let budgets = group.demand()?.map(|demand| demand.staging.bytes().unwrap());

@@ -2530,9 +2530,6 @@ mod tests {
         assert_eq!(push::load_peak(4096, 512, 512, 64)?, 4096 + ring + 512 + 64);
         let refused = push::load_peak(4096, 513, 512, 64).unwrap_err();
         assert!(format!("{refused:#}").contains("only 512 bytes of read scratch"), "{refused:#}");
-        let source = include_str!("service/push_fp8.rs");
-        assert!(source.contains("push::load_peak(plan.layout.bytes(), plan.host_scratch, read_scratch, headroom)"));
-        assert!(!source.contains("plan.host_scratch, plan.host_scratch"));
         Ok(())
     }
 
@@ -2685,50 +2682,69 @@ mod tests {
         assert_serve_peak_declines_push_group_before_allocation(&fixture, &library, root.path(), |config| {
             let plan = plan(config)?;
             let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
-            Ok((plan.layout.bytes(), push::load_peak(plan.layout.bytes(), plan.host_scratch, plan.host_scratch, headroom)?))
+            let coverage = plan.coverage(catalog.fp8().unwrap(), root.path(), config.world, config.rank)?;
+            Ok((plan.layout.bytes(), plan.layout.bytes() + headroom + plan.spark_receiver_bytes(&coverage)?))
         }, |config, admitted, stream| {
             let scratch = plan(config)?.host_scratch;
             Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, scratch, admitted, stream)?.is_some())
         })
     }
 
-    /// A pushed rank has to fit with the ring and the lists of the push, in its configured budget and in what is free. The
-    /// buffers that a mount would read with count in neither.
+    /// A pushed rank has to fit with the ring, the lists and the scratch of the push, in its configured budget and in what is
+    /// free. The buffers that a mount would read with count in neither. Short serving rings make the push the limit.
     #[test]
     fn a_pushed_fp8_rank_is_held_to_the_peak_of_its_push() -> Result<()> {
+        use crate::shared::memory::{push_fp8::RankPlan, weight_arena::ExpectedCoverage};
         use cuteafd_core::push_outcome::Outcome;
         use cuteafd_loader_placement::formats::fp8_experts::{ExpertFormat, Slicing};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let root = tempfile::tempdir_in(fixture.directory())?;
-        let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(), ExpertFormat::Fp8Block128, false)?;
+        let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(), ExpertFormat::Nvfp4, false)?;
         sparknest_namespace(root.path())?;
         let layers = [(1, Slicing::Padded), (2, Slicing::Padded)];
-        let mut configs = (0..2).map(|rank| NativeExpertServiceConfig { snapshot: root.path().into(), ..config(2, rank) }).collect::<Vec<_>>();
-        let (mut budgets, mut peaks) = (Vec::new(), Vec::new());
-        for config in &configs {
-            let plan = crate::shared::memory::push_fp8::RankPlan::new(&catalog, &layers, config.world, config.rank, usize::MAX)?;
-            let resident = plan.layout.bytes();
-            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), resident)?;
-            let admitted = spark_admission_budget(config, resident, 0, 1 << 30, plan.host_scratch, 0)?;
-            let peak = push::load_peak(resident, plan.host_scratch, plan.host_scratch, headroom)?.max(admitted.serve_peak_for(resident, headroom)?);
-            assert!(admitted.load_peak > peak);
-            budgets.push(admitted);
-            peaks.push(peak);
-        }
-        let load = |config: &NativeExpertServiceConfig, admitted: &SparkAdmissionBudget, stream: &mut std::net::TcpStream| {
-            Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, admitted.load_peak, admitted, stream)?.is_some())
-        };
-        let (free, cap) = (peaks[0].max(peaks[1]), budgets[0].load_peak.max(budgets[1].load_peak));
-        // Free memory for the push alone under a higher configured budget, then a budget one byte short under plenty of memory.
-        for (measured, last, offers) in [(free, cap, 2), (2 * cap, peaks[1] - 1, 0)] {
-            fixture.configure_memory_usage(&library, 0, 2 * measured, measured)?;
-            (configs[0].device_budget, configs[1].device_budget) = (cap, last);
-            let (outcome, errors, prepared) = offer_group(&configs, &budgets, &load)?;
-            assert_eq!(prepared, offers, "{errors:?}");
-            let Outcome::Fallback { group: None, failures } = outcome else { panic!("the driver stops the group: {outcome:?}") };
-            assert_eq!(failures[0].0, (offers == 0).then_some(1), "{failures:?}");
-            assert_eq!(format!("{:#}", errors[1]).contains(&format!("only {last} bytes are available")), offers == 0, "{:#}", errors[1]);
+        let ring = cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES;
+        for (depth, push_is_limit) in [(8, false), (1, true)] {
+            let mut configs = (0..2).map(|rank| {
+                let mut config = NativeExpertServiceConfig { snapshot: root.path().into(), ..config(2, rank) };
+                config.model_admission.as_mut().unwrap().rings.depth = depth;
+                config
+            }).collect::<Vec<_>>();
+            let (mut budgets, mut peaks, mut scratch) = (Vec::new(), Vec::new(), 0);
+            for config in &configs {
+                let plan = RankPlan::new(&catalog, &layers, config.world, config.rank, usize::MAX)?;
+                let resident = plan.layout.bytes();
+                let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), resident)?;
+                let admitted = spark_admission_budget(config, resident, 0, 1 << 30, plan.host_scratch, 0)?;
+                let lists = ExpectedCoverage::from_plan(&plan.checked(&catalog, root.path(), config.world, config.rank)?, config.rank as u32)?.heap_bytes();
+                // The coordinator plans a Spark with the same lists.
+                assert_eq!(plan.coverage(catalog.fp8().unwrap(), root.path(), config.world, config.rank)?.heap_bytes(), lists);
+                assert!(lists > 0 && plan.host_scratch > 0);
+                let (load, serve) = (resident + ring + lists + plan.host_scratch + headroom, admitted.serve_peak_for(resident, headroom)?);
+                assert_eq!(load > serve, push_is_limit, "{load} at load, {serve} at serve");
+                assert!(admitted.load_peak > load.max(serve));
+                scratch = plan.host_scratch;
+                budgets.push(admitted);
+                peaks.push(load.max(serve));
+            }
+            let (free, cap) = (peaks[0].max(peaks[1]), budgets[0].load_peak.max(budgets[1].load_peak));
+            // Free memory for the push alone under a higher configured budget, one byte less of it, and a budget one byte short under
+            // plenty of memory. The last has no room for the scratch in what the caller admitted.
+            for (measured, last, read, offers, refusal) in [(free, cap, cap, true, String::new()),
+                (free - 1, cap, cap, false, format!("only {} bytes are available", free - 1)),
+                (2 * cap, peaks[1] - 1, cap, false, format!("only {} bytes are available", peaks[1] - 1)),
+                (2 * cap, cap, scratch - 1, false, format!("only {} bytes of read scratch", scratch - 1))] {
+                fixture.configure_memory_usage(&library, 0, 2 * measured, measured)?;
+                (configs[0].device_budget, configs[1].device_budget) = (cap, last);
+                let load = |config: &NativeExpertServiceConfig, admitted: &SparkAdmissionBudget, stream: &mut std::net::TcpStream| {
+                    Ok(push_fp8::load_layers(&library, &catalog, config, &layers, usize::MAX, read, admitted, stream)?.is_some())
+                };
+                let (outcome, errors, prepared) = offer_group(&configs, &budgets, &load)?;
+                assert_eq!(prepared, if offers { 2 } else { 0 }, "{errors:?}");
+                let Outcome::Fallback { group: None, failures } = outcome else { panic!("the driver stops the group: {outcome:?}") };
+                assert_eq!(failures[0].0.is_none(), offers, "{failures:?}");
+                assert!(errors.iter().any(|error| format!("{error:#}").contains(&refusal)), "{refusal}: {errors:?}");
+            }
         }
         Ok(())
     }

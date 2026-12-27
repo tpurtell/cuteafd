@@ -284,6 +284,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         states,
         mark_slots: mark_slots_usize,
         weight_load,
+        push: None,
         vision,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
             layers: cfg.layers,

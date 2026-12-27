@@ -48,8 +48,9 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
     let group = Group::new(std::array::from_fn(|gpu| planned[gpu].card(package)), package.expected.clone());
     let experts = experts::<N>(package, on_cards, sparks);
     let receivers = Receivers::plan(&group, &experts)?;
-    let bytes = |id: &str| receivers.charges.iter().find(|owner| owner.id == format!("ling33.push.{id}")).map_or(0, |owner| owner.bytes as usize);
-    let total = |place: fn(&Allocation) -> bool| receivers.charges.iter().filter(|owner| place(owner)).map(|owner| owner.bytes as usize).sum::<usize>();
+    let charges = [&receivers.charges[..], &receivers.expert_charges[..]].concat();
+    let bytes = |id: &str| charges.iter().find(|owner| owner.id == format!("ling33.push.{id}")).map_or(0, |owner| owner.bytes as usize);
+    let total = |place: fn(&Allocation) -> bool| charges.iter().filter(|owner| place(owner)).map(|owner| owner.bytes as usize).sum::<usize>();
     // Everything that the receivers allocate, counted again from their own plans.
     let mut host = N * ring_bytes()? + receivers.dense.iter().sum::<usize>();
     for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
@@ -68,7 +69,7 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
     assert_eq!((receivers.sparks.len(), &receivers.sparks), (sparks, &remote));
     assert_eq!(total(|owner| matches!(owner.location.device, Place::Spark(_))), 0);
     assert!(matches!(&receivers.sets, Sets::Fitq(sets) if sets.len() == usize::from(on_cards > 0)));
-    check_budgets(&receivers.charges);
+    check_budgets(&charges);
     Ok(())
 }
 
@@ -151,6 +152,12 @@ fn full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: MediaMode
     Ok(Full { _dir: dir, launch, inputs, admitted })
 }
 
+/// What a push takes on the coordinator's host in the plan that was admitted.
+fn on_host(pushed: &Pushed) -> u64 {
+    pushed.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.push.")
+        && [Location::HOST, Location::PINNED].contains(&owner.location)).map(|owner| owner.bytes).sum()
+}
+
 /// The first of these layouts has experts on cards and Sparks and the vision tower on a card, the second only experts on cards.
 fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: MediaMode) -> Result<()> {
     let plan = full(expert_code, sparks, vision)?;
@@ -174,7 +181,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
         assert_eq!(owner.location, spark_location(0));
         assert_eq!(owner.bytes, mounted);
         assert!(decode.next().is_none());
-        assert!(pushed.inputs.weight_load.iter().all(|a| a.id != "ling33.push.tower"));
+        assert!(pushed.admitted.solved.facts.allocations.iter().all(|owner| !owner.id.starts_with("ling33.push.tower")));
         return Ok(());
     }
     assert!(decode.next().is_none());
@@ -190,8 +197,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     for tower in [tower(1 << 20), tower(8 << 30)] {
         let pushed = admit(&plan.inputs, tower)?;
         assert!(pushed.inputs.spark_experts[held].len() == sparks && pushed.inputs.spark_experts[held].iter().all(|charge| charge.load > ring_bytes().unwrap() as u64));
-        let host = pushed.inputs.weight_load.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location));
-        loads.push((host.map(|owner| owner.bytes).sum::<u64>(), 2 * ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
+        loads.push((on_host(&pushed), 2 * ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
 
         // Later phases take more of the host than the engine's group does.
         if tower.staging_bytes == 1 << 20 { continue; }
@@ -206,9 +212,71 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     }
     let [(engine, small), (charged, large)] = loads[..] else { unreachable!() };
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
-    let charged = pushed.inputs.weight_load.iter().filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
-        .map(|a| a.bytes).sum::<u64>();
-    assert_eq!(charged, engine.max(tower_host_bytes(2, actual)?));
+    assert_eq!(on_host(&pushed), engine.max(tower_host_bytes(2, actual)?));
+    Ok(())
+}
+
+/// Sparks one byte short of the tower's decoder leave the tower on a card. A Spark reads the mount and decodes with a push too,
+/// so the choice stays through every round.
+#[test]
+fn a_push_leaves_the_tower_on_a_card_when_the_sparks_cannot_decode_it() -> Result<()> {
+    let Full { _dir, launch, inputs, admitted } = full(testing::expert_code_4bpw, 4, MediaMode::Auto)?;
+    let snapshot = launch.view.snapshot();
+    setxattr(snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+    setxattr(snapshot.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+    let home = |admitted: &Admitted| inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved)).map(|home| home.kind);
+    assert!(matches!(home(&admitted), Some(EncoderKind::Spark { .. })), "{:?}", home(&admitted));
+    // Layers and pool are pinned, and only the Sparks' memory changes.
+    let mut pinned = inputs.clone();
+    pinned.pool_facts.requested = Some(admitted.solved.pool_tokens);
+    pinned.pool = cuteafd_loader_placement::placement::prepare_pool(pinned.pool_facts.clone()).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let admit = |inputs: &Ling33Inputs| admission::admit(&launch, inputs, Onboard::Layers(admitted.placement.onboard_layers), SparkReplyFormats::default());
+    // Each Spark's memory is what it takes with the tower at the mounted peak, which is while it loads.
+    let mut exact = pinned.clone();
+    for rank in 0..4 {
+        let mut only = pinned.clone();
+        only.vision.as_mut().unwrap().candidates.retain(|home| home.kind == EncoderKind::Spark { rank });
+        let solved = admit(&only)?.solved;
+        let left = |phase| solved.remaining(&format!("spark{rank}"), phase).unwrap();
+        assert!(left(Phase::Load) < left(Phase::Ready), "Spark {rank}");
+        exact.budgets.iter_mut().find(|budget| budget.id == format!("spark{rank}")).unwrap().headroom += left(Phase::Load);
+    }
+    let mut short = exact.clone();
+    for budget in short.budgets.iter_mut().filter(|budget| budget.id.starts_with("spark")) { budget.headroom += 1; }
+    for (inputs, on_card) in [(exact, false), (short, true)] {
+        let prior = admit(&inputs)?;
+        assert_eq!(matches!(home(&prior), Some(EncoderKind::Rtx { .. })), on_card, "{:?}", home(&prior));
+        let pushed = admit_transfer(route(snapshot, 2)?, &launch, &inputs, &prior)?.context("not pushed")?;
+        assert_eq!(pushed.admitted.solved.decisions, prior.solved.decisions);
+        assert_eq!(pushed.inputs.push.unwrap().experts.len(), 1);
+    }
+    Ok(())
+}
+
+/// Receivers are charged to their own number of layers on the cards. If they are too large for the host, a placement with other
+/// layers is taken, and one that isn't priced yet is priced before it is final.
+#[test]
+fn the_receivers_of_one_placement_rule_out_no_other() -> Result<()> {
+    let plan = full(testing::expert_code_4bpw, 4, MediaMode::Off)?;
+    let snapshot = plan.launch.view.snapshot();
+    setxattr(snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+    setxattr(snapshot.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+    let push = |prior: &Admitted| price(&plan.launch, &plan.inputs, prior, || anyhow::bail!("no tower"), Transfer::Pair);
+    let priced = |pushed: &Pushed| pushed.inputs.push.as_ref().unwrap().experts.keys().copied().collect::<Vec<_>>();
+    let pushed = push(&plan.admitted)?;
+    let held = pushed.admitted.placement.onboard_layers;
+    assert_eq!((held, priced(&pushed)), (plan.admitted.placement.onboard_layers, vec![held]));
+
+    let mut elsewhere = plan.admitted.clone();
+    elsewhere.placement.onboard_layers = held - 1;
+    let again = push(&elsewhere)?;
+    assert_eq!(priced(&again), [held - 1, held]);
+    assert_eq!(again.admitted.solved.decisions, pushed.admitted.solved.decisions);
+
+    let mut large = again.inputs;
+    for owner in large.push.as_mut().unwrap().experts.get_mut(&held).unwrap() { owner.bytes = 1 << 40; }
+    let moved = large.admit(pushed.admitted.solved.request.clone())?;
+    assert_eq!(moved.placement.onboard_layers, held - 1);
     Ok(())
 }
 

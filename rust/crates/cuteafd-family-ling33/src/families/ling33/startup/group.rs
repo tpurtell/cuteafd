@@ -18,7 +18,7 @@ use cuteafd_loader_placement::{
     placement::planner::{Allocation, Lifetime, Location, Phase},
 };
 use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 /// The path of `snapshot`'s weights.
 pub fn route(snapshot: &Path, cards: usize) -> Result<PushPolicy> {
@@ -68,7 +68,10 @@ pub struct Fp8Experts<'b, const N: usize> {
 
 /// The receivers of a push group: what the plan has to charge for them, and what they were admitted for.
 pub struct Receivers<const N: usize> {
+    /// Each card's ring and dense weights, the same with every placement.
     pub charges: Vec<Allocation>,
+    /// What the cards' experts add.
+    pub expert_charges: Vec<Allocation>,
     /// Host bytes of each Spark's receiver, which are gone before the Spark allocates what it serves with.
     pub sparks: Vec<u64>,
     /// Host bytes of each card's dense receiver.
@@ -106,7 +109,8 @@ impl<const N: usize> Receivers<N> {
         let snapshot = group.cards[0].view.snapshot();
         let mut charges = Charges::default();
         let dense = charges.dense(group)?;
-        let mut charge = |rank, name, location, bytes| charges.add(rank, name, location, bytes);
+        let mut routed = Charges::default();
+        let mut charge = |rank, name, location, bytes| routed.add(rank, name, location, bytes);
 
         let held = experts.cards.iter().filter(|layers| !layers.is_empty()).count();
         ensure!(held == 0 || held == N, "Ling-3.3 push group: {held} of {N} cards hold experts");
@@ -126,7 +130,7 @@ impl<const N: usize> Receivers<N> {
             Ok(u64::try_from(push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(snapshot)?)?)
         }).collect::<Result<_>>()?;
         let sets = if held == 0 { vec![] } else { vec![sets.try_into().map_err(|_| anyhow::anyhow!("a card has no experts"))?] };
-        Ok(Self { charges: charges.0, sparks, dense, sets: Sets::Fitq(sets) })
+        Ok(Self { charges: charges.0, expert_charges: routed.0, sparks, dense, sets: Sets::Fitq(sets) })
     }
 
     /// As [`Self::plan`] for the vendor's checkpoint, whose experts land as they are stored.
@@ -137,11 +141,11 @@ impl<const N: usize> Receivers<N> {
         let dense = charges.dense(group)?;
         let sliced = |layers: &[usize]| layers.iter().map(|&layer| (layer, SLICING)).collect::<Vec<_>>();
 
-        let mut owners = Vec::new();
+        let (mut routed, mut owners) = (Charges::default(), Vec::new());
         for (rank, &budget) in admitted.iter().enumerate().filter(|_| !cards.is_empty()) {
             let tensors = bank.tensors.for_coordinator();
             let plan = RankPlan::from_tensors(&tensors, &sliced(cards), N, rank, budget).with_context(|| format!("experts of card {rank}"))?;
-            charges.add(rank, "routed_tables", Location::HOST, plan.receiver_host_bytes(&tensors, snapshot, N, rank)?);
+            routed.add(rank, "routed_tables", Location::HOST, plan.receiver_bytes(&plan.coverage(&tensors, snapshot, N, rank)?)?);
             let selection = |&layer: &usize| if N == 1 { ExpertLayer::BackboneFull { layer } } else { ExpertLayer::BackboneTp2 { layer, rank } };
             owners.push(WholeOwner { rank, selections: cards.iter().map(selection).collect(), budget });
         }
@@ -149,10 +153,10 @@ impl<const N: usize> Receivers<N> {
         let received = (0..bank.sparks).filter(|_| !sparks.is_empty()).map(|rank| {
             let plan = RankPlan::from_tensors(&bank.tensors, &sliced(sparks), bank.sparks, rank, usize::MAX)
                 .with_context(|| format!("experts of Spark {rank}"))?;
-            Ok(u64::try_from(ring_bytes()? + plan.receiver_host_bytes(&bank.tensors, snapshot, bank.sparks, rank)?)?)
+            Ok(u64::try_from(plan.spark_receiver_bytes(&plan.coverage(&bank.tensors, snapshot, bank.sparks, rank)?)?)?)
         }).collect::<Result<_>>()?;
         let experts = (!owners.is_empty()).then_some(CoordinatorExperts::Native { owners });
-        Ok(Self { charges: charges.0, sparks: received, dense, sets: Sets::Fp8(experts) })
+        Ok(Self { charges: charges.0, expert_charges: routed.0, sparks: received, dense, sets: Sets::Fp8(experts) })
     }
 
     /// The receivers of what the plan `inputs` has with `held` routed layers on the cards.
@@ -207,32 +211,35 @@ pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs
 
 fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: impl Fn() -> Result<HostStaging>,
     transfer: fn(Receivers<N>) -> Transfer) -> Result<Pushed> {
-    let (mut base, mut prior) = (inputs.without_reader(), prior.clone());
-    // The receivers belong to one placement. If they move it, those of the new one are priced.
-    for _ in 0..4 {
-        let held = prior.placement.onboard_layers;
-        let receivers = Receivers::<N>::of(launch, &base, held)?;
-        for (charge, &bytes) in base.spark_experts[held].iter_mut().zip(&receivers.sparks) { charge.load = bytes; }
-        let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..base.clone() };
-        if let Some(vision) = &mut inputs.vision {
-            if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
-                let tower = tower_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
-                let engine = receivers.charges.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
-                    .map(|owner| owner.bytes).sum::<u64>();
-                if tower > engine {
-                    inputs.weight_load.push(Allocation::buffer("ling33.push.tower", Location::PINNED, tower - engine,
-                        Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging, "what the vision tower's push takes beyond the engine's"));
-                }
-                vision.decoded_host_bytes = 0;
-            }
+    let (mut inputs, mut admitted) = (inputs.without_reader(), prior.clone());
+    let (mut priced, mut tower_bytes) = (BTreeMap::new(), None);
+    // The receivers belong to one placement, and those of a placement that isn't priced yet are charged too low. So the best
+    // placement is final once it was priced itself, and each round before that prices one more.
+    loop {
+        let (held, on_card) = (admitted.placement.onboard_layers, tower_on_card(&inputs, &admitted));
+        if on_card && tower_bytes.is_none() {
+            tower_bytes = Some(tower_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?);
         }
-        let admitted = inputs.admit(prior.solved.request.clone()).context(
+        if !priced.contains_key(&held) {
+            let receivers = Receivers::<N>::of(launch, &inputs, held)?;
+            for (charge, &bytes) in inputs.spark_experts[held].iter_mut().zip(&receivers.sparks) { charge.load = bytes; }
+            inputs.weight_load = receivers.charges.clone();
+            inputs.push.get_or_insert_default().experts.insert(held, receivers.expert_charges.clone());
+            priced.insert(held, receivers);
+        }
+        inputs.push.get_or_insert_default().tower = tower_bytes;
+        admitted = inputs.admit(admitted.solved.request.clone()).context(
             "Ling-3.3's push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES")?;
-        if admitted.solved.decisions == prior.solved.decisions { return Ok(Pushed { inputs, admitted, transfer: transfer(receivers) }); }
-        prior = admitted;
+        if tower_bytes.is_none() && tower_on_card(&inputs, &admitted) { continue; }
+        if let Some(receivers) = priced.remove(&admitted.placement.onboard_layers) {
+            return Ok(Pushed { inputs, admitted, transfer: transfer(receivers) });
+        }
     }
-    anyhow::bail!("Ling-3.3's push staging keeps moving the placement (now {} expert layers on the cards). Pin it with RTX_EXPERT_LAYERS, \
-        or check Spark capacity, free host memory and HOST_CACHE_BYTES", prior.placement.onboard_layers)
+}
+
+fn tower_on_card(inputs: &Ling33Inputs, admitted: &Admitted) -> bool {
+    let home = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
+    matches!(home, Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. }))
 }
 
 /// For `cuteafd plan --layout`, so that it charges a pushed launch as the server does.

@@ -56,7 +56,7 @@ pub(super) fn load_layers<'a>(
     admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream,
 ) -> Result<Option<Vec<Fp8Layer<'a>>>> {
-    let Some(((plan, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, expected), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let plan = RankPlan::new(catalog, layers, config.world, config.rank, resident)?;
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(
@@ -69,7 +69,11 @@ pub(super) fn load_layers<'a>(
         );
         // Execution scratch is allocated only after the weight transaction completes.
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
-        let peak = super::push::load_peak(plan.layout.bytes(), plan.host_scratch, read_scratch, headroom)?;
+        ensure!(plan.host_scratch <= read_scratch, "push validation needs {} bytes but only {read_scratch} bytes of read scratch are admitted",
+            plan.host_scratch);
+        let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
+        let peak = plan.layout.bytes().checked_add(plan.spark_receiver_bytes(&expected)?).and_then(|bytes| bytes.checked_add(headroom))
+            .context("Spark push load peak overflow")?;
         // The configured budget first, then what is free now.
         super::check_worker_peaks(config.rank, super::LoadPath::Push, peak, admitted.serve_peak_for(plan.layout.bytes(), headroom)?, config.device_budget)?;
         let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
@@ -77,6 +81,7 @@ pub(super) fn load_layers<'a>(
             rank = config.rank,
             resident_bytes = plan.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES,
+            coverage_bytes = expected.heap_bytes(),
             validation_bytes = plan.host_scratch,
             read_scratch_bytes = read_scratch,
             headroom_bytes = headroom,
@@ -90,16 +95,16 @@ pub(super) fn load_layers<'a>(
             arena_bytes: plan.layout.logical_bytes() as u64,
             placement: plan.placement.clone(),
         };
-        Ok(((plan, checked), offer))
+        Ok(((plan, expected), offer))
     })? else { return Ok(None); };
-    super::push::required_receive(receive(library, plan, &checked, config.rank,
+    super::push::required_receive(receive(library, plan, expected, config.rank,
         &PushClient::default(), stream, credentials))
 }
 
 fn receive<'a>(
     library: &'a NativeLibrary,
     plan: RankPlan,
-    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
+    expected: ExpectedCoverage,
     rank_id: usize,
     client: &PushClient,
     stream: &mut TcpStream,
@@ -117,7 +122,6 @@ fn receive<'a>(
     );
     let joined = (|| -> Result<_> {
         let started = std::time::Instant::now();
-        let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = LoadingArena::new(device, plan.arena_layout(device.id)?, expected, ArenaTag::experts("experts/spark-fp8"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let allocated = started.elapsed();

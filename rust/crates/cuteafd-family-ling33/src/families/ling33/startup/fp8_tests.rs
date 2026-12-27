@@ -82,7 +82,7 @@ fn a_pushed_fp8_checkpoint_keeps_its_placement() -> Result<()> {
         assert_eq!(pushed.admitted.solved.decisions, mounted.admitted.solved.decisions, "{case}");
         assert_eq!(pushed.admitted.solved.pool_tokens, mounted.admitted.solved.pool_tokens, "{case}");
         assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")), "{case}");
-        assert!((0..cards).all(|rank| pushed.inputs.weight_load.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"))), "{case}");
+        assert!((0..cards).all(|rank| pushed.admitted.solved.facts.allocations.iter().any(|owner| owner.id.starts_with(&format!("ling33.push.{rank}.routed_tables.")))), "{case}");
         let admission = pushed.admit_sparks(&peers)?.context("no admission")?;
         assert!(admission.pushes(), "{case}");
         if vision != "off" { continue; }

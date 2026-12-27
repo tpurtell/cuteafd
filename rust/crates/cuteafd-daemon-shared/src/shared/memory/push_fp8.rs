@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 #[path = "push_fp8/tests.rs"]
 pub mod tests;
-use super::{push_initialize, weight_arena::ArenaLayout, weight_views::RegionLayout};
+use super::{push_initialize, weight_arena::{ArenaLayout, ExpectedCoverage}, weight_views::RegionLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, SparkSlice};
 use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup, OfficialV41Catalog};
@@ -182,9 +182,8 @@ impl RankPlan {
         })
     }
 
-    /// Host bytes, without the ring, of a receiver on a card with shard `shard` of `world`: the list of what has to
-    /// arrive, and the scratch of the initialization after it. Refuses a source that SparkNest does not have.
-    pub fn receiver_host_bytes(&self, tensors: &Fp8ExpertTensors, snapshot: &Path, world: usize, shard: usize) -> Result<usize> {
+    /// What has to arrive at shard `shard` of `world`, from the checkpoint's headers. Refuses a source that SparkNest does not have.
+    pub fn coverage(&self, tensors: &Fp8ExpertTensors, snapshot: &Path, world: usize, shard: usize) -> Result<ExpectedCoverage> {
         let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
         let mut builder = Builder::new(&root, vec![self.layout.logical_bytes() as u64]);
         self.append_tensors(&mut builder, tensors, 0, world, shard, 0)?;
@@ -192,8 +191,19 @@ impl RankPlan {
         for file in &checked.plan.files {
             ensure!(cuteafd_loader_placement::push_load::is_push_shard(&root.join(file)), "{file} is not a SparkNest shard");
         }
-        super::weight_arena::ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
-            .checked_add(self.host_scratch).context("FP8 receiver overflow")
+        ExpectedCoverage::from_plan(&checked, 0)
+    }
+
+    /// Host bytes of a receiver without its ring: the list of what has to arrive, and the scratch of the initialization after it.
+    pub fn receiver_bytes(&self, coverage: &ExpectedCoverage) -> Result<usize> {
+        coverage.heap_bytes().checked_add(self.host_scratch).context("FP8 receiver overflow")
+    }
+
+    /// What a Spark takes beside its weights while they are pushed. The coordinator's plan and the worker both charge this.
+    pub fn spark_receiver_bytes(&self, coverage: &ExpectedCoverage) -> Result<usize> {
+        use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+        DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES).and_then(|ring| ring.checked_add(self.receiver_bytes(coverage).ok()?))
+            .context("FP8 Spark receiver overflow")
     }
 
     pub fn append(
