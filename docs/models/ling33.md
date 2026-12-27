@@ -106,8 +106,8 @@ for no drafter unless `SPECULATOR=dspark` is set.
 stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 
-Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (27 December 2026; the list of programs
-is that of an earlier build plus the drafter's 13 entries, because no build has them yet):
+Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (27 December 2026, with the list of
+programs of the build that ran the card test of `i4m`):
 
 | | Without drafter | With drafter, `fp8` rings |
 | --- | --- | --- |
