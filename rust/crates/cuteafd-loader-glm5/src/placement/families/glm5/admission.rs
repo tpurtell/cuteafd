@@ -1,4 +1,8 @@
 //! GLM physical component composition and the common plan/serve assembler.
+mod push;
+#[cfg(test)]
+mod push_dev_tests;
+use cuteafd_loader_placement::{plan::Checkpoint, shared::dense_read::PushWindows};
 use super::local_physical::LocalStorage;
 use super::{PAGE_ROWS, weights::WeightInventory};
 use super::{buffers::{FLOOR, TargetBuffers}, exchanges::ExchangeBuffers, hooks::HookBuffers};
@@ -417,6 +421,7 @@ pub fn retained_expert_metadata(snapshot: &std::path::Path, cfg: &GlmDsaConfig,
 /// These facts contain no sampled-free subtraction or admission decision.
 #[derive(Debug, Clone)]
 pub struct TargetFacts {
+    push: [push::Rank; 2],
     pub weights: Vec<(EmbeddingHome, WeightInventory)>,
     pub hooks: Vec<HookBuffers>,
     pub embedding_read: Option<cuteafd_loader_placement::shared::dense_read::ReadBatch>,
@@ -446,7 +451,7 @@ impl TargetFacts {
 
     pub fn checkpoint(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, layers: usize, gpus: usize,
         attention_owners: Option<&[u8]>, native_bf16: bool, embedding: &[EmbeddingHome],
-        core: Option<&crate::families::glm5::core::CoreCharges>) -> anyhow::Result<Self> {
+        core: Option<&crate::families::glm5::core::CoreCharges>, storage: LocalStorage) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         ensure!((1..=2).contains(&gpus) && !embedding.is_empty()
             && embedding.iter().enumerate().all(|(i, home)| !embedding[..i].contains(home))
@@ -474,10 +479,14 @@ impl TargetFacts {
         let row = cfg.hidden.checked_mul(2).context("GLM embedding row overflow")?;
         let embedding_read = Some(cuteafd_loader_placement::shared::dense_read::ReadBatch::new(
             cfg.vocab_size, row, row, cuteafd_loader_placement::shared::dense_read::STEP_BYTES)?);
-        Ok(Self { weights, hooks, embedding_read, native_load: None, static_w8a8_mlp })
+        let push = if storage == LocalStorage::Push {
+            push::checkpoint(checkpoint, &cfg, &core_inventory, layers, gpus, attention_owners)?
+        } else { Default::default() };
+        Ok(Self { weights, hooks, push, embedding_read, native_load: None, static_w8a8_mlp })
     }
 
     pub fn native(selection: &cuteafd_loader_placement::plan::exlr8::dense::DenseSelection, layers: usize,
+        records: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord],
         dense: &[cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
         vocabulary: &[cuteafd_loader_placement::plan::exlr8::dense::DensePlan],
         shared: &[Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>],
@@ -495,7 +504,8 @@ impl TargetFacts {
         let hooks = scratch.iter().enumerate().map(|(rank, layouts)| HookBuffers {
             device: rank as u8, maximum_pages: 1, native: Some(layouts.clone()), core: None,
             shared_workspace: Some(workspace.clone()), }).collect();
-        Ok(Self { weights: vec![(EmbeddingHome::Device(0), weights)], hooks,
+        let push = if storage == LocalStorage::Push { push::native(dense, records)? } else { Default::default() };
+        Ok(Self { weights: vec![(EmbeddingHome::Device(0), weights)], hooks, push,
             embedding_read: None, native_load: Some(load), static_w8a8_mlp: false })
     }
 }
@@ -516,6 +526,7 @@ pub struct DraftFacts {
     prefetch: Option<DflashPrefetch>,
     /// Logical drafter ranks with recorded W8A16 pack steps.
     push_pack: [bool; 2],
+    push: [PushWindows; 2],
     /// Target-side staging and exchange controls of the shared device-driven
     /// bridge that runs this drafter on GPU1 while GPU0 keeps the embedding and
     /// head. Charged only when the solver selects the remote home.
@@ -600,7 +611,8 @@ impl DraftFacts {
         if storage == LocalStorage::Mount { self.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?); }
         let mut column = 0;
         for rank in 0..ranks {
-            let load = GqaLoad::new(snapshot, cfg, representation, rank, ranks, storage == LocalStorage::Push)?;
+            let (load, windows) = GqaLoad::with_windows(snapshot, cfg, representation, rank, ranks, storage == LocalStorage::Push)?;
+            self.push[rank] = windows;
             // Push packs bounded steps through the same library bank as the target.
             // The receiver's pooled host bound is computed over the joint records,
             // so the drafter's isolated pool bound is not a second allocation.
@@ -642,7 +654,7 @@ impl DraftFacts {
 
     /// ML4 owns a different native representation, not the standard GQA layout.
     /// Lazy diagnostic inputs are absent from normal device-input serving.
-    pub fn ml4(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout, storage: LocalStorage) -> anyhow::Result<Self> {
+    pub fn ml4(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout, push: Option<&Checkpoint>) -> anyhow::Result<Self> {
         use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype};
         use anyhow::ensure;
         use cuteafd_core::memory_layout::Category;
@@ -665,7 +677,7 @@ impl DraftFacts {
             }
             facts.owners.push(allocation);
         }
-        facts.ml4_load(std::slice::from_ref(layout), storage)?;
+        facts.ml4_load(std::slice::from_ref(layout), push)?;
         facts.bridge = Self::bridge_demands(layout.target_hidden(), layout.target_vocab(),
             layout.target_taps().len(), layout.capacity().block_rows)?;
         facts.pack_arena(layout.immutable_arena_requests())?;
@@ -675,7 +687,7 @@ impl DraftFacts {
     /// Fixed two-GPU tensor-parallel ML4 mtp_dspark owners: 32 attention heads
     /// and half FFN intermediate per rank, replicated context/KV/norms, RNN
     /// Markov head and masks on GPU0, reusing the target's peer exchange.
-    pub fn ml4_tp2(layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2], storage: LocalStorage) -> anyhow::Result<Self> {
+    pub fn ml4_tp2(layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2], push: Option<&Checkpoint>) -> anyhow::Result<Self> {
         use cuteafd_loader_plan::{formats::dflash::MlaDraftDomain, formats::dflash::MlaDraftDtype};
         use anyhow::{ensure, Context};
         use cuteafd_core::memory_layout::Category;
@@ -716,18 +728,20 @@ impl DraftFacts {
                 arena.payload_bytes());
             facts.tp2_arenas.push((arena, rank_weights));
         }
-        facts.ml4_load(layouts, storage)?;
+        facts.ml4_load(layouts, push)?;
         Ok(facts)
     }
 
     fn ml4_load(&mut self, layouts: &[cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout],
-        storage: LocalStorage) -> anyhow::Result<()> {
+        push: Option<&Checkpoint>) -> anyhow::Result<()> {
         use cuteafd_core::memory_layout::Category;
         use cuteafd_loader_placement::shared::dense_read::MountLoad;
         let mut mount = MountLoad::default();
-        for layout in layouts {
-            if storage == LocalStorage::Mount { mount.merge(layout.mount_staging()?); }
-            let upload = layout.ml4_upload_bytes(storage == LocalStorage::Push)?;
+        for (rank, layout) in layouts.iter().enumerate() {
+            if let Some(checkpoint) = push {
+                self.push[rank] = push::ml4(checkpoint, layout)?;
+            } else { mount.merge(layout.mount_staging()?); }
+            let upload = layout.ml4_upload_bytes(push.is_some())?;
             self.sync_upload_bytes = self.sync_upload_bytes.max(upload as u64);
         }
         let (pinned, row_cache) = (mount.pinned_source, mount.full_row_cache);
@@ -1092,7 +1106,7 @@ impl<'a> ProductionInput<'a> {
         {
             return Err(invalid("incomplete production geometry"));
         }
-        let TargetFacts { mut weights, hooks, embedding_read, native_load, static_w8a8_mlp } = self.target;
+        let TargetFacts { mut weights, hooks, push, embedding_read, native_load, static_w8a8_mlp } = self.target;
         let bucket_eligibility = crate::serving_capacity::glm_graphs::GlmBucketEligibility {
             decode_graphs: self.decode_graphs,
             decode_rows: self.decode_rows as u32,
@@ -1105,6 +1119,7 @@ impl<'a> ProductionInput<'a> {
             bucket_eligibility,
         ).map_err(Refusal::InvalidFact)?;
         for (_, inventory) in &mut weights {
+            if self.storage == LocalStorage::Push { inventory.dense_mount = Default::default(); }
             inventory.add_rotary(self.context, self.cfg.qk_rope_head_dim)
                 .map_err(|error| invalid(&error.to_string()))?;
         }
@@ -1200,6 +1215,23 @@ impl<'a> ProductionInput<'a> {
                 Location::PINNED, bytes, Lifetime { first: Phase::Load, last: Phase::Load },
                 cuteafd_core::memory_layout::Category::Staging, "coordinator push receive ring"));
             recipe.owners.push(Case { when: vec![], value: physical_components(rings, maximum_pages) });
+            // Direct landings and router replicas add no steps, so embedding and
+            // onboarding choices share these owners. Only a movable drafter can
+            // change which target and draft windows overlap on a receiving rank.
+            let homes = if recipe.draft_homes.is_empty() { vec![None] } else {
+                recipe.draft_homes.iter().copied().map(Some).collect()
+            };
+            for home in homes {
+                let mut owners = Vec::new();
+                let limits = push::limits(&push[..self.gpus], &self.draft, home).map_err(|e| invalid(&e.to_string()))?;
+                for (rank, bytes) in limits.into_iter().enumerate() {
+                    owners.push(Allocation::buffer(format!("glm.load.push.dense.{rank}"), Location::PINNED,
+                        bytes, Lifetime { first: Phase::Load, last: Phase::Load },
+                        cuteafd_core::memory_layout::Category::Staging, "GLM dense push transforms"));
+                }
+                recipe.owners.push(Case { when: home.into_iter().map(When::DraftHome).collect(),
+                    value: physical_components(owners, maximum_pages) });
+            }
         }
         for (home, weights) in &weights {
             // One DenseArena per receiving rank. Its first pack allocates scratch until
@@ -1215,7 +1247,7 @@ impl<'a> ProductionInput<'a> {
                 recipe.owners.push(Case { when, value: vec![
                     cuteafd_loader_placement::shared::dense_read::trellis_device_staging(rank, maximum_pages)] });
             }
-            let filler = embedding_read.filter(|_| matches!(home, EmbeddingHome::Device(_)));
+            let filler = embedding_read.filter(|_| self.storage == LocalStorage::Mount && matches!(home, EmbeddingHome::Device(_)));
             let sync = self.sync_upload_bytes.max(self.draft.sync_upload_bytes)
                 .max(native_load.as_ref().map_or(0, |load| load.sync_upload_bytes))
                 .max(weights.core_loading.sync_upload_bytes)

@@ -40,7 +40,7 @@ pub fn assert_trellis_device_staging(facts: &crate::placement::planner::Facts, r
 /// Pinned staging for a rank's push transforms, shared by admission and the receiver.
 /// A step stays open from its first to last source byte, including any holes.
 /// Steps crossing files have no single source window and pay their full size.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PushWindows {
     extents: std::collections::BTreeMap<std::path::PathBuf, Vec<(u64, u64, usize)>>,
     total: usize,
@@ -58,6 +58,20 @@ impl PushWindows {
         } else {
             self.fallback = self.fallback.checked_add(bytes).context("dense fallback staging overflow")?;
         }
+        Ok(())
+    }
+
+    /// Join sources before computing the receiver limit. A new step can change
+    /// the ring multiplier or a file frontier even on an otherwise full rank.
+    pub fn extend(&mut self, other: &Self) -> Result<()> {
+        for (path, entries) in &other.extents {
+            for &(first, last, bytes) in entries {
+                self.add(Some((path, first..last)), bytes)?;
+            }
+        }
+        self.total = self.total.checked_add(other.fallback).context("dense staging footprint overflow")?;
+        self.fallback = self.fallback.checked_add(other.fallback).context("dense fallback staging overflow")?;
+        self.largest = self.largest.max(other.largest);
         Ok(())
     }
 

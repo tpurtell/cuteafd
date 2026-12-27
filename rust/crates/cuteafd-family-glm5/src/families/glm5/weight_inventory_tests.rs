@@ -408,7 +408,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     assert_eq!(generated.resident_weights.0, 0);
     let old = logical + generated.bytes as u64;
     assert_eq!(arena.payload_bytes() as u64, old);
-    let facts = DraftFacts::ml4(&layout, LocalStorage::Mount)?;
+    let facts = DraftFacts::ml4(&layout, None)?;
     assert!(!facts.owners().iter().any(|owner| layout.immutable_arena_requests().iter().any(|(name, _)|
         owner.id == format!("glm.draft.{name}"))), "no retired ML4 immutable charge");
     for home in facts.homes(2) {
@@ -422,7 +422,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     }
     let tp2_layouts = cuteafd_loader_glm5::placement::families::glm5::ml4_tp2_draft_layouts(
         &snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
-    let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts, LocalStorage::Mount)?;
+    let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts, None)?;
     let tp2_components = tp2_facts.tp2_components(1)?;
     for (rank, rank_layout) in tp2_layouts.iter().enumerate() {
         let id = format!("glm/draft/{rank}");
