@@ -3,6 +3,7 @@
 use super::{
     HostAllocation, Tag,
     device::{Device, Stream},
+    load_timing::step,
     push_consumer::PushDestination,
     push_fitq2_exact::exact_views,
     weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena},
@@ -527,6 +528,11 @@ impl Recipe {
         Ok(())
     }
 
+    /// Tiles that need another order than the package's, after they have landed.
+    fn reordered_bytes(&self) -> usize {
+        self.projections.iter().filter(|(p, _)| p.tile_transform != Transform::Planar).map(|(p, _)| p.tiles_bytes).sum()
+    }
+
     /// Compute demand before a host budget exists. Use the exact tail size as
     /// the layout capacity here. This does not authorize allocation.
     /// Receiver preparation must check the full staging cost, including the
@@ -683,6 +689,7 @@ impl PushDestination for Receiver<'_, '_> {
                 return Ok(());
             }
             let device = arena.device();
+            let id = Some(device.id);
             let stream = Stream::new(device)?;
             let mut scratch = device.run(|| {
                 HostAllocation::new(
@@ -697,96 +704,111 @@ impl PushDestination for Receiver<'_, '_> {
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
             let scratch = scratch.bytes_mut();
-            for local in &recipe.local { local.run(arena, &stream, scratch, &upload)?; }
-            for fix in &recipe.fixes {
-                if fix.raw > 0 {
-                    let src = arena.buffer(fix.start..fix.start + fix.raw)?;
-                    if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
-                        stream.drain_or_abort("FITQ packed readback");
-                        return Err(err);
-                    }
-                }
-                fix.expand(&mut scratch[..fix.extent]);
-                upload(fix.start, fix.extent)?;
-            }
-            for e in &recipe.matrices {
-                let scales = &arena.validation()[e.tail..];
-                for (rows, at, len, size) in e.blocks() {
-                    let (output, input) = scratch[..size + len].split_at_mut(size);
-                    let src = arena.buffer(at..at + len)?;
-                    if let Err(err) = stream.copy_d2h(input, src) {
-                        stream.drain_or_abort("FITQ matrix readback");
-                        return Err(err);
-                    }
-                    if let Some((decoder, signs)) = &e.rotated {
-                        decoder.decode(
-                            &e.name,
-                            rows.clone(),
-                            &scales[4 * rows.start..4 * rows.end],
-                            signs.each_ref().map(|signs| &arena.validation()[signs.clone()]),
-                            input,
-                            output,
-                        )?;
-                    } else {
-                        Bf16Rows::decode_int8_block(
-                            &e.name,
-                            rows.clone(),
-                            e.cols,
-                            &scales[2 * rows.start..2 * rows.end],
-                            input,
-                            output,
-                        )?;
-                    }
-                    upload(at, output.len())?;
-                }
-            }
-            for sign in &recipe.signs {
-                for dests in sign.writes.chunk_by(|a, b| a.0 == b.0) {
-                    let range = &dests[0].0;
-                    let len = range.len() * 2;
-                    unpack_signs_f16_range_into(
-                        &arena.validation()[sign.packed.clone()],
-                        sign.total,
-                        range.clone(),
-                        &mut scratch[..len],
-                    )?;
-                    for (_, at) in dests {
-                        upload(*at, len)?;
-                    }
-                }
-            }
-            for (p, start) in &recipe.projections {
-                let Some(width) = block(p)? else {
-                    continue;
-                };
-                let (output, input) = scratch.split_at_mut(width);
-                for pos in (0..p.tiles_bytes).step_by(width) {
-                    let len = width.min(p.tiles_bytes - pos);
-                    let src = arena.buffer(start + pos..start + pos + len)?;
-                    if let Err(err) = stream.copy_d2h(&mut input[..len], src) {
-                        stream.drain_or_abort("FITQ dense readback");
-                        return Err(err);
-                    }
-                    for (i, tile) in output[..len].chunks_exact_mut(p.tile_bytes).enumerate() {
-                        if p.tile_transform == Transform::Plain8LaneOrder {
-                            retile_plain8_tile_from_rows(
-                                &input[..len],
-                                block_columns(p),
-                                i % 8 * 16,
-                                i / 8 * 16,
-                                tile,
-                            )?;
-                        } else {
-                            stage_tile_words_into(
-                                p.marker,
-                                &input[i * p.tile_bytes..(i + 1) * p.tile_bytes],
-                                tile,
-                            )?;
+            step(id, "core: generated and transposed tensors", recipe.local.iter().map(|l| l.bytes()).sum(), || -> Result<()> {
+                for local in &recipe.local { local.run(arena, &stream, scratch, &upload)?; }
+                Ok(())
+            })?;
+            step(id, "core: BF16 to FP32", recipe.fixes.iter().map(|f| f.extent).sum(), || -> Result<()> {
+                for fix in &recipe.fixes {
+                    if fix.raw > 0 {
+                        let src = arena.buffer(fix.start..fix.start + fix.raw)?;
+                        if let Err(err) = stream.copy_d2h(&mut scratch[..fix.raw], src) {
+                            stream.drain_or_abort("FITQ packed readback");
+                            return Err(err);
                         }
                     }
-                    upload(start + pos, len)?;
+                    fix.expand(&mut scratch[..fix.extent]);
+                    upload(fix.start, fix.extent)?;
                 }
-            }
+                Ok(())
+            })?;
+            step(id, "core: decode matrices to BF16", recipe.matrices.iter().map(|e| 2 * e.rows * e.cols).sum(), || -> Result<()> {
+                for e in &recipe.matrices {
+                    let scales = &arena.validation()[e.tail..];
+                    for (rows, at, len, size) in e.blocks() {
+                        let (output, input) = scratch[..size + len].split_at_mut(size);
+                        let src = arena.buffer(at..at + len)?;
+                        if let Err(err) = stream.copy_d2h(input, src) {
+                            stream.drain_or_abort("FITQ matrix readback");
+                            return Err(err);
+                        }
+                        if let Some((decoder, signs)) = &e.rotated {
+                            decoder.decode(
+                                &e.name,
+                                rows.clone(),
+                                &scales[4 * rows.start..4 * rows.end],
+                                signs.each_ref().map(|signs| &arena.validation()[signs.clone()]),
+                                input,
+                                output,
+                            )?;
+                        } else {
+                            Bf16Rows::decode_int8_block(
+                                &e.name,
+                                rows.clone(),
+                                e.cols,
+                                &scales[2 * rows.start..2 * rows.end],
+                                input,
+                                output,
+                            )?;
+                        }
+                        upload(at, output.len())?;
+                    }
+                }
+                Ok(())
+            })?;
+            step(id, "core: signs", recipe.signs.iter().map(|s| s.packed.len()).sum(), || -> Result<()> {
+                for sign in &recipe.signs {
+                    for dests in sign.writes.chunk_by(|a, b| a.0 == b.0) {
+                        let range = &dests[0].0;
+                        let len = range.len() * 2;
+                        unpack_signs_f16_range_into(
+                            &arena.validation()[sign.packed.clone()],
+                            sign.total,
+                            range.clone(),
+                            &mut scratch[..len],
+                        )?;
+                        for (_, at) in dests {
+                            upload(*at, len)?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            step(id, "core: order of the tiles", recipe.reordered_bytes(), || -> Result<()> {
+                for (p, start) in &recipe.projections {
+                    let Some(width) = block(p)? else {
+                        continue;
+                    };
+                    let (output, input) = scratch.split_at_mut(width);
+                    for pos in (0..p.tiles_bytes).step_by(width) {
+                        let len = width.min(p.tiles_bytes - pos);
+                        let src = arena.buffer(start + pos..start + pos + len)?;
+                        if let Err(err) = stream.copy_d2h(&mut input[..len], src) {
+                            stream.drain_or_abort("FITQ dense readback");
+                            return Err(err);
+                        }
+                        for (i, tile) in output[..len].chunks_exact_mut(p.tile_bytes).enumerate() {
+                            if p.tile_transform == Transform::Plain8LaneOrder {
+                                retile_plain8_tile_from_rows(
+                                    &input[..len],
+                                    block_columns(p),
+                                    i % 8 * 16,
+                                    i / 8 * 16,
+                                    tile,
+                                )?;
+                            } else {
+                                stage_tile_words_into(
+                                    p.marker,
+                                    &input[i * p.tile_bytes..(i + 1) * p.tile_bytes],
+                                    tile,
+                                )?;
+                            }
+                        }
+                        upload(start + pos, len)?;
+                    }
+                }
+                Ok(())
+            })?;
             stream.destroy()
         })?);
         Ok(())

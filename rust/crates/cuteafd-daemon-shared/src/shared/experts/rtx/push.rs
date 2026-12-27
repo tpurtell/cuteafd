@@ -896,7 +896,7 @@ impl CoordinatorPush {
         let receive = |gpu: usize, (tp2, mut stream, dense): (Vec<CoordinatorExpertPlan>, std::net::TcpStream, Option<D>)| {
             let rank = group_rank(sparks, gpu);
             let (base, host) = bases[gpu];
-            let planned = (|| -> Result<_> {
+            let planned = crate::shared::memory::load_timing::step(Some(devices[gpu].id), "plan this card", 0, || -> Result<_> {
                 ensure!(!declined, "coordinator dense operands were not planned");
                 let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
                 tp2.iter().map(|plan| {
@@ -905,7 +905,7 @@ impl CoordinatorPush {
                         "coordinator push source is not a SparkNest shard");
                     Ok(checked)
                 }).collect::<Result<Vec<_>>>()
-            })();
+            });
             if let Err(error) = &planned { tracing::warn!(gpu, %error, "coordinator push planning failed; declining group"); }
             let tp2_bytes = SetLayout::plans(&tp2)?.logical_bytes();
             let (_, arena_bytes) = rank_bytes(base, tp2_bytes, host);

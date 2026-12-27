@@ -928,13 +928,14 @@ pub(super) fn receive_covered_arena<'a,T>(library: &'a NativeLibrary,
 ) -> Result<Option<T>> {
     let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
     let device = Device { library, id: library.cuda_get_device()? };
-    let joined = (|| -> Result<_> {
+    let bytes = layout.bytes();
+    let joined = crate::shared::memory::load_timing::step(Some(device.id), "allocate and join", bytes, || -> Result<_> {
         let arena = LoadingArena::new(device, layout, expected, tag)?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let rank = client.join(JoinArgs { group, token, rank: member, ring_fd: ring.fd().as_raw_fd(),
             slots: u32::try_from(ring.slots())?, slot_bytes: u32::try_from(ring.slot_bytes())? })?;
         Ok((arena, ring, rank))
-    })();
+    });
     push::joined_with(stream, joined.as_ref().map(|_| ()).map_err(|error| format!("{error:#}")))?;
     let candidate = joined.and_then(|(arena, ring, rank)|
         initialize(push_consumer::consume(device, arena, ring, rank, DEFAULT_SLOTS)?));

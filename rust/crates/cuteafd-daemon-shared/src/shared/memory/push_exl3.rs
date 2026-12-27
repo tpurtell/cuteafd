@@ -2,7 +2,7 @@
 #[cfg(test)]
 #[path = "push_exl3/tests.rs"]
 pub mod tests;
-use super::{weight_arena::ArenaLayout, weight_validation::ValidationLayout};
+use super::{load_timing::step, weight_arena::ArenaLayout, weight_validation::ValidationLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::PushClient, push_load::PushGroup, OfficialV41Catalog, V41Exl3Layer, V41Exl3Residency};
 use cuteafd_transport::worker_selection::push::{Offer, Placement};
@@ -131,8 +131,8 @@ pub fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41Catalog>
     let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     ensure!(offers.len() == coordinator.ranks, "coordinator push offers differ from its ranks");
     let mut builder = Builder::new(&root, offers.iter().map(|o| o.arena_bytes).collect());
-    (coordinator.append)(&mut builder, catalog, offers)?;
-    let checked = builder.finish()?;
+    step(None, "group: plan the cards", 0, || (coordinator.append)(&mut builder, catalog, offers))?;
+    let checked = step(None, "group: check the plan", 0, || builder.finish())?;
     ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
         "coordinator push source is not a SparkNest shard");
     let ranks = offers.iter().map(|offer| Ok(cuteafd_loader_placement::push_load::proto::RankSpec {
@@ -141,7 +141,7 @@ pub fn prepare_coordinator(snapshot: &Path, catalog: Option<&OfficialV41Catalog>
     if catalog.is_some_and(|catalog| catalog.pmul1x().is_some()) {
         return super::push_pmul1x::create_group(client, Some(coordinator), ranks, checked);
     }
-    let group = client.create(ranks, &checked.plan)?;
+    let group = step(None, "group: hand the plan to SparkNest", 0, || client.create(ranks, &checked.plan))?;
     Ok(group)
 }
 

@@ -25,7 +25,7 @@ use cuteafd_transport::worker_selection::push::{Offer, Placement};
 use sha2::{Digest, Sha256};
 use std::{net::TcpStream, path::Path, rc::Rc};
 
-use crate::shared::memory::push_exl3::{CoordinatorRanks, validate_offer};
+use crate::shared::memory::{load_timing::step, push_exl3::{CoordinatorRanks, validate_offer}};
 use cuteafd_loader_placement::{
     formats::fitq2::ExpertTileOrder,
     placement::SparkAssignment,
@@ -171,14 +171,10 @@ pub(super) fn load<'d>(
     let rank = &prepared.rank_plan;
     let (delivery, credentials) = push::plan_offer(&config.snapshot, stream, |root, host| {
         let workspace = backend::fitq2_workspace(config, &prepared)?;
-        let delivery = plan(
-            config,
-            source,
-            &layers,
-            rank,
-            root,
-            library.cuda_get_device()?,
-        )?;
+        let device = library.cuda_get_device()?;
+        let delivery = step(Some(device), "plan this Spark", rank.resident_bytes as usize, || {
+            plan(config, source, &layers, rank, root, device)
+        })?;
         let resident = delivery.layout.bytes();
         // consume drains and releases its ring before the initializer allocates
         // pinned scratch. Only the packed signs span both phases.
@@ -509,38 +505,41 @@ impl Fitq2SparkGroup<'_> {
         let mut builder = Builder::new(&root, offers.iter().map(|o| o.arena_bytes).collect());
         // Keep only one rank's staging descriptors live while building the group.
         for (rank, (assignment, offer)) in self.assignments.iter().zip(offers).enumerate() {
-            let (staged, plan) = source.stage_rank(
-                self.layers,
-                world,
-                rank,
-                usize::try_from(assignment.resident_bytes)?,
-                self.programs,
-                self.tile_order,
-            )?;
-            let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-            let routed = RoutedPush::new(&layers, u32::try_from(rank)?)?;
-            ensure!(
-                assignment.resident_bytes == plan.resident_bytes
-                    && u64::try_from(routed.device_bytes())? == plan.resident_bytes,
-                "FITQ Spark rank {rank} resident bytes differ from admission"
-            );
-            let logical = plan
-                .resident_bytes
-                .checked_add(u64::try_from(routed.tail_bytes())?)
-                .context("FITQ Spark arena overflow")?;
-            validate_offer(
-                offer,
-                rank,
-                assignment,
-                &push_placement(&plan, &layers)?,
-                logical,
-            )?;
-            routed.append(&mut builder, snapshot)?;
+            step(None, "group: plan one Spark", assignment.resident_bytes as usize, || -> Result<()> {
+                let (staged, plan) = source.stage_rank(
+                    self.layers,
+                    world,
+                    rank,
+                    usize::try_from(assignment.resident_bytes)?,
+                    self.programs,
+                    self.tile_order,
+                )?;
+                let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+                let routed = RoutedPush::new(&layers, u32::try_from(rank)?)?;
+                ensure!(
+                    assignment.resident_bytes == plan.resident_bytes
+                        && u64::try_from(routed.device_bytes())? == plan.resident_bytes,
+                    "FITQ Spark rank {rank} resident bytes differ from admission"
+                );
+                let logical = plan
+                    .resident_bytes
+                    .checked_add(u64::try_from(routed.tail_bytes())?)
+                    .context("FITQ Spark arena overflow")?;
+                validate_offer(
+                    offer,
+                    rank,
+                    assignment,
+                    &push_placement(&plan, &layers)?,
+                    logical,
+                )?;
+                routed.append(&mut builder, snapshot)?;
+                Ok(())
+            })?;
         }
         if let Some(local) = coordinator {
-            (local.append)(&mut builder, None, &offers[world..])?;
+            step(None, "group: plan the cards", 0, || (local.append)(&mut builder, None, &offers[world..]))?;
         }
-        checked_shards(builder, &root)
+        step(None, "group: check the plan", 0, || checked_shards(builder, &root))
     }
 
     /// Open one group after checking all Spark and optional local GPU offers.
@@ -561,7 +560,7 @@ impl Fitq2SparkGroup<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(client.create_owned(ranks, checked.plan)?)
+        Ok(step(None, "group: hand the plan to SparkNest", 0, || client.create_owned(ranks, checked.plan))?)
     }
 }
 

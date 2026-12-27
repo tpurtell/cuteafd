@@ -2,6 +2,7 @@
 use super::{
     HostAllocation, Tag,
     device::Stream,
+    load_timing::step,
     weight_arena::{Coverage, DeliveredArena, ExpectedCoverage, ReadyArena},
 };
 use crate::shared::fitq2_staging::routed_initial_words;
@@ -213,6 +214,13 @@ impl<'a> RoutedPush<'a> {
     pub fn pinned_bytes(&self) -> usize {
         self.pinned
     }
+    /// Tiles that need another word order than the package's, after they have landed.
+    fn reordered_bytes(&self) -> usize {
+        self.layers.iter().flat_map(|layer| &layer.projections)
+            .filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
+            .map(|p| p.tiles_bytes)
+            .sum()
+    }
 
     /// Spark releases its receive ring before allocating initialization scratch.
     pub fn spark_pinned_peak(&self) -> Result<usize> {
@@ -318,11 +326,14 @@ impl<'a> RoutedPush<'a> {
         admitted_pinned: usize,
     ) -> Result<ReadyArena<'d>> {
         self.check_pinned(admitted_pinned)?;
-        self.verify_delivery(
-            owner.footprint(),
-            owner.region(0)?.bytes,
-            owner.validation().len(),
-        )?;
+        let id = Some(owner.device().id);
+        step(id, "experts: check the delivery", 0, || {
+            self.verify_delivery(
+                owner.footprint(),
+                owner.region(0)?.bytes,
+                owner.validation().len(),
+            )
+        })?;
         owner.initialize(|arena| {
             let device = arena.device();
             let stream = Stream::new(device)?;
@@ -344,48 +355,58 @@ impl<'a> RoutedPush<'a> {
             };
             // zero_padding drains before returning. This includes empty-tier
             // weights and scale guards, even the portion after a Q header.
-            arena.zero_padding()?;
+            step(id, "experts: zero the padding", 0, || arena.zero_padding())?;
             let scratch = scratch.bytes_mut();
-            self.signs
-                .initialize(arena.validation(), scratch, |dst, data| {
-                    upload(dst.offset as usize, data)
-                })?;
-            for layer in self.layers {
-                routed_initial_words(layer, |name, words| {
-                    let data = &mut scratch[..words.len() * 4];
-                    for (out, word) in data.chunks_exact_mut(4).zip(words) {
-                        out.copy_from_slice(&word.to_le_bytes());
-                    }
-                    upload(self.offset(layer, name, 0, data.len())?, data)
-                })?;
-                for p in &layer.projections {
-                    if p.word_transform.to_io() == TileWordTransform::Planar {
-                        continue;
-                    }
-                    // Both tile orders landed at their final tile positions.
-                    // Only the words within a tile still need staging.
-                    let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
-                    let width = block_bytes(p.tiles_bytes, p.tile_bytes);
-                    let (block, temp) = scratch.split_at_mut(width);
-                    let temp = &mut temp[..p.tile_bytes];
-                    for pos in (0..p.tiles_bytes).step_by(width) {
-                        let data = &mut block[..width.min(p.tiles_bytes - pos)];
-                        let start = at + pos;
-                        let src = arena.buffer(start..start + data.len())?;
-                        // Synchronous read on a private stream after Done. The
-                        // blocking pinned upload completes before reuse.
-                        if let Err(error) = stream.copy_d2h(data, src) {
-                            stream.drain_or_abort("FITQ pushed tile readback");
-                            return Err(error);
+            step(id, "experts: signs", self.signs.packed_bytes(), || {
+                self.signs
+                    .initialize(arena.validation(), scratch, |dst, data| {
+                        upload(dst.offset as usize, data)
+                    })
+            })?;
+            step(id, "experts: tables", 0, || -> Result<()> {
+                for layer in self.layers {
+                    routed_initial_words(layer, |name, words| {
+                        let data = &mut scratch[..words.len() * 4];
+                        for (out, word) in data.chunks_exact_mut(4).zip(words) {
+                            out.copy_from_slice(&word.to_le_bytes());
                         }
-                        for tile in data.chunks_exact_mut(p.tile_bytes) {
-                            temp.copy_from_slice(tile);
-                            stage_tile_words_into(p.marker, temp, tile)?;
+                        upload(self.offset(layer, name, 0, data.len())?, data)
+                    })?;
+                }
+                Ok(())
+            })?;
+            step(id, "experts: word order of the tiles", self.reordered_bytes(), || -> Result<()> {
+                for layer in self.layers {
+                    for p in &layer.projections {
+                        if p.word_transform.to_io() == TileWordTransform::Planar {
+                            continue;
                         }
-                        upload(start, data)?;
+                        // Both tile orders landed at their final tile positions.
+                        // Only the words within a tile still need staging.
+                        let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+                        let width = block_bytes(p.tiles_bytes, p.tile_bytes);
+                        let (block, temp) = scratch.split_at_mut(width);
+                        let temp = &mut temp[..p.tile_bytes];
+                        for pos in (0..p.tiles_bytes).step_by(width) {
+                            let data = &mut block[..width.min(p.tiles_bytes - pos)];
+                            let start = at + pos;
+                            let src = arena.buffer(start..start + data.len())?;
+                            // Synchronous read on a private stream after Done. The
+                            // blocking pinned upload completes before reuse.
+                            if let Err(error) = stream.copy_d2h(data, src) {
+                                stream.drain_or_abort("FITQ pushed tile readback");
+                                return Err(error);
+                            }
+                            for tile in data.chunks_exact_mut(p.tile_bytes) {
+                                temp.copy_from_slice(tile);
+                                stage_tile_words_into(p.marker, temp, tile)?;
+                            }
+                            upload(start, data)?;
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
             stream.destroy()
         })
     }

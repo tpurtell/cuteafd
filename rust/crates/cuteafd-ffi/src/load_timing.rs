@@ -40,6 +40,20 @@ pub fn upload<T>(bytes: usize, body: impl FnOnce() -> T) -> T { timed(1, bytes, 
 pub fn quantize<T>(bytes: usize, body: impl FnOnce() -> T) -> T { timed(2, bytes, body) }
 pub fn push<T>(bytes: usize, body: impl FnOnce() -> T) -> T { timed(3, bytes, body) }
 
+/// Runs one step of a weight push and logs how long it took. `device` is None for the steps of the whole group.
+/// The steps of one rank run one after the other, so their times add up.
+pub fn step<T, E>(device: Option<i32>, step: &'static str, bytes: usize, body: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let started = Instant::now();
+    let value = body()?;
+    log_step(device, step, bytes, started.elapsed());
+    Ok(value)
+}
+
+/// [`step`] for a step whose ends lie in different places.
+pub fn log_step(device: Option<i32>, step: &'static str, bytes: usize, elapsed: std::time::Duration) {
+    tracing::info!(device, step, bytes, elapsed_ms = elapsed.as_millis() as u64, "weight push step");
+}
+
 /// A phase includes its caller and explicitly inherited worker contexts.
 /// Nested phases also contribute to their enclosing phase, exactly once.
 pub struct Split {
