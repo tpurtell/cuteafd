@@ -1832,7 +1832,7 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
         wip.check_programs("ling33", path)
 
 
-@pytest.mark.parametrize('arch,count', [(120, 0), (121, 6)])
+@pytest.mark.parametrize('arch,count', [(120, 0), (121, 4), (121, 6), (121, 8)])
 def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
     wip = _load_module("ling33_fp8_scopes", SCRIPT)
     pkg = _load_module("ling33_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
@@ -1845,7 +1845,7 @@ def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
     assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == entries
     assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (entries if count else "")
     counts = env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"]
-    assert counts == ("ling33:fp8=6;ling33_post10:fp8=6" if count else "")
+    assert counts == (f"ling33:fp8={count};ling33_post10:fp8={count}" if count else "")
     release = _load_module("ling33_fp8_release", ROOT / "scripts/build/release-scope.py")
     config = tmp_path / "official.config"
     config.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
@@ -1855,6 +1855,7 @@ def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
     assert requirement["experts"] == entries.split(";")
     assert requirement["spark_experts"] == (entries.split(";") if count else [])
     assert "fitq_slot_packages" not in requirement
+    assert "native_attention" in requirement["programs"] and "dense_trellis_k6" not in requirement["programs"]
     registry = tmp_path / "python/tools/lib/spark_packages.py"
     registry.parent.mkdir(parents=True)
     registry.write_text((ROOT / "python/tools/lib/spark_packages.py").read_text())
@@ -1881,7 +1882,7 @@ include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
         assert f"--capacities {expected} --exact-slices" in line
         if geometry == "glmf":
             continue
-        assert ("--layouts tp6" in line) == bool(count)
+        assert (f"--layouts tp{count} " in line if count else "--layouts" not in line)
         role = "spark" if count else "coordinator"
         args = pkg.command_line().parse_args(["build", "--role", role, "--geometry", geometry,
             "--exact-slices", "--build-dir", ".", "--output", ".", "--cuda-include", ".",
