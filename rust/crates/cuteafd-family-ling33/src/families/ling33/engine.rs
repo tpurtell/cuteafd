@@ -730,8 +730,7 @@ impl<'a> Gpu<'a> {
         let bufs = operands(list, rank.gpu, rank.gpus);
         for (space, planned) in std::iter::once((Space::Step, &step.step))
             .chain(step.waves.iter().enumerate().map(|(wave, (_, planned))| (if wave == 0 { Space::Decode } else { Space::Unit }, planned))) {
-            memory::check(planned, &memory::wanted(cfg, &bufs, rank.gpus, rank.gpu, &extent, space)?,
-                |name| memory::spare(name, rank.gpus, rank.gpu, space))?;
+            memory::check(planned, &memory::wanted(cfg, &bufs, rank.gpus, rank.gpu, &extent, space)?)?;
         }
         let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("ling33/step"));
         let waves = step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<Vec<_>>>()?;
