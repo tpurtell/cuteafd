@@ -518,11 +518,26 @@ pub fn load_cached_checked(
     if let Some(expected) = expected_digest {
         ensure!(digest == expected, "reference sha256 ({digest}) differs from full runs ({expected})");
     }
-    let reference = load(&base, &manifest)?;
-    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
-        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    let (reference, dataset) = load_with_identity(&base, &manifest, repo, commit, config)?;
     Ok(Some((reference, digest, dataset)))
+}
+
+/// Golden runners mount a single config directory, without the cache hierarchy.
+/// Bind their reports to the same publication identity as the fidelity CLI.
+pub fn load_pinned_config(base: &Path, commit: &str, config: &str) -> Result<(Reference, Value)> {
+    ensure_valid_publication(REPOSITORY, commit, config)?;
+    let hash = pinned_manifest_sha256(REPOSITORY, commit, config).context("unrecognized fidelity publication")?;
+    let manifest: Value = serde_json::from_slice(&checked(base, "manifest.json", hash)?)?;
+    ensure!(manifest["config"] == config, "dataset config identity differs");
+    load_with_identity(base, &manifest, REPOSITORY, commit, config)
+}
+
+fn load_with_identity(base: &Path, manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<(Reference, Value)> {
+    let reference = load(base, manifest)?;
+    let qualification: Value = serde_json::from_slice(&checked(base, "qualification.json",
+        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let dataset = dataset_identity(&qualification, manifest, repo, commit, config)?;
+    Ok((reference, dataset))
 }
 
 
