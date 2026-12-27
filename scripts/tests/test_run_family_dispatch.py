@@ -4369,6 +4369,30 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
 
 
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+@pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
+    ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("", "off", "false", None),
+    ("DECODE_GRAPHS=off\n", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
+    ("DECODE_GRAPHS=auto\n", "on", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "auto", "auto", None),
+    ("DECODE_GRAPHS=auto\n", "off", None, "ling33 records its decode graphs per row bucket"),
+    ("DECODE_GRAPHS=on\n", "on", "true", None),
+    ("DECODE_GRAPHS=on\n", "off", None, "ling33 records its decode graphs per row bucket"),
+])
+def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, buckets, serve_value, refusal):
+    result = _ling33_launch(
+        tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE=i8\n{graphs}DECODE_GRAPH_BUCKETS={buckets}\n")
+    if refusal:
+        assert result.returncode == 2 and refusal in result.stderr, result.stderr
+        assert "serve-ling33 --snapshot" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(serve, "--mla-kv-cache")) == (serve_value, "i8")
+    assert "--decode-graph-buckets" not in serve
+
+
 @pytest.mark.parametrize("setting,message", [
     ("SPECULATOR=mtp", "SPECULATOR=mtp does not apply to ling33"),
     ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to ling33"),
