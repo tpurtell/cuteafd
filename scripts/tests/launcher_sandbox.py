@@ -299,6 +299,10 @@ if [[ $1 == run && $2 == -d && $3 == --cidfile ]]; then
     echo abcdef012345
     exit 0
 fi
+if [[ $1 == exec && $2 == abcdef012345 && $3 == ss ]]; then
+    echo 'LISTEN 0 128 0.0.0.0:8000 0.0.0.0:* users:(("cuteafd",pid=7,fd=8))'
+    exit 0
+fi
 if [[ $1 == inspect && $* == *State.Status* ]]; then
     echo running
     exit 0

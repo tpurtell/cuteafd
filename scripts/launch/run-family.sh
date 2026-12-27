@@ -12,9 +12,28 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
-# A process that took the port after the initial check can answer /health
-# even after our coordinator failed to bind. Keep worker cleanup armed until
-# the exact container we launched has also passed the running check.
+# Host networking exposes every listener to ss, but only sockets held in
+# this container's private PID namespace get a pid. A healthy response alone
+# may come from another server while our coordinator is still trying to bind.
+coordinator_healthy() {
+  local url="$1" cid listeners
+  curl --max-time 5 -sf "$url/health" >/dev/null || return 1
+  cid="$(<"$2")" || release_die "missing coordinator ID in $2"
+  [[ -n "$cid" ]] || release_die "empty coordinator ID in $2"
+  if ! listeners="$(docker exec "$cid" ss -H -ltnp "sport = :${url##*:}")"; then
+    docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator exited during startup or could not inspect API port ${url##*:}"
+  fi
+  if [[ "$listeners" != *pid=* ]]; then
+    docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator does not own API port ${url##*:}"
+  fi
+  # The listener could have changed since the first probe. Require readiness
+  # after confirming ownership, before any authenticated model request.
+  curl --max-time 5 -sf "$url/health" >/dev/null
+}
+
+# Keep cleanup armed through the last HTTP probe, including V4.1 model discovery.
 check_started_coordinator() {
   local cid
   cid="$(<"$1")"
@@ -2952,7 +2971,7 @@ done
 
 start_coordinator
 api_url="$(release_probe_url "$ADDR")"
-until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
+until coordinator_healthy "$api_url" "$v41_coordinator_cidfile" &&
   release_api_advertises_native_model "$api_url" "$RELEASE_NATIVE_API_MODEL_ID"; do
   [[ "$(docker inspect -f '{{.State.Status}}' "$coordinator" 2>/dev/null)" == running ]] || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native coordinator exited during startup"; }
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
@@ -6134,7 +6153,7 @@ release_save_launch_identity "$instance" "$addr" "$port" \
 generic_saved_identity=1
 url="$(release_probe_url "$addr")"
 ready_deadline=$((SECONDS + 900))
-until curl --max-time 5 -sf "$url/health" >/dev/null; do
+until coordinator_healthy "$url" "$generic_coordinator_cidfile"; do
   if (( SECONDS >= ready_deadline )); then
     echo "coordinator readiness timed out: $(curl --max-time 5 -s "$url/health" || true)" >&2
     docker logs --tail 30 "$coordinator_name" >&2
