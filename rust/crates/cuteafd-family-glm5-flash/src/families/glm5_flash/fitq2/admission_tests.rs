@@ -1877,7 +1877,11 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
             for (free, fits) in [(least, true), (least - 1, false)] {
                 for home in [on_card(0), on_card(1), off.clone()] { assert_eq!(starts(home, free), fits, "{free}"); }
                 let planned = plan(with(vec![on_card(0), on_card(1), off.clone()], free));
-                assert_eq!(planned.is_ok_and(|plan| plan.encoder.is_some_and(|home| home.vision_on())), fits, "{free}");
+                if fits {
+                    assert!(planned?.encoder.is_some_and(|home| home.vision_on()), "{free}");
+                } else {
+                    assert!(planned.is_err(), "{free}");
+                }
             }
         }
         pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
