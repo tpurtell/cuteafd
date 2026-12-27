@@ -4778,8 +4778,8 @@ fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
             let charged = |group: &str| placed.items[rank].iter().filter(|d| d.group == group)
                 .map(|d| d.bytes).sum::<u64>();
             assert_eq!(charged("steps"), allocated);
-            assert_eq!(charged("peer exchange"), cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::peer_exchange_bytes(
-                working.prefill_lanes, 4096, 4096, 2, false));
+            assert_eq!(charged("peer exchange"), cuteafd_loader_glm5_flash::serving_capacity::glmf_graphs::peer_exchange_requests(
+                working.prefill_lanes, 4096, 4096, 2, false).unwrap().iter().sum::<u64>());
             let slots = 2 * working.prefill_lanes;
             assert_eq!(charged("route exchange"), if expected_rtx == 0 { 0 } else {
                 slots * (4096 * 8 * 8) + ((slots + 1) * 16).max(256) });

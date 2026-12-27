@@ -6,7 +6,7 @@ use cuteafd_loader_glm5_flash::{
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
 use cuteafd_loader_placement::{
-    placement::{inventory, planner::Location},
+    placement::{Baseline, inventory, planner::Location},
     plan::{checkpoint::CoreView, fitq_prefill::Policy},
 };
 use cuteafd_loader_plan::plan::{MediaMode, layout::LayoutOptions};
@@ -2171,7 +2171,7 @@ impl DecodeKit {
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; self.cards], head_split: split, glmf_drafter_disabled: !drafter,
                 glmf_drafter_snapshot: args.draft.clone(), tp2_dflash: args.tp2_dflash,
                 decode_graphs: true, workspace_manifest: Some(self.manifest()), decode_rows: rows,
-                decode_graph_buckets: args.decode_graph_buckets.into(),
+                decode_graph_buckets: args.decode_graph_buckets.into(), onboard: args.rtx_expert_layers,
                 fitq_decode: asked.parse().map_err(anyhow::Error::msg)?, ..Default::default()
             }),
             ..Default::default()
@@ -2472,6 +2472,12 @@ fn one_push_group(kit: DecodeKit) -> Result<()> {
     push::mark_namespace(view.snapshot())?;
     let capacity = 110u64 << 30;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let tower = cuteafd_loader_plan::plan::encoder::EncoderPlacement {
+        kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: gpus - 1 },
+        weights: crate::shared::vision::TowerSpec::glm_flash_view(view, 4096)?.native.weight_bytes,
+        scratch: cuteafd_loader_glm5_flash::plan::layout::glm5_flash::GLM_FLASH_ENCODER_SCRATCH_BYTES,
+        replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
+    };
     for world in [1usize, 2, 4] {
         for (onboard, cards) in [(Onboard::Layers(0), 0), (Onboard::Layers(1), 1), (Onboard::Auto, 4)] {
             for drafter in [None, Some(gpus == 2)] {
@@ -2488,12 +2494,15 @@ fn one_push_group(kit: DecodeKit) -> Result<()> {
                 (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
                 let (input, process) = with_drafter(&args, input, kit.draft.path(), drafter)?;
                 let mut process = process.with_spark_capacities(vec![capacity; world]);
+                process.encoders.push(tower.clone());
                 let (mounted, _) = runtime::prepare_tp2(&args, view, input.clone(), 188, process.clone())?;
                 process.push_required = true;
                 let (pushed, pending) = runtime::prepare_tp2(&args, view, input.clone(), 188, process.clone()).with_context(|| at.clone())?;
                 assert!(pending.push.is_some() && pending.workers.is_some() == (cards < 4), "{at}");
                 assert_eq!((pushed.working.rtx_layers.len(), &pushed.working.spark_layers), (cards, &mounted.working.spark_layers), "{at}");
                 assert_eq!(pushed.placement.pool_tokens, mounted.placement.pool_tokens, "{at}");
+                let home = pushed.solved.facts.allocations.iter().find(|a| a.id == "glmf.encoder.0.0.weights").context("no tower")?;
+                assert_eq!((home.location, home.bytes), (Location::coordinator(gpus as u8 - 1), tower.weights), "{at}");
                 let charged = |admitted: &AdmittedGlmf, load: bool| admitted.solved.facts.allocations.iter()
                     .filter(|a| (a.category == Category::Staging && a.lifetime.last == p::Phase::Load) == load).cloned().collect::<Vec<_>>();
                 assert_eq!(charged(&pushed, false), charged(&mounted, false), "{at}");
@@ -2513,12 +2522,20 @@ fn one_push_group(kit: DecodeKit) -> Result<()> {
                 assert!(differ.is_empty(), "{at}: {differ:?}");
             }
         }
-        let report = kit.input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(world),
+        let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(world),
             draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64), layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; gpus], head_split: gpus == 2, decode_graphs: true, glmf_drafter_disabled: true,
                 spark_bytes: capacity, workspace_manifest: Some(kit.manifest()), decode_rows: 64, onboard: "0".parse().ok(),
-                fitq_prefill: "exact".parse().unwrap(), ..Default::default() }), ..Default::default() })?;
-        assert!(report.hints.is_empty(), "{world} Sparks: {:?}", report.hints);
+                fitq_prefill: "exact".parse().unwrap(), ..Default::default() }), ..Default::default() };
+        // `SPARK_MEMORY_CAP` is what a worker may allocate, however much the Spark has.
+        for cap in [None, Some(capacity - (4 << 30))] {
+            let policy = cuteafd_core::memory_policy::MemoryPolicy { spark_cap: cap, ..cuteafd_core::memory_policy::MemoryPolicy::current() };
+            let report = policy.scoped(|| kit.input.plan(&options))?;
+            assert!(report.hints.is_empty(), "{world} Sparks: {:?}", report.hints);
+            let budgets = report.memory_layout.context("no layout")?.devices.iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark).map(|d| d.worker_budget_bytes).collect::<Vec<_>>();
+            assert_eq!(budgets, vec![cap.unwrap_or(capacity); world]);
+        }
     }
     Ok(())
 }
@@ -2627,6 +2644,59 @@ fn glmf_fitq2_plan_places_and_charges_the_tower() -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// With every expert layer on the Sparks, INT8 by name asks nothing of the cards' package: each Spark checks its own
+/// programs. `auto` goes by the cards' package if there is one, because it comes from the same build.
+#[test]
+fn glmf_fitq2_experts_on_sparks_alone_decode_in_int8_without_the_cards_programs() -> Result<()> {
+    let kit = DecodeKit::on(1)?;
+    let (alone, named) = (["--rtx-expert-layers", "0"], ["m1-a8-decode", "m16-a8-decode", "m64-a8-decode"]);
+    let all = [("auto", "int8"), ("int8", "int8"), ("rtx:int8", EXPERTS), ("core:int8", CORE), ("exact", "exact")];
+    kit.runs(&all, &alone)?;
+    for capacity in [1, 16, 64] { std::fs::remove_dir_all(kit.program(capacity))?; }
+    kit.runs(&all[1..], &alone)?;
+    kit.falls_back(&[("auto", CORE)], &[], &alone, &named)?;
+    kit.falls_back(&[("auto", CORE)], &["int8", "rtx:int8"], &["--rtx-expert-layers", "1"], &named)?;
+    std::fs::remove_dir_all(&kit.package)?;
+    kit.runs(&all, &alone)?;
+    kit.falls_back(&[("auto", CORE)], &["int8", "rtx:int8"], &[], &named)
+}
+
+/// A plan without a card sample counts what a card typically holds beyond the tables (#1466). A server samples its cards
+/// before the weights: 667 MiB on one card, 679 and 687 MiB on two (jobs 39045, 39069 and 39156). Its pool is never the
+/// smaller one.
+#[test]
+fn glmf_fitq2_plan_without_a_card_sample_stays_within_the_servers_pool() -> Result<()> {
+    for sampled in [&[667u64 << 20][..], &[712_245_248, 720_633_856]] {
+        let kit = DecodeKit::on(sampled.len())?;
+        let view = kit.input.checkpoint().view.as_ref().unwrap();
+        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+        let pool = |card: &dyn Fn(usize) -> (u64, Baseline)| -> Result<u64> {
+            let world = if sampled.len() == 1 { 2 } else { 0 };
+            let mut args = kit.launch(world, &["--exl3-prefill", "exact"]);
+            args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+            args.prefill_rows = 256;
+            let mut input = inputs(&cfg, sampled.len(), inventory::PRO_TOTAL_BYTES);
+            input.gpus = (0..sampled.len()).map(card).collect();
+            input.headroom_bytes = cuteafd_loader_placement::placement::reserve::gpu("glm5_flash");
+            (input.spark_ranks, input.prefill_lanes, input.prefill_rows) = (world, 1, 256);
+            input.decode_rows = args.program_decode_rows() as u64;
+            (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
+            (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
+            let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![110 << 30; world]);
+            Ok(runtime::prepare_tp2(&args, view, input, 188, process)?.0.placement.pool_tokens)
+        };
+        let tables = |_| (inventory::PRO_TOTAL_BYTES, Baseline::Planned {
+            context_bytes: cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES, loaded_bytes: 96 << 20 });
+        let server = pool(&|card| { let total = [inventory::PRO_TOTAL_BYTES, 101_970_345_984][card];
+            (total, Baseline::Measured { free_bytes: total - sampled[card] }) })?;
+        let command = cuteafd_core::memory_policy::MemoryPolicy { unsampled_cards: true, ..Default::default() };
+        let (plan, uncounted) = (command.scoped(|| pool(&tables))?, pool(&tables)?);
+        assert!(plan < server && server <= uncounted, "{} cards: plan {plan}, server {server}, tables alone {uncounted}", sampled.len());
+        assert!((server - plan) as f64 <= 0.01 * server as f64, "{} cards: plan {plan}, server {server}", sampled.len());
     }
     Ok(())
 }
@@ -2747,6 +2817,20 @@ fn glmf_two_cards_allocate_the_exchange_the_plan_charges() -> Result<()> {
             let allocated: u64 = exchange.allocation_buffers().iter().filter(|(owner, name, _)| *owner == rank && name != "peer.progress")
                 .map(|(.., buffer)| buffer.bytes as u64).sum();
             assert_eq!(charged, allocated, "card {rank}, core split at its input: {split}");
+        }
+    }
+    // With an odd row count too, both cards make exactly the requests the plan rounds one by one: 43 MiB per slot here.
+    let cfg = GlmNextConfig::from_hf(&kit.input.checkpoint().config)?;
+    let physical = |bytes: u64| if bytes > 1 << 20 { bytes.next_multiple_of(2 << 20) } else { bytes };
+    for (rows, output_shard, uncounted) in [(4096usize, false, 0u64), (4096, true, 0), (2752, false, 12 << 20), (2752, true, 18 << 20)] {
+        let planned = glmf_graphs::peer_exchange_requests(3, rows as u64, cfg.hidden as u64, 4, output_shard)?;
+        let exchange = super::super::engine::peer_exchange(&library, ranks, 3, rows, cfg.hidden, 4, output_shard, 64)?;
+        for rank in 0..2 {
+            let requests: Vec<_> = exchange.allocation_buffers().iter().filter(|(owner, name, _)| *owner == rank && name != "peer.abort")
+                .map(|(.., buffer)| buffer.bytes as u64).collect();
+            assert_eq!(requests, planned, "card {rank}, {rows} rows, output shard {output_shard}");
+            let (payload, rounded): (u64, u64) = (requests.iter().sum(), requests.iter().copied().map(physical).sum());
+            assert_eq!(rounded - payload, uncounted, "card {rank}, {rows} rows, output shard {output_shard}");
         }
     }
     Ok(())

@@ -77,11 +77,19 @@ pub fn peer_value_bytes(kda_fp32_partials: bool, core_split_input: bool) -> u64 
 /// Bytes of `rows` rows at `value_bytes` ([`peer_value_bytes`]) in one receive slot.
 pub fn peer_slot_bytes(rows: u64, hidden: u64, value_bytes: u64) -> u64 { rows * hidden * value_bytes }
 
-/// What one card allocates for the exchange: every slot's payload and the completion words. The abort word is
-/// a request of its own.
-pub fn peer_exchange_bytes(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> u64 {
-    let slots = peer_slots(lanes, output_shard);
-    slots * peer_slot_bytes(rows, hidden, value_bytes).max(256) + ((slots + 1) * 16).max(256)
+/// The receive slots one card allocates for the exchange, in bytes.
+pub fn peer_receive_slots(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> anyhow::Result<Vec<usize>> {
+    Ok(vec![usize::try_from(peer_slot_bytes(rows, hidden, value_bytes))?; usize::try_from(peer_slots(lanes, output_shard))?])
+}
+
+/// Every device request of one card's exchange: its [`peer_receive_slots`] and the completion words. The driver rounds
+/// each of them by itself. The abort word is an owner of its own.
+pub fn peer_exchange_requests(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> anyhow::Result<Vec<u64>> {
+    use cuteafd_loader_placement::serving_capacity::{PeerStorageLayout, peer_wait_diagnostics};
+    let slots = peer_receive_slots(lanes, rows, hidden, value_bytes, output_shard)?;
+    let peer = PeerStorageLayout::new(slots.len(), slots.first().copied().unwrap_or(0), peer_wait_diagnostics())?;
+    Ok(slots.iter().map(|_| peer.receive_bytes).chain([peer.control_bytes, peer.progress_bytes]).filter(|&bytes| bytes > 0)
+        .map(|bytes| bytes as u64).collect())
 }
 
 #[cfg(test)]

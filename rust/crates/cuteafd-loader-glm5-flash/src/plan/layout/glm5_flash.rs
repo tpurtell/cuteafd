@@ -84,6 +84,12 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     remote_memory
 }
 
+/// What a worker may allocate on Spark `rank`: `SPARK_MEMORY_CAP`, or all the Spark has.
+fn spark_cap(options: &LayoutOptions, rank: usize) -> u64 {
+    let physical = options.spark_capacity(rank);
+    cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap.filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
@@ -149,7 +155,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let programs = fitq2::installed_programs(options);
             let decision = fitq2::resolve_decode(view, &fitq2::DecodeLaunch {
                 cards: ranks, manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
-                bucketed_graphs: options.decode_graph_buckets == BucketsMode::On,
+                bucketed_graphs: options.decode_graph_buckets == BucketsMode::On, sparks: spark_ranks, onboard: options.onboard,
             }, options.fitq_decode)?;
             options.fitq_decode = decision.decode.into();
             report.exl3_decode = Some(decision);
@@ -596,7 +602,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         if fitq.is_some() {
             // The solver charged every owner on these Sparks.
             for rank in 0..selected.working.spark_ranks {
-                let capacity = options.spark_capacity(rank);
+                let capacity = spark_cap(options, rank);
                 let items = selected.solved.items(placement::planner::Location {
                     device: placement::planner::Device::Spark(rank as u8), domain: placement::planner::Domain::Managed })?;
                 fitq_sparks.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: capacity,
@@ -695,9 +701,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let routed = model.spec().moe_layers().max(1);
         let remaining = total.saturating_sub(total / routed as u64 * working.rtx_layers.len() as u64);
         for rank in 0..working.spark_ranks {
-            let physical = options.spark_capacity(rank);
-            let effective = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap
-                .filter(|&cap| cap > 0 && cap <= physical).unwrap_or(physical);
+            let effective = spark_cap(options, rank);
             let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: effective, worker_budget_bytes: effective,
                 kv_tokens: 0, items: vec![Item::new(Category::Experts, "routed_expert", "", (remaining as f64 * report.spark_rank_share) as u64, Basis::Exact)] };
             let io = (|| -> anyhow::Result<()> {

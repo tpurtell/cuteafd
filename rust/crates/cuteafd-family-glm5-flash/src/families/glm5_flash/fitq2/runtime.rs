@@ -50,6 +50,8 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
         experts: &args.native_lib,
         decode_rows: args.resolved_decode_rows(),
         bucketed_graphs: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
+        sparks: args.peers.as_deref().map_or(0, |peers| peers.split(',').count()),
+        onboard: args.rtx_expert_layers,
     }, args.fitq_decode)?;
     args.fitq_decode = decision.decode.into();
     Ok(decision)

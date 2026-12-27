@@ -111,12 +111,12 @@ pub(super) const HC: usize = 4;
 fn decode_peer_bytes(rows: usize, hidden: usize) -> usize { rows * HC * hidden * 2 }
 
 /// The exchange between the two cards of a head split, in the slots and sizes the planner charges
-/// ([`glmf_graphs::peer_exchange_bytes`]).
+/// ([`glmf_graphs::peer_exchange_requests`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn peer_exchange<'a>(library: &'a NativeLibrary, ranks: [RankDevice; 2], waves: usize, rows: usize, hidden: usize,
     value_bytes: u64, output_shard: bool, decode_rows: usize) -> Result<PeerExchange<'a>> {
-    PeerExchange::new_abortable(library, ranks, usize::try_from(glmf_graphs::peer_slots(waves as u64, output_shard))?,
-        usize::try_from(glmf_graphs::peer_slot_bytes(rows as u64, hidden as u64, value_bytes))?,
+    PeerExchange::new_abortable_sized(library, ranks,
+        &glmf_graphs::peer_receive_slots(waves as u64, rows as u64, hidden as u64, value_bytes, output_shard)?,
         decode_peer_bytes(decode_rows, hidden))
 }
 
