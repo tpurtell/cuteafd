@@ -100,8 +100,10 @@ pub struct EngineArgs {
     /// Resolve the serving host quota once the final pool and context are known.
     #[arg(skip)]
     pub planner_host_prefix: Option<(crate::shared::prefix::PrefixArgs, usize)>,
-    /// Planned bundled encoder placement (header-only from `ReadyVision::plan`), priced
-    /// once by the shared admission solver before local CUDA allocation runs.
+    /// Unpinned FITQ vision request and cache quota, resolved against live per-card samples.
+    #[arg(skip)]
+    pub fitq2_vision: Option<(cuteafd_loader_plan::plan::MediaMode, Option<u64>)>,
+    /// Bundled encoder placement priced by the shared solver before local CUDA allocation.
     #[arg(skip)]
     pub serving_encoder: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
     /// True only for explicit text-only serving intent. Golden defaults to text-only.
@@ -1770,10 +1772,10 @@ impl Opened {
     /// Builds the engine and hands it to `body`.
     pub fn with_engine<T>(&self, args: &EngineArgs, body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>)
         -> Result<T> {
-        self.with_engine_media(args, || Ok(Default::default()), body)
+        self.with_engine_media(args, |_| Ok(Default::default()), body)
     }
     pub(super) fn with_engine_media<T>(&self, args: &EngineArgs,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         check_draft_target(self.cfg.architecture, args)?;
         let _ = engram::validate_engram_cli(args)?;
@@ -1837,7 +1839,7 @@ impl Opened {
         }
         if let Some(peer) = args.split_device {
             return self.with_dual_engine(args, local_fallback_args, peer,
-                if heads { AttentionPlacement::Heads } else { AttentionPlacement::Layers }, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
+                if heads { AttentionPlacement::Heads } else { AttentionPlacement::Layers }, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), || media(args), body);
         }
         let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
         if args.kv_format.bms_layout().is_some() {
@@ -1902,7 +1904,7 @@ impl Opened {
             &mut admitted_host,
             admitted_experts.host_headroom,
         )?;
-        let media = media()?;
+        let media = media(args)?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: device })?);
         let stream = stream_owner.raw;
@@ -2080,7 +2082,7 @@ impl Opened {
             self.cfg.architecture == Qwen4Architecture::Moe,
             "golden graph-census trial engine is restricted to qwen4_moe"
         );
-        self.with_moe_engine_media_with_trial_cap(args, || Ok(Default::default()), Some(trial_cap_bytes), body)
+        self.with_moe_engine_media_with_trial_cap(args, |_| Ok(Default::default()), Some(trial_cap_bytes), body)
     }
 
     /// Shared-engine startup for `Qwen4Architecture::Moe`: validates the sealed union
@@ -2089,20 +2091,20 @@ impl Opened {
     /// builds the 1- or 2-RTX engine with local Whole/TP2 experts, `MtpExperts::{Whole,Tp2}`,
     /// and Spark push-group workers.
     fn with_moe_engine_media<T>(&self, args: &EngineArgs,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         self.with_moe_engine_media_with_trial_cap(args, media, None, body)
     }
 
     fn with_moe_engine_media_with_trial_cap<T>(&self, args: &EngineArgs,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         self.with_moe_engine_media_for(args, media, graph_census_trial_cap, MoeStartupMode::Public, body)
     }
 
     fn with_moe_engine_media_for<T>(&self, args: &EngineArgs,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         mode: MoeStartupMode,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
@@ -2718,7 +2720,7 @@ impl Opened {
 
         // Allocate the admitted local RTX vision tower (or bind the remote Spark handshake)
         // strictly AFTER whole-engine admission succeeds.
-        let media = media()?;
+        let media = media(args)?;
         let was_spark_engram = engram_plan.is_spark();
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
@@ -3058,7 +3060,7 @@ impl Opened {
     fn qualify_fitq2_push(&self, args: &EngineArgs) -> Result<()> {
         let fitq2 = self.fitq2.as_deref().context("expected FITQ 2.0 checkpoint")?;
         self.with_fitq2_delivery::<_, true>(
-            args, fitq2, None, || Ok(Default::default()), None,
+            args, fitq2, None, |_| Ok(Default::default()), None,
             |engine| engine.prepare_serving_workspaces(),
         )
     }
@@ -3074,7 +3076,7 @@ impl Opened {
         args: &EngineArgs,
         fitq2: &fitq2_startup::OpenedFitq2,
         draft: Option<&weights::fitq2_mtp::DraftExecution<'_>>,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -3089,7 +3091,7 @@ impl Opened {
         args: &EngineArgs,
         fitq2: &fitq2_startup::OpenedFitq2,
         draft: Option<&weights::fitq2_mtp::DraftExecution<'_>>,
-        media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
+        media: impl FnOnce(&EngineArgs) -> Result<crate::shared::experts::rtx::dense::Records>,
         graph_census_trial_cap: Option<u64>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>,
     ) -> Result<T> {
@@ -3472,7 +3474,7 @@ impl Opened {
         };
         let mut admit_args = args.clone();
         admit_args.max_context = usize::try_from(context.required())?;
-        let memory_layout = fitq2_startup::admit_fitq2_live_memory(
+        let (memory_layout, encoder) = fitq2_startup::admit_fitq2_live_memory(
             &admit_args,
             &live_fitq2,
             &table,
@@ -3480,6 +3482,16 @@ impl Opened {
             spark_live_samples.as_deref(),
             draft_admission,
         )?;
+        context_args.serving_encoder = encoder;
+        if let Some((_, requested)) = context_args.fitq2_vision.take() {
+            if context_args.serving_encoder.is_some() {
+                let (prefix, _) = context_args.planner_host_prefix.as_mut().context("FITQ vision needs serving prefix settings")?;
+                let (resolved, bytes) = prefix.with_media_headroom(requested)?;
+                *prefix = resolved;
+                context_args.planner_media_cache_bytes = bytes as u64;
+            }
+        }
+        let args = &context_args;
         let pool = usize::try_from(
             memory_layout
                 .devices
@@ -3611,7 +3623,7 @@ impl Opened {
         );
 
         // The weights of this start are mounted. Only the tower can bring push records, which land in a group of their own.
-        let media_records = media()?;
+        let media_records = media(args)?;
         if !media_records.operands.is_empty() || !media_records.steps.is_empty() {
             crate::shared::experts::rtx::push::load_alone_with_records(&args.snapshot, &devices, media_records, || Ok(()))?;
         }
