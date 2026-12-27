@@ -79,12 +79,11 @@ So this model needs little KV per token, but every request and every snapshot ha
 
 ## Start it
 
-There is no example config yet, because no package is published. The model runs from a build slot. These two settings are
-needed, because the launcher's defaults ask for the drafter and for decode graphs, which the server refuses until it has them:
+There is no example config yet, because no package is published. The model runs from a build slot. This setting is
+needed, because the launcher's default asks for the drafter, which the server refuses until it has one:
 
 ```bash
 SPECULATOR=off
-DECODE_GRAPHS=off
 ```
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
@@ -94,7 +93,7 @@ DECODE_GRAPHS=off
 | Setting | Here |
 | --- | --- |
 | `SPECULATOR` | `off`. The server has no drafter yet |
-| `DECODE_GRAPHS` | `off` |
+| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: planned and tested on the CPU only, not yet run on a card |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are refused |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
@@ -153,7 +152,7 @@ graphs, no prefix cache.** These are first numbers of one run with few and short
 | The same question twice | the same text |
 | Four at once against alone | 2 of 4 the same text. With INT8 prefill they don't have to be |
 
-The speed says little about the finished model: drafter and decode graphs are missing.
+The speed says little about the finished model: the drafter is missing, and decode graphs were off.
 
 ### What is tested
 
@@ -170,4 +169,5 @@ As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | not yet |
 | Text answers | the chat format | yes, see above |
 | Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | No image or video requests tested on cards yet |
-| Drafter, decode graphs | not built into the server | |
+| Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |
+| Drafter | not built into the server | |

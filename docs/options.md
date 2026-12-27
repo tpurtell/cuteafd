@@ -1133,8 +1133,8 @@ instead; a push that cannot run is refused and is not replaced by the mount. The
 Spark that cannot be reached or reports another build ends the start before anything is served.
 
 `cuteafd ling33-golden` takes the engine options of `serve-ling33`, mounts the same launch and compares it with itself:
-one request and several at once, prefill units in flight and one after the other, packed prompts, decode steps of 1, 8
-and `DECODE_ROWS` rows, proposed rows and reused slots. `--report` and `--baseline` compare a pushed launch with a mounted one.
+one request and several at once, prefill units in flight and one after the other, packed prompts, decode steps of every
+row bucket up to `DECODE_ROWS`, each also without graphs when the launch has them, proposed rows and reused slots. `--report` and `--baseline` compare a pushed launch with a mounted one.
 
 ### ERNIE 5.5 Flash
 
