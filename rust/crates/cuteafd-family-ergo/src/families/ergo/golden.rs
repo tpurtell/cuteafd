@@ -1349,7 +1349,7 @@ mod tests {
                 anyhow::bail!("published reference required")
             };
         assert_eq!(dataset["qualification"], "reference");
-        assert_eq!(dataset["root_checkpoint"]["id"], reference.checkpoint);
+        assert_eq!(dataset["root_checkpoint"]["id"], fidelity_dataset::ERGO_ROOT);
         assert_eq!(dataset["text_checkpoint"], reference.checkpoint);
         fn rows(w: &Window) -> impl Iterator<Item = (&str, usize)> {
             w.positions.iter().map(|p| (w.id.as_str(), p.pos))
