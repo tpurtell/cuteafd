@@ -2887,7 +2887,7 @@ mod tests {
                     &args, &cfg, &view, true, sparks, &backend,
                 )
                 .unwrap();
-                assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: 6 });
+                assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(6) });
                 check(
                     &resolved,
                     &Layout {

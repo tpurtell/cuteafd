@@ -4842,7 +4842,7 @@ pub(super) mod tests {
         }
         let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let checkpoint = Checkpoint::open_view(&cp_view)?;
-        let mode = CoreNumericsMode::Fitq2Native { bits: 6 };
+        let mode = CoreNumericsMode::Fitq2Native { uniform_width: Some(6) };
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
             tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],

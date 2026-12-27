@@ -232,8 +232,8 @@ pub fn resolve_for_checkpoint(
 }
 
 /// Resolve NemoChonk launch options against a selected [`CheckpointView`], supporting
-/// plain MXFP4, Multi-Core (`cuteafd-mc.json`), and native FITQ 2.0 checkpoints (single
-/// `fq6`/`plain8` core, `CORE_VIEW != original` refused, three-state `a8_block_size` and
+/// plain MXFP4, Multi-Core (`cuteafd-mc.json`), and native FITQ 2.0 checkpoints (per-matrix
+/// core codes, `CORE_VIEW != original` refused, three-state `a8_block_size` and
 /// `#31367` Spark A16 auto / forced-A8 refusal).
 pub fn resolve_for_checkpoint_view(
     args: &Args,
@@ -1116,7 +1116,7 @@ pub(super) mod tests {
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(dir.path(), &params, &opts, &sha);
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
 
-            // Default (auto) and explicit exact resolve to Fitq2Native { bits } + Policy::Exact (A16).
+            // Default (auto) and explicit exact resolve to Fitq2Native + Policy::Exact (A16).
             for prefill_flag in ["auto", "exact"] {
                 let r = resolve_for_checkpoint_view(
                     &parse(&["--host-cache-bytes", "0", "--exl3-prefill", prefill_flag]),
@@ -1128,7 +1128,7 @@ pub(super) mod tests {
                 )
                 .unwrap_or_else(|e| panic!("core={core_code} a8={a8_opt:?} {prefill_flag}: {e}"));
                 assert_eq!(r.core_view, CoreView::Original);
-                assert_eq!(r.core_mode, CoreNumericsMode::Fitq2Native { bits: want_bits });
+                assert_eq!(r.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits as usize) });
                 assert_eq!(r.routed_prefill, fitq_prefill::Policy::Exact);
             }
 

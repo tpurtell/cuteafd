@@ -16,8 +16,7 @@
 //! - `CoreNumericsMode::Exl3Compact { bits }` (`CORE_VIEW=k8-compact|k6-compact` on MC):
 //!   loads packed dense trellis shards (`trellis` + `suh` + `svh`, plus `fitq_srow` inside
 //!   the FITQ payload plane) straight into `DeviceWeightArena` via `shared::dense_trellis`.
-//! - `CoreNumericsMode::Fitq2Native { bits }` (native FITQ 2.0 single quantized core, `fq6`
-//!   default or `plain8`): streams packed dense (`fq6`/`plain8`), exact, TP2 split exact, and
+//! - `CoreNumericsMode::Fitq2Native` streams per-projection FITQ dense, exact, TP2 split exact, and
 //!   widened BF16 -> FP32 GDP tensors straight into preplanned `DeviceWeightArena` views via
 //!   shared `#1061` streaming staging (`shared::fitq2_staging`) with bounded transient buffers
 //!   and zero extra resident copies (`other_bytes == 0`).
@@ -331,10 +330,10 @@ impl Fitq2CoreStagingStats {
     }
 }
 
-/// Stream a NemoChonk native FITQ 2.0 core arena (dense `fq6`/`plain8`, verbatim `Kind::Exact`,
+/// Stream a NemoChonk native FITQ 2.0 core arena (dense FITQ, verbatim `Kind::Exact`,
 /// TP2-split GDP exact, and BF16 -> FP32 widened GDP `conv_w` / `decay.*`) into `sink`
 /// exclusively through shared `#1061` streaming primitives with bounded transient buffers
-/// (zero whole-projection host `Vec` copies, zero duplicate `fq6`/`plain8` code, zero `s_row`
+/// (zero whole-projection host `Vec` copies, zero duplicate tile conversion code, zero `s_row`
 /// scanning).
 pub fn stage_fitq2_core_into_sink(
     snapshot: &Path,
@@ -448,7 +447,7 @@ pub fn stage_fitq2_core_into_sink(
 }
 
 /// Stage a dense-only NemoChonk FITQ 2.0 [`DeviceWeightArena`] directly through `#1061`
-/// [`stage_dense_projections_to_device_arena`] (single-owner `fq6`/`plain8` streaming).
+/// [`stage_dense_projections_to_device_arena`] (single-owner dense FITQ streaming).
 pub fn stage_fitq2_dense_only_to_device_arena<'a>(
     device: Device<'a>,
     snapshot: &Path,
@@ -1319,6 +1318,10 @@ impl<'a> RankWeights<'a> {
         self.trellis
             .get(idx)
             .with_context(|| format!("NemoChonk rank {} lacks trellis weight #{idx}", self.rank))
+    }
+
+    pub(super) fn trellis_marker(&self, stem: &str) -> Option<usize> {
+        self.trellis_index.get(stem).map(|&idx| self.trellis[idx].bits)
     }
 
     pub fn head_trellis_index(&self) -> Option<usize> {
@@ -2353,7 +2356,7 @@ mod tests {
                 &std::fs::read_to_string(dir.path().join("fitq_manifest.json"))?,
             )?;
             let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
-            let mode = CoreNumericsMode::Fitq2Native { bits: want_bits };
+            let mode = CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits as usize) };
 
             // Non-circular arena verification across TP1 & TP2 trunk + MTP.
             for ranks in [1usize, 2] {
@@ -2428,7 +2431,7 @@ mod tests {
         let nano_input =
             PlanInput::open_view_with_families(&nano_view, cuteafd_loader_nemochonk::FAMILIES)?;
         let nano_inv = header_inventory(&nano_cfg, &nano_input, true, 1, 0)?;
-        let nano_mode = CoreNumericsMode::Fitq2Native { bits: 6 };
+        let nano_mode = CoreNumericsMode::Fitq2Native { uniform_width: Some(6) };
         let ind_trunk = independent_manifest_core_regions(
             &nano_cfg,
             &nano_raw,
@@ -2531,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn fitq2_native_streaming_core_fq6_plain8_host_and_device_arena_parity_and_double_staging_guard()
+    fn fitq2_native_streaming_core_host_and_device_arena_parity_and_double_staging_guard()
     -> Result<()> {
         use crate::shared::{fitq2_staging::HostArenaSink, memory::TEST_ARENA};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
@@ -2558,13 +2561,14 @@ mod tests {
             id: 0,
         };
 
-        for (core_code, want_bits) in [("fq6", 6u8), ("plain8", 8u8)] {
+        for (core_code, uniform_width) in [("fq6", Some(6)), ("plain8", Some(8)), ("fq4p5", None)] {
             let dir = tempfile::tempdir_in(fixture.directory())?;
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(
                 dir.path(),
                 &tiny_params_json(),
                 &Fitq2FixtureOpts {
                     core_code,
+                    core_code_override: uniform_width.is_none().then(|| ("output".into(), "fq1p5")),
                     include_mtp: true,
                     populate_payloads: true,
                     ..Default::default()
@@ -2574,7 +2578,7 @@ mod tests {
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let checkpoint = Checkpoint::open_view(&view)?;
             let manifest = view.fitq2().expect("FITQ 2.0 manifest");
-            let mode = CoreNumericsMode::Fitq2Native { bits: want_bits };
+            let mode = CoreNumericsMode::Fitq2Native { uniform_width };
 
             // Wrong CoreNumericsMode MUST fail closed on a native FITQ 2.0 checkpoint!
             assert!(
@@ -2701,7 +2705,18 @@ mod tests {
                     let n_tiles_global = sample_dense.global_shape[0] / 16;
                     let kt0 = sample_dense.input_range.start / 16;
                     let nt0 = sample_dense.output_bands[0].start / 16;
-                    if core_code == "fq6" {
+                    if uniform_width.is_none() {
+                        // Both planar codes retain the raw input-major words at each TP offset.
+                        for plan in &dense_plans {
+                            let tile = if plan.stem == "output" { 48 } else { 144 };
+                            let src = (plan.input_range.start / 16 * (plan.global_shape[0] / 16)
+                                + plan.output_bands[0].start / 16) * tile;
+                            let mut raw = vec![0u8; tile];
+                            raw_reader.read_exact_at(&plan.weights_part, src as u64, &mut raw)?;
+                            let staged = host_sink.view_bytes(&format!("{}.trellis", plan.stem))?;
+                            assert_eq!(&staged[..tile], raw.as_slice(), "{}", plan.stem);
+                        }
+                    } else if core_code == "fq6" {
                         let mut raw_tile = [0u8; FITQ2_FQ6_TILE_BYTES];
                         let src_off = ((kt0 * n_tiles_global + nt0) * FITQ2_FQ6_TILE_BYTES) as u64;
                         raw_reader.read_exact_at(

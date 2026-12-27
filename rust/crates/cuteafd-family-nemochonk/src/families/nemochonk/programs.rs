@@ -37,7 +37,7 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache,
     config::{BlockMixer, CoreNumericsMode, NemoChonkConfig},
@@ -339,7 +339,7 @@ pub(crate) fn fp8_phase_capacity(mode: NemoChonkMqaMode, resolved: &Resolved) ->
 }
 
 /// Pre-weight manifest inspection for compact MC core modes (`k8-compact`, `k6-compact`,
-/// `fp8-compact`) and native FITQ 2.0 single quantized cores (`fq6`, `plain8`): returns the
+/// `fp8-compact`) and native FITQ 2.0 per-projection codes: returns the
 /// exact additional program names to preload into `PreWeight` AND, for trellis cores, the
 /// exact packed scratch sizes (`body`, `head`, `mtp`) matching the installed `PROGRAMS.json`
 /// policies byte-for-byte.
@@ -470,7 +470,6 @@ pub fn compact_core_plan_for_rank(
             let mut body: Option<ProjectionScratchLayout> = None;
             let mut head: Option<ProjectionScratchLayout> = None;
             let mut mtp: Option<ProjectionScratchLayout> = None;
-            let mut core_code: Option<(usize, &'static str)> = None;
             for (stem, proj) in &compact {
                 let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
                     continue;
@@ -507,9 +506,6 @@ pub fn compact_core_plan_for_rank(
                 };
                 let width = proj.width();
                 let book = proj.codebook.native_name(proj.bits);
-                if core_code.is_none() && !is_head {
-                    core_code = Some((width, book));
-                }
                 let dtype = if is_head {
                     TrellisDType::F32
                 } else {
@@ -674,8 +670,11 @@ pub fn compact_core_plan_for_rank(
                 }
             }
             if dense_a8_decode {
-                if let (Some(body_layout), Some((bits, book))) = (body.as_mut(), core_code) {
-                    if let Some(stack_key) = fitq2::gdp_stack_key(cfg, ranks, bits, book) {
+                if let Some(body_layout) = body.as_mut() {
+                    let required = fitq2::gdp_stacks(cfg, ranks, |stem| compact.get(stem).map(|p| p.bits))?;
+                    for (marker, stack_key) in required {
+                        let bits = core_width(marker);
+                        let book = stack_key.codebook();
                         let stack_rows = decode_rows
                             .min(body_layout.rows)
                             .min(FITQ_A8_DECODE_MAX_ROWS);
@@ -798,7 +797,7 @@ pub struct TrellisPrograms<'a> {
     body_scratch: Option<ProjectionScratch<'a>>,
     head: Option<(Projection<'a>, ProjectionScratch<'a>)>,
     a8_decode: bool,
-    gdp_stack: Option<A8Stack<'a>>,
+    gdp_stacks: BTreeMap<usize, A8Stack<'a>>,
     /// Resident weight `suh.buffer.ptr as usize` -> equivalence class sharing `(input_program, suh bytes)`
     /// for safe [`InputStep::Reuse`] across sibling matrices (e.g. DSA `wq -> wk -> wv`).
     ingress: BTreeMap<usize, usize>,
@@ -820,7 +819,6 @@ impl<'a> TrellisPrograms<'a> {
         let mut body = BTreeMap::new();
         let mut body_layout: Option<ProjectionLayout> = None;
         let mut head = None;
-        let mut core_code: Option<(usize, &'static str)> = None;
         for (idx, w) in weights.trellis_weights().iter().enumerate() {
             let k = trellis_key(w);
             if Some(idx) == head_idx {
@@ -842,9 +840,6 @@ impl<'a> TrellisPrograms<'a> {
                 )?;
                 head = Some((proj, scratch));
             } else {
-                if core_code.is_none() {
-                    core_code = Some((k.4, k.3));
-                }
                 if !body.contains_key(&k) {
                     let mut proj = Projection::load_geometry_bits(
                         programs,
@@ -881,10 +876,11 @@ impl<'a> TrellisPrograms<'a> {
                 }
             }
         }
-        let mut gdp_stack = None;
+        let mut gdp_stacks = BTreeMap::new();
         if a8_decode {
-            if let (Some(acc), Some((bits, book))) = (body_layout.as_mut(), core_code) {
-                if let Some(stack_key) = fitq2::gdp_stack_key(cfg, weights.ranks, bits, book) {
+            if let Some(acc) = body_layout.as_mut() {
+                let required = fitq2::gdp_stacks(cfg, weights.ranks, |stem| weights.trellis_marker(stem))?;
+                for (marker, stack_key) in required {
                     let stack_rows = head_rows.min(acc.rows).min(FITQ_A8_DECODE_MAX_ROWS);
                     let stack = A8Stack::load(programs, stack_key, stack_rows)?;
                     let mut layout = ProjectionScratchLayout {
@@ -897,7 +893,7 @@ impl<'a> TrellisPrograms<'a> {
                         stack.scratch_bytes(),
                     )?;
                     acc.extents = layout.extents;
-                    gdp_stack = Some(stack);
+                    gdp_stacks.insert(marker, stack);
                 }
             }
         }
@@ -918,7 +914,7 @@ impl<'a> TrellisPrograms<'a> {
                 })
                 .collect::<Result<_>>()?;
             let classes = device.run(|| input_classes(device.library, entries))?;
-            if gdp_stack.is_some() {
+            if !gdp_stacks.is_empty() {
                 for block in &cfg.blocks {
                     if !matches!(block.mixer, BlockMixer::Gdp) {
                         continue;
@@ -948,7 +944,10 @@ impl<'a> TrellisPrograms<'a> {
                                     block.mixer_sublayer
                                 )
                             })?;
-                        group.push(cls);
+                        group.push((w.bits, cls));
+                    }
+                    if group.iter().any(|&(bits, _)| bits != group[0].0) {
+                        continue;
                     }
                     ensure!(
                         group.iter().all(|&c| c == group[0]),
@@ -975,7 +974,7 @@ impl<'a> TrellisPrograms<'a> {
             body_scratch,
             head,
             a8_decode,
-            gdp_stack,
+            gdp_stacks,
             ingress,
         })
     }
@@ -1052,7 +1051,7 @@ impl<'a> TrellisPrograms<'a> {
             body_scratch,
             head: None,
             a8_decode,
-            gdp_stack: None,
+            gdp_stacks: BTreeMap::new(),
             ingress,
         })
     }
@@ -1062,7 +1061,7 @@ impl<'a> TrellisPrograms<'a> {
     }
 
     pub fn has_gdp_stack(&self) -> bool {
-        self.gdp_stack.is_some()
+        !self.gdp_stacks.is_empty()
     }
 
     pub fn body_scratch_bytes(&self) -> usize {
@@ -1075,7 +1074,7 @@ impl<'a> TrellisPrograms<'a> {
     /// Borrowed `ws.plane("scratch")` bytes needed for stacked 4-matrix GDP output (`rows * sum(widths) * 2`)
     /// when a GDP stack is bound; checked at startup by [`PhasePrograms::scratch_needs`].
     pub fn gdp_stack_output_bytes(&self, rows: usize) -> Option<usize> {
-        let stack = self.gdp_stack.as_ref()?;
+        let stack = self.gdp_stacks.values().next()?;
         rows.checked_mul(stack.key().output())
             .and_then(|v| v.checked_mul(2))
     }
@@ -1126,7 +1125,11 @@ impl<'a> TrellisPrograms<'a> {
         if !self.a8_decode {
             return Ok(false);
         }
-        let Some(stack) = self.gdp_stack.as_ref() else {
+        let marker = matrices[0].bits;
+        if matrices.iter().any(|w| w.bits != marker) {
+            return Ok(false);
+        }
+        let Some(stack) = self.gdp_stacks.get(&marker) else {
             return Ok(false);
         };
         let key = stack.key();
@@ -1790,6 +1793,7 @@ pub(super) mod tests {
     use super::*;
     use crate::families::nemochonk::options::{self, tests::nano_config};
     use clap::Parser;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5;
 
     #[derive(clap::Parser)]
     struct Cli {
@@ -2251,7 +2255,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn fitq2_native_compact_core_plan_tp1_tp2_fq6_plain8_and_missing_program_refusal() -> Result<()> {
+    fn fitq2_native_compact_core_plan_tp1_tp2_and_missing_program_refusal() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
         use cuteafd_loader_nemochonk::{
@@ -2277,6 +2281,7 @@ pub(super) mod tests {
             ("Flash fq6 TP1", flash_params_json(), "fq6", 6usize, 1usize),
             ("Flash fq6 TP2", flash_params_json(), "fq6", 6usize, 2usize),
             ("Nano plain8 TP2", nano_params_json(), "plain8", 8usize, 2usize),
+            ("Nano fq4p5 TP2", nano_params_json(), "fq4p5", FITQ_Q3K4P5, 2usize),
         ] {
             let dir = tempfile::tempdir()?;
             let opts = Fitq2FixtureOpts {
@@ -2302,7 +2307,7 @@ pub(super) mod tests {
                         &cfg,
                         p,
                         ranks,
-                        CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                        CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits) },
                     )
                     .unwrap()
                     {
@@ -2319,7 +2324,7 @@ pub(super) mod tests {
                 shapes.insert((k, n, side, is_head));
             }
 
-            let book = if want_bits == 8 { "fitq_plain8" } else { "fitq_q4k6" };
+            let book = if want_bits == 6 { "fitq_q4k6" } else { Exl3Codebook::FitqF32.native_name(want_bits) };
             let mut row_policies = Vec::new();
             let mut entries = Vec::new();
             let mut seen_entries = BTreeSet::new();
@@ -2389,7 +2394,7 @@ pub(super) mod tests {
                 2,
                 &fitq2_backend,
             )?;
-            assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: want_bits as u8 });
+            assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits) });
             assert_eq!(ffi_core_view(resolved.core_mode), NemoChonkCoreView::Original);
 
             let head_gpu = weights::head_rank(ranks);
@@ -2588,7 +2593,7 @@ pub(super) mod tests {
                     &cfg,
                     p,
                     ranks,
-                    CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                    CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits) },
                 )
                 .unwrap()
                 {
@@ -2690,7 +2695,7 @@ pub(super) mod tests {
         .args;
         let resolved =
             options::resolve_for_checkpoint_view(&args, &cfg, &view, true, 2, &fitq2_backend)?;
-        assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { bits: 8 });
+        assert_eq!(resolved.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(8) });
 
         let head_gpu = weights::head_rank(ranks);
 
@@ -2802,7 +2807,7 @@ pub(super) mod tests {
                     cfg,
                     p,
                     ranks,
-                    CoreNumericsMode::Fitq2Native { bits: want_bits as u8 },
+                    CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits) },
                 )
                 .unwrap()
                 {
@@ -2849,7 +2854,7 @@ pub(super) mod tests {
             }
         }
 
-        let book = if want_bits == 8 { "fitq_plain8" } else { "fitq_q4k6" };
+        let book = if want_bits == 6 { "fitq_q4k6" } else { Exl3Codebook::FitqF32.native_name(want_bits) };
         let mut row_policies = Vec::new();
         let mut entries = Vec::new();
         let mut seen = BTreeSet::new();
@@ -3483,6 +3488,7 @@ pub(super) mod tests {
             ("Flash fq6 TP1", flash_params_json(), "fq6", 6usize, 1usize),
             ("Flash fq6 TP2", flash_params_json(), "fq6", 6usize, 2usize),
             ("Nano plain8 TP2", nano_params_json(), "plain8", 8usize, 2usize),
+            ("Nano fq4p5 TP2", nano_params_json(), "fq4p5", FITQ_Q3K4P5, 2usize),
         ] {
             let dir = tempfile::tempdir()?;
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(
@@ -3722,7 +3728,7 @@ pub(super) mod tests {
         );
         let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let checkpoint = Checkpoint::open_view(&cp_view)?;
-        let mode = CoreNumericsMode::Fitq2Native { bits: 6 };
+        let mode = CoreNumericsMode::Fitq2Native { uniform_width: Some(6) };
 
         for ranks in [1usize, 2] {
             let rw = RankWeights::load(device, &checkpoint, &cfg, mode, 0, ranks)?;

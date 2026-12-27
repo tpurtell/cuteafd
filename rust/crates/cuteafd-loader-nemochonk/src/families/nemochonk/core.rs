@@ -298,7 +298,7 @@ pub fn expected(cfg: &NemoChonkConfig, mtp: Option<MtpLinear>) -> BTreeMap<Strin
 }
 
 /// Read and validate the trellis core of a compact NemoChonk MC view (`k8-compact`, `k6-compact`)
-/// or a native FITQ 2.0 NemoChonk checkpoint (single `fq6` or `plain8` core, `rot_in=rot_out=128`).
+/// or a native FITQ 2.0 NemoChonk checkpoint (per-matrix codes, `rot_in=rot_out=128`).
 pub fn compact_projections(
     cfg: &NemoChonkConfig,
     checkpoint: &Checkpoint,
