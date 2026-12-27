@@ -1132,6 +1132,121 @@ fn scales_first_shard_uploads_land_without_transform_staging() -> Result<()> {
     Ok(())
 }
 
+/// SparkNest's side of one coordinator-only group: plans, streams and commits it. `before_commit` runs once every
+/// rank has its bytes.
+fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_socket: String, hub_root: std::path::PathBuf, gpus: u32,
+    before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
+    let listener = std::sync::Arc::new(listener);
+    let accept = { let listener = listener.clone(); let hub_socket = hub_socket.clone();
+        move || crate::shared::memory::push_testing::accept_within(&listener, &hub_socket, Duration::from_secs(120)) };
+    let coordinator = accept()?;
+    coordinator.set_timeout(Some(Duration::from_secs(60)))?;
+    let (request, _) = coordinator.next_request()?.context("no Create")?;
+    let Request::Create { ranks, files, .. } = request else { anyhow::bail!("expected Create") };
+    anyhow::ensure!(ranks.iter().map(|r| r.rank).eq(0..gpus), "the coordinator's ranks alone");
+    coordinator.send_event(&Event::Created { group: 7, token: 11 })?;
+    // Ranks join (on their own connections) while the plan uploads; the
+    // driver starts once both have joined.
+    let joins = std::thread::spawn(move || -> Result<Vec<_>> {
+        let mut joined = Vec::new();
+        for _ in 0..gpus {
+            let conn = accept()?;
+            conn.set_timeout(Some(Duration::from_secs(60)))?;
+            let (request, fd) = conn.next_request()?.context("rank did not join")?;
+            let Request::Join { rank, slots, slot_bytes, .. } = request else { anyhow::bail!("expected Join") };
+            conn.send_event(&Event::Joined)?;
+            joined.push((rank, conn, File::from(fd.context("ring fd")?), slots, slot_bytes));
+        }
+        Ok(joined)
+    });
+    let (mut patterns, mut entries) = (Vec::new(), Vec::new());
+    loop {
+        match coordinator.next_request()?.context("plan upload ended")?.0 {
+            Request::Patterns(p) => patterns.extend(p),
+            Request::Entries(e) => entries.extend(e),
+            Request::Start => break,
+            other => anyhow::bail!("unexpected {other:?}"),
+        }
+    }
+    coordinator.send_event(&Event::Planned(Default::default()))?;
+    let plan = cuteafd_loader_placement::push_load::plan::Plan { files, patterns, entries };
+    let joined = joins.join().map_err(|_| anyhow::anyhow!("join acceptor panicked"))??;
+    for (rank, conn, ring, slots, slot_bytes) in &joined {
+        let mut runs = Vec::new();
+        for entry in plan.entries.iter().filter(|e| e.rank == *rank) {
+            let pattern = &plan.patterns[entry.pattern as usize];
+            for (src, dst) in pattern.runs() { runs.push((entry.file, entry.src_base + src, entry.dst_base + dst, pattern.run)); }
+        }
+        runs.sort_unstable();
+        let mut index = 0usize;
+        let mut packer = slot::Packer::new(vec![0; *slot_bytes as usize]);
+        let mut send = |bytes: Vec<u8>| -> Result<()> {
+            let at = index % *slots as usize;
+            ring.write_all_at(&bytes, at as u64 * u64::from(*slot_bytes))?;
+            conn.send_event(&Event::Filled { slot: at as u32, len: bytes.len() as u32 })?;
+            let (release, _) = conn.next_request()?.context("missing release")?;
+            anyhow::ensure!(matches!(release, Request::Release { slot } if slot == at as u32), "release order");
+            index += 1;
+            Ok(())
+        };
+        for (file, src, dst, length) in runs {
+            let mut run = vec![0u8; length as usize];
+            File::open(hub_root.join(&plan.files[file as usize]))?.read_exact_at(&mut run, src)?;
+            let (mut bytes, mut destination) = (&run[..], dst);
+            while !bytes.is_empty() {
+                let n = packer.push(destination, bytes);
+                if n == 0 {
+                    send(std::mem::replace(&mut packer, slot::Packer::new(vec![0; *slot_bytes as usize])).finish().0)?;
+                    continue;
+                }
+                destination += n as u64;
+                bytes = &bytes[n..];
+            }
+        }
+        if !packer.is_empty() { send(packer.finish().0)?; }
+        conn.send_event(&Event::Done)?;
+    }
+    before_commit()?;
+    coordinator.send_event(&Event::Done)?;
+    // The driver keeps the group open until every rank initialized, then closes it.
+    anyhow::ensure!(coordinator.next_request()?.is_none(), "the driver closes its group after the commit");
+    Ok(())
+}
+
+/// Push a layout without Sparks through [`load_fitq2_alone`] and compare every arena with mounted staging. `bind` gets
+/// each rank's dense arena.
+#[cfg(feature = "test-support")]
+pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, budgets: [usize; N],
+    sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>,
+    routed: &[Vec<cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging>; N],
+    mut mounted: impl FnMut(usize) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
+    mut bind: impl FnMut(usize, &crate::shared::memory::weight_arena::DeviceWeightArena<'_>) -> Result<()>) -> Result<()> {
+    use crate::shared::memory::push_fitq2_dense::{compare_dense, compare_routed};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let devices = std::array::from_fn(|rank| Device { library: &library, id: rank as i32 });
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(view.snapshot())?;
+    static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let socket = format!("@cuteafd-alone-{}-{}", std::process::id(), NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let listener = crate::shared::memory::push_testing::bind(&socket)?;
+    let hub_socket = socket.clone();
+    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, root, N as u32, || Ok(())));
+    let delivered = load_fitq2_alone_at(view, devices, layouts, contract, budgets, sets, Some(socket))?;
+    hub.join().map_err(|_| anyhow::anyhow!("fake hub panicked"))??;
+    anyhow::ensure!(delivered.len() == N, "{} of {N} ranks", delivered.len());
+    for (rank, owners) in delivered.into_iter().enumerate() {
+        compare_dense(&owners.core, &mounted(rank)?).with_context(|| format!("rank {rank}/{N}"))?;
+        bind(rank, &owners.core)?;
+        let mut sets = owners.routed.into_iter();
+        let ready = sets.next().context("no routed arena")?;
+        anyhow::ensure!(sets.next().is_none(), "more than one routed arena");
+        compare_routed(devices[rank], view, &routed[rank], ready).with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    Ok(())
+}
+
 /// Without Spark peers the coordinator GPUs form the push group alone: the
 /// owner's driver offers both ranks, creates the group on the SparkNest
 /// endpoint and uploads their dense entries; each rank joins, receives its
@@ -1247,84 +1362,11 @@ fn coordinator_ranks_alone_push_dense_records_exactly() -> Result<()> {
     let push = CoordinatorPush::prepare_alone_at(root.path(), None, 2, None, Some(socket.clone()))?;
     let hub_root = root.path().to_path_buf();
     let hub_socket = socket.clone();
-    let hub = std::thread::spawn(move || -> Result<()> {
-        let listener = std::sync::Arc::new(listener);
-        let accept = { let listener = listener.clone(); let hub_socket = hub_socket.clone();
-            move || crate::shared::memory::push_testing::accept_within(&listener, &hub_socket, Duration::from_secs(120)) };
-        let coordinator = accept()?;
-        coordinator.set_timeout(Some(Duration::from_secs(60)))?;
-        let (request, _) = coordinator.next_request()?.context("no Create")?;
-        let Request::Create { ranks, files, .. } = request else { anyhow::bail!("expected Create") };
-        anyhow::ensure!(ranks.iter().map(|r| r.rank).eq([0, 1]), "coordinator ranks 0 and 1 alone");
-        coordinator.send_event(&Event::Created { group: 7, token: 11 })?;
-        // Ranks join (on their own connections) while the plan uploads; the
-        // driver starts once both have joined.
-        let joins = std::thread::spawn(move || -> Result<Vec<_>> {
-            let mut joined = Vec::new();
-            for _ in 0..2 {
-                let conn = accept()?;
-                conn.set_timeout(Some(Duration::from_secs(60)))?;
-                let (request, fd) = conn.next_request()?.context("rank did not join")?;
-                let Request::Join { rank, slots, slot_bytes, .. } = request else { anyhow::bail!("expected Join") };
-                conn.send_event(&Event::Joined)?;
-                joined.push((rank, conn, File::from(fd.context("ring fd")?), slots, slot_bytes));
-            }
-            Ok(joined)
-        });
-        let (mut patterns, mut entries) = (Vec::new(), Vec::new());
-        loop {
-            match coordinator.next_request()?.context("plan upload ended")?.0 {
-                Request::Patterns(p) => patterns.extend(p),
-                Request::Entries(e) => entries.extend(e),
-                Request::Start => break,
-                other => anyhow::bail!("unexpected {other:?}"),
-            }
-        }
-        coordinator.send_event(&Event::Planned(Default::default()))?;
-        let plan = cuteafd_loader_placement::push_load::plan::Plan { files, patterns, entries };
-        let joined = joins.join().map_err(|_| anyhow::anyhow!("join acceptor panicked"))??;
-        for (rank, conn, ring, slots, slot_bytes) in &joined {
-            let mut runs = Vec::new();
-            for entry in plan.entries.iter().filter(|e| e.rank == *rank) {
-                let pattern = &plan.patterns[entry.pattern as usize];
-                for (src, dst) in pattern.runs() { runs.push((entry.file, entry.src_base + src, entry.dst_base + dst, pattern.run)); }
-            }
-            runs.sort_unstable();
-            let mut index = 0usize;
-            let mut packer = slot::Packer::new(vec![0; *slot_bytes as usize]);
-            let mut send = |bytes: Vec<u8>| -> Result<()> {
-                let at = index % *slots as usize;
-                ring.write_all_at(&bytes, at as u64 * u64::from(*slot_bytes))?;
-                conn.send_event(&Event::Filled { slot: at as u32, len: bytes.len() as u32 })?;
-                let (release, _) = conn.next_request()?.context("missing release")?;
-                anyhow::ensure!(matches!(release, Request::Release { slot } if slot == at as u32), "release order");
-                index += 1;
-                Ok(())
-            };
-            for (file, src, dst, length) in runs {
-                let mut run = vec![0u8; length as usize];
-                File::open(hub_root.join(&plan.files[file as usize]))?.read_exact_at(&mut run, src)?;
-                let (mut bytes, mut destination) = (&run[..], dst);
-                while !bytes.is_empty() {
-                    let n = packer.push(destination, bytes);
-                    if n == 0 {
-                        send(std::mem::replace(&mut packer, slot::Packer::new(vec![0; *slot_bytes as usize])).finish().0)?;
-                        continue;
-                    }
-                    destination += n as u64;
-                    bytes = &bytes[n..];
-                }
-            }
-            if !packer.is_empty() { send(packer.finish().0)?; }
-            conn.send_event(&Event::Done)?;
-        }
-        // Withhold group Done until both rank finishes and the replica-byte check.
+    // Withhold group Done until both rank finishes and the replica-byte check.
+    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, hub_root, 2, || {
         commit_allowed.recv_timeout(Duration::from_secs(60))?;
-        coordinator.send_event(&Event::Done)?;
-        // The driver keeps the group open until every rank initialized, then closes it.
-        anyhow::ensure!(coordinator.next_request()?.is_none(), "the driver closes its group after the commit");
         Ok(())
-    });
+    }));
     let (pushed, observed) = push.receive_with(devices.to_vec(), None, 0, Some(Ok(dense)), || -> Result<()> {
         for _ in 0..2 { completed.recv_timeout(Duration::from_secs(60))?; }
         let checked = devices[0].run(|| -> Result<()> {

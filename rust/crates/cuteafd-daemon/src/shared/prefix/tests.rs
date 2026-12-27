@@ -81,6 +81,17 @@ struct Cli {
                     options.context_tokens = 32768;
                     placement = ExpertPlacement::from_spark_ranks(4);
                 }
+                "ling33" => {
+                    let programs = testing::write_ling33_planner_inputs(
+                        dir.path(),
+                        testing::ling33_dense_code_4bpw,
+                        testing::ling33_expert_code_4bpw,
+                    );
+                    options.workspace_manifest = Some(programs);
+                    options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES];
+                    options.context_tokens = 32768;
+                    placement = ExpertPlacement::from_spark_ranks(2);
+                }
                 "muse_spark" => {
                     // This fixture pins a 32K diagnostic pool; the shared
                     // contract correctly refuses a larger compiled context.
@@ -127,7 +138,7 @@ struct Cli {
                     assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
                     bytes as u64
                 };
-                let planned = if matches!(adapter.id(), "glm5_flash" | "glm54" | "muse_glimmer" | "qwen4_moe") {
+                let planned = if matches!(adapter.id(), "glm5_flash" | "glm54" | "ling33" | "muse_glimmer" | "qwen4_moe") {
                     use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
                     let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                     let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
@@ -152,8 +163,8 @@ struct Cli {
                             assert_eq!(host_items, runtime, "muse_glimmer host_ledger and phase_ledger must agree");
                         }
                     } else {
-                        // `QwenEncoders::extend` and `StillEncoder` (GLM-5.4) price the cache at `Lifetime::TARGET`
-                        // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
+                        // `QwenEncoders::extend`, `StillEncoder` (GLM-5.4), and `Ling33Vision` price the cache at
+                        // `Lifetime::TARGET` (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
                         assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
                             "media cache must not exist during Load");
                         for phase in [Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
@@ -172,7 +183,7 @@ struct Cli {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "glm54", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "glm54", "ling33", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }

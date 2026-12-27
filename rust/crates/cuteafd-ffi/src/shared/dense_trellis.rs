@@ -446,6 +446,11 @@ impl<'a> DenseTrellis<'a> {
         let rows = if self.split_every_row { rows } else { rows.min(TRELLIS_PARTIAL_ROWS) };
         rows * g.input.div_ceil(1024) * g.output * 4
     }
+    /// Rows up to which the exact core takes one arithmetic route whatever the rows of its launch: the `exact_row_cap`
+    /// its export attests. 0 if it attests none.
+    pub fn exact_row_cap(&self) -> usize {
+        self.core.spec().geometry.get("exact_row_cap").and_then(serde_json::Value::as_u64).and_then(|rows| usize::try_from(rows).ok()).unwrap_or(0)
+    }
     pub fn has_fused(&self) -> bool { self.fused.is_some() }
     pub fn has_fused_live(&self) -> bool { self.fused_live.is_some() }
     /// Whether the fused K8 `_live` twin is bound and covers `rows` for this projection's side.
@@ -3283,6 +3288,8 @@ impl<'a> DenseTrellisDispatch<'a> {
     }
     pub fn workspace(&self) -> DenseTrellisWorkspace { self.native.workspace() }
     pub fn policy(&self) -> &DenseTrellisPolicy { &self.policy }
+    /// [`DenseTrellis::exact_row_cap`] of the 16-bit chain.
+    pub fn exact_row_cap(&self) -> usize { self.native.exact_row_cap() }
     pub fn has_fused(&self) -> bool { self.native.has_fused() }
     pub fn has_fused_live(&self) -> bool { self.native.has_fused_live() }
     /// Whether the fused K8 `_live` twin is bound and covers `rows` for this projection's side.

@@ -1693,7 +1693,7 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
                 let (working, workers) = int8(gpu, 1)?;
                 assert!(working.rtx_layers == [41, 42, 43, 44] && workers.is_none(), "{world} Sparks: {working:?}");
             }
-            for (gpu, waves, why) in [(small, 1, ""), (inventory::PRO_TOTAL_BYTES, 2, "PREFILL_WAVES=1")] {
+            for (gpu, waves, why) in [(small, 1, "cannot fit: maximum feasible pool is"), (inventory::PRO_TOTAL_BYTES, 2, "PREFILL_WAVES=1")] {
                 let error = format!("{:#}", int8(gpu, waves).err().context("started")?);
                 for part in ["every expert layer has to go on the cards", named, last.to_str().unwrap(), why] {
                     assert!(error.contains(part), "{error:?} lacks {part:?}");

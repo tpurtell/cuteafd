@@ -376,9 +376,11 @@ impl<'a> Whole<'a> {
         // SAFETY: startup operands are initialized and exclusively owned on this serialized stream.
         unsafe {
             backend.prime(input, routes, stream)?;
-            for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                if capacity <= rows || capacity == 4096 {
-                    backend.enqueue(self.layers[0], capacity.min(rows), input, routes, stream, &mut || {})?;
+            for layer in backend.prime_layers() {
+                for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
+                    if capacity <= rows || capacity == 4096 {
+                        backend.enqueue(layer, capacity.min(rows), input, routes, stream, &mut || {})?;
+                    }
                 }
             }
             let count = rows.checked_mul(self.hidden).context("whole routed prime output extent")?;
@@ -842,16 +844,18 @@ impl<'a> Pair<'a> {
             // SAFETY: caller owns initialized startup buffers; no peer waits exist.
             unsafe {
                 backend.prime(input, routes, stream)?;
-                for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
-                    if capacity <= rows || capacity == 4096 {
-                        backend.enqueue(
-                            self.layers[0],
-                            capacity.min(rows),
-                            input,
-                            routes,
-                            stream,
-                            &mut || {},
-                        )?;
+                for layer in backend.prime_layers() {
+                    for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
+                        if capacity <= rows || capacity == 4096 {
+                            backend.enqueue(
+                                layer,
+                                capacity.min(rows),
+                                input,
+                                routes,
+                                stream,
+                                &mut || {},
+                            )?;
+                        }
                     }
                 }
                 self.combine_output(&**backend, shared, out, rows, stream)?;
@@ -1501,6 +1505,11 @@ impl<'a> OwnerPair<'a> {
             geometry == cuteafd_core::expert_geometry(),
             "owner geometry differs from installed expert geometry"
         );
+        // Its scratch is planned from one package ([`OwnerPolicy::Exl3`]).
+        ensure!(
+            weights.iter().all(|weight| !matches!(weight, OwnerWeights::Exl3(weights) if weights.expert_packages() != 1)),
+            "an owner pair runs one expert package for all its layers"
+        );
         ensure!(
             weights
                 .iter()
@@ -1856,6 +1865,65 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), self.output.buffer.ptr.cast(), out.len()) };
             Ok(())
         }
+    }
+
+    /// A host half that binds one set of programs for each of `sets` and notes the layers it runs.
+    struct TwoSets<'a> { half: HostHalf<'a>, sets: Vec<usize>, ran: std::rc::Rc<std::cell::RefCell<Vec<usize>>> }
+
+    impl super::RtxExpertLayer for TwoSets<'_> {
+        fn shard(&self) -> super::RtxShard { self.half.shard() }
+        fn partial(&self) -> super::PartialDtype { self.half.partial() }
+        fn uses_fp8_input(&self) -> bool { self.half.uses_fp8_input() }
+        fn layers(&self) -> &[usize] { self.half.layers() }
+        fn prime_layers(&self) -> Vec<usize> { self.sets.clone() }
+        fn device(&self) -> i32 { self.half.device() }
+        fn workspace_bytes(&self) -> usize { self.half.workspace_bytes() }
+        fn output(&self) -> *mut std::ffi::c_void { self.half.output() }
+        unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: super::ExpertInput, routes: super::Routes,
+            stream: *mut std::ffi::c_void, abort: &mut dyn FnMut()) -> anyhow::Result<()> {
+            self.ran.borrow_mut().push(layer);
+            // SAFETY: the caller's contract, forwarded.
+            unsafe { self.half.enqueue(layer, rows, input, routes, stream, abort) }
+        }
+    }
+
+    /// Startup runs every set of programs a half binds once per capacity, not only that of its first layer: a second
+    /// set would otherwise be launched for the first time while the other GPU waits.
+    #[test]
+    fn startup_runs_every_set_of_programs_of_a_half() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use std::{cell::RefCell, rc::Rc};
+        for sets in [vec![4], vec![4, 5]] {
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            for id in 0..2 { fixture.configure_memory(&library, id, 1 << 28)?; }
+            fixture.configure_device_flags(&library, 0)?;
+            fixture.peer_ordering_model(&library)?;
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let peers = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+            let plane = |rank: usize, bytes| Allocation::new(devices[rank], bytes, crate::shared::memory::TEST);
+            let ran = [0, 1].map(|_| Rc::new(RefCell::new(Vec::new())));
+            let half = |rank: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
+                Ok(Box::new(TwoSets { half: HostHalf { rank: rank as u8, output: plane(rank, ROWS * HIDDEN * 4)? }, sets: sets.clone(),
+                    ran: ran[rank].clone() })) };
+            let mut pair = devices[0].run(|| Pair::new(&library, peers, [half(0)?, half(1)?], HIDDEN, TOPK, ROWS, ROWS, 1, ExchangeDtype::F32))?;
+            pair.sum_on_host();
+            // Per rank: input, ids, weights, shared half, sum scratch, final sum; zeros will do.
+            let planes = [0, 1].map(|rank| [HIDDEN * 2, TOPK * 4, TOPK * 4, HIDDEN * 4, HIDDEN * 4, HIDDEN * 4].map(|row| plane(rank, ROWS * row).unwrap()));
+            for rank in 0..2 {
+                for plane in &planes[rank] { devices[rank].run(|| library.copy_h2d(plane.buffer, &vec![0; plane.buffer.bytes]))?; }
+                let at = |plane: usize| planes[rank][plane].buffer.ptr;
+                // SAFETY: initialized maximum-row planes on idle streams.
+                unsafe { pair.prime(rank, ExpertInput::Bf16(at(0)), Routes { ids: at(1), weights: at(2) }, ROWS,
+                    SharedHalf::F32 { half: planes[rank][3].buffer, sum: planes[rank][4].buffer }, at(5))?; }
+                let once = [1, 16, 80, 128, 256, 1024, 4096].into_iter().filter(|&capacity| capacity <= ROWS || capacity == 4096).count();
+                let expected: Vec<usize> = sets.iter().flat_map(|&layer| vec![layer; once]).collect();
+                assert_eq!(*ran[rank].borrow(), expected, "rank {rank} with sets {sets:?}");
+            }
+        }
+        Ok(())
     }
 
     /// A pair's real route checks, broadcast, payloads and sums over both links, with host memory for both

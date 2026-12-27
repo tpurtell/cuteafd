@@ -309,6 +309,46 @@ impl HostPrefixOwners {
     }
 }
 
+/// What two cards keep of their routes for the check that both chose the same: pinned memory for every unit in flight, layer
+/// and call, on each card. The first check makes all of it, and it stays.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteCheckOwners<'a> {
+    /// The first part of the owners' names.
+    pub family: &'a str,
+    /// Rows of the largest step or unit, and the experts that a row is routed to.
+    pub rows: usize,
+    pub topk: usize,
+    /// Units in flight.
+    pub waves: usize,
+}
+
+impl RouteCheckOwners<'_> {
+    /// An expert's id and its weight.
+    const ROUTE_BYTES: u64 = 8;
+
+    /// The routes that `gpu` keeps of one call of a layer's experts.
+    pub fn id(family: &str, gpu: usize, slot: usize, layer: usize, call: usize) -> String {
+        format!("{family}.routes.{gpu}.check.{slot}.{layer}.{call}")
+    }
+
+    /// `routed` are the expert layers in the order in which the cards take them, `calls` how often a step calls one, and
+    /// `onboard` the variable that says how many layers the cards hold.
+    pub fn components(self, routed: &[usize], calls: impl Fn(usize) -> usize, onboard: usize, maximum_pages: u64) -> Vec<Component> {
+        let bytes = (self.rows * self.topk) as u64 * Self::ROUTE_BYTES;
+        let mut out = Vec::new();
+        for (n, &layer) in routed.iter().enumerate() {
+            let activation = Activation { clauses: (n + 1..=routed.len()).map(|option| vec![Choice { variable: onboard, option }]).collect() };
+            for (slot, call, gpu) in (0..self.waves).flat_map(|slot| (0..calls(layer)).flat_map(move |call| (0..2).map(move |gpu| (slot, call, gpu)))) {
+                let owner = Allocation::buffer(Self::id(self.family, gpu, slot, layer, call), Location::PINNED, bytes, Lifetime::TARGET,
+                    Category::Staging, "routes kept for the check of the two cards");
+                out.push(Component { activation: activation.clone(),
+                    ..Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages) });
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ServingOwners {
     pub selector: SelectorOwners,

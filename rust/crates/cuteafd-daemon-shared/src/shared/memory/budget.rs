@@ -1,7 +1,16 @@
 //! Checked byte and reservation inputs shared by native startup admission.
 use anyhow::{Context, Result, ensure};
 use std::{fmt, str::FromStr, sync::OnceLock};
-use cuteafd_loader_placement::placement::ResidentWeights;
+use cuteafd_loader_placement::placement::{planner::ResolvedPlan, ResidentWeights};
+
+/// What each of the `count` devices `{kind}0`, `{kind}1`, ... of `plan` may hold.
+pub fn available(plan: &ResolvedPlan, kind: &str, count: usize) -> Result<Vec<usize>> {
+    (0..count).map(|n| {
+        let id = format!("{kind}{n}");
+        let budget = plan.budgets.iter().find(|budget| budget.id == id).with_context(|| format!("the plan has no budget {id}"))?;
+        Ok(usize::try_from(budget.available()?)?)
+    }).collect()
+}
 
 static RESIDENT_WEIGHT_LIMIT: OnceLock<ResidentWeights> = OnceLock::new();
 

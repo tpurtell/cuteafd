@@ -17,4 +17,5 @@ pub mod ernie55_flash;
 pub mod ergo;
 pub mod lfm3;
 pub mod ling3;
+pub mod ling33;
 pub mod muse_glimmer;
