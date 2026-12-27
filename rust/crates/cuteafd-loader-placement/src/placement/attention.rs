@@ -276,7 +276,7 @@ impl ExecutorModes {
             };
             if !supported {
                 return Err(PlacementError::AttentionPlacement { family: self.family, mode,
-                    reason: "executor not implemented; only heads attention placement is qualified" });
+                    reason: "executor not implemented" });
             }
         }
         Ok(mode)

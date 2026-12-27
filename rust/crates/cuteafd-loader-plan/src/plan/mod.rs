@@ -1670,7 +1670,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
                 report.placement_supported = false;
                 report.config_error = Some(error.to_string());
                 report.hints.push(Hint { what: error.to_string(),
-                    how: format!("Implement the {} attention executor before enabling this placement; use --attention-placement heads today.", family.id()) });
+                    how: "Use --attention-placement auto to select the family default.".into() });
                 return Ok(report);
             }
         }

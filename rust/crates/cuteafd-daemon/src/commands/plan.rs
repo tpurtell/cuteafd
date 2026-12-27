@@ -520,8 +520,8 @@ fn check_hy4_flash_record(
     Ok(())
 }
 
-/// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no single-GPU
-/// `context`/`layers`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
+/// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no `layers`
+/// or single-GPU `context`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
 /// `TP2_DFLASH=off`), decode width within compiled capacity, bundled DFly2 config when active
 /// (never checked when `SPECULATOR=off`), and all of its target + active DFly2 record programs
 /// in `PROGRAMS.json`. `run-family.sh` checks this (`--resolve-settings-only`) before stopping
@@ -541,7 +541,10 @@ fn check_hy4_record(
         .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
     let attention = cuteafd_loader_hy4::placement::families::hy4::HY4
         .check_attention(requested, gpus, gpus == 2)
-        .map_err(|error| anyhow::anyhow!("Hy4 attention placement refused: {error}"))?;
+        .map_err(|error| anyhow::anyhow!(
+            "Hy4 ATTENTION_PLACEMENT={} refused for MLA_KV_CACHE={record}: {error}. Use ATTENTION_PLACEMENT=auto.",
+            args.attention_placement
+        ))?;
     let dfly2 = args.speculator == "dfly2";
     if dfly2 {
         anyhow::ensure!(
@@ -5296,12 +5299,13 @@ mod tests {
             check_hy4_record(&request, &cfg, ckpt).map_err(|e| format!("{e:#}"))
         };
 
-        // BF16/FP8 never touch the manifest and allow heads/layers/TP2_DFLASH=off identically to dev.
+        // BF16/FP8 never touch the manifest. Whole-layer ownership has no executor in any format.
         for fmt in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
+            let error = run_check(fmt, 2, "layers", "off", None, None, &with_dfly).unwrap_err();
+            assert!(error.contains("ATTENTION_PLACEMENT=layers") && error.contains("executor not implemented"), "{error}");
             for (rtx, att, spec, tp2) in [
                 (1, "auto", "dfly2", None),
                 (2, "heads", "dfly2", Some("on")),
-                (2, "layers", "off", None),
                 (2, "context", "dfly2", Some("off")),
             ] {
                 assert_eq!(run_check(fmt, rtx, att, spec, tp2, None, &with_dfly), Ok(()), "{fmt} {rtx} {att} {spec} {tp2:?}");

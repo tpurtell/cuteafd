@@ -3165,12 +3165,6 @@ if [[ -n "$(get RTX_EXPERT_LAYERS)" ]]; then
   cfg[RTX_EXPERT_LAYERS]="$(release_onboard "$(get RTX_EXPERT_LAYERS)" "$model" "$revision")" || exit 2
 fi
 attention_placement="$(get ATTENTION_PLACEMENT auto)"
-if [[ "$family" == hy4 && "$attention_placement" == layers ]]; then
-  release_kv_cache hy4_kv MLA_KV_CACHE
-  if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]]; then
-    release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv does not support ATTENTION_PLACEMENT=layers; use ATTENTION_PLACEMENT=auto or context (ContextSplit), or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
-  fi
-fi
 # Per-family acceptance lives in scripts/lib/attention-placement.sh, which the
 # options page test drives for every family x value.
 release_check_attention_placement "$attention_placement" "$family"
