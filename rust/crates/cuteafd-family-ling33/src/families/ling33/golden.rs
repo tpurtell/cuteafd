@@ -151,6 +151,22 @@ fn one_route_rows(backend: &Served<'_>, unit: usize) -> Option<usize> {
     backend.engine().gpus.iter().filter_map(|gpu| gpu.projections.exact_prefill_rows()).min().filter(|&rows| rows < unit)
 }
 
+/// What a run says of the cases that it only reports. With BMS records those are the prompts in two calls on every route
+/// ([`cuts_give_the_same_bits`]); a pack follows the rules of the prefill programs with every record.
+fn gate_notes(same_bits: bool, one_route: Option<usize>, kv: cuteafd_core::MlaKvLayout) -> Vec<String> {
+    let mut notes = Vec::new();
+    let (cases, are, them) = if kv.is_bms() { ("a pack", "is", "it") } else { ("a prompt in two calls and a pack", "are", "them") };
+    if kv.is_bms() {
+        notes.push(format!("with {} records the attention reads the last page of a call open, so a prompt in two calls is reported, not gated, on every route", kv.label()));
+    }
+    if !same_bits { notes.push(format!("prefill runs INT8, so {cases} {are} reported, not gated; EXL3_PREFILL=exact gates {them}")); }
+    if let Some(rows) = one_route {
+        notes.push(format!("the 16-bit projections keep one route up to {rows} rows of a unit (exact_row_cap) and pick their tiles by its rows above that; \
+            {cases} {are} gated in units of up to {rows} rows and reported in longer ones"));
+    }
+    notes
+}
+
 /// `same_bits`: [`sizes_give_the_same_bits`]. `one_route`: [`one_route_rows`], for which a longer prompt in two calls is
 /// reported and one of that many rows gated.
 fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool, one_route: Option<usize>) -> Result<[Cases; 2]> {
@@ -374,6 +390,12 @@ impl Packed for Mounted<'_, '_> {
         outcomes.into_iter().collect::<Result<()>>()?;
         Ok(out)
     }
+
+    /// With BMS records one call, as in a pack: the attention reads the last page of each call from its open rows, and
+    /// [`Runner::prefill`] ends a call before the scored rows and at the next end of a page.
+    fn prefill_solo(&mut self, s: &mut Placement, tokens: &[u32]) -> Result<Rows> {
+        if self.backend.bms_pages() { self.prefill_packed(&mut [(s, tokens)]) } else { self.prefill(s, tokens, 1, 1) }
+    }
 }
 
 impl Proposer for Mounted<'_, '_> {
@@ -492,12 +514,8 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         let (backend, sizes) = (&runtime.backend, runtime.planned.sizes()?);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);
-        if !same_bits { println!("ling33-golden: prefill runs INT8, so a prompt in two calls and a pack are reported, not gated; EXL3_PREFILL=exact gates them"); }
         let one_route = one_route_rows(backend, sizes.prefill.rows).filter(|_| same_bits);
-        if let Some(rows) = one_route {
-            println!("ling33-golden: the 16-bit projections keep one route up to {rows} rows of a unit (exact_row_cap) and pick their tiles by its rows above that; \
-                a prompt in two calls and a pack are gated in units of up to {rows} rows and reported in longer ones");
-        }
+        for note in gate_notes(same_bits, one_route, args.engine.mla_kv_cache) { println!("ling33-golden: {note}"); }
         let runs = plan_runs(&args, &tokens, &sizes, same_bits, one_route)?;
         check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, same_bits, one_route, baseline.as_ref(), &mut report)
     });
@@ -548,6 +566,20 @@ mod tests {
         let capped = plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, true, Some(129))?;
         assert!(capped.iter().all(|cases| cases.cuts_must_match && cases.one_route_rows == Some(129)) && long.one_route_rows.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_run_says_what_it_only_reports() {
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m};
+        let both = "a prompt in two calls and a pack are";
+        assert_eq!(gate_notes(false, None, Fp8), [format!("prefill runs INT8, so {both} reported, not gated; EXL3_PREFILL=exact gates them")]);
+        assert_eq!(gate_notes(true, Some(129), Fp8), [format!("the 16-bit projections keep one route up to 129 rows of a unit (exact_row_cap) and pick their \
+            tiles by its rows above that; {both} gated in units of up to 129 rows and reported in longer ones")]);
+        assert!(gate_notes(true, None, Fp8).is_empty());
+        for (same_bits, one_route, pack) in [(false, None, "a pack is reported, not gated; EXL3_PREFILL=exact gates it"), (true, Some(129), "a pack is gated in units of up to 129 rows")] {
+            let notes = gate_notes(same_bits, one_route, I4m);
+            assert!(notes.len() == 2 && notes[0].ends_with("a prompt in two calls is reported, not gated, on every route") && notes[1].contains(pack), "{notes:?}");
+        }
     }
 
     #[test]
@@ -778,6 +810,50 @@ mod tests {
             fp8.retain(|name| name != "prefill in two calls, cut at row 256");
             assert_eq!(gates, fp8, "what {kv} on {gpus} GPUs gates");
             assert_eq!(gates.len(), 111);
+        }
+        Ok(())
+    }
+
+    /// With BMS records a prompt alone is one call, as each prompt of a pack: its full page is sealed before the attention of each
+    /// MLA layer in both, and nothing behind it. In calls that end where the scored rows begin and at the page's end, the
+    /// attention reads that page open. With FP8 records the prompt alone runs in those calls as before.
+    #[test]
+    fn a_prompt_alone_seals_its_pages_where_a_pack_does() -> Result<()> {
+        use crate::families::ling33::prefix::tests::with;
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
+        for (gpus, kv) in [(1, Fp8), (1, I4m), (2, I4m), (1, I4mRopeI8)] {
+            on_cards(with(gpus, kv), |rig| {
+                let mut mounted = Mounted::new(&rig.backend, &on_the_cards(8))?;
+                // What GPU 0 launches for its MLA layers: rows, or pages that are sealed.
+                let mut launched = |run: &mut dyn FnMut(&mut Mounted<'_, '_>, &mut [Placement]) -> Result<Rows>| -> Result<Vec<(&'static str, u64)>> {
+                    let mut s = [72, 89].into_iter().enumerate().map(|(slot, rows)| mounted.open(slot, rows)).collect::<Result<Vec<_>>>()?;
+                    rig.record()?;
+                    run(&mut mounted, &mut s)?;
+                    let found = rig.all_launched()?.into_iter().filter(|launch| launch.gpu == 0).filter_map(|launch|
+                        [("bms_seal_from", 1), ("bms_seal", 2), ("sparse_mla", 0)].into_iter().find(|(part, _)| launch.name.contains(part)).map(|(part, at)| (part, launch.scalars[at])))
+                        .collect();
+                    s.into_iter().try_for_each(|s| mounted.close(s))?;
+                    Ok(found)
+                };
+                let tokens = prompts(89);
+                let packed = launched(&mut |mounted, s| {
+                    let [first, second] = s else { unreachable!() };
+                    mounted.prefill_packed(&mut [(first, &tokens[0][..72]), (second, &tokens[1])])
+                })?;
+                let alone = launched(&mut |mounted, s| mounted.prefill_solo(&mut s[0], &tokens[0][..72]))?;
+                let in_calls = launched(&mut |mounted, s| mounted.prefill(&mut s[0], &tokens[0][..72], 1, 1))?;
+                let layers = 2 / gpus;
+                if kv == Fp8 {
+                    assert_eq!((packed, &alone), ([("sparse_mla", 161)].repeat(layers), &in_calls));
+                    assert_eq!(alone, [("sparse_mla", 32), ("sparse_mla", 32), ("sparse_mla", 40), ("sparse_mla", 40)]);
+                    return Ok(());
+                }
+                assert_eq!(packed, [("bms_seal_from", 2), ("sparse_mla", 161)].repeat(layers), "a pack with {kv} on {gpus} GPUs");
+                assert_eq!(alone, [("bms_seal_from", 1), ("sparse_mla", 72)].repeat(layers), "alone with {kv} on {gpus} GPUs");
+                let calls = [vec![("sparse_mla", 32)].repeat(layers), vec![("sparse_mla", 32), ("bms_seal", 1)].repeat(layers), vec![("sparse_mla", 8)].repeat(layers)].concat();
+                assert_eq!(in_calls, calls, "in calls with {kv} on {gpus} GPUs");
+                Ok(())
+            })?;
         }
         Ok(())
     }

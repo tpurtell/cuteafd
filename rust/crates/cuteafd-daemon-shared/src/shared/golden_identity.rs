@@ -65,6 +65,10 @@ pub trait Runner {
 pub trait Packed: Runner {
     /// Commits the tokens of every sequence in one unit: the logits of each one's last row, in their order.
     fn prefill_packed(&mut self, s: &mut [(&mut Self::Sequence, &[u32])]) -> Result<Rows>;
+    /// A whole prompt by itself, with the logits of its last row: what the same prompt in a pack must equal. In a pack a
+    /// prompt is one call. A launch where the end of a call shows in the bits overrides this if its [`Runner::prefill`] makes
+    /// several calls of a prompt.
+    fn prefill_solo(&mut self, s: &mut Self::Sequence, tokens: &[u32]) -> Result<Rows> { self.prefill(s, tokens, 1, 1) }
 }
 
 /// A launch whose decode rows can be proposed first and rejected afterwards.
@@ -530,7 +534,7 @@ pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, gated: bool
     let mut alone = Vec::with_capacity(count);
     for i in 0..count {
         let mut s = runner.open(0, head(i)?.len())?;
-        let rows = runner.prefill(&mut s, head(i)?, 1, 1)?;
+        let rows = runner.prefill_solo(&mut s, head(i)?)?;
         alone.push(Outcome { rows, state: runner.state(&s)? });
         runner.close(s)?;
     }
