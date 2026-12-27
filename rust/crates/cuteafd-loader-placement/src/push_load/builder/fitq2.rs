@@ -141,29 +141,44 @@ impl<'a> Fitq2RoutedSigns<'a> {
         self.scratch_bytes
     }
 
-    /// After checked delivery and drain. The writer must consume the bytes
-    /// before returning, including on failure, since scratch is reused.
+    /// Scratch for all signs at once, or `most` bytes of them, at least the largest record.
+    pub fn window_bytes(&self, most: usize) -> usize {
+        self.slices.iter().map(|slice| slice.selected.len() * 2).sum::<usize>().min(most).max(self.scratch_bytes)
+    }
+
+    /// After checked delivery and drain. Scratch is filled with as many signs as fit, then the
+    /// writer gets their destinations, each with its bytes in the slice. It must have consumed
+    /// the bytes when it returns, including on failure, since scratch is reused.
     pub fn initialize(
         &self,
         tail: &[u8],
         scratch: &mut [u8],
-        mut write: impl FnMut(Destination, &[u8]) -> Result<()>,
+        mut write: impl FnMut(&[(Destination, Range<usize>)], &[u8]) -> Result<()>,
     ) -> Result<()> {
         ensure!(
             tail.len() == self.packed_bytes && scratch.len() >= self.scratch_bytes,
             "wrong FITQ sign buffer size"
         );
+        let mut used = 0;
+        let mut writes = Vec::new();
         for slice in &self.slices {
-            let data = &mut scratch[..slice.selected.len() * 2];
+            let bytes = slice.selected.len() * 2;
+            if used + bytes > scratch.len() {
+                write(&writes, &scratch[..used])?;
+                writes.clear();
+                used = 0;
+            }
             unpack_signs_f16_range_into(
                 &tail[slice.packed.clone()],
                 slice.total,
                 slice.selected.clone(),
-                data,
+                &mut scratch[used..used + bytes],
             )?;
-            for &dst in &slice.destinations {
-                write(dst, data)?;
-            }
+            writes.extend(slice.destinations.iter().map(|&dst| (dst, used..used + bytes)));
+            used += bytes;
+        }
+        if !writes.is_empty() {
+            write(&writes, &scratch[..used])?;
         }
         Ok(())
     }
@@ -483,12 +498,23 @@ fn real_fitq2_routed_matrices() -> Result<()> {
                 .is_err()
         );
         let mut actual = HashMap::new();
-        signs.initialize(&tail, &mut scratch, |dst, data| {
-            assert_eq!(dst.rank, arena.rank);
-            assert_eq!(dst.bytes, data.len() as u64);
-            assert!(actual.insert(dst.offset, data.to_vec()).is_none());
+        signs.initialize(&tail, &mut scratch, |writes, data| {
+            for (dst, range) in writes {
+                assert_eq!(dst.rank, arena.rank);
+                assert_eq!(dst.bytes, range.len() as u64);
+                assert!(actual.insert(dst.offset, data[range.clone()].to_vec()).is_none());
+            }
             Ok(())
         })?;
+        // A larger window changes how often the writer is called, not what is written.
+        let mut window = vec![0; signs.window_bytes(1 << 20)];
+        let (mut calls, mut wide) = (0, HashMap::new());
+        signs.initialize(&tail, &mut window, |writes, data| {
+            calls += 1;
+            wide.extend(writes.iter().map(|(dst, range)| (dst.offset, data[range.clone()].to_vec())));
+            Ok(())
+        })?;
+        assert!(calls < signs.slices.len() && wide == actual);
         let mut unique = HashMap::new();
         for p in &layer.projections {
             for (part, range, dests) in [

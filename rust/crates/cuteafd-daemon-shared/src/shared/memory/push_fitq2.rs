@@ -3,6 +3,7 @@ use super::{
     HostAllocation, Tag,
     device::Stream,
     load_timing::step,
+    push_finish::{self, Piece},
     weight_arena::{Coverage, DeliveredArena, ExpectedCoverage, ReadyArena},
 };
 use crate::shared::fitq2_staging::routed_initial_words;
@@ -17,8 +18,10 @@ use cuteafd_loader_placement::{
 };
 use std::path::Path;
 
-// Whole tiles only. The extra tile preserves the source during each permutation.
-const BLOCK: usize = 64 << 10;
+/// Bytes of tiles that one thread reorders at a time, whole tiles only.
+const BLOCK: usize = 256 << 10;
+/// The most pinned bytes of signs that go up in one batch.
+const SIGNS: usize = 16 << 20;
 
 /// A separately retired RTX set. The coordinator and driver share the
 /// selected checkpoint metadata, never a device allocation.
@@ -169,7 +172,7 @@ impl<'a> RoutedPush<'a> {
             bytes: layout.bytes() as u64,
         };
         let signs = Fitq2RoutedSigns::plan(layers, destination)?;
-        let mut pinned = signs.scratch_bytes();
+        let mut pinned = signs.window_bytes(SIGNS);
         for layer in layers {
             routed_initial_words(layer, |name, words| {
                 let bytes = words.len().checked_mul(4).context("descriptor overflow")?;
@@ -191,18 +194,35 @@ impl<'a> RoutedPush<'a> {
                     "invalid FITQ tile transform for {}",
                     p.record_name
                 );
-                if p.word_transform.to_io() != TileWordTransform::Planar {
-                    pinned = pinned.max(block_bytes(p.tiles_bytes, p.tile_bytes) + p.tile_bytes);
-                }
             }
         }
-        Ok(Self {
+        let mut push = Self {
             layers,
             layout,
             destination,
             signs,
             pinned,
-        })
+        };
+        push.pinned = pinned.max(push_finish::window(push.reordered()?.into_iter().map(|(piece, _)| piece))?);
+        Ok(push)
+    }
+
+    /// The tiles that need another word order than the package's, with their marker and their size, in the order of the
+    /// arena. Both tile orders land at their final positions, only the words within a tile move.
+    fn reordered(&self) -> Result<Vec<(Piece, (u32, usize))>> {
+        let mut pieces = Vec::new();
+        for layer in self.layers {
+            for p in layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar) {
+                let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+                let width = BLOCK / p.tile_bytes * p.tile_bytes;
+                pieces.extend((0..p.tiles_bytes).step_by(width).map(|pos| {
+                    let bytes = width.min(p.tiles_bytes - pos);
+                    (Piece { at: at + pos, read: bytes, write: bytes }, (p.marker, p.tile_bytes))
+                }));
+            }
+        }
+        pieces.sort_unstable_by_key(|(piece, _)| piece.at);
+        Ok(pieces)
     }
 
     pub fn device_bytes(&self) -> usize {
@@ -213,13 +233,6 @@ impl<'a> RoutedPush<'a> {
     }
     pub fn pinned_bytes(&self) -> usize {
         self.pinned
-    }
-    /// Tiles that need another word order than the package's, after they have landed.
-    fn reordered_bytes(&self) -> usize {
-        self.layers.iter().flat_map(|layer| &layer.projections)
-            .filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
-            .map(|p| p.tiles_bytes)
-            .sum()
     }
 
     /// Spark releases its receive ring before allocating initialization scratch.
@@ -356,14 +369,17 @@ impl<'a> RoutedPush<'a> {
             // zero_padding drains before returning. This includes empty-tier
             // weights and scale guards, even the portion after a Q header.
             step(id, "experts: zero the padding", 0, || arena.zero_padding())?;
-            let scratch = scratch.bytes_mut();
             step(id, "experts: signs", self.signs.packed_bytes(), || {
-                self.signs
-                    .initialize(arena.validation(), scratch, |dst, data| {
-                        upload(dst.offset as usize, data)
-                    })
+                self.signs.initialize(arena.validation(), scratch.bytes_mut(), |writes, data| {
+                    ensure!(data.as_ptr() == window.ptr.cast::<u8>(), "FITQ signs outside pinned scratch");
+                    push_finish::scatter(&stream, window, writes.iter().map(|(dst, range)| {
+                        let at = usize::try_from(dst.offset)?;
+                        Ok((arena.buffer(at..at + range.len())?, range.start))
+                    }))
+                })
             })?;
             step(id, "experts: tables", 0, || -> Result<()> {
+                let scratch = scratch.bytes_mut();
                 for layer in self.layers {
                     routed_initial_words(layer, |name, words| {
                         let data = &mut scratch[..words.len() * 4];
@@ -375,45 +391,16 @@ impl<'a> RoutedPush<'a> {
                 }
                 Ok(())
             })?;
-            step(id, "experts: word order of the tiles", self.reordered_bytes(), || -> Result<()> {
-                for layer in self.layers {
-                    for p in &layer.projections {
-                        if p.word_transform.to_io() == TileWordTransform::Planar {
-                            continue;
-                        }
-                        // Both tile orders landed at their final tile positions.
-                        // Only the words within a tile still need staging.
-                        let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
-                        let width = block_bytes(p.tiles_bytes, p.tile_bytes);
-                        let (block, temp) = scratch.split_at_mut(width);
-                        let temp = &mut temp[..p.tile_bytes];
-                        for pos in (0..p.tiles_bytes).step_by(width) {
-                            let data = &mut block[..width.min(p.tiles_bytes - pos)];
-                            let start = at + pos;
-                            let src = arena.buffer(start..start + data.len())?;
-                            // Synchronous read on a private stream after Done. The
-                            // blocking pinned upload completes before reuse.
-                            if let Err(error) = stream.copy_d2h(data, src) {
-                                stream.drain_or_abort("FITQ pushed tile readback");
-                                return Err(error);
-                            }
-                            for tile in data.chunks_exact_mut(p.tile_bytes) {
-                                temp.copy_from_slice(tile);
-                                stage_tile_words_into(p.marker, temp, tile)?;
-                            }
-                            upload(start, data)?;
-                        }
-                    }
-                }
-                Ok(())
+            let tiles = self.reordered()?;
+            step(id, "experts: word order of the tiles", tiles.iter().map(|(piece, _)| piece.read).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, &tiles, |&(marker, tile), raw, out| {
+                    raw.chunks_exact(tile).zip(out.chunks_exact_mut(tile))
+                        .try_for_each(|(raw, out)| Ok(stage_tile_words_into(marker, raw, out)?))
+                })
             })?;
             stream.destroy()
         })
     }
-}
-
-fn block_bytes(bytes: usize, tile: usize) -> usize {
-    bytes.min(BLOCK / tile * tile)
 }
 
 #[test]
@@ -816,6 +803,75 @@ mod tests {
             .verify_delivery(&ExpectedCoverage::spans(&spans), device, tail)
             .unwrap_err();
         assert_eq!(err.to_string(), "unexpected FITQ delivered bytes");
+        Ok(())
+    }
+
+    /// The smallest window and the full one finish a rank alike, and no rank is ready after a failed copy: what the group
+    /// commits on is the return of `initialize`, so every batch must have arrived by then.
+    #[test]
+    fn a_rank_is_ready_only_with_every_batch_of_its_finish_on_the_device() -> Result<()> {
+        use super::super::{TEST_ARENA, device::Device, weight_arena::{ArenaLayout, LoadingArena}};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        for layer in [writer_layer()?, writer_rank(false, 0)?] {
+            let layers = [&layer];
+            let mut plan = RoutedPush::new(&layers, 0)?;
+            let (bytes, tail) = (plan.device_bytes(), plan.tail_bytes());
+            let mut spans = vec![(bytes as u64, tail as u64)];
+            for p in &layer.projections {
+                for (name, offset, len) in [(&p.tiles_buffer, p.tiles_offset, p.tiles_bytes), (&p.srow_buffer, p.srow_offset, p.row_scales_bytes)] {
+                    if len > 0 { spans.push((plan.offset(&layer, name, offset, len)? as u64, len as u64)); }
+                }
+            }
+            spans.sort_unstable();
+            let source = (0..bytes + tail).map(|i| (i * 31 % 253) as u8).collect::<Vec<_>>();
+            let deliver = || -> Result<DeliveredArena<'_>> {
+                let layout = ArenaLayout::new([bytes], bytes)?.with_validation(tail, tail)?;
+                let mut loading = LoadingArena::new(device, layout, ExpectedCoverage::spans(&spans), TEST_ARENA)?;
+                for &(at, len) in &spans {
+                    let part = &source[at as usize..(at + len) as usize];
+                    if at < bytes as u64 {
+                        library.copy_h2d(loading.destination(at as usize, part.len())?, part)?;
+                        loading.copied(at, len)?;
+                    } else {
+                        loading.copy_validation(at, part)?;
+                    }
+                }
+                loading.done()
+            };
+            let image = |ready: ReadyArena<'_>| -> Result<Vec<u8>> {
+                let mut image = vec![0; bytes];
+                library.copy_d2h_quiescent(&mut image, ready.region(0)?.buffer())?;
+                Ok(image)
+            };
+            let full = plan.pinned;
+            let want = image(plan.initialize(deliver()?, full)?)?;
+            for p in &layer.projections {
+                for (range, total, part, places) in [
+                    (&p.in_sign_range, p.global_shape[1], &p.in_signs_part, &p.in_signs_destinations),
+                    (&p.out_sign_range, p.global_shape[0], &p.out_signs_part, &p.out_signs_destinations),
+                ] {
+                    ensure!(range.end <= total && part.byte_length > 0 && !places.is_empty(), "bad fixture");
+                    for (name, offset) in places {
+                        let at = plan.offset(&layer, name, *offset, range.len() * 2)?;
+                        ensure!(want[at..at + range.len() * 2].chunks_exact(2).all(|sign| matches!(sign, [0, 0x3c | 0xbc])),
+                            "signs of {} did not arrive in {name}", p.record_name);
+                    }
+                }
+            }
+            // One record of signs, one block of tiles or one table at a time.
+            let mut words = 0;
+            routed_initial_words(&layer, |_, w| { words = words.max(w.len() * 4); Ok(()) })?;
+            let blocks = plan.reordered()?.iter().map(|(piece, _)| piece.read + piece.write).max().unwrap_or(0);
+            plan.pinned = plan.signs.scratch_bytes().max(words).max(blocks);
+            ensure!(plan.pinned < full, "the fixture has one record only");
+            let small = image(plan.initialize(deliver()?, plan.pinned)?)?;
+            ensure!(small == want, "the window size changes the weights");
+            fixture.fail_h2d_after(&library, i32::try_from(spans.len() - 1)?)?;
+            ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a failed copy left a ready rank");
+            fixture.fail_h2d_after(&library, -1)?;
+        }
         Ok(())
     }
 }

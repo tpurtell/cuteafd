@@ -5,6 +5,7 @@ use super::{
     device::{Device, Stream},
     load_timing::step,
     push_consumer::PushDestination,
+    push_finish::{self, Piece},
     push_fitq2_exact::exact_views,
     weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena},
 };
@@ -89,6 +90,11 @@ impl Matrix {
             (rows, self.start + 2 * first * self.cols, len, 2 * values)
         })
     }
+
+    /// Every block with its rows: the packed bytes become BF16 at the same place.
+    fn pieces(&self) -> impl Iterator<Item = (Piece, (&Self, Range<usize>))> {
+        self.blocks().map(move |(rows, at, read, write)| (Piece { at, read, write }, (self, rows)))
+    }
 }
 
 #[path = "push_fitq2_dense/packed.rs"]
@@ -167,9 +173,6 @@ impl Recipe {
         let mut tail = 0usize;
         let mut pinned = 0;
         for p in &projections {
-            if let Some(width) = block(p)? {
-                pinned = pinned.max(width.checked_mul(2).context("FITQ scratch overflow")?);
-            }
             for (name, bytes) in p.arena_regions() {
                 ensure!(
                     layout.view(&name).is_some_and(|v| v.bytes() == bytes)
@@ -256,8 +259,7 @@ impl Recipe {
                         && values.checked_mul(2) == Some(target.bytes()),
                     "{name}: invalid FITQ matrix layout"
                 );
-                let block = rows.min(DECODE_ROWS);
-                let (rotated, packed, input, field, scale, width) =
+                let (rotated, packed, field, scale, width) =
                     if let Some(encoding) = record.kind.encoding() {
                         let decoder = RotatedRows::new(encoding, [rows, cols]).with_context(|| name.clone())?;
                         // Packed signs in the tail, shared with the encoded matrices that link to the same record.
@@ -288,12 +290,12 @@ impl Recipe {
                         let inputs = packed_signs(sign, "bits", cols)?;
                         let outputs = if encoding.rot_out > 1 { packed_signs(record, "out_signs", rows)? } else { 0..0 };
                         let packed = decoder.encoded_bytes(rows)?;
-                        let input = decoder.encoded_bytes(block)?;
                         let field = decoder.field();
-                        decoder_bytes = decoder_bytes.max(decoder.scratch_bytes()?);
-                        (Some((decoder, [inputs, outputs])), packed, input, field, "s_row", 4)
+                        decoder_bytes = decoder_bytes.max(decoder.scratch_bytes()?
+                            .checked_mul(push_finish::THREADS).context("FITQ decoder scratch overflow")?);
+                        (Some((decoder, [inputs, outputs])), packed, field, "s_row", 4)
                     } else {
-                        (None, values, block * cols, "u8", "scale", 2)
+                        (None, values, "u8", "scale", 2)
                     };
                 let data = PhysicalPart::from_record(record, field)?;
                 let scales = PhysicalPart::from_record(record, scale)?;
@@ -301,11 +303,6 @@ impl Recipe {
                     data.byte_length == packed as u64
                         && scales.byte_length == (width * rows) as u64,
                     "{name}: invalid FITQ row parts"
-                );
-                pinned = pinned.max(
-                    (2 * block * cols)
-                        .checked_add(input)
-                        .context("FITQ row scratch overflow")?,
                 );
                 matrices.push(Matrix {
                     rotated,
@@ -322,6 +319,8 @@ impl Recipe {
                     .context("FITQ scale tail overflow")?;
             }
         }
+        pinned = pinned
+            .max(push_finish::window(matrices.iter().flat_map(Matrix::pieces).map(|(piece, _)| piece))?);
         let mut recipe = Self {
             local: Vec::new(),
             fixes: Vec::new(),
@@ -334,6 +333,7 @@ impl Recipe {
             tail,
             pinned,
         };
+        recipe.pinned = pinned.max(push_finish::window(recipe.reordered()?.into_iter().map(|(piece, _)| piece))?);
         if let Some(selected) = selected {
             recipe.select(view, layout, &encoded, selected)?;
         } else {
@@ -528,9 +528,17 @@ impl Recipe {
         Ok(())
     }
 
-    /// Tiles that need another order than the package's, after they have landed.
-    fn reordered_bytes(&self) -> usize {
-        self.projections.iter().filter(|(p, _)| p.tile_transform != Transform::Planar).map(|(p, _)| p.tiles_bytes).sum()
+    /// The tiles that need another order than the package's, in the blocks that one thread takes at a time.
+    fn reordered(&self) -> Result<Vec<(Piece, &Projection)>> {
+        let mut pieces = Vec::new();
+        for (p, start) in &self.projections {
+            let Some(width) = block(p)? else { continue };
+            pieces.extend((0..p.tiles_bytes).step_by(width).map(|pos| {
+                let bytes = width.min(p.tiles_bytes - pos);
+                (Piece { at: start + pos, read: bytes, write: bytes }, p)
+            }));
+        }
+        Ok(pieces)
     }
 
     /// Compute demand before a host budget exists. Use the exact tail size as
@@ -703,12 +711,12 @@ impl PushDestination for Receiver<'_, '_> {
                 let dst = arena.buffer(at..at + len)?;
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
-            let scratch = scratch.bytes_mut();
             step(id, "core: generated and transposed tensors", recipe.local.iter().map(|l| l.bytes()).sum(), || -> Result<()> {
-                for local in &recipe.local { local.run(arena, &stream, scratch, &upload)?; }
+                for local in &recipe.local { local.run(arena, &stream, scratch.bytes_mut(), &upload)?; }
                 Ok(())
             })?;
             step(id, "core: BF16 to FP32", recipe.fixes.iter().map(|f| f.extent).sum(), || -> Result<()> {
+                let scratch = scratch.bytes_mut();
                 for fix in &recipe.fixes {
                     if fix.raw > 0 {
                         let src = arena.buffer(fix.start..fix.start + fix.raw)?;
@@ -722,41 +730,34 @@ impl PushDestination for Receiver<'_, '_> {
                 }
                 Ok(())
             })?;
-            step(id, "core: decode matrices to BF16", recipe.matrices.iter().map(|e| 2 * e.rows * e.cols).sum(), || -> Result<()> {
-                for e in &recipe.matrices {
-                    let scales = &arena.validation()[e.tail..];
-                    for (rows, at, len, size) in e.blocks() {
-                        let (output, input) = scratch[..size + len].split_at_mut(size);
-                        let src = arena.buffer(at..at + len)?;
-                        if let Err(err) = stream.copy_d2h(input, src) {
-                            stream.drain_or_abort("FITQ matrix readback");
-                            return Err(err);
-                        }
-                        if let Some((decoder, signs)) = &e.rotated {
-                            decoder.decode(
-                                &e.name,
-                                rows.clone(),
-                                &scales[4 * rows.start..4 * rows.end],
-                                signs.each_ref().map(|signs| &arena.validation()[signs.clone()]),
-                                input,
-                                output,
-                            )?;
-                        } else {
-                            Bf16Rows::decode_int8_block(
-                                &e.name,
-                                rows.clone(),
-                                e.cols,
-                                &scales[2 * rows.start..2 * rows.end],
-                                input,
-                                output,
-                            )?;
-                        }
-                        upload(at, output.len())?;
+            // The mounted loader decodes the same matrices with several threads too.
+            let matrices = recipe.matrices.iter().flat_map(Matrix::pieces).collect::<Vec<_>>();
+            let tail = arena.validation();
+            step(id, "core: decode matrices to BF16", matrices.iter().map(|(piece, _)| piece.write).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, &matrices, |(e, rows), packed, out| {
+                    let scales = &tail[e.tail..];
+                    match &e.rotated {
+                        Some((decoder, signs)) => decoder.decode(
+                            &e.name,
+                            rows.clone(),
+                            &scales[4 * rows.start..4 * rows.end],
+                            signs.each_ref().map(|signs| &tail[signs.clone()]),
+                            packed,
+                            out,
+                        ),
+                        None => Bf16Rows::decode_int8_block(
+                            &e.name,
+                            rows.clone(),
+                            e.cols,
+                            &scales[2 * rows.start..2 * rows.end],
+                            packed,
+                            out,
+                        ),
                     }
-                }
-                Ok(())
+                })
             })?;
             step(id, "core: signs", recipe.signs.iter().map(|s| s.packed.len()).sum(), || -> Result<()> {
+                let scratch = scratch.bytes_mut();
                 for sign in &recipe.signs {
                     for dests in sign.writes.chunk_by(|a, b| a.0 == b.0) {
                         let range = &dests[0].0;
@@ -774,40 +775,18 @@ impl PushDestination for Receiver<'_, '_> {
                 }
                 Ok(())
             })?;
-            step(id, "core: order of the tiles", recipe.reordered_bytes(), || -> Result<()> {
-                for (p, start) in &recipe.projections {
-                    let Some(width) = block(p)? else {
-                        continue;
-                    };
-                    let (output, input) = scratch.split_at_mut(width);
-                    for pos in (0..p.tiles_bytes).step_by(width) {
-                        let len = width.min(p.tiles_bytes - pos);
-                        let src = arena.buffer(start + pos..start + pos + len)?;
-                        if let Err(err) = stream.copy_d2h(&mut input[..len], src) {
-                            stream.drain_or_abort("FITQ dense readback");
-                            return Err(err);
-                        }
-                        for (i, tile) in output[..len].chunks_exact_mut(p.tile_bytes).enumerate() {
-                            if p.tile_transform == Transform::Plain8LaneOrder {
-                                retile_plain8_tile_from_rows(
-                                    &input[..len],
-                                    block_columns(p),
-                                    i % 8 * 16,
-                                    i / 8 * 16,
-                                    tile,
-                                )?;
-                            } else {
-                                stage_tile_words_into(
-                                    p.marker,
-                                    &input[i * p.tile_bytes..(i + 1) * p.tile_bytes],
-                                    tile,
-                                )?;
-                            }
-                        }
-                        upload(start + pos, len)?;
+            let tiles = recipe.reordered()?;
+            step(id, "core: order of the tiles", tiles.iter().map(|(piece, _)| piece.read).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, &tiles, |p, raw, out| {
+                    if p.tile_transform != Transform::Plain8LaneOrder {
+                        return raw.chunks_exact(p.tile_bytes).zip(out.chunks_exact_mut(p.tile_bytes))
+                            .try_for_each(|(raw, tile)| Ok(stage_tile_words_into(p.marker, raw, tile)?));
                     }
-                }
-                Ok(())
+                    let columns = block_columns(p);
+                    out.chunks_exact_mut(p.tile_bytes).enumerate().try_for_each(|(i, tile)| {
+                        Ok(retile_plain8_tile_from_rows(raw, columns, i % 8 * 16, i / 8 * 16, tile)?)
+                    })
+                })
             })?;
             stream.destroy()
         })?);
@@ -1630,7 +1609,7 @@ fn real_matrix(head: bool) -> Result<()> {
         ensure!(receiver.recipe.decoder_bytes > 0);
     } else {
         ensure!(
-            plan.host_bytes == 2 * rows as u64 && receiver.recipe.pinned == 3 * DECODE_ROWS * cols
+            plan.host_bytes == 2 * rows as u64 && receiver.recipe.pinned == (3 * rows * cols).min(push_finish::WINDOW)
         );
     }
     let err = recipe()?
