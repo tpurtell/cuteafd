@@ -5,8 +5,7 @@
 //! - Standalone `config.json` with `quantization_config.quant_method == "fitq"`,
 //!   `tile_order == "input_major"`, `manifest == "fitq_manifest.json"`, and NO MC views
 //!   (`CORE_VIEW` other than default `original` is refused).
-//! - Single uniform quantized core across the NemoChonk compact keep-list (`fq6` default
-//!   or `plain8`), zero BF16 dequant fallback, zero mixed core codes.
+//! - Native FITQ codes per compact keep-list projection, without BF16 fallback.
 //! - Ungated `clamped_relu2` routed experts (`layers.{sub}.experts.{e}.{w1,w2}.weight`)
 //!   covering `fq2p5+fq3p5`, flat codes, and every supported `FITQ_ROUTED_PAIRS` decoder
 //!   pair with FP32 `s_row` (`Exl3Codebook::FitqF32`), zero BF16/MXFP4 fallback.
@@ -30,7 +29,7 @@ use cuteafd_loader_io::{
     formats::{
         dense_trellis::TrellisSide,
         exl3_storage::{
-            core_width, tile_bytes, trellis_bytes, Exl3Codebook, Exl3StorageSource, FITQ_Q4K6,
+            core_width, fitq_dense_code, tile_bytes, trellis_bytes, Exl3Codebook, Exl3StorageSource,
         },
         fitq2::{self as io_fitq2, A8Block, Kind, Manifest, Record},
     },
@@ -46,7 +45,7 @@ use cuteafd_loader_placement::{
     },
     formats::{
         fitq2::{
-            fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging_abi,
+            dense_codes_hint, fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging_abi,
             plan_routed_staging_abi, Fitq2RoutedAbi, Fitq2RoutedPrograms, Fitq2SlotsRecord,
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
             RoutedLayerStaging,
@@ -72,9 +71,6 @@ use super::{
 
 /// Mandatory Hadamard rotation width for every matrix in FITQ 2.0 (`rot_in = rot_out = 128`, C11 `#1033`).
 pub const FITQ2_ROTATION_WIDTH: usize = 128;
-
-/// Supported FITQ 2.0 dense core code markers (`fq6` = `1046` default, `plain8` = `8`).
-pub const FITQ2_CORE_MARKERS: &[u32] = &[FITQ_Q4K6 as u32, 8];
 
 /// Whether `checkpoint` represents a native FITQ 2.0 NemoChonk checkpoint.
 pub fn is_fitq2_checkpoint(checkpoint: &Checkpoint) -> bool {
@@ -221,16 +217,15 @@ pub fn check_record_rotation_128(name: &str, record: &Record, manifest: &Manifes
 
 /// Single shared validator for every compact core keep-list projection in `manifest`
 /// (covering trunk and, when `include_mtp`, `mtp_layers.0`), enforcing zero BF16/exact
-/// fallback, exact shapes, supported core markers (`fq6` = `1046` or `plain8` = `8`),
-/// `128x128` rotation, and one uniform quantized core code across all keep-list entries.
-fn validated_core_records<'a>(
+/// fallback, exact shapes, supported dense markers and 128x128 rotation.
+fn validated_core_records(
     cfg: &NemoChonkConfig,
-    manifest: &'a Manifest,
+    manifest: &Manifest,
     include_mtp: bool,
-) -> Result<(u32, Vec<(String, [usize; 2], &'a Record)>)> {
+) -> Result<(CoreNumericsMode, Vec<(String, [usize; 2], usize, u64)>)> {
     let form = if include_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
     let expected = core::expected(cfg, form);
-    let mut single_marker: Option<u32> = None;
+    let mut widths = BTreeSet::new();
     let mut validated = Vec::with_capacity(expected.len());
     for (name, shape) in expected {
         let rec = manifest.records.get(&name).with_context(|| {
@@ -248,53 +243,41 @@ fn validated_core_records<'a>(
             rec.shape
         );
         ensure!(
-            FITQ2_CORE_MARKERS.contains(&marker),
-            "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker} (expected fq6=1046 or plain8=8)"
+            fitq_dense_code(marker as usize),
+            "{name}: unsupported NemoChonk FITQ 2.0 core code marker {marker}"
         );
         check_record_rotation_128(&name, rec, manifest)?;
-        if let Some(prev) = single_marker {
-            ensure!(
-                prev == marker,
-                "{name}: NemoChonk FITQ 2.0 requires one uniform quantized core code, found marker {marker} beside {prev}"
-            );
-        } else {
-            single_marker = Some(marker);
-        }
-        validated.push((name, [shape[0], shape[1]], rec));
+        widths.insert(core_width(marker as usize));
+        let bytes = rec.parts.values().map(|p| p.byte_length).sum();
+        validated.push((name, [shape[0], shape[1]], marker as usize, bytes));
     }
-    let marker =
-        single_marker.context("NemoChonk FITQ 2.0 manifest has no compact core projections")?;
-    Ok((marker, validated))
+    ensure!(!widths.is_empty(), "NemoChonk FITQ 2.0 manifest has no compact core projections");
+    let uniform_width = if widths.len() == 1 { widths.first().copied() } else { None };
+    Ok((CoreNumericsMode::Fitq2Native { uniform_width }, validated))
 }
 
-/// Resolve the single uniform dense core code marker (`1046` = `fq6` or `8` = `plain8`)
-/// stored in a FITQ 2.0 NemoChonk manifest, failing closed on missing keep-list entries,
-/// BF16/exact fallback on keep-list projections, or mixed core codes.
-pub fn core_code_marker(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u32> {
+/// Validate the entire keep-list before publishing a core mode.
+pub fn core_mode(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<CoreNumericsMode> {
     let has_mtp = cfg.mtp.is_some() && manifest.records.contains_key("mtp_linear.weight");
     Ok(validated_core_records(cfg, manifest, has_mtp)?.0)
 }
 
-/// Effective dense core width (`6` for `fq6`, `8` for `plain8`) for a FITQ 2.0 NemoChonk manifest.
-pub fn core_width_bits(cfg: &NemoChonkConfig, manifest: &Manifest) -> Result<u8> {
-    let marker = core_code_marker(cfg, manifest)?;
-    let width = core_width(marker as usize);
-    ensure!(
-        matches!(width, 6 | 8),
-        "NemoChonk FITQ 2.0 core marker {marker} has unsupported width {width}"
-    );
-    Ok(width as u8)
-}
-
-/// Read and validate all compact keep-list `CoreProjection` entries from a native FITQ 2.0 view
-/// (covering trunk AND optional `mtp_layers.0` core projections, with `Exl3Codebook::FitqF32`
-/// and a single uniform core code `fq6` or `plain8`).
+/// Read the storage marker of each projection independently, including the MTP envelope.
 pub fn core_projections(
     cfg: &NemoChonkConfig,
     view: &CheckpointView,
     mtp: bool,
     ranks: usize,
 ) -> Result<BTreeMap<String, CoreProjection>> {
+    Ok(validated_projections(cfg, view, mtp, ranks)?.1)
+}
+
+fn validated_projections(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    mtp: bool,
+    ranks: usize,
+) -> Result<(CoreNumericsMode, BTreeMap<String, CoreProjection>)> {
     ensure!(
         !view.is_mc() && view.mode() == CoreView::Original,
         "FITQ 2.0 checkpoints have one quantized core; CORE_VIEW={} is not accepted",
@@ -303,21 +286,21 @@ pub fn core_projections(
     let manifest = view
         .fitq2()
         .context("NemoChonk FITQ 2.0 core projections require a FITQ 2.0 checkpoint view")?;
-    let (marker, records) = validated_core_records(cfg, manifest, mtp)?;
+    let (mode, records) = validated_core_records(cfg, manifest, mtp)?;
     let mut projections = BTreeMap::new();
-    for (name, shape, rec) in records {
+    for (name, shape, bits, source_bytes) in records {
         let stem = name.strip_suffix(".weight").unwrap_or(&name);
         let (_, split) = core::compact_core_shape_and_split(cfg, stem, ranks).with_context(|| {
             format!("{stem}: missing NemoChonk compact core shape/split rule")
         })?;
         let proj = CoreProjection {
             stem: stem.to_owned(),
-            bits: marker as usize,
+            bits,
             codebook: Exl3Codebook::FitqF32,
             shape,
             stored_outputs: shape[0],
             split,
-            source_bytes: rec.parts.values().map(|p| p.byte_length).sum(),
+            source_bytes,
         };
         proj.resident_bytes(1)?;
         if ranks > 1 && split != CoreSplit::Whole {
@@ -325,7 +308,7 @@ pub fn core_projections(
         }
         projections.insert(stem.to_owned(), proj);
     }
-    Ok(projections)
+    Ok((mode, projections))
 }
 
 /// Expected native (`Kind::Exact`) tensor map `(logical_name -> (DType, shape))` for NemoChonk
@@ -557,7 +540,7 @@ fn validate_exact_record(
 }
 
 /// Stacked FITQ INT8 decode key for NemoChonk's 4-matrix GDP ingress (`wq, wk, wv, wo_gate`)
-/// at `ranks` (`1` or `2`), `bits` (`6` or `8`), and native `codebook` (`fitq_q4k6` / `fitq_plain8`).
+/// at `ranks` (1 or 2), program width `bits`, and native `codebook`.
 /// Returns `None` when `cfg` has no GDP blocks or the local widths are not H128-aligned.
 pub fn gdp_stack_key(
     cfg: &NemoChonkConfig,
@@ -577,18 +560,48 @@ pub fn gdp_stack_key(
     A8StackKey::new(cfg.dim, local_widths, bits, codebook)
 }
 
-/// Verify that every GDP block's four ingress matrices (`wq, wk, wv, wo_gate`) share one
+fn gdp_code(m: usize, marker: &impl Fn(&str) -> Option<usize>) -> Result<Option<usize>> {
+    let mut codes = BTreeSet::new();
+    for leaf in ["wq", "wk", "wv", "wo_gate"] {
+        let stem = format!("layers.{m}.attention.{leaf}");
+        codes.insert(marker(&stem).with_context(|| format!("{stem}: missing GDP weight"))?);
+    }
+    Ok(if codes.len() == 1 { codes.first().copied() } else { None })
+}
+
+/// GDP stacks have one decoder for all four payloads. Mixed blocks use the
+/// ordinary single-matrix INT8 path. Each homogeneous code needs one stack.
+pub fn gdp_stacks(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    marker: impl Fn(&str) -> Option<usize>,
+) -> Result<BTreeMap<usize, A8StackKey>> {
+    let mut stacks = BTreeMap::new();
+    for block in cfg.blocks.iter().filter(|b| matches!(b.mixer, BlockMixer::Gdp)) {
+        if let Some(bits) = gdp_code(block.mixer_sublayer, &marker)? {
+            let book = Exl3Codebook::FitqF32.native_name(bits);
+            if let Some(key) = gdp_stack_key(cfg, ranks, core_width(bits), book) {
+                stacks.insert(bits, key);
+            }
+        }
+    }
+    Ok(stacks)
+}
+
+/// Verify that every single-code GDP block's four ingress matrices (`wq, wk, wv, wo_gate`) share one
 /// FITQ 2.0 `sign_in` record, which [`cuteafd_ffi::dense_trellis::A8Stack`] requires to fuse
 /// their input rotation without altering per-matrix bits.
 pub fn check_stack_signs(
     cfg: &NemoChonkConfig,
     sign_in: &BTreeMap<String, String>,
+    marker: impl Fn(&str) -> Option<usize>,
 ) -> Result<()> {
     for block in &cfg.blocks {
         if !matches!(block.mixer, BlockMixer::Gdp) {
             continue;
         }
         let m = block.mixer_sublayer;
+        if gdp_code(m, &marker)?.is_none() { continue; }
         let leaves = ["wq", "wk", "wv", "wo_gate"];
         let first_stem = format!("layers.{m}.attention.{}", leaves[0]);
         let first = sign_in.get(&first_stem).with_context(|| {
@@ -634,14 +647,18 @@ pub fn check_manifest_stack_signs(cfg: &NemoChonkConfig, manifest: &Manifest) ->
             sign_in.insert(stem, rec_sign.clone());
         }
     }
-    check_stack_signs(cfg, &sign_in)
+    check_stack_signs(cfg, &sign_in, |stem| {
+        match manifest.records.get(&format!("{stem}.weight"))?.kind {
+            Kind::Linear { marker, .. } => Some(marker as usize),
+            _ => None,
+        }
+    })
 }
 
 /// Validated native FITQ 2.0 catalog for one NemoChonk checkpoint.
 #[derive(Debug)]
 pub struct Fitq2Catalog {
     pub core_mode: CoreNumericsMode,
-    pub core_marker: u32,
     pub core_projections: BTreeMap<String, CoreProjection>,
     /// Compact core `stem` -> FITQ 2.0 `sign_in` record name (used to validate shared input signs
     /// for stacked GDP INT8 decode and DSA input reuse).
@@ -706,16 +723,8 @@ impl Fitq2Catalog {
 
         let mut accounted: BTreeSet<String> = BTreeSet::new();
 
-        // 1. Validate every compact core keep-list projection (single uniform fq6 or plain8, rot=128).
-        let core_projections = core_projections(cfg, view, has_mtp, ranks)?;
-        let core_marker = core_projections
-            .values()
-            .next()
-            .context("NemoChonk FITQ 2.0 checkpoint has no compact core projections")?
-            .bits as u32;
-        let core_bits = u8::try_from(core_width(core_marker as usize))
-            .context("NemoChonk FITQ 2.0 core width overflows u8")?;
-        let core_mode = CoreNumericsMode::from_fitq2(core_bits, CoreView::Original)?;
+        // 1. Validate every compact projection and preserve its native storage marker.
+        let (core_mode, core_projections) = validated_projections(cfg, view, has_mtp, ranks)?;
         let mut core_sign_in = BTreeMap::new();
         for stem in core_projections.keys() {
             let weight = format!("{stem}.weight");
@@ -965,7 +974,6 @@ impl Fitq2Catalog {
 
         Ok(Self {
             core_mode,
-            core_marker,
             core_projections,
             core_sign_in,
             routed_manifest,
@@ -2700,7 +2708,7 @@ impl Fitq2Catalog {
         let (core, core_reason) = Request { routed: fitq_prefill::Mode::Exact, ..request }.resolve(|d| {
             if d.core == Policy::Int8 && request.core == fitq_prefill::Mode::Auto {
                 let path = bank()?;
-                check_stack_signs(cfg, &self.core_sign_in)?;
+                check_stack_signs(cfg, &self.core_sign_in, |stem| self.core_projections.get(stem).map(|p| p.bits))?;
                 self.check_dense_decode_bank(cfg, input.manifest(path)?.as_ref(), gpus, rows, mtp)?;
             }
             Ok(d.core)
@@ -2740,9 +2748,8 @@ impl Fitq2Catalog {
             }
         }
         // A lone GDP stack also counts as a partial build. Never hide it with a fallback.
-        let width = core_width(self.core_marker as usize);
-        let book = Exl3Codebook::FitqF32.native_name(self.core_marker as usize);
-        if let Some(key) = gdp_stack_key(cfg, gpus, width, book) {
+        let stacks = gdp_stacks(cfg, gpus, |stem| self.core_projections.get(stem).map(|p| p.bits))?;
+        for key in stacks.into_values() {
             if package_a8_stack(manifest, &key, rows.min(FITQ_A8_DECODE_MAX_ROWS))?.is_some() {
                 return Ok(());
             }
@@ -2782,7 +2789,7 @@ impl Fitq2Catalog {
 
 /// Verify fail-closed that `req.manifest_path` (`PROGRAMS.json`) and adjacent routed packages
 /// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_abi == 1`, all rank-owned dense
-/// `fitq_q4k6` / `fitq_plain8` row policies + programs, and all required RTX / MTP / Spark
+/// native FITQ row policies + programs, and all required RTX / MTP / Spark
 /// ungated `clamped_relu2` `v41_exl3.json` manifests plus runtime-required `libcuteafd_exl3.so`,
 /// trellis LUT, and packed route library/manifest artifacts). Refuses missing or pre-C5/C6
 /// MC-FITQ (`fitq_abi == 2` or omitted) program banks cleanly.
@@ -2879,9 +2886,12 @@ pub fn verify_fitq2_program_bank(
                 && row.get("bits").map_or(Some(6), Value::as_u64) == Some(width as u64)
         });
         let selected = matches.next().with_context(|| {
+            let hint = dense_codes_hint(dense_family, catalog.core_projections.iter()
+                .filter(|(stem, _)| req.mtp || !core::is_mtp_projection(stem))
+                .map(|(_, p)| p.bits)).map(|s| format!(". {s}")).unwrap_or_default();
             format!(
                 "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense row_policy for \
-                 [N={n}, K={k}], side={side}, K{width}, codebook={book}"
+                 [N={n}, K={k}], side={side}, K{width}, codebook={book}{hint}"
             )
         })?;
         ensure!(
@@ -2965,10 +2975,10 @@ pub fn verify_fitq2_program_bank(
         }
     }
     if decode.core == fitq_decode::Policy::Int8 {
-        check_stack_signs(cfg, &catalog.core_sign_in)?;
-        let width = core_width(catalog.core_marker as usize);
-        let book = Exl3Codebook::FitqF32.native_name(catalog.core_marker as usize);
-        if let Some(stack_key) = gdp_stack_key(cfg, req.rtx_gpus, width, book) {
+        check_stack_signs(cfg, &catalog.core_sign_in, |stem| catalog.core_projections.get(stem).map(|p| p.bits))?;
+        let stacks = gdp_stacks(cfg, req.rtx_gpus, |stem| catalog.core_projections.get(stem).map(|p| p.bits))?;
+        for stack_key in stacks.into_values() {
+            let book = stack_key.codebook();
             let stack_rows = req.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
             let bundle = package_a8_stack(&manifest, &stack_key, stack_rows)
                 .map_err(|err| {

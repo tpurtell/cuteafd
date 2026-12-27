@@ -527,7 +527,8 @@ _LING33_VISION_DECODED_RE = re.compile(
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
-                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE'}
+                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE', 'nemochonk': 'NemoChonk',
+                              'muse_glimmer': 'Muse-Glimmer'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -754,7 +755,15 @@ def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: b
     return manifest
 
 
-def _validate_dense_fitq2(values):
+def _check_dense_code(family, manifest_path, name, code, dense_codes):
+    if not isinstance(code, str) or code not in _FITQ2_ROUTED_MARKERS:
+        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
+    if code not in dense_codes:
+        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
+                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
+
+
+def _validate_dense_fitq2(family, values):
     config = checkpoint_config(values, default_model='')
     if config is None or _validate_fitq2_config(config) is None:
         return
@@ -762,7 +771,14 @@ def _validate_dense_fitq2(values):
     if snapshot is not None:
         manifest_path = snapshot / _FITQ2_MANIFEST
         if manifest_path.is_file() or manifest_path.is_symlink():
-            _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
+            manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
+            dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
+            tensors = manifest.get('tensors', {})
+            if not isinstance(tensors, dict):
+                raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: expected tensors map')
+            for name, record in tensors.items():
+                if isinstance(record, dict) and record.get('kind') == 'packed':
+                    _check_dense_code(family, manifest_path, name, record.get('code'), dense_codes)
 
 
 def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
@@ -844,11 +860,16 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
         draft = draft_prefix is not None and name.startswith(draft_prefix)
-        if kind == 'signs' or (not draft and _is_mtp_tensor(name, backbone_layers)):
+        if kind == 'signs':
+            continue
+        # NemoChonk binds the drafter's dense projections from this same bank.
+        # Keep its routed MTP experts out of trunk package selection.
+        routed = is_routed_tensor(name)
+        dense_mtp = family == 'nemochonk' and name.startswith('mtp_layers.') and not routed
+        if not draft and not dense_mtp and _is_mtp_tensor(name, backbone_layers):
             continue
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
-        routed = is_routed_tensor(name)
         # Stock fitq v2.0.1 Forms::decoded tensors for Ling-3.3-flash (#1404):
         # kv_a (plain8 rot_in=128 rot_out=64) and all 111 vision matrices (fq6 rot_in in {16,128} rot_out=1).
         if family == 'ling33' and not routed and kind in ('packed', 'plain8'):
@@ -925,11 +946,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
                     if family == 'qwen4_moe' and code != 'fq6' and code not in registry.QWEN4_MOE_EXTRA_DENSE_CODES:
                         raise ValueError(f'unsupported Qwen4 MoE core linear code {code!r} for {name} in {manifest_path}')
-                    if code not in _FITQ2_ROUTED_MARKERS:
-                        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
-                    if code not in dense_codes:
-                        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
-                                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
+                    _check_dense_code(family, manifest_path, name, code, dense_codes)
         if not routed:
             continue
         if kind != 'packed':
@@ -1092,7 +1109,7 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
-            _validate_dense_fitq2(values)
+            _validate_dense_fitq2(family, values)
         if family == 'ling3':
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
             if not 0 <= count <= 8:

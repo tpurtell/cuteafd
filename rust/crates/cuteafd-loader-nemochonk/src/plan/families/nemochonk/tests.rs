@@ -3536,7 +3536,7 @@ pub struct Fitq2FixtureOpts {
     /// Core code for every keep-list projection (`"fq6"` default or `"plain8"`).
     pub core_code: &'static str,
     /// Optional per-stem core code override (e.g. mixed core refusal tests).
-    pub core_code_override: Option<(String, &'static str)>,
+    pub core_code_overrides: Vec<(String, &'static str)>,
     /// Optional core keep-list stem forced to `Kind::Exact` BF16 (zero-fallback refusal test).
     pub exact_core_stem: Option<String>,
     /// Routed expert code list assigned round-robin across experts (e.g. `vec!["fq2p5", "fq3p5"]`).
@@ -3579,7 +3579,7 @@ impl Default for Fitq2FixtureOpts {
     fn default() -> Self {
         Self {
             core_code: "fq6",
-            core_code_override: None,
+            core_code_overrides: Vec::new(),
             exact_core_stem: None,
             routed_codes: vec!["fq2p5", "fq3p5"],
             layer_routed_codes: Vec::new(),
@@ -4052,9 +4052,9 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 continue;
             }
             let code = opts
-                .core_code_override
-                .as_ref()
-                .filter(|(s, _)| s == stem)
+                .core_code_overrides
+                .iter()
+                .find(|(s, _)| s == stem)
                 .map(|(_, c)| *c)
                 .unwrap_or(opts.core_code);
             let rot = if !applied_rot_override {
@@ -4997,7 +4997,7 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
             extra_progs.push(spec);
         }
     };
-    let mut core_book: Option<(usize, String)> = None;
+    let mut core_books = BTreeSet::new();
     for row in doc["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
         let out_prog = row["output_program"].as_str().unwrap();
         if out_prog.ends_with("_f32") {
@@ -5008,9 +5008,7 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
         let side = row["sharded_side"].as_u64().unwrap() as usize;
         let bits = row.get("bits").and_then(Value::as_u64).unwrap_or(6) as usize;
         let book = row["codebook"].as_str().unwrap().to_owned();
-        if core_book.is_none() {
-            core_book = Some((bits, book.clone()));
-        }
+        core_books.insert((bits, book.clone()));
         let owner = k_owners[&k];
         let a8_in = format!("trellis_input_k{k}_{book}_a8_decode");
         let a8_core = format!("{}_a8_decode", row["native_program"].as_str().unwrap());
@@ -5046,10 +5044,10 @@ pub fn augment_dense_a8(manifest_path: &Path, cfg: &NemoChonkConfig, worlds: &[u
             },
         }));
     }
-    let (bits, book) = core_book.unwrap();
     let mut stacks = Vec::new();
-    for &ranks in worlds {
-        if let Some(sk) = gdp_stack_key(cfg, ranks, bits, &book) {
+    for (bits, book) in core_books {
+        for &ranks in worlds {
+            let Some(sk) = gdp_stack_key(cfg, ranks, bits, &book) else { continue };
             let k = sk.input();
             let widths = sk.widths();
             let total_n = sk.output();
@@ -5362,7 +5360,7 @@ mod fitq2_native_tests {
             assert!(is_nemochonk_fitq2_config(&checkpoint.config));
             assert_eq!(
                 CoreNumericsMode::from_checkpoint_view(&cfg, &view, CoreView::Original).unwrap(),
-                CoreNumericsMode::Fitq2Native { bits: expected_bits }
+                CoreNumericsMode::Fitq2Native { uniform_width: Some(expected_bits as usize) }
             );
             assert!(
                 CoreNumericsMode::from_checkpoint_view(&cfg, &view, CoreView::K6Compact).is_err(),
@@ -5372,7 +5370,7 @@ mod fitq2_native_tests {
             // Fitq2Catalog validates all records exhaustively, core code, routed pairs, MTP, and vision.
             let cat = Fitq2Catalog::open(&cfg, &view, 1)
                 .unwrap_or_else(|e| panic!("{label}: Fitq2Catalog::open failed: {e:#}"));
-            assert_eq!(cat.core_mode, CoreNumericsMode::Fitq2Native { bits: expected_bits });
+            assert_eq!(cat.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(expected_bits as usize) });
             assert_eq!(
                 cat.routed_backend(),
                 RoutedBackend::Exl3 {
@@ -5701,8 +5699,8 @@ mod fitq2_native_tests {
             assert!(two[&scratch[0]] < one[&at(0, "nemochonk.head.trellis.scratch")]);
 
             for (ranks, mode, split) in [
-                (1, CoreNumericsMode::Fitq2Native { bits: 6 }, false),
-                (2, CoreNumericsMode::Fitq2Native { bits: 6 }, true),
+                (1, CoreNumericsMode::Fitq2Native { uniform_width: Some(6) }, false),
+                (2, CoreNumericsMode::Fitq2Native { uniform_width: Some(6) }, true),
                 (2, CoreNumericsMode::Exl3Compact { bits: 8 }, true),
                 (2, CoreNumericsMode::Bf16, false),
                 (2, CoreNumericsMode::Mxfp8W8A8, false),
@@ -5712,7 +5710,7 @@ mod fitq2_native_tests {
             }
             // Halves that are no whole H128 blocks cannot reproduce the whole head's transform.
             let odd = NemoChonkConfig { vocab_size: 128 * 3, ..cfg.clone() };
-            assert!(!splits_head(&odd, 2, CoreNumericsMode::Fitq2Native { bits: 6 }));
+            assert!(!splits_head(&odd, 2, CoreNumericsMode::Fitq2Native { uniform_width: Some(6) }));
         }
     }
 
@@ -5938,6 +5936,69 @@ mod fitq2_native_tests {
     }
 
     #[test]
+    fn fitq2_mixed_dense_staging_and_missing_program() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
+        let dir = tempfile::tempdir()?;
+        let cfg = write_fitq2(dir.path(), &nano_params_json(), &Fitq2FixtureOpts {
+            core_code: "fq4p5",
+            core_code_overrides: vec![("layers.0.attention.wq".into(), "fq1p5")],
+            quantized_mtp_linear: true,
+            ..Default::default()
+        });
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let manifest = view.fitq2().unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 2)?;
+        assert_eq!(cat.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: None });
+        assert_eq!(cat.core_projections["mtp_linear"].bits, FITQ_Q3K4P5);
+        let stacks = fitq2::gdp_stacks(&cfg, 2, |stem| cat.core_projections.get(stem).map(|p| p.bits))?;
+        assert_eq!(stacks.keys().copied().collect::<Vec<_>>(), [FITQ_Q3K4P5]);
+        let bank = tempfile::tempdir()?;
+        let path = write_synthetic_nemochonk_fitq2_program_bank(
+            bank.path(), &cfg, &cat,
+            &Fitq2BankFixtureOpts { rtx_worlds: vec![1, 2], ..Default::default() },
+        );
+        let mut req = fitq2::Fitq2ProgramBankRequest {
+            manifest_path: &path, rtx_gpus: 2, sparks: 0, onboard_layers: cfg.moe_blocks().len(),
+            mtp: true, decode_rows: 64, prefill_rows: 4096, prefill_waves: 1,
+            fitq_prefill: fitq_prefill::Request::Auto, fitq_decode: Default::default(),
+        };
+        fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
+        augment_dense_a8(&path, &cfg, &[1, 2]);
+        req.fitq_decode = "core:int8".parse::<cuteafd_loader_placement::plan::fitq_decode::Request>().unwrap().opt_in();
+        for ranks in [1, 2] {
+            req.rtx_gpus = ranks;
+            fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
+        }
+
+        let mut signs = cat.core_sign_in.clone();
+        let marker = |stem: &str| cat.core_projections.get(stem).map(|p| p.bits);
+        signs.insert("layers.0.attention.wq".into(), "independent".into());
+        fitq2::check_stack_signs(&cfg, &signs, marker)?;
+        let other = cfg.blocks.iter()
+            .find(|b| b.mixer_sublayer != 0 && matches!(b.mixer, BlockMixer::Gdp))
+            .unwrap().mixer_sublayer;
+        signs.insert(format!("layers.{other}.attention.wq"), "independent".into());
+        let err = fitq2::check_stack_signs(&cfg, &signs, marker).unwrap_err();
+        assert!(format!("{err:#}").contains("one shared sign_in"), "{err:#}");
+
+        for rank in 0..2 {
+            let plans = fitq2::plan_core_dense_staging(&cfg, &cat, manifest, rank, 2, false)?;
+            let q = plans.iter().find(|p| p.stem == "layers.0.attention.wq").unwrap();
+            assert_eq!(q.marker as usize, FITQ_FQ1P5);
+            assert_eq!(q.tile_transform, DenseTileTransform::Planar);
+            assert_eq!(q.tile_bytes, 48);
+            assert_eq!(q.payload_bytes, q.local_shape[0] * (q.local_shape[1] * 3 / 16 + 4));
+            workspace::trellis_scratch_bytes_for_decode(&cfg, &cat.core_projections, rank, 2, 64, 64, true)?;
+        }
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        doc["programs"].as_array_mut().unwrap().retain(|p| !p["name"].as_str().unwrap().ends_with("_fitq_fq1p5"));
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let err = fitq2::verify_fitq2_program_bank(&cfg, &cat, &req).unwrap_err();
+        assert!(format!("{err:#}").contains("fitq_fq1p5"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
     fn fitq2_native_refusals_rotation_mixed_core_bf16_fallback_stray_reply_ref_and_a8() {
         // 1. Non-128 record rotation (`rot_in=256`, `rot_out=512`) and ANY non-spec key in
         //    `quantization_config` (including `rotation=128`, `rotation=256`, or unknown keys)
@@ -5988,23 +6049,20 @@ mod fitq2_native_tests {
             );
         }
 
-        // 2. Mixed core codes (`output` plain8 while body is fq6) refused fail-closed!
+        // 2. The head may use plain8 beside an fq6 body.
         {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts {
                 core_code: "fq6",
-                core_code_override: Some(("output".into(), "plain8")),
+                core_code_overrides: vec![("output".into(), "plain8")],
                 ..Default::default()
             };
             let cfg = write_fitq2(dir.path(), &tiny_params_json(), &opts);
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-            let err = Fitq2Catalog::open(&cfg, &view, 1)
-                .err()
-                .expect("mixed fq6/plain8 core must fail closed");
-            assert!(
-                err.to_string().contains("uniform quantized core code"),
-                "unexpected mixed-core error: {err:#}"
-            );
+            let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+            assert_eq!(cat.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: None });
+            assert_eq!(cat.core_projections["output"].bits, 8);
+            assert_eq!(cat.core_projections["layers.0.attention.wq"].bits, FITQ_Q4K6);
         }
 
         // 3. Zero BF16 dequant fallback: exact BF16 on core keep-list OR routed expert refused!
@@ -8283,7 +8341,7 @@ mod fitq2_native_tests {
     #[test]
     fn mtp_linear_loads_as_legacy_bf16_or_quantized_core() {
         use crate::families::nemochonk::core::{self as nemochonk_core, MtpLinear};
-        use crate::families::nemochonk::fitq2::{core_code_marker, plan_core_exact_staging, Fitq2Catalog};
+        use crate::families::nemochonk::fitq2::{core_mode, plan_core_exact_staging, Fitq2Catalog};
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
 
         // Neither or both forms are refused; exactly one is taken.
@@ -8332,7 +8390,7 @@ mod fitq2_native_tests {
             let manifest = view.fitq2().expect("FITQ 2.0 manifest");
             let form = MtpLinear::in_fitq2(manifest).unwrap();
             assert_eq!(form.quantized(), quantized);
-            core_code_marker(&cfg, manifest).unwrap();
+            core_mode(&cfg, manifest).unwrap();
             let catalog = Fitq2Catalog::open(&cfg, &view, 1)
                 .unwrap_or_else(|e| panic!("catalog quantized={quantized}: {e:#}"));
             // A legacy BF16 mtp_linear is an exact MTP tensor; a #1079 one is not.
@@ -9862,7 +9920,7 @@ mod fitq2_native_tests {
             );
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
             let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
-            check_stack_signs(&cfg, &cat.core_sign_in).unwrap();
+            check_stack_signs(&cfg, &cat.core_sign_in, |stem| cat.core_projections.get(stem).map(|p| p.bits)).unwrap();
 
             // Mutating any GDP leaf sign_in fails closed.
             let mut bad_signs = cat.core_sign_in.clone();
@@ -9876,7 +9934,7 @@ mod fitq2_native_tests {
                 format!("layers.{first_gdp}.attention.wo_gate"),
                 "divergent_sign".into(),
             );
-            assert!(check_stack_signs(&cfg, &bad_signs).is_err(), "{label}: split sign_in must fail");
+            assert!(check_stack_signs(&cfg, &bad_signs, |stem| cat.core_projections.get(stem).map(|p| p.bits)).is_err(), "{label}: split sign_in must fail");
 
             for ranks in [1usize, 2] {
                 let compact = crate::families::nemochonk::fitq2::core_projections(&cfg, &view, true, ranks).unwrap();

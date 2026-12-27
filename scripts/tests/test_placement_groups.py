@@ -74,11 +74,11 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families)) == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 16 and len(dense.shapes_for(families)) == 387
+    assert len(families) == 16 and len(dense.shapes_for(families)) == 390
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 129
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 130
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"

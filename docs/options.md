@@ -2301,7 +2301,7 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
   On Qwen4 MoE and GLM Flash, a group with mixed codes runs one matrix at a time. On Hy4-flash, gate and up of the dense
   layer and of each shared expert run together where they have one code and one `sign_in` record, and one after the other
   elsewhere; the shared expert reuses the INT8 input of the latent down projection, in any code, for up to 64 rows.
-  NemoChonk's FITQ 2.0 core uses a single uniform code (`fq6` or `plain8`) across all core matrices, so mixed-code cores are refused at load. Matrices
+  NemoChonk runs the four GDP projections together when their codes match. For mixed codes it launches each projection separately. Matrices
   that run as one launch must name the same `sign_in` record in the checkpoint, as they do in every FITQ 2.0 checkpoint
   so far; if they don't, `auto` decodes at 16 bits and `int8` / `core:int8` is refused. On Qwen4 MoE, the start-up line
   `Qwen4 trellis input rotations` counts the groups that run as one launch (`int8_decode_stacks`).
@@ -2343,6 +2343,7 @@ the host BF16 head decoder.
 Qwen4 MoE also uses the dense-code option for `fq4p5`, `fq5` and `fq5p5` on the target model. A release includes
 these three widths. For a WIP slot set `CUTEAFD_WIP_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"` to build all three.
 The bundled FITQ drafter still requires an `fq6` core.
+NemoChonk and Muse-Glimmer builds also export all fourteen optional codes. NemoChonk reads the code of each core matrix independently, including the MTP drafter. Muse-Glimmer still requires fq6.
 Each requested code must be supported by at least one selected family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter. Only developer builds can
 activate that drafter.

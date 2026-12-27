@@ -642,7 +642,7 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
         assert {f"dense_trellis_k6_{row[key]}" for key in keys} <= listed, (name, code)
 
     def check_stacks(family, code):
-        for name, k, widths, _ in dense.A8_DECODE_STACKS[family]:
+        for name, k, widths, _ in dense.A8_DECODE_STACKS.get(family, ()):
             stack = stacks.get((k, widths, codes[code][0]))
             assert stack, f"no {name} of {family} in {code}"
             assert {f"dense_trellis_k6_{stack[key]}" for key in ("input_program", "core_program", "output_program")} <= listed
@@ -665,8 +665,11 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     extra = option(jobs["programs"], "--fitq-dense-codes").split(",")
     families = option(jobs["programs"], "--dense-trellis-families").split(",")
     assert used - {"fq6", "plain8"} <= set(extra) == set(dense.FITQ_EXTRA_CODES)
-    for family in dense.FITQ_EXTRA_FAMILIES:
-        assert family in families
+    # Glimmer has release programs but is outside the grouped placement export.
+    placement_fitq = set(dense.FITQ_EXTRA_FAMILIES) - {"glimmer"}
+    assert placement_fitq <= set(families)
+    assert placement_fitq == set(option(jobs["programs"], "--fitq-a8-decode-families").split(","))
+    for family in sorted(placement_fitq):
         for code in (*dense.fitq_extra_codes(family), "fq6", "plain8"):
             check_stacks(family, code)
         for name, k, n, side, *bits in dense.shapes_for((family,)):

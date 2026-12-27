@@ -783,7 +783,7 @@ include("{dsv4_rules}")
                 stamp = build / 'dsv4_programs.stamp'
                 return result.returncode, ' '.join(result.stderr.split()), stamp.read_text() if stamp.is_file() else ''
 
-        for family in ('HY4F', 'GLMF', 'GLM54', 'LING33', 'QWEN4_MOE'):
+        for family in ('HY4F', 'GLMF', 'GLM54', 'LING33', 'QWEN4_MOE', 'NEMOCHONK', 'MUSE_GLIMMER'):
             code, stderr, default = configure(family, [])
             self.assertEqual(code, 0, stderr)
             self.assertNotIn('--fitq-dense-codes', default)
@@ -796,7 +796,7 @@ include("{dsv4_rules}")
         for family, option, message in (('HY4F', 'fq5p5;fq0p25', 'names fq0p25; it takes fq0p5;fq0p75;fq1;fq1p25;fq1p5;fq1p75;fq2;fq2p5;fq3;fq3p5'),
                                         ('GLM54', 'fq6', 'names fq6'),
                                         # No dense family at all.
-                                        ('DSV4', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT or CUTEAFD_ENABLE_QWEN4_MOE_AOT')):
+                                        ('DSV4', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT')):
             code, stderr, _ = configure(family, [f'-DCUTEAFD_FITQ_DENSE_CODES={option}'])
             self.assertNotEqual(code, 0)
             self.assertIn(message, stderr)

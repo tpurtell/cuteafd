@@ -815,7 +815,6 @@ pub fn trellis_scratch_bytes_for_decode(
         return Ok(TrellisScratchBytes::default());
     }
     let mut a8_k_owners = BTreeMap::<usize, usize>::new();
-    let mut core_code: Option<(usize, &'static str)> = None;
     if dense_a8_decode {
         for (stem, proj) in compact_core {
             if stem == "output" {
@@ -835,9 +834,6 @@ pub fn trellis_scratch_bytes_for_decode(
                     .entry(k / ranks)
                     .and_modify(|v| *v = (*v).max(n))
                     .or_insert(n);
-            }
-            if core_code.is_none() && proj.codebook.is_fitq() {
-                core_code = Some((proj.width(), proj.codebook.native_name(proj.bits)));
             }
         }
     }
@@ -903,9 +899,10 @@ pub fn trellis_scratch_bytes_for_decode(
             None => *slot = Some(layout),
         }
     }
-    if dense_a8_decode {
-        if let (Some(body_layout), Some((bits, book))) = (body.as_mut(), core_code) {
-            if let Some(stack_key) = super::fitq2::gdp_stack_key(cfg, ranks, bits, book) {
+    if dense_a8_decode && compact_core.values().any(|p| p.codebook.is_fitq()) {
+        if let Some(body_layout) = body.as_mut() {
+            let stacks = super::fitq2::gdp_stacks(cfg, ranks, |stem| compact_core.get(stem).map(|p| p.bits))?;
+            for stack_key in stacks.into_values() {
                 let stack_rows = head_rows
                     .min(body_layout.rows)
                     .min(cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS);
