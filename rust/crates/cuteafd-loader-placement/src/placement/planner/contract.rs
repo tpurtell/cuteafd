@@ -309,6 +309,9 @@ pub enum ComponentKind {
         shape: Vec<ByteCurve>,
         offset: Option<ByteCurve>,
         deferred: bool,
+        /// Only policy reserves can be replaced. Runtime is also a reporting
+        /// category for physical occupancy such as context and loaded code.
+        replaceable: bool,
     },
     Sequential(Sequential),
     Reservation(Reservation),
@@ -339,6 +342,23 @@ impl Component {
         deferred: bool,
         maximum: u64,
     ) -> Self {
+        let replaceable = matches!(template.category, Category::Runtime | Category::Reserved);
+        Self::allocation_with_policy(template, bytes, deferred, maximum, replaceable)
+    }
+
+    /// A fixed physical owner kept in the allocation ledger under any reserve policy.
+    pub fn fixed_occupancy(template: Allocation, maximum: u64) -> Self {
+        let bytes = ByteCurve::fixed(template.bytes, maximum);
+        Self::allocation_with_policy(template, bytes, false, maximum, false)
+    }
+
+    fn allocation_with_policy(
+        template: Allocation,
+        bytes: ByteCurve,
+        deferred: bool,
+        maximum: u64,
+        replaceable: bool,
+    ) -> Self {
         let shape = template
             .shape
             .iter()
@@ -356,6 +376,7 @@ impl Component {
                 shape,
                 offset,
                 deferred,
+                replaceable,
             },
         }
     }
@@ -571,6 +592,7 @@ impl Contract {
                     shape,
                     offset,
                     deferred,
+                    ..
                 } => {
                     let mut allocation = template.clone();
                     allocation.bytes = bytes;

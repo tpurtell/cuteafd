@@ -775,7 +775,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
                         assert (path.name == "compare-sm-exports.py"
                                 and ast.unparse(node.slice) == "key"), (path, node.lineno)
     assert assembly == {"CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"}
-    assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES"}
+    assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES", "CUTEAFD_PLACEMENT_PROGRAM_WORKERS"}
     spec = importlib.util.spec_from_file_location("assembly_publisher", ROOT / "scripts/build/export-placement-inputs.py")
     publisher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publisher)

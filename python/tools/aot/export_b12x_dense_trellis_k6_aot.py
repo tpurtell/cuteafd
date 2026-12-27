@@ -24,6 +24,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
+from _fitq_aot import QWEN4_MOE_EXTRA_DENSE_CODES
 
 # (name, K, N, shard side): side 1 = output units, side 2 = input units.
 # Whole/replicated tensors use output units, as their EXL3 payload is unsliced.
@@ -604,7 +605,14 @@ FITQ_EXTRA_CODES = {
     "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
     "fq5p5": ("fitq_q3k5p5", 10355),
 }
-FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "glm54", "ling33")
+FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "glm54", "ling33", "qwen4moe")
+
+
+def fitq_extra_codes(family):
+    """Qwen4 has three additional target widths. A union build may request other families' codes too."""
+    if family == "qwen4moe":
+        return QWEN4_MOE_EXTRA_DENSE_CODES
+    return tuple(FITQ_EXTRA_CODES) if family in FITQ_EXTRA_FAMILIES else ()
 
 
 def shared_codebooks(families):
@@ -1102,13 +1110,16 @@ def fitq_a8_programs(shapes, shared):
 
 
 def fitq_extra_families(families, codes):
-    """The dense `families` that can have programs in the extra FITQ `codes`; refuses an unknown code or no family."""
+    """Require at least one active owner per code before adding any programs."""
     unknown = sorted(set(codes) - set(FITQ_EXTRA_CODES))
     if unknown:
         raise ValueError(f"no extra dense FITQ code {', '.join(unknown)}; takes {', '.join(FITQ_EXTRA_CODES)}")
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
+    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
+    if unowned:
+        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
 
 
@@ -1120,11 +1131,13 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_linear_aot, compile_trellis_linear_h128_a8_aot,
     )
-    shapes = [item for item in shapes_for(active)
-              if _bits(item) == 6 and any(_is_fitq_codebook(book) for book in _codebooks(item[0]))]
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
-        for name, k, n, side in shapes:
+        owners = tuple(family for family in active if code in fitq_extra_codes(family))
+        for item in shapes_for(owners):
+            if _bits(item) != 6 or not any(_is_fitq_codebook(b) for b in _codebooks(item[0])):
+                continue
+            name, k, n, side = item
             stem, a8 = f"trellis_{name}_{book}", _runs_a8(name)
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                           rotation_count=1, max_rows=4096, input_dtype="bf16")
@@ -1240,9 +1253,11 @@ def _a8_decode_keys(families, extra):
     one of an equal geometry, which may have no FITQ code (Hy4-flash's draft and NemoChonk's attention)."""
     keys = {(_key(item), book) for family in families for item in shapes_for((family,)) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
-    for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
-        if (_key(item), "fitq_q4k6") in keys:
-            keys.update(((*item[1:4], bits), book) for book, bits in extra)
+    for family in families:
+        allowed = {FITQ_EXTRA_CODES[code] for code in fitq_extra_codes(family)}
+        for item in shapes_for((family,)):
+            if (_key(item), "fitq_q4k6") in keys:
+                keys.update(((*item[1:4], bits), book) for book, bits in extra if (book, bits) in allowed)
     return keys
 
 

@@ -817,6 +817,26 @@ mod tests {
         })
     }
 
+    /// A request at the end of the context takes neither its own step nor the bridge down (#1471): an error inside the
+    /// bridge would end drafting for good, and the error itself ends the scheduler with all its requests.
+    #[test]
+    fn requests_at_the_end_of_the_context_leave_the_bridge_live() -> Result<()> {
+        use crate::shared::speculation::dflash::physical_tests::{at_the_end_of_the_context, draft_fixed, with_mla_fixture};
+        with_mla_fixture(false, false, true, |fixture, library, drafter, _, _| {
+            let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
+            let bridge = Bridge::Local { stream: Stream::new(device)?, terminal: Cell::new(TerminalState::Active) };
+            at_the_end_of_the_context(fixture, library, drafter, |&[end, far], left| {
+                let expected = if left < drafter.cfg.block { 0 } else { drafter.cfg.drafts() };
+                for (sequences, expected) in [(vec![end], vec![expected]), (vec![end, far], vec![expected, drafter.cfg.drafts()])] {
+                    let drafts = bridge.checked(|| draft_fixed(library, drafter, &sequences, None))
+                        .with_context(|| format!("{left} rows before the end"))?;
+                    assert_eq!(drafts.iter().map(|draft| draft.tokens.len()).collect::<Vec<_>>(), expected, "{left} rows left");
+                }
+                bridge.require_live()
+            })
+        })
+    }
+
     #[test]
     fn subwave_taps_match_full_chunk_bytes() -> Result<()> {
         let (rows, hidden, taps) = (4096, 7, 3);

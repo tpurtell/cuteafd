@@ -18,6 +18,7 @@ use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::placement::executor_modes::LING33;
 use cuteafd_loader_placement::placement::planner::*;
+use serving::{allowance, arena, buffer, physical_allowance, pinned, when};
 use cuteafd_loader_placement::placement::{
     bms::BmsCharges, graph_reserve, plan_hops, residual_homes, AttentionClass, AttentionPlacement,
     ExpertHome, ExpertRange, FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Onboard,
@@ -443,97 +444,12 @@ fn refusal(error: anyhow::Error) -> Refusal {
     invalid(format!("{error:#}"))
 }
 
-fn buffer(
-    id: impl Into<String>,
-    location: Location,
-    bytes: u64,
-    lifetime: Lifetime,
-    category: Category,
-    group: &str,
-    maximum: u64,
-) -> Option<Component> {
-    (bytes > 0).then(|| {
-        Component::allocation(
-            Allocation::buffer(id, location, bytes, lifetime, category, group),
-            ByteCurve::fixed(bytes, maximum),
-            false,
-            maximum,
-        )
-    })
-}
-
-fn arena(
-    layout: &WeightArenaLayout,
-    location: Location,
-    category: Category,
-    group: &str,
-    maximum: u64,
-) -> Option<Component> {
-    buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
-}
-
-fn pinned(uploads: &WeightArenaLayout, group: &'static str, maximum: u64) -> Vec<Component> {
-    pinned_tables(uploads)
-        .into_iter()
-        .filter_map(|(id, _, part)| {
-            buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)
-        })
-        .collect()
-}
-
-fn allowance(
-    location: Location,
-    bytes: u64,
-    lifetime: Lifetime,
-    source: String,
-    assumed: bool,
-    maximum: u64,
-) -> Option<Component> {
-    (bytes > 0).then(|| Component {
-        activation: Activation::always(),
-        bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }),
-    })
-}
-
-fn physical_allowance(
-    location: Location,
-    bytes: u64,
-    source: String,
-    assumed: bool,
-    maximum: u64,
-) -> Option<Component> {
-    (bytes > 0).then(|| Component {
-        activation: Activation::always(),
-        bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::PhysicalAllowance(Allowance {
-            location,
-            bytes,
-            lifetime: Lifetime::RESIDENT,
-            source,
-            assumed,
-        }),
-    })
-}
-
-fn when(
-    components: impl IntoIterator<Item = Component>,
-    activation: &Activation,
-) -> impl Iterator<Item = Component> {
-    let activation = activation.clone();
-    components
-        .into_iter()
-        .map(move |component| Component { activation: activation.clone(), ..component })
-}
-
 /// The routes that `gpu` keeps for the check of one call of a layer's experts.
 pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
     serving::RouteCheckOwners::id("ling33", gpu, slot, layer, call)
 }
 
-pub fn spark_location(rank: usize) -> Location {
-    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
-}
+pub use serving::spark_location;
 
 /// What the Sparks and card 0 exchange.
 pub fn spark_links(
@@ -952,7 +868,7 @@ impl Ling33Inputs {
             ));
         }
         for (_, wave) in &steps.uploads {
-            out.extend(pinned(wave, "uploaded step tables", maximum));
+            out.extend(pinned(pinned_tables(wave), "uploaded step tables", maximum));
         }
         out.extend(weight_arena_components(
             &card.arena,
@@ -1313,45 +1229,5 @@ impl Recipe for Ling33Inputs {
 
 /// Share of host memory for `PlanReport::host_ledger`.
 pub fn host_ledger(solved: &ResolvedPlan, quota: u64) -> Result<HostLayout, Refusal> {
-    use cuteafd_core::memory_layout::{Basis, Item, ItemLifetime};
-    let budget = solved
-        .budgets
-        .iter()
-        .find(|budget| budget.locations.contains(&Location::HOST))
-        .ok_or_else(|| invalid("no host budget"))?;
-    let available = budget.available()?;
-    let peak = solved
-        .phases
-        .iter()
-        .filter(|phase| phase.budget == budget.id)
-        .map(|phase| phase.owned + phase.opaque)
-        .max()
-        .unwrap_or(0);
-    let mut items = solved.items(Location::HOST)?;
-    items.extend(solved.items(Location::PINNED)?);
-    items.retain(|item| item.group != "host prefix cache");
-    let ready = items.iter().map(|item| item.bytes).sum::<u64>() + quota;
-    if peak > ready {
-        items.push(
-            Item::new(
-                Category::Staging,
-                "load phase above retained host owners",
-                "",
-                peak - ready,
-                Basis::Exact,
-            )
-            .with_lifetime(ItemLifetime::ReadyResident),
-        );
-    }
-    Ok(HostLayout {
-        total_bytes: budget.physical_bytes,
-        available_bytes: available,
-        reserve_bytes: budget.headroom,
-        host_budget_bytes: quota,
-        resident_bytes: peak.saturating_sub(quota),
-        deferred_bytes: 0,
-        headroom_bytes: available.saturating_sub(peak),
-        shortfall_bytes: peak.saturating_sub(available),
-        items,
-    })
+    serving::host_ledger(solved, quota, "Ling-3.3-flash")
 }

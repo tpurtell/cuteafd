@@ -1006,10 +1006,9 @@ impl Search<'_> {
     }
 }
 
-/// `GPU_RESERVE` / `SPARK_RESERVE` replace a device kind's whole reserve:
-/// anonymous runtime/reserved allocations and opaque allowances are dropped,
-/// and the budget keeps the override free instead. Physical driver costs,
-/// graph owners and named sampled occupancy survive: they are not reserves.
+/// `GPU_RESERVE` / `SPARK_RESERVE` replace policy reserves with explicit headroom.
+/// Keep fixed occupancy (planned context, pending code and BLAS), sampled
+/// occupancy, driver costs and graph owners charged in their original phases.
 pub fn apply_reserve_override(contract: &mut Contract, budgets: &mut [Budget]) {
     use cuteafd_core::memory_policy::{DeviceKind, MemoryPolicy};
     let policy = MemoryPolicy::current();
@@ -1027,16 +1026,18 @@ pub fn apply_reserve_override(contract: &mut Contract, budgets: &mut [Budget]) {
             ComponentKind::Allowance(allowance) => Some(allowance.location),
             // Explicit reserve replaces anonymous reserve owners, not physical driver costs.
             ComponentKind::PhysicalAllowance(_) | ComponentKind::DriverPageTables { .. } => None,
-            ComponentKind::Allocation { template, .. } if super::serving::is_blas_occupancy(template) => None,
-            ComponentKind::Allocation { template, .. } if matches!(template.category,
-                Category::Runtime | Category::Reserved) => Some(template.location),
+            ComponentKind::Allocation { template, replaceable: true, .. } => Some(template.location),
             _ => None,
         };
         !reserve.is_some_and(|location| overridden(&location))
     });
     for budget in budgets.iter_mut() {
         let Some(kind) = budget.locations.first().and_then(|location| kind(location.device)) else { continue };
-        if let Some(bytes) = policy.reserve_override(kind) { budget.headroom = bytes; }
+        if let Some(bytes) = policy.reserve_override(kind) {
+            // A plan's card baseline is physical occupancy, like a server's sample: the override keeps it.
+            let baseline = if kind == DeviceKind::Gpu && policy.unsampled_cards { budget.headroom.saturating_sub(bytes) } else { 0 };
+            budget.headroom = bytes + baseline;
+        }
     }
 }
 

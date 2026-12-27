@@ -4,7 +4,7 @@ use super::{
     cache::{host_cache_geometry, CacheLayout, INDEX_RATIO, PAGE_ROWS},
     launch::Launch,
     draft::{DraftHome, DraftRequest, Ling33Drafter},
-    placement::{spark_links, spark_location, Admitted, Draft, Ling33Inputs, Ling33Vision, Shortfall},
+    placement::{spark_links, Admitted, Draft, Ling33Inputs, Ling33Vision, Shortfall},
     routed,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -12,38 +12,14 @@ use cuteafd_core::memory_layout::Category;
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::{
     graph_reserve::{self, WorkingSet},
-    inventory::loaded_code_allowance,
-    planner::{serving::HostPrefixOwners, Allocation, Baseline, Budget, Context, Lifetime, Location, Phase, Refusal},
-    reserve, ArchContext, Onboard, PoolFacts, PoolMemory, ResidentWeights,
+    fitq2_admission::{budgets_and_code, lacks_memory},
+    planner::{serving::HostPrefixOwners, Allocation, Context, Lifetime, Location, Phase, Refusal},
+    Onboard, PoolFacts, PoolMemory, ResidentWeights,
 };
 use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_plan::plan::MediaMode;
 
-#[derive(Debug, Clone)]
-pub enum Cards {
-    /// Total VRAM bytes of each planned coordinator card.
-    Planned(Vec<u64>),
-    /// Measured free/limit VRAM of each card before loading weights.
-    Measured(Vec<MeasuredCard>),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct MeasuredCard {
-    pub physical: u64,
-    pub limit: u64,
-    pub free: u64,
-    /// Program code not loaded yet.
-    pub pending_code: u64,
-}
-
-impl Cards {
-    fn capacities(&self) -> Vec<u64> {
-        match self {
-            Self::Planned(cards) => cards.clone(),
-            Self::Measured(cards) => cards.iter().map(|c| c.physical.min(c.limit)).collect(),
-        }
-    }
-}
+pub use cuteafd_loader_placement::placement::fitq2_admission::{Cards, MeasuredCard};
 
 /// The drafter a launch was given.
 #[derive(Debug, Clone, Copy)]
@@ -104,21 +80,6 @@ pub fn graph_working_set(gpus: usize, decode_rows: usize) -> WorkingSet {
     WorkingSet { w1: scaled(base_mib), step_growth: 0, capture_growth: 20 * MIB }
 }
 
-fn budget(
-    id: String,
-    locations: Vec<Location>,
-    physical: u64,
-    limit: u64,
-    headroom: u64,
-    baseline: Baseline,
-) -> Budget {
-    Budget { id, locations, physical_bytes: physical, logical_bytes: limit, headroom, baseline }
-}
-
-fn forecast(occupied: u64, source: &str, assumed: bool) -> Baseline {
-    Baseline::Forecast { occupied, source: source.into(), assumed }
-}
-
 pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let launch = request.launch;
     let (cfg, shape, gpus) = (&launch.catalog.cfg, launch.shape, launch.shape.gpus);
@@ -176,7 +137,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     // A mark has the drafter's rings too, so fewer marks fit a budget.
     let draft_mark = draft.as_ref().map_or(Ok(0), |draft| draft.drafter.mark_bytes())?;
     let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state, draft_mark)?;
-    let (host_total, host_available) = request.host;
+    let host_total = request.host.0;
     let quota = if !host_cache {
         0
     } else {
@@ -203,60 +164,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         }),
     };
 
-    let (mut budgets, mut code) = (Vec::new(), Vec::new());
-    for gpu in 0..gpus {
-        let programs = launch.program_set_on(gpu, request.draft.map(|facts| facts.kv_cache))?;
-        let location = vec![Location::coordinator(gpu as u8)];
-        let headroom = reserve::gpu("ling33");
-        match &request.cards {
-            Cards::Planned(cards) => {
-                let arch = ArchContext::for_device("sm_120", cards[gpu]);
-                code.push(loaded_code_allowance("ling33", "fitq2", gpus == 2, gpu as u8, arch, Some(&programs)).bytes);
-                budgets.push(budget(
-                    format!("rtx{gpu}"),
-                    location,
-                    cards[gpu],
-                    cards[gpu],
-                    headroom,
-                    forecast(arch.context_bytes, "CUDA context of the card", true),
-                ));
-            }
-            Cards::Measured(cards) => {
-                let card = cards[gpu];
-                code.push(card.pending_code);
-                budgets.push(budget(
-                    format!("rtx{gpu}"),
-                    location,
-                    card.physical,
-                    card.limit,
-                    headroom,
-                    Baseline::Sampled {
-                        free: card.free,
-                        phase: Phase::Load,
-                        source: "Ling-3.3-flash sample before weights".into(),
-                    },
-                ));
-            }
-        }
-    }
-    budgets.extend(request.sparks.iter().enumerate().map(|(rank, &bytes)| {
-        budget(
-            format!("spark{rank}"),
-            vec![spark_location(rank)],
-            bytes,
-            bytes,
-            reserve::spark(),
-            forecast(0, "Spark worker owned by the serving process", false),
-        )
-    }));
-    budgets.push(budget(
-        "host".into(),
-        vec![Location::HOST, Location::PINNED],
-        host_total,
-        host_total,
-        reserve::host(host_total, reserve::DEFAULT_HOST_FLOOR),
-        forecast(host_total.saturating_sub(host_available), "host memory in use outside CuteAFD", false),
-    ));
+    let programs = (0..gpus).map(|gpu| launch.program_set_on(gpu, request.draft.map(|facts| facts.kv_cache))).collect::<Result<Vec<_>>>()?;
+    let (budgets, code) = budgets_and_code("ling33", "Ling-3.3-flash", &request.cards,
+        &request.sparks, request.host, &programs);
 
     let graph_reserve = (0..gpus)
         .map(|gpu| {
@@ -356,16 +266,6 @@ impl std::fmt::Display for TooSmall {
 }
 
 impl std::error::Error for TooSmall {}
-
-fn lacks_memory(refusal: &Refusal) -> bool {
-    matches!(
-        refusal,
-        Refusal::Capacity { .. }
-            | Refusal::PoolExceedsMemoryBound { .. }
-            | Refusal::FullContextShortfall { .. }
-            | Refusal::ResidentWeightLimit { .. }
-    )
-}
 
 fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
     let layout = match (gpus, sparks) {

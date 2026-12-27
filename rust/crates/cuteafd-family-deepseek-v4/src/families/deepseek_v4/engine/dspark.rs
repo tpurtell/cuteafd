@@ -118,6 +118,10 @@ impl<'a> Engine<'a> {
 
     /// Runtime width uses the same installed stages and decode-sized workspace.
     pub fn draft_width(&self, requests: &[DraftRequest<'_>], inputs: &[u32], block: usize) -> Result<Vec<Vec<u32>>> {
+        for request in requests {
+            ensure!(super::draft_fits(request.placement.len, block, self.max_context),
+                "dSpark block of width {block} at {} exceeds the window RoPE table", request.placement.len);
+        }
         crate::shared::experts::rtx::pair::submit(|| self.require_live(),
             || self.shutdown_submission(&mut []), || self.draft_width_inner(requests, inputs, block))
     }
@@ -327,6 +331,16 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn draft_fits_the_allocated_rotary_table() {
+        use super::super::draft_fits;
+        assert!(draft_fits(4091, 5, 4096));
+        assert!(!draft_fits(4092, 5, 4096));
+        assert!(!draft_fits(usize::MAX, 5, 4096));
+        assert!(draft_fits(62, 5, 64)); // even short contexts allocate WINDOW positions
+        assert!(!draft_fits(WINDOW - 4, 5, 64));
     }
 
     #[test]

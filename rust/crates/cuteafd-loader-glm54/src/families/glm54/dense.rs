@@ -2,12 +2,12 @@
 //!
 //! The memory plan and the engine both call [`DenseCore::resolve`], so what is priced is what runs, and a missing
 //! program is refused by tensor before any weight is loaded.
-use super::{catalog::{self, core_split, Operand, Role}, programs::{lists, Twins}, step::StepShape, Catalog, Stored, Tensor};
+use super::{catalog::{self, core_split, Operand, Role}, programs::{lists, Twins}, step::StepShape, Catalog, Tensor};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
 use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}};
-use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}, fitq2::Bf16Rows};
 use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -38,6 +38,9 @@ pub struct DenseCard {
     pub stacks: BTreeMap<String, A8StackKey>,
     /// `gate` and `up` of such a launch, side by side.
     pub joined_bytes: usize,
+    /// Peak host staging bytes required by [`Bf16Rows`] to decode this card's decoded dense matrices
+    /// (`embed_tokens`, input-rotated `lm_head`, or decoded `kv_a`) from a mounted snapshot.
+    pub decoded_host_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -225,21 +228,36 @@ impl DenseCore {
                     stacked.extend(stacks.iter().filter(|(_, key)| *key == stack).map(|(stem, key)| (stem.clone(), key.clone())));
                 }
             }
+            let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
+            let mut decoded_host_bytes = 0usize;
             let mut regions: Vec<(String, usize)> = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect();
             for (name, tensor) in dense(catalog) {
-                let dtype = match &tensor.stored {
-                    Stored::Fitq { .. } => continue,
-                    Stored::Exact(dtype) => dtype.clone(),
-                    // The host turns its rows into BF16.
-                    Stored::Int8Row => cuteafd_core::DType::Bf16,
-                };
+                let Some(dtype) = tensor.stored.device_dtype() else { continue };
                 let Some(share) = exact_share(name, tensor, gpu, gpus)? else { continue };
+                if tensor.stored.is_decoded() {
+                    let record = manifest.records.get(name)
+                        .with_context(|| format!("missing FITQ 2.0 record {name}"))?;
+                    let &[rows, cols] = share.as_slice() else {
+                        bail!("{name}: decoded tensor is not a 2D matrix ({share:?})");
+                    };
+                    decoded_host_bytes = decoded_host_bytes.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])?);
+                }
                 let element = if dtype == cuteafd_core::DType::F32 { 4 } else { 2 };
                 let bytes = share.iter().product::<usize>() * element;
-                let mut bf16 = |[n, k]: [usize; 2]| match validate_bf16_geometry(programs, k, n, shape.most_rows()).map_err(anyhow::Error::from)
-                    .and_then(|program| Ok([live_twin(programs, &program, twins)?, program])) {
-                    Ok(found) => out.programs.extend(found),
-                    Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error:#}")); }
+                let mut bf16 = |[n, k]: [usize; 2], optional_live: bool| {
+                    match validate_bf16_geometry(programs, k, n, shape.most_rows()) {
+                        Ok(program) => {
+                            let live = live_program_name(&program);
+                            if twins == Twins::Planned || lists(programs, |p| p == live) {
+                                out.programs.insert(live);
+                            } else if !optional_live {
+                                refused.insert(name.clone(), format!("(BF16 K{k} N{n}): no program {live}"));
+                                return;
+                            }
+                            out.programs.insert(program);
+                        }
+                        Err(error) => { refused.insert(name.clone(), format!("(BF16 K{k} N{n}): {error:#}")); }
+                    }
                 };
                 match tensor.role {
                     // The library multiplies it row by row, without a program of the manifest.
@@ -259,15 +277,15 @@ impl DenseCore {
                         ensure!(weights.stored == tensor.stored && weights.shape[1] == share[1],
                             "layer {layer}: the indexer's key projection and head weights do not join");
                         let joined = [share[0] + weights.shape[0], share[1]];
-                        bf16(joined);
+                        bf16(joined, false);
                         let prefix = name.strip_suffix("wk.weight").with_context(|| format!("{name} is not the indexer's key projection"))?;
                         regions.push((format!("{prefix}{INDEX_KW}"), joined[0] * joined[1] * element));
                         continue;
                     }
-                    Role::Layer { operand: Operand::KvA | Operand::IndexQ, .. } => bf16([share[0], share[1]]),
-                    _ if core_split(name.strip_suffix(".weight").unwrap_or(name), AttentionPlacement::Context).is_some() =>
-                        bf16([share[0], share[1]]),
-                    _ => {}
+                    Role::Layer { operand: Operand::KvA | Operand::IndexQ, .. } => bf16([share[0], share[1]], false),
+                    _ => if let Some(split) = core_split(name.strip_suffix(".weight").unwrap_or(name), AttentionPlacement::Context) {
+                        bf16([share[0], share[1]], gpus == 2 && split == CoreSplit::Input);
+                    }
                 }
                 regions.push((name.clone(), bytes));
             }
@@ -275,7 +293,7 @@ impl DenseCore {
             regions.push(("cos_sin".into(), shape.context * catalog.cfg.qk_rope_head_dim * 4));
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("glm54.weights.{gpu}"), regions)?,
-                staging, scratch, head_scratch, stacks: stacked, joined_bytes,
+                staging, scratch, head_scratch, stacks: stacked, joined_bytes, decoded_host_bytes,
             });
         }
         if let Some((tensor, reason)) = refused.first_key_value() {

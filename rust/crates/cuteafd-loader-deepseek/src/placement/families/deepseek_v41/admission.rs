@@ -702,7 +702,7 @@ fn install_pool_facts(plan: &mut ResolvedPlan, owners: &[Vec<Component>], pages:
         plan.facts.allocations.retain(|owner| !(owner.location == location && owner.category == Category::Kv));
         let mut total = 0u64;
         for component in components {
-            let ComponentKind::Allocation { template, shape, offset, deferred } = &component.kind else {
+            let ComponentKind::Allocation { template, shape, offset, deferred, .. } = &component.kind else {
                 return Err(Refusal::InvalidFact("V4.1 KV component is not an allocation".into()));
             };
             if template.location != location || template.category != Category::Kv

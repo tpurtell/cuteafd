@@ -50,12 +50,18 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
     let bytes = |id: &str| receivers.charges.iter().find(|owner| owner.id == format!("ling33.push.{id}")).map_or(0, |owner| owner.bytes as usize);
     let total = |place: fn(&Allocation) -> bool| receivers.charges.iter().filter(|owner| place(owner)).map(|owner| owner.bytes as usize).sum::<usize>();
     // Everything that the receivers allocate, counted again from their own plans.
-    let mut host = N * ring_bytes()? + receivers.dense.iter().sum::<usize>();
-    for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
-        assert_eq!(bytes(&format!("{rank}.ring")), ring_bytes()?);
-        let refs = layers.iter().collect::<Vec<_>>();
-        let push = RoutedPush::new(&refs, 0)?;
-        host += push.tail_bytes() + push.pinned_bytes() + push.coverage_bytes(package.view.snapshot())?;
+    let mut host = 0;
+    for (rank, demand) in group.demand()?.iter().enumerate() {
+        let mut peak = ring_bytes()?.max(demand.staging.staging_bytes);
+        if on_cards > 0 {
+            let refs = experts.cards[rank].iter().collect::<Vec<_>>();
+            let push = RoutedPush::new(&refs, 0)?;
+            peak = peak.max(push.pinned_bytes());
+            host += push.tail_bytes() + push.coverage_bytes(package.view.snapshot())?;
+        }
+        assert_eq!(bytes(&format!("{rank}.pinned_peak")), peak);
+        assert_eq!(receivers.dense[rank], demand.staging.bytes()?);
+        host += demand.staging.table_bytes + peak;
     }
     assert_eq!(total(|owner| [Location::HOST, Location::PINNED].contains(&owner.location)), host);
     let mut remote = 0;
@@ -207,7 +213,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
     let charged = pushed.inputs.weight_load.iter().filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
         .map(|a| a.bytes).sum::<u64>();
-    assert_eq!(charged, engine.max(tower_host_bytes(2, actual)?));
+    assert_eq!(charged, engine.max(alone_host_bytes(2, actual)?));
     Ok(())
 }
 

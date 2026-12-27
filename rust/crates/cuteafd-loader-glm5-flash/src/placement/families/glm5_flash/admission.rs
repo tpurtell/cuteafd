@@ -794,8 +794,9 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                         source: cuteafd_loader_placement::placement::sampled_baseline::source("GLM Flash context and selected modules"),
                     }) });
             } else {
-                add_demand(&mut contract, &Demand::new(gpu as u8, Category::Runtime, "context+modules", occupied,
-                    Basis::Calibrated), &[], format!("glmf.runtime.{gpu}"), p::Activation::always())?;
+                let context = p::Allocation::buffer(format!("glmf.runtime.{gpu}"), p::Location::coordinator(gpu as u8),
+                    occupied, p::Lifetime::RESIDENT, Category::Runtime, "context+modules");
+                contract.components.push(p::Component::fixed_occupancy(context, maximum));
             }
         }
     }
@@ -1524,18 +1525,10 @@ mod tests {
     #[test]
     fn tp2_draft_arenas_replace_only_immutable_physical_owners() -> anyhow::Result<()> {
         use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
-        use crate::{plan::testing::t, plan::testing::write_safetensors};
         use cuteafd_core::GqaPlaneKvLayout;
         let snapshot = tempfile::tempdir()?;
-        let config = serde_json::json!({"hidden_size":4096, "intermediate_size":12288, "num_hidden_layers":2,
-            "num_attention_heads":32, "num_key_value_heads":8, "head_dim":128, "vocab_size":154880,
-            "rms_norm_eps":1e-5, "sliding_window":2048, "rope_theta":10000,
-            "dflash_config":{"target_layer_ids":[0,8], "conv_group_size":16, "conv_kernel_size":2,
-                "mask_token_id":0, "selector_rank":256, "selector_top_k":16, "block_size":8}});
-        std::fs::write(snapshot.path().join("config.json"), config.to_string())?;
-        let draft = GlmDflashConfig::from_value(&config)?;
-        write_safetensors(&snapshot.path().join("model.safetensors"), &draft.tensor_shapes().into_iter()
-            .map(|(name, shape)| t(name, "BF16", &shape)).collect::<Vec<_>>());
+        crate::plan::testing::write_dflash2(snapshot.path(), 154880);
+        let draft = GlmDflashConfig::read(snapshot.path())?;
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4))?;
         for representation in [GlmDraftRepresentation::Fp8Only, GlmDraftRepresentation::Bf16Only] {
             let mut input = super::super::tests::inputs(&cfg, 2, 96 << 30);

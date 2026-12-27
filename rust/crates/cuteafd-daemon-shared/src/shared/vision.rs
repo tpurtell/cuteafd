@@ -230,6 +230,17 @@ impl TowerSpec {
 fn tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
     tower_catalog_matching(snapshot, |name| name.starts_with(prefix))
 }
+/// [`tower_catalog`] of a FITQ 2.0 package, whose shard headers hold keys like `p123` instead of tensor names.
+fn fitq_tower_catalog(snapshot: &Path, prefix: &str) -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    let unsupported = |error: String| VisionError::Unsupported(error);
+    let view = CheckpointView::select(snapshot, CoreView::Original).map_err(|e| unsupported(e.to_string()))?;
+    let manifest = view.fitq2().ok_or_else(|| unsupported("FITQ 2.0 manifest missing".into()))?;
+    let tensors = manifest.exact_tensors(prefix).map_err(|e| unsupported(format!("{e:#}")))?;
+    Ok(tensors.into_iter().map(|(name, (shard, metadata))|
+        (name.to_owned(), (snapshot.join(shard), SafetensorsTensorMetadata { name: name.to_owned(), ..metadata.clone() })))
+        .collect())
+}
 fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
     -> Result<BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>> {
     let mut files = BTreeSet::new();
@@ -552,7 +563,7 @@ impl TowerSpec {
                     let block = (max_chunk_bytes / stride).min(cuteafd_loader_io::formats::fitq2::DECODE_ROWS)
                         / matrix.row_step() * matrix.row_step();
                     if read.transform != ReadTransform::Direct || block == 0 || rows * stride != resident {
-                        return Err(VisionError::Unsupported(format!("invalid Ling upload extent for {}", m.name)));
+                        return Err(VisionError::Unsupported(format!("invalid FITQ vision upload extent for {}", m.name)));
                     }
                     for start in (0..rows).step_by(block) {
                         let end = (start + block).min(rows);

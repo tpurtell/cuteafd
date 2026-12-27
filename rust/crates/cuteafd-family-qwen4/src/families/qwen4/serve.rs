@@ -291,12 +291,19 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _ = ready.send(Err(anyhow::anyhow!("Qwen4 MoE live decode requires explicit vision off")));
         return Ok(());
     }
-    args.serving_encoder = match super::media::ReadyVision::plan(
-        &args, opened.cfg.architecture, vision, remote.as_ref(),
-    ) {
-        Ok(encoder) => encoder,
-        Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
-    };
+    use cuteafd_loader_plan::plan::MediaMode;
+    // Direct FITQ starts can choose a card only after sampling the loaded programs.
+    // A launcher-selected card is already pinned and must stay on that physical device.
+    if opened.fitq2.is_some() && remote.is_none() && matches!(vision, MediaMode::Auto | MediaMode::Rtx(None)) {
+        args.fitq2_vision = Some((vision, media_cache_bytes));
+    } else {
+        args.serving_encoder = match super::media::ReadyVision::plan(
+            &args, opened.cfg.architecture, vision, remote.as_ref(),
+        ) {
+            Ok(encoder) => encoder,
+            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+        };
+    }
     let (prefix, bytes) = if args.serving_encoder.is_some() {
         match prefix.with_media_headroom(media_cache_bytes) {
             Ok(resolved) => resolved,
@@ -354,10 +361,15 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let observe = opened.fitq2.as_ref().is_some_and(|fitq2| fitq2.topology.rtx_ranks == 2)
         && tracing::enabled!(target: "cuteafd::fitq2_memory", tracing::Level::TRACE);
     let startup = observe_startup(observe, "fitq2/workspaces");
-    let result = opened.with_engine_media(&args, || {
-        let vision = super::media::ReadyVision::load(
-            &args, &opened.library, opened.cfg.architecture, vision, bytes, remote,
-        )?;
+    let result = opened.with_engine_media(&args, |admitted| {
+        let vision = if admitted.serving_encoder.is_some() {
+            super::media::ReadyVision::load(
+                admitted, &opened.library, opened.cfg.architecture, vision,
+                usize::try_from(admitted.planner_media_cache_bytes)?, remote,
+            )?
+        } else {
+            None
+        };
         let records = vision.as_ref().map(|vision| vision.push.records()).unwrap_or_default();
         *prepared.borrow_mut() = vision;
         Ok(records)
@@ -366,7 +378,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
         media_push.commit()?;
         let preparer = vision.as_ref().map(|vision| vision.preparer.clone());
-        crate::shared::memory::budget::set_media_cache_bytes(if vision.is_some() { bytes as u64 } else { 0 });
+        let bytes = vision.as_ref().map_or(0, |vision| vision.cache_bytes);
+        crate::shared::memory::budget::set_media_cache_bytes(bytes as u64);
         let encoder = vision.map_or(crate::shared::qwen::Encoder::Off, |vision| vision.encoder);
         let health = encoder.health_handle();
         let mut media = MediaAdmission::new(EmbeddingCache::new(bytes), encoder, 16);
@@ -488,10 +501,12 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         if self.block() { return super::dflash::restore(self.engine, placement, frontier, draft); }
         super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
     }
-    // Flash Next keeps the point in front of the answer by default; adding this one needs its own hardware run.
+    // Only the MoE names a header, so the default below is the MoE's. Flash Next keeps the point in front of the answer;
+    // adding this one there needs its own hardware run.
     fn user_header(&self) -> Option<(&str, &str)> {
         (self.engine.cfg.architecture == Qwen4Architecture::Moe).then_some(crate::shared::prefix::CHATML_USER)
     }
+    fn shared_start_by_default(&self) -> bool { true }
     // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
     fn open_draft_at_points(&self) -> bool { !self.block() }
     fn needs_snapshot_filter(&self, neural: bool) -> bool { neural && !self.block() }

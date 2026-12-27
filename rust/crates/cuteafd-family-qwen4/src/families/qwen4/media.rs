@@ -101,7 +101,7 @@ fn warn_cache_capacity(cache_bytes: usize, max_tokens: usize, width: usize) -> R
     Ok(())
 }
 
-fn validated_tower_spec(
+pub(super) fn validated_tower_spec(
     snapshot: &std::path::Path,
     arch: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture,
     mode: MediaMode,

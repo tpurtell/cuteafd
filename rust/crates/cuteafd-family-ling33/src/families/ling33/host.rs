@@ -8,14 +8,13 @@ use super::{
 };
 use crate::shared::{
     dense_trellis::CoreHead,
-    experts::{rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, pair::Pair, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
-        staging::RouteStaging},
+    experts::rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, pair::Pair, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
     memory::{device::{copy_device_ordered, Stream}, Tag},
     peer_split::RankDevice,
     prefill_pipeline::ReplyOrigins,
     prefix::view,
     spark_intake::SparkLink,
-    spark_waves::{single_reply_eligible, WaveTicket},
+    spark_waves::{PrefillRequestPlanes, WaveSend, WaveTicket},
     vision::still,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -82,6 +81,8 @@ pub struct Exchange {
     pub decode: bool,
     /// The rows of several requests in one unit.
     pub packed: bool,
+    /// Registered `RequestPlane` wire pointer selected for a prefill send (`None` for decode or land).
+    pub request_plane: Option<usize>,
 }
 
 /// Stands in for the link: it sends and computes nothing, and keeps what the host asked of it.
@@ -120,6 +121,8 @@ pub struct Host<'a> {
     /// Layers whose experts are on the cards.
     pub onboard: BTreeSet<usize>,
     pub spark: Option<SparkLink<'a>>,
+    /// Registered per-prefill-slot GPU wire planes (`Buf::Wire` on GPU 0) for `Waves::send_from`.
+    prefill_planes: PrefillRequestPlanes,
     /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
     head: Option<(CoreHead<'a>, usize)>,
     pub taps: Option<Box<dyn Taps + 'a>>,
@@ -128,6 +131,8 @@ pub struct Host<'a> {
     requests: u64,
     #[cfg(test)]
     pub(super) recorded: Option<Recorded>,
+    #[cfg(test)]
+    pub(super) test_exchange: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
 }
 
 impl<'a> Host<'a> {
@@ -155,8 +160,15 @@ impl<'a> Host<'a> {
                 Some(Cards::Two(pair))
             }
         };
+        // SAFETY: GPU 0 writes each prefill slot's `wire` buffer on `lead.stream` before
+        // `SendExperts` and never rewrites it until `LandExperts` queues `Waves::land`;
+        // `Backend` declares `host` ahead of `engine` and `Backend::terminate` quiesces QPs,
+        // drains streams, drains copies, and releases `spark` under `fatal_drain` before
+        // `engine` can free `gpu.waves`.
+        let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(lead.prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
-        Ok(Self { experts: cards, onboard, spark, head, taps: None, usage: None, requests: 0, #[cfg(test)] recorded: None })
+        Ok(Self { experts: cards, onboard, spark, prefill_planes, head, taps: None, usage: None, requests: 0,
+            #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None })
     }
 
     fn head(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Option<(CoreHead<'a>, usize)>> {
@@ -173,9 +185,23 @@ impl<'a> Host<'a> {
     #[cfg(test)]
     pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, on_sparks: &[usize]) -> Result<Self> {
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed && !on_sparks.contains(&layer.layer)).map(|layer| layer.layer).collect();
-        Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0,
-            recorded: (!on_sparks.is_empty()).then(Recorded::default) })
+        // SAFETY: as `Self::new`.
+        let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
+        Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0,
+            recorded: (!on_sparks.is_empty()).then(Recorded::default), test_exchange: None })
     }
+
+    fn spark_send(&mut self) -> Result<(&PrefillRequestPlanes, &mut crate::shared::spark_waves::Waves<'a>)> {
+        #[cfg(test)]
+        if let Some(mock) = &mut self.test_exchange {
+            return Ok((&self.prefill_planes, &mut mock.waves));
+        }
+        let waves = self.spark.as_mut().context("Ling-3.3 has no Sparks")?.exchange()?;
+        Ok((&self.prefill_planes, waves))
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefill_planes(&self) -> &PrefillRequestPlanes { &self.prefill_planes }
 
     /// Everything allocated for the LM head and the counters of the routes. The experts on the cards report through
     /// [`Self::card_receipts`], and the Sparks' link checks its own owners when it is made.
@@ -304,28 +330,42 @@ impl StepHost for Call<'_, '_> {
         self.count(&call, stream)?;
         let (cfg, job) = (self.engine.cfg.clone(), &mut *self.job);
         ensure!(job.sent.is_none(), "Ling-3.3's step already waits for experts");
+        ensure!(job.decode == (call.wave == 0), "Ling-3.3 expert call decode={} disagrees with wave {}", job.decode, call.wave);
+        let slot = if job.decode { 0 } else { call.wave - 1 };
         let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         self.host.requests += 1;
         let (id, rows, layer) = (self.host.requests, call.rows, call.layer);
         #[cfg(test)]
         if let Some(recorded) = &self.host.recorded {
-            recorded.borrow_mut().push(Exchange { landed: false, layer, rows, decode: job.decode, packed: job.origins.is_some() });
+            let plane = self.host.prefill_planes.select(job.decode, slot, call.input)?;
+            recorded.borrow_mut().push(Exchange {
+                landed: false,
+                layer,
+                rows,
+                decode: job.decode,
+                packed: job.origins.is_some(),
+                request_plane: plane.map(|p| p.slice().ptr as usize),
+            });
             job.sent = Some(Sent::Noted(rows));
             return Ok(());
         }
-        let combined = job.origins.as_ref().map_or_else(|| single_reply_eligible(rows, kind), |origins| origins.combined_reply_eligible());
-        let origins = job.origins.clone();
-        let waves = self.host.spark.as_mut().context("Ling-3.3 has no Sparks")?.exchange()?;
-        let layout = RouteStaging::new(rows, cfg.topk, cfg.hidden + cfg.hidden / 32)?;
-        // SAFETY: the three buffers hold this call's rows in stream order, and are copied before later work on the
-        // stream writes them again.
+        let send = WaveSend {
+            decode: job.decode,
+            slot,
+            rows,
+            topk: cfg.topk,
+            wire_row_bytes: cfg.hidden + cfg.hidden / 32,
+            sources: [call.route_ids, call.route_weights, call.input],
+            origins: job.origins.clone(),
+        };
+        let (planes, waves) = self.host.spark_send()?;
+        // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
+        // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`
+        // releases all Spark MR registrations before `Engine` drops `gpu.waves`.
         job.sent = Some(Sent::Wave(unsafe {
-            waves.send(rows, waves.compact_payload(rows), layout, [call.route_ids, call.route_weights, call.input], stream, combined,
-                Box::new(move |routes, wire| {
-                    let mut request = request(&cfg, id, layer, rows, kind, routes, wire)?;
-                    if let Some(origins) = origins { origins.apply(&mut request)?; }
-                    Ok(request)
-                }))?
+            planes.send(waves, send, stream, Box::new(move |routes, wire| {
+                request(&cfg, id, layer, rows, kind, routes, wire)
+            }))?
         }));
         Ok(())
     }
@@ -369,11 +409,25 @@ impl StepHost for Call<'_, '_> {
             #[cfg(test)]
             Sent::Noted(_) => {
                 let recorded = self.host.recorded.as_ref().context("a noted call without its record")?;
-                recorded.borrow_mut().push(Exchange { landed: true, layer: call.layer, rows, decode: self.job.decode, packed: self.job.origins.is_some() });
+                recorded.borrow_mut().push(Exchange {
+                    landed: true,
+                    layer: call.layer,
+                    rows,
+                    decode: self.job.decode,
+                    packed: self.job.origins.is_some(),
+                    request_plane: None,
+                });
                 return Ok(());
             }
         };
         let slot = ticket.slot();
+        #[cfg(test)]
+        if let Some(mock) = &mut self.host.test_exchange {
+            mock.wait_landed(&ticket)?;
+            mock.waves.land(ticket, stream)?;
+            // SAFETY: the reply has landed on this stream, and both buffers hold `rows` rows.
+            return unsafe { mock.waves.reduce(slot, call.shared.ptr.cast(), call.out.ptr.cast(), rows, stream) };
+        }
         let waves = self.host.spark.as_mut().context("Ling-3.3 has no Sparks")?.exchange()?;
         waves.land(ticket, stream)?;
         // SAFETY: the reply has landed on this stream, and both buffers hold `rows` rows.

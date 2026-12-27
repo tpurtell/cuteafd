@@ -15,9 +15,10 @@ use crate::plan::LING33;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::formats::fitq2::{
-    rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging,
+    rank_arena_layout, resident_accounting, ResidentAccounting,
 };
-use cuteafd_loader_placement::placement::{inventory::ProgramSet, SparkWorkingSet};
+use cuteafd_loader_placement::placement::{fitq2_admission::{self, rising}, inventory::ProgramSet};
+pub use cuteafd_loader_placement::placement::fitq2_admission::SparkCharge;
 use cuteafd_loader_placement::plan::{
     checkpoint::CheckpointView,
     fitq_decode::{self, Decision, RoutedPrograms},
@@ -119,14 +120,6 @@ pub struct CardExperts {
     pub workspace: Vec<[u64; 2]>,
     /// `scratch[n - 1]` is the list of individual scratch allocations on one card for `n` onboarded layers.
     pub scratch: Vec<Vec<u64>>,
-}
-
-/// What one Spark rank allocates for its offboarded routed layers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SparkCharge {
-    pub experts: u64,
-    pub owners: u64,
-    pub runtime: u64,
 }
 
 impl Launch {
@@ -291,10 +284,7 @@ impl Launch {
                 .max(lanes)
                 .max(self.dense.cards[gpu].exact_mount_host_bytes)
                 .max(self.dense.cards[gpu].decoded_host_bytes as u64);
-            let card_arenas = (1..=staged.len())
-                .map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held])))
-                .collect::<Result<Vec<_>>>()?;
-            arenas.push(card_arenas);
+            arenas.push(fitq2_admission::card_arenas(gpu, &staged)?);
         }
         // Compute per-class-set workspace once (at most 2 subsets: `[Unclamped]` for `held <= 60`,
         // `[Unclamped, Clamp10]` for `held >= 61`) and map each `held in 1..=order.len()` to its exact bound packages.
@@ -364,12 +354,7 @@ impl Launch {
                 }
                 let spark_layers = &order[held..];
                 let spark_classes = routed::classes_for_layers(&self.catalog.cfg, spark_layers);
-                let working = SparkWorkingSet {
-                    rtx_layers: sorted(&order[..held]),
-                    spark_layers: sorted(spark_layers),
-                    spark_ranks: sparks,
-                    prefill_lanes: 1,
-                };
+                let working = fitq2_admission::working_set(&order, held, sparks);
                 staged_by_rank
                     .iter()
                     .enumerate()
@@ -430,10 +415,8 @@ impl Launch {
     /// Average bits per routed expert weight (tiles only, excluding scales and signs).
     pub fn expert_bits(&self) -> Result<f64> {
         let staged = self.bank.card_layers(&self.view, 0, &self.order())?;
-        let tiles = resident_accounting(&[], &[], &rising(&staged))?.routed_matrix_bytes.tiles
-            * self.bank.cards as u64;
-        let (cfg, layers) = (&self.catalog.cfg, staged.len());
-        Ok((tiles * 8) as f64 / (layers * cfg.experts * 3 * cfg.hidden * cfg.moe_intermediate) as f64)
+        let cfg = &self.catalog.cfg;
+        fitq2_admission::expert_bits(&staged, self.bank.cards, cfg.experts, cfg.hidden, cfg.moe_intermediate)
     }
 
     /// Exact resident weight accounting (`other_bytes == 0`) for card 0 plus its routed experts
@@ -446,27 +429,7 @@ impl Launch {
             self.bank.card_layers(&self.view, 0, &order[..held])?
         };
         let card = &self.dense.cards[0];
-        let mut accounting = resident_accounting(&[], &card.staging, &rising(&staged))?;
-        let plain = (card.arena.payload_bytes() as u64)
-            .checked_sub(accounting.dense_matrix_bytes.total()?)
-            .context("Ling-3.3-flash dense arena is smaller than its encoded matrices")?;
-        let padding = card.arena.padding_bytes() as u64;
-        accounting.total_resident_bytes += plain + padding - accounting.dense_arena_alignment_bytes;
-        accounting.exact_bytes = plain;
-        accounting.dense_arena_alignment_bytes = padding;
-        accounting.validate()?;
-        Ok(accounting)
+        fitq2_admission::card_accounting(&card.arena, &card.staging, &staged,
+            "Ling-3.3-flash dense arena is smaller than its encoded matrices")
     }
-}
-
-fn sorted(layers: &[usize]) -> Vec<usize> {
-    let mut layers = layers.to_vec();
-    layers.sort_unstable();
-    layers
-}
-
-fn rising(staged: &[(usize, RoutedLayerStaging)]) -> Vec<&RoutedLayerStaging> {
-    let mut staged = staged.iter().collect::<Vec<_>>();
-    staged.sort_by_key(|(layer, _)| *layer);
-    staged.into_iter().map(|(_, plan)| plan).collect()
 }

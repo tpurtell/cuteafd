@@ -951,6 +951,8 @@ mod tests {
                 assert!(matches!(now.budgets[rank].baseline, planner::Baseline::Forecast { occupied: 0, .. }));
                 for phase in [Phase::Load, Phase::Ready, Phase::Growth] {
                     let items = now.items_at(Location::coordinator(rank as u8), phase)?;
+                    assert_eq!(items.iter().filter(|item| item.group == "Step-5 pending code")
+                        .map(|item| item.bytes).sum::<u64>(), input.pending_code[rank]);
                     let owners = items.iter().filter(|item| cuteafd_loader_placement::placement::sampled_baseline::is_source(&item.group)).collect::<Vec<_>>();
                     assert_eq!(owners.len(), usize::from(bytes > 0));
                     assert_eq!(owners.iter().map(|owner| owner.bytes).sum::<u64>(), bytes);

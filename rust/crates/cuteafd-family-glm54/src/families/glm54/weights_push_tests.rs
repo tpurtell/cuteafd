@@ -123,3 +123,116 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
         },
     )
 }
+
+/// Stock `fitq v2.0.1` mount-vs-push parity on BOTH TP1 and TP2 with:
+/// - `--head fq6` (`lm_head.weight` `Kind::InputRotated` `rot_in=128, rot_out=1`)
+/// - Decoded trunk `kv_a_proj_with_mqa` (`Kind::Decoded` `rot_in=128, rot_out=64`)
+/// - `--protect auto` BF16 `shared_experts.{gate,up,down}_proj`, dense `mlp.down_proj`, and `self_attn.o_proj`
+///   (verifying TP2 column-split along K matches bit-for-bit between mount and push!).
+#[test]
+fn stock_fitq2_pushed_group_matches_mounted_with_bf16_tp2_down_and_fq6_head() -> Result<()> {
+    let model = tempfile::tempdir()?;
+    let installed = tempfile::tempdir()?;
+    let cfg = GlmLoopConfig {
+        hidden: 512,
+        heads: 4,
+        q_lora_rank: 256,
+        kv_lora_rank: 256,
+        index_heads: 16,
+        dense_intermediate: 512,
+        moe_intermediate: 512,
+        experts: 16,
+        ..testing::small()
+    };
+    let root = model.path();
+    let keep = |name: &str| {
+        name.ends_with(".self_attn.q_a_proj.weight")
+            || (name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") && !name.contains(".layers.0."))
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+            || name.ends_with(".layers.0.mlp.down_proj.weight")
+            || name.ends_with(".layers.1.self_attn.o_proj.weight")
+    };
+    testing::write_stock_fitq2(&cfg, root, keep, |_| "fq6", testing::expert_code, true, |_| {});
+    let view = CheckpointView::select(root, CoreView::Original)?;
+    let file = std::fs::OpenOptions::new().write(true).open(root.join("model.safetensors"))?;
+    for (name, record) in &view.fitq2().unwrap().records {
+        // Leave already-filled decoded fq6 records (lm_head, L0 kv_a, vision) & their signs intact;
+        // populate exact BF16/F32 tensors, int8row embedding codes, and non-decoded encoded records.
+        if name == catalog::HEAD
+            || name.starts_with("HEAD.in.")
+            || name.starts_with(catalog::VISION)
+            || name.starts_with("VISION.in.")
+            || name.ends_with(".layers.0.self_attn.kv_a_proj_with_mqa.weight")
+            || name == "L0.in.core.k512"
+        {
+            continue;
+        }
+        for (field, part) in &record.parts {
+            if field == "data" || field == "u8" || field == "streams" || field == "s_row" || field == "out_signs" || field == "bits" {
+                let dtype = match part.dtype {
+                    cuteafd_core::DType::F32 => "F32",
+                    cuteafd_core::DType::Bf16 => "BF16",
+                    _ => "U8",
+                };
+                let data = patterned_bytes(part.byte_offset, dtype, part.byte_length as usize);
+                file.write_all_at(&data, part.byte_offset)?;
+            }
+        }
+    }
+    setxattr(root, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+    setxattr(root.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+    let view = CheckpointView::select(root, CoreView::Original)?;
+    let catalog = testing::open(cfg, &view)?;
+    let programs = testing::install(
+        installed.path(),
+        &catalog.cfg,
+        catalog.routed_programs(&view)?,
+        |_| 1 << 20,
+    );
+    check_stock::<1>(&view, &catalog, &programs)?;
+    check_stock::<2>(&view, &catalog, &programs)
+}
+
+fn check_stock<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Path) -> Result<()> {
+    let context = (1 << 16) + 128;
+    let launch = Launch::open(
+        view,
+        catalog.clone().into(),
+        &LaunchRequest {
+            purpose: Purpose::Plan,
+            programs,
+            sms: &[188; N],
+            sparks: 2,
+            decode_rows: 64,
+            prefill_rows: 256,
+            waves: 1,
+            context,
+            sequences: 4,
+            prefill: fitq_prefill::Request::Auto,
+            decode: fitq_decode::Request::AUTO,
+        },
+    )?;
+    let group = Group::<N>::new(&launch)?;
+    let budgets = group.demand()?.map(|d| d.staging.bytes().unwrap());
+    let mut layers = Vec::new();
+    for rank in 0..N {
+        let mut staged = launch.bank.card_layers(view, rank, &[catalog.cfg.first_moe_layer])?;
+        layers.push(staged.remove(0).1);
+    }
+    push_fitq2_dense::check_group_landing(
+        view,
+        group.layouts(),
+        group.contract(&|view, rank, staging| group.selection(view, rank, staging)),
+        budgets,
+        &layers.try_into().unwrap(),
+        |rank| {
+            let card = &launch.dense.cards[rank];
+            let mut sink = HostArenaSink::new(card.arena.clone());
+            let plan = fills(catalog, view, card, rank, N)?;
+            stage(view, &catalog.cfg, &plan, context, &mut sink)?;
+            stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
+            Ok(sink)
+        },
+    )
+}

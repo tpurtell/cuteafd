@@ -286,6 +286,10 @@ impl Context {
     pub fn automatic(maximum: u64) -> Self { Self { maximum, pin: Pin::Auto } }
     pub fn pinned(tokens: u64) -> Self { Self { maximum: tokens, pin: Pin::Exact(tokens) } }
     pub fn required(self) -> u64 { match self.pin { Pin::Auto => 0, Pin::Exact(tokens) => tokens } }
+    /// Configured context extent: the explicit pin when set, otherwise `maximum`.
+    pub fn configured(self) -> u64 {
+        match self.pin { Pin::Auto => self.maximum, Pin::Exact(tokens) => tokens }
+    }
     pub fn served(self, pool: u64) -> u64 {
         match self.pin { Pin::Auto => self.maximum.min(pool), Pin::Exact(tokens) => tokens }
     }

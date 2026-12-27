@@ -56,6 +56,18 @@ impl std::str::FromStr for MediaMode {
         }
     }
 }
+impl std::fmt::Display for MediaMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Off => write!(f, "off"),
+            Self::Rtx(None) => write!(f, "rtx"),
+            Self::Rtx(Some(gpu)) => write!(f, "rtx:{gpu}"),
+            Self::Spark(None) => write!(f, "spark"),
+            Self::Spark(Some(rank)) => write!(f, "spark:{rank}"),
+        }
+    }
+}
 
 /// DeepSeek V4.1 has no audio encoder. An omitted request defaults to off.
 pub fn v41_audio(requested: Option<MediaMode>) -> Result<MediaMode, PlanError> {
@@ -546,6 +558,9 @@ pub struct PlanReport {
     /// Earlier-start card memory summary, populated only when `--card-memory-sample` is supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_memory_sample: Option<String>,
+    /// `placement::reserve::untabled_baseline` this plan counted per card.
+    #[serde(skip)]
+    pub untabled_baseline_bytes: u64,
     /// One line per device from the memory policy (`placement::reserve::layout_lines`):
     /// the cap, weights, workspaces, named reserve components and KV target/min/max.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1418,6 +1433,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         speculator: None,
         memory_layout: None,
         card_memory_sample: None,
+        untabled_baseline_bytes: 0,
         memory_policy_lines: Vec::new(),
         solver_placement: None,
         solved_spark_expert_layers: None,
@@ -1622,6 +1638,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         return Ok(report);
     };
     report.family = Some(family.id().into());
+    report.untabled_baseline_bytes = cuteafd_loader_placement::placement::reserve::untabled_baseline(family.id());
     report.vision_attention_label = family.vision_attention_label();
     if matches!(family.id(), "glm5" | "mistral_large4") {
         fp8_prefill::validate_glm_groups(&options.fp8_prefill, family.id() == "mistral_large4")
@@ -1670,7 +1687,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
                 report.placement_supported = false;
                 report.config_error = Some(error.to_string());
                 report.hints.push(Hint { what: error.to_string(),
-                    how: format!("Implement the {} attention executor before enabling this placement; use --attention-placement heads today.", family.id()) });
+                    how: "Use --attention-placement auto to select the family default.".into() });
                 return Ok(report);
             }
         }
@@ -2529,7 +2546,13 @@ pub fn render(report: &PlanReport) -> String {
     if let Some(sample) = &report.card_memory_sample {
         let _ = writeln!(out, "card memory: {sample}");
     } else if report.memory_layout.is_some() {
-        let _ = writeln!(out, "card memory: planning tables");
+        let _ = write!(out, "card memory: planning tables");
+        let untabled = report.untabled_baseline_bytes;
+        if untabled > 0 {
+            let _ = write!(out, " with {} MiB of CUDA context, and {} MiB that a typical card holds beyond the tables; \
+                a server measures both", cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES >> 20, untabled >> 20);
+        }
+        out.push('\n');
     }
     for line in &report.memory_policy_lines { let _ = writeln!(out, "memory     {line}"); }
     if let Some(warning) = &report.spark_count_warning { let _ = writeln!(out, "warning: {warning}"); }

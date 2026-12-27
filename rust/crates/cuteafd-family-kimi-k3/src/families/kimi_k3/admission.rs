@@ -950,26 +950,22 @@ fn host_prefix_layout(host: cuteafd_core::prefix::HostCacheGeometry, context: bo
 /// from its live banks.
 pub(super) fn host_geometry(cfg: &KimiK3Config, modes: &[LayerMode], ranks: usize, cache_format: cuteafd_core::MlaKvLayout,
     context: bool, draft: Option<&DraftLayout>) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
-    let resident = modes.iter().enumerate().fold(vec![0usize; ranks], |mut resident, (layer, mode)| {
-        if cfg.attention[layer] == KimiAttention::Mla {
-            for (rank, layers) in resident.iter_mut().enumerate() {
-                if !matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(*gpu) != rank) { *layers += 1; }
-            }
-        }
-        resident
-    });
-    let geometry = cuteafd_loader_kimi_k3::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, cache_format, context)?;
-    let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
-    cuteafd_loader_kimi_k3::placement::families::kimi::host_prefix_geometry(page_bytes,
-        geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft)
+    cuteafd_loader_kimi_k3::placement::families::kimi::host_prefix_geometry_for_modes(
+        cfg, modes, ranks, cache_format, context, draft)
 }
 
 pub fn admit<'a, const RANKS: usize>(inputs: Inputs<'_, RANKS>) -> Result<Admission<'a>> {
-    admit_with_prefill(inputs, None)
+    admit_with_prefill_and_host_memory(inputs, None, None)
 }
 
-pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>,
+pub(super) fn admit_with_prefill<'a, const RANKS: usize>(inputs: Inputs<'_, RANKS>,
     bindings: Option<[super::bms::ParityBinding<'a>; 2]>) -> Result<Admission<'a>> {
+    admit_with_prefill_and_host_memory(inputs, bindings, None)
+}
+
+fn admit_with_prefill_and_host_memory<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>,
+    bindings: Option<[super::bms::ParityBinding<'a>; 2]>,
+    host_memory: Option<(u64, u64)>) -> Result<Admission<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi admission physical rank count");
     let device_sampling = inputs.device_sampling;
     let cfg = inputs.cfg;
@@ -1134,7 +1130,7 @@ pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, 
     let modes = recipe.resolved_attention();
     let bms_prefill = bindings.map(|bindings| -> Result<_> {
         ensure!(RANKS == 2 && lanes == 1 && cache_format.is_bms() && context.is_some()
-            && placement_mode == AttentionPlacement::Context && skip_routed_experts && !graph_reserve
+            && placement_mode == AttentionPlacement::Context && !graph_reserve
             && draft.is_none() && decode_rows == 64 && legacy_marks > 0
             && lane_layouts[0].iter().all(|lane| lane.metadata_banks() == lane.rows.div_ceil(unit_rows) + 1),
             "Kimi BMS private admission requires singleton eager TP2 Context prefill");
@@ -1163,13 +1159,60 @@ pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, 
         .collect::<Vec<_>>();
     let sparks = spark_budget.as_ref().map_or_else(Vec::new, |budget| (0..budget.resident.len()).map(|rank| budget.rank_budget(rank)).collect());
     let mut budgets = kimi::budgets(&cards, request.inventory.gpus[0].reserve_bytes, &vec![0; RANKS], &sparks)?;
-    let (host_total, host_available) = cuteafd_loader_io::formats::mapped_preload::host_memory()?;
+    let (host_total, host_available) = match host_memory {
+        Some(memory) => memory,
+        None => cuteafd_loader_io::formats::mapped_preload::host_memory()?,
+    };
     let host = host_geometry(cfg, &modes, RANKS, cache_format, placement_mode == AttentionPlacement::Context, draft.as_ref())?;
-    let host_prefix = prefix_args.map(|args| args.resolve_host_config(host_prefix_layout(host,
-        placement_mode == AttentionPlacement::Context, cuteafd_core::prefix::OpenPageRows::of(cache_format.is_bms(), legacy_marks > 0))?,
-        usize::try_from(request.pool.compiled_context())?, graph_slots))
-        .transpose()?.flatten();
-    recipe.owners.push(kimi::host_prefix_owner(host_prefix.as_ref().map_or(0, |config| config.bytes), maximum_pages));
+    let host_layout = host_prefix_layout(host,
+        placement_mode == AttentionPlacement::Context,
+        cuteafd_core::prefix::OpenPageRows::of(cache_format.is_bms(), legacy_marks > 0))?;
+    let resolved_host = match prefix_args {
+        Some(args) => {
+            args.reject_spark_placement("local-only retained-prefix host tier")?;
+            let explicit = match args.host_cache_bytes {
+                crate::shared::prefix::HostBudget::Auto => None,
+                crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+            };
+            let resolved = kimi::resolve_host_prefix(host, kimi::HostPrefixRequest {
+                explicit,
+                prefix_entries: args.prefix_cache_entries as u64,
+                context: request.pool.context(),
+                concurrency: graph_slots as u64,
+                host_total,
+            })?;
+            if explicit.is_none() && args.prefix_cache_entries > 0 {
+                let chunk = host.chunk_bytes();
+                let required = host.required_bytes(request.pool.context().configured(), graph_slots as u64, chunk)
+                    .context("invalid geometry or overflow for automatic host prefix budget")?;
+                if resolved.quota_bytes == 0 {
+                    let min_bytes = host.min_bytes(chunk).unwrap_or(0);
+                    tracing::warn!(
+                        required_bytes = required,
+                        available_bytes = host_available,
+                        total_bytes = host_total,
+                        min_bytes,
+                        "automatic retained-prefix host cap is below minimum usable size; disabling host tier and retaining prefixes on device"
+                    );
+                } else {
+                    tracing::info!(
+                        required_bytes = required,
+                        resolved_bytes = resolved.quota_bytes,
+                        available_bytes = host_available,
+                        total_bytes = host_total,
+                        headroom_bytes = args.host_cache_headroom_bytes,
+                        "automatic retained-prefix host budget (does not add active KV capacity)"
+                    );
+                }
+            }
+            Some((args, resolved))
+        }
+        None => None,
+    };
+    recipe.owners.push(kimi::host_prefix_owner(
+        resolved_host.map_or(0, |(_, resolved)| resolved.quota_bytes),
+        maximum_pages,
+    ));
     let rows = lane_layouts[0][0].rows();
     let scoring_bytes = kimi::host_scoring_bytes(rows.min(decode_rows), rows, cfg.vocab_size)?;
     recipe.add_selector(rows.min(decode_rows), cfg.vocab_size, device_sampling)?;
@@ -1199,6 +1242,22 @@ pub(super) fn admit_with_prefill<'a, const RANKS: usize>(mut inputs: Inputs<'_, 
     let mark_selection = MarkSelection { legacy_slots: legacy_marks as u64, slots: legacy_marks as u64, reduction_reason: None };
     let pool_tokens = usize::try_from(placement.pool_tokens)?;
     let served = usize::try_from(admitted.solved.served_context())?;
+    let host_prefix = match resolved_host {
+        Some((args, resolved)) if resolved.quota_bytes > 0 => {
+            let config = args.host_config_for(host_layout, served, resolved.quota_bytes)?;
+            let conversations_max_context = host.conversations(resolved.quota_bytes, served as u64, config.chunk_bytes);
+            let conversations_50k = host.conversations(resolved.quota_bytes, 50_000, config.chunk_bytes);
+            tracing::info!(mark_bytes = host_layout.mark_bytes, host_bytes = resolved.quota_bytes,
+                conversations_max_context, conversations_50k,
+                "retained-prefix conversation capacity (two marks per conversation)");
+            if conversations_50k < graph_slots as u64 + 4 {
+                tracing::warn!(conversations_50k, desired = graph_slots + 4,
+                    "host prefix quota holds fewer 50K conversations than concurrency plus four");
+            }
+            Some(config)
+        }
+        _ => None,
+    };
     let context = context.map(|layout| layout.with_served_context(served)).transpose()?;
     for layout in lane_layouts.iter_mut().flatten() { layout.resolve_context(served)?; }
     let draft = draft.map(|layout| layout.with_pool_tokens(pool_tokens)).transpose()?;
@@ -3993,6 +4052,316 @@ pub(super) mod tests {
         );
         assert!(admitted_verify.check_mla(0, 0).is_err(),
             "cross-owner cancellation between MLA records and DSA index records must fail");
+        Ok(())
+    }
+
+    /// Regression test for #1493 (measured in #39252): offline `cuteafd plan` and live
+    /// serving admission (`admit`) must share one host-cache sizing calculation using the
+    /// configured context (`--max-context-tokens`), never `compiled_context()` (~1M), across
+    /// 1-RTX and 2-RTX topologies, auto/explicit/zero/undersized quotas, and small-RAM hosts.
+    #[test]
+    fn plan_and_server_host_cache_sizing_match_for_configured_context() -> Result<()> {
+        use clap::Parser;
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_kimi_k3::families::kimi_k3::allocation;
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanOptions};
+
+        #[derive(Parser)]
+        struct ServeCli {
+            #[command(flatten)]
+            serve: super::super::serve::ServeArgs,
+        }
+
+        let snapshot = tempfile::tempdir()?;
+        testing::write_kimi_snapshot(snapshot.path(), true);
+        let plan_input = testing::BudgetedPlanInput::open(snapshot.path())?;
+        let package_root = tempfile::tempdir()?;
+        let manifest_path = testing::write_kimi_installed_inventory(package_root.path(), false);
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
+        let catalog = plan_input.expert_catalog()?;
+        let codebook = catalog.exl3().context("Kimi fixture EXL3")?.codebook();
+        let raptor_ram = testing::SimulatedHost::raptor().host_ram;
+        // Ample GPU/Spark budgets isolate host-cache sizing parity across all shapes.
+        let capacity = 192u64 << 30;
+        let spark_bytes = 110u64 << 30;
+        let (unit, waves) = (1024usize, 3usize);
+        let rows = unit * waves;
+        let arch = ArchContext::for_device("sm_120", capacity);
+        let programs = ProgramSet::from_manifest(&manifest, &["kimik3"]);
+        let working = SparkWorkingSet {
+            rtx_layers: vec![],
+            spark_layers: (1..cfg.layers).collect(),
+            spark_ranks: 6,
+            prefill_lanes: 1,
+        };
+        let spark = SparkBudgetInventory::exl3(
+            &catalog,
+            &working,
+            &[cuteafd_core::SparkEndpoint {
+                ring_depth: None,
+                capacity: unit as u32,
+                ingress: cuteafd_core::SparkIngress::Fp8K32,
+                partial_reply_bytes: None,
+            }],
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?,
+            spark_bytes,
+            cuteafd_loader_kimi_k3::families::kimi_k3::spark::reserve_bytes(6, waves as u64, unit as u64)?,
+        )?;
+        let rtx_tp1 = {
+            let mut r = plan_rtx_for_ranks(
+                &cfg, &catalog, allocation::expert_package_for_ranks_codebook(&manifest_path, 1, codebook)?,
+                unit, cfg.layers - 1, 1,
+            )?;
+            r.layers = Onboard::Auto;
+            r
+        };
+        let rtx_tp2 = {
+            let mut r = plan_rtx_for_ranks(
+                &cfg, &catalog, allocation::expert_package_for_ranks_codebook(&manifest_path, 2, codebook)?,
+                unit, cfg.layers - 1, 2,
+            )?;
+            r.layers = Onboard::Auto;
+            r
+        };
+
+        let receipt_host_prefix = |facts: &cuteafd_loader_placement::placement::planner::Facts| -> u64 {
+            facts.deferred.iter()
+                .filter(|owner| owner.id == "kimi.host.prefix")
+                .map(|owner| owner.bytes)
+                .sum()
+        };
+
+        // 1. Exact #39252 / #1493 matrix on 1 RTX + 6 Sparks (C=4 & C=16 at 49,152 tokens),
+        //    plus auto context (~1M), 0, explicit 4 GiB, zero entries, undersized explicit refusal,
+        //    and small-host automatic fallback.
+        let tp1_cases: &[(&str, Option<u64>, u64, &str, u64, MlaKvLayout, (u64, u64))] = &[
+            ("1rtx-49k-c4-auto-fp8", Some(49_152), 4, "auto", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-c16-auto-fp8", Some(49_152), 16, "auto", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-c4-auto-bf16", Some(49_152), 4, "auto", 20, MlaKvLayout::Bf16, raptor_ram),
+            ("1rtx-auto-ctx-c4-auto-fp8", None, 4, "auto", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-auto-ctx-c16-auto-fp8", None, 16, "auto", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-off", Some(49_152), 16, "0", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-explicit-4g", Some(49_152), 16, "4GiB", 20, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-zero-entries", Some(49_152), 16, "auto", 0, MlaKvLayout::Fp8, raptor_ram),
+            ("1rtx-49k-small-host-auto", Some(49_152), 16, "auto", 20, MlaKvLayout::Fp8, (1 << 30, 1 << 30)),
+            ("1rtx-49k-undersized", Some(49_152), 16, "1", 20, MlaKvLayout::Fp8, raptor_ram),
+        ];
+
+        let mut tp1_49k_c4_auto_bytes = 0u64;
+        let mut tp1_49k_c16_auto_bytes = 0u64;
+        let mut tp1_1m_auto_bytes = 0u64;
+        for &(label, configured_ctx, concurrency, host_flag, entries, format, host_ram) in tp1_cases {
+            let mut argv = vec![
+                "serve", "--snapshot", "/fixture", "--native-lib", "/native",
+                "--peers", "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003,127.0.0.1:19004,127.0.0.1:19005",
+                "--max-sequences",
+            ];
+            let conc_str = concurrency.to_string();
+            let entries_str = entries.to_string();
+            let ctx_str = configured_ctx.map(|n| n.to_string());
+            argv.extend_from_slice(&[&conc_str, "--host-cache-bytes", host_flag, "--prefix-cache-entries", &entries_str]);
+            if let Some(ctx) = ctx_str.as_deref() {
+                argv.extend_from_slice(&["--max-context-tokens", ctx]);
+            }
+            let mut serve = ServeCli::try_parse_from(argv)?.serve;
+            serve.prefix.resolve_entries(concurrency as usize);
+            let explicit_opt = match serve.prefix.host_cache_bytes {
+                crate::shared::prefix::HostBudget::Auto => None,
+                crate::shared::prefix::HostBudget::Bytes(b) => Some(b),
+            };
+            // Mirror serve.rs:212-213 verbatim so compiled_context() stays 1M even when pinned to 49,152!
+            let lane_ctx = serve.max_context.filter(|&n| n > 0).unwrap_or(cfg.max_position);
+            let serving_context = cuteafd_loader_placement::placement::planner::Context::resolve(
+                cfg.max_position as u64,
+                serve.max_context.map(|n| n as u64),
+            );
+            assert_eq!(serving_context.maximum, cfg.max_position as u64, "{label}");
+            assert_eq!(serving_context.configured(), lane_ctx as u64, "{label}");
+
+            let options = PlanOptions {
+                vision: cuteafd_loader_plan::plan::MediaMode::Off,
+                placement: ExpertPlacement::Sparks { ranks: 6 },
+                coordinator_budget_bytes: capacity,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host_ram),
+                    rtx_bytes: vec![capacity],
+                    head_split: false,
+                    concurrency,
+                    state_slots: Some(concurrency),
+                    prefix_slots: Some(2),
+                    mimo_prefix_entries: entries,
+                    host_cache_bytes: explicit_opt,
+                    context_tokens: configured_ctx.unwrap_or(0),
+                    mla_kv: format,
+                    prefill_rows: unit as u64,
+                    prefill_lanes: waves as u64,
+                    workspace_manifest: Some(manifest_path.clone()),
+                    onboard: Some(OnboardSetting::Auto),
+                    spark_allocation_budget_bytes: Some(spark_bytes),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let report = plan_input.plan(&options)?;
+
+            let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+                "kimik3", "exl3", false, 0, arch, Some(&programs));
+            let resident = code.bytes;
+            let mut i = inputs_for_ranks::<1>(&cfg);
+            i.resident_weight_limit = ResidentWeights(options.coordinator_budget_bytes);
+            i.serving_context = serving_context;
+            i.cache_format = format;
+            i.rows = rows; i.waves = waves; i.unit_rows = Some(unit);
+            i.lanes = 1; i.state_slots = concurrency as usize; i.prefix_marks = 2;
+            i.lane_layouts = vec![[LaneLayout::for_ranks(&cfg, rows, unit, lane_ctx,
+                allocation::NativeScratch::from_manifest_for_ranks(&manifest, 1)?, 1)?]];
+            i.fixed = vec![allocation::code_demand(0,
+                code.pending(arch.context_bytes + resident, arch.context_bytes), 1)?];
+            i.startup = allocation::graph_reserve_demands(
+                cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 1, true)?;
+            i.gpus[0] = GpuBudget {
+                capacity_bytes: capacity,
+                reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("kimi_k3"),
+                baseline: Baseline::Measured { free_bytes: capacity - arch.context_bytes - resident },
+            };
+            i.rtx = Some(rtx_tp1.clone());
+            i.spark_budget = Some(spark.clone());
+            i.prefix = Some(&serve.prefix);
+
+            // Prove compiled_context() is still 1M in server admission while configured() is 49,152.
+            let req = request(i.clone())?;
+            assert_eq!(req.pool.compiled_context(), cfg.max_position as u64, "{label}");
+            assert_eq!(req.pool.context().configured(), lane_ctx as u64, "{label}");
+
+            if host_flag == "1" {
+                assert!(!report.fits && !report.placement_supported, "{label}: plan must refuse undersized host quota");
+                let err = admit_with_prefill_and_host_memory(i, None, Some(host_ram))
+                    .err().context("server must refuse undersized host quota")?;
+                assert!(format!("{err:#}").contains("HOST_CACHE_BYTES to at least"), "{label}: {err:#}");
+                continue;
+            }
+            // Small 1 GiB host fails the 40 GiB host reserve cleanly on both sides; verify host quota itself was 0.
+            if host_ram.0 == (1 << 30) {
+                assert_eq!(report.host_budget_bytes, 0, "{label}: small host auto quota must resolve to 0");
+                let err = admit_with_prefill_and_host_memory(i, None, Some(host_ram))
+                    .err().context("small host fails host reserve after resolving 0 prefix")?;
+                assert!(matches!(
+                    err.downcast_ref::<cuteafd_loader_placement::placement::planner::Refusal>(),
+                    Some(cuteafd_loader_placement::placement::planner::Refusal::Capacity { budget, .. }) if budget == "host"
+                ), "{label}: {err:#}");
+                continue;
+            }
+            ensure!(report.fits && report.placement_supported, "{label}: {:?}", report.hints);
+            let admitted = admit_with_prefill_and_host_memory(i, None, Some(host_ram))?;
+            let server_bytes = admitted.host_prefix.as_ref().map_or(0, |c| c.bytes);
+            let plan_bytes = report.host_budget_bytes;
+            assert_eq!(server_bytes, plan_bytes, "{label}: server host cache ({server_bytes}) != plan ({plan_bytes})");
+            assert_eq!(report.host_ledger.as_ref().context("plan host ledger")?.host_budget_bytes, plan_bytes, "{label}");
+            assert_eq!(receipt_host_prefix(&admitted.receipt.facts), server_bytes, "{label}: server receipt");
+            let ready_host_owned = |phases: &[cuteafd_loader_placement::placement::planner::PhaseBudget]| {
+                phases.iter()
+                    .find(|p| p.budget == "host" && p.phase == cuteafd_loader_placement::placement::planner::Phase::Ready)
+                    .map(|p| p.owned)
+            };
+            assert_eq!(
+                ready_host_owned(&admitted.receipt.phases),
+                ready_host_owned(&report.phase_ledger.as_ref().context("plan phase ledger")?.phases),
+                "{label}: Ready host phase ledger mismatch",
+            );
+            if let Some(config) = &admitted.host_prefix {
+                assert_eq!(config.max_tokens as u64, admitted.receipt.served_context(), "{label}");
+            }
+            if label == "1rtx-49k-c4-auto-fp8" { tp1_49k_c4_auto_bytes = server_bytes; }
+            if label == "1rtx-49k-c16-auto-fp8" { tp1_49k_c16_auto_bytes = server_bytes; }
+            if label == "1rtx-auto-ctx-c16-auto-fp8" { tp1_1m_auto_bytes = server_bytes; }
+        }
+        let tp1_chunk = host_geometry(&cfg, &vec![WHOLE; cfg.layers], 1, MlaKvLayout::Fp8, false, None)?.chunk_bytes();
+        let expected_1m_cap = cuteafd_core::prefix::default_host_cache_bytes(raptor_ram.0) / tp1_chunk * tp1_chunk;
+        assert!(tp1_49k_c4_auto_bytes > 0 && tp1_49k_c4_auto_bytes < tp1_49k_c16_auto_bytes
+            && tp1_49k_c16_auto_bytes < tp1_1m_auto_bytes,
+            "49,152-token auto host cache (C4={tp1_49k_c4_auto_bytes} B, C16={tp1_49k_c16_auto_bytes} B) must stay strictly below 1M auto cap ({tp1_1m_auto_bytes} B)");
+        assert_eq!(tp1_1m_auto_bytes, expected_1m_cap, "1M auto context hits the rounded 32 GiB auto cap");
+
+        // 2. 2-RTX TP2 parity across Layers and Heads attention placements at 49,152 tokens, HOST_CACHE_BYTES=auto.
+        for (attention, concurrency) in [
+            (AttentionPlacement::Layers, 4u64),
+            (AttentionPlacement::Layers, 16u64),
+            (AttentionPlacement::Heads, 4u64),
+        ] {
+            let conc_str = concurrency.to_string();
+            let mut serve = ServeCli::try_parse_from([
+                "serve", "--snapshot", "/fixture", "--native-lib", "/native",
+                "--peers", "127.0.0.1:19000,127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003,127.0.0.1:19004,127.0.0.1:19005",
+                "--max-sequences", &conc_str, "--max-context-tokens", "49152", "--host-cache-bytes", "auto",
+            ])?.serve;
+            serve.prefix.resolve_entries(concurrency as usize);
+            let serving_context = cuteafd_loader_placement::placement::planner::Context::resolve(
+                cfg.max_position as u64,
+                serve.max_context.map(|n| n as u64),
+            );
+            let options = PlanOptions {
+                vision: cuteafd_loader_plan::plan::MediaMode::Off,
+                attention_placement: Some(attention),
+                placement: ExpertPlacement::Sparks { ranks: 6 },
+                coordinator_budget_bytes: capacity,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(raptor_ram),
+                    rtx_bytes: vec![capacity; 2],
+                    concurrency,
+                    state_slots: Some(concurrency),
+                    prefix_slots: Some(2),
+                    mimo_prefix_entries: 20,
+                    host_cache_bytes: None,
+                    context_tokens: 49_152,
+                    mla_kv: MlaKvLayout::Fp8,
+                    prefill_rows: unit as u64,
+                    prefill_lanes: waves as u64,
+                    workspace_manifest: Some(manifest_path.clone()),
+                    onboard: Some(OnboardSetting::Auto),
+                    spark_allocation_budget_bytes: Some(spark_bytes),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let report = plan_input.plan(&options)?;
+            ensure!(report.fits && report.placement_supported, "2rtx {attention:?} C{concurrency}: {:?}", report.hints);
+
+            let mut i = inputs(&cfg);
+            i.attention = Some(attention);
+            i.resident_weight_limit = ResidentWeights(options.coordinator_budget_bytes);
+            i.serving_context = serving_context;
+            i.cache_format = MlaKvLayout::Fp8;
+            i.rows = rows; i.waves = waves; i.unit_rows = Some(unit);
+            i.lanes = 1; i.state_slots = concurrency as usize; i.prefix_marks = 2;
+            i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, rows, unit, 49_152,
+                allocation::NativeScratch::from_manifest(&manifest).unwrap()).unwrap())];
+            i.fixed = super::super::startup::exchange_demands(unit, false)?;
+            i.startup = allocation::graph_reserve_demands(
+                cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true)?;
+            for rank in 0..2 {
+                let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+                    "kimik3", "exl3", true, rank as u8, arch, Some(&programs));
+                let resident = code.bytes;
+                i.gpus[rank] = GpuBudget {
+                    capacity_bytes: capacity,
+                    reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("kimi_k3"),
+                    baseline: Baseline::Measured { free_bytes: capacity - arch.context_bytes - resident },
+                };
+                i.fixed.push(super::super::startup::code_demand(rank,
+                    code.pending(arch.context_bytes + resident, arch.context_bytes))?);
+            }
+            i.rtx = Some(rtx_tp2.clone());
+            i.spark_budget = Some(spark.clone());
+            i.prefix = Some(&serve.prefix);
+
+            let admitted = admit_with_prefill_and_host_memory(i, None, Some(raptor_ram))?;
+            let server_bytes = admitted.host_prefix.as_ref().context("2rtx host prefix")?.bytes;
+            assert_eq!(server_bytes, report.host_budget_bytes, "2rtx {attention:?} C{concurrency}: server != plan");
+            assert_eq!(receipt_host_prefix(&admitted.receipt.facts), report.host_budget_bytes, "2rtx {attention:?} C{concurrency}: receipt");
+            assert!(server_bytes < expected_1m_cap, "2rtx {attention:?} C{concurrency}: 49k auto ({server_bytes}) must stay below 1M auto cap ({expected_1m_cap})");
+        }
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use crate::{families::hy4_flash::engram::engram_placement, families::hy4_flash::
 use crate::{families::hy4_flash::execution::CacheLayout, families::hy4_flash::execution::INDEX_GROUP_RECORD_BYTES, families::hy4_flash::execution::PAGE_ROWS};
 use crate::{families::hy4_flash::weight_layout::fp8_role, families::hy4_flash::weight_layout::target_arenas};
 use crate::families::hy4_flash::Hy4FlashConfig;
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, MlaKvLayout};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use crate::{placement::families::hy4_flash, placement::families::hy4_flash::Hy4Inputs, placement::families::hy4_flash::LocalBacking, placement::families::hy4_flash::LocalPackage, placement::families::hy4_flash::SparkCharge, placement::families::hy4_flash::LANES};
 use cuteafd_loader_placement::{placement::planner::Baseline, placement::planner::Budget, placement::planner::Context, placement::planner::Device, placement::planner::Domain, placement::planner::Location, placement::planner::PrefillShape};
@@ -198,7 +198,6 @@ pub fn build_spark_charges(
                     catalog, "hy4_flash", working, rank, extent,
                 )
             })?
-            .and_then(|bytes| bytes.total())
             .context("Hy4-flash Spark owner sum overflow"),
         |working, rank| {
             let regions = working
@@ -227,7 +226,7 @@ fn fitq2_spark_charges(
     let ranks = launch.bank.sparks;
     let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
     spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &launch.bank.spark_exports()?,
-        |_, rank, executions| launch.spark_workspace(rank, executions),
+        |_, rank, executions| launch.bank.spark_workspace(rank, executions),
         |working, rank| Ok(arenas[rank][working.spark_layers.len()]))
 }
 
@@ -241,7 +240,7 @@ fn spark_charges(
     decode_rows: u32,
     capacity_rows: u64,
     exports: &[u32],
-    workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<u64>,
+    workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<SparkWorkspaceBytes>,
     arena: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
@@ -279,18 +278,9 @@ fn spark_charges(
                         return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 });
                     }
                     let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
-                    let owner_ws = workspace(&working, rank, &executions)?;
-                    let owners = [
-                        io.intake,
-                        io.host_exchange,
-                        io.row_indices,
-                        io.mapped_rings,
-                        io.endpoint_staging,
-                        owner_ws,
-                    ]
-                    .into_iter()
-                    .try_fold(0u64, |sum, bytes| sum.checked_add(bytes))
-                    .context("Hy4-flash Spark owners overflow")?;
+                    // Both packages keep the input and routes in the execution slot and the
+                    // BF16 output in its program scratch.
+                    let owners = io.serve_owners(workspace(&working, rank, &executions)?)?;
                     let resident = arena(&working, rank)?;
                     Ok(SparkCharge { experts: resident, owners, runtime })
                 })

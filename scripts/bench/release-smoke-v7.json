@@ -120,6 +120,21 @@
       }
     },
     {
+      "name": "glm54-fitq2-k3-export-min",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k3-min.config"
+    },
+    {
+      "name": "glm54-fitq2-k4-export-1rtx-4spark",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k4-1rtx-4spark.config"
+    },
+    {
+      "name": "glm54-fitq2-k4-export-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k4-max.config"
+    },
+    {
       "name": "v41-flash-1214-export-min",
       "family": "deepseek_v41",
       "config": "examples/configs/v41-flash-1214-min.config"
@@ -889,8 +904,8 @@
         "EXPERT_PORT": "27000",
         "EXPERT_BACKEND": "local",
         "SPECULATOR": "mtp",
-        "MODEL_ID": "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1",
-        "MODEL_REVISION": "888306bd3996d6317758c07df50622829259ad17"
+        "MODEL_ID": "wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1",
+        "MODEL_REVISION": "73a050c27b8c488c65acd6d1c74e45ff02be5fab"
       }
     },
     {

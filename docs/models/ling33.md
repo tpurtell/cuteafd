@@ -172,6 +172,53 @@ graphs, no prefix cache.** These are first numbers of one run with few and short
 
 The speed says little about the finished model: the drafter is missing, and decode graphs were off.
 
+### With Sparks
+
+Runs of 27 December 2026 with **the quickly encoded 2-bit package** (142 GiB), INT8 in prefill and decode, no drafter, no decode graphs.
+34 of the 68 expert layers were on the cards, 38 to 71 on the Sparks. With two cards that was set by hand, because the server's own choice
+leaves only one layer to 4 Sparks. The runs with 1 and 2 Sparks are of commit `34da47663e`, those with 4 of `34ea7de688`, which adds the
+expert halves of 4 Sparks. The machine that sent the package was busy with other work.
+
+| | 1 RTX + 1 Spark | 1 RTX + 2 Sparks | 1 RTX + 4 Sparks | 2 RTX + 4 Sparks |
+| --- | --- | --- | --- | --- |
+| Self-test `ling33-golden`, compared cases that are equal | not run | 129 of 129 | 129 of 129 | 129 of 129 |
+| Diagnostic against the FP32 reference: same most likely token in 64 rows, mean KL | not compared | 54, 0.103 | 56, 0.080 | not compared |
+| Answers, and going on from the prefix cache | not run | yes | yes | yes |
+| Memory of a Spark when ready, measured and charged | 69.6 of 70.4 GiB | 34.1 of 35.6 GiB | 16.1 of 17.9 GiB | 16.1 of 17.9 GiB |
+
+- The diagnostic takes the last 64 prefill rows of one fixed prompt of 211 tokens. Its KL covers only the tokens that are in both top-1024
+  sets, renormalized over them. It can show a fault in the engine, but it's no quality score: the quality of generated rows with the real
+  packages is still to be measured.
+- 4 Sparks are two pairs with half of the experts each. If all experts of a row lie in one pair, the first expert layer on the Sparks
+  gives the same bits as with 2 Sparks.
+- With 2 Sparks and 16-bit prefill, the same diagnostic gave 56 rows and 0.066.
+- One start through `run.sh` with 1 RTX + 2 Sparks and `VISION=auto` had the image tower on a Spark. Three requests with pictures (two
+  halves in two colours, twice, and a number) were answered correctly.
+
+Loading, for each Spark, with SparkNest 0.11.0 and all files on one NVMe drive of one host:
+
+| Route | Layout | Kept by each Spark | Speed for each Spark |
+| --- | --- | --- | --- |
+| Push, cold | 1 RTX + 2 Sparks | 38 GB | 0.59, 0.67 and 0.78 GB/s in three starts |
+| Mount, cold | 1 RTX + 2 Sparks | 38 GB | 1.4 GB/s; it read 62 GB to keep 38 |
+| Push, 3% of the package still in the sender's memory | 1 RTX + 4 Sparks | 19 GB | 0.33 GB/s |
+
+A push sends the card its 77 GB at the same time. The goals of 3 GB/s pushed and 2 GB/s mounted were missed. The drive was busy for less than
+half of the time during the pushes, so it isn't the limit. The push is to be measured again with SparkNest 0.11.1 (#1432).
+
+**Prefill units in flight** (#1446), for 1 RTX with FP8 key/value records. Cold prompts of ordinary text with 8,192 / 16,384 rows, one start
+for each setting, median of 5 runs in rows per second:
+
+| Units | 1 Spark | 2 Sparks | 4 Sparks |
+| --- | --- | --- | --- |
+| 1 x 4,096 | 2,773 / 2,754 | 3,140 / 3,134 | 3,616 / 3,652 |
+| 2 x 4,096 | **3,844 / 3,838** | 4,481 / 4,465 | 4,580 / 4,512 |
+| 3 x 2,752, the default with Sparks | 3,626 / 3,637 | **4,749 / 4,803** | **5,296 / 5,196** |
+| 4 x 2,048 | 3,329 / 3,322 | 4,449 / 4,434 | 5,119 / 5,049 |
+
+3 units were the best setting with 2 and 4 Sparks. With 1 Spark, 2 units were 6% faster. 3 stays the default with Sparks, unless
+`PREFILL_WAVES` sets another number. Without Sparks, and with the block formats `i4m` and `i4m:i8`, it's 1.
+
 ### Distance from an FP32 reference
 
 On a 21-token prompt with exact prefill, Ling-3.3-flash's hidden states differ from an FP32 reference by 3.8e-3 after layer 0 and
@@ -180,18 +227,18 @@ mean KL 0.027), and no single layer stands out.
 
 ### What is tested
 
-As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX:
+As of 2026-12-27, always with the quickly encoded 2-bit package:
 
-| Part | Tested on the CPU | On cards |
+| Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
-| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes, see above. 1 RTX: not yet |
-| Memory plan | every layout above, against what the engine allocates | yes, both cards stayed within the plan |
-| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push: yes. From the mount: not yet |
-| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | not yet |
-| Prefix cache on the cards and in main memory | snapshots, restores, eviction | not yet: a memory-pressure guard on the machine ended the self-test from outside, just before the restores |
-| Self-test `ling33-golden` | all cases | INT8, without prefix cache: all 29 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
+| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes. 1 RTX: yes, with Sparks. See above |
+| Memory plan | every layout above, against what the engine allocates | yes, the cards and the Sparks stayed within the plan |
+| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
+| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Not yet compared with a card: layers 64 to 71, whose activation is limited |
+| Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and a repeated question and a second turn on the server |
+| Self-test `ling33-golden` | all cases | INT8, with prefix cache, 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks: all 129 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | not yet |
 | Text answers | the chat format | yes, see above |
-| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | No image or video requests tested on cards yet |
+| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, see above. Video: not yet |
 | Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |
 | Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | not yet |

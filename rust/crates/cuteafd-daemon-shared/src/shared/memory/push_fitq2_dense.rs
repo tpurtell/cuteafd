@@ -394,6 +394,14 @@ impl Recipe {
         for (rect, at) in &self.exact {
             dense::append(rect, b, rank, offset(*at)?)?;
         }
+        for local in &self.local {
+            if let Some((rect, at)) = local.host.as_deref() {
+                let offset = host
+                    .checked_add(*at as u64)
+                    .context("FITQ host transform offset overflow")?;
+                dense::append(rect, b, rank, offset)?;
+            }
+        }
         let mut source = b.fitq2_sources(&self.snapshot)?;
         for e in &self.matrices {
             let data = source(&e.data)?;
@@ -811,7 +819,7 @@ fn rank_recipe(
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DenseHostDemand {
-    /// Packed signs and row scales, already included in staging.table_bytes.
+    /// Packed signs, row scales and transform inputs, already included in staging.table_bytes.
     pub tail: usize,
     pub staging: HostStaging,
 }
@@ -838,6 +846,14 @@ pub fn host_demand<const N: usize>(
 }
 
 impl DenseHostDemand {
+    /// A coordinator FITQ rank unregisters its receive ring before Done, then
+    /// runs the dense and routed initializers serially on its receiver thread.
+    /// Sum the per-rank peaks across cards. Tails and coverage are separate.
+    pub fn coordinator_pinned_peak(&self, routed_pinned: usize) -> Result<usize> {
+        let ring = crate::shared::experts::rtx::push::ring_bytes()?;
+        Ok(ring.max(self.staging.staging_bytes).max(routed_pinned))
+    }
+
     // Combined::done consumes and drops the exact initializer (including
     // its pinned buffer) before starting the dense one on this rank.
     pub fn with_packed(self, packed: &PackedPlan) -> Result<HostStaging> {
@@ -1488,12 +1504,13 @@ fn only_whole_bf16_values_are_widened() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let snapshot = dir.path();
     let exact = |dtype: &'static str| (serde_json::json!({"kind":"exact","dtype":dtype,"role":"norm","shape":[4, 8]}),
-        vec![PartSpec("data", dtype, vec![4, 8], patterned_bytes(3, dtype, 64))]);
+        vec![PartSpec("data", dtype, vec![4, 8], patterned_bytes(3, dtype, if dtype == "F32" { 128 } else { 64 }))]);
     write_package(snapshot, serde_json::json!({"num_hidden_layers": 1}), vec![
         ("L0.in", 0, signs_record(256, 128, 11)),
         (&format!("{Q}.weight"), 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
         ("bf16", 0, exact("BF16")),
         ("f16", 0, exact("F16")),
+        ("f32", 0, exact("F32")),
     ], |_| {});
     for (path, name, value) in [(snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
         (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator")] {
@@ -1507,7 +1524,7 @@ fn only_whole_bf16_values_are_widened() -> Result<()> {
     let split = |stem: &str| (stem == Q).then_some(CoreSplit::Whole);
     let staging = plan_dense_staging(&view, &expected, &[6], 0, 1, split)?;
     let parts = plan_exact_staging(&view)?;
-    let demand = |record: &str, stride: usize, columns: Range<usize>| {
+    let check = |record: &str, stride: usize, columns: Range<usize>, host: bool| {
         let part = parts.iter().find(|tensor| tensor.record_name == record).context("exact record")?.part.clone();
         let rows = 0..64 / stride;
         let mut regions = staging.iter().flat_map(Projection::arena_regions).collect::<Vec<_>>();
@@ -1515,11 +1532,17 @@ fn only_whole_bf16_values_are_widened() -> Result<()> {
         let layout = WeightArenaLayout::new("widened", regions)?;
         let selection = |_: &CheckpointView, _: usize, _: &[Projection]| Ok(BTreeMap::from([("wide".to_owned(), Selection {
             sources: vec![Slice { part: part.clone(), stride, rows: rows.clone(), columns: columns.clone() }],
-            initialize: Some(Initializer::WidenBf16),
+            initialize: Some(if host { Initializer::from_host_f32(|_, _| unreachable!()) } else { Initializer::WidenBf16 }),
         })]));
         let contract = DenseContract { expected: &expected, widths: &[6], selection: Some(&selection), split: &split };
         host_demand::<1>(&view, &[layout], Some(&contract))
     };
+    check("f32", 16, 4..12, true)?;
+    for (record, stride, columns) in [("bf16", 16, 0..16), ("f32", 16, 2..10), ("f32", 10, 0..8)] {
+        let err = check(record, stride, columns, true).unwrap_err();
+        ensure!(err.to_string().contains("expected whole F32 values"), "{err:#}");
+    }
+    let demand = |record, stride, columns| check(record, stride, columns, false);
     demand("bf16", 16, 0..16)?;
     demand("bf16", 16, 4..8)?;
     let refused = |record, stride, columns| Ok::<_, anyhow::Error>(format!("{:#}", demand(record, stride, columns).err().context("accepted")?));

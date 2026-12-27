@@ -113,6 +113,7 @@ impl MemoryArgs {
             family_reserve: self.family_reserve, memory_padding: self.memory_padding, kv_target: self.kv_target_tokens,
             kv_min: self.kv_min_tokens, kv_max: self.kv_max_tokens,
             graph_node_padding: self.graph_node_padding.unwrap_or_default(),
+            unsampled_cards: false,
         }
     }
 

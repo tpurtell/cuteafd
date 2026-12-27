@@ -39,6 +39,13 @@ FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core an
 experts on RTX and Sparks. The planner checks both parts separately and explains any
 fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
 
+The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
+Flash package on 2 RTX without Sparks, MTP and INT8 decode, prompts of about 11,500 tokens with 9,300 in front of the
+first user message: a second conversation started in 19% of the cold time (0.45 instead of 2.33 s), with the same results
+as a cold run. The first one with a new beginning took 0.7% (15 ms) longer; both are medians of 5 pairs. Nano, one RTX,
+Sparks and prompts with images take the same path but have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns it off.
+
 - `core:int8` selects only the dense core, including the four stacked GDP projections
   and DSA input reuse, on one or two RTX cards with or without Sparks.
 - `rtx:int8` selects only the routed experts on RTX and Sparks. The trunk and active

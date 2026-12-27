@@ -569,7 +569,7 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
         baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
     };
     let graphs = (0..2).map(graph_reserve::disabled).collect::<Vec<_>>();
-    for rows in [64, 256, 4096] {
+    for rows in [64, 256, 768, 4096] {
         let budgets = vec![
             budget("rtx0", vec![p::Location::coordinator(0)]),
             budget("rtx1", vec![p::Location::coordinator(1)]),
@@ -605,6 +605,12 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
             assert_eq!(owners.len(), 1, "{id}");
             assert_eq!(owners[0].location, p::Location::coordinator(rank));
             assert_eq!(owners[0].bytes, engine as u64, "{id} at {rows} rows");
+            let gpu = p::Location::coordinator(rank);
+            p::assert_pooled_small_rounding(&plan, gpu);
+            if rows == 768 {
+                // Two 3 MiB slots commit 8 MiB. The aggregate alone is block-aligned.
+                assert_eq!(p::assert_tails_bind(&plan, &[&format!("{id}.tail")], gpu), 2 << 20);
+            }
         }
     }
     Ok(())

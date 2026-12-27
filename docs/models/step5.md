@@ -201,6 +201,21 @@ A drafting request reuses only predictor-complete ancestors; target-only
 requests can still reuse target-only snapshots. Restoring a snapshot must
 preserve target KV/CSA, predictor histories and cursors exactly.
 
+## Shared start of new conversations
+
+The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
+more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the K4 package
+on 1 RTX + 3 Sparks, the original core and MTP3, prompts of about 11,500 tokens with 9,300 in front of the first user
+message:
+
+- A second conversation started in 27.5% of the cold time (1.31 instead of 4.82 s).
+- The first one with a new beginning took 5.4% (0.24 s) longer. The limit for turning the snapshot on by default was 5%;
+  it is on by decision (Ask #435), because every later conversation saves about 3.5 s.
+- After a restore, 64 rows of logits equalled those of a cold run, also when the beginning came back from main memory.
+
+The times are medians of all 20 pairs: the power limit of the card moved during nearly every one. FP8, two RTX and prompts
+with images take the same path but have not been measured. `PREFIX_POINT_BOUNDARIES=0` turns the snapshot off.
+
 ## Launch
 
 Start with `examples/configs/step5-exl3-k4-mc-min.config` or

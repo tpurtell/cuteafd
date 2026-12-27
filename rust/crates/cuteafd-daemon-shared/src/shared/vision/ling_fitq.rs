@@ -63,17 +63,42 @@ impl Sources {
         Self::from_manifest(root, m)
     }
 
+    pub(super) fn open_from_manifest(
+        root: &Path,
+        m: &Manifest,
+        max_extent: usize,
+        owns: impl Fn(&str) -> bool,
+        allow_decoded: impl Fn(&str) -> bool,
+    ) -> Result<(Self, Catalog)> {
+        Self::with_row_limit_for(root, m, DECODE_ROWS, max_extent, owns, allow_decoded)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
     fn from_manifest(root: &Path, m: &Manifest) -> Result<(Self, Catalog)> {
         Self::with_row_limit(root, m, DECODE_ROWS)
     }
 
     fn with_row_limit(root: &Path, m: &Manifest, max_rows: usize) -> Result<(Self, Catalog)> {
+        Self::with_row_limit_for(root, m, max_rows, 4608, is_vision_tensor, is_vision_tensor)
+    }
+
+    fn with_row_limit_for(
+        root: &Path,
+        m: &Manifest,
+        max_rows: usize,
+        max_extent: usize,
+        owns: impl Fn(&str) -> bool,
+        allow_decoded: impl Fn(&str) -> bool,
+    ) -> Result<(Self, Catalog)> {
         let mut records = BTreeMap::new();
         let mut windows = BTreeMap::new();
         let mut catalog = Catalog::new();
         let mut mount_bytes = 0;
         let mut push_bytes = 0;
-        for (name, record) in m.records.iter().filter(|(name, _)| is_vision_tensor(name)) {
+        for (name, record) in m.records.iter().filter(|(name, _)| owns(name)) {
             let path = root.join(&record.shard);
             if record.kind == Kind::Exact {
                 let mut meta = record
@@ -86,7 +111,7 @@ impl Sources {
                 continue;
             }
             ensure!(
-                matches!(record.kind, Kind::Decoded { .. }),
+                allow_decoded(name) && matches!(record.kind, Kind::Decoded { .. }),
                 "{name}: missing vision decode policy"
             );
             let encoding = record
@@ -102,8 +127,8 @@ impl Sources {
                 "{name}: expected input-only fq6 vision"
             );
             ensure!(
-                rows <= 4608 && cols <= 4608,
-                "{name}: invalid Ling tower matrix"
+                rows <= max_extent && cols <= max_extent,
+                "{name}: invalid vision tower matrix ({rows}x{cols} > {max_extent})"
             );
             let decoder = Arc::new(RotatedRows::new(encoding, [rows, cols])?);
             let tile = decoder

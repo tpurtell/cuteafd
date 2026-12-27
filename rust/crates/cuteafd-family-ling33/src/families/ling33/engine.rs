@@ -743,8 +743,7 @@ impl<'a> Gpu<'a> {
         let bufs = operands(list, rank.gpu, rank.gpus);
         for (space, planned) in std::iter::once((Space::Step, &step.step))
             .chain(step.waves.iter().enumerate().map(|(wave, (_, planned))| (if wave == 0 { Space::Decode } else { Space::Unit }, planned))) {
-            memory::check(planned, &memory::wanted(cfg, &bufs, rank.gpus, rank.gpu, &extent, space)?,
-                |name| memory::spare(name, rank.gpus, rank.gpu, space))?;
+            memory::check(planned, &memory::wanted(cfg, &bufs, rank.gpus, rank.gpu, &extent, space)?)?;
         }
         let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("ling33/step"));
         let waves = step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<Vec<_>>>()?;
@@ -791,6 +790,9 @@ impl<'a> Gpu<'a> {
     fn bms(&self) -> Result<&CardPages<'a>> { self.bms.as_ref().context("Ling-3.3 has no BMS records") }
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
+
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
 
     /// A buffer of a step's own arena.
     pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
