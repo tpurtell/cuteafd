@@ -2012,3 +2012,21 @@ fn kv_max_grows_the_automatic_pool_after_the_onboarded_layout_is_fixed() {
     assert_eq!(reserved.pool_tokens / 256, (40 * GIB - GIB - fixed) / UNIT);
 }
 
+#[test]
+fn context_configured_prefers_explicit_pin_over_compiled_maximum() {
+    let resolved_pinned = planner::Context::resolve(1_048_576, Some(49_152));
+    assert_eq!(resolved_pinned.maximum, 1_048_576);
+    assert_eq!(resolved_pinned.configured(), 49_152);
+    assert_eq!(resolved_pinned.required(), 49_152);
+
+    let resolved_auto = planner::Context::resolve(1_048_576, None);
+    assert_eq!(resolved_auto.configured(), 1_048_576);
+    assert_eq!(resolved_auto.required(), 0);
+
+    let resolved_zero = planner::Context::resolve(1_048_576, Some(0));
+    assert_eq!(resolved_zero.configured(), 1_048_576);
+
+    assert_eq!(planner::Context::automatic(262_144).configured(), 262_144);
+    assert_eq!(planner::Context::pinned(49_152).configured(), 49_152);
+}
+
