@@ -3,6 +3,9 @@
 //! context records, attention producer, attention, gated output, add and norm, router, routed and shared experts,
 //! vanilla Markov and confidence.
 //!
+//! The routed experts are not a program of the drafter's own kernels: `ling33_dspark_moe_grouped_*` is `fp8_moe`'s
+//! decode program for BF16 experts (geometry `ling33_dspark`), which reads each expert a launch uses once.
+//!
 //! One launch of the block programs takes at most 64 rows of whole blocks; fuse and context records also come for
 //! 4,096 rows (a prefill's tapped rows). The `_live` twins are not bound: the draft pass runs as single launches.
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
@@ -45,7 +48,8 @@ const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens",
 const OUTPUT: &[&str] = &["attn", "g_logits", "w_uv", "w_o", "out", "scratch"];
 const ADD_NORM: &[&str] = &["residual", "delta0", "delta1", "weight", "out"];
 const ROUTER: &[&str] = &["x", "w_gate", "expert_bias", "topk_ids", "topk_weights", "scratch"];
-const MOE: &[&str] = &["x", "topk_ids", "topk_weights", "w_gate_up", "w_down", "out", "scratch"];
+/// `fp8_moe`'s operands: gate, up and down stacks (`w1`, `w3`, `w2`); BF16 experts have no scales (`s1`, `s3`, `s2`).
+const MOE: &[&str] = &["x", "ids", "weights", "w1", "s1", "w3", "s3", "w2", "s2", "out", "scratch"];
 const SHARED_FFN: &[&str] = &["x", "w_gate_up", "w_down", "out", "scratch"];
 const MARKOV: &[&str] = &["base_logits", "w1", "w2", "anchors", "drafts", "scratch"];
 const CONFIDENCE: &[&str] = &["hidden", "w1", "weight", "bias", "anchors", "drafts", "confidence", "confidence_raw"];
@@ -59,7 +63,13 @@ pub fn producer_scratch(rows: usize) -> usize { align(rows * (Q_RANK + LATENT) *
 pub fn attention_scratch(rows: usize) -> usize { align(rows * HEADS * SPLITS * KV_RANK * 2) + align(rows * HEADS * SPLITS * 4) }
 pub fn output_scratch(rows: usize) -> usize { align(rows * HEADS * VALUE * 2) }
 pub fn router_scratch(rows: usize) -> usize { align(rows * EXPERTS * 4) }
-pub fn moe_scratch(rows: usize) -> usize { align(rows * TOP_K * INTERMEDIATE * 2) }
+/// `fp8_moe_scratch_bytes` of the decode route: the grouping table, a row and a place for each route, and for each
+/// route its input row (later its down row), its gate|up row and its activation.
+pub fn moe_scratch(rows: usize) -> usize {
+    let routes = rows * TOP_K;
+    align((4 + 3 * EXPERTS + 1) * 4) + 2 * align(routes * 4) + align(routes * HIDDEN * 2)
+        + align(routes * 2 * INTERMEDIATE * 2) + align(routes * INTERMEDIATE * 2)
+}
 pub fn shared_ffn_scratch(rows: usize) -> usize { align(rows * 2 * INTERMEDIATE * 2) + align(rows * INTERMEDIATE * 2) }
 pub fn markov_scratch(sequences: usize) -> usize { 2 * align(sequences * (VOCAB / 512) * 4) }
 
@@ -79,7 +89,7 @@ pub fn names(cache_format: MlaKvLayout) -> Result<[String; 13]> {
         format!("ling33_dspark_context_kv_{tag}_m{ROWS}"), format!("ling33_dspark_context_kv_{tag}_m{PREFILL_ROWS}"),
         format!("ling33_dspark_attn_producer_h{HEADS}_{tag}_m{ROWS}"), format!("ling33_dspark_attn_h{HEADS}_{tag}_m{ROWS}"),
         format!("ling33_dspark_attn_output_h{HEADS}_m{ROWS}"), "ling33_dspark_add_rmsnorm".into(),
-        format!("ling33_dspark_router_m{ROWS}"), format!("ling33_dspark_moe_m{ROWS}"),
+        format!("ling33_dspark_router_m{ROWS}"), format!("ling33_dspark_moe_grouped_m{ROWS}"),
         format!("ling33_dspark_shared_ffn_m{ROWS}"), format!("ling33_dspark_markov_greedy_s{SEQUENCES}"),
         format!("ling33_dspark_confidence_s{SEQUENCES}")])
 }
@@ -88,13 +98,9 @@ fn same_f64(value: &serde_json::Value, expected: f64) -> bool {
     value.as_f64().is_some_and(|found| (found - expected).abs() <= expected.abs() * 1e-6)
 }
 
-/// One program's entry: pointers in order, scalar kinds, capacity, scratch at capacity and the geometry it was
-/// compiled for. Returns the context the attention was compiled for, where it says one.
-#[allow(clippy::too_many_arguments)]
-fn check_spec(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: usize, scratch: Option<usize>,
-    numbers: &[(&str, f64)], texts: &[(&str, &str)], flags: &[&str]) -> Result<()> {
+/// What a launch of one program's entry takes: pointers in order, scalar kinds, capacity and scratch at capacity.
+fn check_launch(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: usize, scratch: Option<usize>) -> Result<()> {
     let name = &spec.name;
-    let g = &spec.geometry;
     ensure!(spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied()),
         "{name}: pointers {:?}, the drafter passes {pointers:?}", spec.pointers);
     ensure!(spec.scalar_kinds == scalars, "{name}: scalars {:?}, the drafter passes {:?}",
@@ -105,7 +111,12 @@ fn check_spec(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: u
             "{name}: scratch {:?} at capacity, not {bytes}", spec.scratch),
         None => ensure!(spec.scratch.is_empty(), "{name}: scratch {:?} where the program takes none", spec.scratch),
     }
-    ensure!(g["family"] == "ling33" && g["component"] == "dspark", "{name}: not a program of Ling-3.3's drafter");
+    Ok(())
+}
+
+/// The geometry an entry was compiled for, key by key.
+fn check_geometry(spec: &ProgramSpec, numbers: &[(&str, f64)], texts: &[(&str, &str)], flags: &[(&str, bool)]) -> Result<()> {
+    let (name, g) = (&spec.name, &spec.geometry);
     ensure!(g.get("live_rows").is_none_or(|live| live == false), "{name}: a live-rows twin under an exact name");
     for (key, expected) in numbers {
         ensure!(same_f64(&g[*key], *expected), "{name}: {key} is {}, not {expected}", g[*key]);
@@ -113,7 +124,31 @@ fn check_spec(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: u
     for (key, expected) in texts {
         ensure!(g[*key].as_str() == Some(*expected), "{name}: {key} is {}, not {expected}", g[*key]);
     }
-    for key in flags { ensure!(g[*key] == true, "{name}: {key} is {}, not true", g[*key]); }
+    for (key, expected) in flags { ensure!(g[*key] == *expected, "{name}: {key} is {}, not {expected}", g[*key]); }
+    Ok(())
+}
+
+/// An entry of the drafter's own programs: [`check_launch`], then the geometry it was compiled for.
+#[allow(clippy::too_many_arguments)]
+fn check_spec(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], capacity: usize, scratch: Option<usize>,
+    numbers: &[(&str, f64)], texts: &[(&str, &str)], flags: &[&str]) -> Result<()> {
+    check_launch(spec, pointers, scalars, capacity, scratch)?;
+    let g = &spec.geometry;
+    ensure!(g["family"] == "ling33" && g["component"] == "dspark", "{}: not a program of Ling-3.3's drafter", spec.name);
+    check_geometry(spec, numbers, texts, &flags.iter().map(|key| (*key, true)).collect::<Vec<_>>())
+}
+
+/// The routed experts' entry, in `fp8_moe`'s words: the decode route over BF16 rows and BF16 experts, whole on one
+/// card, with the activation that rounds where the checkpoint's reference does and no clamp.
+fn check_grouped_experts(spec: &ProgramSpec) -> Result<()> {
+    check_launch(spec, MOE, b"i", ROWS, Some(moe_scratch(ROWS)))?;
+    check_geometry(spec, &[("hidden", HIDDEN as f64), ("experts", EXPERTS as f64), ("top_k", TOP_K as f64),
+        ("intermediate", INTERMEDIATE as f64), ("slice", INTERMEDIATE as f64), ("tp", 1.0), ("swiglu_limit", 0.0),
+        ("max_rows", ROWS as f64)],
+        &[("route", "decode"), ("requested_route", "decode"), ("weights", "bf16"), ("activation", "silu_bf16_product"),
+            ("projection", "bf16")],
+        &[("wire", false), ("row_addresses", false)])?;
+    ensure!(spec.geometry.get("core_only").is_none(), "{}: a program without the routes' sum", spec.name);
     Ok(())
 }
 
@@ -206,8 +241,7 @@ pub fn validate_manifest(specs: [&ProgramSpec; 13], cache_format: MlaKvLayout) -
     check_spec(specs[8], ROUTER, b"i", ROWS, Some(router_scratch(ROWS)), &[h, ("num_experts", EXPERTS as f64),
         ("top_k", TOP_K as f64), ("n_group", 8.0), ("topk_group", 4.0), ("routed_scaling", 2.5), ("max_rows", ROWS as f64)],
         &[], &[])?;
-    check_spec(specs[9], MOE, b"i", ROWS, Some(moe_scratch(ROWS)), &[h, ("moe_inter", INTERMEDIATE as f64),
-        ("num_experts", EXPERTS as f64), ("top_k", TOP_K as f64), ("swiglu_limit", 0.0), ("max_rows", ROWS as f64)], &[], &[])?;
+    check_grouped_experts(specs[9])?;
     check_spec(specs[10], SHARED_FFN, b"i", ROWS, Some(shared_ffn_scratch(ROWS)), &[h, ("shared_inter", INTERMEDIATE as f64),
         ("swiglu_limit", 0.0), ("max_rows", ROWS as f64)], &[], &[])?;
     check_spec(specs[11], MARKOV, b"i", SEQUENCES, Some(markov_scratch(SEQUENCES)), &[("vocab_size", VOCAB as f64),
@@ -295,9 +329,10 @@ pub struct AddNorm { pub residual: Buffer, pub deltas: [Option<Buffer>; 2], pub 
 #[derive(Clone, Copy)]
 pub struct Router { pub x: Buffer, pub gate: Buffer, pub bias: Buffer, pub ids: Buffer, pub weights: Buffer, pub scratch: Buffer }
 
+/// The routed experts of a launch's rows: `gate`, `up` and `down` are the 128 experts' matrices, expert after expert.
 #[derive(Clone, Copy)]
-pub struct Moe { pub x: Buffer, pub ids: Buffer, pub weights: Buffer, pub gate_up: Buffer, pub down: Buffer, pub out: Buffer,
-    pub scratch: Buffer }
+pub struct Moe { pub x: Buffer, pub ids: Buffer, pub weights: Buffer, pub gate: Buffer, pub up: Buffer, pub down: Buffer,
+    pub out: Buffer, pub scratch: Buffer }
 
 #[derive(Clone, Copy)]
 pub struct SharedFfn { pub x: Buffer, pub gate_up: Buffer, pub down: Buffer, pub out: Buffer, pub scratch: Buffer }
@@ -447,12 +482,14 @@ impl<'a> Ling33Draft<'a> {
 
     pub fn moe(&self, b: Moe, rows: usize, run: Run) -> Result<()> {
         let count = rows_in("moe", rows, ROWS)?;
+        let stack = EXPERTS * INTERMEDIATE * HIDDEN * 2;
         check_buffers("moe", &[(b.x, rows * HIDDEN * 2), (b.ids, rows * TOP_K * 4), (b.weights, rows * TOP_K * 4),
-            (b.gate_up, EXPERTS * 2 * INTERMEDIATE * HIDDEN * 2), (b.down, EXPERTS * HIDDEN * INTERMEDIATE * 2)],
-            &[(b.out, rows * HIDDEN * 2), (b.scratch, moe_scratch(rows))])?;
+            (b.gate, stack), (b.up, stack), (b.down, stack)], &[(b.out, rows * HIDDEN * 2), (b.scratch, moe_scratch(rows))])?;
+        // BF16 experts have no scales: the program takes the three pointers and reads none of them.
+        let none = std::ptr::null_mut();
         // SAFETY: extents, device and overlaps are checked; the owner keeps the buffers until the stream has run.
-        unsafe { run.launch(&self.moe, &[b.x.ptr, b.ids.ptr, b.weights.ptr, b.gate_up.ptr, b.down.ptr, b.out.ptr, b.scratch.ptr],
-            &[Scalar::I32(count)]) }
+        unsafe { run.launch(&self.moe, &[b.x.ptr, b.ids.ptr, b.weights.ptr, b.gate.ptr, none, b.up.ptr, none, b.down.ptr, none,
+            b.out.ptr, b.scratch.ptr], &[Scalar::I32(count)]) }
     }
 
     pub fn shared_ffn(&self, b: SharedFfn, rows: usize, run: Run) -> Result<()> {
@@ -537,8 +574,13 @@ pub fn manifest_entries(cache_format: MlaKvLayout, max_context: usize) -> Result
         "norm_eps": 1e-6, "norm_round": "f32"})));
     entries.push(entry(&names[8], ROUTER, &rows, ROWS, Some(router_scratch(ROWS)), json!({"hidden": HIDDEN,
         "num_experts": EXPERTS, "top_k": TOP_K, "n_group": 8, "topk_group": 4, "routed_scaling": 2.5, "max_rows": ROWS})));
-    entries.push(entry(&names[9], MOE, &rows, ROWS, Some(moe_scratch(ROWS)), json!({"hidden": HIDDEN,
-        "moe_inter": INTERMEDIATE, "num_experts": EXPERTS, "top_k": TOP_K, "swiglu_limit": 0.0, "max_rows": ROWS})));
+    // `fp8_moe`'s entry: no family or component, and its own keys.
+    let mut grouped = entry(&names[9], MOE, &rows, ROWS, Some(moe_scratch(ROWS)), json!({}));
+    grouped["geometry"] = json!({"requested_route": "decode", "route": "decode", "hidden": HIDDEN, "experts": EXPERTS,
+        "top_k": TOP_K, "intermediate": INTERMEDIATE, "tp": 1, "slice": INTERMEDIATE, "swiglu_limit": 0.0, "max_rows": ROWS,
+        "wire": false, "weights": "bf16", "activations": "a16", "activation": "silu_bf16_product", "projection": "bf16",
+        "prefill": "auto", "mxfp4_down_a8": false, "row_addresses": false});
+    entries.push(grouped);
     entries.push(entry(&names[10], SHARED_FFN, &rows, ROWS, Some(shared_ffn_scratch(ROWS)), json!({"hidden": HIDDEN,
         "shared_inter": INTERMEDIATE, "swiglu_limit": 0.0, "max_rows": ROWS})));
     entries.push(entry(&names[11], MARKOV, &sequences, SEQUENCES, Some(markov_scratch(SEQUENCES)), json!({
@@ -582,7 +624,7 @@ mod tests {
         }
         assert_eq!(names(MlaKvLayout::Fp8).unwrap()[..2], ["ling33_dspark_target_fuse_m64", "ling33_dspark_target_fuse_m4096"]);
         assert_eq!(names(MlaKvLayout::Fp8).unwrap()[6..], ["ling33_dspark_attn_output_h64_m64", "ling33_dspark_add_rmsnorm",
-            "ling33_dspark_router_m64", "ling33_dspark_moe_m64", "ling33_dspark_shared_ffn_m64",
+            "ling33_dspark_router_m64", "ling33_dspark_moe_grouped_m64", "ling33_dspark_shared_ffn_m64",
             "ling33_dspark_markov_greedy_s64", "ling33_dspark_confidence_s64"]);
         for format in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4m] { assert!(names(format).is_err()); }
     }
@@ -620,7 +662,9 @@ mod tests {
         assert_eq!((fuse_scratch(2048), context_kv_scratch(2048)), (16_777_216, 2_359_296));
         assert_eq!(producer_scratch(64), 270_336 + 1_572_864);
         assert_eq!(attention_scratch(64), 67_108_864 + 262_144);
-        assert_eq!((output_scratch(64), router_scratch(64), moe_scratch(64)), (1_048_576, 32_768, 655_360));
+        assert_eq!((output_scratch(64), router_scratch(64)), (1_048_576, 32_768));
+        // `fp8_moe_scratch_bytes(GEOMETRIES["ling33_dspark"], "decode", 64, wire=False)`.
+        assert_eq!(moe_scratch(64), 2_048 + 2 * 1_024 + 2_097_152 + 1_310_720 + 655_360);
         assert_eq!(shared_ffn_scratch(64), 327_680 + 163_840);
         assert_eq!(markov_scratch(64), 2 * 78_848);
     }
@@ -666,7 +710,11 @@ mod tests {
             (5, "page_stride_bytes", json!(64 * 1152)), (5, "max_context", json!(2048)), (5, "max_context", json!(null)),
             (6, "output_gate", json!(false)), (7, "norm_round", json!("bf16")), (8, "routed_scaling", json!(1.0)),
             (8, "n_group", json!(1)), (8, "topk_group", json!(8)), (9, "swiglu_limit", json!(10.0)),
-            (9, "moe_inter", json!(2560)), (10, "swiglu_limit", json!(7.0)), (11, "markov_head_type", json!("rnn")),
+            (9, "intermediate", json!(2560)), (9, "slice", json!(640)), (9, "tp", json!(2)), (9, "experts", json!(512)),
+            (9, "top_k", json!(8)), (9, "weights", json!("fp8")), (9, "activation", json!("silu_post_clamp_fp32_product")),
+            (9, "projection", json!("fp32")), (9, "route", json!("stream")), (9, "requested_route", json!("auto")),
+            (9, "wire", json!(true)), (9, "row_addresses", json!(true)), (9, "core_only", json!(true)),
+            (9, "live_rows", json!(true)), (10, "swiglu_limit", json!(7.0)), (11, "markov_head_type", json!("rnn")),
             (11, "markov_rank", json!(512)), (11, "block_size", json!(8)), (12, "confidence_dim", json!(4096)),
             (12, "confidence_head_pre_norm", json!(false)), (12, "confidence_head_with_markov", json!(false)),
             (6, "family", json!("ling32")), (6, "component", json!("core")),

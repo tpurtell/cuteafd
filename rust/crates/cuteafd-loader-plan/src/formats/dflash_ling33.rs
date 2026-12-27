@@ -4,7 +4,7 @@
 //! The drafter's structs hold the weights they have a place for (the FC and its norm, the layers' norms, attention
 //! weights and shared expert, the final norm); the kind's steps hold the head gate, the router, the routed experts and
 //! the Markov and confidence heads. Every program's scratch has an owner here: `fused` is the fuse's, `gate_up` the
-//! shared expert's (its gate|up rows, then their activation), `act` the routed experts' (their activations), and
+//! shared expert's (its gate|up rows, then their activation), `act` the routed experts' (the grouped program's), and
 //! `native_scratch` covers the others, which run one after the other.
 use super::*;
 use crate::draft_representation::{GlmDraftCapacity, GlmDraftWeightLayout};
@@ -84,10 +84,12 @@ impl Ling33DsparkConfig {
                 (source(&l("mlp.shared_experts.up_proj.weight")), vec![shared, h])], GateUp);
             let inter = self.moe_intermediate_size;
             let expert = |e: usize, leaf: &str| source(&l(&format!("mlp.experts.{e}.{leaf}.weight")));
-            put(l("mlp.experts.gate_up"), vec![self.num_experts, 2 * inter, h], (0..self.num_experts).flat_map(|e|
-                [(expert(e, "gate_proj"), vec![inter, h]), (expert(e, "up_proj"), vec![inter, h])]).collect(), Concat);
-            put(l("mlp.experts.down"), vec![self.num_experts, h, inter], (0..self.num_experts).map(|e|
-                (expert(e, "down_proj"), vec![h, inter])).collect(), Concat);
+            // The grouped program reads an expert's gate, up and down matrices from three stacks.
+            for (stack, leaf, shape) in [("gate", "gate_proj", [inter, h]), ("up", "up_proj", [inter, h]),
+                ("down", "down_proj", [h, inter])] {
+                put(l(&format!("mlp.experts.{stack}")), vec![self.num_experts, shape[0], shape[1]],
+                    (0..self.num_experts).map(|e| (expert(e, leaf), shape.to_vec())).collect(), Concat);
+            }
         }
         out
     }
@@ -121,9 +123,12 @@ impl MlaDraftRuntimeLayout {
         // those must be exactly what their shapes say.
         let fuse_scratch = align(tap_rows * h * 2);
         let shared_scratch = align(native_rows * 2 * shared * 2) + align(native_rows * shared * 2);
-        let routed_scratch = align(native_rows * top_k * inter * 2);
-        if fuse_scratch != tap_rows * h * 2 || shared_scratch != native_rows * 3 * shared * 2
-            || routed_scratch != native_rows * top_k * inter * 2 {
+        // `fp8_moe_scratch_bytes` of the grouped decode program: its grouping table, a row and a place for each route,
+        // and for each route its input row, its gate|up row and its activation.
+        let routes = native_rows * top_k;
+        let routed_scratch = align((4 + 3 * cfg.num_experts + 1) * 4) + 2 * align(routes * 4) + align(routes * h * 2)
+            + align(routes * 2 * inter * 2) + align(routes * inter * 2);
+        if fuse_scratch != tap_rows * h * 2 || shared_scratch != native_rows * 3 * shared * 2 {
             return Err(invalid());
         }
         let markov_scratch = 2 * align(seq * (cfg.vocab_size / MARKOV_VOCAB_CHUNK) * 4);
@@ -159,7 +164,7 @@ impl MlaDraftRuntimeLayout {
             ("lengths", vec![seq], I32), ("query_offsets", vec![seq + 1], I32),
             ("native_slots", vec![native_rows], I64), ("native_positions", vec![native_rows, 3], I64),
             ("topk_ids", vec![native_rows, top_k], I32), ("topk_weights", vec![native_rows, top_k], F32),
-            ("gate_up", vec![native_rows, 3 * shared], Bf16), ("act", vec![native_rows, top_k, inter], Bf16),
+            ("gate_up", vec![native_rows, 3 * shared], Bf16), ("act", vec![routed_scratch], Bytes),
             // All blocks of a round.
             ("h", vec![rows, h], Bf16), ("n", vec![rows, h], Bf16), ("delta", vec![rows, h], Bf16),
             ("routed", vec![rows, h], Bf16), ("positions", vec![rows], I64),
@@ -322,9 +327,10 @@ mod tests {
         (&["layers.N.attention.kv_b_proj.weight"], DType::Bf16, &[16384, 512], "layers.N.attention.kv_b_proj.weight.uv", &[64, 128, 512], MlaDraftPacking::Uv),
         // layer `gate_up`: gate rows, then up rows
         (&["layers.N.mlp.shared_experts.gate_proj.weight", "layers.N.mlp.shared_experts.up_proj.weight"], DType::Bf16, &[1280, 4096], "layers.N.mlp.shared_experts.gate_up", &[2560, 4096], MlaDraftPacking::GateUp),
-        // steps: `w_gate_up`, an expert's gate rows then its up rows, expert after expert (2.5 GiB a layer)
-        (&["layers.N.mlp.experts.E.gate_proj.weight", "layers.N.mlp.experts.E.up_proj.weight"], DType::Bf16, &[1280, 4096], "layers.N.mlp.experts.gate_up", &[128, 2560, 4096], MlaDraftPacking::Concat),
-        // steps: `w_down`
+        // steps: `w1` and `w3`, the experts' gate and up matrices, expert after expert (1.25 GiB a layer each)
+        (&["layers.N.mlp.experts.E.gate_proj.weight"], DType::Bf16, &[1280, 4096], "layers.N.mlp.experts.gate", &[128, 1280, 4096], MlaDraftPacking::Concat),
+        (&["layers.N.mlp.experts.E.up_proj.weight"], DType::Bf16, &[1280, 4096], "layers.N.mlp.experts.up", &[128, 1280, 4096], MlaDraftPacking::Concat),
+        // steps: `w2`
         (&["layers.N.mlp.experts.E.down_proj.weight"], DType::Bf16, &[4096, 1280], "layers.N.mlp.experts.down", &[128, 4096, 1280], MlaDraftPacking::Concat),
     ];
 
@@ -511,7 +517,8 @@ mod tests {
         let align = |n: usize| n.div_ceil(1024) * 1024;
         assert_eq!(buffer("fused"), align(2048 * 4096 * 2));
         assert_eq!(buffer("gate_up"), align(64 * 2 * 1280 * 2) + align(64 * 1280 * 2));
-        assert_eq!(buffer("act"), align(64 * 4 * 1280 * 2));
+        assert_eq!(buffer("act"), 2_048 + 2 * 1_024 + 2_097_152 + 1_310_720 + 655_360);
+        assert_eq!(buffer("act"), cuteafd_ffi::ling33_draft::moe_scratch(64));
         let scratch = buffer("native_scratch");
         assert_eq!(scratch, 67_371_008);
         for (program, bytes) in [

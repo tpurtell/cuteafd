@@ -220,9 +220,10 @@ fn check_round_operands(loaded: &Loaded<'_, '_>, launches: &[RecordedProgramLaun
             assert_eq!(p[..3], [n, layer_weight(layer, "mlp.gate.weight"), layer_weight(layer, "mlp.gate.expert_bias")], "{label}: router");
             assert_eq!(p[5], loaded.at("native_scratch"), "{label}: router scratch");
             let p = next(MOE);
-            let routed = p[5];
-            assert_eq!(p[..], [n, ids, route_weights, layer_weight(layer, "mlp.experts.gate_up"), layer_weight(layer, "mlp.experts.down"),
-                routed, loaded.at("act")], "{label}: routed experts");
+            let routed = p[9];
+            // The grouped program: gate, up and down stacks, each followed by the scales BF16 experts do not have.
+            assert_eq!(p[..], [n, ids, route_weights, layer_weight(layer, "mlp.experts.gate"), 0, layer_weight(layer, "mlp.experts.up"), 0,
+                layer_weight(layer, "mlp.experts.down"), 0, routed, loaded.at("act")], "{label}: routed experts");
             assert!(![h, n, delta].contains(&routed), "{label}: the routed sum has its own rows");
             let p = next(SHARED_FFN);
             assert_eq!(p[..], [n, layer_weight(layer, "mlp.shared_experts.gate_up"), layer_weight(layer, "mlp.shared_experts.down_proj.weight"),
