@@ -514,6 +514,8 @@ pub struct DraftFacts {
     tp2_arenas: Vec<(cuteafd_loader_placement::serving_capacity::WeightArenaLayout, u64)>,
     loading: Vec<Sequential>,
     prefetch: Option<DflashPrefetch>,
+    /// Logical drafter ranks with recorded W8A16 pack steps.
+    push_pack: [bool; 2],
     /// Target-side staging and exchange controls of the shared device-driven
     /// bridge that runs this drafter on GPU1 while GPU0 keeps the embedding and
     /// head. Charged only when the solver selects the remote home.
@@ -533,7 +535,7 @@ impl DraftFacts {
         facts.pack_arena(cuteafd_loader_plan::draft_physical::gqa_checkpoint_arena_requests(
             snapshot, representation, 0, 1)?)?;
         let cfg = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(snapshot)?;
-        if storage == LocalStorage::Mount { facts.gqa_prefetch(snapshot, &cfg, representation, 1)?; }
+        facts.gqa_load(snapshot, &cfg, representation, 1, storage)?;
         facts.bridge = Self::bridge_demands(cfg.hidden, cfg.vocab, cfg.taps.len(), capacity.block_rows)?;
         Ok(facts)
     }
@@ -586,36 +588,31 @@ impl DraftFacts {
             facts.tp2_arenas.push((arena, rank_weights));
             if !source.members.is_empty() { facts.loading.push(source); }
         }
-        if storage == LocalStorage::Mount {
-            let cfg = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(snapshot)?;
-            facts.gqa_prefetch(snapshot, &cfg, representation, 2)?;
-        }
+        let cfg = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(snapshot)?;
+        facts.gqa_load(snapshot, &cfg, representation, 2, storage)?;
         Ok(facts)
     }
 
-    // A prefetched load uploads one source rectangle at a time, including before FP8
-    // conversion. Rank zero covers all replicated/sharded shapes and the selector.
-    // Push records destinations and pack steps directly and never opens this bank.
-    fn gqa_prefetch(&mut self, snapshot: &std::path::Path, cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
-        representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation, ranks: usize) -> anyhow::Result<()> {
-        use cuteafd_loader_plan::draft_representation::{gqa_matrix_storage, GqaMatrixStorage};
-        self.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?);
-        let peak = std::cell::Cell::new(0);
-        cuteafd_loader_plan::draft_physical::gqa_weight_recipe_with_kind(cfg, 0, ranks,
-            |_, shape| {
-                peak.set(peak.get().max(shape.iter().product::<usize>() * 2));
-                Ok(())
-            },
-            |parts, cols, axis, kind| {
-                let split = if axis.is_some() { ranks } else { 1 };
-                let width = match gqa_matrix_storage(representation, kind) {
-                    GqaMatrixStorage::Nvfp4W4a16 => cols / 2,
-                    GqaMatrixStorage::Bf16 | GqaMatrixStorage::Fp8 => cols * 2,
-                };
-                for (_, rows) in parts { peak.set(peak.get().max(rows * width / split)); }
-                Ok(())
-            })?;
-        self.sync_upload_bytes = peak.get().min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES) as u64;
+    fn gqa_load(&mut self, snapshot: &std::path::Path, cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig,
+        representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation, ranks: usize,
+        storage: LocalStorage) -> anyhow::Result<()> {
+        use cuteafd_loader_plan::draft_physical::GqaLoad;
+        if storage == LocalStorage::Mount { self.prefetch = Some(DflashPrefetch::from_snapshot(snapshot)?); }
+        let mut column = 0;
+        for rank in 0..ranks {
+            let load = GqaLoad::new(snapshot, cfg, representation, rank, ranks, storage == LocalStorage::Push)?;
+            // Push packs bounded steps through the same library bank as the target.
+            // The receiver's pooled host bound is computed over the joint records,
+            // so the drafter's isolated pool bound is not a second allocation.
+            self.push_pack[rank] = load.push_staging_bytes > 0;
+            self.sync_upload_bytes = self.sync_upload_bytes.max(load.sync_upload_bytes as u64);
+            column = column.max(load.mount_column_bytes);
+        }
+        if column > 0 {
+            self.owners.push(Allocation::buffer("glm.draft.load.column", Location::HOST, column as u64,
+                Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad }, cuteafd_core::memory_layout::Category::Staging,
+                "prefetched GQA column slice"));
+        }
         Ok(())
     }
 
@@ -920,6 +917,8 @@ pub struct ProductionInput<'a> {
     pub blas: Vec<serving::BlasOwners>,
     pub target: TargetFacts,
     pub draft: DraftFacts,
+    /// The coordinator receives target and draft together, even for a movable drafter.
+    pub storage: LocalStorage,
     pub scratch: [super::GlmScratch; 2],
     pub context_scratch: Option<super::GlmContext>,
     pub exchange_element_bytes: u64,
@@ -1071,6 +1070,11 @@ fn production_counts(routed: usize, local: bool, waves: u64, skip: bool) -> Vec<
     (0..=routed).filter(|&count| count < routed || waves == 1).collect()
 }
 
+fn target_pack(weights: &WeightInventory, rank: u8) -> bool {
+    weights.owners.iter().any(|owner| owner.allocation.location == Location::coordinator(rank)
+        && owner.format == "exl3-k6")
+}
+
 impl<'a> ProductionInput<'a> {
     pub fn prepare(mut self) -> Result<PreparedGlm<'a>, Refusal> {
         use super::local_physical::LocalPhysicalInventory;
@@ -1193,7 +1197,29 @@ impl<'a> ProductionInput<'a> {
         if let Some(load) = &native_load {
             recipe.owners.push(Case { when: vec![], value: load.components(maximum_pages) });
         }
+        if self.storage == LocalStorage::Push {
+            use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+            let bytes = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
+                .map_err(|error| invalid(&error.to_string()))? as u64;
+            let rings = (0..self.gpus).map(|rank| Allocation::buffer(format!("glm.load.push.ring.{rank}"),
+                Location::PINNED, bytes, Lifetime { first: Phase::Load, last: Phase::Load },
+                cuteafd_core::memory_layout::Category::Staging, "coordinator push receive ring"));
+            recipe.owners.push(Case { when: vec![], value: physical_components(rings, maximum_pages) });
+        }
         for (home, weights) in &weights {
+            // One DenseArena per receiving rank. Its first pack allocates scratch until
+            // Done in Load. The target's K6 steps already charge it on their ranks.
+            for rank in 0..self.gpus as u8 {
+                let logical = if self.draft.is_tp2() { rank as usize } else { 0 };
+                if !self.draft.push_pack[logical] || target_pack(weights, rank) { continue; }
+                let mut when = vec![When::Embedding(*home)];
+                if !self.draft.is_tp2() {
+                    if !recipe.draft_homes.contains(&rank) { continue; }
+                    when.push(When::DraftHome(rank));
+                }
+                recipe.owners.push(Case { when, value: vec![
+                    cuteafd_loader_placement::shared::dense_read::trellis_device_staging(rank, maximum_pages)] });
+            }
             let filler = embedding_read.filter(|_| matches!(home, EmbeddingHome::Device(_)));
             let sync = self.sync_upload_bytes.max(self.draft.sync_upload_bytes)
                 .max(native_load.as_ref().map_or(0, |load| load.sync_upload_bytes))
@@ -2348,8 +2374,7 @@ impl Recipe for GlmRecipe<'_> {
             // the recorded GLM core uploader (ec7a1b96d4). Its post-load
             // untracked samples do not cover this transient backing.
             for rank in 0..self.gpus {
-                if weights.owners.iter().any(|owner| owner.allocation.location == Location::coordinator(rank as u8)
-                    && owner.format == "exl3-k6") {
+                if target_pack(&weights, rank as u8) {
                     components.push(cuteafd_loader_placement::shared::dense_read::trellis_device_staging(rank as u8, self.maximum_pages));
                 }
             }

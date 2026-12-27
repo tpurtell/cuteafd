@@ -52,7 +52,7 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
             baseline: Baseline::Forecast { occupied: 0, source: "test physical witness".into(), assumed: false },
             headroom: 0 });
     }
-    ProductionInput { decode_graphs: true,
+    ProductionInput { storage: LocalStorage::Mount, decode_graphs: true,
         decode_graph_buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
         expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: cuteafd_loader_placement::placement::prepare_pool(pool_facts(
         cfg, &vec![96 << 30; gpus], 4096, Some(4096), if gpus == 2 { 128 } else { 64 })).unwrap(),
@@ -444,6 +444,42 @@ fn ml4_tp2_draft_facts_split_arenas_charge_standalone_tails_and_omit_bridge() {
             && template.location == Location::coordinator(1))));
 }
 
+// Each group joins one receiver per target rank, including when a whole drafter
+// moves to GPU 1. K6 and W8A16 steps run in the same arena and reuse its scratch.
+fn check_push_group(cfg: &GlmDsaConfig, draft: DraftFacts, fp8: bool) {
+    use super::super::weights::WeightOwner;
+    use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    let ring = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES).unwrap() as u64;
+    for k6 in [false, true] {
+        let mut input = production_input(cfg, 2, 2, PrefillShape { rows: 128, waves: 3 });
+        input.storage = LocalStorage::Push;
+        input.draft = draft.clone();
+        if k6 {
+            input.target.weights[0].1.owners.push(WeightOwner {
+                allocation: Allocation::buffer("glm.weights.gpu.0.q_a.payload", Location::coordinator(0),
+                    256, Lifetime::RESIDENT, Category::Weights, "GLM target weights"),
+                group: "attention".into(), format: "exl3-k6".into(),
+            });
+        }
+        let prepared = input.prepare().unwrap();
+        let contract = prepared.recipe.prepare(&request()).unwrap();
+        let movable = contract.variables.iter().position(|v| matches!(v, Variable::DraftHome(_)));
+        assert_eq!(movable.is_none(), draft.is_tp2());
+        for home in 0..if movable.is_some() { 2 } else { 1 } {
+            let mut choices = vec![0; contract.variables.len()];
+            if let Some(index) = movable { choices[index] = home; }
+            let facts = contract.facts(&choices, 1).unwrap();
+            let scratch = (0..2u8).filter(|&rank| k6 && rank == 0 ||
+                fp8 && (draft.is_tp2() || rank as usize == home)).collect::<Vec<_>>();
+            cuteafd_loader_placement::shared::dense_read::assert_trellis_device_staging(&facts, &scratch);
+            let rings = facts.allocations.iter().filter(|a| a.id.starts_with("glm.load.push.ring.")).collect::<Vec<_>>();
+            assert_eq!(rings.len(), 2);
+            assert!(rings.iter().all(|a| a.location == Location::PINNED && a.bytes == ring
+                && a.lifetime == Lifetime { first: Phase::Load, last: Phase::Load }));
+        }
+    }
+}
+
 #[test]
 fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding() {
     use cuteafd_loader_plan::{draft_physical::GlmDflashConfig, draft_physical::GlmDflashPhysicalLayout, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
@@ -484,9 +520,14 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
             assert_eq!(mount.sync_upload_bytes, 256 * 512 * 2, "one BF16 source, even for fused FP8 gate/up");
             assert!(mount.prefetch.is_some());
             assert_eq!(mount.loading.is_empty(), representation == GlmDraftRepresentation::Bf16Only);
-            assert_eq!(push.sync_upload_bytes, 0);
+            let fp8 = representation == GlmDraftRepresentation::Fp8Only;
+            assert_eq!(push.sync_upload_bytes, if fp8 { 256 * 512 * 2 } else { 0 });
             assert!(push.prefetch.is_none() && push.loading.is_empty());
-            assert_eq!(push.owners, mount.owners);
+            let column = mount.owners.iter().find(|a| a.id == "glm.draft.load.column");
+            assert_eq!(column.map(|o| o.bytes), mount.is_tp2().then_some(256 * 256 * 2));
+            assert!(!push.owners.iter().any(|o| o.id == "glm.draft.load.column"));
+            assert_eq!(push.owners, mount.owners.into_iter().filter(|o| o.id != "glm.draft.load.column").collect::<Vec<_>>());
+            check_push_group(&cfg, push, fp8);
         }
         assert!(facts.is_tp2());
         assert!(facts.homes(2).is_empty());

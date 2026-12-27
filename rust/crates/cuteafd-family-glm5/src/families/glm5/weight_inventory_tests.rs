@@ -381,7 +381,10 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
         let facts = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Mount)?;
         assert_eq!(facts.sync_upload_bytes, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64);
         let pushed = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Push)?;
-        assert_eq!(pushed.sync_upload_bytes, 0);
+        let packed = representation == GlmDraftRepresentation::Fp8Only;
+        assert_eq!(pushed.sync_upload_bytes, if packed { 32 << 20 } else { 0 });
+        let pair = DraftFacts::gqa_tp2(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8, LocalStorage::Push)?;
+        assert_eq!(pair.sync_upload_bytes, pushed.sync_upload_bytes);
         assert!(!facts.owners().iter().any(|owner| layout.weight_owners().any(|weight|
             owner.id == format!("glm.draft.{}", weight.id))), "no retired per-tensor charge");
         for home in facts.homes(2) {

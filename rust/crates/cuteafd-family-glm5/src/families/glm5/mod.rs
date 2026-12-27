@@ -760,6 +760,7 @@ mod draft_cli_tests {
                         serving::BlasHead::Native
                     } else { opts.bf16_target_head };
                     let admitted = ProductionInput {
+                        storage: glm::local_physical::LocalStorage::Mount,
                         decode_graphs: true,
                         decode_graph_buckets: mode.into(),
                         expert_usage: opts.expert_usage,
@@ -2297,7 +2298,7 @@ impl Opened {
         let request = production_request(*serving_context, requested_pool,
             if args.skip_routed_experts { cuteafd_loader_placement::placement::Onboard::Layers(0) } else { onboard },
             prefill, operation, crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
-        let admitted = ProductionInput { decode_graphs: args.decode_graphs,
+        let admitted = ProductionInput { storage, decode_graphs: args.decode_graphs,
             decode_graph_buckets: args.decode_graph_buckets.into(),
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
