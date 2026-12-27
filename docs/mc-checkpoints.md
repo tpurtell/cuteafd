@@ -105,8 +105,8 @@ Readers ignore unknown fields in the manifest, source and variants, logging thei
 names at debug level. Writers and publication validators accept only defined
 fields. Metadata that changes how weights are read must be named in the optional
 top-level `required_features` array of strings (omitted means empty); an engine
-refuses a checkpoint requiring a feature it does not support. The supported feature is
-`exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known
+refuses a checkpoint requiring a feature it does not support (no optional
+features are currently enabled). Breaking changes to known
 fields require a schema bump. FITQ 2.0 uses a standalone checkpoint. MC-FITQ is unsupported.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3

@@ -283,8 +283,7 @@ pub fn spark_charges_for_rows(catalog: &cuteafd_loader_placement::OfficialV41Cat
         (0..ranks).map(|rank| {
             if count == routed.len() { return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 }); }
             let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
-            if count == 0 && catalog.fp8().is_some()
-                && catalog.exlr8_codec() != Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+            if count == 0 && catalog.fp8().is_some() {
                 suffix_groups[rank] = Some(cuteafd_loader_plan::plan::layout::spark_slots::native_catalog_suffix_groups(
                     catalog, "inkling2", &working, rank)?);
             }

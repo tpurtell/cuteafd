@@ -172,57 +172,12 @@ pub fn target(checkpoint: &Checkpoint, cfg: &GlmNextConfig, modes: &[LayerMode],
 /// Complete target alternatives for every legal embedding home. The offline
 /// planner and serving admission use this same header-derived recipe.
 pub fn target_options(checkpoint: &Checkpoint, cfg: &GlmNextConfig, modes: &[LayerMode],
-    ranks: usize, representation: super::resident::GlmfRepresentation, embedding_bytes: u64,
-    native: Option<&cuteafd_loader_placement::plan::exlr8::native::DenseFacts>) -> Result<Vec<Vec<WeightArenaLayout>>> {
+    ranks: usize, representation: super::resident::GlmfRepresentation, embedding_bytes: u64)
+    -> Result<Vec<Vec<WeightArenaLayout>>> {
     let homes = if embedding_bytes == 0 { 1 } else { ranks };
-    if let Some(facts) = native {
-        use cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords;
-        let owners = modes.iter().enumerate().filter_map(|(layer, mode)| match mode {
-            LayerMode::Whole { gpu, .. } if cfg.attention[layer] == GlmNextAttention::Mla && ranks > 1 =>
-                Some((layer, usize::from(*gpu))), _ => None,
-        }).collect();
-        let dense = (0..ranks).map(|rank| NativeDenseRecords::from_records(&facts.records, &facts.selection,
-            modes.len(), ranks, rank, &owners)).collect::<Result<Vec<_>>>()?;
-        return (0..homes).map(|home| native_target(facts, &dense, cfg, home)).collect();
-    }
     (0..homes).map(|home| target(checkpoint, cfg, modes, ranks, representation.kda_fp8,
         representation.output_shard, representation.head,
         (embedding_bytes > 0).then_some((home, usize::try_from(embedding_bytes)?)))).collect()
-}
-
-/// Native EXLR8 target arenas, one per rank: every layer's records (KDA conv
-/// weights in one plain pack), rank zero's final norm, the row-FP8 embedding on
-/// `embedding_rank` and head on rank zero, and the embedding facade on rank
-/// zero. Shared experts are a separate format-level arena.
-pub fn native_target(facts: &cuteafd_loader_placement::plan::exlr8::native::DenseFacts,
-    dense: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords], cfg: &GlmNextConfig,
-    embedding_rank: usize) -> Result<Vec<WeightArenaLayout>> {
-    use cuteafd_loader_placement::{plan::exlr8::dense::requests::layer_requests, plan::exlr8::dense::requests::row_requests, plan::exlr8::dense::requests::vocabulary_records, plan::exlr8::dense::requests::PlainPack, plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseTransform};
-    ensure!(!dense.is_empty() && embedding_rank < dense.len(), "native Flash arena rank");
-    let mut requests = vec![Vec::new(); dense.len()];
-    for (rank, records) in dense.iter().enumerate() {
-        for source in &records.layers {
-            let p = format!("{PREFIX}layers.{}", source.layer);
-            let packs = if cfg.attention[source.layer] == GlmNextAttention::Kda {
-                vec![PlainPack { name: "conv_w".into(), components: ["q", "k", "v"].iter()
-                    .map(|kind| format!("{p}.self_attn.{kind}_conv1d.weight")).collect() }]
-            } else { vec![] };
-            requests[rank].extend(layer_requests(source, &packs)?);
-        }
-    }
-    requests[0].push((format!("{PREFIX}norm.weight"), DenseTransform::Identity.allocation_bytes(&dense[0].norm)?));
-    let vocabulary = DensePlan::for_rank(&vocabulary_records(&facts.records, &facts.selection,
-        cfg.hidden, cfg.vocab_size)?, dense.len(), 0)?;
-    for (i, slice) in vocabulary.tensors.iter().enumerate() {
-        let (rank, name) = if i == 0 { (embedding_rank, "embedding") } else { (0, "head") };
-        requests[rank].extend(row_requests(slice)?.into_iter().map(|(suffix, bytes)| (format!("{name}.{suffix}"), bytes)));
-    }
-    // The embedding facade has its own final placeholder, not a BF16 vocabulary source.
-    requests[0].push(("embedding.table".into(), 256));
-    requests.into_iter().enumerate().map(|(rank, mut requests)| {
-        requests.sort_by(|left, right| left.0.cmp(&right.0));
-        WeightArenaLayout::new(format!("glm5_flash/target/{rank}"), requests)
-    }).collect()
 }
 
 #[cfg(test)]

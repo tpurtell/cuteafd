@@ -34,7 +34,7 @@ impl<'a> GlmfEngine<'a> {
     /// (fully resident, zero host sync, zero external exchange).
     fn local_moe_capturable(&self, index: usize) -> bool {
         match self.routed_experts(index) {
-            Some(Experts::Skip) | Some(Experts::LocalNative(_)) => true,
+            Some(Experts::Skip) => true,
             Some(Experts::Local(local)) => local.window.is_none(),
             Some(Experts::LocalExl3(_)) | Some(Experts::Spark { .. }) | None => false,
         }
@@ -174,7 +174,7 @@ impl<'a> GlmfEngine<'a> {
         }
         if rank == 0 {
             self.ffn(w, layer, self.cfg.dense_intermediate, cap, out, rows)
-        } else if layer.has("w_gate_up_fp8") || native::dense_ffn(layer) {
+        } else if layer.has("w_gate_up_fp8") {
             self.ffn_on(1, w, layer, self.cfg.dense_intermediate, cap, out, rows)
         } else {
             Ok(())

@@ -401,7 +401,6 @@ fn checked_plan(
             .slices
             .iter()
             .map(|expected| {
-                let expected = expected.legacy().context("FP8 push requires an FP8 slice")?;
                 let layer = expected.layer as usize;
                 let tensors = tensors.for_layer_metadata(layer)?;
                 let slicing = [Slicing::Padded, tensors.exact_slicing(sparks)]

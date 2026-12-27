@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Shared by the build and wip.sh's host-side no-GPU-turn probe.
 wip_needs_kernels_lib() {
-  [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" || -n "${expert_families:-}" || "${v41_expert_aot:-OFF}" == ON \
+  [[ -n "${expert_families:-}" || "${v41_expert_aot:-OFF}" == ON \
      || "${v41_nvfp4_aot:-OFF}" == ON || "${exl3_aot:-OFF}" == ON \
-     || "${exlr8_aot:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON ]] && return 0
+     || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON ]] && return 0
   if [[ "${role:-}" == coordinator ]]; then
     [[ "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_GLM54_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF};${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF};${ling3_aot:-OFF}" == *ON* ]] && return 0
   fi

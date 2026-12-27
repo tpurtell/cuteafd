@@ -992,6 +992,14 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     policy, reports = fleet
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
+    # Cross-pairs mixing post-#1478 files with pre-#1478 agents/collectors are rejected.
+    for agent in (gate.PRE_1478_GC_AGENT_SHA, gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA, gate.PRE_1138_GC_AGENT_SHA):
+        old[gate.GC_AGENT] = agent
+        with pytest.raises(ValueError, match='unprotected GC'):
+            gate.verify(policy, ATTEMPT, reports)
+    # Deployed pre-#1478 baselines keep PRE_1478_PRUNE_SHA and PRE_1478_PARITY_MANIFEST_SHA paired.
+    old.update(gate.PRE_1478_GC_FILES)
+    gate.verify(policy, ATTEMPT, reports)
     # Cross-pairs mixing the #1285 multihost collector with pre-1285 agents are rejected.
     for agent in (gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA, gate.PRE_1138_GC_AGENT_SHA):
         old[gate.GC_AGENT] = agent
@@ -999,29 +1007,31 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
             gate.verify(policy, ATTEMPT, reports)
     # Deployed pre-#1285 baselines keep PRE_1285_GC_MULTIHOST_SHA paired with their agents.
     old[gate.GC_MULTIHOST] = gate.PRE_1285_GC_MULTIHOST_SHA
-    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
+    for agent in (gate.PRE_1478_GC_AGENT_SHA, gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
         old[gate.GC_AGENT] = agent
         gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_AGENT] = gate.PRE_1138_GC_AGENT_SHA
     with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
-    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
+    for agent in (gate.PRE_1478_GC_AGENT_SHA, gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
         old[gate.GC_AGENT] = agent
         with pytest.raises(ValueError, match='unprotected GC'):
             gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_AGENT] = gate.PRE_1138_GC_AGENT_SHA
-    old[gate.GC_MULTIHOST] = gate.GC_FILES[gate.GC_MULTIHOST]
+    old[gate.GC_MULTIHOST] = gate.PRE_1478_GC_MULTIHOST_SHA
     with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
     gate.verify(policy, ATTEMPT, reports)
     file_sha = gate.file_sha
-    monkeypatch.setattr(gate, 'socket', SimpleNamespace(gethostname=lambda: host))
-    monkeypatch.setattr(gate, 'file_sha', lambda p: gate.PRE_1138_GC_AGENT_SHA
-                        if str(p).endswith(gate.GC_AGENT) else gate.PRE_1138_GC_MULTIHOST_SHA
-                        if str(p).endswith(gate.GC_MULTIHOST) else file_sha(p))
-    assert gate.collect(policy, ATTEMPT)['checkouts'] == reports[0]['checkouts']
+    pre_1138 = {**gate.PRE_1478_GC_FILES, gate.GC_AGENT: gate.PRE_1138_GC_AGENT_SHA,
+                gate.GC_MULTIHOST: gate.PRE_1138_GC_MULTIHOST_SHA}
+    with monkeypatch.context() as patch:
+        patch.setattr(gate, 'socket', SimpleNamespace(gethostname=lambda: host))
+        patch.setattr(gate, 'file_sha', lambda p: next(
+            (sha for rel, sha in pre_1138.items() if str(p).endswith(rel)), file_sha(p)))
+        assert gate.collect(policy, ATTEMPT)['checkouts'] == reports[0]['checkouts']
     old[gate.GC_AGENT] = '0' * 64
     with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)

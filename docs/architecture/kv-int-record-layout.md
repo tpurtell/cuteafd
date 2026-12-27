@@ -20,8 +20,7 @@ Exporting a program does not enable its format. Launches can select:
 - **Drafter `i8`:** MiMo, Muse, Kimi MLA DFlash2 and Mistral Large 4's
   `mtp_dspark` (an MLA ring with a BF16 RoPE key).
 
-GLM-family EXLR8 checkpoints (GLM 5.3, Mistral Large 4 and GLM Flash), and
-GLM 5.3 checkpoints with plain FP8 attention weights, refuse these records for
+GLM 5.3 checkpoints with plain FP8 attention weights refuse these records for
 the main model. MiMo's full-attention and SWA `i8` is a
 different record (symmetric `s8`, FP32 scale per 32 dims). See
 [KV cache keys](../options.md#family-support-option-values).

@@ -26,9 +26,6 @@ use std::time::Instant;
 /// DFlash needs this startup constant while the target table is still only recorded.
 pub use crate::shared::token_io::draft_mask_row;
 
-/// One enum for the engine flag and `cuteafd plan`, so the planner charges what admission charges.
-pub use cuteafd_loader_placement::plan::exlr8::PrefillActivations as Exlr8PrefillActivations;
-
 /// A windowed drafter ring's value: no `i4`, and no K:V pair.
 fn parse_draft_kv(value: &str) -> Result<cuteafd_core::KvPrecision, cuteafd_core::KvFormatError> {
     value.parse::<cuteafd_core::WindowedPlaneKvLayout>()?;
@@ -47,13 +44,6 @@ fn check_records_with(args: &EngineArgs, cfg: &GlmDsaConfig, k2_kernels: bool) -
         cuteafd_core::MlaKvLayout::ml4_draft_with(Some(args.draft_kv_cache), k2_kernels)?;
     } else { args.dflash_kv()?; }
     Ok(args.mla_kv_cache.glm_with(cfg.family_id(), k2_kernels)?)
-}
-
-/// EXLR8's planned native stages write and read FP8 records only.
-fn check_native_record(record: cuteafd_core::MlaKvLayout, native: bool) -> Result<()> {
-    ensure!(!native || record == cuteafd_core::MlaKvLayout::Fp8,
-        "EXLR8 GLM 5.3 stores fp8 latent records, not {record}");
-    Ok(())
 }
 
 /// The BMS programs of `cfg`'s latent pages (none for another record): SparkInfer's open-page
@@ -161,13 +151,6 @@ pub struct EngineArgs {
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]
     pub snapshot: PathBuf,
-    /// Published native EXLR8 expert manifest (for example, up1).
-    #[arg(long, env = "EXLR8_MANIFEST")]
-    pub exlr8_manifest: Option<String>,
-    /// Native EXLR8 trellis prefill activations; decode/verify always keep A16.
-    #[arg(long, value_parser = crate::cli::exlr8_prefill_activations_parser(),
-        default_value_t = Exlr8PrefillActivations::A16)]
-    pub exlr8_prefill_activations: Exlr8PrefillActivations,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
@@ -290,41 +273,6 @@ fn resolve_prefill(args: &mut EngineArgs) -> Result<()> {
     Ok(())
 }
 
-fn native_activation(args: &EngineArgs, first_moe: usize, layers: usize, serving: bool) -> Result<()> {
-    use cuteafd_loader_placement::placement::AttentionPlacement;
-    ensure!(!args.skip_routed_experts, "EXLR8 requires real Spark experts");
-    let peers = args.peers.as_deref().context("EXLR8 requires Spark peers")?;
-    ensure!(!peers.is_empty() && peers.split(',').all(|peer| !peer.trim().is_empty()),
-        "EXLR8 requires nonempty Spark peers");
-    let partial = args.layers.is_some_and(|count| count > first_moe && count < layers);
-    if !serving && partial {
-        ensure!(args.split_device.is_none_or(|device| device != args.device),
-            "EXLR8 partial execution requires distinct coordinators");
-        return Ok(());
-    }
-    ensure!(matches!(args.exlr8_manifest.as_deref(), Some("up1" | "bit325")),
-        "EXLR8 full execution currently admits up1 or bit325 only");
-    ensure!(args.split_device.is_none_or(|device| device != args.device)
-        && (1..=8).contains(&peers.split(',').count()) && args.layers.is_none_or(|count| count == layers),
-        "EXLR8 full execution requires one or two distinct coordinators, 1..=8 Spark ranks and all backbone layers");
-    let attention = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
-        .map_err(anyhow::Error::msg)?;
-    ensure!(attention.is_none_or(|placement| placement == AttentionPlacement::Heads
-        || (args.split_device.is_some() && matches!(placement, AttentionPlacement::Context | AttentionPlacement::Layers))),
-        "EXLR8 full execution requires heads or two-GPU context/layers attention placement");
-    Ok(())
-}
-
-/// Layouts one coordinator GPU admits for native dense execution before any allocation: decode
-/// scratch plus the prefill scratch every slot shares and, with A8 prefill, its MX8 records.
-/// `cuteafd plan --layout` charges the same bytes (`plan::layout::glm5::native_layout`).
-fn native_dense_layouts(cfg: &GlmDsaConfig, records: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord],
-    plan: &cuteafd_loader_placement::plan::exlr8::dense::DensePlan, args: &EngineArgs)
-    -> Result<[cuteafd_loader_glm5::families::glm5::native::ScratchLayout; 2]> {
-    cuteafd_loader_glm5::families::glm5::native::scratch_layouts(cfg, records, plan, engine::DECODE_ROWS,
-        args.prefill_rows, args.exlr8_prefill_activations == Exlr8PrefillActivations::A8)
-}
-
 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
 
 /// The decode link plus one prefill link carrying every wave in flight, over
@@ -338,15 +286,11 @@ fn spark_model(family: &str, backend: SparkBackend, waves: usize, unit_rows: u32
 fn spark_model_rows(family: &str, backend: SparkBackend, waves: usize, decode_rows: u32, unit_rows: u32, bf16: bool)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     ensure!(waves > 0, "GLM Spark admission requires at least one prefill wave");
-    let native = backend == SparkBackend::Exlr8;
     let handoff = backend.decode_handoff_rows(decode_rows);
-    let ingress = if native { cuteafd_core::SparkIngress::Fp8K32 }
-        else if bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 };
+    let ingress = if bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 };
     let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(family, &backend.exports(), Some(handoff),
         u64::from(unit_rows), waves as u64)?;
-    let rings = crate::shared::placement::spark_rings(if native {
-        cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, executions.capacity())?
-    } else { 64 << 20 })?;
+    let rings = crate::shared::placement::spark_rings(64 << 20)?;
     let model = cuteafd_transport::worker_selection::ModelAdmission::new(
         vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: handoff, ingress, partial_reply_bytes: None },
             cuteafd_core::SparkEndpoint { ring_depth: None, capacity: unit_rows, ingress, partial_reply_bytes: None }], rings, executions)?;
@@ -496,7 +440,6 @@ mod draft_cli_tests {
                 decode_graphs: true,
                 decode_rows: cuteafd_loader_glm5::placement::families::glm5::DECODE_ROWS as u32,
                 attention: attn,
-                exlr8_native: false,
                 static_w8a8_mlp: false,
             };
             for rank in 0..ranks {
@@ -552,9 +495,8 @@ mod draft_cli_tests {
                     reserve(true),
                 );
 
-                // Ineligible layouts (`Layers`, EXLR8 native, W8A8): `Auto` already admitted exact-row, so active=false succeeds; `On` fails closed.
+                // Ineligible layouts (`Layers`, W8A8): `Auto` already admitted exact-row, so active=false succeeds; `On` fails closed.
                 let mut ineligible_cases = vec![
-                    GlmBucketEligibility { exlr8_native: true, ..elig },
                     GlmBucketEligibility { static_w8a8_mlp: true, ..elig },
                 ];
                 if ranks == 2 {
@@ -831,7 +773,7 @@ mod draft_cli_tests {
     #[test]
     fn planner_and_serve_admit_identical_spark_owners() -> Result<()> {
         let k4 = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest);
-        for backend in [SparkBackend::Fp8, SparkBackend::Exlr8, k4] {
+        for backend in [SparkBackend::Fp8, k4] {
             for (waves, unit) in [(1, 4096), (2, 4096), (3, 2752), (4, 2048)] {
                 assert_eq!(spark_model("glm5", backend, waves, unit, false)?.executions,
                     planned("glm5", backend, None, u64::from(unit), waves as u64), "{backend:?} k{waves}");
@@ -882,19 +824,6 @@ mod draft_cli_tests {
                 assert_eq!(model.executions.decode, [cuteafd_core::DecodeExecution {
                     capacity: engine::DECODE_ROWS as u32, compiled_capacity: 80 }]);
             }
-        }
-        for waves in 1..=4 {
-            let native = spark_model("glm5", SparkBackend::Exlr8, waves, 4096, false)?;
-            native.validate(cuteafd_core::ExpertGeometry::GLM5)?;
-            assert_eq!(native.endpoints.len(), 2);
-            assert_eq!(native.endpoints[0].capacity, engine::DECODE_ROWS as u32);
-            assert_eq!(native.endpoints[1].capacity, 4096);
-            assert!(native.endpoints.iter().all(|endpoint|
-                endpoint.ingress == cuteafd_core::SparkIngress::Fp8K32));
-            assert_eq!(native.executions.decode[0].compiled_capacity,
-                cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32);
-            assert_eq!(native.rings.max_frame_bytes,
-                cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, native.capacity())?);
         }
         assert!(spark_model("glm5", SparkBackend::Fp8, 0, 4096, false).is_err());
         assert!(validate_spark_endpoint_count("glm5", 1, 1).is_err());
@@ -983,7 +912,7 @@ mod draft_cli_tests {
             ])?.engine;
             assert!(serve::resolve_decode_rows(family, &mut over, 32, Some(7)).is_err(), "{family} must refuse 256");
         }
-        // Spark decode handoff rows: 128 for EXL3 & FP8, 64-chunked for EXLR8 (#434).
+        // Spark decode handoff rows: 128 for EXL3 & FP8 (#434).
         let exl3 = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest);
         for family in ["glm5", "mistral_large4"] {
             let m_exl3 = spark_model_rows(family, exl3, 3, 128, 2752, false)?;
@@ -993,10 +922,6 @@ mod draft_cli_tests {
         let m_fp8 = spark_model_rows("glm5", SparkBackend::Fp8, 3, 128, 2752, false)?;
         assert_eq!(m_fp8.endpoints[0].capacity, 128);
         assert_eq!(m_fp8.executions.decode[0].compiled_capacity, 128);
-        let m_exlr8 = spark_model_rows("glm5", SparkBackend::Exlr8, 3, 128, 2752, false)?;
-        assert_eq!(m_exlr8.endpoints[0].capacity, 64);
-        assert_eq!(m_exlr8.executions.decode[0].compiled_capacity,
-            cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32);
         Ok(())
     }
 
@@ -1187,8 +1112,8 @@ mod draft_cli_tests {
     }
 
     /// Serve and golden share these arguments and this selection. With the switch on, each record
-    /// is the target's own, whatever the drafter's is. With it off, only FP8 is allowed, and
-    /// EXLR8 always needs FP8. The names and geometry are constructed.
+    /// is the target's own, whatever the drafter's is. With it off, only FP8 is allowed.
+    /// The names and geometry are constructed.
     #[test]
     fn one_selection_takes_the_requested_target_record() {
         use cuteafd_core::{attention::AttentionPrecision, MlaKvLayout, PhysicalKvLayout as _};
@@ -1226,13 +1151,6 @@ mod draft_cli_tests {
                         assert_eq!(program["geometry"]["attention_precision"], "bf16");
                     } else { assert_eq!(program["geometry"]["record_bytes"], record.record_bytes()); }
                 }
-            }
-        }
-        for &record in MlaKvLayout::ALL {
-            assert!(check_native_record(record, false).is_ok());
-            match check_native_record(record, true) {
-                Ok(()) => assert_eq!(record, MlaKvLayout::Fp8),
-                Err(error) => assert_eq!(error.to_string(), format!("EXLR8 GLM 5.3 stores fp8 latent records, not {record}")),
             }
         }
         let default = Parse::try_parse_from(["test", "--snapshot", "/model", "--native-lib", "/native.so"]).unwrap().engine;
@@ -1283,163 +1201,6 @@ mod draft_cli_tests {
             "ml4_mla_bms_seal_kvi4m_i8", "ml4_mla_bms_seal_from_kvi4m_i8", "ml4_mla_bms_open_write_nope_kvi4m",
             "ml4_mla_bms_seal_nope_kvi4m", "ml4_mla_bms_seal_from_nope_kvi4m"]);
         assert!(bms_programs(&glm).is_empty());
-    }
-
-    #[test]
-    fn native_prefill_activation_cli_defaults_to_a16() {
-        let parse = |extra: &[&str]| {
-            let mut argv = vec!["test", "--snapshot", "/native", "--native-lib", "/library"];
-            argv.extend_from_slice(extra);
-            Parse::try_parse_from(argv).map(|p| p.engine.exlr8_prefill_activations)
-        };
-        assert_eq!(parse(&[]).unwrap(), Exlr8PrefillActivations::A16);
-        assert_eq!(parse(&["--exlr8-prefill-activations", "a16"]).unwrap(), Exlr8PrefillActivations::A16);
-        assert_eq!(parse(&["--exlr8-prefill-activations", "a8"]).unwrap(), Exlr8PrefillActivations::A8);
-        assert!(parse(&["--exlr8-prefill-activations", "fp8"]).is_err());
-
-        #[derive(Parser)]
-        struct ExpertDaemon { #[command(flatten)] args: crate::cli::NativeExpertDaemonArgs }
-        let parse_expertd = |extra: &[&str]| {
-            let mut argv = vec!["test", "--snapshot", "/native", "--native-lib", "/library",
-                "--rank", "0", "--device-budget-bytes", "1"];
-            argv.extend_from_slice(extra);
-            ExpertDaemon::try_parse_from(argv).map(|p| p.args.exlr8_prefill_activations)
-        };
-        assert_eq!(parse_expertd(&[]).unwrap(), Exlr8PrefillActivations::A16);
-        assert_eq!(parse_expertd(&["--exlr8-prefill-activations", "a16"]).unwrap(), Exlr8PrefillActivations::A16);
-        assert_eq!(parse_expertd(&["--exlr8-prefill-activations", "a8"]).unwrap(), Exlr8PrefillActivations::A8);
-        assert!(parse_expertd(&["--exlr8-prefill-activations", "fp8"]).is_err());
-    }
-
-    /// `cuteafd plan --layout` and `serve-glm` admission charge the same native dense bytes for the same
-    /// geometry: Ready holds decode scratch; prefill scratch joins it at Growth.
-    #[test]
-    fn planner_charge_equals_admission_charge_for_the_same_geometry() {
-        use cuteafd_loader_placement::plan::exlr8::PrefillActivations;
-        const GROUP: &str = "GLM target hooks";
-        let dir = tempfile::tempdir().unwrap();
-        cuteafd_loader_glm5::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let manifest = cuteafd_loader_glm5::plan::testing::exlr8::glm_admission_programs();
-        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
-        let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
-        let records = cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(dir.path()).unwrap();
-        for (gpus, peers, split) in [(1usize, "a:1,b:1,c:1,d:1", None), (2, "a:1,b:1,c:1,d:1,e:1,f:1", Some("1"))] {
-            for (rows, waves) in [("4096", "1"), ("4096", "2"), ("2048", "3"), ("1024", "4")] {
-                let engine = |activations: &str| {
-                    let mut argv = vec!["test", "--snapshot", "/native", "--native-lib", "/library", "--peers", peers,
-                        "--prefill-rows", rows, "--prefill-waves", waves, "--exlr8-prefill-activations", activations];
-                    if let Some(device) = split { argv.extend(["--split-device", device]); }
-                    Parse::try_parse_from(argv).unwrap().engine
-                };
-                let mut admitted = Vec::new();
-                for activations in ["a16", "a8"] {
-                    let engine = engine(activations);
-                    let charge = (0..gpus).map(|rank| {
-                        let plan = cuteafd_loader_placement::plan::exlr8::dense::DensePlan::for_rank(&records, gpus, rank).unwrap();
-                        cuteafd_loader_glm5::families::glm5::native::scratch_bytes(
-                            &native_dense_layouts(&cfg, &records, &plan, &engine).unwrap()).unwrap()
-                    }).collect::<Vec<_>>();
-                    // The Ready item contains decode scratch only. Admission also
-                    // reserves the prefill scratch allocated at the first request.
-                    let layout = cuteafd_loader_plan::plan::layout::LayoutOptions {
-                        rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus], prefill_rows: engine.prefill_rows as u64,
-                        prefill_lanes: u64::from(engine.prefill_waves), prefill_waves: u64::from(engine.prefill_waves),
-                        exlr8_prefill_activations: activations.parse::<PrefillActivations>().unwrap(), context_tokens: 65536,
-                        onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
-                        host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), host_cache_bytes: Some(0), ..Default::default() };
-                    let (memory, _) = cuteafd_loader_glm5::plan::layout::glm5::native_layout(&checkpoint, &layout,
-                        peers.split(',').count(), &manifest, "k4").unwrap();
-                    assert_eq!(memory.devices.len(), gpus);
-                    for (rank, device) in memory.devices.iter().enumerate() {
-                        let planned: u64 = device.items.iter().filter(|item| item.group == GROUP).map(|item| item.bytes).sum();
-                        let dense = cuteafd_loader_placement::plan::exlr8::dense::DensePlan::for_rank(&records, gpus, rank).unwrap();
-                        let scratch = native_dense_layouts(&cfg, &records, &dense, &engine).unwrap();
-                        assert_eq!(planned, scratch[0].bytes().unwrap() as u64,
-                            "Ready: {gpus} RTX/{rows} rows/{waves} waves/{activations}");
-                        assert_eq!(charge[rank], planned + scratch[1].bytes().unwrap() as u64,
-                            "Growth: {gpus} RTX/{rows} rows/{waves} waves/{activations}");
-                    }
-                    admitted.push(charge);
-                }
-                // Every slot shares one prefill scratch and its records (#762).
-                for rank in 0..gpus {
-                    let plan = cuteafd_loader_placement::plan::exlr8::dense::DensePlan::for_rank(&records, gpus, rank).unwrap();
-                    let layouts = native_dense_layouts(&cfg, &records, &plan, &engine("a8")).unwrap();
-                    assert_eq!(admitted[1][rank] - admitted[0][rank], layouts[1].linear.records.unwrap() as u64,
-                        "{gpus} RTX/{rows}/{waves}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn native_expert_selection_reaches_golden() {
-        #[derive(Parser)]
-        struct Golden { #[command(flatten)] args: GoldenArgs }
-        let args = Golden::try_parse_from(["test", "--snapshot", "/native", "--native-lib", "/library",
-            "--golden", "/golden", "--exlr8-manifest", "up1"])
-            .unwrap().args.engine;
-        assert_eq!(args.exlr8_manifest.as_deref(), Some("up1"));
-    }
-
-    #[test]
-    fn native_full_activation_is_narrow_and_preserves_component_goldens() {
-        let args = Parse::try_parse_from(["test", "--snapshot", "/native", "--native-lib", "/library",
-            "--exlr8-manifest", "up1", "--split-device", "1",
-            "--peers", "a:1,b:1,c:1,d:1", "--attention-placement", "context", "--rtx-expert-layers", "0"])
-            .unwrap().engine;
-        for manifest in ["up1", "bit325"] {
-            let mut candidate = args.clone();
-            candidate.exlr8_manifest = Some(manifest.into());
-            assert!(native_activation(&candidate, 3, 78, true).is_ok());
-            for mode in ["auto", "heads", "layers"] {
-                candidate.attention_placement = mode.into();
-                assert!(native_activation(&candidate, 3, 78, true).is_ok());
-                assert!(native_activation(&candidate, 3, 78, false).is_ok());
-            }
-        }
-        for mode in ["heads", "auto"] {
-            let mut one = args.clone();
-            one.split_device = None;
-            one.attention_placement = mode.into();
-            assert!(native_activation(&one, 3, 78, true).is_ok());
-            assert!(native_activation(&one, 3, 78, false).is_ok());
-        }
-        let mut one_layers = args.clone();
-        one_layers.split_device = None;
-        one_layers.attention_placement = "layers".into();
-        assert!(native_activation(&one_layers, 3, 78, true).is_err());
-        for ranks in 1..=8 {
-            let mut candidate = args.clone();
-            candidate.peers = Some((0..ranks).map(|rank| format!("worker{rank}:1")).collect::<Vec<_>>().join(","));
-            assert!(native_activation(&candidate, 3, 78, true).is_ok(), "TP{ranks}");
-        }
-        let mut drafting = args.clone();
-        drafting.draft = Some("/draft".into());
-        assert!(native_activation(&drafting, 3, 78, true).is_ok());
-        let mut onboard = args.clone();
-        onboard.rtx_expert_layers = cuteafd_loader_placement::placement::OnboardSetting::Layers(1);
-        assert!(native_activation(&onboard, 3, 78, true).is_ok());
-        for bad in 0..8 {
-            let mut candidate = args.clone();
-            match bad {
-                0 => candidate.exlr8_manifest = Some("home".into()),
-                1 => candidate.split_device = None,
-                2 => candidate.split_device = Some(0),
-                3 => candidate.peers = Some("a:1,b:1,c:1,d:1,e:1,f:1,g:1,h:1,i:1".into()),
-                4 => candidate.layers = Some(4),
-                5 => candidate.attention_placement = "invalid".into(),
-                6 => candidate.exlr8_manifest = None,
-                _ => candidate.skip_routed_experts = true,
-            }
-            assert!(native_activation(&candidate, 3, 78, true).is_err(), "case {bad}");
-        }
-        let mut component = args;
-        component.split_device = None;
-        component.layers = Some(4);
-        assert!(native_activation(&component, 3, 78, false).is_ok());
-        assert!(native_activation(&component, 3, 78, true).is_err());
-
     }
 
     #[test]
@@ -1611,8 +1372,6 @@ pub struct Opened {
     pub snapshot: PathBuf,
     pub view: cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     pub catalog: cuteafd_loader_placement::OfficialV41Catalog,
-    /// An EXLR8 checkpoint: its own dense records run natively.
-    pub native: bool,
     pub cfg: GlmDsaConfig,
     pub library: std::sync::Arc<NativeLibrary>,
     startup_audit: std::cell::RefCell<Option<cuteafd_ffi::memory_ledger::AllocationAudit>>,
@@ -1649,32 +1408,21 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
         .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
     let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
     let record = check_records(args, &cfg)?;
-    let native = catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
-    check_native_record(record, native)?;
     let cfg = cfg.with_kv_cache(record);
-    if !native { check_view_record_writer(&cfg, &view)?; }
+    check_view_record_writer(&cfg, &view)?;
     validate_selected_attention(&view, &cfg)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(cfg.family_id());
-    if native {
-        ensure!(args.exlr8_manifest.is_some(), "native EXLR8 requires --exlr8-manifest");
-        native_activation(args, cfg.first_moe_layer, cfg.layers, false)?;
-    } else {
-        ensure!(args.exlr8_manifest.is_none()
-            && args.exlr8_prefill_activations == Exlr8PrefillActivations::A16,
-            "EXLR8 options require a native EXLR8 checkpoint");
-    }
     if args.dspark {
         dflash::check_view_target_head(&view, cfg.head(), cfg.hidden, cfg.vocab_size, false)?;
     }
     if let Some(snapshot) = &args.draft {
-        // A native EXLR8 target lends its row-FP8 head through a launcher.
-        if !native { dflash::check_view_target_head(&view, cfg.head(), cfg.hidden, cfg.vocab_size, false)?; }
+        dflash::check_view_target_head(&view, cfg.head(), cfg.hidden, cfg.vocab_size, false)?;
         dflash::check_checkpoint(snapshot, args.draft_fp8, args.draft_context_slots, args.draft_sequences)?;
     }
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
-    let opened = Opened { snapshot: args.snapshot.clone(), view, catalog, native, cfg, library,
+    let opened = Opened { snapshot: args.snapshot.clone(), view, catalog, cfg, library,
         startup_audit: std::cell::RefCell::new(startup_audit) };
     opened.startup_probe(&std::iter::once(args.device).chain(args.split_device).collect::<Vec<_>>(),
         "glm/open", None, false)?;
@@ -1892,7 +1640,6 @@ impl Opened {
             .map_err(anyhow::Error::msg)?;
         let expert_usage = args.expert_usage_reader.configure(args.expert_usage, args.skip_routed_experts)
             .map_err(anyhow::Error::msg)?;
-        let native = self.native;
         let dense_catalog = &self.catalog;
         ensure!(!args.skip_routed_experts || args.peers.is_none(),
             "--skip-routed-experts is a coordinator-only diagnostic; do not pass --peers");
@@ -1951,8 +1698,6 @@ impl Opened {
             None => None,
         };
         let split_device = crate::shared::peer_split::probed_device(&self.library, args.device, split_device)?;
-        ensure!(!native || args.split_device.is_none() || split_device.is_some(),
-            "EXLR8 two-coordinator execution cannot fall back to one GPU");
         let peer_stream_owner = match split_device {
             Some(device) => {
                 ensure!(device != args.device, "--split-device must differ from --device");
@@ -1973,8 +1718,6 @@ impl Opened {
             "TP2 DFlash requires --split-device and a DFlash2 (--draft) or ML4 mtp_dspark (--dspark) drafter");
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         self.startup_probe(&devices, "glm/streams-before-programs", None, false)?;
-        use cuteafd_loader_glm5::families::glm5::DensePrograms;
-        let dense_programs = if native { DensePrograms::Exlr8 } else { DensePrograms::Fp8 };
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
         let verify_rows = args.resolved_decode_rows();
         let decode_rows = args.program_decode_rows();
@@ -1989,44 +1732,16 @@ impl Opened {
                 &self.cfg, manifest, &sms, attention_plan, decode_rows as u64)?
         } else { None };
         let requested = cuteafd_loader_glm5::placement::families::glm5::resolve_context_attention(
-            &self.cfg, requested, devices.len(), context.is_some(), !native)?;
+            &self.cfg, requested, devices.len(), context.is_some(), true)?;
         ensure!(requested != Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers) || devices.len() == 2,
             "GLM layers attention requires two coordinator GPUs");
         let owners = (requested == Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers))
             .then(|| cuteafd_loader_glm5::placement::families::glm5::attention_owners(&self.cfg, layers)).transpose()?;
-        let whole_mla = owners.as_ref().map(|owners| owners.iter().enumerate()
-            .map(|(layer, &rank)| (layer, usize::from(rank))).collect()).unwrap_or_default();
-        let native_records = native.then(|| cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(&self.snapshot)).transpose()?;
-        let native_dense_records = if native {
-            (0..devices.len()).map(|rank| cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords::new(
-                &self.snapshot, layers, devices.len(), rank, &whole_mla))
-                .collect::<Result<Vec<_>>>()?
-        } else { Vec::new() };
-        let native_selected = if let Some(records) = &native_records {
-            let config = serde_json::from_slice(&std::fs::read(self.snapshot.join("config.json"))?)?;
-            let selection = cuteafd_loader_placement::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
-            let plans = native_dense_records.iter().map(|rank| rank.plan.clone()).collect::<Vec<_>>();
-            cuteafd_loader_placement::plan::exlr8::dense::programs::resolve_activations(manifest, &config,
-                records, layers, &plans, Some(args.exlr8_prefill_activations), Exlr8PrefillActivations::default())?;
-            native_dense_records.iter().map(|rank| cuteafd_loader_placement::plan::exlr8::dense::programs::select(
-                &programs, manifest, &selection, records, layers, &rank.plan,
-                args.exlr8_prefill_activations == Exlr8PrefillActivations::A8)).collect::<Result<Vec<_>>>()?
-        } else { Vec::new() };
-        let mut native_load: std::collections::BTreeSet<String> = native_selected.iter().flatten().cloned().collect();
-        if native {
-            native_load.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
-                &programs, self.cfg.hidden, self.cfg.vocab_size)?);
-        }
-        // Preserve native primitive split stages, but load only selected base dense
-        // backbone geometry and the separately owned vocabulary; optional `*_live`
-        // decode twins are validated and loaded per-rank during bucket admission.
+        // Optional `*_live` decode twins are validated and loaded per-rank during bucket admission.
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &devices, crate::shared::inventory::InventoryPhase::PreWeight, |_| {
             let (loaded, skipped) = programs.load_matching(|name| !name.ends_with("_live")
                 && (wide_decode || !engine::is_wide_decode_program(name))
-                && (selected.contains(name)
-                || (native && (native_load.contains(name) || dense_programs.stage(name, true)
-                    || (cuteafd_core::coordinator_programs::program_namespace(name) == Some("exlr8")
-                        && !name.starts_with("exlr8_dense_"))))))?;
+                && selected.contains(name))?;
             tracing::info!(loaded, skipped, "GLM programs loaded");
             // Each layer kind's record size, then every export selected for a record other than FP8.
             // Which of those run depends on the placement and core view: GLM 5.3's original MC core
@@ -2047,42 +1762,11 @@ impl Opened {
         use cuteafd_loader_glm5::placement::families::glm5 as glm;
         use cuteafd_loader_placement::placement::planner::*;
         use glm::{admission::*, local_physical::*};
-        let checkpoint = (!native).then(|| {
-            let view = dense_catalog.selected_view().context("GLM dense catalog has no selected view")?;
-            cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5::FAMILIES, view, false, false)
-        }).transpose()?;
-        // The EXLR8 checkpoint's own dense records, per coordinator rank.
-        let mut native_plans = if native {
-            (0..devices.len()).map(|rank| crate::shared::experts::exlr8::NativePlan::new(&self.snapshot,
-                args.exlr8_manifest.as_deref().context("EXLR8 manifest")?,
-                self.cfg.first_moe_layer, layers, &programs, cuteafd_ffi::exlr8::KernelFamily::Glm,
-                devices.len(), rank))
-                .collect::<Result<Vec<_>>>()?
-        } else { Vec::new() };
-        // Shared admission below charges native loader owners and the host tier together.
+        let view = dense_catalog.selected_view().context("GLM dense catalog has no selected view")?;
+        let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5::FAMILIES, view, false, false)?;
         let host_embedding = args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Host;
-        ensure!(!native || !host_embedding, "the EXLR8 row-FP8 embedding is device-resident (its owner holds the head too)");
-        if let Some(checkpoint) = &checkpoint {
-            if host_embedding { checkpoint.require_untied_embedding(self.cfg.embedding())?; }
-        }
-        let spark_bf16 = checkpoint.as_ref().is_some_and(|c| c.spark_input_is_bf16());
-        // Native dense: decode plus every prefill lane's scratch and opt-in A8 records.
-        let native_scratch = native_dense_records.iter().map(|owned|
-            native_dense_layouts(&self.cfg, native_records.as_ref().context("native records")?, &owned.plan, args))
-            .collect::<Result<Vec<_>>>()?;
-        if !native_scratch.is_empty() {
-            use cuteafd_loader_placement::{plan::exlr8::dense::DenseSelection, plan::exlr8::dense::scratch::LinearScratchLayout};
-            let config = serde_json::from_slice(&std::fs::read(self.snapshot.join("config.json"))?)?;
-            let selection = DenseSelection::from_hf(&config)?;
-            let records = native_records.as_ref().context("native records")?;
-            for (owned, layouts) in native_dense_records.iter().zip(&native_scratch) {
-                for (layout, rows, a8) in [(&layouts[0], engine::DECODE_ROWS, false),
-                    (&layouts[1], args.prefill_rows, args.exlr8_prefill_activations == Exlr8PrefillActivations::A8)] {
-                    ensure!(layout.linear == LinearScratchLayout::from_manifest(manifest, &selection,
-                        records, layers, &owned.plan, rows, a8)?, "admitted native scratch differs from exported route");
-                }
-            }
-        }
+        if host_embedding { checkpoint.require_untied_embedding(self.cfg.embedding())?; }
+        let spark_bf16 = checkpoint.spark_input_is_bf16();
         inventory.record("glm5", &inventory.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>());
         let cards = devices.iter().map(|&device| crate::shared::peer_split::on_device(&self.library, device, || {
             let (_, physical) = self.library.cuda_allocatable_memory_info()?;
@@ -2119,42 +1803,37 @@ impl Opened {
         let prefill_lanes = usize::from(args.prefill_waves);
         ensure!(owners.is_none() || prefill_lanes <= cuteafd_loader_placement::placement::LAYER_PIPELINE_MAX_LANES as usize,
             "layer-owned prefill lacks capacity for {prefill_lanes} waves");
-        let core = checkpoint.as_ref().map(|checkpoint| -> Result<_> {
-            let core = cuteafd_loader_glm5::families::glm5::core::CoreInventory::from_checkpoint(&self.cfg, checkpoint)?;
-            if core.projections.is_empty() && core.native.is_empty() { return Ok(None); }
-            // Draft rows the K6 target head scores per step: DFlash2's sequences x block, or
-            // mtp_dspark's whole admitted block (the planner's drafter_admission rows).
-            let draft_rows = match (args.draft.as_deref(), &ml4_draft) {
-                (Some(snapshot), _) => Some({
-                    let config = cuteafd_loader_placement::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
-                    let (_, block) = cuteafd_loader_plan::draft_representation::draft_geometry(&config)?;
-                    args.draft_sequences.checked_mul(usize::try_from(block)?).context("GLM K6 draft head rows")?
-                }),
-                (None, Some(layout)) => Some(layout.lead().capacity().block_rows),
-                (None, None) => None,
-            };
-            Ok(Some(cuteafd_loader_glm5::families::glm5::core::CoreCharges::from_package_rows(&self.cfg,
-                &core, layers, devices.len(), owners.as_deref(), decode_rows, args.prefill_rows, prefill_lanes,
-                draft_rows, manifest)?))
-        }).transpose()?.flatten();
+        let core = {
+            let core = cuteafd_loader_glm5::families::glm5::core::CoreInventory::from_checkpoint(&self.cfg, &checkpoint)?;
+            if core.projections.is_empty() && core.native.is_empty() { None } else {
+                // Draft rows the K6 target head scores per step: DFlash2's sequences x block, or
+                // mtp_dspark's whole admitted block (the planner's drafter_admission rows).
+                let draft_rows = match (args.draft.as_deref(), &ml4_draft) {
+                    (Some(snapshot), _) => Some({
+                        let config = cuteafd_loader_placement::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
+                        let (_, block) = cuteafd_loader_plan::draft_representation::draft_geometry(&config)?;
+                        args.draft_sequences.checked_mul(usize::try_from(block)?).context("GLM K6 draft head rows")?
+                    }),
+                    (None, Some(layout)) => Some(layout.lead().capacity().block_rows),
+                    (None, None) => None,
+                };
+                Some(cuteafd_loader_glm5::families::glm5::core::CoreCharges::from_package_rows(&self.cfg,
+                    &core, layers, devices.len(), owners.as_deref(), decode_rows, args.prefill_rows, prefill_lanes,
+                    draft_rows, manifest)?)
+            }
+        };
         // Context/program and graph bytes come from maintained recipe figures.
         let exchange_f32 = glm::local_exchange_f32()?;
         let onboard = args.rtx_expert_layers.resolve(self.catalog.routed_experts().routed_layers());
         let local = glm::select_local_inventory(&self.cfg, &self.catalog, manifest_path, layers, devices.len(),
             args.prefill_rows.max(decode_rows) as u64, prefill_lanes as u64, exchange_f32, onboard,
-            args.skip_routed_experts, args.exlr8_manifest.as_deref()
-                .map(|selected| (selected, args.exlr8_prefill_activations)))?;
+            args.skip_routed_experts)?;
         if let Some(local) = &local {
             let max_rows = args.prefill_rows.max(decode_rows);
             match local.format {
                 glm::GlmLocalFormat::Exl3 => ensure!(crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
                     &local.package, self.cfg.hidden, max_rows, crate::shared::experts::exl3::execution::Exl3Prefill::A16)? as u64 == local.backend_workspace,
                     "GLM EXL3 planner/runtime backend workspace mismatch"),
-                glm::GlmLocalFormat::Exlr8 => ensure!(
-                    crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::workspace_bytes_with_limit(
-                        &programs, cuteafd_ffi::exlr8::KernelFamily::Glm, max_rows, local.unit_limit,
-                        args.exlr8_prefill_activations)? as u64 == local.backend_workspace,
-                    "GLM EXLR8 planner/runtime backend workspace mismatch"),
                 glm::GlmLocalFormat::Nvfp4 { .. } => {
                     let tensors = self.catalog.fp8().context("NVFP4 tensors")?;
                     for rank in 0..2 {
@@ -2193,33 +1872,19 @@ impl Opened {
         let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?;
         let storage = match push_policy { crate::shared::experts::rtx::push::PushPolicy::Mount => LocalStorage::Mount,
             crate::shared::experts::rtx::push::PushPolicy::Required => LocalStorage::Push };
-        let target = if let Some(checkpoint) = &checkpoint {
+        let target = {
             let embedding_homes = if host_embedding { vec![EmbeddingHome::HostPinned] }
                 else if devices.len() == 2 { vec![EmbeddingHome::Device(0), EmbeddingHome::Device(1)] }
                 else { vec![EmbeddingHome::Device(0)] };
-            TargetFacts::checkpoint(checkpoint, layers, devices.len(), owners.as_deref(), true,
+            TargetFacts::checkpoint(&checkpoint, layers, devices.len(), owners.as_deref(), true,
                 &embedding_homes, core.as_ref())?
-        } else {
-            let config = serde_json::from_slice(&std::fs::read(self.snapshot.join("config.json"))?)?;
-            let selection = cuteafd_loader_placement::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
-            let vocabulary = (0..devices.len()).map(|rank| crate::shared::token_io::native::VocabularyPlan::new(
-                native_records.as_ref().context("native records")?, &selection, devices.len(), rank,
-                self.cfg.hidden, self.cfg.vocab_size).map(|plan| plan.dense_plan().clone())).collect::<Result<Vec<_>>>()?;
-            let shared = native_plans.iter().map(|plan| plan.residency().to_vec()).collect::<Vec<_>>();
-            let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
-            TargetFacts::native(&selection, layers, &native_dense_records.iter().map(|owned| owned.plan.clone()).collect::<Vec<_>>(),
-                &vocabulary, &shared, &native_scratch, &workspace, storage)?
         };
         let mut selected_target = target.clone();
-        let native_load = target.native_load.clone();
         let physical = LocalPhysicalInput { layers: (self.cfg.first_moe_layer..layers).collect(),
             max_rows: args.prefill_rows.max(decode_rows), lanes: prefill_lanes, storage,
-            route_checks: true, peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
-            activations: args.exlr8_prefill_activations };
-        let metadata = args.exlr8_manifest.as_deref().map(|selected|
-            cuteafd_loader_placement::plan::exlr8::residency::MetadataInput::open(&self.snapshot, selected)).transpose()?;
+            route_checks: true, peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() };
         let source = local.as_ref().map(|local| LocalPhysicalSource::read(&self.cfg, &self.catalog, local,
-            &physical, metadata.as_ref())).transpose()?;
+            &physical)).transpose()?;
         let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
         let draft_mark_bytes = ml4_draft.as_ref().map(|layout| glm::draft_window_mark_bytes(layout.lead())).transpose()?.unwrap_or(0);
         // A mark carries the drafter's windows and, on BMS pages, the open page's staging (#419).
@@ -2233,10 +1898,7 @@ impl Opened {
                 page_owners: if attention == cuteafd_loader_placement::placement::AttentionPlacement::Context {
                     cuteafd_engine::prefix::PageOwners::Parity } else { cuteafd_engine::prefix::PageOwners::Uniform }, draft_page_bytes: 0,
             }, args.max_context, concurrency)).transpose()?.flatten() };
-        let mut additional = match metadata.as_ref() {
-            Some(metadata) => retained_expert_metadata(&args.snapshot, &self.cfg, layers, devices.len(), metadata, maximum_pages)?,
-            None => Vec::new(),
-        };
+        let mut additional = Vec::new();
         let mut blas = Vec::new();
         if let Some((device, weights, total)) = media_owners.0 {
             let rank = devices.iter().position(|&id| id == device).context("vision device absent from GLM placement")?;
@@ -2275,10 +1937,9 @@ impl Opened {
         }
         let spark_backend = SparkBackend::for_catalog(&self.catalog)?;
         let spark_decode_rows = usize::try_from(spark_backend.decode_handoff_rows(u32::try_from(decode_rows)?))?;
-        let frame_bytes = if native { cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5,
-            u32::try_from(args.prefill_rows.max(decode_rows))?)? } else { 64 << 20 };
+        let frame_bytes = 64 << 20;
         let (decode_link, prefill_link) = production_links_rows(&self.cfg, spark_ranks, prefill, spark_decode_rows as u64,
-            if !native && spark_bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
+            if spark_bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
             cuteafd_core::SparkRings { max_frame_bytes: frame_bytes,
                 ..cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(spark_ranks)? },
             cuteafd_core::spark_reply::requested())?;
@@ -2301,8 +1962,8 @@ impl Opened {
             decode_graph_buckets: args.decode_graph_buckets.into(),
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
-            blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!native
-                && !core.as_ref().is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some())), blas, target,
+            blas_head: crate::shared::target_head::TargetHead::configured().blas_head(
+                !core.as_ref().is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some())), blas, target,
             draft: draft_facts.clone().with_window_marks(draft_mark_bytes.checked_mul(args.prefix_mark_slots)
                 .context("GLM draft marks overflow")? as u64),
             scratch: [scratch(true)?, scratch(false)?], context_scratch: context,
@@ -2345,14 +2006,8 @@ impl Opened {
                 toolchain: crate::shared::BUILD_TOOLCHAIN, gpu_class: &gpu_classes, driver: &drivers, layout: &layout,
             })? { tracing::warn!("{recommendation}"); }
         }
-        if let Some(note) = admitted.load_overlap_note() { tracing::info!("{note}"); }
         let placement = admitted.placement.clone();
         let working = &admitted.spark;
-        if native {
-            use cuteafd_loader_plan::plan::family::Family;
-            cuteafd_loader_glm5::plan::families::glm::GLM5.exlr8_execution()
-                .check(devices.len(), placement.onboard_layers > 0)?;
-        }
         let prefill_lanes = usize::try_from(working.prefill_lanes)?;
         let selected_peers = if !working.spark_layers.is_empty() { args.peers.as_deref() } else { None };
         cuteafd_loader_placement::placement::executor_modes::GLM5.check(&placement)?;
@@ -2432,19 +2087,6 @@ impl Opened {
             peers: peer_stream.iter().map(|&(device, stream)| crate::shared::peer_split::RankDevice { device, stream })
                 .collect(), arenas: Some(std::rc::Rc::new(arenas)), allocation_prefix: String::new(), push: None };
         let mut coordinator_push = None;
-        let mut native_push = None;
-        let native_push_experts = || -> Result<_> {
-            let selected = if let Some(range) = &tp2_range {
-                Some((range.clone().collect::<Vec<_>>(), tp2_budgets()?.to_vec()))
-            } else { whole_range.map(|range| ((range.first..range.first + range.layers).collect(),
-                vec![range.peak_bytes as usize])) };
-            selected.map(|(layers, budgets)| -> Result<_> {
-                let workspace = usize::try_from(local.as_ref().context("native local inventory")?.backend_workspace)?;
-                Ok(crate::shared::experts::rtx::push::CoordinatorExperts::Exlr8 {
-                    manifest: args.exlr8_manifest.clone().context("EXLR8 manifest")?, layers,
-                    budgets: budgets.into_iter().map(|bytes| bytes.saturating_sub(workspace)).collect() })
-            }).transpose()
-        };
         let dense_devices = devices.iter().map(|&id| crate::shared::memory::device::Device {
             library: &self.library, id }).collect::<Vec<_>>();
         let dense_push_experts = || -> Result<_> {
@@ -2466,7 +2108,6 @@ impl Opened {
                         &local.package, self.cfg.hidden, max_rows, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
                     glm::GlmLocalFormat::Nvfp4 { .. } => crate::shared::experts::rtx::fp8moe::Fp8MoeTp2::plan(
                         self.catalog.fp8().context("NVFP4 tensors")?, &local.package, &range.clone().collect::<Vec<_>>(), 0, max_rows)?.workspace_bytes,
-                    glm::GlmLocalFormat::Exlr8 => anyhow::bail!("EXLR8 experts require native dense planning"),
                 };
                 Ok(crate::shared::experts::rtx::push::CoordinatorExperts::Tp2 {
                     layers: range.clone().collect(),
@@ -2481,7 +2122,7 @@ impl Opened {
                     self.embed_source()?, args.token_io.embed_placement, || {
                         dense_devices[0].run(|| {
                             let _memory_scope = cuteafd_ffi::memory_ledger::scope("weights");
-                            let mut model = planning.model(&self.cfg, layers, owners.as_deref(), native, target_weights.1.dense_mount)?;
+                            let mut model = planning.model(&self.cfg, layers, owners.as_deref(), target_weights.1.dense_mount)?;
                             if let Some(range) = &tp2_range {
                                 planning.peer_routers(&self.cfg, model.1.first_mut().context("peer layers")?, range.clone())?;
                             }
@@ -2502,11 +2143,10 @@ impl Opened {
                 .collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;
             let admission = crate::shared::placement::SparkAdmission::plan_view(&self.view,
                 self.catalog.routed_experts().geometry()?, Some(&self.catalog), &working,
-                peers.len(), spark_model_rows(self.cfg.family_id(), spark_backend, prefill_lanes, u32::try_from(decode_rows)?, u32::try_from(args.prefill_rows.max(decode_rows))?, spark_bf16)?,
-                args.exlr8_manifest.as_deref())?;
+                peers.len(), spark_model_rows(self.cfg.family_id(), spark_backend, prefill_lanes, u32::try_from(decode_rows)?, u32::try_from(args.prefill_rows.max(decode_rows))?, spark_bf16)?)?;
             // Plan coordinator membership before offers; a Required failure
             // refuses startup rather than silently reading through the mount.
-            let ranks = if !native && admission.coordinator_pushes() {
+            let ranks = if admission.coordinator_pushes() {
                 push_policy.plan(|| {
                     let experts = dense_push_experts()?;
                     let planned = plan_dense(peers.len())?;
@@ -2519,26 +2159,10 @@ impl Opened {
                 coordinator_push = Some((push, peers.len(), planned));
                 (streams, ranks)
             });
-            // Native dense operands and onboarded EXLR8 halves share each GPU's
-            // coordinator rank. Onboarded experts have no post-push mount loader.
-            let ranks = match (ranks, &native_records) {
-                (None, Some(_)) if admission.coordinator_pushes() => {
-                    let planned = push_policy.plan(|| {
-                        let experts = native_push_experts()?;
-                        crate::shared::experts::rtx::push::CoordinatorPush::prepare_view(
-                            self.catalog.selected_view().context("GLM push selected view")?, Some(&self.catalog), devices.len(), experts)
-                    }).context("GLM native coordinator push planning")?;
-                    planned.map(|(push, streams, ranks)| {
-                        native_push = Some((push, peers.len()));
-                        (streams, ranks)
-                    })
-                }
-                (ranks, _) => ranks,
-            };
             Some(admission.start_with(&peers, ranks)?)
         } else { None };
         // Dense-only TP1/TP2 ranks push even without onboarded experts or active Sparks.
-        if !native && coordinator_push.is_none() {
+        if coordinator_push.is_none() {
             coordinator_push = push_policy.plan(|| {
                 let experts = dense_push_experts()?;
                 let planned = plan_dense(0)?;
@@ -2547,16 +2171,7 @@ impl Opened {
                 Ok((push, 0, planned))
             }).context("GLM coordinator dense push planning")?;
         }
-        // All selected routed layers may be onboarded in a partial model.
-        // Idle Spark peers acknowledge identity while these destinations push alone.
-        if native_records.is_some() && native_push.is_none() {
-            native_push = push_policy.plan(|| {
-                let push = crate::shared::experts::rtx::push::CoordinatorPush::prepare_alone_view(
-                    self.catalog.selected_view().context("GLM push selected view")?, Some(&self.catalog), devices.len(), native_push_experts()?)?;
-                Ok((push, 0))
-            }).context("GLM native coordinator push planning")?;
-        }
-        if coordinator_push.is_none() && native_push.is_none() {
+        if coordinator_push.is_none() {
             draft_file = args.draft.as_deref().map(dflash::prefetch);
         }
         let mut planned_drafter = None;
@@ -2578,12 +2193,6 @@ impl Opened {
                     None => Exl3Tp2::load_pair_weights(devices, &self.catalog, geometry,
                         [&local.package; 2], range.collect(), max_rows, budgets, CanonicalDecode, crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
                 }),
-                glm::GlmLocalFormat::Exlr8 => crate::shared::experts::rtx::Tp2Weights::Exlr8(
-                    crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_pair(devices,
-                        &programs, range.collect(), max_rows, budgets, args.exlr8_prefill_activations,
-                        pushed.context("onboarded EXLR8 experts require a committed push group")?
-                            .into_iter().map(|r| r.exlr8()).collect::<Result<Vec<_>>>()?
-                            .try_into().map_err(|_| anyhow::anyhow!("two EXLR8 coordinator GPUs"))?)?),
                 glm::GlmLocalFormat::Nvfp4 { .. } => crate::shared::experts::rtx::Tp2Weights::Fp8(match pushed {
                     Some(pushed) => crate::shared::experts::rtx::fp8moe::Fp8MoeTp2::pushed_pair(devices,
                         self.catalog.fp8().context("NVFP4 tensors")?, &local.package,
@@ -2596,31 +2205,8 @@ impl Opened {
                 }),
             })
         };
-        let mut whole_weights = None;
         let mut exl3_whole_weights = None;
-        let mut native_owners = Vec::new();
         let (embedding, ((model, mut shares), tp2)) = crate::shared::placement::load_while_admitting(admission, || {
-            if let Some(records) = &native_records {
-                let loaded = self.load_native(args, native_load.as_ref().context("native loader admission absent")?, records, &native_dense_records, owners.as_deref(), layers, &programs, manifest, &loader, &devices, stream,
-                    peer_stream, native_push.take(), &media, &ml4_draft, &mut draft_file, &draft_home,
-                    std::mem::take(&mut native_plans), tp2_range.clone())?;
-                planned_drafter = loaded.3;
-                native_owners = loaded.4;
-                let tp2 = if let Some(range) = tp2_range.clone() {
-                    Some(tp2_weights(range, loaded.2)?)
-                } else {
-                    if let Some(range) = whole_range {
-                        let mut pushed = loaded.2.context("whole EXLR8 requires a committed push group")?;
-                        ensure!(pushed.len() == 1, "one EXLR8 coordinator GPU required");
-                        whole_weights = Some(crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_rank(
-                            dense_devices[0], &programs, (range.first..range.first + range.layers).collect(),
-                            max_rows, usize::try_from(range.peak_bytes)?, args.exlr8_prefill_activations,
-                            1, 0, pushed.pop().unwrap().exlr8()?)?);
-                    }
-                    None
-                };
-                return Ok((loaded.0, (loaded.1, tp2)));
-            }
             let (embedding, model, pushed) = if let Some((push, sparks, (embedding, model, drafter, records, deferred, dense))) = coordinator_push.take() {
                 // Dense operands and any expert halves commit before either is used.
                 let (pushed, ()) = push.receive_with(dense_devices.clone(), Some(&self.catalog), sparks, Some(Ok(dense)), || ());
@@ -2640,7 +2226,7 @@ impl Opened {
                     self.embed_source()?, args.token_io.embed_placement, || {
                         dense_devices[0].run(|| {
                             let _memory_scope = cuteafd_ffi::memory_ledger::scope("weights");
-                            let mut model = loader.model(&self.cfg, layers, owners.as_deref(), native, target_weights.1.dense_mount)?;
+                            let mut model = loader.model(&self.cfg, layers, owners.as_deref(), target_weights.1.dense_mount)?;
                             if let Some(range) = &tp2_range {
                                 loader.peer_routers(&self.cfg, model.1.first_mut().context("peer layers")?, range.clone())?;
                             }
@@ -2685,8 +2271,7 @@ impl Opened {
             .chain(shares.iter().map(|rank| rank.iter().map(|layer| layer.bytes() as u64).sum()))
             .enumerate().map(|(rank, bytes)| bytes
                 + if rank == embedding_rank { embedding_bytes as u64 } else { 0 }
-                + rotary[rank].buffer.bytes as u64
-                + native_owners.get(rank).map_or(0, |owner| owner.resident_bytes() as u64))
+                + rotary[rank].buffer.bytes as u64)
             .collect::<Vec<_>>();
         ensure!(actual_weights == reserved_weights,
             "GLM loaded coordinator owners {actual_weights:?} differ from admitted target owners {reserved_weights:?}");
@@ -2719,9 +2304,6 @@ impl Opened {
         engine.initialize_usage(admitted.expert_usage.clone(), args.expert_usage_reader.clone())?;
         engine.max_pool_tokens_no_onboard = placement.max_pool_tokens_no_onboard;
         engine.admitted_host_config = host_config;
-        engine.exlr8_prefill_activations = args.exlr8_prefill_activations;
-        engine.native_experts = native_owners;
-        engine.native_scratch = native_scratch;
         engine.spark_bf16 = spark_bf16;
         engine.prefill_span_rows = args.prefill_span_rows;
         engine.attention_plan = attention_plan;
@@ -2736,13 +2318,6 @@ impl Opened {
         engine.weights.rope_alpha = None;
         if owners.is_some() { engine.bind_layer_execution(&placement)?; }
         engine.bind_core(core)?;
-        if native {
-            // The same owned plans selected programs before load and drove landing.
-            for (rank, selected) in native_selected.iter().enumerate() {
-                let bound = engine.on(rank, || engine::native_dense::NativePrograms::bind(&programs, manifest, selected))?;
-                engine.native_dense.push(Some(bound));
-            }
-        }
         if let Some(tp2) = tp2 {
             let local = local.as_ref().context("TP2 placement without local package inventory")?;
             let ranks = tp2.execution()?;
@@ -2755,13 +2330,6 @@ impl Opened {
             ensure!(crate::shared::experts::rtx::RtxExpertLayer::workspace_bytes(&backend) as u64
                 == local.as_ref().context("whole local inventory")?.backend_workspace,
                 "GLM whole EXL3 backend workspace differs from admission");
-            engine.install_whole(Box::new(backend))?;
-        }
-        if let Some(weights) = whole_weights {
-            let backend = weights.execution()?;
-            ensure!(crate::shared::experts::rtx::RtxExpertLayer::workspace_bytes(&backend) as u64
-                == local.as_ref().context("whole local inventory")?.backend_workspace,
-                "GLM whole backend workspace differs from admission");
             engine.install_whole(Box::new(backend))?;
         }
         if context_kv {
@@ -2791,7 +2359,7 @@ impl Opened {
             Ok((peers, world))
         };
         let config = cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(),
-            timeout: std::time::Duration::from_secs(120), max_frame_bytes: if native { cuteafd_transport::expert::native_frame_budget(cuteafd_core::ExpertGeometry::GLM5, u32::try_from(args.prefill_rows.max(decode_rows))?)? } else { 64 << 20 } };
+            timeout: std::time::Duration::from_secs(120), max_frame_bytes: 64 << 20 };
         crate::shared::memory_report::release_load_staging(&self.library)?;
         self.startup_probe(&devices, "glm/pool-before-transport", None, false)?;
         // Connect every rank and register full-size buffers now: the first
@@ -3156,92 +2724,6 @@ impl Opened {
             tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "mtp_dspark drafter resident");
             Some(drafter)
         } else { None })
-    }
-
-    /// Native vocabulary, dense operands and drafter share the existing group.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn load_native<'s>(&'s self, args: &EngineArgs, admitted: &cuteafd_loader_glm5::placement::families::glm5::admission::NativeLoad, records: &[cuteafd_loader_placement::plan::exlr8::dense::DenseRecord],
-        per_rank: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords], owners: Option<&[u8]>, layers: usize, programs: &'s cuteafd_ffi::programs::Programs<'s>, _manifest: &serde_json::Value,
-        loader: &weights::GlmLoader<'s>, devices: &[i32], stream: *mut c_void, _peer_stream: Option<(i32, *mut c_void)>,
-        push: Option<(crate::shared::experts::rtx::push::CoordinatorPush, usize)>,
-        media: &crate::shared::experts::rtx::dense::Records,
-        ml4_draft: &Option<Ml4DraftLayout>,
-        draft_file: &mut Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>, draft_home: &DraftHome<'s>,
-        shared_plans: Vec<crate::shared::experts::exlr8::NativePlan>, peer_routers: Option<std::ops::Range<usize>>)
-        -> Result<(crate::shared::token_io::TokenEmbedding<'s>, (weights::GlmWeights<'s>, Vec<Vec<weights::GlmLayer<'s>>>),
-            Option<Vec<crate::shared::experts::rtx::push::PushedExperts<'s>>>, Option<Option<drafter::GlmDrafter<'s>>>,
-            Vec<crate::shared::experts::exlr8::NativeExperts<'s>>)> {
-        use crate::shared::token_io::native::{NativeVocabulary, VocabularyPlan};
-        let _memory_scope = cuteafd_ffi::memory_ledger::scope("weights");
-        let world = devices.len();
-        let started = Instant::now();
-        self.library.cuda_set_device(devices[0])?;
-        ensure!(per_rank.len() == world, "native loader requires one owned plan per coordinator");
-        let config = self.view.config()?;
-        let selection = cuteafd_loader_placement::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
-        let recorder = crate::shared::experts::rtx::dense::Recorder::start(push.is_some())?;
-        ensure!(shared_plans.len() == world, "native shared plans require one owner per coordinator");
-        // Retain the shared backings through delivery; their payloads join the
-        // same recorder as the vocabulary, target body and drafter.
-        let shared = shared_plans.into_iter().zip(devices).map(|(plan, &id)| {
-            crate::shared::memory::device::Device { library: &self.library, id }
-                .run(|| crate::shared::experts::exlr8::NativeExperts::load_admitted(&self.library, plan, admitted))
-        }).collect::<Result<Vec<_>>>()?;
-        let vocabulary_plan = VocabularyPlan::new(records, &selection, world, 0, self.cfg.hidden, self.cfg.vocab_size)?;
-        let staging_bytes = vocabulary_plan.staging_bytes() as u64;
-        admitted.validate_vocabulary(staging_bytes)?;
-        let vocabulary = NativeVocabulary::load_prepared_with(&self.library, programs,
-            vocabulary_plan, staging_bytes, devices[0], |name, bytes|
-                loader.allocate_owner(&format!("vocabulary.{name}"), bytes))?
-            .context("rank 0 owns the native vocabulary")?;
-        let vocabulary = std::rc::Rc::new(vocabulary);
-        let source = self.native_embed_source()?;
-        let embedding = crate::shared::token_io::TokenEmbedding::row_fp8_with(&self.library, source,
-            vocabulary.clone(), |_, bytes| loader.allocate_owner("embedding", bytes))?;
-        let mut planned_drafter = None;
-        let ((model, shares), pushed) = match push {
-            Some((push, sparks)) => {
-                let load = crate::shared::experts::rtx::dense::DenseLoad::push(&self.library);
-                let mut model = loader.native_model(&self.cfg, layers, &per_rank, owners, &load, vocabulary.clone())?;
-                if let Some(range) = &peer_routers {
-                    loader.peer_routers(&self.cfg, model.1.first_mut().context("native peer layers")?, range.clone())?;
-                }
-                planned_drafter = Some(self.load_drafter(args, programs, &embedding, stream, ml4_draft, draft_file, draft_home, &model.0.head)?);
-                let mut records = recorder.context("native push recorder")?.finish();
-                records.extend(load.sink.as_ref().context("push sink")?.take_all());
-                records.extend(media.clone());
-                let dense_devices: Vec<_> = devices.iter().map(|&id| crate::shared::memory::device::Device {
-                    library: &self.library, id }).collect();
-                let planned = crate::shared::experts::rtx::dense::plan_records(&self.snapshot, records.clone(),
-                    &dense_devices, sparks);
-                let (pushed, ()) = push.receive_with(dense_devices, Some(&self.catalog), sparks, Some(planned), || ());
-                let pushed = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?
-                    .committed(pushed).context("GLM native coordinator push delivery")?;
-                tracing::info!(pushed = pushed.is_some(), operands = records.operands.len(), steps = records.steps.len(),
-                    "GLM native dense operands landed");
-                (model, pushed)
-            }
-            None => {
-                let load = crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library);
-                let mut model = loader.native_model(&self.cfg, layers, &per_rank, owners, &load, vocabulary.clone())?;
-                if let Some(range) = &peer_routers {
-                    loader.peer_routers(&self.cfg, model.1.first_mut().context("native peer layers")?, range.clone())?;
-                }
-                (model, None)
-            }
-        };
-        self.library.cuda_set_device(args.device)?;
-        tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "GLM native dense weights resident");
-        Ok((embedding, (model, shares), pushed, planned_drafter, shared))
-    }
-
-    /// The row-FP8 embedding's identity (vocabulary file, payload offset).
-    fn native_embed_source(&self) -> Result<crate::shared::token_io::EmbedSource> {
-        let records = cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(&self.snapshot)?;
-        let record = records.iter().find(|r| r.tensor == "model.embed_tokens.weight").context("native embedding")?;
-        let payload = record.components.iter().find(|c| c.suffix == "fp8").context("native embedding payload")?;
-        Ok(crate::shared::token_io::EmbedSource { path: payload.source.path.clone(), offset: payload.source.offset,
-            vocab: record.shape[0], hidden: record.shape[1], snapshot: None, tensor_name: record.tensor.clone() })
     }
 
     /// The checkpoint's own embedding tensor (BF16 [vocab, hidden]).

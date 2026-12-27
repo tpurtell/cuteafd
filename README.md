@@ -73,12 +73,9 @@ Decode and agentic-session workloads are unchanged.
   retired 2026-12-20, #1033). `EXL3_PREFILL=auto`
   (default) prefills routed experts in INT8 where the expert package supports
   it (`int8` requires it, `exact` keeps 16 bits).
-- **Kimi K3.1 1.5-bit experts and Kimi K3 drafter:** official
-  `kindlingai/Kimi-K3.1-Pro-exlr8-k1p5` (2× RTX + 6 Sparks) and
-  `wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16` (compact cores and
-  vision tower on 1× RTX + 5 Sparks or 2× RTX + 6 Sparks); both checkpoints
-  retired 2026-12-26 (#1351). Kimi K3 (not K3.1)
-  now drafts with `lightseekorg/kimi-k3-dflash2` by default.
+- **Kimi K3 drafter:** Kimi K3 (not K3.1)
+  now drafts with `lightseekorg/kimi-k3-dflash2` by default. (Legacy Kimi K3.1
+  1.5-bit EXLR8 checkpoints retired 2026-12-26, #1351/#1478.)
 - **LiquidAI LFM3:** `LiquidAI/LFM3-1.7B-NVFP4` runs on one or two RTX without
   Sparks (text only, no drafter).
 - **Less GPU memory for decode graphs and smaller KV pages:**

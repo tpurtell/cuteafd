@@ -1102,18 +1102,10 @@ impl KdaStateStorage {
     }
 }
 
-// ---- Kimi PMUL1x & Spark constants ----
+// ---- Kimi Spark constants ----
 
-pub const PMUL_FORMAT: &str = "exlr8-v4/k1p5/pmul1x-f16";
 pub const KIMI_SPARK_SLOT_BYTES: u64 = 800_539_676;
 pub const KIMI_COMPILED_CONTEXT: usize = 1_048_576;
-
-#[derive(Clone, Debug, Serialize)]
-pub struct DeploymentRoles {
-    pub coordinator_seal: String,
-    pub spark_seal: String,
-    pub spark_manifest_sha256: String,
-}
 
 // ---- Ling-3.2-flash routed slice metadata ----
 

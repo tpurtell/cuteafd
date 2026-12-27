@@ -19,9 +19,9 @@ import tarfile
 import types
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
-         'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES')
+         'FP8_MOE_BF16_FAMILIES')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
 PREVIOUS_RELEASE_FLOOR = {
     'EXPERT_FAMILIES': {'dsv4p:exl3-k23', 'glm:exl3-k45', 'glmf:exl3-k34', 'qwen4:exl3-k45',
@@ -616,7 +616,6 @@ def requirements(repo, matrix, scope):
                             roles=sorted(tokens(scopes['CUTEAFD_WIP_SPARK_TP_ROLES'])),
                             nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
-                            exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
                             context_split=family in ('deepseek_v4', 'glm5', 'glm54', 'glm5_flash') and dual)
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
@@ -1154,18 +1153,6 @@ def check_inventory(root, role, wanted, symbols=None):
                 if contract not in verified:
                     check_qwen4_moe_kit(root, role, entry['qwen4_moe_kit'])
                     verified.add(contract)
-            if entry.get('exlr8'):
-                # Each role's table carries the fork's EXLR8 set for that role (the
-                # exporter records it); the coordinator's sits beside the family programs.
-                exlr8_role = 'coordinator' if role == 'coordinator' else 'spark'
-                manifest = read_json(share / 'PROGRAMS.json')
-                key = {'glm5': 'exlr8', 'glm5_flash': 'exlr8_glmf'}.get(entry['family'])
-                require(key is not None, f'unsupported EXLR8 checkpoint family {entry["family"]}')
-                recorded = manifest.get('families', {}).get(key, {})
-                names = {p.get('name') for p in manifest.get('programs', []) if p.get('family') == key}
-                require(recorded.get('role') == exlr8_role, f'PROGRAMS.json has no EXLR8 {exlr8_role} programs')
-                require(names and names == set(recorded.get('programs', [])),
-                        f'PROGRAMS.json EXLR8 programs {sorted(names)} differ from the recorded set')
             if entry['family'] == 'deepseek_v41':
                 require(bool(read_json(share / 'V41_EXPERT_AOT.json').get('variants')), 'V41_EXPERT_AOT.json has no variants')
                 if role == 'expert':

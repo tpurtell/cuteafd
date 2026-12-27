@@ -588,7 +588,7 @@ impl SparkWorkingSet {
 pub struct SparkAssignment {
     pub rank: u32,
     pub resident_bytes: u64,
-    pub slices: Vec<cuteafd_core::RoutedSparkSlice>,
+    pub slices: Vec<cuteafd_core::SparkSlice>,
     pub io: SparkIoBytes,
 }
 
@@ -603,39 +603,6 @@ pub enum SparkResidentLayout {
 }
 
 impl SparkAssignment {
-    /// Reconstruct the ABI v1 resident image and native source map on the
-    /// coordinator from the selected, authenticated routed catalog.
-    pub fn from_pmul1x(catalog: &crate::plan::exlr8::pmul1x::Pmul1xCatalog,
-        working: &SparkWorkingSet, world: usize, rank: usize,
-        endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
-        programs: &cuteafd_ffi::pmul1x::RolePrograms) -> anyhow::Result<Self> {
-        use anyhow::ensure;
-        use crate::plan::exlr8::residency::pmul1x::PmulRankData;
-        use cuteafd_core::expert_geometry::Pmul1xSlice;
-        ensure!(programs.role() == cuteafd_ffi::pmul1x::Role::Spark, "PMUL1x assignment requires Spark programs");
-        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world,
-            "PMUL1x Spark rank {rank} outside supported world {world}");
-        ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
-            "PMUL1x working set uses {} Spark ranks but assignment uses {world}", working.spark_ranks);
-        ensure!(working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
-            "PMUL1x Spark assignment layers must be strictly ordered");
-        let mut slices = Vec::with_capacity(working.spark_layers.len());
-        let mut regions = Vec::with_capacity(working.spark_layers.len());
-        for &layer in &working.spark_layers {
-            let layout = PmulRankData::layout(layer, world, rank)?;
-            regions.push(layout.resident_bytes());
-            let slice = Pmul1xSlice::for_rank(catalog.identity(), programs.seal(), layer, world, rank)?;
-            slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(slice));
-        }
-        Ok(Self {
-            rank: u32::try_from(rank)?,
-            resident_bytes: crate::serving_capacity::WeightArenaLayout::spark_backing_bytes(
-                u64::try_from(crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?)?,
-            slices,
-            io: working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::KIMI_K3, endpoints, rings)?,
-        })
-    }
-
     pub fn from_catalog(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
         rank: usize, layout: SparkResidentLayout, endpoints: &[cuteafd_core::SparkEndpoint],
         rings: cuteafd_core::SparkRings) -> anyhow::Result<Self> {
@@ -752,7 +719,7 @@ impl SparkAssignment {
                 }
             };
             regions.extend(resident);
-            assignment.slices.push(slice.into());
+            assignment.slices.push(slice);
         }
         assignment.resident_bytes = u64::try_from(
             crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?;
@@ -1333,8 +1300,8 @@ mod tests {
             match field {
                 0 => invalid.rank = 3,
                 1 => invalid.resident_bytes += 1,
-                2 => invalid.slices[0].legacy_mut().unwrap().projection_counts[0][1] += 1,
-                3 => invalid.slices[0].legacy_mut().unwrap().stored_width += 128,
+                2 => invalid.slices[0].projection_counts[0][1] += 1,
+                3 => invalid.slices[0].stored_width += 128,
                 4 => invalid.mapped_ring_bytes += 1,
                 5 => invalid.host_exchange_bytes += 1,
                 6 => invalid.row_indices_bytes += 1,

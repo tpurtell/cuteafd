@@ -628,8 +628,6 @@ fn layers<'a>(
             core,
             attention_native,
             operands,
-            native: Default::default(),
-            native_projections: Default::default(),
         });
     }
     ensure!(

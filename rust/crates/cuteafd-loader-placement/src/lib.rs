@@ -1,5 +1,5 @@
 //! Layer 1B: checkpoint parsing, admission placement solver, push-load,
-//! EXLR8/EXL3/NVFP4/FP8 expert catalogs & residency, and shared serving-capacity geometry.
+//! EXL3/NVFP4/FP8 expert catalogs & residency, and shared serving-capacity geometry.
 
 pub mod families;
 pub mod family_options;

@@ -12,38 +12,22 @@ use crate::{families::glm5_flash::GlmNextConfig, families::glm5_flash::resident}
 
 pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions) -> MemoryLayout {
-    layout_with_native(report, model, input, options, None)
-}
-
-pub fn native_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
-    input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
-    facts: &cuteafd_loader_placement::plan::exlr8::native::DenseFacts, metadata: &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)
-    -> anyhow::Result<MemoryLayout> {
-    let memory = layout_with_native(report, model, input, options, Some((facts, metadata)));
-    anyhow::ensure!(report.solver_placement.is_some(), "{}", report.hints.iter()
-        .map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; "));
-    Ok(memory)
-}
-
-fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
-    input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
-    exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
     let physical_sparks = report.placement.spark_ranks();
     let routed = model.spec().moe_layers();
     let onboard_setting = options.resolve_onboard(routed);
     let all_onboarded = routed > 0 && onboard_setting == Some(Onboard::Layers(routed));
     let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
     let remote_experts = report.spark_ranks > 0 && !all_onboarded
-        && (exlr8.is_some() || report.experts.as_ref().is_some_and(|contract|
+        && report.experts.as_ref().is_some_and(|contract|
             model.spec().moe.as_ref().is_some_and(|moe|
-                cuteafd_loader_placement::plan::experts_core::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok())));
+                cuteafd_loader_placement::plan::experts_core::spark_recipe(&contract.package, moe.intermediate, report.spark_ranks).is_ok()));
     let remote_world = if remote_experts { report.spark_ranks } else { 0 };
     let explicit_waves = requested_prefill_waves(options);
 
     // Explicit multi-wave prefill (`PREFILL_WAVES > 1`), explicit partial/full onboarding,
     // or zero remote-expert Sparks resolve in one pass via shared admission.
     if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
-        return layout_for_experts(report, model, input, options, exlr8,
+        return layout_for_experts(report, model, input, options,
             remote_world, physical_sparks, all_onboarded, routed);
     }
 
@@ -53,7 +37,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     // Prefer all-local whenever it fits without losing KV pool capacity.
     let original_report = report.clone();
     let original_options = options.clone();
-    let remote_memory = layout_for_experts(report, model, input, options, exlr8,
+    let remote_memory = layout_for_experts(report, model, input, options,
         remote_world, physical_sparks, false, routed);
     let remote_fits = layout_pass_fits(report, &remote_memory);
     if !remote_fits && (has_invalid_spark_policy(&original_options, physical_sparks) || configured_spark_rings().is_err()) {
@@ -61,7 +45,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
-    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, exlr8,
+    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options,
         0, physical_sparks, false, routed);
     let local_fits = layout_pass_fits(&local_report, &local_memory);
     if (!remote_fits && local_fits)
@@ -80,7 +64,6 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
 #[allow(clippy::too_many_arguments)]
 fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
-    exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>,
     expert_world: usize, physical_sparks: usize, all_onboarded: bool, routed: usize) -> MemoryLayout {
     report.tp2_dflash = Some(options.tp2_dflash);
     let prefill = match resolve_prefill(input, report, options, expert_world,
@@ -109,8 +92,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
         let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
         let fp8 = cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8;
-        anyhow::ensure!(fp8 || exlr8.is_none(),
-            "EXLR8 GLM Flash stores fp8 latent records, not {}", cfg.kv_cache);
         // The fixed-size estimate used without a manifest describes FP8 programs.
         anyhow::ensure!(fp8 || manifest.is_some(),
             "GLM Flash {} records need --workspace-manifest with their programs", cfg.kv_cache);
@@ -122,14 +103,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let lanes = prefill.waves;
         let decode_rows_req = u64::from(options.decode_rows);
         let decode_rows = crate::serving_capacity::glmf_program_decode_rows(decode_rows_req);
-        anyhow::ensure!(exlr8.is_none() || decode_rows_req <= 64,
-            "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((view, manifest)) = fitq {
             anyhow::ensure!(ranks == 2 && physical_sparks == 0
                 && options.glmf_drafter_disabled && options.drafter_bytes == 0
                 && options.glmf_drafter_snapshot.is_none() && !options.tp2_dflash
-                && !options.host_embedding && options.decode_graphs && exlr8.is_none(),
+                && !options.host_embedding && options.decode_graphs,
                 "GLM Flash FITQ requires local TP2, SPECULATOR=off, GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
@@ -201,39 +180,25 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 }
             }
         }
-        let core = if exlr8.is_some() { crate::families::glm5_flash::core::CoreInventory::default() }
-            else { crate::families::glm5_flash::core::CoreInventory::for_decode(&cfg, checkpoint, options.fitq_decode.opt_in().core)? };
-        let native = exlr8.is_some() || !core.projections.is_empty() || !core.native.is_empty();
-        let native_mask = if exlr8.is_some() { crate::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
-            else { core.scratch_mask(&cfg, cfg.layers) };
+        let core = crate::families::glm5_flash::core::CoreInventory::for_decode(&cfg, checkpoint, options.fitq_decode.opt_in().core)?;
+        let native = !core.projections.is_empty() || !core.native.is_empty();
+        let native_mask = core.scratch_mask(&cfg, cfg.layers);
         let native_kda = native_mask.kda;
-        let whole_mla = |first: usize| {
-            let mut next = first;
-            cfg.attention.iter().enumerate().filter_map(|(layer, kind)| {
-                if attention.mode != placement::AttentionPlacement::Layers
-                    || *kind != crate::families::glm5_flash::GlmNextAttention::Mla { return None; }
-                let owner = next; next ^= 1; Some((layer, owner))
-            }).collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let native_resident = |first| -> anyhow::Result<_> {
-            let facts = exlr8.context("native EXLR8 facts")?.0;
-            resident::native_resident(&facts.selection, cfg.layers, &facts.plans(&whole_mla(first))?, &facts.shared_bytes)
-        };
         let mut representation = options.glmf_representation;
         if native_kda {
             representation.kda_fp8 = false;
             representation.output_shard = false;
         }
-        representation.head = representation.head.resolve(exlr8.is_some() || core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"), ranks);
+        representation.head = representation.head.resolve(core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"), ranks);
         let state = options.kda_state;
         anyhow::ensure!(!native_mask.kda || state == cuteafd_loader_placement::family_options::KdaStateStorage::F32,
             "native Flash requires F32 KDA state programs");
         anyhow::ensure!(state == cuteafd_loader_placement::family_options::KdaStateStorage::F32 || ranks == 1,
             "BF16 KDA state needs one GPU; head-split BF16 state is not yet qualified");
         notes.push(format!("KDA projections: {}, state: {state:?}; shared target/draft head: {}",
-            if exlr8.is_some() { "native EXLR8" } else if native_mask.kda { "selected trellis core" } else if representation.kda_fp8 { "FP8" } else { "BF16" },
-            if exlr8.is_some() { "native EXLR8" } else if core.get_weight("lm_head").is_some() { "selected trellis core" } else { representation.head.name() }));
-        let mut resident = if fitq.is_some() { Vec::new() } else if exlr8.is_some() { native_resident(attention.first_owner as usize)? }
+            if native_mask.kda { "selected trellis core" } else if representation.kda_fp8 { "FP8" } else { "BF16" },
+            if core.get_weight("lm_head").is_some() { "selected trellis core" } else { representation.head.name() }));
+        let mut resident = if fitq.is_some() { Vec::new() }
             else { resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks, representation,
                 attention.mode, attention.first_owner as usize).map_err(anyhow::Error::msg)? };
         let host_embedding = options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding);
@@ -255,12 +220,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 catalog.exl3().map(|exl3| exl3.codebook()),
             )?;
             if options.fitq_decode.int8() {
-                anyhow::ensure!(
-                    exlr8.is_none(),
-                    "EXLR8 GLM Flash does not support {}={}",
-                    cuteafd_loader_placement::plan::fitq_decode::KEY,
-                    options.fitq_decode
-                );
                 crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
                 // The installed programs answer for a slot package's codes ([`glmf::expert_workspace_for_decode`]).
                 if let Some(exl3) = catalog.exl3().filter(|exl3| exl3.fitq2_abi.is_paired()) {
@@ -271,21 +230,16 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let onboard = options.resolve_onboard(shape.routed_layers())
                 .unwrap_or_else(glmf::default_onboard);
             let tp = if ranks == 2 { 2 } else { 1 };
-            let scratch = if let Some((_, metadata)) = exlr8 {
-                crate::families::glm5_flash::exlr8_native::flash_routed_workspace(metadata, &cfg,
-                    manifest.context("native Flash requires PROGRAMS.json")?, ranks, max_rows)
-            } else { glmf::expert_workspace_for_decode(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill, options.fitq_decode.opt_in()) };
+            let scratch = glmf::expert_workspace_for_decode(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill, options.fitq_decode.opt_in());
             let needed = spark_ranks == 0 || (onboard != Onboard::Auto && onboard.layers(shape.layers - shape.first_layer) != Some(0));
             // An RTX package that only lacks int8 programs this launch runs is refused, as the engine refuses it, also
             // when it has some of them under `auto`. Falling through would move every routed layer to the Sparks.
             let exact = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
-            let needed = needed || ((options.fitq_prefill.routed() != exact || options.fitq_decode.int8()) && scratch.is_err() && exlr8.is_none()
+            let needed = needed || ((options.fitq_prefill.routed() != exact || options.fitq_decode.int8()) && scratch.is_err()
                 && glmf::expert_workspace(&catalog, options.workspace_manifest.as_deref(), max_rows, tp).is_ok());
             let available = match scratch { Ok(bytes) => Some(bytes), Err(error) if needed => return Err(error), Err(error) => {
                 notes.push(format!("RTX expert onboarding unavailable: {error}")); None } };
-            let experts = if let Some((_, metadata)) = exlr8 {
-                cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(metadata, &(shape.first_layer..cfg.layers).collect::<Vec<_>>())?
-            } else { glmf::expert_costs(&catalog, ranks == 2 && available.is_some())? };
+            let experts = glmf::expert_costs(&catalog, ranks == 2 && available.is_some())?;
             (Some(catalog), onboard, available, experts)
         };
         let mark_budget_bytes = crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?;
@@ -300,7 +254,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             glmf_step_workspace(m, checkpoint, placement, lanes, rows, context, decode_rows, shared,
                 index == cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact,
                 ranks == 2, representation, options.glmf_prefill_expanded && !native_kda,
-                available.is_some() && (ranks == 2 || (exlr8.is_none() && catalog.is_some_and(|c| c.fp8().is_some()))),
+                available.is_some() && (ranks == 2 || catalog.is_some_and(|c| c.fp8().is_some())),
                 options.glmf_kda_fp32_partials && !native_kda, state, Some(native_mask)));
         let mut workspace = step_workspace(&expert_placement, lanes, shared);
         let mut local_workspace = step_workspace(&ExpertPlacement::Local, lanes, local_shared);
@@ -368,7 +322,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             (bytes.memory.resident, bytes.resident_weights, scratch, requests, bridge)
             }
         };
-        let core_charge = if native && exlr8.is_none() {
+        let core_charge = if native {
             let owners = (attention.mode == placement::AttentionPlacement::Layers).then(|| {
                 let mut next = attention.first_owner as u8;
                 cfg.attention.iter().map(|kind| {
@@ -391,32 +345,13 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             local_workspace.extend(demands);
             notes.push("selected native core; exact staged projection owners and scratch".into());
         }
-        let native_charge = exlr8.map(|(facts, _)| crate::families::glm5_flash::exlr8_native::FlashCharges::from_manifest(
-            facts, &cfg, &whole_mla(attention.first_owner as usize), rows as usize, lanes as usize,
-            decode_rows as usize, index, manifest.context("native Flash requires PROGRAMS.json")?)).transpose()?;
-        if let Some(charge) = &native_charge {
-            for profile in [&mut workspace, &mut local_workspace] {
-                for (rank, bytes) in charge.bytes()?.into_iter().enumerate() {
-                    profile.push(glmf::GlmfBufferDemand::new(glmf::GlmfComponent::Always, rank as u8,
-                        Category::Workspace, "native EXLR8 core/shared expert", bytes, Basis::Exact));
-                }
-            }
-            notes.push("native EXLR8 body/head; shared format-owned residency and scratch".into());
-        }
         let local_tp2_exl3 = ranks == 2 && spark_ranks == 0 && catalog.is_some_and(|c| c.exl3().is_some());
         let mut baselines = Vec::new();
         let mut pending_code = Vec::new();
         for rank in 0..ranks {
             let total = options.rtx_bytes[rank];
-            let package = if exlr8.is_some() { "glmf:exlr8" } else if local_tp2_exl3 { "exl3-tp2-local" } else if fitq.is_some() { "*" } else if catalog.is_some_and(|c| c.exl3().is_some()) { "exl3" } else { "fp8" };
-            let runtime = if let (Some(charge), Some(manifest)) = (&native_charge, manifest) {
-                let mut set = placement::ProgramSet::from_manifest(manifest, &["glmf", "glmf2", "exlr8_glmf"]);
-                set.names.extend(charge.programs.iter().cloned()); set.names.sort(); set.names.dedup();
-                let arch = placement::ArchContext::coordinator(total, None);
-                let allowance = placement::inventory::loaded_code_allowance("glmf", package,
-                    ranks == 2, rank as u8, &arch, Some(&set));
-                Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis)
-            } else if let (Some(charge), Some(manifest)) = (&core_charge, manifest) {
+            let package = if local_tp2_exl3 { "exl3-tp2-local" } else if fitq.is_some() { "*" } else if catalog.is_some_and(|c| c.exl3().is_some()) { "exl3" } else { "fp8" };
+            let runtime = if let (Some(charge), Some(manifest)) = (&core_charge, manifest) {
                 let mut set = placement::ProgramSet::from_manifest(manifest, &["glmf", "glmf2"]);
                 set.names.extend(charge.programs.iter().cloned()); set.names.sort(); set.names.dedup();
                 let arch = placement::ArchContext::coordinator(total, None);
@@ -431,12 +366,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
         let mut inputs = glmf::GlmfInputs { decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
-        resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && exlr8.is_none() && core.projections.is_empty(), gpus: baselines, pending_code,
+        resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
             decode_rows, partial_bytes: if options.glmf_kda_fp32_partials && !native_kda { 4 } else { 2 }, max_context: context, sequences, speculation, state_slots: options.resolved_state_slots("glm5_flash"),
             mark_slots: marks, pool_marks: options.glmf_pool_marks && options.prefix_entries("glm5_flash") > 0,
             index, kda_state_bytes: state.bytes(), shared_replay, representation,
-            blas_head: if exlr8.is_some() || core.get_weight("lm_head").is_some()
+            blas_head: if core.get_weight("lm_head").is_some()
                 || representation.head != resident::GlmfHeadFormat::Bf16 {
                 placement::planner::serving::BlasHead::Native
             } else { options.bf16_target_head },
@@ -458,7 +393,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 mark_budget_bytes, options.mimo_prefix_mark_bytes, quota > 0);
         }
         let mut process = glmf::admission::ProcessOwners::new(host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR));
-        if fitq.is_none() && ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && exlr8.is_none() && core.projections.is_empty() {
+        if fitq.is_none() && ranks == 2 && attention.mode == placement::AttentionPlacement::Layers && core.projections.is_empty() {
             let mut alternate = resident::resident_weights_placed(checkpoint, &cfg, cfg.layers, ranks,
                 representation, attention.mode, (attention.first_owner ^ 1) as usize).map_err(anyhow::Error::msg)?;
             if host_embedding { for rank in &mut alternate { rank.embedding = 0; } }
@@ -470,18 +405,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             inputs.blas_head = if fitq2::bf16_head(view) { options.bf16_target_head }
                 else { placement::planner::serving::BlasHead::Native };
         } else {
-            process.target(checkpoint, &inputs, exlr8)?;
-        }
-        if let Some((_, metadata)) = exlr8 {
-            if spark_ranks > 0 {
-                let executions = cuteafd_loader_plan::plan::layout::planned_spark_executions("glm5_flash", SparkBackend::Exlr8,
-                    Some(options.decode_rows), options)?;
-                let geometry = catalog.context("EXLR8 catalog")?.routed_experts().geometry()?;
-                process.spark_candidates = cuteafd_loader_plan::plan::exlr8_native_plan::spark_candidate_bytes(metadata,
-                    manifest.context("EXLR8 Spark owners require PROGRAMS.json")?, geometry, &executions,
-                    spark_ranks, &(0..cfg.layers).filter(|&layer| !cfg.dense[layer]).collect::<Vec<_>>(),
-                    options.exlr8_prefill_activations)?;
-            }
+            process.target(checkpoint, &inputs)?;
         }
         let embedding = if host_embedding { resident::embedding_bytes(checkpoint, &cfg)? } else { 0 };
         use cuteafd_loader_plan::{plan::encoder, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderHardware, plan::encoder::EncoderKind, plan::encoder::EncoderPlacement, plan::encoder::EncoderRequest, plan::encoder::EncoderSparkBudget};
@@ -520,9 +444,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 && error.raw_os_error().is_none() && checkpoint.snapshot.exists() => false,
             Err(error) => return Err(error.into()),
         };
-        if let Some((_, metadata)) = exlr8.filter(|_| process.push_required) {
-            process.retained_expert_metadata = glmf::admission::retained_expert_metadata(&cfg, ranks, metadata)?;
-        }
         // The serving drafter loads FP8-packed (its default) as its own push group.
         process.draft_tp2 = draft_tp2;
         if let Some((_, _, path)) = draft_config.as_ref() {
@@ -537,22 +458,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             glmf::admission::DraftPush::for_snapshot(path,
                 options.glmf_draft_representation))
             .transpose()?.flatten().map(|push| push.for_tp(if options.tp2_dflash { 2 } else { 1 })).transpose()?;
-        if fitq.is_none() && exlr8.is_none() && !process.push_required {
+        if fitq.is_none() && !process.push_required {
             process.mount_load = Some(glmf::admission::mount_load(checkpoint, ranks)?);
-        }
-        if let Some((facts, metadata)) = exlr8 {
-            use cuteafd_loader_placement::{plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseRole, plan::exlr8::residency::ExpertSet};
-            let owners = whole_mla(attention.first_owner as usize);
-            let records = facts.records.iter().filter(|r| matches!(facts.selection.role(&r.tensor, cfg.layers),
-                Ok(DenseRole::Vocabulary(_)))).cloned().collect::<Vec<_>>();
-            let vocabulary = DensePlan::for_rank(&records, ranks, 0)?;
-            let records = facts.selection.backbone(&facts.records, cfg.layers)?;
-            let body = (0..ranks).map(|rank| DensePlan::for_rank_owned(&records, ranks, rank, &owners))
-                .collect::<Result<Vec<_>, _>>()?;
-            let shared = (0..ranks).map(|rank| (0..cfg.layers).filter(|&layer| !cfg.dense[layer])
-                .map(|layer| metadata.plan(layer, ranks, rank, ExpertSet::Shared))
-                .collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
-            process.native_load = Some(glmf::admission::NativeLoad::from_plans(&body, &vocabulary, &shared)?);
         }
         let selected = if let Some((view, _)) = fitq {
             anyhow::ensure!(!process.push_required, "GLM Flash FITQ requires a mounted checkpoint");
@@ -656,7 +563,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             notes.push(reason);
         }
     }
-    if let Some(working) = selected.filter(|working| working.spark_ranks > 0 && exlr8.is_none()) {
+    if let Some(working) = selected.filter(|working| working.spark_ranks > 0) {
         let total = report.components.iter().filter(|c| c.component == Component::RoutedExpert).map(|c| c.bytes).sum::<u64>();
         let routed = model.spec().moe_layers().max(1);
         let remaining = total.saturating_sub(total / routed as u64 * working.rtx_layers.len() as u64);

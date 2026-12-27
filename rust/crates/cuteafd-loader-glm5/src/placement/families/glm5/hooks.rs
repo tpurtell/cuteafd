@@ -1,6 +1,6 @@
 //! Hook-local native owners, composed beside target rows and caches. These are
 //! allocation facts only; experts, exchanges and serving owners join separately.
-use crate::{families::glm5::core::CoreRankLayout, families::glm5::native::ScratchLayout};
+use crate::families::glm5::core::CoreRankLayout;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::Refusal, placement::planner::View};
 use cuteafd_core::memory_layout::Category;
@@ -9,10 +9,7 @@ use cuteafd_core::memory_layout::Category;
 pub struct HookBuffers {
     pub device: u8,
     pub maximum_pages: u64,
-    pub native: Option<[ScratchLayout; 2]>,
     pub core: Option<CoreRankLayout>,
-    /// Manifest-derived shared execution owners and bindings, once per hook.
-    pub shared_workspace: Option<cuteafd_loader_placement::plan::exlr8::ExecutionWorkspace>,
 }
 
 struct Builder {
@@ -117,40 +114,6 @@ impl HookBuffers {
                 },
                 last: Phase::Growth,
             };
-            if let Some(layouts) = &self.native {
-                let layout = &layouts[index];
-                layout
-                    .bytes()
-                    .map_err(|e| Refusal::InvalidFact(format!("GLM native hook: {e}")))?;
-                let linear = &layout.linear;
-                for (field, bytes) in [
-                    ("rotated", Some(linear.rotated)),
-                    ("table", Some(linear.table)),
-                    ("block_scales", Some(linear.block_scales)),
-                    ("partial", Some(linear.partial)),
-                    ("records", linear.records),
-                    ("acc", Some(linear.acc)),
-                ] {
-                    if let Some(bytes) = bytes {
-                        b.add(
-                            &format!("{kind}.native.linear.{field}"),
-                            bytes as u64,
-                            workspace,
-                            Category::Workspace,
-                            None,
-                        )?;
-                    }
-                }
-                for (&field, &bytes) in &layout.stages {
-                    b.add(
-                        &format!("{kind}.native.stage.{field}"),
-                        bytes as u64,
-                        workspace,
-                        Category::Workspace,
-                        None,
-                    )?;
-                }
-            }
             if let Some(core) = &self.core {
                 let projection = if index == 0 {
                     &core.decode
@@ -179,20 +142,6 @@ impl HookBuffers {
                             None,
                         )?;
                     }
-                }
-            }
-            if let Some(layout) = &self.shared_workspace {
-                if layout.compact || layout.unit_tables || layout.top_k != 1
-                    || layout.rows != cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS {
-                    return Err(Refusal::InvalidFact("GLM shared hook execution geometry".into()));
-                }
-                let allocations = layout.allocations(&format!("{}.{kind}.native.shared", b.prefix),
-                    Location::coordinator(self.device), workspace)
-                    .map_err(|e| Refusal::InvalidFact(format!("GLM shared hook: {e}")))?;
-                for allocation in allocations {
-                    let bytes = allocation.bytes;
-                    b.out.push(Component::allocation(allocation, ByteCurve::fixed(bytes, self.maximum_pages),
-                        false, self.maximum_pages));
                 }
             }
         }

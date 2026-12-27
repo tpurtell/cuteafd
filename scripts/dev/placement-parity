@@ -5,17 +5,16 @@ On raptor run this exact command from the clean candidate checkout
   peerswarm job run --name placement-parity --locks build --max-run 900 -- \
     scripts/dev/placement-parity --head "$(git rev-parse HEAD)" --inputs /absolute/paths.json
 The paths JSON maps TMPDIR and CARGO_TARGET_DIR to private build cache paths,
-CUTEAFD_GROUP_TEST_{ALL,V4} to the baseline, CUTEAFD_GROUP_TEST_B<N>_{ALL,V4}
-to the candidate, and CUTEAFD_PMUL_AOT_ROOT and CUTEAFD_PMUL_SPARK_PROGRAMS
-to the retained packets. Use absolute paths. After the job succeeds, run
+CUTEAFD_GROUP_TEST_{ALL,V4} to the baseline, and CUTEAFD_GROUP_TEST_B<N>_{ALL,V4}
+to the candidate. Use absolute paths. After the job succeeds, run
 scripts/dev/placement-parity --check on raptor before cutover. Only this
 coordinator and its CPU gate verify the local job and retained files.
 For a synced worker, --worker-hint emits advisory metadata only.
 
 After each publication, roll scripts/build/placement-parity-archives.json to
 the latest two reviewed batches on the same fork pin. Update the four original
-INPUTS.json SHA-256s, source-map selection keys, replay counts, fork, toolchain
-and PMUL identities together. Pin each batch's label counts and SHA-256 of
+INPUTS.json SHA-256s, source-map selection keys, replay counts, fork and
+toolchain identities together. Pin each batch's label counts and SHA-256 of
 canonical(catalog.dense_recipe(...)) from its reviewed native exporter.
 Refresh GC_FILES in placement_groups/preflight.py and the staging inputs
 below with the manifest. A new pin needs two retained measurements before
@@ -87,9 +86,9 @@ ARCHIVE_DENSE_SHA256 = "2453a161d1a4b49a621c2c1fb9a76c0fcc2a55342b41da016c49f42d
 ARCHIVE_PINNED = "python/tools/lib/_pinned_sparkinfer.py"
 ARCHIVE_PINNED_SHA256 = "aec907f56473c1a8d1b6e8442b4de1fa30bf797501109ffc8465835182b50c7c"
 SUCCESSOR = {
-    parity.MANIFEST: "7ec6d3d436622c88c86f2f7a2ebfdc76e0a46ae24db927f3bdfe9e85493647a3",
+    parity.MANIFEST: "38e00b6f3197bd59c43cc375a422abbe4a2df39bc833eba657a79e8d5f50ea6c",
     sources.LOCK: "bf0655eba6367fb2954976e833abfb49f51f76a588a86f95ed2ebf09544ac503",
-    parity.JOBS: "c180db8895c6709587b696ffba6399fd89fb4026a5ba6f073a9ada18faa21e9f",
+    parity.JOBS: "eadcd9e3e1c22c56c469a6e038e47f3436d4cab699264f785dba56f759641181",
     ARCHIVE_DENSE: "6a479f85869a569e2f756cb822aac06ac3de8cc5cc5abfab52e0ed100edb51f5",
     ARCHIVE_PINNED: "aec907f56473c1a8d1b6e8442b4de1fa30bf797501109ffc8465835182b50c7c",
 }
@@ -151,7 +150,7 @@ def main():
     if head != args.head or not args.inputs or not args.inputs.is_absolute():
         parser.error("require the checked-out HEAD and absolute inputs JSON")
     paths = parse(args.inputs.read_bytes())
-    required = {"TMPDIR", "CARGO_TARGET_DIR", "CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS",
+    required = {"TMPDIR", "CARGO_TARGET_DIR",
                 "CUTEAFD_GROUP_TEST_ALL", "CUTEAFD_GROUP_TEST_V4",
                 *(f"CUTEAFD_GROUP_TEST_B{parity.archive_batches()[1]}_{kind}" for kind in ("ALL", "V4"))}
     if set(paths) != required or not all(Path(path).is_absolute() for path in paths.values()):

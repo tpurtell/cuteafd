@@ -1108,7 +1108,7 @@ def test_bench_ab_and_fidelity_set_honor_managed_base_url(tmp_path, monkeypatch)
 def test_wip_sh_distribute_accepts_concrete_sparks_and_rejects_partial(tmp_path):
     wip_src = (ROOT / "wip.sh").read_text()
     helpers = wip_src[wip_src.index("# The seed Spark's lock:"):wip_src.index("\n\ndocker info")]
-    distribute = wip_src[wip_src.index("wip_distribute_locks() {"):wip_src.index("# Read the sealed worker's PROGRAMS.json")]
+    distribute = wip_src[wip_src.index("wip_distribute_locks() {"):wip_src.index("wip_build_selected_roles() {")]
     prelude = (
         'set -euo pipefail\n'
         'repo_root=/nonexistent\n'

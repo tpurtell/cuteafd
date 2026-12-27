@@ -146,9 +146,10 @@ def test_registry_names_have_runtime_publication_and_family_seam_coverage():
         # Compact loops publish one (name, value) record per element.
         for loop in re.finditer(r'for \(name, value(?:, default)?\) in \[([\s\S]*?)\]\s*\{', source):
             published.update(re.findall(r'\(\s*"([^"]+)"\s*,', loop[1]))
-    # Native flag records are collected by native::resolved_settings before publication.
-    native = (family_dir(ROOT, 'glm5_flash') / 'native.rs').read_text()
-    published.update(re.findall(r'\("([^"]+)"\s*,', native))
+    # GLM 5.3 Flash flag records are collected by resolved_settings before publication.
+    glmf_mod = (family_dir(ROOT, 'glm5_flash') / 'mod.rs').read_text()
+    resolved_fn = glmf_mod.split('pub fn resolved_settings(', 1)[1].split('\n}', 1)[0]
+    published.update(re.findall(r'\(\s*"([^"]+)"\s*,', resolved_fn))
     missing = set.union(*rules.values()) - published
     assert not missing, f'derived settings without runtime publication: {sorted(missing)}'
     for directory in all_family_dirs(ROOT):

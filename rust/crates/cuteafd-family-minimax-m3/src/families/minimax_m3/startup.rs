@@ -243,7 +243,7 @@ pub fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Prog
                 inputs.drafter.as_ref().map(|draft| u32::try_from(draft.native.verify_rows))
                     .transpose()?.unwrap_or(cuteafd_loader_minimax_m3::placement::families::minimax_m3::spark_verify_rows(options.sequences,0)?))?)?;
         Some(SparkAdmission::plan_view(view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
-            &working, options.peers.len(), model, None)?)
+            &working, options.peers.len(), model)?)
     };
     let placement = inputs.vision.as_ref().and_then(|vision|vision.admitted(&admitted.solved));
     let cache_bytes = inputs.vision.as_ref().map_or(0,|vision|vision.media_cache);

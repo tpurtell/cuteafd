@@ -3566,35 +3566,6 @@ snapshot_of() {
   readlink -f "$dir/snapshots/$rev"
 }
 spark_worker_args+=" ${serve_core_view_args[*]}"
-exlr8_manifest="$(get EXLR8_MANIFEST)"
-exlr8_prefill_activations="$(get EXLR8_PREFILL_ACTIVATIONS)"
-if [[ -n "$exlr8_prefill_activations" ]]; then
-  [[ "$exlr8_prefill_activations" == a16 || "$exlr8_prefill_activations" == a8 ]] || release_die "EXLR8_PREFILL_ACTIVATIONS must be a16 or a8"
-  [[ -n "$exlr8_manifest" ]] || release_die "EXLR8_PREFILL_ACTIVATIONS requires EXLR8_MANIFEST"
-fi
-exlr8_plan_args=()
-if [[ -n "$exlr8_manifest" ]]; then
-  [[ "$exlr8_manifest" != *[!a-zA-Z0-9_-]* ]] || release_die "EXLR8_MANIFEST must be a published name, not a path"
-  exlr8_gpu_count="$(get RTX_GPUS 1)"
-  [[ ( "$exlr8_gpu_count" == 1 || "$exlr8_gpu_count" == 2 ) &&
-     "$ranks" -ge 0 && "$ranks" -le 8 ]] || release_die "EXLR8 requires 1..2 RTX GPUs and 0..8 Spark ranks"
-  if [[ "$family" == kimi_k3 ]]; then
-    [[ -z "$exlr8_prefill_activations" ]] || release_die "EXLR8_PREFILL_ACTIVATIONS is not supported for Kimi EXLR8"
-  else
-    [[ "$(get SPECULATOR dflash2)" == off || "$(get SPECULATOR dflash2)" == dflash2 ]] || release_die "EXLR8 supports SPECULATOR=off or dflash2"
-    if [[ "$family" != glm5_flash ]]; then
-      [[ "$attention_placement" == auto || "$attention_placement" == heads ||
-         ( "$exlr8_gpu_count" == 2 && ( "$attention_placement" == context || "$attention_placement" == layers ) ) ]] ||
-        release_die "GLM EXLR8 requires heads or two-GPU context/layers attention"
-    fi
-  fi
-  exlr8_plan_args=(--exlr8-manifest "$exlr8_manifest")
-  spark_worker_args+=" --exlr8-manifest $exlr8_manifest"
-  if [[ -n "$exlr8_prefill_activations" ]]; then
-    exlr8_plan_args+=(--exlr8-prefill-activations "$exlr8_prefill_activations")
-    spark_worker_args+=" --exlr8-prefill-activations $exlr8_prefill_activations"
-  fi
-fi
 # SPECULATOR picks the drafter. Unset, each family takes the speculator its
 # release card ran (examples/configs/*.config; scripts/tests/test_example_configs.py
 # keeps the two in step): GLM 5.3 DFlash2; GLM 5.3 Flash its measured best;
@@ -3866,7 +3837,7 @@ if [[ "$family" == kimi_k3 ]]; then
   release_kv_cache kv_cache MLA_KV_CACHE
   release_kv_cache kimi_draft_kv DRAFT_KV_CACHE
   kimi_defaults="$(release_plan_settings_only --rtx "$plan_rtx" --core-view "$core_view" --attention-placement "$attention_placement" \
-    "${exlr8_plan_args[@]}" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}")" \
+    --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}")" \
     || release_die "Kimi launch settings refused by the plan above; nothing was stopped"
   speculator="$(jq -er '.speculator' <<<"$kimi_defaults")"
   if [[ "$speculator" == dspark ]]; then default_drafter="$(jq -er '.default_drafter' <<<"$kimi_defaults")"; fi
@@ -3905,7 +3876,7 @@ case "$family" in
   ergo) [[ -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding") ;;
   *) embedding_args=(--embedding-placement "$embedding") ;;
 esac
-family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${exlr8_plan_args[@]}" "${serve_core_view_args[@]}")
+family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}")
 case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
@@ -4760,7 +4731,7 @@ if [[ $family == glm5_flash ]]; then
   # Native heads stay unchanged. on selects E4M3; off keeps BF16; packed keeps exact 12-bit BF16
   # (mirroring V41_FP8_HEAD=packed): target logits exact, drafts through its coarse plane, about
   # three quarters of the BF16 bytes. The daemon checks packed split support after normalizing
-  # native K6/EXLR8 heads, which ignore this conversion setting.
+  # native K6 heads, which ignore this conversion setting.
   fp8_head="$(get GLM5_FLASH_FP8_HEAD auto)"
   case "$fp8_head" in
     ""|auto) fp8_head=auto ;;
@@ -5303,7 +5274,7 @@ audio_encoder_hash=""
   deployment_plan() {
     docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   plan_json="$(deployment_plan)"
@@ -5509,12 +5480,7 @@ if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe |
   selected="$(python3 -c '
 import json,sys
 deployment=json.load(sys.stdin); p=deployment["report"]; e=p.get("encoder")
-roles = deployment.get("artifact_requirements", {}).get("pmul_roles")
-pending = (p.get("startup_admission") in ("pmul_role_modules", "pmul_role_modules_and_coordinator_push_host")
-           and p.get("family") == "kimi_k3" and isinstance(roles, dict)
-           and all(isinstance(roles.get(k), str) and len(roles[k]) == 64 and all(c in "0123456789abcdef" for c in roles[k])
-                   for k in ("coordinator_seal", "spark_seal", "spark_manifest_sha256")))
-assert p["placement_supported"] and (p["fits"] or pending), "encoder deployment cannot fit: "+str(p.get("hints"))
+assert p["placement_supported"] and p["fits"], "encoder deployment cannot fit: "+str(p.get("hints"))
 k=e["kind"] if e else {"kind":"off"}; kind=k["kind"]; h=p["encoder_plan_hash"]
 if sys.argv[1]=="qwen4_moe":
     cap=p.get("max_image_tokens")
@@ -5592,8 +5558,7 @@ peers=()
 [[ -z "$deployment_peer_csv" ]] || IFS=, read -r -a peers <<<"$deployment_peer_csv"
 # Recipe registration is not proof that this seal/image contains its TP variants.
 package_requirements="$(jq -c '.artifact_requirements.spark_packages // {}' <<<"$deployment_json")"
-pmul_manifest_sha256="$(jq -r '.artifact_requirements.pmul_roles.spark_manifest_sha256 // empty' <<<"$deployment_json")"
-if [[ "$package_requirements" != '{}' || -n "$pmul_manifest_sha256" ]]; then
+if [[ "$package_requirements" != '{}' ]]; then
   for rank in "${spark_expert_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
     identity="$checkpoint_family $host image $spark_image"
@@ -5606,9 +5571,6 @@ if [[ "$package_requirements" != '{}' || -n "$pmul_manifest_sha256" ]]; then
         "$package_requirements" "$identity slot $wip_slot" "$wip_remote_root_default" "$wip_slot"
     else
       printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$package_requirements" "$identity"
-    fi
-    if [[ -n "$pmul_manifest_sha256" ]]; then
-      printf -v package_command '%s --pmul-manifest-sha256 %q' "$package_command" "$pmul_manifest_sha256"
     fi
     timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$package_command" < "$repo_root/scripts/launch/preflight-spark-packages.py" ||
       release_die "$host is missing deployment Spark packages (before startup)"

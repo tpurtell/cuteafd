@@ -1009,8 +1009,6 @@ mod engram_dispatch_tests {
             fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
-            exlr8_manifest: None,
-            exlr8_prefill_activations: Default::default(),
             rank: 0,
             world,
             model_admission: None,

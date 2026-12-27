@@ -127,7 +127,6 @@ pub struct LayerLayout {
     pub attention: WeightAttention,
     pub core: BTreeMap<&'static str, CoreWeightLayout>,
     pub native: BTreeMap<&'static str, cuteafd_loader_placement::formats::native_attention::NativeLayout>,
-    pub shared_k2: Option<cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout>,
 }
 impl LayerLayout {
     pub fn arena_tensors(&self, prefix: &str) -> Result<Vec<(String, usize)>> {
@@ -135,9 +134,6 @@ impl LayerLayout {
         for (name, layout) in &self.core { tensors.extend(layout.arena_tensors(&format!("{prefix}.{name}"))?); }
         for (name, layout) in &self.native {
             tensors.extend(native_tensors(&format!("{prefix}.{name}"), layout)?);
-        }
-        if let Some(shared) = &self.shared_k2 {
-            tensors.extend(shared.arena_tensors(&format!("{prefix}.shared_k2")));
         }
         Ok(tensors)
     }
@@ -162,7 +158,7 @@ impl LayerLayout {
         ensure!(intermediate > 0 && intermediate % ranks == 0, "Kimi FFN intermediate does not divide TP2");
         let local = intermediate / ranks;
         let sum = |a: usize, b: usize| a.checked_add(b).context("Kimi weight extent overflow");
-        let mut pair = shares.into_iter().map(|attention| Self { operands: BTreeMap::new(), attention, core: BTreeMap::new(), native: BTreeMap::new(), shared_k2: None }).collect::<Vec<_>>();
+        let mut pair = shares.into_iter().map(|attention| Self { operands: BTreeMap::new(), attention, core: BTreeMap::new(), native: BTreeMap::new() }).collect::<Vec<_>>();
         for (index, rank) in pair.iter_mut().enumerate() {
             for name in ["attention.score", "ffn.score"] { rank.insert(name, &[cfg.hidden, 4])?; }
             for name in ["attention.norm", "ffn.norm"] { rank.insert(name, &[cfg.hidden, 2])?; }
@@ -234,12 +230,7 @@ impl LayerLayout {
             "q_b_proj", "kv_a_proj_with_mqa"].iter().any(|leaf| native(&format!("{attn}.{leaf}")));
         let attention_ranks = pair.iter().filter(|layout| layout.attention.present()).count();
         for (rank, layout) in pair.iter_mut().enumerate() {
-            if !cfg.dense[layer] && inventory.shared_pmul_k2 {
-                ensure!(!ffn_split, "Kimi layer {layer} cannot mix native EXLR8 v4 shared K2 with staged shared FFN");
-                layout.operands.remove("ffn.gate_up");
-                layout.operands.remove("ffn.down");
-                layout.shared_k2 = Some(cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout::for_rank(rank, ranks)?);
-            } else if ffn_split {
+            if ffn_split {
                 layout.operands.remove("ffn.gate_up");
                 layout.operands.remove("ffn.down");
                 let width = if cfg.dense[layer] { cfg.dense_intermediate } else { cfg.moe_intermediate * cfg.shared_experts };
@@ -318,7 +309,6 @@ impl LayerLayout {
 
     pub fn bytes(&self) -> Result<usize> {
         let base = self.operands.values().copied().chain(self.core.values().map(|layout| layout.bytes))
-            .chain(self.shared_k2.iter().map(|layout| layout.bytes()))
             .try_fold(0usize, |n, size| n.checked_add(size).context("Kimi layer admission extent overflow"))?;
         self.native.values().try_fold(base, |sum, layout| sum.checked_add(usize::try_from(layout.bytes()?)?)
             .context("Kimi native attention extent overflow"))
@@ -335,11 +325,6 @@ impl LayerLayout {
                 .flat_map(|(_, layout)| layout.allocation_extents())).collect::<Vec<_>>();
         for (name, layout) in &self.native {
             if selected(name) { requests.extend(layout.allocation_extents()?); }
-        }
-        if attention != Some(true) {
-            if let Some(shared) = &self.shared_k2 {
-                requests.extend(shared.allocation_extents());
-            }
         }
         Ok(requests)
     }

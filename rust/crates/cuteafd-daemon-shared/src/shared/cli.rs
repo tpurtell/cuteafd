@@ -242,15 +242,6 @@ pub struct FabricArgs {
     pub p2p_bytes: Vec<usize>,
 }
 
-/// `a16|a8` for `--exlr8-prefill-activations` on `plan` and the engine: the loader owns the one
-/// enum (the planner charges what admission charges), so clap lists its values via a parser.
-pub fn exlr8_prefill_activations_parser()
-    -> impl clap::builder::TypedValueParser<Value = cuteafd_loader_placement::plan::exlr8::PrefillActivations> {
-    use clap::builder::TypedValueParser;
-    clap::builder::PossibleValuesParser::new(["a16", "a8"])
-        .map(|name| name.parse().expect("clap admits only the listed values"))
-}
-
 /// Model-lifetime core selection shared by planner, serve and golden commands.
 #[derive(Debug, Clone, Default, Args)]
 pub struct CoreViewArgs {
@@ -268,11 +259,6 @@ impl CoreViewArgs {
     pub fn validate_view(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> anyhow::Result<()> { Ok(()) }
     pub fn select(&self, snapshot: &std::path::Path) -> anyhow::Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
         cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot, self.mode())
-    }
-    pub fn select_with_manifest(&self, snapshot: &std::path::Path, exlr8_manifest: Option<&str>)
-        -> anyhow::Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
-        cuteafd_loader_placement::plan::checkpoint::CheckpointView::select_with_manifest(
-            snapshot, self.mode(), exlr8_manifest)
     }
 }
 
@@ -390,12 +376,6 @@ pub struct NativeExpertDaemonArgs {
     /// Default speaker or OpenAI voice alias for Spark-hosted Qwen3-TTS (default `vivian`).
     #[arg(long, requires = "sidecar_tts_snapshot")]
     pub sidecar_tts_default_voice: Option<String>,
-    /// Published native EXLR8 manifest; binds the worker bootstrap identity.
-    #[arg(long, env = "EXLR8_MANIFEST")]
-    pub exlr8_manifest: Option<String>,
-    /// Native EXLR8 routed expert prefill activations; decode (`rows <= 64`) always keeps A16.
-    #[arg(long, value_parser = exlr8_prefill_activations_parser(), default_value_t = crate::shared::experts::exlr8::Exlr8PrefillActivations::A16)]
-    pub exlr8_prefill_activations: crate::shared::experts::exlr8::Exlr8PrefillActivations,
     /// Spark-role native library built with V4.1 expert AOT kernels.
     #[arg(long)]
     pub native_lib: PathBuf,

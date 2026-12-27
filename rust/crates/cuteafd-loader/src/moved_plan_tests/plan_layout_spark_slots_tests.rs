@@ -10,34 +10,6 @@ mod tests {
     use cuteafd_loader_plan::plan::layout::{LayoutOptions, GIB};
 
 
-    #[test]
-    fn pmul_rank_owners_replace_legacy_residual_and_charge_each_plane_once() -> anyhow::Result<()> {
-        let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![1, 7], spark_ranks: 5, prefill_lanes: 1 };
-        let limit = pmul_unit_limit(&working, 4)?;
-        assert_eq!(limit, 5);
-        let idle = SparkWorkingSet { spark_layers: vec![], ..working.clone() };
-        assert!(pmul_unit_limit(&idle, 0).is_err());
-        let options = LayoutOptions { decode_lanes: 2, ..Default::default() };
-        let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Pmul1xF16K1p5;
-        assert!(cuteafd_loader_plan::plan::layout::planned_spark_executions("kimi_k3", backend, None, &options).is_err());
-        assert!(pmul_unit_limit(&working, 5).is_err());
-        let exec = pmul_executions(3, 384, 128)?;
-        let expected = exec.workspace_bytes(|extent| cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes(extent, limit))?.unwrap();
-        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 4, capacity_bytes: 128 << 30,
-            worker_budget_bytes: 120 << 30, kv_tokens: 0, items: vec![
-                Item::new(Category::Workspace, "expert waves", "", 1 << 20, Basis::Calibrated),
-                Item::new(Category::Staging, "Kimi synchronous upload staging", "", 4096, Basis::Calibrated),
-            ] };
-        for _ in 0..2 {
-            charge_pmul_owners(&mut device, &exec, limit)?;
-            let named = |group: &str| device.items.iter().filter(|item| item.group == group).map(|item| item.bytes).collect::<Vec<_>>();
-            assert_eq!(named("execution owners"), vec![expected.device_bytes]);
-            assert_eq!(named("execution staging"), vec![expected.pinned_bytes]);
-            assert!(named("expert waves").is_empty() && named("Kimi synchronous upload staging").is_empty());
-        }
-        Ok(())
-    }
-
     fn extent(capacity: u32, compiled: u32) -> cuteafd_core::OwnerExtent {
         cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill, capacity, compiled,
             staging_rows: capacity, buffered_units: 1 }

@@ -539,7 +539,7 @@ def test_seed_reassembles_pinned_groups_after_interrupted_handoff(tmp_path, pair
             raise ValueError("lost active pin")
 
     def seed(resume):
-        return seed_journaled(*args, directory=directory, packets=None, revalidate=validate, resume=resume)
+        return seed_journaled(*args, directory=directory, revalidate=validate, resume=resume)
 
     with pytest.raises(ValueError, match="lost active pin"):
         seed(False)
@@ -576,7 +576,7 @@ def test_seed_rejects_reassembly_drift_before_exposing_set(tmp_path, pair, seed_
     monkeypatch.setattr(store.assembly, "assemble", changed)
     with pytest.raises(ValueError, match="differs from the pinned receipt"):
         seed_journaled(tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs,
-                       directory=directory, packets=None, revalidate=lambda: None)
+                       directory=directory, revalidate=lambda: None)
     assert not (tmp_path / "placement-sets/sets" / verified.directory.name).exists()
 
 
@@ -612,7 +612,7 @@ def test_seed_rechecks_after_staging_before_rename(tmp_path, pair, seed_inputs, 
 
     def seed(resume):
         return seed_journaled(tmp_path, source, selection, groups, verified.receipt_xxh128, *seed_inputs,
-                              directory=directory, packets=None, revalidate=lambda: None, resume=resume)
+                              directory=directory, revalidate=lambda: None, resume=resume)
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "_read", interrupt)

@@ -9,19 +9,17 @@ use std::path::{Path, PathBuf};
 pub mod companion;
 pub mod header_policy;
 pub mod identity;
-mod routed;
 mod unique;
 pub use unique::unique_map;
-pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
 pub use companion::{Companion, CompanionSource, EngramSource};
 pub use mc::{CoreView, EngramFp8Origin};
-pub use view::{CheckpointView, SelectedConfig};
+pub use view::CheckpointView;
 
 /// Storage discovery is shared by inventories, catalogs and bootstrap identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointFormat { HfIndexed, HfSingle, Exlr8, Exlr8V4 }
+pub enum CheckpointFormat { HfIndexed, HfSingle }
 
 /// The default Hugging Face safetensors index.
 pub const HF_INDEX: &str = "model.safetensors.index.json";
@@ -88,15 +86,6 @@ pub fn index_path(snapshot: &Path) -> Result<PathBuf> {
 impl CheckpointFormat {
     pub fn detect_view(view: &CheckpointView) -> Result<Self> {
         if view.fitq2().is_some() { return Ok(Self::HfIndexed); }
-        if view.is_native_exlr8_v4() {
-            return Ok(Self::Exlr8V4);
-        }
-        if view.hybrid_codec().is_some() {
-            return Ok(Self::HfIndexed);
-        }
-        if view.is_legacy_exlr8()? {
-            return Ok(Self::Exlr8);
-        }
         if view.weight_map().is_some() { return Ok(Self::HfIndexed); }
         ensure!(
             view.snapshot().join("model.safetensors").is_file()
@@ -107,16 +96,12 @@ impl CheckpointFormat {
     }
 
     pub fn detect(snapshot: &Path) -> Result<Self> {
-        if !snapshot.join(mc::MC_MANIFEST).try_exists()? && super::exlr8::v4::recognizes(snapshot)? {
-            return Ok(Self::Exlr8V4);
-        }
         if snapshot.join("config.json").try_exists()?
             || snapshot.join("params.json").try_exists()?
             || snapshot.join(mc::MC_MANIFEST).try_exists()?
         {
             return Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?);
         }
-        if super::exlr8::recognizes(snapshot)? { return Ok(Self::Exlr8); }
         if snapshot.join(HF_INDEX).is_file() || snapshot.join(CONSOLIDATED_INDEX).is_file() {
             return Ok(Self::HfIndexed);
         }
@@ -224,71 +209,6 @@ pub struct SelectedProjection {
 impl Checkpoint {
     pub fn core_view(&self) -> CoreView {
         self.view.as_ref().map_or(CoreView::Original, CheckpointView::mode)
-    }
-
-    pub fn is_native_exlr8_v4(&self) -> bool {
-        self.view.as_ref().is_some_and(CheckpointView::is_native_exlr8_v4)
-    }
-
-    /// Returns the expected 128-row BF16 block `xxh64` checksums for `name` on
-    /// native EXLR8 v4 `dense/` BF16 matrices, failing closed if missing.
-    pub fn dense_block_checksums(
-        &self,
-        name: &str,
-    ) -> Result<Option<std::sync::Arc<super::exlr8::v4::DenseBlockChecksums>>> {
-        let Some(view) = self.view.as_ref().filter(|view| view.is_native_exlr8_v4()) else {
-            return Ok(None);
-        };
-        let at = self
-            .tensors
-            .binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name))
-            .map_err(|_| anyhow::anyhow!("checkpoint lacks {name}"))?;
-        let tensor = &self.tensors[at];
-        let is_dense_matrix = tensor.shard.starts_with("dense/")
-            && tensor.meta.dtype == cuteafd_core::DType::Bf16
-            && tensor.meta.shape.len() == 2;
-        if !is_dense_matrix {
-            return Ok(None);
-        }
-        let checksums = view
-            .dense_block_checksums(name)?
-            .with_context(|| format!("native EXLR8 v4 dense BF16 matrix {name} missing .checksum table"))?;
-        let row_bytes = tensor.meta.shape[1]
-            .checked_mul(2)
-            .context("dense matrix row byte width overflow")?;
-        ensure!(
-            checksums.shard == tensor.shard
-                && checksums.byte_offset == tensor.meta.byte_offset
-                && checksums.total_rows == tensor.meta.shape[0]
-                && checksums.row_bytes == row_bytes,
-            "native EXLR8 v4 dense checksum metadata disagrees with tensor {name}"
-        );
-        Ok(Some(checksums))
-    }
-
-    /// Location-keyed `xxh64` block checksum index covering every selected
-    /// native EXLR8 v4 `dense/` BF16 matrix in this checkpoint, plus known
-    /// `dense/` shard paths and explicitly recorded non-matrix locations so
-    /// lookups fail closed on any path/offset mismatch.
-    pub fn dense_checksum_index(
-        &self,
-    ) -> Result<Option<std::sync::Arc<super::exlr8::v4::DenseChecksumIndex>>> {
-        if !self.is_native_exlr8_v4() {
-            return Ok(None);
-        }
-        let mut index = super::exlr8::v4::DenseChecksumIndex::default();
-        for shard in super::exlr8::v4::dense_shard_paths() {
-            index.register_dense_shard(self.snapshot.join(shard));
-        }
-        for tensor in &self.tensors {
-            let path = self.snapshot.join(&tensor.shard);
-            if let Some(checksums) = self.dense_block_checksums(&tensor.meta.name)? {
-                index.insert(path, checksums)?;
-            } else if tensor.shard.starts_with("dense/") {
-                index.insert_non_matrix(path, tensor.meta.byte_offset)?;
-            }
-        }
-        Ok(Some(std::sync::Arc::new(index)))
     }
 
     pub fn converts_to_fp8(&self, name: &str) -> bool {
@@ -563,20 +483,7 @@ impl Checkpoint {
                 quantize_config: None, weight_map: view.weight_map().context("missing FITQ index")?.clone(),
                 tensors, missing_shards: Vec::new(), shard_bytes });
         }
-        match CheckpointFormat::detect_view(view)? {
-            CheckpointFormat::Exlr8 => {
-                let mut checkpoint = super::exlr8::inventory(snapshot, config, needed)?;
-                checkpoint.view = Some(view.clone());
-                debug_assert!(checkpoint.tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
-                return Ok(checkpoint);
-            }
-            CheckpointFormat::Exlr8V4 => {
-                let checkpoint = super::exlr8::v4::open_checkpoint(view, role, needed)?;
-                debug_assert!(checkpoint.tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
-                return Ok(checkpoint);
-            }
-            CheckpointFormat::HfIndexed | CheckpointFormat::HfSingle => {}
-        }
+        let _ = CheckpointFormat::detect_view(view)?;
         let quantize_config = view.quantize_config();
         let index_path = view.index_path();
         let weight_map: BTreeMap<String, String> = if let Some(index) = view.weight_map() {
@@ -802,9 +709,6 @@ impl Checkpoint {
     }
 
     pub fn declared_numerics_for_owner(&self, module: &str, owner: &str) -> Result<ModuleNumerics> {
-        if self.is_native_exlr8_v4() {
-            return Ok(ModuleNumerics::CheckpointPrecision);
-        }
         // Inkling 2 checkpoints carry per-layer native NVFP4/MXFP8 expert headers
         // (with hf_quant_config.json quant_method=inkling2) and Inkling 2 Mini also
         // includes a bare vLLM-compat quantization_config stub in config.json.

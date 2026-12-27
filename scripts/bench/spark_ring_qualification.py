@@ -269,18 +269,14 @@ def installed_inputs(root, family, index):
         require(record["sparkinfer_revision"] == pin, "stale program pin")
         return record
 
-    for name, capability in (("PROGRAMS.json", [12, 0]), ("PROGRAMS.spark.json", [12, 1])):
-        manifest = checked("share/" + name)
-        require(manifest["capability"] == capability and manifest["capacities"]["decode_rows"] >= 64
-                and manifest["capacities"]["prefill_rows"] >= 2752, "wrong program role or capacity")
-        if capability == [12, 1]:
-            require({"expert_reply_quantize", "expert_reply_dequantize", "expert_reply_stage"}
-                    <= {p["name"] for p in manifest["programs"]}, "missing Spark reply programs")
-        elif family == "mimo_v2":
-            model = manifest["families"]["mimof"]
-            require(model["name"] == "mimo_v26_flash"
-                    and [model[k] for k in ("hidden", "routed_experts", "top_k", "moe_inter")] == CARDS[family][3][:4],
-                    "wrong coordinator MiMo geometry")
+    manifest = checked("share/PROGRAMS.json")
+    require(manifest["capability"] == [12, 0] and manifest["capacities"]["decode_rows"] >= 64
+            and manifest["capacities"]["prefill_rows"] >= 2752, "wrong program role or capacity")
+    if family == "mimo_v2":
+        model = manifest["families"]["mimof"]
+        require(model["name"] == "mimo_v26_flash"
+                and [model[k] for k in ("hidden", "routed_experts", "top_k", "moe_inter")] == CARDS[family][3][:4],
+                "wrong coordinator MiMo geometry")
     if family == "mimo_v2":
         return dict(pin=pin, engine=index["engine_commit"], hashes=hashes)
     package = {"glm5": "exl3-glm-k45", "glm5_flash": "exl3-glmf-k34", "step5": "exl3-step5-k46"}[family]
@@ -447,7 +443,7 @@ def profiled_suite(family, deployments, workers):
 
 
 def installed_profiled(family, root, placement, worker_log):
-    """Bind each CPU worker receipt to the actual planner output and both program manifests."""
+    """Bind each CPU worker receipt to the actual planner output and program manifest."""
     require(family in PROFILED and placement and worker_log, "requires placement and worker log")
     inputs = installed_inputs(placement, family, read(placement / "INPUTS.json"))
     prefix = "installed_profiled_worker "
@@ -461,8 +457,7 @@ def installed_profiled(family, root, placement, worker_log):
         key = digest(path)
         require(key in selected, "different planner solve")
         worker = selected[key]
-        require(worker["coordinator_programs"] == inputs["hashes"]["share/PROGRAMS.json"]
-                and worker["spark_programs"] == inputs["hashes"]["share/PROGRAMS.spark.json"], "wrong role inputs")
+        require(worker["coordinator_programs"] == inputs["hashes"]["share/PROGRAMS.json"], "wrong role inputs")
         deployments[case], workers[case] = read(path), worker
     return dict(inputs=inputs, cases=profiled_suite(family, deployments, workers),
                 solves={case: worker["deployment"] for case, worker in workers.items()})

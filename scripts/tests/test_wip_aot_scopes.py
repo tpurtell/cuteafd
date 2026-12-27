@@ -1267,7 +1267,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         with pytest.raises(ValueError, match=pattern):
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 
-    # 6. Forbidden overrides and MC conflict (EXPERT_CODEBOOK, CORE_VIEW != original, EXLR8_MANIFEST, cuteafd-mc.json).
+    # 6. Forbidden overrides and MC conflict (EXPERT_CODEBOOK, CORE_VIEW != original, cuteafd-mc.json).
     valid = _write_fitq2_snapshot(tmp_path / "valid-qwen", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
     with pytest.raises(ValueError, match="EXPERT_CODEBOOK override is not supported"):
         wip.config_scopes({"MODEL_ID": str(valid), "EXPERT_CODEBOOK": "fitq", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
@@ -1275,8 +1275,6 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         with pytest.raises(ValueError, match="no MC views"):
             wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": bad_view, "RTX_GPUS": "1", "SPARK_COUNT": "0"})
     assert wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": "original", "RTX_GPUS": "1", "SPARK_COUNT": "0"})[0] == "qwen4_moe"
-    with pytest.raises(ValueError, match="EXLR8_MANIFEST"):
-        wip.config_scopes({"MODEL_ID": str(valid), "EXLR8_MANIFEST": "v2", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
     mc_conflict = _write_fitq2_snapshot(tmp_path / "mc-conflict", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
     (mc_conflict / "cuteafd-mc.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="cuteafd-mc.json"):

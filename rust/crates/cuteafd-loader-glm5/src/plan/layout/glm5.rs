@@ -153,7 +153,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     match core.and_then(|core| placement(report, input, options, &devices[..ranks], &sparks, shape.manifest.as_deref(),
         shape.prefill_rows, shape.context_tokens, core.as_ref(), context_programs)) {
         Ok((admitted, prefix_quota, encoder)) => {
-            if let Some(note) = admitted.load_overlap_note() { notes.push(note); }
             match figure_recommendation(&admitted, options, checkpoint, shape.manifest.as_deref()) {
                 Ok(Some(note)) => notes.push(note),
                 Ok(None) => {},
@@ -639,7 +638,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let catalog = input.expert_catalog()?;
     let local = glm::select_local_inventory(&cfg, &catalog, manifest_path, cfg.layers, devices.len(),
-        rows, lanes, exchange_f32, onboard, false, None)?;
+        rows, lanes, exchange_f32, onboard, false)?;
     let owners = (attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers)
         .then(|| glm::attention_owners(&cfg, cfg.layers)).transpose()?;
     let embeddings = if options.host_embedding && checkpoint.require_untied_embedding(cfg.embedding()).is_ok() {
@@ -653,8 +652,8 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
         max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize,
         storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
-        route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
-    let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical, None)).transpose()?;
+        route_checks: true, peer_diagnostics: false };
+    let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical)).transpose()?;
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
         context, attention, gpus, maximum_pages, decode_rows)?;
     use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget, plan::encoder::EncoderKind};
@@ -721,202 +720,6 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     Ok((admitted, prefix_quota, encoder))
 }
 
-/// Native EXLR8 supplies physical owners to the shared production admission.
-pub fn native_layout(checkpoint: &Checkpoint, options: &LayoutOptions,
-    spark_ranks: usize, manifest: &serde_json::Value, selected: &str)
-    -> anyhow::Result<(MemoryLayout, cuteafd_loader_placement::placement::Placement)> {
-    native_layout_with_metadata(checkpoint, options, spark_ranks, manifest, selected, None, None, None)
-}
-
-pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOptions,
-    spark_ranks: usize, manifest: &serde_json::Value, selected: &str,
-    metadata: Option<&cuteafd_loader_placement::plan::exlr8::residency::MetadataInput>, requested: Option<cuteafd_loader_placement::placement::AttentionPlacement>,
-    report: Option<&mut PlanReport>)
-    -> anyhow::Result<(MemoryLayout, cuteafd_loader_placement::placement::Placement)> {
-    use cuteafd_loader_placement::placement::planner::*;
-    use crate::placement::families::glm5 as glm;
-    use glm::{admission::*, local_physical::*};
-    use cuteafd_loader_placement::{plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseRole, plan::exlr8::dense::DenseSelection, plan::exlr8::residency::ExpertSet, plan::exlr8::residency::MetadataInput};
-    let gpu_count = options.rtx_bytes.len();
-    anyhow::ensure!((1..=2).contains(&gpu_count), "EXLR8 requires 1..=2 coordinator GPUs");
-    let owned_metadata;
-    let metadata = if let Some(metadata) = metadata { metadata } else {
-        owned_metadata = MetadataInput::open(&checkpoint.snapshot, selected)?;
-        &owned_metadata
-    };
-    let split = gpu_count == 2;
-    let attention = requested.unwrap_or(if split { cuteafd_loader_placement::placement::AttentionPlacement::Context }
-        else { cuteafd_loader_placement::placement::AttentionPlacement::Heads });
-    anyhow::ensure!(attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads
-        || (split && matches!(attention, cuteafd_loader_placement::placement::AttentionPlacement::Context | cuteafd_loader_placement::placement::AttentionPlacement::Layers)),
-        "GLM EXLR8 requires heads or two-GPU context/layers attention");
-    anyhow::ensure!(options.mla_kv == cuteafd_core::MlaKvLayout::Fp8,
-        "EXLR8 GLM 5.3 stores fp8 latent records, not {}", options.mla_kv);
-    let cfg = GlmDsaConfig::from_hf(&checkpoint.config)?;
-    let decode_rows = glm::decode_program_rows(u64::from(options.decode_rows));
-    let rows = if options.prefill_rows == 0 { 4096 } else { options.prefill_rows };
-    let context = if options.context_tokens == 0 { 1 << 20 } else { options.context_tokens };
-    let (active_drafts, _) = drafter_admission(options, checkpoint)?;
-    let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
-        glm::DECODE_ROWS as usize, active_drafts, options.glm5_attention_plan_rows)?;
-    validate_unique_program_names(manifest)?;
-    let mut manifest = manifest.clone();
-    let precision = report.as_ref().and_then(|report| report.attention_precision.as_ref())
-        .map(|precision| precision.mode).unwrap_or_default();
-    cuteafd_core::attention::select_sparse_mla_manifest(&mut manifest, precision);
-    let sms = options.physical_sms.unwrap_or_else(|| cuteafd_loader_placement::placement::ArchContext::for_device(
-        "sm_120", options.rtx_bytes[0]).sms);
-    cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, sms)?;
-    cuteafd_core::coordinator_programs::select_core_view_plans(&mut manifest, plan,
-        |name| cuteafd_core::coordinator_programs::CoordinatorPrograms {
-            family: "glm", split_family: Some("glm2") }.contains(name))?;
-    let owners = (attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers)
-        .then(|| glm::attention_owners(&cfg, cfg.layers)).transpose()?;
-    let whole_mla = owners.as_ref().map(|owners| owners.iter().enumerate()
-        .map(|(layer, &rank)| (layer, usize::from(rank))).collect()).unwrap_or_default();
-    let mut scratch = glm::manifest_scratch_rows(&cfg, split, decode_rows, &manifest)?;
-    if owners.is_some() {
-        for (split, whole) in scratch.iter_mut().zip(glm::manifest_scratch_rows(&cfg, false, decode_rows, &manifest)?) {
-            split.programs = split.programs.max(whole.programs);
-        }
-    }
-    let context_programs = if attention == cuteafd_loader_placement::placement::AttentionPlacement::Context {
-        let sms = options.physical_sms.unwrap_or_else(|| cuteafd_loader_placement::placement::ArchContext::for_device(
-            "sm_120", options.rtx_bytes[0]).sms) as usize;
-        Some(glm::manifest_context_for_cards_rows(&cfg, &manifest, &[sms], plan, decode_rows)?
-            .ok_or_else(|| cuteafd_loader_placement::placement::PlacementError::MissingContextPrograms { family: cfg.family_id(),
-                programs: glm::context_program_list_rows(&cfg, decode_rows) })?)
-    } else { None };
-    let records = DenseRecord::inventory(&checkpoint.snapshot)?;
-    let selection = DenseSelection::from_hf(&checkpoint.config)?;
-    let backbone = selection.backbone(&records, cfg.layers)?;
-    let vocabulary = records.iter().filter_map(|record| match selection.role(&record.tensor, cfg.layers) {
-        Ok(DenseRole::Vocabulary(_)) => Some(Ok(record.clone())),
-        Ok(_) => None, Err(error) => Some(Err(error)),
-    }).collect::<anyhow::Result<Vec<_>>>()?;
-    let dense = (0..gpu_count).map(|rank| DensePlan::for_rank_owned(&backbone, gpu_count, rank, &whole_mla))
-        .collect::<Result<Vec<_>, _>>()?;
-    let vocabulary = (0..gpu_count).map(|rank| DensePlan::for_rank(&vocabulary, gpu_count, rank))
-        .collect::<Result<Vec<_>, _>>()?;
-    let shared = (0..gpu_count).map(|rank| (cfg.first_moe_layer..cfg.layers)
-        .map(|layer| metadata.plan(layer, gpu_count, rank, ExpertSet::Shared))
-        .collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
-    let native_scratch = dense.iter().map(|plan| crate::families::glm5::native::scratch_layouts(
-        &cfg, &backbone, plan, glm::DECODE_ROWS as usize, rows as usize,
-        options.exlr8_prefill_activations == cuteafd_loader_placement::plan::exlr8::PrefillActivations::A8))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(&manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
-    let target = TargetFacts::native(&selection, cfg.layers, &dense, &vocabulary,
-        &shared, &native_scratch, &workspace, LocalStorage::for_snapshot(&checkpoint.snapshot)?)?;
-    let lanes = options.prefill_waves;
-    let prefill = PrefillShape { rows, waves: lanes };
-    let onboard = options.resolve_onboard(cfg.layers.saturating_sub(cfg.first_moe_layer)).unwrap_or_else(glm::default_onboard);
-    let local = if onboard.layers(cfg.layers.saturating_sub(cfg.first_moe_layer)) == Some(0) { None }
-        else {
-            let manifest_path = options.workspace_manifest.as_deref()
-                .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
-            Some(glm::exlr8_inventory_with_metadata(&checkpoint.snapshot, manifest_path, cfg.layers,
-                gpu_count, rows, lanes, glm::local_exchange_f32()?, options.exlr8_prefill_activations, metadata, &manifest)?)
-        };
-    let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
-        max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize, storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
-        route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
-    let source = local.as_ref().map(|local| {
-        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
-            &checkpoint.snapshot,
-            &[&crate::plan::families::glm::GLM5, &crate::plan::families::mistral_large4::MISTRAL_LARGE4],
-        )?;
-        LocalPhysicalSource::read(&cfg, &catalog, local, &physical, Some(metadata))
-    }).transpose()?;
-    let page_tokens = if attention == cuteafd_loader_placement::placement::AttentionPlacement::Context { 2 * glm::PAGE_ROWS } else { glm::PAGE_ROWS };
-    let card_bytes = &options.rtx_bytes;
-    let mut pool_facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)),
-        options.pool_tokens, page_tokens);
-    let cache = match cfg.variant.ml4() {
-        Some(ml4) => crate::serving_capacity::mistral_large4_cache_geometry(ml4, cfg.kv_cache, gpu_count)?,
-        None => crate::serving_capacity::glm_cache_geometry(&cfg, cfg.layers, gpu_count)?,
-    };
-    // Whole-layer attention splits the replicated record slope between the
-    // cards; heads and context keep the whole latent pool on each.
-    pool_facts.memory = if attention == cuteafd_loader_placement::placement::AttentionPlacement::Layers {
-        vec![cuteafd_loader_placement::placement::PoolMemory { available_bytes: card_bytes.iter().sum(),
-            bytes_per_unit: cache.ranks[0].persistent_unit_bytes }]
-    } else {
-        cache.ranks.iter().zip(card_bytes).map(|(rank, &available_bytes)|
-            cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect()
-    };
-    pool_facts.target = options.target_pool_tokens;
-    let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts)?;
-    let maximum_pages = pool.maximum_tokens().div_ceil(page_tokens);
-    let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpu_count, maximum_pages, decode_rows)?;
-    additional.extend(retained_expert_metadata(&checkpoint.snapshot, &cfg, cfg.layers, gpu_count, metadata, maximum_pages)?);
-    let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
-        topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
-        activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-    let rings = cuteafd_core::SparkRings { max_frame_bytes: geometry.native_frame_budget(
-        u32::try_from(rows.max(decode_rows))?).context("EXLR8 native frame geometry")?,
-        ..spark_rings_for_ranks(spark_ranks)? };
-    let spark_decode_rows = u64::from(
-        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exlr8.decode_handoff_rows(decode_rows as u32),
-    );
-    let (decode_link, prefill_link) = production_links_rows(&cfg, spark_ranks, prefill, spark_decode_rows,
-        cuteafd_core::SparkIngress::Fp8K32, rings, options.spark_reply_formats)?;
-    let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
-    let budgets = production_budgets(&options.rtx_bytes.iter().map(|&n| (n, n)).collect::<Vec<_>>(),
-        cuteafd_loader_placement::placement::reserve::gpu("glm5"), host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
-    let operation = Operation::Serving;
-    let request = production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
-        cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
-    let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
-        decode_graph_buckets: options.decode_graph_buckets,
-        expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
-        attention, gpus: gpu_count, decode_rows, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
-        exchange_element_bytes: if glm::local_exchange_f32()? { 4 } else { 2 }, peer_diagnostics: false,
-        prefix_host: prefix_quota > 0,
-        local: source.as_ref().map(|source| (source, physical)), spark_ranks, decode_link, prefill_link,
-        skip_routed_experts: false, operation, sync_upload_bytes: 0, owners: additional, budgets,
-    }.prepare()?;
-    if spark_ranks > 0 {
-        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("glm5",
-            &cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exlr8.exports(), None,
-            options.prefill_unit_rows.unwrap_or(rows), options.prefill_waves)?;
-        let costs = cuteafd_loader_plan::plan::exlr8_native_plan::spark_candidate_bytes(metadata, &manifest, geometry, &executions,
-            spark_ranks, &(cfg.first_moe_layer..cfg.layers).collect::<Vec<_>>(), options.exlr8_prefill_activations)?;
-        for (count, ranks) in costs.iter().enumerate() {
-            let mut components = Vec::new();
-            for (rank, &bytes) in ranks.iter().enumerate().filter(|(_, bytes)| **bytes > 0) {
-                let owner = Allocation::buffer(format!("exlr8.spark{rank}.owners.count{count}"),
-                    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }, bytes,
-                    Lifetime::RESIDENT, Category::Workspace, "EXLR8 Spark weights + execution owners");
-                components.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
-            }
-            if prepared.recipe.experts.as_ref().is_some_and(|profile| profile.counts.contains(&count)) {
-                prepared.recipe.owners.push(Case { when: vec![When::Onboard { first: count, last: count }], value: components });
-            } else if count == 0 {
-                prepared.recipe.owners.push(Case { when: vec![], value: components });
-            }
-        }
-    }
-    let admitted = prepared.admit(request)?;
-    if let Some(report) = report {
-        report.tp2_dflash = Some(options.tp2_dflash);
-        report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&admitted.solved));
-        report.host_budget_bytes = prefix_quota;
-    }
-    let mut notes = admitted.load_overlap_note().into_iter().collect::<Vec<_>>();
-    if let Some(note) = figure_recommendation(&admitted, options, checkpoint, Some(&manifest))? { notes.push(note); }
-    let placement = admitted.placement;
-    notes.push(format!("EXLR8 native {gpu_count} shared owners; {attention} attention; context {context}; {}", placement.summary()));
-    let devices = placement.items.iter().enumerate().map(|(rank, items)| DeviceLayout {
-        kind: DeviceKind::Rtx, index: rank as u32,
-        capacity_bytes: options.rtx_bytes[rank].saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("glm5")),
-        worker_budget_bytes: 0, items: items.clone(), kv_tokens: placement.pool_tokens,
-    }).collect();
-    Ok((MemoryLayout { devices, pool_tokens: placement.pool_tokens, waste: vec![],
-        notes }, placement))
-}
-
 /// The planner's packed owners, excluding a host-mapped embedding when selected.
 pub fn device_bytes(checkpoint: &Checkpoint, ranks: usize, layers: usize, host_embedding: bool, owners: Option<&[u8]>)
     -> anyhow::Result<Vec<u64>> {
@@ -939,136 +742,6 @@ mod tests {
             onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
             glm5_drafter_disabled: true, host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
             host_cache_bytes: Some(0), ..Default::default() }
-    }
-
-    #[test]
-    fn native_spark_solver_refuses_weights_that_fit_without_execution_arenas() {
-        use cuteafd_loader_placement::{plan::exlr8::residency::MetadataInput, plan::exlr8::residency::ExpertSet};
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let metadata = MetadataInput::open(dir.path(), "k4").unwrap();
-        let weights = (0..4).map(|rank| metadata.admission_geometry(1, 4, rank, ExpertSet::Routed).unwrap().0)
-            .max().unwrap() as u64;
-        let mut options = native_fixture_options(1);
-        options.spark_bytes = weights + 1;
-        let error = native_layout_with_metadata(&checkpoint, &options, 4,
-            &crate::plan::testing::exlr8::glm_admission_programs(), "k4", Some(&metadata), None, None).unwrap_err();
-        assert!(format!("{error:#}").contains("spark"), "{error:#}");
-    }
-
-    #[test]
-    fn native_admission_charges_header_owned_weights_and_hook_allocations() {
-        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::planner::Location, placement::planner::Phase};
-        use cuteafd_loader_placement::{plan::exlr8::dense::DensePlan, plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DenseSelection, plan::exlr8::residency::MetadataInput, plan::exlr8::residency::ExpertSet};
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
-        let manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        let metadata = MetadataInput::open(dir.path(), "k4").unwrap();
-        let records = DenseRecord::inventory(dir.path()).unwrap();
-        let selection = DenseSelection::from_hf(&checkpoint.config).unwrap();
-        for gpus in 1..=2 {
-            for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
-                if gpus == 1 && attention != AttentionPlacement::Heads { continue; }
-                let options = native_fixture_options(gpus);
-                let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
-                let mut report = cuteafd_loader_plan::plan::empty_report(&input, &cuteafd_loader_plan::plan::PlanOptions::default()).unwrap();
-                let (layout, placement) = native_layout_with_metadata(&checkpoint, &options, 4, &manifest,
-                    "k4", Some(&metadata), Some(attention), Some(&mut report)).unwrap();
-                // Scoring runs a prefill before Ready, so its lane owners are
-                // resident at Ready. Serving allocates them on the first live
-                // prefill and charges them post-Ready; the two views together
-                // hold every prefill owner exactly once.
-                let scoring_options = LayoutOptions { ..options.clone() };
-                let (scoring, _) = native_layout_with_metadata(&checkpoint, &scoring_options, 4, &manifest,
-                    "k4", Some(&metadata), Some(attention), None).unwrap();
-                assert_eq!(layout.pool_tokens, 131072);
-                assert_eq!(placement.onboard_layers, 0);
-                assert_eq!(placement.attention_placement, attention);
-                assert!(placement.max_pool_tokens_no_onboard.is_none());
-                let owners = if attention == AttentionPlacement::Layers {
-                    crate::placement::families::glm5::attention_owners(&cfg, cfg.layers).unwrap()
-                        .into_iter().enumerate().map(|(layer, rank)| (layer, usize::from(rank))).collect()
-                } else { BTreeMap::new() };
-                let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(&manifest,
-                    cuteafd_ffi::exlr8::KernelFamily::Glm).unwrap();
-                for (rank, device) in layout.devices.iter().enumerate() {
-                    let physical = DensePlan::for_rank_owned(&records, gpus, rank, &owners).unwrap();
-                    let shared = metadata.plan(1, gpus, rank, ExpertSet::Shared).unwrap();
-                    // TokenEmbedding::row_fp8 retains its 256-byte table placeholder on rank 0.
-                    // The RoPE table is a weight-kind owner on every rank.
-                    let expected = physical.resident_bytes as u64 + shared.resident_bytes as u64
-                        + if rank == 0 { 256 } else { 0 }
-                        + options.context_tokens * cfg.qk_rope_head_dim as u64 * 4;
-                    assert_eq!(device.items.iter().filter(|item| matches!(item.category, Category::Weights | Category::Embedding)
-                        && item.group != cuteafd_loader_placement::placement::planner::ALLOCATION_GRANULARITY_GROUP)
-                        .map(|item| item.bytes).sum::<u64>(), expected);
-                    let backbone = selection.backbone(&records, cfg.layers).unwrap();
-                    let dense = DensePlan::for_rank_owned(&backbone, gpus, rank, &owners).unwrap();
-                    let scratch = crate::families::glm5::native::scratch_layouts(&cfg, &backbone, &dense,
-                        64, 1024, false).unwrap();
-                    let group = |layout: &MemoryLayout, group: &str| layout.devices[rank].items.iter()
-                        .filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
-                    let hooks = group(&layout, "GLM target hooks");
-                    let scoring_hooks = group(&scoring, "GLM target hooks");
-                    let decode = u64::try_from(scratch[0].bytes().unwrap()).unwrap();
-                    assert_eq!(hooks, decode);
-                    assert_eq!(scoring_hooks, hooks);
-                    let shared_arenas = group(&layout, "EXLR8 expert workspace");
-                    let scoring_arenas = group(&scoring, "EXLR8 expert workspace");
-                    assert_eq!(shared_arenas, workspace.bytes as u64);
-                    assert_eq!(scoring_arenas, shared_arenas);
-                    assert_eq!(device.items, placement.items[rank]);
-                    assert!(device.used_bytes() <= device.capacity_bytes);
-                }
-                let ledger = report.phase_ledger.unwrap();
-                let host = ledger.budgets.iter().find(|budget| budget.id == "coordinator host RAM").unwrap();
-                assert_eq!(host.locations, [Location::HOST, Location::PINNED]);
-                assert!(ledger.phases.iter().any(|row| row.budget == host.id && row.phase == Phase::Load && row.owned > 0));
-                assert!(ledger.phases.iter().all(|row| row.owned + row.opaque <= row.available));
-            }
-        }
-    }
-
-    #[test]
-    fn native_metadata_admission_does_not_reopen_full_forward_catalog() {
-        use cuteafd_loader_placement::plan::exlr8::residency::MetadataInput;
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
-        assert_eq!(cfg.layers, 2);
-        // This fixture deliberately cannot enter the shipping full-forward catalog.
-        let error = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap_err();
-        assert!(error.to_string().contains("78 layers/hidden6144/first routed3"), "{error:#}");
-        let metadata = MetadataInput::open(dir.path(), "k4").unwrap();
-        let manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        for gpus in 1..=2 {
-            let options = native_fixture_options(gpus);
-            let (layout, _) = native_layout_with_metadata(&checkpoint, &options, 4, &manifest,
-                "k4", Some(&metadata), None, None).unwrap();
-            assert_eq!(layout.devices.len(), gpus);
-            assert_eq!(layout.pool_tokens, options.pool_tokens.unwrap());
-        }
-    }
-
-    #[test]
-    fn native_admission_requires_selected_metadata_and_context_programs() {
-        use cuteafd_loader_placement::{placement::AttentionPlacement, placement::PlacementError};
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let mut manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        let options = native_fixture_options(2);
-        assert!(native_layout(&checkpoint, &options, 4, &manifest, "missing").is_err());
-        manifest["programs"].as_array_mut().unwrap().retain(|p|
-            !p["name"].as_str().unwrap().contains("_partial_h") && p["name"] != "glm_dsa_candidate_merge");
-        native_layout_with_metadata(&checkpoint, &options, 4, &manifest, "k4", None,
-            Some(AttentionPlacement::Heads), None).unwrap();
-        let error = native_layout(&checkpoint, &options, 4, &manifest, "k4").unwrap_err();
-        assert!(matches!(error.downcast_ref::<PlacementError>(), Some(PlacementError::MissingContextPrograms { .. })));
     }
 
     #[test]
@@ -1107,19 +780,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn legacy_program_names_are_checked_in_direct_native_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let mut manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        let entry = manifest["programs"][0].clone();
-        let name = entry["name"].as_str().unwrap().to_owned();
-        manifest["programs"].as_array_mut().unwrap().push(entry);
-        let error = native_layout(&checkpoint, &native_fixture_options(2), 4, &manifest, "k4").unwrap_err();
-        assert_eq!(error.to_string(), format!("manifest lists repeated program {name}"));
     }
 
     #[test]
@@ -1324,10 +984,9 @@ mod tests {
         }
     }
 
-    /// Another record is never planned without its programs, or for EXLR8, whose FP8 plans
-    /// still work. The refusal says why.
+    /// Another record is never planned without its programs. The refusal says why.
     #[test]
-    fn other_records_are_refused_without_their_programs_or_on_exlr8() {
+    fn other_records_are_refused_without_their_programs() {
         use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
         use cuteafd_core::MlaKvLayout::{Fp8, I8};
         let dir = tempfile::tempdir().unwrap();
@@ -1347,14 +1006,6 @@ mod tests {
         assert!(check_record_manifest(&cfg(Fp8), false).is_ok() && check_record_manifest(&cfg(I8), true).is_ok());
         assert_eq!(check_record_manifest(&cfg(I8), false).unwrap_err().to_string(),
             "glm5 i8 records need --workspace-manifest with their programs");
-        let native = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(native.path());
-        let checkpoint = Checkpoint::open(native.path()).unwrap();
-        let programs = crate::plan::testing::exlr8::glm_admission_programs();
-        let plan = |record| native_layout(&checkpoint, &LayoutOptions { mla_kv: record, ..native_fixture_options(1) },
-            4, &programs, "k4").map(|_| ()).map_err(|error| format!("{error:#}"));
-        assert_eq!(plan(Fp8), Ok(()));
-        assert_eq!(plan(I8), Err("EXLR8 GLM 5.3 stores fp8 latent records, not i8".into()));
     }
 
     /// FP8 figures keep their identities. Any other record, the target's or the drafter's, has its own.
@@ -1457,143 +1108,6 @@ mod tests {
     }
 
     #[test]
-    fn exlr8_explicit_stages_preserve_the_pre_namespace_fix_module_charge() {
-        let mut manifest = native_manifest();
-        let entries = manifest["programs"].as_array_mut().unwrap();
-        // Match the sealed p0 namespace census without embedding a local build.
-        for (family, count) in [("glm", 42), ("glm2", 18), ("exlr8", 84)] {
-            let actual = entries.iter().filter(|p|
-                cuteafd_core::coordinator_programs::program_namespace(p["name"].as_str().unwrap()) == Some(family)).count();
-            assert!(actual <= count);
-            entries.extend((actual..count).map(|i| serde_json::json!({"name":format!("{family}_fixture_{i}")})));
-        }
-        for prefix in ["glm", "glm2"] {
-            for rows in [64, 4096] {
-                for stage in ["rank_pack", "query_rope", "index_post", "absorb_bf16", "absorb", "values_bf16", "values"]
-                    .into_iter().chain((prefix == "glm2").then_some("query_rope_context"))
-                    .chain((prefix == "glm2").then_some("absorb_context")) {
-                    entries.push(serde_json::json!({"name":format!("{prefix}_stage_{stage}_m{rows}")}));
-                }
-            }
-        }
-        assert_eq!(entries.len(), 176);
-        let mut expanded = manifest.clone();
-        let entries = expanded["programs"].as_array_mut().unwrap();
-        entries.extend((0..42).map(|i| serde_json::json!({"name":format!("dense_trellis_k6_fixture_{i}")})));
-        let k6_only = ["glm2_stage_absorb_bf16_context_m64", "glm2_stage_absorb_bf16_context_m4096",
-            "glm_stage_swiglu_i2048", "glm_stage_swiglu_i12288", "glm2_stage_swiglu_i1024", "glm2_stage_swiglu_i6144"];
-        entries.extend(k6_only.iter().map(|name| serde_json::json!({"name":name,
-            "scratch_bytes_at_capacity":{"scratch":999_999}})));
-        assert_eq!(entries.len(), 224);
-        use crate::families::glm5::DensePrograms;
-        // Runtime intentionally retains p0's split module set even on one GPU.
-        let old_runtime = DensePrograms::Exlr8.program_set(&manifest, true);
-        let runtime = DensePrograms::Exlr8.program_set(&expanded, true);
-        assert_eq!(runtime, old_runtime);
-        assert_eq!(runtime.names.len(), 176);
-        assert_eq!(runtime.module_bytes(), 56_623_104);
-        let broad = cuteafd_loader_placement::placement::ProgramSet::from_manifest(&expanded,
-            &["glm", "glm2", "exlr8", "glm_stage", "glm2_stage"]);
-        assert_eq!(broad.names.len(), 182);
-        assert_eq!(broad.module_bytes() - runtime.module_bytes(), 2 << 20);
-        assert!(runtime.scratch.iter().all(|(_, bytes)| *bytes != 999_999));
-        assert!(k6_only.iter().all(|name| DensePrograms::Trellis.stage(name, true)));
-        assert!(k6_only.iter().all(|name| !DensePrograms::Exlr8.stage(name, true)));
-        assert!(DensePrograms::Fp8.program_set(&expanded, true).names.iter().all(|name| !name.contains("_stage_")));
-        for gpus in [1, 2] {
-            let old_set = DensePrograms::Exlr8.program_set(&manifest, gpus == 2);
-            let new_set = DensePrograms::Exlr8.program_set(&expanded, gpus == 2);
-            assert_eq!(new_set, old_set);
-            assert_eq!(new_set.names.len(), if gpus == 2 { 176 } else { 140 });
-
-        }
-    }
-
-    #[test]
-    fn native_a8_records_are_one_physical_scratch_owner_per_gpu() {
-        use cuteafd_loader_placement::{plan::exlr8::dense::DenseRecord, plan::exlr8::dense::DensePlan, plan::exlr8::PrefillActivations};
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
-        let manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        let records = DenseRecord::inventory(dir.path()).unwrap();
-        for gpus in 1..=2 {
-            let options = native_fixture_options(gpus);
-            let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
-            let plan = |options: &LayoutOptions| {
-                let mut report = cuteafd_loader_plan::plan::empty_report(&input, &cuteafd_loader_plan::plan::PlanOptions::default()).unwrap();
-                let (layout, _) = native_layout_with_metadata(&checkpoint, options, 4, &manifest, "k4",
-                    None, None, Some(&mut report)).unwrap();
-                let ledger = report.phase_ledger.unwrap();
-                assert!(ledger.pool_policy.is_some(), "native EXLR8 keeps its logging policy witness");
-                let lines = cuteafd_loader_placement::placement::reserve::report_layout_lines(&layout, "glm5", &options.rtx_bytes,
-                    ledger.pool_policy, cuteafd_loader_placement::placement::planner::Context::automatic(1), None, None).unwrap();
-                assert_eq!(lines.len(), layout.devices.len());
-                (layout.pool_tokens, ledger)
-            };
-            let (pool16, a16) = plan(&options);
-            let (pool8, a8) = plan(&LayoutOptions {
-                exlr8_prefill_activations: PrefillActivations::A8, ..options });
-            // Serving allocates its prefill lanes on the first live request, so
-            // the A8 records appear in the post-ready growth row, once per GPU.
-            let growth = |ledger: &cuteafd_loader_plan::plan::SolvedPhaseLedger, rank: usize| {
-                let budget = ledger.budgets.iter().find(|budget| budget.locations.contains(
-                    &cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8))).unwrap();
-                let row = ledger.phases.iter().find(|row| row.budget == budget.id
-                    && row.phase == cuteafd_loader_placement::placement::planner::Phase::Growth).unwrap();
-                row.owned + row.opaque
-            };
-            for rank in 0..gpus {
-                let plan = DensePlan::for_rank(&records, gpus, rank).unwrap();
-                let scratch = crate::families::glm5::native::scratch_layouts(&cfg, &records, &plan, 64, 1024, true).unwrap();
-                let records = scratch[1].linear.records.unwrap() as u64;
-                assert!(records > 0);
-                assert_eq!(growth(&a8, rank) - growth(&a16, rank), records);
-            }
-            assert_eq!(pool16, pool8);
-        }
-    }
-
-    #[test]
-    fn native_admission_uses_joint_host_budget_and_strict_pool_pins() {
-        use cuteafd_loader_placement::{placement::planner::Phase, placement::planner::Refusal};
-        let dir = tempfile::tempdir().unwrap();
-        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
-        let checkpoint = Checkpoint::open(dir.path()).unwrap();
-        let manifest = crate::plan::testing::exlr8::glm_admission_programs();
-        for gpus in 1..=2 {
-            let options = native_fixture_options(gpus);
-            let plan = |options: &LayoutOptions| {
-                let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
-                let mut report = cuteafd_loader_plan::plan::empty_report(&input, &cuteafd_loader_plan::plan::PlanOptions::default()).unwrap();
-                native_layout_with_metadata(&checkpoint, options, 4, &manifest, "k4", None, None, Some(&mut report))?;
-                Ok::<_, anyhow::Error>(report.phase_ledger.unwrap())
-            };
-            let base = plan(&options).unwrap();
-            let peak = base.phases.iter().filter(|row| row.budget == "coordinator host RAM")
-                .map(|row| row.owned + row.opaque).max().unwrap();
-            let total = options.host_memory.unwrap().0;
-            let free = peak + cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
-            plan(&LayoutOptions { host_memory: Some((total, free)), ..options.clone() }).unwrap();
-            let error = plan(&LayoutOptions { host_memory: Some((total, free - 1)), ..options.clone() }).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Capacity { budget, .. })
-                if budget == "coordinator host RAM"), "{error:#}");
-            let quota = 1 << 30;
-            let prefix = plan(&LayoutOptions { host_cache_bytes: Some(quota), ..options.clone() }).unwrap();
-            for phase in [Phase::Ready, Phase::Growth] {
-                let used = |ledger: &cuteafd_loader_plan::plan::SolvedPhaseLedger| ledger.phases.iter().find(|row|
-                    row.budget == "coordinator host RAM" && row.phase == phase).unwrap().owned;
-                assert_eq!(used(&prefix) - used(&base), quota);
-            }
-            assert!(plan(&LayoutOptions { pool_tokens: Some(32768), ..options.clone() }).is_err());
-            let error = plan(&LayoutOptions { host_memory: Some((12 << 30, 12 << 30)),
-                host_cache_bytes: Some(8 << 30), ..options }).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Capacity { .. })), "{error:#}");
-        }
-    }
-
-    #[test]
     fn resident_headers_follow_rank_ownership_and_absorbed_kv_packing() {
         let dir = tempfile::tempdir().unwrap();
         write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
@@ -1669,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_charges_bucket_mode_reserves_reclaims_kv_and_keeps_exlr8_and_layers_exact() {
+    fn layout_charges_bucket_mode_reserves_reclaims_kv_and_keeps_layers_exact() {
         use cuteafd_loader_placement::placement::AttentionPlacement;
         use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
@@ -1834,28 +1348,6 @@ mod tests {
                         "{label}: {:?}", r_layers_on.hints);
                 }
             }
-
-            // EXLR8 native layout keeps exact-row reserves under Off and Auto, and fails closed on On.
-            let exlr8_dir = tempfile::tempdir().unwrap();
-            crate::plan::testing::exlr8::glm_admission_snapshot(exlr8_dir.path());
-            let exlr8_ckpt = Checkpoint::open(exlr8_dir.path()).unwrap();
-            let exlr8_manifest = crate::plan::testing::exlr8::glm_admission_programs();
-            let exlr8_meta = cuteafd_loader_placement::plan::exlr8::residency::MetadataInput::open(exlr8_dir.path(), "k4").unwrap();
-            for mode in [BucketsMode::Off, BucketsMode::Auto] {
-                let mut opts = native_fixture_options(2);
-                opts.decode_graph_buckets = mode;
-                let (mem, _) = native_layout_with_metadata(&exlr8_ckpt, &opts, 4, &exlr8_manifest,
-                    "k4", Some(&exlr8_meta), Some(AttentionPlacement::Context), None).unwrap();
-                assert_eq!(graph_reserve(&mem, 0), 454 << 20);
-                assert_eq!(graph_reserve(&mem, 1), 458 << 20);
-            }
-            let mut opts_on = native_fixture_options(2);
-            opts_on.decode_graph_buckets = BucketsMode::On;
-            opts_on.decode_rows = 64;
-            let err = native_layout_with_metadata(&exlr8_ckpt, &opts_on, 4, &exlr8_manifest,
-                "k4", Some(&exlr8_meta), Some(AttentionPlacement::Context), None).unwrap_err();
-            assert!(format!("{err:#}").contains("EXLR8 native"), "{err:#}");
-            assert!(!format!("{err:#}").contains("DECODE_ROWS"), "{err:#}");
         });
     }
 

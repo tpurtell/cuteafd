@@ -1070,7 +1070,6 @@ def test_superseded_slot_keeps_24h_and_active_item_gc_protection_until_idle_and_
             wip_slots_map=smap,
             active_refs=[],
             active_sparkinfer_revs=set(),
-            current_pmul_shas={},
             wip_slot_item_ids=slot_items,
             active_item_ids=active_items,
         )

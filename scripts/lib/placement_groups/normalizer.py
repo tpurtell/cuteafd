@@ -19,8 +19,8 @@ def payload(value):
 
 def _labels(entry):
     name = entry["name"]
-    if not name or name.startswith("kimi_pmul1x_k1p5_"):
-        raise ValueError("reserved or empty generic program")
+    if not name:
+        raise ValueError("empty generic program")
     if "labels" in entry:
         # A catalog pass knows the ordered object labels before constructing kernels.
         if (set(entry) - {"name", "labels", "family", "op"}

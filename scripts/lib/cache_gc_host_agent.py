@@ -27,9 +27,9 @@ Fail-closed guarantees:
   ``rollout-backups/``, ``kache/``, shared stores, or active ``evidence-pins.json``
   entries (both coordinator pins and host-local pins). Unreadable/malformed
   ``current/INPUTS.json`` fails closed (``LivenessError``).
-- During placement migration both store generations and pmul399-* are read-only.
+- During placement migration both store generations are read-only.
   Only a code change can lift the freeze.
-  Also retain differently named builds matching sealed set revision or PMUL evidence.
+  Also retain differently named builds matching a sealed set revision.
 - In ``mode == "apply"``:
   - Appends and ``os.fsync()``s a ``gc.delete_intent`` JSONL row to
     ``<cache_root>/cache-gc-audit.jsonl`` BEFORE every container stop/rm and
@@ -206,7 +206,6 @@ _MODEL_CHECKPOINT_NAMES = frozenset({
 _MODEL_CARD_NAMES = frozenset({'README.md', 'readme.md'})
 _SPARKNEST_SEAL_NAMES = frozenset({
     'PROGRAMS.json',
-    'PROGRAMS.spark.json',
     'INPUTS.json',
     'ACTIVE.json',
 })
@@ -259,8 +258,6 @@ PIN_WARN_DAYS = 7
 PIN_GRACE_DAYS = 7
 
 RECORDED_JSON_MAX_BYTES = 64 << 20
-RECORDED_JSON_MAX_DEPTH = 4
-PMUL_MANIFEST_NAMES = frozenset({'manifest.json', 'PROGRAMS.json', 'PROGRAMS.spark.json'})
 _HEX_TOKEN_RE = re.compile(r'(?<![0-9a-f])[0-9a-f]{8,40}(?![0-9a-f])')
 
 _O_PATH = getattr(os, 'O_PATH', 0)
@@ -2557,7 +2554,6 @@ _CONTAINER_INTERNAL_PREFIXES = (
     '/work/',
     '/src/',
     '/opt/',
-    '/pmul-',
     '/export-slots/',
     '/packet/',
     '/content/',
@@ -7035,7 +7031,7 @@ def _is_ad_hoc_top_dir_name(name: str) -> bool:
         return False
     if name in SHARED_CACHE_STORES or name in PROTECTED_BUILD_STORES or name in HARD_PROTECTED_NAMES:
         return False
-    if name.startswith(('pmul399-', 'placement-', 'kache', 'tmp.', 'venv')):
+    if name.startswith(('placement-', 'kache', 'tmp.', 'venv')):
         return False
     if WIP_HELPER_RE.fullmatch(name):
         return False
@@ -7059,9 +7055,7 @@ def _relative_candidate_parts(path: Path, root: Path, *, allow_multihost_roots: 
     parts = rel.parts
     if not parts or any(part in ('', '.', '..') for part in parts):
         raise PermissionError(f'invalid candidate path under cache root: {path}')
-    if len(parts) >= 2 and parts[0] == 'builds' and (
-        parts[1] in PLACEMENT_ROOTS or parts[1].startswith('pmul399-')
-    ):
+    if len(parts) >= 2 and parts[0] == 'builds' and parts[1] in PLACEMENT_ROOTS:
         raise PermissionError(f'hard_protected: {rel.as_posix()}')
     if allow_multihost_roots:
         if _has_hard_protected_component(parts):
@@ -7132,7 +7126,7 @@ def _secondary_relative_parts(path: Path, root: Path, kind: str) -> tuple[str, .
         if parts[0] == 'builds' and len(parts) == 2:
             if (
                 parts[1] in PROTECTED_BUILD_STORES
-                or parts[1].startswith(('pmul399-', 'wip-'))
+                or parts[1].startswith('wip-')
                 or _is_wip_instance_lock_file(parts[1])
             ):
                 raise PermissionError(f'hard_protected: {rel.as_posix()}')
@@ -9317,10 +9311,9 @@ def plan(root, days: float, now: float, env: Environment):
     _, age_seconds = _validate_positive_age(days, scale_to_secs=86400.0, name='--days', now=now)
     cutoff = now - age_seconds
     chosen, kept = [], []
-    revisions, evidence = _sealed_set_references(Path(root) / 'builds')
-    _, parity_revision, parity_pmul = parity_references()
+    revisions = _sealed_set_references(Path(root) / 'builds')
+    _, parity_revision = parity_references()
     revisions.add(parity_revision)
-    evidence.update(parity_pmul)
     for candidate in candidates(root):
         if any(inside(candidate.path, c.path) for c in chosen):
             continue
@@ -9334,7 +9327,7 @@ def plan(root, days: float, now: float, env: Environment):
             continue
         candidate.reason = candidate.reason or protection(candidate, env, cache_root=Path(root))
         if not candidate.reason and candidate.path.parent == Path(root) / 'builds':
-            candidate.reason = _match_pmul_or_sparkinfer(candidate.path, revisions, evidence)
+            candidate.reason = _match_sparkinfer_revision(candidate.path, revisions)
         (kept if candidate.reason else chosen).append(candidate)
     return chosen, kept
 
@@ -9800,12 +9793,12 @@ def collect(
             pin_reason = pin_protection_reason(candidate.path, active_pins)
             if not pin_reason and candidate.path.parent == root / 'builds':
                 try:
-                    _, revision, pmul = parity_references()
+                    _, revision = parity_references()
                 except LivenessError as error:
                     return abort_run(root, str(error), before=before, deleted=deleted, total=len(chosen),
                                      deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
                                      now_utc=reread_dt)
-                pin_reason = _match_pmul_or_sparkinfer(candidate.path, {revision}, pmul)
+                pin_reason = _match_sparkinfer_revision(candidate.path, {revision})
             if pin_reason:
                 kept.append(Candidate(candidate.path, candidate.kind, reason=pin_reason))
                 continue
@@ -9960,7 +9953,7 @@ def collect(
     return 1 if errors else 0
 
 
-# ------------------------- Placement & PMUL Inspection -------------------------
+# ------------------------- Placement Inspection -------------------------
 
 
 def _read_engine_commit(pub_dir: Path) -> str | None:
@@ -10027,8 +10020,7 @@ def parity_references():
                         raise ValueError('duplicate archive digest within store')
                     reason = f'{archives[ref]}, {reason}'
                 archives[ref] = reason
-        pmul = {digest(spec['pmul'][key]): f'parity archive {key}' for key in ('sm120', 'sm121', 'worker_union')}
-        return archives, digest(spec['revision'], 40), pmul
+        return archives, digest(spec['revision'], 40)
     except (KeyError, ValueError, TypeError, RecursionError) as error:
         raise LivenessError(f'invalid {PARITY_MANIFEST}: {error}') from error
 
@@ -10058,10 +10050,9 @@ def parity_reason(entry: Path, archives, *, staging=False) -> str:
         raise LivenessError(f'cannot verify parity archive {path}: {error}') from error
 
 
-def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> tuple[set[str], dict[str, str]]:
-    """Extract sparkinfer_revision and pmul_aot_inputs sha256s from current/INPUTS.json (fail closed: I5)."""
+def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> set[str]:
+    """Extract sparkinfer_revision from current/INPUTS.json (fail closed: I5)."""
     revs: set[str] = set()
-    shas: dict[str, str] = {}
     inputs_file = current_target / 'INPUTS.json'
     try:
         st = os.lstat(inputs_file)
@@ -10078,15 +10069,7 @@ def _read_current_inputs_metadata(store_dir: Path, current_target: Path) -> tupl
     rev = data.get('sparkinfer_revision')
     if isinstance(rev, str) and len(rev) >= 8 and all(c in '0123456789abcdefABCDEF' for c in rev):
         revs.add(rev.lower())
-    pmul = data.get('pmul_aot_inputs')
-    if pmul is not None and not isinstance(pmul, dict):
-        raise LivenessError(f'current INPUTS.json pmul_aot_inputs must be an object: {inputs_file}')
-    if isinstance(pmul, dict):
-        label = f'{store_dir.name}/{current_target.name} (current)'
-        for key, sha in pmul.items():
-            if isinstance(sha, str) and len(sha) == 64 and all(c in '0123456789abcdefABCDEF' for c in sha):
-                shas.setdefault(sha.lower(), f'{label} pmul_aot_inputs.{key}')
-    return revs, shas
+    return revs
 
 
 def _frozen_usage(cache_root: Path, warn) -> str:
@@ -10103,7 +10086,7 @@ def _frozen_usage(cache_root: Path, warn) -> str:
             return ''
         device = builds.stat().st_dev
         for root in builds.iterdir():
-            if root.name not in PLACEMENT_ROOTS and not root.name.startswith('pmul399-'):
+            if root.name not in PLACEMENT_ROOTS:
                 continue
             info = root.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
@@ -10126,20 +10109,19 @@ def _frozen_usage(cache_root: Path, warn) -> str:
     except (OSError, RecursionError) as error:
         warn(f'frozen placement usage unavailable: {error}')
         return ''
-    summary = f'frozen placement + pmul399-* allocated={gib(allocated)} free={free:.1%}'
+    summary = f'frozen placement allocated={gib(allocated)} free={free:.1%}'
     if allocated >= 150 << 30 or free < 0.10:
         warn(f'{summary} (>=150 GiB or <10% free); review #670 rollback window')
     return summary
 
 
-def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, str]]:
+def _sealed_set_references(builds: Path, warn=log) -> set[str]:
     """Keep external evidence for *every* frozen set, including unpublished sets.
 
     Read only identity fields. No receipt, reference or heartbeat can authorize
     deletion of a placement tree during migration.
     """
     revisions: set[str] = set()
-    evidence: dict[str, str] = {}
     store = builds / 'placement-sets'
     sets = store / 'sets'
 
@@ -10166,15 +10148,8 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
                 or not re.fullmatch('[0-9a-f]{40}', data['revision'])):
             raise ValueError(f'unknown set identity in {entry}')
         revisions.add(data['revision'])
-        pmul = data['pmul_aot_inputs']
-        if not pending and entry.name in pinned and pinned.pop(entry.name) != pmul:
-            raise ValueError(f'PMUL activation disagrees with {entry}')
-        if not isinstance(pmul, dict) or (pmul and set(pmul) != {'sm120', 'sm121', 'worker_union'}):
-            raise ValueError(f'incomplete PMUL identity in {entry}')
-        for role, digest in pmul.items():
-            if not re.fullmatch('[0-9a-f]{64}', digest):
-                raise ValueError(f'bad PMUL digest in {entry}')
-            evidence.setdefault(digest, f'placement-sets/sets/{entry.name} pmul_aot_inputs.{role}')
+        if not pending:
+            pinned.discard(entry.name)
 
     try:
         for directory in (builds, store, sets):
@@ -10183,12 +10158,12 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
             except FileNotFoundError:
                 if directory == sets and list(store.iterdir()):
                     raise ValueError('missing sets directory')
-                return revisions, evidence
+                return revisions
             if not stat.S_ISDIR(mode):
                 raise ValueError(f'invalid directory {directory}')
         # All sets stay frozen during migration. A broken transaction must
-        # also stop cleanup of external PMUL evidence and checkout roots.
-        pinned = {}
+        # also stop cleanup of checkout roots.
+        pinned: set[str] = set()
         if _lstat_mode(store / 'ACTIVE.json') is not None:
             def read_pin(path):
                 return json.loads(_read_regular_bytes_file(path), object_pairs_hook=unique)
@@ -10205,10 +10180,9 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
                     raise ValueError('invalid activation release name')
                 release = read_pin(store / 'releases' / token)
                 if (not isinstance(release, dict) or release['schema'] != 1
-                        or not re.fullmatch('[0-9a-f]{32}', release['set'])
-                        or set(release['pmul']) != {'sm120', 'sm121', 'worker_union'}):
+                        or not re.fullmatch('[0-9a-f]{32}', release['set'])):
                     raise ValueError('invalid activation release')
-                pinned[release['set']] = release['pmul']
+                pinned.add(release['set'])
         # _install writes SET.json last, then renames .pending-* to its key.
         # List sealed names afresh after staging so a concurrent rename cannot
         # hide the set between enumeration and opening its marker.
@@ -10240,7 +10214,7 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
             raise ValueError('missing active, pending or previous placement set')
     except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise LivenessError(f'cannot establish frozen placement references ({store}): {error}') from error
-    return revisions, evidence
+    return revisions
 
 
 def _sealed_slot_commits(builds_dir: Path) -> dict[str, str]:
@@ -10269,71 +10243,16 @@ def _sealed_slot_commits(builds_dir: Path) -> dict[str, str]:
     return commits
 
 
-def _match_pmul_or_sparkinfer(
+def _match_sparkinfer_revision(
     entry: Path,
     active_sparkinfer_revs: set[str],
-    current_pmul_shas: dict[str, str],
 ) -> str:
-    """Protect build dirs matching current/in-flight SparkInfer revision or current pmul_aot_inputs sha256."""
+    """Protect build dirs matching an active or parity SparkInfer revision."""
     name_lower = entry.name.lower()
     for tok in _HEX_TOKEN_RE.findall(name_lower):
         for rev in active_sparkinfer_revs:
             if rev.startswith(tok):
                 return f'active_sparkinfer_revision ({tok})'
-    if not current_pmul_shas or not _is_real_dir(entry):
-        return ''
-    try:
-        root_dev = os.lstat(entry).st_dev
-    except OSError:
-        return ''
-    targeted = (
-        entry / 'roles/sm120/manifest.json',
-        entry / 'roles/sm121/manifest.json',
-        entry / 'PROGRAMS.json',
-        entry / 'worker/PROGRAMS.json',
-        entry / 'share/PROGRAMS.json',
-    )
-    checked: set[Path] = set()
-    for candidate_file in targeted:
-        try:
-            st = os.lstat(candidate_file)
-            if st.st_dev != root_dev or not stat.S_ISREG(st.st_mode) or st.st_size > RECORDED_JSON_MAX_BYTES:
-                continue
-            checked.add(candidate_file)
-            digest = hashlib.sha256(candidate_file.read_bytes()).hexdigest()
-            if digest in current_pmul_shas:
-                return f'referenced_by_current_placement_pmul ({current_pmul_shas[digest]}: {candidate_file.relative_to(entry)})'
-        except OSError:
-            continue
-    stack: list[tuple[Path, int]] = [(entry, 0)]
-    while stack:
-        cur, depth = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for de in it:
-                    try:
-                        if de.is_symlink():
-                            continue
-                        st = de.stat(follow_symlinks=False)
-                        if st.st_dev != root_dev:
-                            continue
-                        if stat.S_ISDIR(st.st_mode):
-                            if de.name in ('target', 'build', 'node_modules', '.git', 'deps', 'incremental') or de.name.startswith('target-'):
-                                continue
-                            if depth + 1 < RECORDED_JSON_MAX_DEPTH:
-                                stack.append((Path(de.path), depth + 1))
-                        elif stat.S_ISREG(st.st_mode) and de.name in PMUL_MANIFEST_NAMES:
-                            p = Path(de.path)
-                            if p in checked:
-                                continue
-                            if st.st_size <= RECORDED_JSON_MAX_BYTES:
-                                digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                                if digest in current_pmul_shas:
-                                    return f'referenced_by_current_placement_pmul ({current_pmul_shas[digest]}: {p.relative_to(entry)})'
-                    except OSError:
-                        continue
-        except OSError:
-            continue
     return ''
 
 
@@ -11594,7 +11513,6 @@ def _plan_host_filesystem(
     wip_slots_map: dict[str, list[str]],
     active_refs: list[dict],
     active_sparkinfer_revs: set[str],
-    current_pmul_shas: dict[str, str],
     scan_cache: dict[Path, tuple[float, int, set[int], str]] | None = None,
     unknown_partial_procs: list[dict] | None = None,
     wip_liveness_block_reasons: list[str] | None = None,
@@ -11700,12 +11618,10 @@ def _plan_host_filesystem(
         if str(x).strip().isdigit()
     }
     builds_dir = real_root / 'builds'
-    host_sparkinfer_revs, host_pmul_shas = _sealed_set_references(builds_dir, warnings.append)
-    archives, parity_revision, parity_pmul = parity_references()
+    host_sparkinfer_revs = _sealed_set_references(builds_dir, warnings.append)
+    archives, parity_revision = parity_references()
     host_sparkinfer_revs.add(parity_revision)
-    host_pmul_shas.update(parity_pmul)
     host_sparkinfer_revs.update(active_sparkinfer_revs)
-    host_pmul_shas.update(current_pmul_shas)
     sealed_commits = _sealed_slot_commits(builds_dir) if _is_real_dir(builds_dir) else {}
     if clone_refs is None:
         clone_refs = _collect_clone_base_refs(builds_dir)
@@ -11771,10 +11687,8 @@ def _plan_host_filesystem(
                         'valid': True,
                     }
                     # I5: fail closed (LivenessError) if current/INPUTS.json is unreadable/malformed!
-                    revs, shas = _read_current_inputs_metadata(real_store, resolved_cur)
+                    revs = _read_current_inputs_metadata(real_store, resolved_cur)
                     host_sparkinfer_revs.update(revs)
-                    for k, v in shas.items():
-                        host_pmul_shas.setdefault(k, v)
             elif current_link.exists():
                 store_invalid_current = True
                 warnings.append(f'non_symlink_current:{current_link}')
@@ -11975,7 +11889,7 @@ def _plan_host_filesystem(
         *,
         wip_instance: str = '',
         slot_name: str = '',
-        check_pmul: bool = False,
+        check_sparkinfer: bool = False,
         sup_info: dict | None = None,
         extra_clone_ignore: set[str] | frozenset[str] = frozenset(),
         min_age_hours: float = 0.0,
@@ -12126,10 +12040,10 @@ def _plan_host_filesystem(
             eff_refs, full_path=str(entry), rel_path=rel, tokens=toks,
             ignore_pids=ignore_busy_pids,
         ))
-        if check_pmul and not cand.reasons:
-            pmul_r = _match_pmul_or_sparkinfer(entry, host_sparkinfer_revs, host_pmul_shas)
-            if pmul_r:
-                cand.reasons.append(pmul_r)
+        if check_sparkinfer and not cand.reasons:
+            si_r = _match_sparkinfer_revision(entry, host_sparkinfer_revs)
+            if si_r:
+                cand.reasons.append(si_r)
         if cand.reasons:
             if sup_info and not early_reclaim:
                 pr = str(sup_info.get('protect_reason') or '')
@@ -12305,7 +12219,7 @@ def _plan_host_filesystem(
                 if cand.reasons and inst_info and inst_info.get('has_surviving_registered') and not inst_info.get('has_unregistered'):
                     _eval_superseded_slots_in(entry, inst)
                 continue
-            cand = eval_fs_candidate(entry, 'build', check_pmul=True)
+            cand = eval_fs_candidate(entry, 'build', check_sparkinfer=True)
             if not cand.reasons:
                 reclaimable.append(cand)
                 continue
@@ -12381,7 +12295,7 @@ def _plan_host_filesystem(
             (kept if cand.reasons else reclaimable).append(cand)
 
     # 7. Scan orphaned per-instance kache-helper-<instance> dirs AND G3 ad-hoc top-level dirs
-    # (NEVER bare kache, kache-helper, SHARED_CACHE_STORES, placement-*, or pmul399-*).
+    # (NEVER bare kache, kache-helper, SHARED_CACHE_STORES, or placement-*).
     # G3 policy: explicitly excluded on the coordinator (`raptor`, is_remote=False) and quant
     # workstation (`maxq`, role='quant-and-cpu-gate') so Clean All never touches controller
     # scratch/venv/export directories; scoped strictly to remote Spark/non-controller hosts
@@ -12403,7 +12317,7 @@ def _plan_host_filesystem(
             (kept if cand.reasons else reclaimable).append(cand)
         elif allow_ad_hoc_cache and _is_ad_hoc_top_dir_name(child.name):
             cand = eval_fs_candidate(
-                child, 'ad_hoc_cache', check_pmul=True, min_age_hours=AD_HOC_CACHE_MIN_AGE_HOURS,
+                child, 'ad_hoc_cache', check_sparkinfer=True, min_age_hours=AD_HOC_CACHE_MIN_AGE_HOURS,
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
@@ -12667,7 +12581,7 @@ def _plan_host_filesystem(
         kind: str,
         *,
         min_age_hours: float = 0.0,
-        check_pmul: bool = False,
+        check_sparkinfer: bool = False,
         wip_instance: str = '',
     ) -> FsCandidate:
         if kind == 'remote_worktree_extra':
@@ -12866,10 +12780,10 @@ def _plan_host_filesystem(
             cm_r = _scan_protected_content_markers(entry, kind=kind)
             if cm_r:
                 cand.reasons.append(cm_r)
-        if check_pmul and not cand.reasons:
-            pmul_r = _match_pmul_or_sparkinfer(entry, host_sparkinfer_revs, host_pmul_shas)
-            if pmul_r:
-                cand.reasons.append(pmul_r)
+        if check_sparkinfer and not cand.reasons:
+            si_r = _match_sparkinfer_revision(entry, host_sparkinfer_revs)
+            if si_r:
+                cand.reasons.append(si_r)
         if cand.reasons:
             cand.newest = st_e.st_mtime
             return cand
@@ -12897,7 +12811,7 @@ def _plan_host_filesystem(
                 if (
                     child.name.startswith('.')
                     or child.name in PROTECTED_BUILD_STORES
-                    or child.name.startswith(('pmul399-', 'wip-'))
+                    or child.name.startswith('wip-')
                     or _is_wip_instance_lock_file(child.name)
                 ):
                     continue
@@ -12906,7 +12820,7 @@ def _plan_host_filesystem(
                     continue
                 cand = eval_secondary_candidate(
                     child, real_legacy_root, 'legacy_build',
-                    min_age_hours=LEGACY_BUILD_MIN_AGE_HOURS, check_pmul=True,
+                    min_age_hours=LEGACY_BUILD_MIN_AGE_HOURS, check_sparkinfer=True,
                 )
                 (kept if cand.reasons else reclaimable).append(cand)
         leg_wip_run = real_legacy_root / 'wip-run'
@@ -12936,7 +12850,7 @@ def _plan_host_filesystem(
                     continue
                 cand = eval_secondary_candidate(
                     child, state_root, 'work_scratch',
-                    min_age_hours=WORK_SCRATCH_MIN_AGE_HOURS, check_pmul=True,
+                    min_age_hours=WORK_SCRATCH_MIN_AGE_HOURS, check_sparkinfer=True,
                 )
                 (kept if cand.reasons else reclaimable).append(cand)
 
@@ -12965,7 +12879,7 @@ def _plan_host_filesystem(
                         continue
                     cand = eval_secondary_candidate(
                         t_child, state_root, 'remote_task_snapshot',
-                        min_age_hours=REMOTE_TASK_SNAPSHOT_MIN_AGE_HOURS, check_pmul=True,
+                        min_age_hours=REMOTE_TASK_SNAPSHOT_MIN_AGE_HOURS, check_sparkinfer=True,
                     )
                     (kept if cand.reasons else reclaimable).append(cand)
 
@@ -13000,7 +12914,7 @@ def _plan_host_filesystem(
                 continue
             cand = eval_secondary_candidate(
                 child, real_var_tmp_root, 'remote_var_tmp',
-                min_age_hours=REMOTE_VAR_TMP_MIN_AGE_HOURS, check_pmul=True,
+                min_age_hours=REMOTE_VAR_TMP_MIN_AGE_HOURS, check_sparkinfer=True,
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
@@ -13018,7 +12932,7 @@ def _plan_host_filesystem(
                 continue
             cand = eval_secondary_candidate(
                 child, wt_extra_root, 'remote_worktree_extra',
-                min_age_hours=REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS, check_pmul=True,
+                min_age_hours=REMOTE_WORKTREE_EXTRA_MIN_AGE_HOURS, check_sparkinfer=True,
             )
             (kept if cand.reasons else reclaimable).append(cand)
 
@@ -14704,7 +14618,6 @@ def run_host_agent(payload: dict) -> dict:
     source_checkout_attribution: dict | None = dict(raw_src_attr) if isinstance(raw_src_attr, dict) else None
     active_refs = list(payload.get('active_refs') or [])
     active_sparkinfer_revs = {str(r).lower() for r in (payload.get('active_sparkinfer_revs') or []) if r}
-    current_pmul_shas = {str(k).lower(): str(v) for k, v in (payload.get('current_pmul_shas') or {}).items()}
     open_pr_commits = payload.get('open_pr_commits')  # dict[str, int] or None
     approved_container_ids = payload.get('approved_container_ids')  # list[str] or None
     approved_paths = payload.get('approved_paths')  # list[str] or None
@@ -15237,7 +15150,6 @@ def run_host_agent(payload: dict) -> dict:
                     wip_slots_map=wip_slots_map,
                     active_refs=plan_active_refs,
                     active_sparkinfer_revs=active_sparkinfer_revs,
-                    current_pmul_shas=current_pmul_shas,
                     scan_cache=scan_cache,
                     unknown_partial_procs=unknown_partial_procs,
                     wip_liveness_block_reasons=wip_liveness_block_reasons,
@@ -15991,7 +15903,6 @@ def run_host_agent(payload: dict) -> dict:
                     wip_slots_map=wip_slots_map,
                     active_refs=phase2_active_refs,
                     active_sparkinfer_revs=active_sparkinfer_revs,
-                    current_pmul_shas=current_pmul_shas,
                     scan_cache=scan_cache,
                     wip_liveness_block_reasons=wip_liveness_block_reasons,
                     wip_liveness_blocks=wip_liveness_blocks,
@@ -16131,10 +16042,10 @@ def run_host_agent(payload: dict) -> dict:
                         'remote_task_snapshot', 'remote_var_tmp', 'remote_worktree_extra',
                     ):
                         try:
-                            _, revision, pmul = parity_references()
+                            _, revision = parity_references()
                         except LivenessError as error:
                             return _abort_result(f'parity recheck: {error}')
-                        pin_r = _match_pmul_or_sparkinfer(cand.path, {revision}, pmul)
+                        pin_r = _match_sparkinfer_revision(cand.path, {revision})
                     if pin_r:
                         if cand.kind == 'wip_root' and c_inst_p:
                             skipped_cycle_insts.add(c_inst_p)
@@ -16145,7 +16056,7 @@ def run_host_agent(payload: dict) -> dict:
                         continue
                     if cand.kind in ('placement_staging', 'placement_publication'):
                         try:
-                            archives, _, _ = parity_references()
+                            archives, _ = parity_references()
                             sym_r = parity_reason(cand.path, archives, staging=cand.kind == 'placement_staging')
                             sym_r = sym_r or _placement_symlink_recheck(cand.path)
                         except LivenessError as error:

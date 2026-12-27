@@ -62,8 +62,8 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
             weights: vec![(EmbeddingHome::Device(0), WeightInventory { ranks: gpus, owners: vec![],
                 core_loading: Default::default(), dense_mount: Default::default() })],
             hooks: (0..gpus).map(|rank| HookBuffers { device: rank as u8, maximum_pages: 1,
-                native: None, core: None, shared_workspace: None, }).collect(),
-            embedding_read: None, native_load: None, static_w8a8_mlp: false,
+                core: None }).collect(),
+            embedding_read: None, static_w8a8_mlp: false,
         },
         draft: DraftFacts::default(), scratch: Default::default(),
         context_scratch: (gpus == 2).then(super::super::GlmContext::default),
@@ -99,7 +99,6 @@ fn decode_graphs_off_disables_both_rank_reserves() {
         decode_graphs: false,
         decode_rows: super::super::DECODE_ROWS as u32,
         attention: AttentionPlacement::Heads,
-        exlr8_native: false,
         static_w8a8_mlp: false,
     };
     let graphs = StartupGraphs::with_family(
@@ -188,7 +187,6 @@ fn target_checkpoint_facts_use_exact_inventory_and_preserve_embedding_alternativ
     assert_eq!(target.embedding_read.unwrap().pinned_bytes(),
         cuteafd_loader_placement::shared::dense_read::ReadBatch::new(cfg.vocab_size, cfg.hidden * 2, cfg.hidden * 2,
             cuteafd_loader_placement::shared::dense_read::STEP_BYTES).unwrap().pinned_bytes());
-    assert!(target.native_load.is_none());
     for homes in [vec![], vec![EmbeddingHome::Device(0); 2]] {
         assert!(TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false, &homes, None).is_err());
     }
@@ -512,74 +510,17 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
 }
 
 #[test]
-fn native_load_keeps_exact_banks_and_serializes_ranks_without_host_cache_double_charge() {
-    use cuteafd_loader_placement::{plan::exlr8::dense::DensePlan, plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-    use super::super::local_physical::LocalStorage;
-    let dense = (0..2).map(|rank| DensePlan { rank, world: 2, tensors: vec![],
-        resident_bytes: 0, pinned_staging_bytes: (rank + 1) * 1_048_576,
-        cached_rows_bytes: (rank + 1) * 8_388_608,
-        read_staging_bytes: (rank + 1) * 9_437_184 }).collect::<Vec<_>>();
-    let vocabulary = DensePlan { rank: 0, world: 2, tensors: vec![], resident_bytes: 0,
-        pinned_staging_bytes: 32 << 20, cached_rows_bytes: 0, read_staging_bytes: 32 << 20 };
-    let plans = (0..2).map(|rank| (1..3).map(|layer| Residency {
-        layer, world: 2, rank, hidden: 64, experts: 1, units: 2, set: ExpertSet::Shared,
-        set_id: String::new(), manifest: String::new(), loads: vec![], signs: [vec![], vec![]],
-        signs_offsets: [0, 0], pointers_offset: 0, bits_offset: 0, compact_offsets: [0; 2],
-        resident_bytes: 4096, payload_bytes: 0, staging_bytes: (rank + layer) * 32,
-    }).collect::<Vec<_>>()).collect::<Vec<_>>();
-    let refs = dense.iter().collect::<Vec<_>>();
-    assert_eq!(DensePlan::mount_staging_bytes(&refs).unwrap(), (2 << 20, 16 << 20));
-    assert!(DensePlan::mount_staging_bytes(&[&dense[1], &dense[0]]).is_err());
-    let mount = NativeLoad::new(&refs, &vocabulary, &plans, LocalStorage::Mount).unwrap();
-    mount.validate_vocabulary(0).unwrap();
-    assert!(mount.validate_vocabulary(1).is_err());
-    for plan in &plans { mount.validate_shared(plan).unwrap(); }
-    let mut changed = plans[0].clone();
-    changed[0].staging_bytes += 1;
-    assert!(mount.validate_shared(&changed).is_err());
-    changed[0].staging_bytes -= 1;
-    changed[0].world = 1;
-    assert!(mount.validate_shared(&changed).is_err());
-    assert_eq!(mount.groups.len(), 33);
-    assert_eq!(mount.groups[0].members.len(), 1);
-    assert_eq!(mount.groups[0].peak(), 2 << 20,
-        "one reused Mount bank, not two ranks or the mixed-domain aggregate");
-    assert_eq!(mount.sync_upload_bytes, 1 * 2 * 3 * 3 * 8);
-    assert_eq!(mount.coarse_overcharge_bytes, 32 * 96);
-    let mut ids = BTreeSet::new();
-    for group in &mount.groups[1..] {
-        assert_eq!(group.members.len(), 4);
-        assert_eq!(group.peak(), 96);
-        for owner in &group.members {
-            assert!(ids.insert(owner.id.clone()));
-            assert_eq!(owner.location, Location::PINNED);
-            assert_eq!(owner.lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
-        }
-    }
-    assert_eq!(ids.len(), 128);
-    let push = NativeLoad::new(&refs, &vocabulary, &plans, LocalStorage::Push).unwrap();
-    assert_eq!(push.groups.len(), 32,
-        "Push does not also create the native Mount bank; shared experts still load separately");
-    assert_eq!(push.coarse_overcharge_bytes, 0);
-    let components = mount.components(1);
-    assert_eq!(components.iter().filter(|component|
-        matches!(component.kind, ComponentKind::Sequential(_))).count(), 33);
-}
-
-#[test]
-fn production_native_sync_bank_is_one_maximum_not_one_copy_per_rank_or_layer() {
+fn production_sync_bank_is_one_maximum_not_one_copy_per_rank_or_layer() {
     let cfg = cfg();
     let prefill = PrefillShape { rows: 128, waves: 3 };
     let mut input = production_input(&cfg, 2, 4, prefill);
     input.sync_upload_bytes = 4096;
-    input.target.native_load = Some(NativeLoad { gpus: 2, sync_upload_bytes: 8192,
-        coarse_overcharge_bytes: 0, groups: vec![] });
     let prepared = input.prepare().unwrap();
     let solved = prepared.admit(request()).unwrap().solved;
     let banks = solved.facts.allocations.iter().filter(|owner| owner.id == "glm.load.sync_h2d")
         .collect::<Vec<_>>();
     assert_eq!(banks.len(), 1);
-    assert_eq!(banks[0].bytes, 8192.max(4096 * cfg.qk_rope_head_dim as u64 * 4));
+    assert_eq!(banks[0].bytes, 4096.max(4096 * cfg.qk_rope_head_dim as u64 * 4));
 }
 
 #[test]
@@ -640,7 +581,7 @@ fn production_whole_local_has_no_pair_owners_and_rejects_wrong_world() {
     let source = LocalPhysicalSource::test_source(1, cfg.first_moe_layer..cfg.layers, 128);
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
         max_rows: 128, lanes: 3, storage: LocalStorage::Mount, route_checks: true,
-        peer_diagnostics: true, activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16 };
+        peer_diagnostics: true };
     let mut input = production_input(&cfg, 1, 4, prefill);
     input.local = Some((&source, physical.clone()));
     let mut req = request();
@@ -648,7 +589,7 @@ fn production_whole_local_has_no_pair_owners_and_rejects_wrong_world() {
     let admitted = input.prepare().unwrap().admit(req).unwrap();
     assert_eq!(admitted.placement.onboard_layers, 1);
     assert!(admitted.solved.facts.allocations.iter().any(|owner|
-        owner.id == format!("glm.expert.routed.rank.0.weight.{}.backing", cfg.first_moe_layer)));
+        owner.id == format!("glm.expert.routed.rank.0.weight.{}", cfg.first_moe_layer)));
     assert!(admitted.solved.facts.allocations.iter().all(|owner|
         owner.location != Location::coordinator(1)
             && !owner.id.contains(".peer.") && !owner.id.contains(".checks.")

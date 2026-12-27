@@ -197,8 +197,7 @@ pub fn admit_workers<'a, T>(
     ensure!(
         (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world)
             && process.spark_rank_caps.len() >= world
-            && process.links.is_empty()
-            && process.spark_candidates.is_empty(),
+            && process.links.is_empty(),
         "invalid FITQ Spark owners"
     );
     let working = GlmfWorkingSet::candidate(&input, first)?;

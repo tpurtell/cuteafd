@@ -25,7 +25,7 @@ fn inputs(cfg: &KimiK3Config) -> Inputs<'_, 2> {
             &KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config()).unwrap(), 4096, 2048, 1_048_576,
             NativeScratch { kda: 1024, mla: [512, 0, 1024] }, 2).unwrap()); 2],
         fixed: (0..2).map(|rank| Demand::new(rank as u8, Category::Workspace, "native engine buffers", 1 << 20, Basis::Exact)).collect(),
-        startup: vec![], pool_bounded: vec![], rtx: None, pmul_host: Vec::new(),
+        startup: vec![], pool_bounded: vec![], rtx: None,
         spark_budget: Some(SparkBudgetInventory {
             load_owners: Vec::new(), rank_budgets: Vec::new(),
             layers: cfg.dense.iter().enumerate().filter_map(|(layer, dense)| (!dense).then_some(layer)).collect(),

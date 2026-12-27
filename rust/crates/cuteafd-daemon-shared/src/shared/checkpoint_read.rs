@@ -29,9 +29,6 @@ fn read_into(checkpoint: &Checkpoint, tensor: &CheckpointTensor, path: &Path, ds
         "tensor {name:?} has {} bytes, expected {}", tensor.meta.byte_length, dst.len());
     std::fs::File::open(path)?.read_exact_at(dst, tensor.meta.byte_offset)
         .with_context(|| format!("reading coordinator tensor {name}"))?;
-    if let Some(checksums) = checkpoint.dense_block_checksums(name)? {
-        checksums.verify_rows(0, dst)?;
-    }
     Ok(())
 }
 

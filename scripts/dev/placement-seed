@@ -2,7 +2,7 @@
 """Seed immutable development groups from an independently verified placement-offline stage.
 
 Run on raptor at the clean parity-tested HEAD. Supply the plan, four pins
-from review, retained PMUL packets and fresh trusted fleet observations.
+from review, and fresh trusted fleet observations.
 Use a new private journal directory per attempt, then --resume with the
 same inputs after interruption. This command never writes a current link.
 """
@@ -15,8 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts.lib import placement_journal, placement_parity_receipt as parity
-from scripts.lib.placement_groups import selection as selectors, toolchain
+from scripts.lib import placement_journal
+from scripts.lib.placement_groups import toolchain
 from scripts.lib.placement_groups.identity import canonical, hexdigest, parse
 
 
@@ -26,7 +26,6 @@ def run(args):
     args.recorded = False
     checked = runpy.run_path(str(ROOT / "scripts/build/placement-offline.py"))["bind_plan"](args)
     selection, groups = checked()
-    packets = (args.pmul_root, args.pmul_worker)
 
     def revalidate():
         if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=ROOT).strip() != args.head:
@@ -39,14 +38,11 @@ def run(args):
             raise ValueError("placement seed compiler differs from the reviewed toolchain lock")
         if checked() != (selection, groups):
             raise ValueError("placement seed inputs changed")
-        if (selectors.pmul(*packets) != selection.pmul_aot_inputs
-                or selection.pmul_aot_inputs != parity.archive_spec()["pmul"]):
-            raise ValueError("placement seed requires the reviewed PMUL packets")
 
     snapshot = placement_journal.seed_journaled(
         args.destination, args.stage / "placement-offline", selection, groups, hexdigest(args.receipt_xxh128),
         args.policy, args.policy_sha256, args.attempt, args.reports, directory=args.journal,
-        packets=packets, revalidate=revalidate, resume=args.resume)
+        revalidate=revalidate, resume=args.resume)
     return dict(head=args.head, groups=len(groups), views=len(snapshot.files),
                 set_xxh128=snapshot.directory.name, receipt_xxh128=snapshot.receipt_xxh128,
                 receipt_bytes=snapshot.receipt_bytes)
@@ -58,7 +54,7 @@ def main():
     for option in ("head", "declarations-xxh128", "receipts-xxh128", "set-xxh128", "receipt-xxh128",
                    "policy-sha256", "attempt"):
         parser.add_argument("--" + option, required=True)
-    for option in ("stage", "destination", "plan", "pmul-root", "pmul-worker", "journal", "policy"):
+    for option in ("stage", "destination", "plan", "journal", "policy"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("reports", type=Path, nargs="+")

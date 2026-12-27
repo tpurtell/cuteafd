@@ -56,7 +56,7 @@ pub fn mount<'a>(
         rank < ranks && cuteafd_core::expert_geometry() == geometry,
         "invalid GLM Flash Spark rank or geometry"
     );
-    selection.validate_for(&WorkerIdentity::from_view(view, geometry, world, None)?)?;
+    selection.validate_for(&WorkerIdentity::from_view(view, geometry, world)?)?;
     ensure!(
         !selection.push_weights()
             && selection.remote_engram().is_none()
@@ -282,7 +282,7 @@ fn glmf_fitq2_spark_live_mount() -> Result<()> {
         executions,
     )?;
     let owners = model.executions.owners().count();
-    let identity = WorkerIdentity::from_view(&view, geometry, world, None)?;
+    let identity = WorkerIdentity::from_view(&view, geometry, world)?;
     let selection = WorkerSelection::new(identity, &layers)?
         .with_model(model)?
         .with_fitq_prefill(Policy::Exact);

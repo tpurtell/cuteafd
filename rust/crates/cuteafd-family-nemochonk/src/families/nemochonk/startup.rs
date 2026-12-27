@@ -1505,7 +1505,6 @@ pub(super) fn with_runtime<T>(
                         &working,
                         peers.len(),
                         model,
-                        None,
                     )?
                     .with_fitq_prefill(Some(catalog), resolved.routed_prefill)
                     .with_execution_owners(solved_owners)?
@@ -2697,7 +2696,6 @@ mod tests {
             &working,
             2,
             model.clone(),
-            None,
         )
         .err()
         .context("pre-export NemoChonk EXL3 plan_view must fail closed")?;
@@ -4072,9 +4070,8 @@ mod tests {
             for assignment in admission.assignments_for_test() {
                 assert_eq!(assignment.slices.len(), working.spark_layers.len());
                 for slice in &assignment.slices {
-                    let legacy = slice.legacy().expect("FITQ 2.0 legacy slice");
                     assert!(
-                        legacy.projection_counts.iter().all(|c| c[0] == 0),
+                        slice.projection_counts.iter().all(|c| c[0] == 0),
                         "{label}: ungated NemoChonk Spark slice must have gate_count == 0"
                     );
                 }
@@ -4810,8 +4807,8 @@ mod tests {
             assert_eq!(admitted.assignments_for_test().len(), 2);
             for a in admitted.assignments_for_test() {
                 assert_eq!(a.slices.len(), 2);
-                assert_eq!(a.slices[0].legacy().unwrap().layer, 3);
-                assert_eq!(a.slices[1].legacy().unwrap().layer, 5);
+                assert_eq!(a.slices[0].layer, 3);
+                assert_eq!(a.slices[1].layer, 5);
             }
         }
         Ok(())

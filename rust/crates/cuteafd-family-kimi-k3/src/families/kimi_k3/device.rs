@@ -24,27 +24,22 @@ pub struct Plane {
     pub width: usize,
 }
 
-/// TP2 publications keep native, transformed-basis, and shared-K2 F32 arithmetic distinct.
+/// TP2 publications keep native and transformed-basis arithmetic distinct.
 #[derive(Clone, Copy)]
 pub(super) enum CorePartial {
     K6Bf16(CuteafdDeviceBuffer),
     NativeF32(CuteafdDeviceBuffer),
-    /// Native EXLR8 v4 K2 shared-expert `down_tp2_core` F32 partial `[rows, 7168]`.
-    /// Travels in full F32 on the wire and is summed in F32 across ranks BEFORE `down_tp2_egress`.
-    SharedK2F32(CuteafdDeviceBuffer),
 }
-/// Native/K6 partials narrow to BF16 on the wire; SharedK2 stays full F32 for pre-egress sum.
+/// Native and K6 partials narrow to BF16 on the wire.
 #[derive(Clone, Copy)]
 pub(super) enum CoreWire {
     K6Bf16(CuteafdDeviceBuffer),
     NativeBf16(CuteafdDeviceBuffer),
-    SharedK2F32(CuteafdDeviceBuffer),
 }
 
 pub(super) enum CoreMeet {
     Native { peer_bf16: CuteafdDeviceBuffer },
     K6 { local: CuteafdDeviceBuffer, peer: CuteafdDeviceBuffer },
-    SharedK2F32 { local: CuteafdDeviceBuffer, peer: CuteafdDeviceBuffer },
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +62,7 @@ impl CorePartial {
     pub(super) fn validate(self, shape: CoreShape, device: i32) -> Result<()> {
         let (buffer, bytes) = match self {
             Self::K6Bf16(buffer) => (buffer, shape.bf16_bytes),
-            Self::NativeF32(buffer) | Self::SharedK2F32(buffer) => (buffer, shape.f32_bytes),
+            Self::NativeF32(buffer) => (buffer, shape.f32_bytes),
         };
         ensure!(!buffer.ptr.is_null(), "Kimi local partial pointer is null");
         ensure!(buffer.device_id == device, "Kimi local partial on wrong device");
@@ -80,7 +75,6 @@ impl CorePartial {
         Ok(match self {
             Self::K6Bf16(_) => CoreWire::K6Bf16(view(slot, 0, shape.bf16_bytes)?),
             Self::NativeF32(_) => CoreWire::NativeBf16(view(slot, 0, shape.bf16_bytes)?),
-            Self::SharedK2F32(_) => CoreWire::SharedK2F32(view(slot, 0, shape.f32_bytes)?),
         })
     }
 
@@ -88,7 +82,6 @@ impl CorePartial {
         self.validate(shape, device)?;
         let (peer, expected_wire_bytes) = match wire {
             CoreWire::K6Bf16(b) | CoreWire::NativeBf16(b) => (b, shape.bf16_bytes),
-            CoreWire::SharedK2F32(b) => (b, shape.f32_bytes),
         };
         ensure!(!peer.ptr.is_null(), "Kimi received partial pointer is null");
         ensure!(peer.device_id == device, "Kimi received partial on wrong device");
@@ -96,7 +89,6 @@ impl CorePartial {
         match (self, wire) {
             (Self::NativeF32(_), CoreWire::NativeBf16(_)) => Ok(CoreMeet::Native { peer_bf16: peer }),
             (Self::K6Bf16(local), CoreWire::K6Bf16(_)) => Ok(CoreMeet::K6 { local, peer }),
-            (Self::SharedK2F32(local), CoreWire::SharedK2F32(_)) => Ok(CoreMeet::SharedK2F32 { local, peer }),
             _ => bail!("Kimi peer partial precision/basis differs between ranks"),
         }
     }
@@ -447,7 +439,6 @@ pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Resu
 /// before measuring its CUDA baseline; this allocates no family tensor storage.
 /// The shared layer executor, not this table, owns cross-device ordering.
 pub struct NativePrograms<'a> {
-    pub source_programs: &'a Programs<'a>,
     pub device: Device<'a>,
     pub w8: W8<'a>,
     pub norm: KimiRmsNorm<'a>,
@@ -460,27 +451,12 @@ pub struct NativePrograms<'a> {
     pub wire: KimiExpertInput<'a>,
     pub add: Bf16Add<'a>,
     pub core:Option<super::core_runtime::CorePrograms<'a>>,
-    pub shared_k2: Option<super::core_runtime::SharedPmulK2Executor<'a>>,
     pub packing_cap: usize,
     graph_core: cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat,
     ranks: usize,
     decode_rows: usize,
     scratch: NativeScratch,
     wire_grid: crate::shared::launch_grid::Fp8QuantizeGrid,
-}
-
-pub const SHARED_K2_LIVE_INELIGIBLE: &str =
-    "Kimi native EXLR8 v4 K2 shared-expert FFN does not yet support zero-waste live-row decode graph buckets";
-
-fn check_shared_k2_live_eligibility(shared_k2: bool, ineligible: &mut Vec<String>) {
-    if shared_k2 {
-        ineligible.push(SHARED_K2_LIVE_INELIGIBLE.to_owned());
-    }
-}
-
-fn ensure_shared_k2_exact_rows(live_rows_ptr: *const u32) -> Result<()> {
-    ensure!(live_rows_ptr.is_null(), "{SHARED_K2_LIVE_INELIGIBLE}");
-    Ok(())
 }
 
 impl NativePrograms<'_> {
@@ -522,7 +498,6 @@ impl NativePrograms<'_> {
                 missing.push(sym.to_owned());
             }
         }
-        check_shared_k2_live_eligibility(self.shared_k2.is_some(), &mut ineligible);
         ineligible.sort();
         ineligible.dedup();
         missing.sort();
@@ -672,16 +647,13 @@ impl<'a> NativePrograms<'a> {
                     .chain(dsa.iter().flat_map(|dsa| dsa.partial.iter().flatten()
                         .map(|partial| [0, partial.scratch_bytes(), 0]))))?;
             let core = super::core_runtime::CorePrograms::load_for_ranks_rows(programs, cfg, inventory, rows, cache_format, ranks, decode_rows)?;
-            let shared_k2 = inventory.shared_pmul_k2
-                .then(|| super::core_runtime::SharedPmulK2Executor::load(programs, ranks))
-                .transpose()?;
             ensure!(core.as_ref().map_or(0, |core| core.native_scratch) as u64 == native.fp8_scratch_bytes,
                 "Kimi runtime native scratch differs from exact shared manifest charge");
-            Ok(Self { device, source_programs: programs, w8: W8::load_for_ranks(cfg, programs, ffn_mode, ranks)?, norm: KimiRmsNorm::load(programs, cfg.hidden)?,
+            Ok(Self { device, w8: W8::load_for_ranks(cfg, programs, ffn_mode, ranks)?, norm: KimiRmsNorm::load(programs, cfg.hidden)?,
                 kda, commit: if cfg.dsa.is_some() { KimiKdaCommit::load_k31_rows(programs, heads, decode_cap)? }
                     else { KimiKdaCommit::load_heads_rows(programs, heads, decode_cap)? }, mla, dsa, latent: KimiLatent::load(programs)?,
                 router: KimiRouter::load(programs)?, wire: KimiExpertInput::load(programs)?,
-                add: device.library.bf16_add()?, core, shared_k2, packing_cap, ranks, decode_rows, scratch,
+                add: device.library.bf16_add()?, core, packing_cap, ranks, decode_rows, scratch,
                 graph_core: cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::from_inventory(inventory),
                 wire_grid: crate::shared::launch_grid::Fp8QuantizeGrid::new(device.library.sm_count()?, None)? })
         })
@@ -721,15 +693,7 @@ impl<'a> NativePrograms<'a> {
             stages = core.native_inventory.split_stages(stages, unit, self.ranks, cfg.dense_intermediate);
             stages.extend(core.native_inventory.native_attention_stages(rows, self.ranks)?);
             if core.native_scratch != 0 { stages.insert("native attention FP8 scratch", core.native_scratch); }
-            if self.shared_k2.is_some() {
-                let inv = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
-                stages.extend(inv.shared_k2_stages(rows, unit, self.ranks)?);
-            }
             layout.base = layout.base.with_core_stages(stages)?;
-            layout.bytes()?;
-        } else if self.shared_k2.is_some() {
-            let inv = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory { shared_pmul_k2: true, ..Default::default() };
-            layout.base = layout.base.with_core_stages(inv.shared_k2_stages(rows, unit, self.ranks)?)?;
             layout.bytes()?;
         }
         Ok(layout)
@@ -2468,10 +2432,7 @@ impl<'a> LocalLane<'a> {
     }
     pub fn native_ffn(&self,layer:usize)->Result<bool> {
         let weights = self.layer(layer)?;
-        Ok(weights.is_core("ffn.down") || weights.native.contains_key("ffn.down") || weights.shared_k2.is_some())
-    }
-    fn shared_k2_ffn(&self, layer: usize) -> Result<bool> {
-        Ok(self.layer(layer)?.shared_k2.is_some())
+        Ok(weights.is_core("ffn.down") || weights.native.contains_key("ffn.down"))
     }
     fn native_f32_ffn(&self, layer: usize) -> Result<bool> {
         Ok(self.layer(layer)?.native.get("ffn.down").is_some_and(|weight| weight.layout.ranks == 2))
@@ -2489,9 +2450,7 @@ impl<'a> LocalLane<'a> {
         } else {self.plane("attention output",rows,7168)}
     }
     pub(super) fn core_partial(&self, layer:usize, ffn:bool, rows:usize)->Result<CorePartial> {
-        if ffn && self.shared_k2_ffn(layer)? {
-            Ok(CorePartial::SharedK2F32(self.ffn_result(layer, rows)?))
-        } else if (ffn && self.native_f32_ffn(layer)?) || (!ffn && self.native_f32_attention(layer)?) {
+        if (ffn && self.native_f32_ffn(layer)?) || (!ffn && self.native_f32_attention(layer)?) {
             Ok(CorePartial::NativeF32(if ffn { self.ffn_result(layer,rows)? } else { self.attention_result(layer,rows)? }))
         } else {
             Ok(CorePartial::K6Bf16(if ffn { self.ffn_result(layer,rows)? } else { self.attention_result(layer,rows)? }))
@@ -2539,8 +2498,7 @@ impl<'a> LocalLane<'a> {
             "attention_share":format!("{:?}",self.layer(layer)?.attention)}))
     }
     pub(super) fn ffn_result(&self,layer:usize,rows:usize)->Result<CuteafdDeviceBuffer> {
-        if self.shared_k2_ffn(layer)? && self.kda.heads() == 48 { view(self.lane.buffer("shared k2 partial")?, 0, rows * 7168 * 4) }
-        else if self.native_f32_ffn(layer)? { view(self.lane.buffer("native FFN F32 partial")?, 0, rows * 7168 * 4) }
+        if self.native_f32_ffn(layer)? { view(self.lane.buffer("native FFN F32 partial")?, 0, rows * 7168 * 4) }
         else if self.native_ffn(layer)? && self.kda.heads() == 48 {view(self.lane.buffer("K6 FFN partial")?,0,rows*7168*2)}
         else {self.plane("ffn output",rows,7168)}
     }
@@ -2686,57 +2644,14 @@ impl<'a> LocalLane<'a> {
         })
     }
 
-    fn ffn_shared_k2(&self, layer: usize, rows: usize) -> Result<()> {
-        ensure_shared_k2_exact_rows(self.live_rows_ptr())?;
-        let weights = self.layer(layer)?;
-        let shared = weights.shared_k2.as_ref().context("Kimi shared K2 weights absent")?;
-        let exec = self.programs.shared_k2.as_ref().context("Kimi shared K2 executor not resolved")?;
-        let stream = self.stream();
-        let partial = view(self.lane.buffer("shared k2 partial")?, 0, rows * 7168 * 4)?;
-        stream.device.run(|| {
-            exec.ffn_partial(
-                rows,
-                self.plane("normalized", rows, 7168)?,
-                shared,
-                self.lane.buffer("shared k2 rot")?,
-                self.lane.buffer("shared k2 gate")?,
-                self.lane.buffer("shared k2 up")?,
-                self.lane.buffer("gate-up")?,
-                self.lane.buffer("activated")?,
-                partial,
-                stream.raw,
-            )?;
-            if self.kda.heads() == 96 {
-                exec.finish_tp1(
-                    rows,
-                    partial,
-                    shared,
-                    self.lane.buffer("shared k2 egress")?,
-                    self.plane("ffn output", rows, 7168)?,
-                    stream.raw,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
     /// Native outputs narrow to BF16 on the wire, accumulate in F32 in rank
     /// order, and narrow once. K6 retains its BF16 transformed-basis meet and
-    /// exactly one H128 egress. Shared K2 sums full F32 partials across TP2
-    /// ranks BEFORE `down_tp2_egress`, then narrows once to BF16.
+    /// exactly one H128 egress.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reduce_core(&self,layer:usize,ffn:bool,rows:usize,meet:CoreMeet,
         exchange:&crate::shared::peer_split::PeerExchange<'_>,
         destination:&str,stream:*mut std::ffi::c_void)->Result<()> {
         let output=self.plane(destination,rows,7168)?;
-        if let CoreMeet::SharedK2F32 { local, peer } = meet {
-            ensure!(ffn, "SharedK2F32 peer meet applies only to shared FFN");
-            let shared = self.layer(layer)?.shared_k2.as_ref().context("Kimi shared K2 weights absent")?;
-            let exec = self.programs.shared_k2.as_ref().context("Kimi shared K2 executor not resolved")?;
-            let summed = self.lane.buffer("shared k2 summed")?;
-            let egress = self.lane.buffer("shared k2 egress")?;
-            return exec.reduce_tp2(self.rank, rows, local, peer, shared, summed, egress, output, stream);
-        }
         let programs=self.programs.core.as_ref().context("Kimi core programs not resolved")?;
         let reduced=self.lane.buffer("K6 reduced")?;
         match meet {
@@ -2754,7 +2669,6 @@ impl<'a> LocalLane<'a> {
                 let (rank0,rank1)=if self.rank==0 {(local,peer)}else{(peer,local)};
                 programs.projection(weight)?.reduced(&programs.core_add,rows,rank0,rank1,reduced,weight,output,stream)
             }
-            CoreMeet::SharedK2F32 { .. } => unreachable!(),
         }
     }
 
@@ -2862,7 +2776,6 @@ impl<'a> LocalLane<'a> {
 
     fn ffn_body(&mut self, layer: usize, rows: usize) -> Result<()> {
         let weights = self.layer(layer)?;
-        if weights.shared_k2.is_some() { return self.ffn_shared_k2(layer, rows); }
         if weights.native.contains_key("ffn.down") { return self.ffn_fp8(layer, rows); }
         if weights.is_core("ffn.down") { self.ffn_core(layer, rows)?; return Ok(()) }
         let output = self.plane("ffn output", rows, 7168)?;
@@ -5314,7 +5227,7 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         let cfg=KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem="language_model.lm_head".to_owned();
-        let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{stem,bits:6,
+        let core=CoreInventory { selected_core_view: None, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{stem,bits:6,
             codebook:Exl3Codebook::Mcg,shape:[cfg.vocab_size,cfg.hidden],stored_outputs:cfg.vocab_size,
             source_bytes:0,split:CoreSplit::Whole})])};
         for rows in [1,8,64,4096] {
@@ -5333,7 +5246,7 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
         let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
         let stem = "language_model.lm_head".to_owned();
-        let core = CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
+        let core = CoreInventory { selected_core_view: None, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
             stem, bits: 6, codebook: Exl3Codebook::Mcg, shape: [cfg.vocab_size, cfg.hidden],
             stored_outputs: cfg.vocab_size, source_bytes: 0, split: CoreSplit::Whole })]) };
         for rows in [1, 64, 8256] {
@@ -5907,56 +5820,6 @@ mod expert_usage_tests {
     }
 
     #[test]
-    fn shared_k2_tp2_partial_wire_and_meet_are_full_f32_and_refuse_bf16_basis() -> Result<()> {
-        use cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory;
-        let cfg = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
-        let mut core = CoreInventory::default();
-        core.shared_pmul_k2 = true;
-        assert!(core.needs_f32_peer_receive(2));
-        assert!(!core.needs_f32_peer_receive(1));
-
-        // TP2 lane layout includes shared K2 partial, summed, egress, and phase-arena rot/gate/up.
-        let scratch = NativeScratch { kda: 4096, mla: [512, 0, 1024] };
-        let base = cuteafd_loader_kimi_k3::families::kimi_k3::allocation::NativeLaneLayout::for_ranks(
-            &cfg, 8256, 2752, 1_048_576, scratch, 2,
-        )?
-        .with_core_stages(core.shared_k2_stages(8256, 2752, 2)?)?;
-        assert_eq!(base.operands["shared k2 partial"], 8256 * 7168 * 4);
-        assert_eq!(base.operands["shared k2 summed"], 2752 * 7168 * 4);
-        assert_eq!(base.operands["shared k2 egress"], 2752 * 7168 * 4);
-        assert!(base.arena_offsets.contains_key("shared k2 rot"));
-        assert!(base.arena_offsets.contains_key("shared k2 gate"));
-        assert!(base.arena_offsets.contains_key("shared k2 up"));
-
-        // Full F32 wire bytes on TP2 before down_egress; rejects mixing BF16/K6 and SharedK2F32.
-        let shape = CoreShape::new(16)?;
-        let f32_slot = CuteafdDeviceBuffer {
-            ptr: 0x1000 as *mut std::ffi::c_void,
-            bytes: shape.f32_bytes,
-            device_id: 0,
-            flags: 0,
-        };
-        let bf16_slot = CuteafdDeviceBuffer {
-            ptr: 0x2000 as *mut std::ffi::c_void,
-            bytes: shape.bf16_bytes,
-            device_id: 0,
-            flags: 0,
-        };
-        let k2_partial = CorePartial::SharedK2F32(f32_slot);
-        let k6_partial = CorePartial::K6Bf16(bf16_slot);
-        let k2_wire = k2_partial.wire_in(shape, f32_slot)?;
-        let k6_wire = k6_partial.wire_in(shape, f32_slot)?;
-        assert!(matches!(k2_wire, CoreWire::SharedK2F32(buf) if buf.bytes == 16 * 7168 * 4));
-        assert!(matches!(
-            k2_partial.received(shape, k2_wire, 0)?,
-            CoreMeet::SharedK2F32 { local, peer } if local.bytes == 16 * 7168 * 4 && peer.bytes == 16 * 7168 * 4
-        ));
-        assert!(k2_partial.received(shape, k6_wire, 0).is_err());
-        assert!(k6_partial.received(shape, k2_wire, 0).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn attention_rows_pad_to_bucket_masks_kda_mla_and_dsa_tail_rows() -> Result<()> {
         let mut pool = cuteafd_engine::prefix::RefPagePool::with_reserved(64, 64, 1);
         let p0 = pool.alloc(2)?;
@@ -6098,73 +5961,6 @@ mod expert_usage_tests {
 
         // Kimi keeps router, latent_up, taps, lm_head, and drafters outside the bucketed graph.
         BucketedTailCapturePolicy::ExactRowOutsideGraph.validate("kimi_k3 tail", None)?;
-        Ok(())
-    }
-
-    #[test]
-    fn shared_k2_live_buckets_fall_back_on_auto_and_fail_closed_on_on() -> Result<()> {
-        use crate::shared::decode_graph::{
-            DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
-        };
-        let mut none_ineligible = Vec::new();
-        check_shared_k2_live_eligibility(false, &mut none_ineligible);
-        assert!(none_ineligible.is_empty());
-
-        let shared_k2_req = || {
-            let mut ineligible = Vec::new();
-            check_shared_k2_live_eligibility(true, &mut ineligible);
-            LiveDecodeRequirements::checked(ineligible, Vec::new())
-        };
-        let ok_thresholds = |_: &[usize]| Ok(());
-
-        for max_rows in [64usize, 128] {
-            let buckets = effective_zero_waste_row_buckets(max_rows);
-            for qualified in [false, true] {
-                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
-                    DecodeGraphBuckets::Off,
-                    qualified,
-                    true,
-                    &buckets,
-                    shared_k2_req,
-                    ok_thresholds,
-                )?);
-                assert!(!super::super::startup::resolve_decode_graph_buckets_mode(
-                    DecodeGraphBuckets::Auto,
-                    qualified,
-                    true,
-                    &buckets,
-                    shared_k2_req,
-                    ok_thresholds,
-                )?);
-                let err = super::super::startup::resolve_decode_graph_buckets_mode(
-                    DecodeGraphBuckets::On,
-                    qualified,
-                    true,
-                    &buckets,
-                    shared_k2_req,
-                    ok_thresholds,
-                )
-                .unwrap_err();
-                assert!(format!("{err:#}").contains(SHARED_K2_LIVE_INELIGIBLE), "{err:#}");
-            }
-        }
-
-        // Defense-in-depth guard inside ffn_shared_k2 refuses non-null live_rows_ptr.
-        ensure_shared_k2_exact_rows(std::ptr::null())?;
-        let sentinel: u32 = 1;
-        let err = ensure_shared_k2_exact_rows(&sentinel as *const u32).unwrap_err();
-        assert!(format!("{err:#}").contains(SHARED_K2_LIVE_INELIGIBLE), "{err:#}");
-
-        // PMUL K2 shared exports never enter Kimi's packed-prefill program inventory.
-        for name in [
-            "kimi_pmul1x_k2_shared_gate_up_tp2_core",
-            "kimi_pmul1x_k2_shared_gate_up_tp2_core_live",
-            "kimi_pmul1x_k2_shared_down_full_egress",
-            "kimi_pmul1x_k2_shared_down_full_egress_live",
-        ] {
-            assert!(!packing_program(name, false), "{name} core=false");
-            assert!(!packing_program(name, true), "{name} core=true");
-        }
         Ok(())
     }
 }

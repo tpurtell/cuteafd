@@ -18,7 +18,7 @@ RECREATE = WIP[WIP.index("\nif ((recreate)); then\n  check_remote_wip_root_owner
 CLONE_NEST = WIP[WIP.index("# Re-seal $from_slot's SparkNest archive"):WIP.index('\nif [[ -n "$from_slot" ]]; then')]
 REUSE_BLOCK = WIP[WIP.index("# Reuse needs each role's slot"):WIP.index("\nsync_local_source() {")]
 READ = WIP[WIP.index("wip_read_seed_artifact() {"):WIP.index("# Fetch the verified SM121")]
-DISTRIBUTE = WIP[WIP.index("wip_check_expert_readiness() {"):WIP.index("# Read the sealed worker's PROGRAMS.json")]
+DISTRIBUTE = WIP[WIP.index("wip_check_expert_readiness() {"):WIP.index("wip_build_selected_roles() {")]
 BUILD_FLOW = WIP[WIP.index("wip_build_selected_roles() {"):WIP.index("\nwip_build_selected_roles\n")]
 
 

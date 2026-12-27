@@ -1086,7 +1086,7 @@ class _StubModule(types.ModuleType):
         if attr == "GQA_INT_FORMATS": return ("i8", "i8:i4", "i4")
         if attr == "SWA_INT_FORMATS": return ("i8",)
         if attr == "GEOMETRIES": return _GEOM_MAP
-        if attr in ("NORMS", "EXLR8_SHAPES", "SHAPES"): return ()
+        if attr in ("NORMS", "SHAPES"): return ()
         if attr in ("FLASH", "PRO", "GLM53", "GLM54", "GLM54_LOOP", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
                     "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT", "ML4", "ML4_TP2", "INKLING2_SMALL", "INKLING2_MINI"):
             return _Geom(name=attr.lower())
@@ -1142,10 +1142,6 @@ dsv4_dsa = set()
 errors = []
 for geom in sorted(dsv4.VALID_GEOMETRIES):
     argv = ["--output-dir", "/tmp/x", "--geometry", geom]
-    if geom == "exlr8":
-        argv += ["--exlr8-family", "glm,glmf"]
-    if geom == "exlr8_dense":
-        argv += ["--dense-trellis-families", "glm,glmf"]
     for cs in ("off", "on"):
         args = dsv4.parse_args(argv + ["--context-split", cs, "--live-rows", "all"])
         try:

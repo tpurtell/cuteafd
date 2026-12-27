@@ -672,7 +672,7 @@ mod tests {
             let embedding = input.checkpoint().tensors.iter().find(|tensor|
                 tensor.meta.name == "model.language_model.embed_tokens.weight").unwrap().meta.byte_length;
             let targets = crate::families::glm5_flash::weight_layout::target_options(input.checkpoint(), &cfg,
-                &vec![cuteafd_loader_placement::placement::LayerMode::HeadSplit; cfg.layers], gpus, representation, embedding, None)?;
+                &vec![cuteafd_loader_placement::placement::LayerMode::HeadSplit; cfg.layers], gpus, representation, embedding)?;
             let mut draft_owners = crate::placement::families::glm5_flash::admission::ProcessOwners::new(
                 crate::plan::testing::SimulatedHost::raptor().host_ram, 0);
             draft_owners.draft(&draft, cuteafd_loader_plan::plan::layout::LayoutOptions::default().glmf_draft_representation, gpus, false)?;

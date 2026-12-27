@@ -30,8 +30,8 @@ def test_every_unit_has_exactly_one_owner(rule, world):
             assert counts.max() - counts.min() <= 1
 
 
-def test_uneven_rotated_is_the_exlr8_owner():
-    # loader plan/exlr8.rs owner(): (units * expert + unit + layer) % ranks, and its test vector.
+def test_uneven_rotated_unit_owner_formula():
+    # (units * expert + unit + layer) % ranks.
     for e, u, layer, n in ((0, 0, 3, 6), (7, 15, 40, 6), (255, 9, 77, 3), (256, 5, 40, 6)):
         assert tp.unit_owner('rotated', 16, e, u, layer, n) == (16 * e + u + layer) % n
     assert [u for u in range(16) if tp.unit_owner('rotated', 16, 256, u, 40, 6) == 1] == [5, 11]

@@ -8,7 +8,7 @@
 //! 5. Run negative/mutation checks proving that omitting newly tracked required files
 //!    (FP8 Engram shards, `fitq_manifest.json`, `cuteafd.json`, `cuteafd-mc.json`,
 //!    `reply-ref-00001-of-00001.safetensors`, `inference/config.json`, standalone drafter
-//!    weights, or EXLR8 v4 manifests) causes loader open / validation to fail closed.
+//!    or standalone drafter weights) causes loader open / validation to fail closed.
 use super::*;
 use crate::plan::family_registry;
 use crate::plan::testing::*;
@@ -143,12 +143,11 @@ fn verify_copy_only_open(
     expected_family: &'static str,
     src: &Path,
     mode: CoreView,
-    exlr8_manifest: Option<&str>,
     roles: &[ReadRole],
     expected_files: &[&str],
 ) -> (tempfile::TempDir, CheckpointView, BTreeSet<String>) {
     std::fs::write(src.join(DECOY_FILE), b"decoy-not-opened-by-loader").unwrap();
-    let view = CheckpointView::select_with_manifest(src, mode, exlr8_manifest)
+    let view = CheckpointView::select(src, mode)
         .unwrap_or_else(|e| panic!("{expected_family}: select source view failed: {e:#}"));
     let manifest = manifest_roles_view(&view, roles)
         .unwrap_or_else(|e| panic!("{expected_family}: manifest_roles_view failed: {e:#}"));
@@ -161,7 +160,7 @@ fn verify_copy_only_open(
         );
     }
 
-    let copied_view = CheckpointView::select_with_manifest(dst.path(), mode, exlr8_manifest)
+    let copied_view = CheckpointView::select(dst.path(), mode)
         .unwrap_or_else(|e| panic!("{expected_family}: select copied view failed: {e:#}"));
     assert_eq!(copied_view.fingerprint(), view.fingerprint(), "{expected_family}: view fingerprint drifted across copy-only");
     let inventory = Checkpoint::inventory_view(&copied_view)
@@ -545,7 +544,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "deepseek_v41",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json", "encoding/encoding.py", "README.md", "tokenizer.json"],
         );
@@ -560,7 +558,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "deepseek_v4",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "inference/config.json", "model.safetensors.index.json"],
         );
@@ -582,7 +579,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "glm5",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json", "chat_template.jinja"],
         );
@@ -601,7 +597,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "glm5_flash",
             src.path(),
             CoreView::Original,
-            None,
             &coord_media,
             &["config.json", "model.safetensors.index.json", "preprocessor_config.json"],
         );
@@ -621,7 +616,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "mimo_v2",
             src.path(),
             CoreView::Original,
-            None,
             &coord_media,
             &[
                 "config.json",
@@ -643,7 +637,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "qwen4",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -667,7 +660,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "qwen4_moe",
             src.path(),
             CoreView::K8Compact,
-            None,
             &coord_all,
             &[
                 "cuteafd-mc.json",
@@ -692,7 +684,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "qwen3_5",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -707,7 +698,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "lfm3",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors"],
         );
@@ -721,7 +711,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "step5",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -738,7 +727,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "kimi_k3",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json", "tiktoken.model", "tokenization_kimi.py"],
         );
@@ -754,7 +742,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "muse_glimmer",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "fitq_manifest.json", "cuteafd.json", "model.safetensors.index.json", "model.safetensors"],
         );
@@ -772,7 +759,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "muse_spark",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -789,7 +775,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "ergo",
             &src,
             CoreView::K8Compact,
-            None,
             &coord_all,
             &[
                 "cuteafd-mc.json",
@@ -817,7 +802,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "mistral_large4",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["params.json", "consolidated.safetensors.index.json", "tekken.json"],
         );
@@ -831,7 +815,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "minimax_m3",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -846,7 +829,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "inkling2",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "hf_quant_config.json", "model.safetensors.index.json", "mtp.safetensors"],
         );
@@ -861,7 +843,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "inkling2_mini",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -876,7 +857,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "hy4_flash",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &[
                 "cuteafd-mc.json",
@@ -900,7 +880,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "hy4",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -916,7 +895,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "ernie55_flash",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json", "encoding_ernie.py", "decoding_ernie.py"],
         );
@@ -930,7 +908,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "ling3",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "model.safetensors.index.json"],
         );
@@ -945,7 +922,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "nemochonk",
             src.path(),
             CoreView::Original,
-            None,
             &coord_all,
             &["config.json", "fitq_manifest.json", "cuteafd.json", "model.safetensors.index.json"],
         );
@@ -960,7 +936,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "dflash2",
             src.path(),
             CoreView::Original,
-            None,
             &[ReadRole::Coordinator { local_experts: true, speculator: false }],
             &["config.json", "model.safetensors"],
         );
@@ -975,7 +950,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "dspark",
             src.path(),
             CoreView::Original,
-            None,
             &[ReadRole::Coordinator { local_experts: true, speculator: false }],
             &["config.json", "model.safetensors"],
         );
@@ -993,7 +967,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "glm54",
             src.path(),
             CoreView::Original,
-            None,
             &[coord_media[0], ReadRole::Vision, ReadRole::Spark { rank: 0, world: 4 }],
             &["config.json", "fitq_manifest.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
                 "chat_template.jinja", "generation_config.json", "preprocessor_config.json"],
@@ -1028,7 +1001,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
             "ling33",
             src.path(),
             CoreView::Original,
-            None,
             &[coord_media[0], ReadRole::Vision, ReadRole::Spark { rank: 0, world: 4 }],
             &["config.json", "fitq_manifest.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
                 "chat_template.jinja", "generation_config.json", "preprocessor_config.json"],
@@ -1167,7 +1139,6 @@ fn fitq2_packages_include_manifest_cuteafd_json_reply_ref_and_negative_mutations
             "nemochonk",
             src.path(),
             CoreView::Original,
-            None,
             &[ReadRole::Coordinator { local_experts: true, speculator: true }],
             &[
                 "config.json",
@@ -1307,7 +1278,6 @@ fn ergo_mc_and_bundled_dspark_and_standalone_drafters_negative_mutations() -> Re
             "ergo",
             &src,
             CoreView::K8Compact,
-            None,
             &[ReadRole::Coordinator { local_experts: true, speculator: false }],
             &["cuteafd-mc.json", "reply-ref-00001-of-00001.safetensors"],
         );
@@ -1344,7 +1314,6 @@ fn ergo_mc_and_bundled_dspark_and_standalone_drafters_negative_mutations() -> Re
             family_id,
             src.path(),
             CoreView::Original,
-            None,
             &[ReadRole::Drafter],
             &["config.json", "model.safetensors"],
         );
@@ -1353,78 +1322,6 @@ fn ergo_mc_and_bundled_dspark_and_standalone_drafters_negative_mutations() -> Re
             open_role(dst.path(), ReadRole::Drafter).is_err(),
             "{family_id}: deleting model.safetensors must fail open_role"
         );
-    }
-
-    // 4. Native EXLR8 v4 Kimi manifest & shard discovery via CheckpointView::open_required_files.
-    {
-        use cuteafd_loader_placement::plan::exlr8::{pmul1x, v4};
-        let src = tempfile::tempdir()?;
-        let mut cfg = kimi_k3_config();
-        cfg["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
-        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
-        cfg["text_config"]["dsa_config"] = json!({
-            "dsa_layers": full_attn,
-            "index_num_heads": 32,
-            "index_head_dim": 128,
-            "index_topk": 2048,
-            "index_rope_dim": 0,
-            "index_k_norm_type": "layernorm",
-            "index_topk_freq": 1,
-            "index_skip_topk_offset": 1,
-        });
-        std::fs::write(src.path().join("config.json"), serde_json::to_vec(&cfg)?)?;
-        std::fs::create_dir_all(src.path().join("manifests"))?;
-        std::fs::create_dir_all(src.path().join("experts"))?;
-        let routed_row = vec![1.5f64; pmul1x::UNITS];
-        let gate_up = vec![routed_row; pmul1x::EXPERTS];
-        let down = vec![1.5f64; pmul1x::EXPERTS];
-        let shared_gu = vec![2.0f64; v4::SHARED_UNITS];
-        let mut layers = serde_json::Map::new();
-        for layer in v4::FIRST_MOE_LAYER..v4::LAYERS {
-            layers.insert(
-                layer.to_string(),
-                json!({
-                    "gate": &gate_up,
-                    "up": &gate_up,
-                    "down": &down,
-                    "shared": { "gate": &shared_gu, "up": &shared_gu, "down": 2.0 },
-                }),
-            );
-        }
-        let manifest_json = json!({
-            "format": v4::MANIFEST_FORMAT,
-            "name": "k1p5",
-            "version": "1",
-            "source": "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
-            "requires": { "trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"], "stores": [], "mixing": "none" },
-            "layers": layers,
-        });
-        std::fs::write(
-            src.path().join("manifests/exlr8-manifest-k1p5.json"),
-            serde_json::to_vec(&manifest_json)?,
-        )?;
-        let meta = serde_json::to_vec(&json!({
-            "__metadata__": { "format": v4::FORMAT, "scheme": v4::SCHEME, "model": v4::MODEL }
-        }))?;
-        let mut marker = Vec::with_capacity(8 + meta.len());
-        marker.extend_from_slice(&(meta.len() as u64).to_le_bytes());
-        marker.extend_from_slice(&meta);
-        std::fs::write(src.path().join("experts/exlr8-layer-001.index.safetensors"), &marker)?;
-
-        let view = CheckpointView::select_with_manifest(src.path(), CoreView::Original, Some("k1p5"))?;
-        let required: BTreeSet<String> = view.open_required_files().into_iter().collect();
-        assert!(required.contains("config.json"));
-        assert!(required.contains("manifests/exlr8-manifest-k1p5.json"));
-        assert!(required.contains("dense/exlr8-vocab.safetensors"));
-        assert!(required.contains("dense/exlr8-dense-000.safetensors"));
-        assert!(required.contains("dense/exlr8-dense-092.safetensors"));
-        assert!(required.contains("experts/exlr8-layer-001.index.safetensors"));
-        assert!(required.contains("experts/exlr8-layer-001.k1p5.safetensors"));
-        assert!(required.contains("experts/exlr8-layer-001.k2.safetensors"));
-        assert!(required.contains("experts/exlr8-layer-092.k2.safetensors"));
-        // Negative mutation: deleting manifests/exlr8-manifest-k1p5.json fails selection.
-        std::fs::remove_file(src.path().join("manifests/exlr8-manifest-k1p5.json"))?;
-        assert!(CheckpointView::select_with_manifest(src.path(), CoreView::Original, Some("k1p5")).is_err());
     }
 
     Ok(())

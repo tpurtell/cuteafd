@@ -98,28 +98,6 @@ def test_spark_workers_keep_distinct_per_rank_planner_budgets(tmp_path):
                    for worker in workers)
 
 
-def test_kimi_native_exlr8_manifest_forwards_flags_and_rejects_v2_prefill_activations(tmp_path):
-    config = {"model_type": "kimi_k31", "architectures": ["KimiK31ForConditionalGeneration"],
-              "text_config": {"num_hidden_layers": 93, "first_k_dense_replace": 1, "hidden_size": 7168, "vocab_size": 163840}}
-    keys = ("EXLR8_MANIFEST=k1p5\nSPARK_COUNT=6\nRTX_GPUS=2\nCOORDINATOR_GPUS=0,1\n"
-            "SPECULATOR=off\nVISION=off\nAUDIO=off\n")
-    result = _family_launch_result(tmp_path, config, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5", keys)
-    assert result.returncode == 0, result.stderr
-    plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line]
-    coordinators = [line for line in result.stderr.splitlines() if "cuteafd serve-kimi --snapshot" in line]
-    workers = [line for line in result.stderr.splitlines() if "cuteafd expertd-native" in line]
-    assert plans and coordinators and len(workers) == 6, result.stderr
-    for line in plans + coordinators + workers:
-        argv = shlex.split(line)
-        assert argv[argv.index("--exlr8-manifest") + 1] == "k1p5", line
-
-    bad = _family_launch_result(
-        tmp_path / "bad", config, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
-        keys + "EXLR8_PREFILL_ACTIVATIONS=a8\n")
-    assert bad.returncode == 2 and "EXLR8_PREFILL_ACTIVATIONS" in bad.stderr
-    assert not any("docker run" in line for line in bad.stderr.splitlines())
-
-
 def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run the checkout's run-family.sh with options that it refuses. Once it reads its configuration, it
     removes stale container markers from its HOME, and checks their containers with docker or ssh. So this has its own
@@ -2123,33 +2101,6 @@ print(json.dumps(deployment))
     return subprocess.CompletedProcess(completed.args, completed.returncode, read(stdout_path), text)
 
 
-def capture_native_exlr8_launch(snapshot: Path, deployment_path: Path, temporary: Path) -> None:
-    """Pass the real native plan through the launcher; stub only hardware and payloads."""
-    deployment = json.loads(deployment_path.read_text())
-    config = json.loads((snapshot / "config.json").read_text())
-    ranks, gpus = deployment["spark_ranks"], deployment["rtx_gpus"]
-    keys = (f"SPARK_COUNT={ranks}\nRTX_GPUS={gpus}\nSPECULATOR={deployment['speculator']}\n"
-            f"VISION={deployment['report']['vision']}\nAUDIO=off\n"
-            f"EXLR8_MANIFEST={deployment['exlr8']['manifest']}\n"
-            f"ATTENTION_PLACEMENT={'context' if gpus == 2 else 'heads'}\n")
-    if deployment["speculator"] == "dflash2":
-        keys += "SPECULATOR_MODEL_ID=incoai/GLM-5.3-DFlash2\n"
-    keys += "".join(f"SPARK_{rank}_HOST=worker-{rank}\nSPARK_{rank}_LANE_A=192.0.2.{rank + 1}\n"
-                    for rank in range(ranks))
-    result = _family_launch_result(temporary, config, "test/glm53-exlr8", keys,
-        physical_gpus=tuple(range(gpus)), root_launcher=True, extra_args=("--wip", "native-budget-test"),
-        extra_env={"STUB_REAL_DEPLOYMENT": str(deployment_path), "CUTEAFD_CDI_CHECK": "off"})
-    assert result.returncode == 0, result.stderr
-    workers = [shlex.split(line) for line in result.stderr.splitlines()
-               if "cuteafd expertd-native" in line]
-    assert len(workers) == ranks, result.stderr
-    devices = {device["index"]: device for device in deployment["memory_layout"]["devices"]
-               if device["kind"] == "spark"}
-    for rank, worker in enumerate(sorted(workers, key=lambda w: int(w[w.index("--rank") + 1]))):
-        assert worker[worker.index("--world") + 1] == str(ranks)
-        assert int(worker[worker.index("--device-budget-bytes") + 1]) == devices[rank]["worker_budget_bytes"]
-
-
 def _assert_real_deployment_ledger(deployment: dict) -> None:
     """One physical device owns one allocation ceiling and one copy of each tower."""
     devices = deployment["memory_layout"]["devices"]
@@ -2765,38 +2716,6 @@ def capture_speculator_override_parity(checkpoint: Path, binary: Path, temporary
     operator = legacy / "operator.config"
     operator.write_text(legacy_keys)
     assert planned_drafters(legacy, snapshot, "--config", str(operator)) == []
-
-
-def capture_native_exlr8_capability_deployment(deployment_path: Path) -> None:
-    """Inspect actual launcher validation for declared native coordinator worlds."""
-    deployment = json.loads(deployment_path.read_text())
-    assert deployment["family"] == "glm5_flash"
-    assert deployment["rtx_gpus"] in (1, 2)
-    assert deployment["wip_launchable"] is True
-    source = (ROOT / "scripts/lib/family-keys.sh").read_text()
-    functions = []
-    for name in ("release_spark_worker_budget", "release_spark_role_budget", "release_validate_deployment"):
-        match = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", source, re.MULTILINE | re.DOTALL)
-        assert match, f"missing actual launcher function {name}"
-        functions.append(match.group())
-    script = '\n'.join(functions) + r'''
-release_die() { printf '%s\n' "$*" >&2; exit 1; }
-wip_slot=native-budget-test
-plan="$(cat "$1")"
-release_spark_worker_budget "$plan" "$2"
-for ((rank=0; rank<$2; rank++)); do release_spark_role_budget "$plan" "$rank"; done
-release_validate_deployment "$plan" glm5_flash
-'''
-    result = subprocess.run(["bash", "-euc", script, "native-capability", str(deployment_path),
-                             str(deployment["spark_expert_world"])], capture_output=True, text=True)
-    experts = {role["rank"] for role in deployment["spark_roles"] if role["experts"]}
-    devices = [device for device in deployment["memory_layout"]["devices"]
-               if device["kind"] == "spark" and device["index"] in experts]
-    assert len(devices) == deployment["spark_expert_world"]
-    assert result.returncode == 0, result.stderr
-    budgets = [int(value) for value in result.stdout.splitlines()]
-    assert budgets[0] == max(device["worker_budget_bytes"] for device in devices)
-    assert budgets[1:] == [device["worker_budget_bytes"] for device in sorted(devices, key=lambda device: device["index"])]
 
 
 def _coordinator_launches(stderr: str) -> list[list[str]]:

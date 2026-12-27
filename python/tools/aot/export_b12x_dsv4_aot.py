@@ -3529,7 +3529,7 @@ def context_split_wide_kv_variants(g, decode_rows: int, wide_rows: int, max_cont
                             if item[1] == "sparse_mla_partial"], non_bms, rope)
 
 
-def dense_family_scopes(families, exlr8_family):
+def dense_family_scopes(families):
     requested = set((families if families is not None else "kimik3").split(","))
     order = (
         "kimik3", "glm", "glm54", "glmf", "step5", "muse", "ml4", "inkling2",
@@ -3537,10 +3537,7 @@ def dense_family_scopes(families, exlr8_family):
     )
     if not requested or requested - set(order):
         raise ValueError(f"--dense-trellis-families takes {', '.join(order[:-1])} and/or {order[-1]}")
-    k6 = tuple(name for name in order if name in requested)
-    native = tuple(name for name in k6 if name in ("glm", "glmf")) \
-        if families is not None else tuple(filter(None, (exlr8_family or "").split(",")))
-    return k6, native
+    return tuple(name for name in order if name in requested)
 
 
 NEMOCHONK_GEOMETRIES = ("nemochonk_nano", "nemochonk_flash", "nemochonk_flash2")
@@ -3550,7 +3547,7 @@ VALID_GEOMETRIES = frozenset((
     "flash", "flash2", "pro", "pro2", "glm", "glm2", "mimo", "mimo2", "mimop",
     "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen42", "qwen35", "qwen38",
     "step5", "step52", "muse", "muse2", *GLIMMER_GEOMETRIES, "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
-    "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
+    "native_experts", "minimax", "inkling2", "inkling2_mini",
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glm54", "glm54_tp2", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "nvfp4_w4a16", "ernie55f", "lfm3",
@@ -3558,26 +3555,29 @@ VALID_GEOMETRIES = frozenset((
 ))
 
 
-def kimi_pmul_k2_shared_programs():
-    """24 SM120 coordinator Kimi EXLR8-v4 K2 shared-expert projections (#395/#396)."""
-    from b12x.integration.cuteafd.pmul_k2 import compile_shared_k2
-    from b12x.integration.cuteafd.pmul_k2_contract import inventory
-    prefix = "kimi_pmul1x_k2_shared_"
-    items = []
-    for spec in inventory():
-        if not spec.name.startswith(prefix):
-            raise ValueError(f"unexpected shared K2 program name {spec.name!r}")
-        suffix = spec.name.removeprefix(prefix)
-        geometry = spec.geometry()
-        params = {
-            "max_rows": geometry["max_rows"],
-            "projection": spec.projection,
-            "tp": spec.tp,
-            "stage": spec.stage,
-            "device_live": spec.live,
-        }
-        items.append((suffix, "pmul_k2_shared", params, functools.partial(compile_shared_k2, spec)))
-    return items
+def minimax_programs():
+    from b12x.integration.cuteafd.dense_mxfp8 import (
+        compile_dense_mxfp8_quant_aot, compile_dense_mxfp8_aot)
+
+    # Unique full-layer projections from the vendor's MXFP8 checkpoint headers.
+    shapes = ((6144, 8192), (6144, 512), (6144, 128), (8192, 6144),
+              (6144, 12288), (12288, 6144), (6144, 3072), (3072, 6144))
+    result = []
+    # Append rank-local slices without changing any whole-owner entry.
+    partial_shapes = ((6144, 4096), (6144, 256), (6144, 6144),
+                      (6144, 1536), (4096, 6144), (1536, 6144))
+    for k, n in shapes + partial_shapes:
+        params = dict(input_features=k, output_features=n, encoding="mxfp8",
+                      sharded_side=1, input_dtype="bf16", rotation_count=1,
+                      max_rows=4096, decode="auto")
+        result.append((f"mxfp8_k{k}_n{n}_s1_a8", "dense_mxfp8", params,
+                       functools.partial(compile_dense_mxfp8_aot, **params)))
+    for k in sorted({k for k, _ in shapes}) + sorted({k for k, _ in partial_shapes} - {k for k, _ in shapes}):
+        params = dict(input_features=k, input_dtype="bf16", rotation_count=1,
+                      max_rows=4096)
+        result.append((f"quant_k{k}_bf16_a8", "dense_mxfp8_quant", params,
+                       functools.partial(compile_dense_mxfp8_quant_aot, **params)))
+    return result
 
 
 QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096)
@@ -3837,9 +3837,8 @@ def build_worklist(args, props):
         FLASH, GLM53, GLM53_FLASH, MIMO_V2_FLASH, MIMO_V26_FLASH, MIMO_V26_PRO, PRO, QWEN35_9B, QWEN38_27B, QWEN38_FLASH_NEXT,
     )
 
-    exlr8_families = tuple(args.exlr8_family.split(",")) if args.exlr8_family else ()
     try:
-        dense_families, native_families = dense_family_scopes(args.dense_trellis_families, args.exlr8_family)
+        dense_families = dense_family_scopes(args.dense_trellis_families)
     except ValueError as error:
         raise SystemExit(str(error)) from error
     fitq_dense_codes = args.fitq_dense_codes.split(",") if args.fitq_dense_codes else ()
@@ -4098,15 +4097,6 @@ def build_worklist(args, props):
             continue  # appended after existing programs to preserve their indices
         if name in ("hy4f", "hy4f2", "hy4", "hy42"):
             continue  # appended after inkling2 to preserve existing indices
-        if name == "exlr8_dense":
-            from export_b12x_exlr8_dense_aot import programs as dense_programs
-            if not native_families:
-                raise SystemExit("exlr8_dense requires glm and/or glmf in --dense-trellis-families")
-            manifest["families"][name] = {"abi_version": 1}
-            work += [(name, *item) for item in dense_programs(families=native_families)]
-            continue
-        if name == "exlr8":
-            continue  # appended after every other family, below
         if name in ("step5", "step52"):
             from export_b12x_step5_aot import programs as step5_programs
             heads = 64 if name == "step5" else 32
@@ -4295,33 +4285,6 @@ def build_worklist(args, props):
             work.append(("glmf2", f"kda_commit_c_m{r}", "kda_commit",
                          {"index_cache": "compact", "replay_rows": r},
                          lambda g2=glmf2, rr=r: glmf.compile_glmf_kda_commit_c_aot(g2, replay_rows=rr)))
-    if "exlr8" in geometries:
-        # Last, so every other family's objects and table indices are unchanged.
-        # The fork owns the program list and its role split.
-        from export_b12x_exlr8_aot import programs as exlr8_programs
-        for exlr8_family in exlr8_families:
-            if exlr8_family == "glm":
-                exlr8_work = exlr8_programs(role=args.exlr8_role)
-                family = "exlr8"
-                geometry = {"hidden": 6144, "units": 16, "top_k": 8}
-            else:
-                cfg = GLM53_FLASH
-                exlr8_work = exlr8_programs(role=args.exlr8_role, hidden=cfg.hidden,
-                    units=cfg.moe_inter // 128, top_k=cfg.top_k, experts=cfg.routed_experts,
-                    swiglu_limit=cfg.swiglu_limit)
-                family = "exlr8_glmf"
-                geometry = {"hidden": cfg.hidden, "units": cfg.moe_inter // 128,
-                            "top_k": cfg.top_k, "experts": cfg.routed_experts,
-                            "swiglu_limit": cfg.swiglu_limit}
-            manifest["families"][family] = {**geometry, "role": args.exlr8_role,
-                                           "programs": [f"{family}_{item[0]}" for item in exlr8_work]}
-            work += [(family, *item) for item in exlr8_work]
-            from b12x.integration.cuteafd.exlr8_glue import exlr8_segment_programs
-            segments = exlr8_segment_programs(**({} if exlr8_family == "glm" else dict(
-                hidden=cfg.hidden, units=cfg.moe_inter // 128, top_k=cfg.top_k,
-                experts=cfg.routed_experts, swiglu_limit=cfg.swiglu_limit)))
-            work += [(family, *item) for item in segments]
-            manifest["families"][family]["programs"] += [f"{family}_{item[0]}" for item in segments]
     # Append shared drafter exports after all existing objects: table indices stay stable.
     if any(name in geometries for name in ("glm", "glm2", "glm54", "glm54_tp2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen42", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
         work += shared_draft_bf16_work()
@@ -4349,7 +4312,6 @@ def build_worklist(args, props):
         if any(name in geometries for name in ("glm", "glm2", "kimik3", "kimik31", "muse", "muse2", "ml4")):
             work += [("native_attention", *item) for item in native_attention_wide_decode_programs()]
     if "minimax" in geometries:
-        from export_b12x_exlr8_dense_aot import minimax_programs
         manifest["families"]["minimax"] = {"abi_version": 1}
         work += [("minimax", *item) for item in minimax_programs()]
         manifest["family_capacities"]["minimax"] = {"max_context": geometry_context("minimax", args.max_context)}
@@ -4617,8 +4579,6 @@ def build_worklist(args, props):
             work += qwen4moe_native_fp8_work(args.decode_rows,
                 {suffix for family, suffix, *_ in work if family == "native_attention"})
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
-    if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
-        work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]
     ling_geoms = [name for name in ("ling3", "ling32") if name in geometries]
     if ling_geoms:
         if (props.major, props.minor) != (12, 0):
@@ -4931,8 +4891,7 @@ def parse_args(argv=None):
                              "glmf (GLM 5.3 Flash), glmf2 (GLM 5.3 Flash, one GPU of a two-GPU head split), "
                              "qwen4 (Qwen 3.8 Flash Next), qwen42 (Flash Next, one GPU of a two-GPU head split), qwen35 (Qwen 3.5 9B), qwen38 (Qwen 3.8 27B), "
                              "kimik3 (Kimi K3 KDA, 48 heads per TP2 rank), "
-                             "step5/step52 (Step-5 full/two-GPU head split), exlr8 (the fork's EXLR8 programs "
-                             "for --exlr8-role, after every other family), exlr8_dense (shared native dense operands), minimax (vendor MXFP8 A8), "
+                             "step5/step52 (Step-5 full/two-GPU head split), minimax (vendor MXFP8 A8), "
                              "inkling2 (Inkling 2 Small biased-sink GQA attention), "
                              "glm_stage/glm2_stage (full/TP2 GLM primitive boundaries), "
                              "glmf_stage/glmf2_stage (full/TP2 GLM Flash primitive boundaries), "
@@ -4951,17 +4910,12 @@ def parse_args(argv=None):
                         help="comma-separated FITQ codes besides fq6 and plain8 whose dense core programs hy4f, glmf, glm54 and ling33 get: "
                              "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
-                             "(defaults: K6 kimik3; EXLR8 --exlr8-family; no checkpoint reads)")
+                        help="architecture tables for dense_trellis_k6: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
+                             "(default: kimik3; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
     parser.add_argument("--expert-partial-width", type=int, default=4096)
     parser.add_argument("--expert-partial-topk", type=int, default=8)
-    parser.add_argument("--exlr8-role", choices=("all", "coordinator", "spark"), default="all",
-                        help="with exlr8: coordinator = shared-expert K1/grouping and rotated glue (beside the "
-                             "family programs), spark = routed K1 serving and grouping, all = every program")
-    parser.add_argument("--exlr8-family",
-                        help="explicit comma-separated EXLR8 checkpoint families: glm,glmf")
     parser.add_argument("--decode-rows", type=int, default=64)
     parser.add_argument("--glmf-wide-decode-rows", type=int, default=128,
                         help="with glmf: also the decode and verify programs at this many rows (serve "
@@ -4992,7 +4946,7 @@ def parse_args(argv=None):
                              "hy42 take the integer records (BF16 and FP8 ship already) as *_{tag} / *{tag} stems "
                              "after every existing program; their MLA DFlash2 rings take i8 only")
     parser.add_argument("--capability", type=int, choices=(120, 121),
-                        help="target CUDA compute capability (default: 121 for --exlr8-role spark, else 120)")
+                        help="target CUDA compute capability (default: 120)")
     parser.add_argument(
         ALLOW_NONDETERMINISTIC_DSA_TOPK_FLAG,
         action="store_true",
@@ -5016,13 +4970,9 @@ def main() -> None:
             raise SystemExit("--ergo-bms-only requires an empty diagnostic output directory")
 
     geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
-    exlr8_families = tuple(args.exlr8_family.split(",")) if args.exlr8_family else ()
-    if "exlr8" in geometries and (not exlr8_families or set(exlr8_families) - {"glm", "glmf"}
-            or len(set(exlr8_families)) != len(exlr8_families)):
-        raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:
@@ -5033,15 +4983,13 @@ def main() -> None:
         raise SystemExit(str(error)) from error
     from b12x._lib.aot_target import describe_target
 
-    target_capability = args.capability if args.capability is not None else (
-        121 if args.exlr8_role == "spark" else 120
-    )
+    target_capability = args.capability if args.capability is not None else 120
     describe_target(target_capability)
     import torch
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("exlr8", "expert_partial", "expert_reply", "native_experts", "ernie55f", "ergo_mxfp4", "ergo_exl3", "ergo_attention", "qwen4moe_fp8") for g in geometries)):
+    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("expert_partial", "expert_reply", "native_experts", "ernie55f", "ergo_mxfp4", "ergo_exl3", "ergo_attention", "qwen4moe_fp8") for g in geometries)):
         raise SystemExit("coordinator programs export on SM120 (K1 and standalone ERNIE primitives also on SM121)")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)

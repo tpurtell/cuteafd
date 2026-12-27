@@ -891,7 +891,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     &working,
                     worker_args.peers.len(),
                     model_adm,
-                    None,
                 )?;
 
                 // Unified SparkNest push group: Spark workers + coordinator dense target

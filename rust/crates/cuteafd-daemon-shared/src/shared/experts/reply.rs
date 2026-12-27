@@ -210,9 +210,6 @@ fn admit_producers(requested: cuteafd_core::spark_reply::SparkReplyFormats, kind
         let codec = reply_format(format);
         if requested.prefill != Some(codec) && requested.decode != Some(codec) { continue; }
         let names = match kind {
-            "exlr8" | "exlr8_glmf" => vec![format!("{kind}_a16_serving_core"),
-                format!("{kind}_reply_{format}"), format!("{kind}_a16_grouped_reply{format}"),
-                format!("{kind}_a8_grouped_reply{format}"), format!("{kind}_a16_grouped64_reply{format}")],
             "fp8" => ["", "_segmented"].map(|suffix| format!("expert_reply_fp8_h{hidden}_k{topk}_{format}{suffix}")).to_vec(),
             "exl3" => vec![format!("expert_reply_exl3_h{hidden}_k{topk}_{format}")],
             _ => vec![format!("expert_reply_native_h{hidden}_{format}")],

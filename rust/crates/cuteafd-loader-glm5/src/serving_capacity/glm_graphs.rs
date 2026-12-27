@@ -44,7 +44,7 @@ impl GlmPrewarmFamily {
 /// Measured working-set inputs for GLM 5.3 / Mistral Large 4 rank-local decode graphs.
 ///
 /// Exact-row (`buckets == false`, i.e., `DECODE_GRAPH_BUCKETS=off` or `auto` on ineligible
-/// layouts — `ATTENTION_PLACEMENT=layers`, EXLR8 native checkpoints, or static per-tensor
+/// layouts — `ATTENTION_PLACEMENT=layers` or static per-tensor
 /// W8A8 dense FFN): shipping-config short + 32K C1 census (donor-off, no-prewarm, normalized
 /// non-indexer keys, `MIN_PAGE_STRIDE=64`, head `1c58d8fce0`, `GRAPH_TRACE` at 1536 MiB ceiling):
 /// - GLM 5.3 1x RTX min (`k8-compact`, `heads`, DFlash2 whole): W1 174 MiB,
@@ -352,18 +352,16 @@ pub struct GlmBucketEligibility {
     pub decode_graphs: bool,
     pub decode_rows: u32,
     pub attention: cuteafd_loader_placement::placement::AttentionPlacement,
-    pub exlr8_native: bool,
     pub static_w8a8_mlp: bool,
 }
 
 impl GlmBucketEligibility {
-    /// Standard non-EXLR8, non-W8A8 rank-local launch (`Heads` or `Context`).
+    /// Standard non-W8A8 rank-local launch (`Heads` or `Context`).
     pub const fn rank_local(decode_graphs: bool, decode_rows: u32) -> Self {
         Self {
             decode_graphs,
             decode_rows,
             attention: cuteafd_loader_placement::placement::AttentionPlacement::Heads,
-            exlr8_native: false,
             static_w8a8_mlp: false,
         }
     }
@@ -375,9 +373,9 @@ impl GlmBucketEligibility {
 /// - `off` keeps exact rows;
 /// - `auto` buckets when decode graphs are on, `decode_rows` is within the
 ///   physically qualified band (`1..=GLM_BUCKET_QUALIFIED_MAX_ROWS`, i.e., `<= 64`),
-///   attention is rank-local (not `Layers`), the checkpoint is not EXLR8 native,
-///   and no dense FFN uses static W8A8 per-tensor dispatch; otherwise it keeps
-///   exact rows (including unmeasured wide `65..=128` launches);
+///   attention is rank-local (not `Layers`), and no dense FFN uses static W8A8
+///   per-tensor dispatch; otherwise it keeps exact rows (including unmeasured
+///   wide `65..=128` launches);
 /// - `on` allows explicit opt-in up to `GLM_BUCKET_MAX_ROWS` (`128`) and fails
 ///   closed on any ineligibility condition, matching engine startup instead of
 ///   planning a launch that never starts.
@@ -394,7 +392,6 @@ pub fn glm_buckets(
     let eligible = eligibility.decode_graphs
         && fits
         && rank_local
-        && !eligibility.exlr8_native
         && !eligibility.static_w8a8_mlp;
     match mode {
         BucketsMode::Off => Ok(false),
@@ -410,11 +407,6 @@ pub fn glm_buckets(
         BucketsMode::On if !rank_local => Err(
             "glm5: DECODE_GRAPH_BUCKETS=on requires rank-local decode graphs \
              (not ATTENTION_PLACEMENT=layers); use auto or off"
-                .into(),
-        ),
-        BucketsMode::On if eligibility.exlr8_native => Err(
-            "glm5: DECODE_GRAPH_BUCKETS=on is not yet enabled for EXLR8 native checkpoints; \
-             use auto or off"
                 .into(),
         ),
         BucketsMode::On if eligibility.static_w8a8_mlp => Err(
@@ -542,34 +534,30 @@ mod glm_reserve_tests {
             for decode_graphs in [false, true] {
                 for decode_rows in [0u32, 1, 64, 65, 128, 129] {
                     for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
-                        for exlr8_native in [false, true] {
-                            for static_w8a8_mlp in [false, true] {
-                                let eligibility = GlmBucketEligibility {
-                                    decode_graphs,
-                                    decode_rows,
-                                    attention,
-                                    exlr8_native,
-                                    static_w8a8_mlp,
-                                };
-                                let eligible = decode_graphs
-                                    && (1..=GLM_BUCKET_MAX_ROWS).contains(&decode_rows)
-                                    && attention != AttentionPlacement::Layers
-                                    && !exlr8_native
-                                    && !static_w8a8_mlp;
-                                let auto_expected =
-                                    eligible && decode_rows <= GLM_BUCKET_QUALIFIED_MAX_ROWS;
-                                match (mode, glm_buckets(mode, eligibility)) {
-                                    (BucketsMode::Off, Ok(active)) => assert!(!active),
-                                    (BucketsMode::Auto, Ok(active)) => assert_eq!(active, auto_expected),
-                                    (BucketsMode::On, Ok(active)) => {
-                                        assert!(eligible && active, "{eligibility:?}");
-                                    }
-                                    (BucketsMode::On, Err(err)) => {
-                                        assert!(!eligible, "unexpected refusal on eligible {eligibility:?}: {err}");
-                                        assert!(err.contains("DECODE_GRAPH_BUCKETS=on"), "{err}");
-                                    }
-                                    other => panic!("unexpected result {other:?} for {eligibility:?}"),
+                        for static_w8a8_mlp in [false, true] {
+                            let eligibility = GlmBucketEligibility {
+                                decode_graphs,
+                                decode_rows,
+                                attention,
+                                static_w8a8_mlp,
+                            };
+                            let eligible = decode_graphs
+                                && (1..=GLM_BUCKET_MAX_ROWS).contains(&decode_rows)
+                                && attention != AttentionPlacement::Layers
+                                && !static_w8a8_mlp;
+                            let auto_expected =
+                                eligible && decode_rows <= GLM_BUCKET_QUALIFIED_MAX_ROWS;
+                            match (mode, glm_buckets(mode, eligibility)) {
+                                (BucketsMode::Off, Ok(active)) => assert!(!active),
+                                (BucketsMode::Auto, Ok(active)) => assert_eq!(active, auto_expected),
+                                (BucketsMode::On, Ok(active)) => {
+                                    assert!(eligible && active, "{eligibility:?}");
                                 }
+                                (BucketsMode::On, Err(err)) => {
+                                    assert!(!eligible, "unexpected refusal on eligible {eligibility:?}: {err}");
+                                    assert!(err.contains("DECODE_GRAPH_BUCKETS=on"), "{err}");
+                                }
+                                other => panic!("unexpected result {other:?} for {eligibility:?}"),
                             }
                         }
                     }
@@ -588,10 +576,6 @@ mod glm_reserve_tests {
             attention: AttentionPlacement::Layers,
             ..GlmBucketEligibility::rank_local(true, 64)
         }).unwrap_err().contains("ATTENTION_PLACEMENT=layers"));
-        assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility {
-            exlr8_native: true,
-            ..GlmBucketEligibility::rank_local(true, 64)
-        }).unwrap_err().contains("EXLR8 native"));
         assert!(glm_buckets(BucketsMode::On, GlmBucketEligibility {
             static_w8a8_mlp: true,
             ..GlmBucketEligibility::rank_local(true, 64)

@@ -343,13 +343,6 @@ pub(crate) struct PlanArgs {
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     #[command(flatten)]
     pub attention: CoreViewArgs,
-    /// Published EXLR8 manifest name (defaults to bit325).
-    #[arg(long, env = "EXLR8_MANIFEST")]
-    pub(crate) exlr8_manifest: Option<String>,
-    /// Native EXLR8 trellis prefill activations the layout charges (default a16); a8 adds every
-    /// prefill lane's MX8 records, as `serve-glm --exlr8-prefill-activations a8` admits them.
-    #[arg(long, value_parser = exlr8_prefill_activations_parser())]
-    pub(crate) exlr8_prefill_activations: Option<cuteafd_loader_placement::plan::exlr8::PrefillActivations>,
     /// Host RAM cap for preloading mapped tables: every table (rows and scales)
     /// when all fit and the runtime preloads rows (V4.1 Engram), else all separate
     /// per-row scales when they fit; 0 keeps all mapped.

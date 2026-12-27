@@ -1,6 +1,5 @@
 //! Multi-family planning coordinator (Layer 3): binds the complete family
 //! registry onto `cuteafd-loader-plan` and owns multi-family dispatch.
-pub mod exlr8_dispatch;
 pub mod experts;
 pub mod family_registry;
 pub mod files;
@@ -11,9 +10,7 @@ pub mod launch;
 pub mod testing;
 
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
-use cuteafd_loader_plan::plan::{
-    exlr8_native_plan::NativePlan, PlanError, PlanInput, PlanOptions, PlanReport, PlanTimings,
-};
+use cuteafd_loader_plan::plan::{PlanError, PlanInput, PlanOptions, PlanReport};
 use std::path::Path;
 
 pub fn open(snapshot: &Path) -> anyhow::Result<PlanInput> {
@@ -49,24 +46,6 @@ pub fn plan_preferred(snapshot: &Path, options: &PlanOptions) -> Result<PlanRepo
     plan_spark_count(snapshot, options, options.placement.spark_ranks(), None)
 }
 
-pub fn exlr8_native_plan(
-    input: &PlanInput,
-    selected: &str,
-    options: &PlanOptions,
-    speculator: &str,
-) -> anyhow::Result<NativePlan> {
-    exlr8_native_plan_with_timings(input, selected, options, speculator).0
-}
-
-pub fn exlr8_native_plan_with_timings(
-    input: &PlanInput,
-    selected: &str,
-    options: &PlanOptions,
-    speculator: &str,
-) -> (anyhow::Result<NativePlan>, PlanTimings) {
-    input.with_timings(options, || exlr8_dispatch::native_plan_of(input, selected, options, speculator))
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -82,14 +61,6 @@ mod checkpoint {
         use cuteafd_loader_placement::plan::checkpoint::*;
         use serde_json::json;
         include!("../moved_placement_tests/plan_checkpoint_tests.rs");
-    }
-    mod identity {
-        mod tests {
-            use anyhow::Result;
-            use cuteafd_loader_placement::plan::checkpoint::identity::*;
-            use serde_json::json;
-            include!("../moved_placement_tests/plan_checkpoint_identity_tests.rs");
-        }
     }
     mod mc {
         use anyhow::Result;
@@ -112,20 +83,6 @@ mod decode_rows {
 #[cfg(test)]
 mod deployment {
     include!("../moved_plan_tests/plan_deployment_tests.rs");
-}
-
-#[cfg(test)]
-mod exlr8 {
-    use anyhow::Result;
-    use cuteafd_loader_placement::plan::exlr8::*;
-    use cuteafd_loader_plan::plan::exlr8_native_plan::*;
-    include!("../moved_placement_tests/exlr8_tests.rs");
-    mod native_tests;
-    mod v4 {
-        use anyhow::Result;
-        use cuteafd_loader_placement::plan::exlr8::v4::*;
-        include!("../moved_placement_tests/exlr8_v4_tests.rs");
-    }
 }
 
 #[cfg(test)]

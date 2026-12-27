@@ -7,9 +7,6 @@ pub mod decode_rows;
 pub mod deployment;
 pub mod expert_catalog;
 pub mod encoder;
-pub mod exlr8_native_plan;
-#[cfg(test)]
-mod exlr8_dense_tests;
 pub mod families;
 pub mod family;
 pub mod family_policy;
@@ -291,20 +288,6 @@ pub struct AdmissionTiming {
     pub admissions: u32,
 }
 
-/// A launch may enter a native startup gate while the offline fit remains unverified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StartupAdmission { PmulRoleModules, PmulRoleModulesAndCoordinatorPushHost }
-
-impl StartupAdmission {
-    fn description(self) -> &'static str {
-        match self {
-            Self::PmulRoleModules => "startup requires physical role module admission",
-            Self::PmulRoleModulesAndCoordinatorPushHost => "startup requires physical role module and coordinator push host admission",
-        }
-    }
-}
-
 /// Offline planner decision for V4.1 `HOST_CACHE_PLACEMENT`: explicitly marks Spark selections as
 /// pending live commit (`status = "spark (pending live commit)"`) so offline `cuteafd plan` and
 /// live serving startup cannot silently disagree.
@@ -373,18 +356,9 @@ impl PlannedEngramPlacement {
 pub struct PlanReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fitq2: Option<fitq2::Inventory>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub startup_admission: Option<StartupAdmission>,
     /// The checkpoint that supplies tensors the planned one does not store (V4.1 Engram tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion: Option<cuteafd_loader_placement::plan::checkpoint::CompanionSource>,
-    #[serde(skip)]
-    hybrid_codec: Option<cuteafd_loader_placement::plan::checkpoint::Exlr8Codec>,
-    #[serde(skip)]
-    pub pmul_roles: Option<cuteafd_loader_placement::family_options::DeploymentRoles>,
-    /// Per-role file sizes for the selected native schedules. Excluded from device memory totals.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub pmul_artifact_bytes: BTreeMap<&'static str, cuteafd_ffi::pmul1x::ArtifactBytes>,
     pub fp8_prefill: Vec<fp8_prefill::Resolution>,
     /// `EXL3_DECODE` as this plan resolved it, for a family that can decode in int8.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -531,9 +505,6 @@ pub struct PlanReport {
     /// Where the expert service read the routed EXL3 storage layout from.
     pub expert_storage: Option<cuteafd_loader_io::formats::exl3_storage::Exl3StorageSource>,
     pub hints: Vec<Hint>,
-    /// Native EXLR8 trellis prefill activations the layout charged (EXLR8 native plans only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exlr8_prefill_activations: Option<cuteafd_loader_placement::plan::exlr8::PrefillActivations>,
     /// GLM Flash KDA replay-record storage (`own` or `shared`) resolved by the planner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay_records: Option<&'static str>,
@@ -586,33 +557,8 @@ impl PlanReport {
         if self.spark_expert_layers().is_empty() { 0 } else { self.spark_ranks }
     }
 
-    pub fn finish_pmul_candidate(&mut self, requires_push: impl FnOnce() -> anyhow::Result<bool>) -> anyhow::Result<()> {
-        if self.solver_placement.is_none() && self.placement_supported {
-            self.refuse_placement("Kimi PMUL1x requires source-qualified role and memory admission".into(),
-                "Resolve the deployment layout with the installed role inventories and worker capacities.");
-        } else if self.executable() {
-            let push = requires_push()?;
-            self.fits = false;
-            self.startup_admission = Some(if push { StartupAdmission::PmulRoleModulesAndCoordinatorPushHost }
-                else { StartupAdmission::PmulRoleModules });
-            self.hints.push(Hint { what: "CUDA residency of the selected PMUL1x programs requires a physical device sample.".into(),
-                how: "Startup binds the selected programs on each active role and checks the remaining memory before loading weights.".into() });
-            if push {
-                self.hints.push(Hint { what: "Coordinator SparkNest upload host peak awaits the recorded core transforms and complete group plan.".into(),
-                    how: "Startup checks the selected ranks and recorded staging against host memory before joining the load group.".into() });
-            }
-        } else {
-            // Budget overflow and component failures can reject a candidate after role validation.
-            self.pmul_roles = None;
-            self.fits = false;
-        }
-        Ok(())
-    }
-
     pub fn refuse_placement(&mut self, what: String, how: impl Into<String>) {
         self.fits = false;
-        self.startup_admission = None;
-        self.pmul_roles = None;
         self.placement_supported = false;
         self.hints.push(Hint { what, how: how.into() });
     }
@@ -648,7 +594,7 @@ impl PlanReport {
             && self.components.iter().all(|c| matches!(c.status, Status::Ready | Status::Unused | Status::Disabled)
                 || (planned && c.status == Status::Planned && c.rejected == 0))
             && self.placement_supported
-            && (self.fits || (self.startup_admission.is_some() && self.pmul_roles.is_some()))
+            && self.fits
     }
 }
 
@@ -1319,12 +1265,6 @@ fn plan_of(input: &PlanInput, options: &PlanOptions) -> Result<PlanReport, PlanE
         },
         Err(error) => return Err(error),
     }
-    if report.hybrid_codec == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
-        let family = input.family();
-        report.finish_pmul_candidate(|| {
-            family.map_or(Ok(false), |f| f.pmul_uses_push(&input.checkpoint().snapshot))
-        })?;
-    }
     Ok(report)
 }
 
@@ -1332,11 +1272,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
         fitq2: None,
-        startup_admission: None,
         companion: checkpoint.view.as_ref().and_then(|view| view.companion()).map(|companion| companion.report()),
-        hybrid_codec: checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()),
-        pmul_roles: None,
-        pmul_artifact_bytes: BTreeMap::new(),
         fp8_prefill: Vec::new(),
         exl3_decode: None,
         mapped_placement: Default::default(),
@@ -1413,7 +1349,6 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         launch: input.families().iter().find_map(|f| f.launch_description(&checkpoint.config).ok()),
         expert_storage: None,
         hints: Vec::new(),
-        exlr8_prefill_activations: None,
         replay_records: None,
         speculator: None,
         memory_layout: None,
@@ -1499,41 +1434,6 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
     // Routed-expert operands by label, for the placement contract.
     let mut routed_operands: BTreeMap<String, QuantOperand> = BTreeMap::new();
     for (component, tensors) in &by_component {
-        if (*component == Component::RoutedExpert
-            && checkpoint.view.as_ref().and_then(|view| view.hybrid_codec())
-                == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5))
-            || (*component == Component::SharedExpert && checkpoint.is_native_exlr8_v4())
-        {
-            // These are physical records of a complete layer, including an index and checksums.
-            // The v4 catalog validates their relationships. A scalar sign or checksum record
-            // cannot be detected independently as a generic weight operand.
-            let mut layers = BTreeSet::new();
-            let mut rejected = 0;
-            let mut rejections = Vec::new();
-            for tensor in tensors {
-                if let Some(layer) = roles.get(cuteafd_loader_placement::plan::format::split_stem(&tensor.meta.name).0).and_then(|role| role.layer) {
-                    layers.insert(layer);
-                } else {
-                    rejected += 1;
-                    if rejections.len() < REJECTIONS_KEPT {
-                        rejections.push(Rejection { tensor: tensor.meta.name.clone(),
-                            reason: "PMUL1x record has no layer assignment".into() });
-                    }
-                }
-            }
-            let format_label = if *component == Component::SharedExpert {
-                cuteafd_loader_placement::plan::exlr8::v4::SHARED_PMUL_FORMAT
-            } else {
-                cuteafd_loader_placement::family_options::PMUL_FORMAT
-            };
-            components.insert(*component, ComponentCensus {
-                tensors: tensors.len(), groups: layers.len(),
-                source_bytes: tensors.iter().map(|tensor| tensor.meta.byte_length).sum(),
-                formats: BTreeMap::from([(format_label.into(), layers.len())]),
-                rejected, rejections,
-            });
-            continue;
-        }
         let groups = cuteafd_loader_placement::plan::format::group_tensor_refs(tensors.iter().copied());
         let mut formats: BTreeMap<String, usize> = BTreeMap::new();
         let mut rejected = 0usize;
@@ -1882,8 +1782,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         report.bytes_by_owner.insert("host-preloaded".into(), report.mapped_placement.preloaded_bytes);
     }
     // The expert staging's own verdict on the routed experts.
-    let catalog = ((family.expert_catalog() || checkpoint.view.as_ref().is_some_and(|view| view.hybrid_codec().is_some()))
-        && census.components.contains_key(&Component::RoutedExpert))
+    let catalog = (family.expert_catalog() && census.components.contains_key(&Component::RoutedExpert))
         .then(|| input.expert_catalog());
     report.expert_storage = catalog.as_ref().and_then(|catalog| catalog.as_ref().ok()?.exl3().map(|m| m.storage));
     let catalog_error = catalog.and_then(Result::err).map(|error| format!("{error:#}"));
@@ -2559,12 +2458,6 @@ pub fn render(report: &PlanReport) -> String {
         let _ = writeln!(out, "companion  {}: {}", companion.source, companion_tensors(&companion.tensors));
     }
     let _ = writeln!(out, "arch       {}", report.architectures.join(", "));
-    if let Some(activations) = report.exlr8_prefill_activations {
-        let _ = writeln!(out, "exlr8      prefill activations {activations}{}", match activations {
-            cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16 => " (BF16)",
-            cuteafd_loader_placement::plan::exlr8::PrefillActivations::A8 => " (MXFP8 lane records charged)",
-        });
-    }
     if let Some(quantization) = &report.quantization {
         let _ = writeln!(out, "quant      {quantization}");
     }
@@ -2811,18 +2704,12 @@ pub fn render(report: &PlanReport) -> String {
         let verdict = match (report.placement_supported, report.fits) {
             (false, _) => "UNSUPPORTED",
             (true, true) => "fits",
-            (true, false) if report.startup_admission.is_some() => "physical admission pending",
             (true, false) => "DOES NOT FIT",
         };
         let _ = writeln!(out, "capacity   routed experts need {min}; at {at}: {verdict} (Spark budget {:.1} GiB/rank)",
             report.spark_budget_bytes as f64 / GIB);
     }
-    for (role, artifact) in &report.pmul_artifact_bytes {
-        let _ = writeln!(out, "PMUL code  {role} selected artifacts: {} object bytes including {} embedded cubin bytes",
-            artifact.object_bytes, artifact.cubin_bytes);
-    }
-    let verdict = if report.executable() { report.startup_admission.map_or("READY to serve", StartupAdmission::description) }
-        else { "NOT servable by this build" };
+    let verdict = if report.executable() { "READY to serve" } else { "NOT servable by this build" };
     let _ = writeln!(out, "\nverdict    {verdict}");
     if !report.hints.is_empty() {
         let _ = writeln!(out, "\n--- hints for a code agent ---");

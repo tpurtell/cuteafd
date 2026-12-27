@@ -20,9 +20,29 @@ pub mod packing;
 mod header;
 pub mod head;
 mod precision;
-pub mod native;
 pub mod weights;
 use cuteafd_loader_glm5_flash::families::glm5_flash::weight_layout;
+
+pub fn normalize_head(args: &mut EngineArgs, native_head: bool) {
+    if native_head && args.head_format != head::GlmfHeadFormat::Bf16 {
+        tracing::warn!(requested = args.head_format.setting(), "--fp8-head does not apply to the metadata-selected native head");
+    }
+    args.head_format = args.head_format.resolve(native_head, 1 + usize::from(args.split_device.is_some()));
+}
+
+pub(super) fn publish_resolved(args: &EngineArgs) {
+    for (name, value) in resolved_settings(args) { cuteafd_bench::context::set_resolved(name, &value); }
+}
+
+pub fn resolved_settings(args: &EngineArgs) -> Vec<(&'static str, String)> {
+    vec![("kda-output-shard", args.kda_output_shard.to_string()),
+        ("kda-prefill-expanded", args.kda_prefill_expanded.to_string()),
+        ("kda-fp32-partials", args.kda_fp32_partials.to_string()),
+        ("fp8-head", args.head_format.setting().into()),
+        ("kda-fp8", match args.kda_fp8 { fp8::KdaFp8::Off => "off", fp8::KdaFp8::Channel => "channel", fp8::KdaFp8::Row128 => "row128" }.into()),
+        ("kda-nvfp4-gate", args.kda_nvfp4_gate.clone().unwrap_or_else(|| "off".into())),
+        ("fp8-prefill", args.fp8_prefill.to_string())]
+}
 
 /// Whether this launch's coordinator operands can join a push group: every
 /// representation the push path records (BF16 operands, GPU FP8 copies,
@@ -55,12 +75,10 @@ fn bms_setup(args: &EngineArgs) -> crate::shared::bms_mla::bms::Setup {
 }
 
 /// What GLM Flash's stage-1 BMS engine does not serve beyond [`crate::shared::bms_mla::bms::Setup`]: wide
-/// decode (no `_m128` BMS writer or reader) and EXLR8 (FP8 latent records only).
+/// decode (no `_m128` BMS writer or reader).
 fn bms_flash_gap(args: &EngineArgs) -> Option<&'static str> {
     if args.resolved_decode_rows() > engine::DECODE_ROWS {
         Some("its BMS engine decodes at most 64 rows a step (no 128-row BMS writer): set DECODE_ROWS to 64 or auto")
-    } else if args.exlr8_manifest.is_some() {
-        Some("EXLR8 GLM Flash stores fp8 latent records only: drop --exlr8-manifest")
     } else {
         None
     }
@@ -125,12 +143,6 @@ pub struct EngineArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// A manifest published inside the native EXLR8 checkpoint (k2, k3 or k4).
-    #[arg(long, env = "EXLR8_MANIFEST")]
-    pub exlr8_manifest: Option<String>,
-    /// Native Flash preserves the checkpoint's A16 activation numerics.
-    #[arg(long, default_value = "a16", value_parser = native::prefill_activations)]
-    pub exlr8_prefill_activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
     /// Second GPU of a two-GPU head split: each GPU runs half the KDA and MLA heads (its
@@ -533,32 +545,7 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn native_push_records_shared_and_vocabulary_before_group_membership() {
-        let source = include_str!("mod.rs");
-        let plan = source.split("let plan_native =").last().unwrap()
-            .split("let mut native_push =").next().unwrap();
-        let body = plan.find("native.load(").unwrap();
-        let shared = plan.find("native.load_shared(").unwrap();
-        let destinations = plan.find("dense::plan_records(").unwrap();
-        assert!(body < shared && shared < destinations);
-        assert!(plan.contains("dense::recording("));
-        let startup = source.split("let mut native_push =").last().unwrap()
-            .split("// The admitted TP2 expert halves").next().unwrap();
-        for arm in startup.split("let planned = plan_native(").skip(1) {
-            assert!(arm.find("CoordinatorPush::prepare").is_some());
-        }
-        assert_eq!(startup.matches("let planned = plan_native(").count(), 2);
-        let receive = source.split("let mut native_local =").last().unwrap()
-            .split("embedding.validate_residency(").next().unwrap();
-        assert!(receive.contains("Some((push, sparks, (owners, dense)))"));
-        assert!(receive.contains("Some(Ok(dense))"));
-        assert!(receive.contains("push_policy.committed(pushed)?"));
-        assert!(!receive.contains("NoDense"));
-        assert!(source.contains("native_shared.take().context(\"native shared owners missing after load\")?"));
-    }
-
-    #[test]
-    fn resolved_flash_capacity_and_native_flags_are_runtime_facts() {
+    fn resolved_flash_capacity_and_flags_are_runtime_facts() {
         let mut args = Parse::try_parse_from(["test", "--snapshot", "/s", "--native-lib", "/l"]).unwrap().engine;
         crate::commands::bench::assert_resolved_family_seam("glm5_flash",
             &["max-context-tokens", "pool-tokens", "rtx-expert-layers", "prefix-marks", "split-device", "attention-plan-rows",
@@ -566,8 +553,8 @@ mod draft_cli_tests {
                 crate::commands::bench::fixture_prefix().resolve_entries(16);
                 serve::resolve_serving_capacity(&mut args, 16);
                 serve::resolve_decode_rows(&mut args, 16, None)?;
-                native::normalize(&mut args);
-                native::publish_resolved(&args);
+                normalize_head(&mut args, false);
+                publish_resolved(&args);
                 resolve_prefill(&mut args, true)?;
                 served_index_cache(args.index_cache, false,
                     cuteafd_loader_placement::placement::AttentionPlacement::Heads);
@@ -690,14 +677,11 @@ mod draft_cli_tests {
         let error = select_launch(&parse(&["--manifest", manifest]), MlaKvLayout::Fp8).unwrap_err();
         assert!(format!("{error:#}").starts_with(&format!("reading {manifest}")), "{error:#}");
         assert_eq!(parse(&[]).mla_kv_cache, MlaKvLayout::Fp8);
-        // Flash's own switch decides these. EXLR8 never takes them.
+        // Flash's own switch decides these.
         for (value, record) in [("bf16", MlaKvLayout::Bf16), ("i8", MlaKvLayout::I8), ("i4", MlaKvLayout::I4)] {
             assert_eq!(parse(&["--mla-kv-cache", value]).mla_kv_cache, record);
             assert_eq!(record.glm_flash().is_ok(), cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING, "{value}");
-            assert_eq!(check_native_record(record).unwrap_err().to_string(),
-                format!("EXLR8 GLM Flash stores fp8 latent records, not {value}"));
         }
-        check_native_record(MlaKvLayout::Fp8).unwrap();
         // i4m (#419) parses and passes the record check; the launch is refused, naming the BMS
         // programs, while the manifest has none. Its RoPE value names a key Flash does not store.
         let record = parse(&["--mla-kv-cache", "i4m"]).mla_kv_cache;
@@ -713,7 +697,7 @@ mod draft_cli_tests {
 
     /// #419 stage 1: an i4m launch resolves graphless with one prefill wave (an explicit value
     /// stays and the gate names it), the gate reads one GPU from `--split-device`, and Flash
-    /// refuses wide decode and EXLR8 beyond the shared setup.
+    /// refuses wide decode beyond the shared setup.
     #[test]
     fn bms_launches_resolve_to_the_stage_one_setup() {
         use cuteafd_core::MlaKvLayout;
@@ -739,56 +723,10 @@ mod draft_cli_tests {
         resolve_bms(&mut other);
         assert!(other.decode_graphs && other.prefill_waves == 0, "other records resolve as before");
         assert_eq!(other.mla_kv_cache, MlaKvLayout::Fp8);
-        let mut native = parse(&["--mla-kv-cache", "i4m", "--exlr8-manifest", "k4"]);
-        resolve_bms(&mut native);
-        assert!(bms_flash_gap(&native).unwrap().contains("EXLR8"));
         let mut decode = parse(&["--mla-kv-cache", "i4m", "--decode-rows", "128"]);
         resolve_bms(&mut decode);
         assert_eq!(decode.resolved_decode_rows(), 128);
         assert!(bms_flash_gap(&decode).unwrap().contains("DECODE_ROWS"));
-    }
-
-
-    #[test]
-    fn native_workspace_is_invariant_to_legacy_conversion_flags() -> Result<()> {
-        use cuteafd_loader_glm5_flash::{serving_capacity::glmf_core_step_scratch, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfCoreScratch, serving_capacity::GlmfStepShape};
-        let cfg = GlmNextConfig::from_hf(&cuteafd_loader_placement::plan::testing::glm5_flash_config(45))?;
-        let mut ordinary = parse(&[]);
-        let mut converted = ordinary.clone();
-        converted.kda_fp8 = fp8::KdaFp8::Row128;
-        converted.head_format = head::GlmfHeadFormat::Packed;
-        converted.kda_fp32_partials = true;
-        converted.kda_output_shard = true;
-        converted.kda_prefill_expanded = true;
-        converted.kda_nvfp4_gate = Some("search".into());
-        converted.fp8_prefill = "mla,ffn,kda-in,kda-o".parse().unwrap();
-        native::normalize(&mut ordinary);
-        native::normalize(&mut converted);
-        assert_eq!(native::resolved_settings(&ordinary), native::resolved_settings(&converted));
-        let settings: std::collections::BTreeMap<_, _> = native::resolved_settings(&converted).into_iter().collect();
-        for key in ["kda-output-shard", "kda-prefill-expanded", "kda-fp32-partials", "fp8-head"] {
-            assert_eq!(settings[key], "false");
-        }
-        assert_eq!(settings["kda-fp8"], "off");
-        assert_eq!(settings["fp8-prefill"], "off");
-        let demands = |args: &EngineArgs| -> Result<Vec<_>> {
-            check_options(args)?;
-            let options = GlmfScratchOptions { split: false, kda_w8: args.kda_fp8 != fp8::KdaFp8::Off,
-                kda_fp32_partials: args.kda_fp32_partials, kda_output_shard: args.kda_output_shard,
-                kda_prefill_expanded: args.kda_prefill_expanded, index_compact: false, kda_state: args.kda_state.into() };
-            let mask = GlmfCoreScratch { kda: true, mla: true, ffn: true };
-            let decode = glmf_core_step_scratch(|_| Some(4096), &cfg, options, 64, true, mask)?;
-            let prefill = glmf_core_step_scratch(|_| Some(4096), &cfg, options, 4096, false, mask)?;
-            Ok(cuteafd_loader_glm5_flash::placement::families::glm5_flash::step_workspace_demands(&cfg, 3, 4096, 64,
-                GlmfStepShape { lead: true, split: false, local_experts: false, tp2_experts: false,
-                    spark: true, partial_bytes: if args.kda_fp32_partials { 4 } else { 2 },
-                    output_shard: args.kda_output_shard, table_pages: 512, table_pool_pages: 512 },
-                decode, prefill).into_iter().map(|d| d.demand.bytes).collect())
-        };
-        assert_eq!(demands(&ordinary)?, demands(&converted)?);
-        assert_eq!(step_settings(&ordinary, ordinary.index_cache).kda_fp32_partials, false);
-        assert_eq!(converted.fp8_prefill, cuteafd_loader_plan::plan::fp8_prefill::Policy::Off);
-        Ok(())
     }
 
     #[test]
@@ -1024,9 +962,9 @@ mod draft_cli_tests {
             &["--fp8-head", "true", "--target-head", "tensor"][..],
         ] {
             let mut args = parse(extra);
-            native::normalize_head(&mut args, false);
+            normalize_head(&mut args, false);
             assert!(check_options(&args).is_err());
-            native::normalize_head(&mut args, true);
+            normalize_head(&mut args, true);
             assert_eq!(args.head_format, head::GlmfHeadFormat::Bf16);
             check_options(&args).unwrap();
         }
@@ -1043,7 +981,7 @@ mod draft_cli_tests {
             let args = parse(extra);
             assert_eq!(args.head_format, format, "{extra:?}");
             check_options(&args).unwrap();
-            let settings: std::collections::BTreeMap<_, _> = native::resolved_settings(&args).into_iter().collect();
+            let settings: std::collections::BTreeMap<_, _> = resolved_settings(&args).into_iter().collect();
             assert_eq!(settings["fp8-head"], format.setting());
         }
         assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
@@ -1055,7 +993,7 @@ mod draft_cli_tests {
         }
         // A native checkpoint's own head ignores the setting.
         let mut native_args = parse(&["--fp8-head", "packed"]);
-        native::normalize(&mut native_args);
+        normalize_head(&mut native_args, true);
         assert_eq!(native_args.head_format, Bf16);
     }
 
@@ -1182,9 +1120,6 @@ mod draft_cli_tests {
         check_options(&parse(&["--decode-rows", "128", "--split-device", "1"])).unwrap();
         check_options(&parse(&["--decode-rows", "96", "--split-device", "1"])).unwrap();
         check_options(&parse(&["--decode-rows", "64", "--split-device", "1"])).unwrap();
-        let exlr8_err = check_options(&parse(&["--decode-rows", "128", "--exlr8-manifest", "k3"])).unwrap_err().to_string();
-        assert!(exlr8_err.contains("EXLR8") && exlr8_err.contains("#435"), "{exlr8_err}");
-        check_options(&parse(&["--decode-rows", "64", "--exlr8-manifest", "k3"])).unwrap();
     }
 
     /// The wide programs a launch needs follow its KDA state, KDA projections and index cache; 64 rows
@@ -1364,15 +1299,14 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn native_local_default_preserves_automatic_pool_policy_and_explicit_pins() {
+    fn local_default_preserves_explicit_pins() {
         use cuteafd_loader_placement::placement::Onboard;
         let local = parse(&["--local-experts", "--split-device", "1"]);
-        assert_eq!(runtime_onboard(&local, true, 42, 42), Onboard::Auto);
-        assert_eq!(runtime_onboard(&local, false, 42, 42), Onboard::Layers(42));
+        assert_eq!(runtime_onboard(&local, 42, 42), Onboard::Layers(42));
         for (option, expected) in [("auto", Onboard::Auto), ("all", Onboard::Layers(42)),
             ("3", Onboard::Layers(3))] {
             let args = parse(&["--local-experts", "--rtx-expert-layers", option]);
-            assert_eq!(runtime_onboard(&args, true, 42, 42), expected);
+            assert_eq!(runtime_onboard(&args, 42, 42), expected);
         }
     }
 
@@ -2108,7 +2042,7 @@ mod prefill_plan_tests {
         args.index_cache = engine::IndexCache::Compact;
         args.kda_fp8 = fp8::KdaFp8::Off;
         let inputs = build_glmf_admission_inputs(
-            &args, &cfg, cfg.layers, false, spark_ranks == 0,
+            &args, &cfg, cfg.layers, spark_ranks == 0,
             placement::planner::Context::resolve(131_072, None), attention,
             engine::IndexCache::Compact, 16,
             vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
@@ -2128,7 +2062,7 @@ mod prefill_plan_tests {
         assert_eq!(glmf::admission::host_geometry_before_weights(&inputs)?,
             glmf::admission::host_geometry(&inputs)?);
         process.spark_candidates = spark_candidates;
-        process.target(&checkpoint, &inputs, None).unwrap();
+        process.target(&checkpoint, &inputs).unwrap();
         process.serving(&inputs, 0, 0, 0, 0).unwrap();
         process.spark_link(&inputs, checkpoint.spark_input_is_bf16()).unwrap();
         glmf::admission::prepare(&inputs, 188, true, process)?.admit()
@@ -2617,9 +2551,6 @@ fn check_options(args: &EngineArgs) -> Result<()> {
     let decode_rows = args.resolved_decode_rows();
     ensure!(decode_rows <= engine::WIDE_DECODE_ROWS,
         "--decode-rows {decode_rows} exceeds GLM 5.3 Flash's exported 128-row decode capacity (missing glmf_*_m256)");
-    ensure!(decode_rows <= engine::DECODE_ROWS || args.exlr8_manifest.is_none(),
-        "--decode-rows {decode_rows} on GLM 5.3 Flash native EXLR8 is pending #435 hardware qualification: use --decode-rows <= {}",
-        engine::DECODE_ROWS);
     ensure!(args.target_head != Some(head::TargetHead::Tensor) || args.head_format == head::GlmfHeadFormat::Bf16,
         "--target-head tensor runs the BF16 head; the {} head (--fp8-head {}) has its own GEMV",
         args.head_format.name(), args.head_format.setting());
@@ -2719,7 +2650,6 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
     args: &EngineArgs,
     cfg: &'a GlmNextConfig,
     layers: usize,
-    native: bool,
     local_tp2_exl3: bool,
     context: cuteafd_loader_placement::placement::planner::Context,
     attention: engine::GlmfAttention,
@@ -2747,7 +2677,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
     let decode_program_rows = args.program_decode_rows();
     let (sequences, speculation) = args.serving_graph_policy.unwrap_or((16, args.draft.is_some()));
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
-    let onboard = runtime_onboard(args, native, routed, experts.len());
+    let onboard = runtime_onboard(args, routed, experts.len());
     Ok(admission::GlmfInputs {
         decode_graphs: args.decode_graphs,
         target_pool_tokens: None,
@@ -2840,10 +2770,10 @@ where
     }
 }
 
-fn runtime_onboard(args: &EngineArgs, native: bool, routed: usize, experts: usize)
+fn runtime_onboard(args: &EngineArgs, routed: usize, experts: usize)
     -> cuteafd_loader_placement::placement::Onboard {
     args.rtx_expert_layers.map(|setting| setting.resolve(routed)).unwrap_or_else(|| {
-        if args.local_experts && !native { cuteafd_loader_placement::placement::Onboard::Layers(experts) }
+        if args.local_experts { cuteafd_loader_placement::placement::Onboard::Layers(experts) }
         else { cuteafd_loader_glm5_flash::placement::families::glm5_flash::default_onboard() }
     })
 }
@@ -2886,8 +2816,8 @@ fn plan_spark_admission(args: &EngineArgs, view: &cuteafd_loader_placement::plan
     geometry: cuteafd_core::ExpertGeometry, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     working: &cuteafd_loader_placement::placement::SparkWorkingSet, world: usize,
     model: cuteafd_transport::worker_selection::ModelAdmission) -> Result<crate::shared::placement::SparkAdmission> {
-    Ok(crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), working, world, model,
-        args.exlr8_manifest.as_deref())?.with_fitq_prefill(Some(catalog), catalog.worker_prefill_by_codebook(args.fitq_prefill)?))
+    Ok(crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), working, world, model)?
+        .with_fitq_prefill(Some(catalog), catalog.worker_prefill_by_codebook(args.fitq_prefill)?))
 }
 
 /// What the RTX routed experts prefill with under this launch's `EXL3_PREFILL`, by the rule the plan prices: the
@@ -2919,7 +2849,7 @@ fn rtx_programs(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV
 // FITQ owns the head representation, including when it decodes to BF16.
 fn normalize_checkpoint_head(args: &mut EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     core: &cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory) {
-    native::normalize_head(args, view.fitq2().is_some()
+    normalize_head(args, view.fitq2().is_some()
         || core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"));
 }
 
@@ -2977,7 +2907,6 @@ pub struct Opened {
     pub library: std::sync::Arc<NativeLibrary>,
     /// The FP8 expert catalog for --local-experts.
     pub experts: Option<cuteafd_loader_placement::OfficialV41Catalog>,
-    pub native: bool,
 }
 
 impl Opened {
@@ -3008,36 +2937,21 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
             "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
     }
-    let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
-    let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
     let record = args.mla_kv_cache.glm_flash()?;
-    if native { check_native_record(record)?; }
-    if native {
-        if args.head_format != head::GlmfHeadFormat::Bf16 {
-            tracing::warn!(requested = args.head_format.setting(), "--fp8-head does not apply to a native checkpoint's own head");
-        }
-        native::normalize(&mut resolved);
-        ensure!(args.exlr8_manifest.is_some(), "native Flash requires --exlr8-manifest k2, k3 or k4");
-        ensure!(args.kda_state == engine::KdaState::F32, "native Flash requires F32 KDA state programs");
-    } else { ensure!(args.exlr8_manifest.is_none(), "--exlr8-manifest requires a native EXLR8 checkpoint"); }
     let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &view, false, false)?;
     let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(record)?;
-    let core = if native { Default::default() } else {
-        cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)? };
+    let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     normalize_checkpoint_head(&mut resolved, &view, &core);
-    native::publish_resolved(&resolved);
+    publish_resolved(&resolved);
     let args = &resolved;
     check_options(args)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     if !fitq2 {
-        native::validate_headers(format, || {
-            header::check_kda_inputs(&checkpoint, &cfg, args.layers.unwrap_or(cfg.layers))?;
-            precision::check_projection_inputs(&checkpoint, &cfg, args.layers.unwrap_or(cfg.layers))?;
-            Ok(())
-        })?;
+        header::check_kda_inputs(&checkpoint, &cfg, args.layers.unwrap_or(cfg.layers))?;
+        precision::check_projection_inputs(&checkpoint, &cfg, args.layers.unwrap_or(cfg.layers))?;
     }
     if let Some(snapshot) = &args.draft {
-        if !native && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head")) {
+        if core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head") {
             let head = checkpoint.tensors.iter().find(|t| t.meta.name == "lm_head.weight")
                 .context("DFlash target has no supported vocabulary head")?;
             crate::shared::speculation::dflash::check_target_head_source(&head.meta, cfg.hidden, cfg.vocab_size)?;
@@ -3064,9 +2978,8 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
         let mut catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&expert_view, cuteafd_loader_glm5_flash::FAMILIES)?;
         cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
-        ensure!(catalog.fp8().is_some() || catalog.exl3().is_some()
-            || catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8,
-            "Flash experts need FP8, EXL3 or native EXLR8; {} has none", source.display());
+        ensure!(catalog.fp8().is_some() || catalog.exl3().is_some(),
+            "Flash experts need FP8 or EXL3; {} has none", source.display());
         Some(catalog)
     } else {
         None
@@ -3076,7 +2989,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
-        ensure!(!native, "EXLR8 GLM Flash does not support {}={}", cuteafd_loader_placement::plan::fitq_decode::KEY, args.fitq_decode);
         check_decode(args.fitq_decode, args.resolved_decode_rows())?;
         // The installed programs answer for a slot package's codes (`fitq2::rtx_requests`).
         if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()).filter(|exl3| exl3.fitq2_abi.is_paired()) {
@@ -3089,7 +3001,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     crate::cli::publish_core_view(&view);
     let active_bytes: u64 = checkpoint.tensors.iter().map(|tensor| tensor.meta.byte_length).sum();
     tracing::info!(active_dense_source_bytes = active_bytes, "GLM Flash active dense source");
-    Ok(Opened { view, expert_view, checkpoint, cfg, library, experts, native })
+    Ok(Opened { view, expert_view, checkpoint, cfg, library, experts })
 }
 
 /// Heads on two GPUs needs token keys; context needs compact pools. Whole MLA
@@ -3151,19 +3063,11 @@ pub fn bms_programs(record: cuteafd_core::MlaKvLayout) -> Vec<crate::shared::bms
     crate::shared::bms_mla::bms::page_programs("glmf", record, [false])
 }
 
-/// EXLR8's native programs write and read FP8 records only.
-fn check_native_record(record: cuteafd_core::MlaKvLayout) -> Result<()> {
-    ensure!(record == cuteafd_core::MlaKvLayout::Fp8,
-        "EXLR8 GLM Flash stores fp8 latent records, not {record}");
-    Ok(())
-}
-
 impl Opened {
     /// The selected native core's charges on `devices` (rank order); their SM counts size its MUL1 prefill owners.
     fn core_admission(&self, args: &EngineArgs, layers: usize, devices: &[i32],
         attention: engine::GlmfAttention, manifest: &serde_json::Value) -> Result<Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>> {
         use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::GlmNextAttention};
-        if self.native { return Ok(None); }
         let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
         let core = CoreInventory::for_decode(&self.cfg, &headers, args.fitq_decode.opt_in().core)?;
         core.check_decode_body(args.fitq_decode.opt_in().core)?;
@@ -3191,23 +3095,15 @@ impl Opened {
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
         layers: usize, peer: Option<i32>, attention: engine::GlmfAttention,
-        native_admission: Option<&native::Admission>,
         selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest)
         -> Result<crate::shared::inventory::RuntimeInventory> {
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
         let core_charge = self.core_admission(args, layers, &devices, attention, selected.manifest())?;
-        let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
-        if self.native {
-            native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
-                programs, self.cfg.hidden, self.cfg.vocab_size)?);
-        }
         crate::shared::inventory::RuntimeInventory::measure(&self.library, &devices,
             crate::shared::inventory::InventoryPhase::PreWeight, |id| {
                 programs.load_matching(|name| glmf_startup_program(name, split, args.resolved_decode_rows() > engine::DECODE_ROWS)
-                    || core_charge.as_ref().is_some_and(|c| c.programs.iter().any(|n| n == name))
-                    || native_code.contains(name)
-                    || (self.native && name.starts_with("exlr8_glmf_")))?;
+                    || core_charge.as_ref().is_some_and(|c| c.programs.iter().any(|n| n == name)))?;
                 // Spark intake and the peer exchange load every registered native
                 // module (`preload_native_modules` does this for every family inside
                 // the same measured window); load the exchange and abort kernels
@@ -3227,7 +3123,6 @@ impl Opened {
     fn admit_candidate<'s>(&'s self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>, layers: usize,
         index: engine::IndexCache, marks: usize, peer: Option<i32>, context: cuteafd_loader_placement::placement::planner::Context,
         remote_draft: bool, attention: engine::GlmfAttention,
-        native_admission: Option<&native::Admission>,
         inventory: &crate::shared::inventory::RuntimeInventory,
         selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest)
         -> Result<(cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::AdmittedGlmf,
@@ -3241,18 +3136,10 @@ impl Opened {
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
         let core_charge = self.core_admission(args, layers, &devices, attention, selected.manifest())?;
-        let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
-        if self.native {
-            native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
-                programs, self.cfg.hidden, self.cfg.vocab_size)?);
-        }
         let local_tp2_exl3 = split && args.peers.is_none() && !args.skip_experts
             && self.experts.as_ref().is_some_and(|c| c.exl3().is_some());
-        let code_package = if self.native { "glmf:exlr8" } else if local_tp2_exl3 { "exl3-tp2-local" } else { "*" };
-        let mut program_set = placement::ProgramSet::from_names(
-            if self.native { &["glmf", "glmf2", "exlr8_glmf"][..] } else { &["glmf", "glmf2"][..] }, programs.names());
-        program_set.names.extend(native_code);
-        program_set.names.sort(); program_set.names.dedup();
+        let code_package = if local_tp2_exl3 { "exl3-tp2-local" } else { "*" };
+        let mut program_set = placement::ProgramSet::from_names(&["glmf", "glmf2"][..], programs.names());
         if let Some(core) = &core_charge {
             program_set.names.extend(core.programs.iter().cloned());
             program_set.names.sort(); program_set.names.dedup();
@@ -3270,7 +3157,7 @@ impl Opened {
         let resident = if fitq2 {
             // FITQ constructs the embedding-home alternatives from DenseRank::prepared.
             Vec::new()
-        } else if let Some(native) = native_admission { native.resident.clone() } else {
+        } else {
             runtime_resident_weights(&headers, &self.cfg, layers, devices.len(), representation,
                 args.token_io.embed_placement, attention)? };
         let spark_ranks = args.peers.as_deref().map_or(0, |p| p.split(',').count());
@@ -3280,10 +3167,8 @@ impl Opened {
             kda_fp32_partials: args.kda_fp32_partials, kda_output_shard: args.kda_output_shard,
             kda_prefill_expanded: args.kda_prefill_expanded, index_compact: index == engine::IndexCache::Compact,
             kda_state: args.kda_state.into() };
-        let core = if self.native { Default::default() } else {
-            cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &headers)? };
-        let native = if self.native { cuteafd_loader_glm5_flash::serving_capacity::GlmfCoreScratch { kda: true, mla: true, ffn: true } }
-            else { core.scratch_mask(&self.cfg, layers) };
+        let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &headers)?;
+        let native = core.scratch_mask(&self.cfg, layers);
         let decode_program_rows = args.program_decode_rows();
         let decode = glmf_core_step_scratch(lookup, &self.cfg, scratch, decode_program_rows as u64, true, native)?;
         let mut prefill = glmf_core_step_scratch(lookup, &self.cfg, scratch, args.prefill_rows as u64, false, native)?;
@@ -3304,28 +3189,12 @@ impl Opened {
             workspace.extend_from_slice(&demands);
             local_workspace.extend(demands);
         }
-        if let Some(native) = native_admission {
-            for profile in [&mut workspace, &mut local_workspace] {
-                for (rank, bytes) in native.charges.bytes()?.into_iter().enumerate() {
-                    profile.push(admission::GlmfBufferDemand::new(admission::GlmfComponent::Always, rank as u8,
-                        cuteafd_core::memory_layout::Category::Workspace, "native EXLR8 core/shared expert", bytes,
-                        cuteafd_core::memory_layout::Basis::Exact));
-                }
-            }
-        }
-        let mut experts = if let Some(native) = native_admission {
-            let routed = (0..layers).filter(|&layer| !self.cfg.dense[layer]).collect::<Vec<_>>();
-            cuteafd_loader_plan::plan::exlr8_native_plan::routed_expert_costs(&native.metadata, &routed)?
-        } else { self.experts.as_ref().map(|c| admission::expert_costs(c, split)).transpose()?.unwrap_or_default() };
+        let mut experts = self.experts.as_ref().map(|c| admission::expert_costs(c, split)).transpose()?.unwrap_or_default();
         experts.truncate(self.cfg.dense[..layers].iter().filter(|&&d| !d).count());
         if args.skip_experts { for cost in &mut experts { cost.whole = Default::default(); cost.half = Default::default(); } }
         let mut tp2_workspace = [0; 2];
         let mut expert_workspace = 0;
-        if let Some(native) = native_admission.filter(|_| !args.skip_experts) {
-            let bytes = cuteafd_loader_glm5_flash::families::glm5_flash::exlr8_native::flash_routed_workspace(&native.metadata,
-                &self.cfg, selected.raw(), devices.len(), args.expert_rows() as u64)?;
-            if split { tp2_workspace = [bytes; 2]; } else { expert_workspace = bytes; }
-        } else if let Some(catalog) = self.experts.as_ref().filter(|_| !args.skip_experts) {
+        if let Some(catalog) = self.experts.as_ref().filter(|_| !args.skip_experts) {
             if split {
                 if let Some(tensors) = catalog.fp8() {
                     let package = args.fp8_package.clone().unwrap_or_else(|| crate::shared::experts::fp8::package_directory(
@@ -3365,11 +3234,11 @@ impl Opened {
         let blas_head = if fitq2 {
             fitq2::runtime::blas_head(args, &self.view)
         } else {
-            args.resolved_target_head().blas_head(!self.native && core.get_weight("lm_head").is_none()
+            args.resolved_target_head().blas_head(core.get_weight("lm_head").is_none()
                 && !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)
         };
         let mut inputs = build_glmf_admission_inputs(
-            args, &self.cfg, layers, self.native, local_tp2_exl3 && core_charge.is_none(),
+            args, &self.cfg, layers, local_tp2_exl3 && core_charge.is_none(),
             context, attention, index, marks,
             inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),
@@ -3380,7 +3249,7 @@ impl Opened {
         let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
         let headroom = cuteafd_loader_placement::placement::reserve::host(host.0, args.serving_prefix.as_ref().map_or(cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR, |prefix| prefix.host_cache_headroom_bytes));
         let mut process = admission::admission::ProcessOwners::new(host, headroom);
-        if !fitq2 && split && attention.mode == placement::AttentionPlacement::Layers && native_admission.is_none()
+        if !fitq2 && split && attention.mode == placement::AttentionPlacement::Layers
             && core_charge.is_none() {
             process.alternate_resident = Some(runtime_resident_weights(&headers, &self.cfg, layers, devices.len(),
                 representation, args.token_io.embed_placement,
@@ -3391,10 +3260,10 @@ impl Opened {
                 "GLM Flash FITQ startup requires two local ranks and a selected core");
             inputs.representation.head = head::GlmfHeadFormat::Auto;
             let routed = self.cfg.dense[..layers].iter().filter(|&&dense| !dense).count();
-            inputs.onboard = runtime_onboard(args, false, routed, routed);
+            inputs.onboard = runtime_onboard(args, routed, routed);
             admission::admission::host_geometry_before_weights(&inputs)?
         } else {
-            process.target(&headers, &inputs, native_admission.map(|native| (&native.facts, &native.metadata)))?;
+            process.target(&headers, &inputs)?;
             admission::admission::host_geometry(&inputs)?
         };
         let (sequences, _) = args.serving_graph_policy.unwrap_or((16, args.draft.is_some()));
@@ -3423,12 +3292,8 @@ impl Opened {
             host_config.as_ref().map_or(0, |c| c.chunk_bytes), host_embedding, 0)?;
         // FITQ admit_workers quotes and binds its own FP8-K32 link.
         if !fitq2 { process.spark_link(&inputs, self.checkpoint.spark_input_is_bf16())?; }
-        process.native_load = native_admission.map(|native| native.load_owners(&self.cfg)).transpose()?;
         process.push_required = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&headers.snapshot)?
             == crate::shared::experts::rtx::push::PushPolicy::Required;
-        if let Some(native) = native_admission.filter(|_| process.push_required) {
-            process.retained_expert_metadata = admission::admission::retained_expert_metadata(&self.cfg, devices.len(), &native.metadata)?;
-        }
         process.draft_tp2 = draft_tp2;
         if let Some(path) = &args.draft {
             process.draft(path,
@@ -3436,7 +3301,7 @@ impl Opened {
                 devices.len(), args.tp2_dflash)?;
         }
         process.draft_push = self.draft_push(args)?;
-        if !fitq2 && native_admission.is_none() && !process.push_required {
+        if !fitq2 && !process.push_required {
             process.mount_load = Some(admission::admission::mount_load(&headers, devices.len())?);
         }
         let (admitted, pending) = if fitq2 {
@@ -3481,9 +3346,7 @@ impl Opened {
         }
         probe("contexts-before-peer")?;
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
-        let core = if self.native { Default::default() } else {
-            cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &self.checkpoint)? };
-        if self.native { native::normalize(&mut resolved); }
+        let core = cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory::from_checkpoint(&self.cfg, &self.checkpoint)?;
         if core.scratch_mask(&self.cfg, layers).kda {
             // Native K6 reduces unrotated F32 cores, not FP8 KDA partials.
             resolved.kda_fp8 = fp8::KdaFp8::Off;
@@ -3500,7 +3363,7 @@ impl Opened {
             resolved.kda_prefill_expanded = false;
         }
         probe("peer-enabled")?;
-        native::publish_resolved(&resolved);
+        publish_resolved(&resolved);
         cuteafd_bench::context::set_resolved("split-device", &resolved.split_device.map_or_else(|| "none".into(), |device| device.to_string()));
         let raw_args = resolved.clone();
         let args = &resolved;
@@ -3549,7 +3412,7 @@ impl Opened {
                 (cuteafd_packed_head_*); this native library predates them")?;
         }
         let compact = args.index_cache == engine::IndexCache::Compact;
-        if compact && !self.native {
+        if compact {
             needed.extend(["glmf_index_producer_c_m64", "glmf_index_producer_c_m4096"]);
         }
         if args.kda_state != engine::KdaState::F32 || compact {
@@ -3711,19 +3574,9 @@ impl Opened {
             "TP2 DFlash requires two coordinator GPUs and a GQA DFlash2 checkpoint");
         // GPU1-whole has an unresolved cold-replay mismatch; keep it out of admission.
         let remote_draft = false;
-        let initial_native = self.native.then(|| {
-            native::Admission::new(args, &self.cfg, layers, 1 + usize::from(split_device.is_some()),
-                attention, index_cache, launch.raw())
-        }).transpose()?;
-        if initial_native.is_some() {
-            use cuteafd_loader_plan::plan::family::Family;
-            cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH.exlr8_execution()
-                .check(1 + usize::from(split_device.is_some()), false)?;
-        }
-        let inventory = self.admission_inventory(args, &programs, layers, split_device, attention,
-            initial_native.as_ref(), &launch)?;
+        let inventory = self.admission_inventory(args, &programs, layers, split_device, attention, &launch)?;
         let routed = self.cfg.dense[..layers].iter().filter(|&&d| !d).count();
-        let auto_onboard = runtime_onboard(&raw_args, self.native, routed, routed)
+        let auto_onboard = runtime_onboard(&raw_args, routed, routed)
             == cuteafd_loader_placement::placement::Onboard::Auto;
         let peer_list: Vec<String> = if args.serving_spark_peers.is_empty() {
             args.peers.as_deref().unwrap_or("").split(',')
@@ -3732,39 +3585,25 @@ impl Opened {
         let spark_caps = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_physical_bytes(
             &peer_list, peer_list.len())?;
         let admit_context = cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context);
-        let mut initial_native = Some(initial_native);
-        let (admitted_args, (native_admission, admitted)) = admit_glmf_with_local_fallback(
+        let (admitted_args, admitted) = admit_glmf_with_local_fallback(
             &raw_args,
             context_args.clone(),
             complete,
             auto_onboard,
             &spark_caps,
             |cand| -> Result<_> {
-                let native_adm = if cand.peers == context_args.peers
-                    && cand.prefill_rows == context_args.prefill_rows
-                    && cand.prefill_waves == context_args.prefill_waves
-                {
-                    initial_native.take().unwrap_or(None)
-                } else {
-                    self.native.then(|| {
-                        native::Admission::new(cand, &self.cfg, layers, 1 + usize::from(split_device.is_some()),
-                            attention, index_cache, launch.raw())
-                    }).transpose()?
-                };
-                let out = self.admit_candidate(cand, &programs, layers, index_cache, mark_slots,
-                    split_device, admit_context, remote_draft, attention, native_adm.as_ref(),
-                    &inventory, &launch)?;
-                Ok((native_adm, out))
+                self.admit_candidate(cand, &programs, layers, index_cache, mark_slots,
+                    split_device, admit_context, remote_draft, attention, &inventory, &launch)
             },
-            |(_, out)| &out.0.solved,
+            |out| &out.0.solved,
         )?;
         let args = &admitted_args;
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (mut admitted, admitted_host, mut fitq_pending) = admitted;
         let fitq2 = fitq_pending.is_some();
         if let Some(receipt) = admitted.mount_load.take() { loader.dense.admit_mount(receipt)?; }
-        let (placement, admitted_graphs, working, admitted_native_load, admitted_plan) =
-            (&admitted.placement, &admitted.graphs, &admitted.working, &admitted.native_load, &admitted.solved);
+        let (placement, admitted_graphs, working, admitted_plan) =
+            (&admitted.placement, &admitted.graphs, &admitted.working, &admitted.solved);
         // The shared Ready and first-request reconciliation captures read this
         // input; without it both stages early-return as unavailable.
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
@@ -3777,11 +3616,6 @@ impl Opened {
         }));
         let media = prepare_media(split_device)?;
         cuteafd_loader_placement::placement::executor_modes::GLM5_FLASH.check(placement)?;
-        if native_admission.is_some() {
-            use cuteafd_loader_plan::plan::family::Family;
-            cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH.exlr8_execution()
-                .check(1 + usize::from(split_device.is_some()), placement.onboard_layers > 0)?;
-        }
         let attention = cuteafd_loader_glm5_flash::placement::families::glm5_flash::placed_attention(attention, placement);
         ensure!(placement.attention_placement == attention.mode,
             "GLM Flash admission placed {} attention, the engine serves {}",
@@ -3862,8 +3696,7 @@ impl Opened {
             })?;
         use crate::shared::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushedExperts, PushPolicy, WholeOwner};
         let push_policy = PushPolicy::for_snapshot(&args.snapshot)?;
-        // Native checkpoints describe their row-FP8 vocabulary in the native manifest.
-        let embed = native::legacy_embedding_source(fitq2 || native_admission.is_some(), || self.embed_source())?;
+        let embed = (!fitq2).then(|| self.embed_source()).transpose()?;
         let embedding_rank = cuteafd_loader_glm5_flash::placement::families::glm5_flash::embedding_home(placement) as usize;
         let embedding_device = crate::shared::memory::device::Device { library: &self.library,
             id: if embedding_rank == 0 { args.device } else { split_device.context("embedding peer GPU")? } };
@@ -3888,9 +3721,7 @@ impl Opened {
         cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode, &decode_default);
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
             .map(|id| crate::shared::memory::device::Device { library: &self.library, id }).collect();
-        let layouts = if fitq2 { Vec::new() } else if let Some(native) = &native_admission {
-            native.arena_layouts(&self.cfg, embedding_rank)?
-        } else {
+        let layouts = if fitq2 { Vec::new() } else {
             let embedding = (args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu)
                 .then(|| embed.as_ref().context("Flash embedding source").and_then(|source|
                     source.allocation_request("embedding.table", cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(embedding_rank as u8))))
@@ -3977,41 +3808,6 @@ impl Opened {
             }
             Ok((!owners.is_empty()).then_some(CoordinatorExperts::Whole { owners }))
         };
-        let local_layers = admitted_expert_layers(&self.cfg, &placement.layers,
-            cuteafd_loader_placement::placement::ExpertHome::RtxWhole { gpu: 0 }, args.skip_experts)?;
-        let native_local_budget = || -> Result<usize> {
-            usize::try_from(placement.expert_ranges.first().context("native local expert admission")?.peak_bytes)
-                .context("native local expert budget exceeds address space")
-        };
-        let native_push_experts = || -> Result<_> {
-            let selected = if tp2_layers.is_empty() { &local_layers } else { &tp2_layers };
-            if selected.is_empty() { return Ok(None); }
-            ensure!(tp2_layers.is_empty() || local_layers.is_empty(), "native Flash mixed whole/TP2 expert homes");
-            let native = native_admission.as_ref().context("native expert admission")?;
-            let world = if tp2_layers.is_empty() { 1 } else { 2 };
-            let workspace = usize::try_from(cuteafd_loader_glm5_flash::families::glm5_flash::exlr8_native::flash_routed_workspace(
-                &native.metadata, &self.cfg, launch.raw(), world, args.expert_rows() as u64)?)?;
-            let peaks = if world == 1 { vec![native_local_budget()?] } else { tp2_budgets()?.to_vec() };
-            let budgets = peaks.into_iter().map(|peak| peak.checked_sub(workspace)
-                .context("native expert workspace exceeds admission")).collect::<Result<Vec<_>>>()?;
-            Ok(Some(CoordinatorExperts::Exlr8 {
-                manifest: args.exlr8_manifest.clone().context("native Flash manifest")?,
-                layers: selected.clone(), budgets }))
-        };
-        let plan_native = |sparks: usize| -> Result<_> {
-            let native = native_admission.as_ref().context("native Flash admission")?;
-            let (owners, mut records) = crate::shared::experts::rtx::dense::recording(|| {
-                let loaded = native.load(&self.library, &programs, &loader, &self.cfg, &execution, embedding_device.id,
-                    admitted_native_load.as_ref().context("native load envelope missing")?)?;
-                let shared = native.load_shared(args, &self.cfg, &self.library, &programs,
-                    admitted_native_load.as_ref().context("native load envelope missing")?)?;
-                Ok((loaded, shared))
-            })?;
-            records.extend(media.clone());
-            let dense = crate::shared::experts::rtx::dense::plan_records(&args.snapshot, records, &devices, sparks)?;
-            Ok((owners, dense))
-        };
-        let mut native_push = None;
         let mut coordinator_push = None;
         let admission = if let Some(pending) = fitq_pending.as_mut() {
             ensure!(pending.push.is_some() == (push_policy == PushPolicy::Required),
@@ -4049,40 +3845,20 @@ impl Opened {
                 vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }],
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
             let admission = plan_spark_admission(args, &self.expert_view, geometry, catalog, working, peers.len(), model)?;
-            let native_ranks = if native_admission.is_some() {
-                push_policy.plan(|| {
-                    ensure!(admission.coordinator_pushes(), "native Flash Spark admission did not select required push");
-                    let planned = plan_native(peers.len())?;
-                    let (push, streams, ranks) = CoordinatorPush::prepare(
-                        &args.snapshot, self.experts.as_ref(), gpus, native_push_experts()?)?;
-                    native_push = Some((push, peers.len(), planned));
-                    Ok((streams, ranks))
-                })?
-            } else { None };
-            let ranks = if native_admission.is_none() {
-                push_policy.plan(|| {
-                    ensure!(admission.coordinator_pushes(), "GLM Flash Spark admission did not select required push");
-                    let experts = expert_plan()?;
-                    let planned = plan_dense(peers.len())?;
-                    let prepared = CoordinatorPush::prepare(&args.snapshot, self.experts.as_ref(), gpus, experts)?;
-                    Ok((prepared, planned))
-                })?
-            } else { None };
+            let ranks = push_policy.plan(|| {
+                ensure!(admission.coordinator_pushes(), "GLM Flash Spark admission did not select required push");
+                let experts = expert_plan()?;
+                let planned = plan_dense(peers.len())?;
+                let prepared = CoordinatorPush::prepare(&args.snapshot, self.experts.as_ref(), gpus, experts)?;
+                Ok((prepared, planned))
+            })?;
             let ranks = ranks.map(|((push, streams, ranks), planned)| {
                 coordinator_push = Some((push, peers.len(), devices.clone(), planned));
                 (streams, ranks)
             });
-            Some(admission.start_with(&peers, native_ranks.or(ranks))?)
+            Some(admission.start_with(&peers, ranks)?)
         } else {
-            if native_admission.is_some() {
-                native_push = push_policy.plan(|| {
-                    let planned = plan_native(0)?;
-                    let push = CoordinatorPush::prepare_alone_view(
-                        &self.view, self.experts.as_ref(), gpus, native_push_experts()?)?;
-                    Ok((push, 0, planned))
-                })?;
-            }
-            if !fitq2 && native_admission.is_none() {
+            if !fitq2 {
                 coordinator_push = push_policy.plan(|| {
                     let experts = expert_plan()?;
                     let planned = plan_dense(0)?;
@@ -4098,14 +3874,7 @@ impl Opened {
             let catalog = self.experts.as_ref().context("TP2 expert catalog")?;
             let (devices, budgets) = (tp2_devices()?, tp2_budgets()?);
             use crate::shared::experts::rtx::{exl3::Exl3Tp2, fp8moe::Fp8MoeTp2, RtxSelectionPolicy, Tp2Weights};
-            Ok(if native_admission.is_some() {
-                let pushed = pushed.context("native TP2 expert destination missing")?;
-                Tp2Weights::Exlr8(crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_pair(
-                    devices, &programs, tp2_layers.clone(), args.expert_rows(), budgets,
-                    cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16,
-                    pushed.into_iter().map(PushedExperts::exlr8).collect::<Result<Vec<_>>>()?.try_into()
-                        .map_err(|_| anyhow::anyhow!("two committed EXLR8 coordinator ranks required"))?)?)
-            } else if let Some(manifest) = catalog.exl3() {
+            Ok(if let Some(manifest) = catalog.exl3() {
                 let package = tp2_package(manifest);
                 let geometry = cuteafd_core::expert_geometry();
                 // EXL3_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
@@ -4137,8 +3906,6 @@ impl Opened {
         // Gather reads the single admitted table over peer access when necessary.
         // The drafter read overlaps the committed target group.
         let draft_read = args.draft.as_deref().map(dspark::DraftRead::start).transpose()?;
-        let mut native_local = None;
-        let mut native_shared = None;
         let mut pushed_whole = None;
         let mut fitq_lanes = None;
         let (embedding, ((model, mut shares), tp2)) = if let Some(pending) = fitq_pending {
@@ -4146,36 +3913,6 @@ impl Opened {
                 pending.mount(&self.cfg, &admitted, &devices, media))?;
             fitq_lanes = loaded.lanes;
             (loaded.embedding, ((loaded.model, vec![loaded.peer]), None))
-        } else if let Some(native) = &native_admission {
-            crate::shared::placement::load_while_admitting(admission, || {
-                let (mut pushed, (loaded, shared)) = match native_push.take() {
-                    Some((push, sparks, (owners, dense))) => {
-                        // Records borrow these native allocations; retain every owner until
-                        // the single dense/shared/routed group has committed or drained.
-                        let split = crate::shared::memory::load_timing::Split::start();
-                        let (pushed, ()) = push.receive_with(devices.clone(), self.experts.as_ref(), sparks,
-                            Some(Ok(dense)), || ());
-                        let pushed = push_policy.committed(pushed)?;
-                        split.log("glm5_flash native dense push");
-                        (pushed, owners)
-                    }
-                    None => (None, (native.load(&self.library, &programs, &loader, &self.cfg, &execution, embedding_device.id,
-                    admitted_native_load.as_ref().context("native load envelope missing")?)?,
-                        native.load_shared(args, &self.cfg, &self.library, &programs,
-                    admitted_native_load.as_ref().context("native load envelope missing")?)?)),
-                };
-                native_shared = Some(shared);
-                if !local_layers.is_empty() {
-                    let mut ranks = pushed.take().context("native RTX expert destination missing")?;
-                    ensure!(ranks.len() == 1, "native whole expert push must publish one rank");
-                    let weights = ranks.pop().context("native RTX expert rank")?.exlr8()?;
-                    native_local = Some(crate::shared::experts::rtx::exlr8::Exlr8RtxWeights::pushed_rank(
-                        devices[0], &programs, local_layers.clone(), args.expert_rows(), native_local_budget()?,
-                        cuteafd_loader_placement::plan::exlr8::PrefillActivations::A16, 1, 0, weights)?);
-                }
-                let tp2 = if tp2_layers.is_empty() { None } else { Some(tp2_weights(pushed)?) };
-                Ok((loaded.0, (loaded.1, tp2)))
-            })?
         } else {
             crate::shared::placement::load_while_admitting(admission, || {
             let (pushed, loaded) = match coordinator_push.take() {
@@ -4231,7 +3968,7 @@ impl Opened {
         let peer_resident: usize = shares.iter().flatten().map(weights::GlmfLayer::bytes).sum();
         let single = model.check_single_residency(args.kda_fp8, args.head_format)?;
         // Header-only resident inventory uses the actual loader flags, not launcher defaults.
-        if !fitq2 && native_admission.is_none() && args.kda_nvfp4_gate.is_none() {
+        if !fitq2 && args.kda_nvfp4_gate.is_none() {
             let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &self.view, false, false)?;
             let expected = cuteafd_loader_glm5_flash::families::glm5_flash::resident::resident_weights_placed(
                 &headers, &self.cfg, layers, 1 + usize::from(peer_stream.is_some()),
@@ -4301,14 +4038,9 @@ impl Opened {
                 "GLM 5.3 Flash head split over two GPUs");
         }
         probe("head-split")?;
-        if let Some(native) = &native_admission {
-            let shared = native_shared.take().context("native shared owners missing after load")?;
-            engine.bind_native(launch.raw(), &native.charges, shared)?;
-        } else {
-            engine.fitq_prefill = args.core_precision().fitq;
-            let devices = std::iter::once(args.device).chain(split_device).collect::<Vec<_>>();
-            engine.bind_core(self.core_admission(args, layers, &devices, attention, launch.manifest())?)?;
-        }
+        engine.fitq_prefill = args.core_precision().fitq;
+        let devices = std::iter::once(args.device).chain(split_device).collect::<Vec<_>>();
+        engine.bind_core(self.core_admission(args, layers, &devices, attention, launch.manifest())?)?;
         probe("core-bind")?;
         engine.validate_attention_homes(&execution)?;
         if attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Layers {
@@ -4343,20 +4075,15 @@ impl Opened {
                 let mut expert_args = args.clone();
                 expert_args.local_experts = true;
                 expert_args.peers = None;
-                let experts = if let Some(native) = native_local.take() {
-                    engine::Experts::LocalNative(std::cell::RefCell::new(Box::new(native.execution()?)))
-                } else {
-                    ensure!(native_admission.is_none(), "native whole expert owner missing");
-                    let pushed = pushed_whole.take().map(|ranks| {
-                        ensure!(ranks.len() == gpus, "GLM Flash committed whole rank count differs from admission");
-                        let mut ranks = ranks.into_iter();
-                        let owner = ranks.next().context("GLM Flash whole owner rank")?;
-                        ensure!(ranks.all(|rank| rank.len() == 0), "GLM Flash dense-only ranks received unbound experts");
-                        Ok(owner)
-                    }).transpose()?;
-                    self.experts_for_layers(&expert_args, &local_layers, Some(budget), pushed)?
-                        .context("admitted local expert backend is missing")?
-                };
+                let pushed = pushed_whole.take().map(|ranks| {
+                    ensure!(ranks.len() == gpus, "GLM Flash committed whole rank count differs from admission");
+                    let mut ranks = ranks.into_iter();
+                    let owner = ranks.next().context("GLM Flash whole owner rank")?;
+                    ensure!(ranks.all(|rank| rank.len() == 0), "GLM Flash dense-only ranks received unbound experts");
+                    Ok(owner)
+                }).transpose()?;
+                let experts = self.experts_for_layers(&expert_args, &local_layers, Some(budget), pushed)?
+                    .context("admitted local expert backend is missing")?;
                 if let engine::Experts::LocalExl3(local) = &experts { local.ensure(local_layers[0], stream)?; }
                 engine.install_local(local_layers, experts)?;
             }
@@ -4379,10 +4106,11 @@ impl Opened {
         engine.bind_expert_homes(placement, &spark_layers, args.skip_experts)?;
         engine.log_input_rotations()?;
         if args.nextn.is_some() {
-            engine.nextn_hidden = Some(crate::shared::memory::device::Allocation::new(devices[0],
+            let nextn_device = crate::shared::memory::device::Device { library: &self.library, id: devices[0] };
+            engine.nextn_hidden = Some(crate::shared::memory::device::Allocation::new(nextn_device,
                 fitq2::mtp::qualification::verify_bytes(self.cfg.hidden),
                 crate::shared::memory::Tag::drafter_workspace("glmf/nextn/hidden"))?);
-            engine.nextn = Some(fitq2::mount_nextn(devices[0], &self.view)?);
+            engine.nextn = Some(fitq2::mount_nextn(nextn_device, &self.view)?);
         }
         finish_loading(&self.library, &mut engine, |engine| {
             engine.drafter = self.load_drafter(args, &programs, stream, &engine.embedding, prepared_draft.take(), draft_read,

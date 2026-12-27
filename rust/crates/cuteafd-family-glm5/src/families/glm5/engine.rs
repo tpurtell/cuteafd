@@ -106,9 +106,6 @@ pub fn resident_expert_weights(
 }
 #[path = "engine/native_dense.rs"]
 pub mod native_dense;
-#[cfg(test)]
-#[path = "engine/exlr8/golden.rs"]
-mod exlr8_golden;
 pub use cuteafd_loader_glm5::placement::families::glm5::GlmContext;
 
 type Dev<'a> = DeviceAllocation<'a>;
@@ -437,9 +434,9 @@ impl<'a> Buf<'a> {
 /// One step's buffers on one GPU. Decode owns every buffer. A prefill slot's
 /// row buffers are views at `slot * unit` into per-field arenas spanning the
 /// admitted reserve, and its hook-local storage (program and top-k scratch,
-/// logits rows, LM head, EXLR8 execution, native dense scratch, router
-/// staging) is the one every slot on the GPU shares (#762): all slots run on
-/// the GPU's one stream, and no hook reads that storage after it returns.
+/// logits rows, LM head, router staging) is the one every slot on the GPU
+/// shares (#762): all slots run on the GPU's one stream, and no hook reads
+/// that storage after it returns.
 #[derive(Clone)]
 struct Workspace<'a> {
     usage_rows: Option<Buf<'a>>,
@@ -473,10 +470,6 @@ struct Workspace<'a> {
     /// diagnostic units; BF16 `x` requests remain host-staged).
     wire_request: Option<Rc<crate::shared::spark_waves::RequestPlane>>,
     shared: Buf<'a>,
-    /// Decode and the prefill slots each have an arena; weights remain shared per GPU.
-    native_shared: Option<Rc<crate::shared::experts::exlr8::Exlr8Execution<'a>>>,
-    /// Native dense scratch (EXLR8 checkpoint dense operands), when the layers run natively.
-    native_dense: Option<Rc<native_dense::NativeScratch<'a>>>,
     payload: Option<Buf<'a>>,
     router_host: Rc<RefCell<Option<HostAllocation<'a>>>>,
     /// The step's token ids (U32, gathered from the device embedding table).
@@ -595,8 +588,6 @@ type SlotViews<'a> = Vec<Workspace<'a>>;
 struct SharedStep<'a> {
     scratch: Buf<'a>,
     topk_scratch: Buf<'a>,
-    native_shared: Option<Rc<crate::shared::experts::exlr8::Exlr8Execution<'a>>>,
-    native_dense: Option<Rc<native_dense::NativeScratch<'a>>>,
     router_host: Rc<RefCell<Option<HostAllocation<'a>>>>,
     head: Option<Rc<VocabularyHead<'a>>>,
     head_workspace: Option<Buf<'a>>,
@@ -636,7 +627,7 @@ impl<'a> StepRows<'a> {
             scratch: shared.scratch.clone(), topk_scratch: shared.topk_scratch.clone(), logits: self.logits.clone(),
             router_logits: field(13)?, route_ids: field(14)?, route_weights: field(15)?, wire: field(16)?,
             wire_request: None,
-            shared: field(17)?, native_shared: shared.native_shared.clone(), native_dense: shared.native_dense.clone(),
+            shared: field(17)?,
             payload: self.payload.as_ref().map(|payload| {
                 let row = payload.buffer.bytes / self.rows;
                 payload.view(first * row, rows * row)
@@ -729,16 +720,10 @@ enum StepLogits {
 
 pub struct GlmEngine<'a> {
     pub spark_bf16: bool,
-    /// Per rank: bound native dense programs and the prefill unpack staging
-    /// (EXLR8 checkpoint dense operands); empty on the official path.
-    pub native_dense: Vec<Option<native_dense::NativePrograms<'a>>>,
-    pub native_scratch: Vec<[cuteafd_loader_glm5::families::glm5::native::ScratchLayout; 2]>,
     core_programs: Vec<Option<super::core_runtime::CorePrograms<'a>>>,
     core_admission: Option<cuteafd_loader_glm5::families::glm5::core::CoreCharges>,
     /// Target decode/prefill share one arena; CoreHead enforces same-stream FIFO.
     target_core_head: Option<Rc<super::core_runtime::CoreHead<'a>>>,
-    pub exlr8_prefill_activations: super::Exlr8PrefillActivations,
-    pub native_experts: Vec<crate::shared::experts::exlr8::NativeExperts<'a>>,
     quantize_grid: Fp8QuantizeGrid,
     pub library: &'a NativeLibrary,
     pub programs: &'a Programs<'a>,
@@ -752,7 +737,7 @@ pub struct GlmEngine<'a> {
     pub decode_rows: usize,
     /// Resolved serving decode/verify row cap (`1..=decode_rows`).
     pub verify_rows: usize,
-    /// Maximum rows per Spark decode handoff (`64` on EXLR8, `decode_rows` on EXL3/FP8).
+    /// Maximum rows per Spark decode handoff (`decode_rows` on EXL3/FP8).
     pub spark_decode_rows: usize,
     packed_row_cap: Cell<Option<usize>>,
     packed_fallback_reason: RefCell<String>,
@@ -1004,7 +989,7 @@ impl<'a> GlmEngine<'a> {
         let local = if context_mode.is_some() { pages / 2 } else { pages };
         let (kv, index, cos_sin) = caches(library, &cfg, &weights.layers, local, max_context, weights.rope_alpha.as_ref(), cos_sin)?;
         let device = library.cuda_get_device()?;
-        Ok(Self { admitted_host_config: None, bms: None, max_pool_tokens_no_onboard: None, packed_row_cap: Cell::new(None), packed_fallback_reason: RefCell::new(String::new()), quantize_grid, device, exlr8_prefill_activations: super::Exlr8PrefillActivations::A16, native_experts: Vec::new(), native_dense: Vec::new(), native_scratch: Vec::new(), core_programs: Vec::new(), core_admission: None, peer: None, exchange: None, tp2: None, whole: None, tp2_exchange: ExchangeDtype::Bf16, force_route_check: Cell::new(false), context_mode, context: None, layer_execution: None,
+        Ok(Self { admitted_host_config: None, bms: None, max_pool_tokens_no_onboard: None, packed_row_cap: Cell::new(None), packed_fallback_reason: RefCell::new(String::new()), quantize_grid, device, core_programs: Vec::new(), core_admission: None, peer: None, exchange: None, tp2: None, whole: None, tp2_exchange: ExchangeDtype::Bf16, force_route_check: Cell::new(false), context_mode, context: None, layer_execution: None,
             context_units: RefCell::new(Vec::new()), library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, decode_rows: DECODE_ROWS, verify_rows: DECODE_ROWS, spark_decode_rows: DECODE_ROWS, pages, kv, index, cos_sin,
             decode_workspace: RefCell::new(None), prefill_slots: RefCell::new(Vec::new()),
             prefill_lanes, depth,
@@ -1150,8 +1135,6 @@ impl<'a> GlmEngine<'a> {
             "GLM BMS pages decode without CUDA graphs (DECODE_GRAPHS=off)");
         ensure!(self.prefill_lanes == 1, "GLM BMS pages prefill one unit at a time (PREFILL_WAVES=1), not {}",
             self.prefill_lanes);
-        ensure!(!self.weights.layers.iter().any(GlmLayer::is_native), "EXLR8 GLM 5.3 stores fp8 latent records, not {}",
-            self.cfg.kv_cache);
         let holds: Vec<bool> = self.weights.layers.iter().map(GlmLayer::holds_attention).collect();
         let pools: Vec<cuteafd_ffi::CuteafdDeviceBuffer> = self.kv.iter().map(|kv| kv.buffer).collect();
         let device = crate::shared::memory::device::Device { library: self.library, id: self.device };
@@ -1438,10 +1421,7 @@ impl<'a> GlmEngine<'a> {
     }
 
     fn live_decode_requirements(&mut self) -> LiveDecodeRequirements {
-        if let Some(reqs) = glm_live_decode_precheck(
-            self.layer_execution.is_some(),
-            !self.native_dense.is_empty() || !self.native_experts.is_empty(),
-        ) {
+        if let Some(reqs) = glm_live_decode_precheck(self.layer_execution.is_some()) {
             return reqs;
         }
         let is_ml4 = self.cfg.variant.ml4().is_some();
@@ -1631,8 +1611,7 @@ impl<'a> GlmEngine<'a> {
 
     /// Rank `rank`'s hook-local step storage for units of up to `t` rows, on
     /// the current device: program and top-k scratch, the LM head and its
-    /// workspace, the EXLR8 shared-expert execution, native dense scratch and
-    /// the pinned router staging. Shared by every prefill slot on the GPU.
+    /// workspace, and the pinned router staging. Shared by every prefill slot on the GPU.
     fn shared_here(&self, rank: usize, t: usize, decode: bool) -> Result<SharedStep<'a>> {
         let h = self.cfg.hidden;
         let lead = rank == 0;
@@ -1655,12 +1634,6 @@ impl<'a> GlmEngine<'a> {
         Ok(SharedStep {
             scratch: Buf::owned(self.alloc(scratch.programs as usize)?),
             topk_scratch: Buf::owned(topk),
-            native_shared: self.native_experts.get(rank)
-                .map(|native| native.execution(self.library, self.programs).map(Rc::new)).transpose()?,
-            native_dense: if self.weights.layers.iter().any(|l| l.is_native()) {
-                let layout = &self.native_scratch.get(rank).context("admitted native scratch rank")?[usize::from(!decode)];
-                Some(Rc::new(native_dense::NativeScratch::new(self, layout)?))
-            } else { None },
             router_host: Rc::new(RefCell::new(None)),
             // SAFETY: the head workspace lives in every workspace holding the head, which drops first.
             head: if lead && !native_head {
@@ -2478,7 +2451,6 @@ impl<'a> GlmEngine<'a> {
                 super::weights::GlmHead::Bf16(head) => crate::shared::target_head::launch(
                     crate::shared::target_head::TargetHead::configured(), w.head.as_ref().context("LM head")?,
                     x, head.buffer.ptr.cast_const(), w.logits.buffer.ptr.cast(), n, self.stream),
-                super::weights::GlmHead::RowFp8(owner) => owner.head_logits(x, w.logits.buffer.ptr.cast(), n, self.stream),
                 super::weights::GlmHead::K6(_) | super::weights::GlmHead::BlockFp8(_) => unreachable!("native head handled before the BF16 routes"),
             }
         }
@@ -2736,16 +2708,9 @@ impl<'a> GlmEngine<'a> {
         }
     }
 
-    pub(super) fn shared_on(&self, rank: usize, index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>,
+    pub(super) fn shared_on(&self, rank: usize, _index: usize, w: &Workspace<'_>, layer: &GlmLayer<'_>,
         rows: Scalar, cap: &str) -> Result<()> {
-        if let Some(native) = self.native_experts.get(rank) {
-            let Scalar::I32(rows) = rows else { anyhow::bail!("EXLR8 shared rows must be I32"); };
-            let execution = w.native_shared.as_ref().context("EXLR8 lane shared workspace")?;
-            self.on(rank, || native.shared(self.library, index, execution, w.x.buffer,
-                w.shared.buffer, rows as usize, self.stream_of(rank)))
-        } else {
-            self.ffn_on(rank, w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)
-        }
+        self.ffn_on(rank, w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)
     }
 
     /// Router, shared expert and the Spark routed experts; leaves
@@ -2846,8 +2811,7 @@ impl<'a> GlmEngine<'a> {
     }
 
     /// Runs [`Self::moe_exchange`] and reduces routed + shared into `w.delta`, chunking decode
-    /// Spark handoffs at `self.spark_decode_rows` when `decode && t > self.spark_decode_rows`
-    /// (e.g. EXLR8 64-row Spark decode handoff on a 128-row decode batch).
+    /// Spark handoffs at `self.spark_decode_rows` when `decode && t > self.spark_decode_rows`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn moe_exchange_and_reduce(&self, w: &Workspace<'_>, index: usize, layer: &GlmLayer<'_>, t: usize,
         cap: &str, decode: bool, transport: &mut crate::shared::spark_waves::Waves<'_>) -> Result<()> {
@@ -2930,8 +2894,8 @@ impl<'a> GlmEngine<'a> {
 
     /// Routes and wire rows down to this workspace's pinned staging (the host
     /// waits for them), then the shared expert queued on the GPU. Only the
-    /// skip benchmark (a host-mode exchange's cost) and the EXLR8 wire
-    /// golden use it; serving goes through [`Self::moe_exchange`].
+    /// skip benchmark (a host-mode exchange's cost) uses it; serving goes
+    /// through [`Self::moe_exchange`].
     pub(super) fn moe_stage(&self, w: &Workspace<'_>, layer_index: usize, layer: &GlmLayer<'_>, t: usize, cap: &str) -> Result<()> {
         let (h, topk) = (self.cfg.hidden, self.cfg.topk);
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk,
@@ -3637,11 +3601,6 @@ impl<'a> GlmEngine<'a> {
             let context = self.context.is_some() && query != w.query.buffer.ptr;
             return self.core_producer(rank, w, index, layer, scalar_rows(rows)?, cap, kv, query, context);
         }
-        if layer.is_native() {
-            ensure!(self.bms.is_none(), "EXLR8 GLM 5.3 stores fp8 latent records, not {}", self.cfg.kv_cache);
-            let context = self.context.is_some() && query != w.query.buffer.ptr;
-            return self.native_producer(rank, w, layer, scalar_rows(rows)?, cap, kv, query, context);
-        }
         let (_, _, cos_sin) = self.rank_caches(rank, 0);
         let bf16 = layer.range("w_q_b").is_some();
         let variant = if bf16 { format!("glm_producer_bf16_{cap}") } else { format!("glm_producer_{cap}") };
@@ -3687,9 +3646,6 @@ impl<'a> GlmEngine<'a> {
         if self.cfg.variant.ml4().is_some() {
             return self.ml4_core_index_producer(rank, w, index, layer, scalar_rows(rows)?, cap, index_cache);
         }
-        if layer.is_native() {
-            return self.native_index_producer(rank, w, layer, scalar_rows(rows)?, cap, index_cache);
-        }
         let (_, _, cos_sin) = self.rank_caches(rank, 0);
         let bf16 = layer.range("w_iq").is_some();
         let mut pointers = vec![("x", w.x.buffer.ptr), ("q_resid", w.q_resid.buffer.ptr),
@@ -3712,9 +3668,6 @@ impl<'a> GlmEngine<'a> {
         }
         if layer.core.contains_key("o") || layer.attention_native.contains_key("o") {
             return self.core_o_proj(rank, w, layer, scalar_rows(rows)?, cap);
-        }
-        if layer.is_native() {
-            return self.native_o_proj(rank, w, layer, scalar_rows(rows)?, cap);
         }
         let bf16 = layer.range("w_o").is_some();
         let mut o = vec![("attn", w.attn.buffer.ptr)];
@@ -3756,12 +3709,6 @@ impl<'a> GlmEngine<'a> {
             let out = cuteafd_ffi::CuteafdDeviceBuffer { ptr: out, bytes: rows * self.cfg.hidden * 2,
                 device_id: self.exchange_device(rank)?, flags: 0 };
             return self.core_ffn(rank, w, layer, rows, out);
-        }
-        if layer.is_native() && layer.dense {
-            let rows = scalar_rows(rows)?;
-            let out = cuteafd_ffi::CuteafdDeviceBuffer { ptr: out, bytes: rows * self.cfg.hidden * 2,
-                device_id: self.exchange_device(rank)?, flags: 0 };
-            return self.native_ffn(rank, w, layer, rows, is_decode_cap(cap), out);
         }
         let intermediate = intermediate / if layer.split { 2 } else { 1 };
         let declared_w8a8 = layer.mlp_numerics == cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::W8A8;
@@ -4449,15 +4396,10 @@ where
     out
 }
 
-fn glm_live_decode_precheck(layer_execution: bool, exlr8_native: bool) -> Option<LiveDecodeRequirements> {
+fn glm_live_decode_precheck(layer_execution: bool) -> Option<LiveDecodeRequirements> {
     if layer_execution {
         return Some(LiveDecodeRequirements::ineligible(
             "requires rank-local decode graphs (not per-layer execution)",
-        ));
-    }
-    if exlr8_native {
-        return Some(LiveDecodeRequirements::ineligible(
-            "not yet enabled for EXLR8 native checkpoints",
         ));
     }
     None
@@ -4528,7 +4470,6 @@ fn evaluate_glm_live_decode_requirements(
 impl Drop for GlmEngine<'_> {
     fn drop(&mut self) {
         if self.tp2.is_some() || self.layer_execution.is_some() || self.core_admission.is_some()
-            || (!self.native_experts.is_empty() && self.peer.is_some())
             || self.drafter.as_ref().is_some_and(|drafter| drafter.is_remote() || drafter.is_tp2())
             || self.prefill_link.borrow().is_some() {
             crate::shared::decode_graph::fatal_drain(self.retire_tp2(), "GLM peer engine retirement");
@@ -4542,11 +4483,11 @@ impl Drop for GlmEngine<'_> {
         if self.graphs.borrow().len() > 0 || self.peer.as_ref().is_some_and(|peer| peer.graphs.borrow().len() > 0) {
             crate::shared::decode_graph::fatal_drain(self.synchronize(), "GLM graph retirement");
         }
-        if !self.native_experts.is_empty() || self.expert_usage.is_some() || self.bms.is_some() {
-            // SAFETY: native shared execution, workspace and BMS owners remain live until this drain.
+        if self.expert_usage.is_some() || self.bms.is_some() {
+            // SAFETY: workspace and BMS owners remain live until this drain.
             crate::shared::decode_graph::fatal_drain(unsafe {
                 self.library.cuda_stream_synchronize(self.stream)
-            }, "GLM EXLR8 engine retirement");
+            }, "GLM engine retirement");
         }
     }
 }
@@ -6140,7 +6081,7 @@ mod live_bucket_tests {
     /// (`cuteafd_loader_glm5::serving_capacity::glm_graphs::glm_buckets`, before any library
     /// or programs load); the engine charges the mode `set_decode_graph_buckets`
     /// resolves. They agree for every requested mode, graph switch, attention
-    /// placement, EXLR8 native flag, and static W8A8 FFN flag when every `*_live`
+    /// placement, and static W8A8 FFN flag when every `*_live`
     /// twin and ABI symbol is present and thresholds align.
     #[test]
     fn planned_bucket_mode_agrees_with_engine_resolver() {
@@ -6174,71 +6115,67 @@ mod live_bucket_tests {
             for mode in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto, DecodeGraphBuckets::On] {
                 for decode_graphs in [false, true] {
                     for attention in [AttentionPlacement::Heads, AttentionPlacement::Context, AttentionPlacement::Layers] {
-                        for exlr8_native in [false, true] {
-                            for static_w8a8_mlp in [false, true] {
-                                let eligibility = GlmBucketEligibility {
-                                    decode_graphs,
-                                    decode_rows: decode_rows as u32,
-                                    attention,
-                                    exlr8_native,
-                                    static_w8a8_mlp,
-                                };
-                                let planned = glm_buckets(mode.into(), eligibility);
-                                let effective = GlmEngine::effective_mode(mode, GlmEngine::qualified_for(decode_rows));
-                                let layer = GlmLayerLiveSpec {
-                                    dense: true,
-                                    full_indexer: true,
-                                    rope: true,
-                                    owns_kv: true,
-                                    split: true,
-                                    attention_split: true,
-                                    w8a8_mlp: static_w8a8_mlp,
-                                    core_qa: false,
-                                    core_qb: false,
-                                    core_kva: false,
-                                    core_index_q: false,
-                                    core_o: false,
-                                    core_gate: false,
-                                    core_gate_inter: None,
-                                    core_split_o: false,
-                                    core_split_down: false,
-                                    bf16_q_b: false,
-                                    bf16_iq: false,
-                                    bf16_o: false,
-                                    bf16_gate_up: false,
-                                };
-                                let engine = resolve_decode_graph_buckets(
-                                    "glm5",
-                                    effective,
-                                    decode_graphs,
-                                    buckets,
-                                    || {
-                                        if let Some(reqs) = glm_live_decode_precheck(
-                                            attention == AttentionPlacement::Layers,
-                                            exlr8_native,
-                                        ) {
-                                            return reqs;
-                                        }
-                                        evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
-                                    },
-                                    aligned,
-                                );
-                                match engine {
-                                    Ok(active) => assert_eq!(
-                                        planned, Ok(active),
-                                        "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}"
-                                    ),
-                                    Err(error) => {
-                                        assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
-                                        assert!(
-                                            planned.is_err(),
-                                            "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} exlr8={exlr8_native} w8a8={static_w8a8_mlp}: {error:#}"
-                                        );
+                        for static_w8a8_mlp in [false, true] {
+                            let eligibility = GlmBucketEligibility {
+                                decode_graphs,
+                                decode_rows: decode_rows as u32,
+                                attention,
+                                static_w8a8_mlp,
+                            };
+                            let planned = glm_buckets(mode.into(), eligibility);
+                            let effective = GlmEngine::effective_mode(mode, GlmEngine::qualified_for(decode_rows));
+                            let layer = GlmLayerLiveSpec {
+                                dense: true,
+                                full_indexer: true,
+                                rope: true,
+                                owns_kv: true,
+                                split: true,
+                                attention_split: true,
+                                w8a8_mlp: static_w8a8_mlp,
+                                core_qa: false,
+                                core_qb: false,
+                                core_kva: false,
+                                core_index_q: false,
+                                core_o: false,
+                                core_gate: false,
+                                core_gate_inter: None,
+                                core_split_o: false,
+                                core_split_down: false,
+                                bf16_q_b: false,
+                                bf16_iq: false,
+                                bf16_o: false,
+                                bf16_gate_up: false,
+                            };
+                            let engine = resolve_decode_graph_buckets(
+                                "glm5",
+                                effective,
+                                decode_graphs,
+                                buckets,
+                                || {
+                                    if let Some(reqs) = glm_live_decode_precheck(
+                                        attention == AttentionPlacement::Layers,
+                                    ) {
+                                        return reqs;
                                     }
+                                    evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
+                                },
+                                aligned,
+                            );
+                            match engine {
+                                Ok(active) => assert_eq!(
+                                    planned, Ok(active),
+                                    "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} w8a8={static_w8a8_mlp}"
+                                ),
+                                Err(error) => {
+                                    assert_eq!(mode, DecodeGraphBuckets::On, "{error:#}");
+                                    assert!(
+                                        planned.is_err(),
+                                        "rows={decode_rows} {mode:?} graphs={decode_graphs} attn={attention:?} w8a8={static_w8a8_mlp}: {error:#}"
+                                    );
                                 }
-                                if decode_rows == DECODE_ROWS {
-                                    outcomes.insert((format!("{mode:?}"), decode_graphs, planned.ok()));
-                                }
+                            }
+                            if decode_rows == DECODE_ROWS {
+                                outcomes.insert((format!("{mode:?}"), decode_graphs, planned.ok()));
                             }
                         }
                     }

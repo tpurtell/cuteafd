@@ -11,8 +11,7 @@ retired too (TJ 2026-12-19, #1007: no FITQ codes other than 2.0), and
 their last cards stay in Retired. The v7 two-RTX core-view
 [comparisons](../../scripts/bench/release-smoke-v7-mc-compact.json) were retired
 earlier (TJ 2026-12-05) and their last cards stay in the
-[benchmarks index](../../benchmarks/README.md#glm-53-flash). The K3.25 MC comparison was retired earlier (TJ 2026-11-28). The v6 EXLR8 card is retired; the checkpoint and configs remain
-supported.
+[benchmarks index](../../benchmarks/README.md#glm-53-flash). The K3.25 MC comparison was retired earlier (TJ 2026-11-28). EXLR8 support is retired (#1478); historical cards remain archived below.
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
@@ -57,10 +56,6 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
   card in the v6 set (#2473).
 - NVIDIA ModelOpt NVFP4 (`nvidia/GLM-5.3-Flash-NVFP4`) — routed experts and
   dense MLPs both run natively in NVFP4.
-
-- `kindlingai/glm-5.3-flash-exlr8-k2-k3-k4`: native EXLR8 K4 (#1030). Retired
-  2026-12-11 and deleted from our store; its example configs are gone (#637),
-  the loader path stays.
 
 **Starting configs** (current primary-only recipes, natural minimum and maximum; replace the
 placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
@@ -178,7 +173,7 @@ no drafter, 2026-12-16. FITQ 1.0 ran on the same build. The last row is from a l
   indexer and shared experts quantize to FP8 blocks at load (GLM Flash has
   no BF16 path for them; `CUTEAFD_GLM_BF16=native` is the GLM 5.3 family's).
 - KV format: `MLA_KV_CACHE=fp8|bf16|i8|i4` (default `fp8`) selects the MLA+DSA
-  layers' latent record, with no RoPE part; EXLR8 checkpoints take only `fp8`
+  layers' latent record, with no RoPE part
   (see [KV cache keys](../options.md#family-support-option-values)). Also, a recurrent FP32
   state per KDA layer plus short-convolution state. `GLM5_FLASH_KDA_STATE=bf16`
   (`--kda-state bf16`, opt-in; BF16 KDA projections on one GPU) stores the
@@ -304,7 +299,7 @@ Every weight has one resident format. The launcher passes the head setting to
 one shared checkpoint/topology resolver used by plan and serve:
 `GLM5_FLASH_FP8_HEAD=auto` (including unset) selects `packed` for BF16-head
 checkpoints on one coordinator GPU and `on` (FP8) on a two-GPU head split.
-Native K6 and EXLR8 heads retain their checkpoint representation first and
+Native K6 heads retain their checkpoint representation first and
 ignore conversion settings. KDA auto remains `row128` on both layouts.
 Explicit `on` (FP8), `off` (BF16), and `packed` head choices remain available.
 Existing `GLMF_*` aliases retain their precedence rules.

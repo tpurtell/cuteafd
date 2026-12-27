@@ -104,68 +104,6 @@ fn compare_small_worker_rings(full: bool) -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "manual archive check, install retired Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16@958dfca181; needs native SM121 PMUL worker PROGRAMS.json"]
-fn installed_pmul_worker_rings() -> Result<()> {
-    use cuteafd_ffi::pmul1x::Role;
-    use cuteafd_loader_kimi_k3::families::kimi_k3::{pmul, spark};
-    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
-    let snapshot = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?)
-        .join("hub/models--wrldsuksgo2mars--Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16/snapshots/958dfca181066f3e63873bba2b96c2e8b70cb2c2");
-    let view = CheckpointView::select(&snapshot, CoreView::K8Compact)?;
-    let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
-    let source = catalog.pmul1x().context("missing PMUL source")?;
-    let manifest = PathBuf::from(std::env::var("CUTEAFD_TEST_PMUL_WORKER")?);
-    let programs = pmul::programs(&manifest, Role::Spark)?;
-    assert!(pmul::programs(&manifest, Role::Rtx).is_err());
-    let geometry = catalog.routed_experts().geometry()?;
-    assert_eq!(geometry, ExpertGeometry::KIMI_K3);
-    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run alone"))?;
-    let layers = (catalog.routed_experts().first_layer..catalog.routed_experts().layers).collect::<Vec<_>>();
-    let rings = crate::shared::placement::spark_rings(64 << 20)?;
-    println!("PMUL worker seal={}", programs.seal());
-    for world in [5, 6] {
-        let working = SparkWorkingSet { spark_ranks: world, prefill_lanes: 1,
-            spark_layers: layers.clone(), ..Default::default() };
-        for rank in 0..world {
-            let selected = pmul::spark_rank_source(source, &programs, &layers, world, rank, pmul::uses_push(&snapshot)?)?;
-            for (unit, waves) in [(64, 1), (128, 1), (2752, 3)] {
-                let executions = spark::pmul_executions(waves, unit, 128)?;
-                let capacity = unit as u32;
-                let endpoint = SparkEndpoint { capacity, ingress: SparkIngress::Fp8K32,
-                    ring_depth: None, partial_reply_bytes: None };
-                let assignment = SparkAssignment::from_pmul1x(source, &working, world, rank, &[endpoint], rings, &programs)?;
-                let options = LayoutOptions { decode_lanes: 1, prefill_waves: waves,
-                    prefill_unit_rows: Some(unit), ..Default::default() };
-                assert_eq!(executions, planned_spark_executions_for_world("kimi_k3",
-                    SparkBackend::for_catalog(&catalog)?, Some(128), &options, world, false)?);
-                let model = ModelAdmission::for_clients(geometry, endpoint, rings, 1, executions)?;
-                model.validate_pmul1x()?;
-                let mut wrong = model.clone();
-                wrong.endpoints[0].ingress = SparkIngress::Bf16;
-                assert!(wrong.validate_pmul1x().is_err());
-                let bytes = model.executions.workspace_bytes(|extent|
-                    spark::pmul_owner_bytes(extent, selected.unit_limit))?.context("workspace overflow")?;
-                let mut worker = config(world, rank);
-                worker.capacity = capacity;
-                worker.rdma_endpoints = 1;
-                worker.model_admission = Some(model);
-                let (request, reply) = cuteafd_transport::protocol_v2::compact_expert_wire_bytes(geometry, capacity, false)?;
-                let span = cuteafd_transport::verbs_host_persistent_ring_bytes(rings.max_frame_bytes,
-                    request, reply, rings.slot_bytes, rings.alignment, rings.depth)?;
-                let budget = worker_ring_budget(&worker, geometry)?;
-                assert_eq!(assignment.io.mapped_rings, span as u64);
-                assert_eq!(budget.limit(), span);
-                assert!(budget.reserve(span + 1).is_err());
-                drop(budget.reserve(span)?);
-                println!("PMUL world={world} rank={rank} unit={unit} waves={waves} request={request} reply={reply} span={span} execution={} staging={}",
-                    bytes.device_bytes, bytes.pinned_bytes);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Use the real CLI solve for this card and ring setting. Run in a dedicated
 /// process per solve because the transport caches its immutable settings.
 #[test]
@@ -183,12 +121,8 @@ fn check_profiled_deployment() -> Result<()> {
     let plan: serde_json::Value = serde_json::from_slice(&payload)?;
     let programs = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
     let coordinator = std::fs::read(&programs)?;
-    let spark = std::fs::read(programs.with_file_name("PROGRAMS.spark.json"))?;
     let target: serde_json::Value = serde_json::from_slice(&coordinator)?;
-    let worker_programs: serde_json::Value = serde_json::from_slice(&spark)?;
     assert_eq!(target["capability"], serde_json::json!([12, 0]));
-    assert_eq!(worker_programs["capability"], serde_json::json!([12, 1]));
-    assert_eq!(target["sparkinfer_revision"], worker_programs["sparkinfer_revision"]);
     assert_eq!(plan["wip_launchable"], true);
     let family = plan["family"].as_str().context("family")?;
     let unit = u32::try_from(plan["prefill_unit_rows"].as_u64().context("prefill")?)?;
@@ -375,7 +309,6 @@ fn check_profiled_deployment() -> Result<()> {
         "family": family, "world": world, "model": model, "per_rank": per, "peaks": peaks, "arenas": arenas,
         "deployment": format!("{:x}", Sha256::digest(payload)),
         "coordinator_programs": format!("{:x}", Sha256::digest(coordinator)),
-        "spark_programs": format!("{:x}", Sha256::digest(spark)),
     }));
     Ok(())
 }

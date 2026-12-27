@@ -44,8 +44,6 @@ pub fn fp8_head_spans(rows: usize) -> impl Iterator<Item = (usize, usize)> {
 pub enum GlmfHead<'a> {
     K6(crate::shared::dense_trellis::CoreWeights<'a>),
     Bf16(DeviceAllocation<'a>),
-    /// Checkpoint row-FP8; the embedding and drafter retain this same owner.
-    RowFp8(std::rc::Rc<crate::shared::token_io::native::NativeVocabulary<'a>>),
     BlockFp8 { values: DeviceAllocation<'a>, scales: DeviceAllocation<'a> },
     Fp8 { values: DeviceAllocation<'a>, scales: DeviceAllocation<'a> },
     /// The exact 12-bit copy of the BF16 head and, once a drafter binds it, the drafter's
@@ -66,8 +64,6 @@ impl<'a> GlmfHead<'a> {
                 values.inventory(inventory, "head.values")?;
                 scales.inventory(inventory, "head.scales")?;
             }
-            // Vocabulary is shared with TokenEmbedding, which visits both retained planes.
-            Self::RowFp8(owner) => owner.head.inventory(inventory, "head")?,
             // The drafter's coarse-plane scratch is a workspace, not head weights.
             Self::Packed { head, .. } => head.inventory(inventory, "head")?,
         }
@@ -79,7 +75,6 @@ impl<'a> GlmfHead<'a> {
         match self {
             Self::K6(weight) => vec![weight.payload.buffer, weight.suh.buffer, weight.svh.buffer],
             Self::Bf16(weight) => vec![weight.buffer],
-            Self::RowFp8(owner) => vec![owner.head.payload(), owner.head.scales()],
             Self::Fp8 { values, scales } | Self::BlockFp8 { values, scales } => vec![values.buffer, scales.buffer],
             Self::Packed { head, .. } => vec![head.buffer()],
         }
@@ -92,7 +87,6 @@ impl<'a> GlmfHead<'a> {
     pub fn name(&self) -> &'static str {
         match self {
             Self::K6(_) => "K6",
-            Self::RowFp8(_) => "row-FP8",
             Self::BlockFp8 { .. } => "block-FP8",
             head => head.format().map_or("?", GlmfHeadFormat::name),
         }
@@ -104,7 +98,7 @@ impl<'a> GlmfHead<'a> {
             Self::Bf16(_) => Some(GlmfHeadFormat::Bf16),
             Self::Fp8 { .. } => Some(GlmfHeadFormat::Fp8),
             Self::Packed { .. } => Some(GlmfHeadFormat::Packed),
-            Self::K6(_) | Self::RowFp8(_) | Self::BlockFp8 { .. } => None,
+            Self::K6(_) | Self::BlockFp8 { .. } => None,
         }
     }
 
@@ -112,7 +106,7 @@ impl<'a> GlmfHead<'a> {
     pub fn bf16(&self) -> Option<&DeviceAllocation<'a>> {
         match self {
             Self::Bf16(weight) => Some(weight),
-            Self::Fp8 { .. } | Self::BlockFp8 { .. } | Self::K6(_) | Self::RowFp8(_) | Self::Packed { .. } => None,
+            Self::Fp8 { .. } | Self::BlockFp8 { .. } | Self::K6(_) | Self::Packed { .. } => None,
         }
     }
 

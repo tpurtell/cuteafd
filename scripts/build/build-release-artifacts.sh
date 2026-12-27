@@ -63,10 +63,6 @@ if ! test -w "$build_root_parent"; then
   exit 2
 fi
 
-# EXLR8 programs (release-scope.py derives ON from an EXLR8 matrix entry): both
-# roles, each with its own program set. Always explicit, so a reused CMake cache
-# cannot keep an earlier ON.
-case "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_EXLR8_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LFM3_AOT must be ON or OFF" >&2; exit 2 ;; esac
 ling33_aot="${CUTEAFD_RELEASE_LING33_AOT:-OFF}"
 case "$ling33_aot" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LING33_AOT must be ON or OFF" >&2; exit 2 ;; esac
@@ -316,14 +312,11 @@ cmake \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" \
   -DCUTEAFD_ENABLE_NEMOCHONK_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_NEMOCHONK_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_MUSE_GLIMMER_AOT:-OFF}" || echo OFF)" \
-  -DCUTEAFD_ENABLE_EXLR8_AOT="${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" \
-  -DCUTEAFD_EXLR8_FAMILIES="${CUTEAFD_RELEASE_EXLR8_FAMILIES:-}" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$coordinator_aot" \
   -DCUTEAFD_ENABLE_V41_HC_LAGGED_AOT="$coordinator_aot" \
   -DCUTEAFD_ENABLE_V41_NARROW_AOT="$coordinator_aot" \
   -DCUTEAFD_ENABLE_RDMA=ON \
   -DCUTEAFD_HOST_ISA="${host_isa_cmake:-}" \
-  -DCUTEAFD_PMUL_AOT_DIR="${CUTEAFD_PMUL_AOT_DIR:-}" \
   -DCUTEAFD_SPARKINFER_SOURCE_DIR="$build_root/source/third_party/sparkinfer" \
   -DCUTEAFD_SPARKINFER_LOCK_FILE="$build_root/source/third_party/sparkinfer.lock.json" \
   -DCUTEAFD_ENABLE_NCCL=OFF \
@@ -477,12 +470,6 @@ if [[ "$ling3_aot" == ON ]]; then
 else
   mkdir "$output_dir/ling3"
 fi
-if [[ "$role" == coordinator && "${CUTEAFD_RELEASE_DEFER_PMUL_PAIR:-0}" == 1 ]]; then
-  # build.sh installs the paired metadata after the supervised worker export.
-  rm -f "$output_dir/PROGRAMS.spark.json"
-else
-  python3 "$source_dir/scripts/build/package-pmul-programs.py" --primary "$output_dir/PROGRAMS.json" --role "$role"
-fi
 # Dockerfile.release copies this directory, so it exists, empty, without the switch too.
 rm -rf "${output_dir:?}/qwen4moe"
 if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
@@ -554,17 +541,6 @@ fi
   --selftest "$build_root/native/cuteafd_kernels_dso_selftest" \
   --cuteafd "$output_dir/cuteafd" \
   --manifest "$output_dir/PROGRAMS.json"
-# EXLR8 images: the engine's fail-closed loader validates the built table and
-# its manifest, and the role's EXLR8 programs must all be present.
-if [[ -n "${CUTEAFD_PMUL_AOT_DIR:-}" ]] || grep -q kimi_pmul1x_k1p5_ "$output_dir/PROGRAMS.json"; then
-  "$source_dir/scripts/build/programs-check.sh" "$output_dir/cuteafd" "$output_dir/libcuteafd_native.so" \
-    "$output_dir/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
-fi
-if [[ "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" == ON ]]; then
-  "$source_dir/scripts/build/programs-check.sh" "$output_dir/cuteafd" "$output_dir/libcuteafd_native.so" \
-    "$output_dir/PROGRAMS.json" "$([[ "$role" == coordinator ]] && echo coordinator || echo spark)" \
-    "${CUTEAFD_RELEASE_EXLR8_FAMILIES:-}"
-fi
 test -s "$output_dir/V41_EXPERT_TP_AOT.json"
 test -s "$output_dir/THIRD_PARTY_NOTICES.md"
 test -s "$output_dir/SPARKINFER_PROVENANCE.json"

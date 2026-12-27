@@ -11,9 +11,6 @@ pub fn expert_request_payload_offset(header: usize, row_bytes: usize, route_byte
 use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
-/// Native EXLR8 workers reuse one device arena across serial request chunks.
-pub const EXLR8_EXECUTION_ROWS: usize = 64;
-
 /// Capacity-specific execution payload from the selected installed packages.
 /// Mapped request/reply rings retain each network unit separately; device I/O
 /// and scratch are reused in stream order by one execution owner.
@@ -117,10 +114,6 @@ pub struct SparkSlice {
     pub tiers: Vec<u32>,
     pub projection_counts: Vec<[u32; 3]>,
 }
-
-#[path = "pmul1x_slice.rs"]
-mod pmul1x_slice;
-pub use pmul1x_slice::{Pmul1xCodec, Pmul1xSlice, Pmul1xWidth, RoutedSparkSlice};
 
 /// Shared runtime sample, measured on the device that owns the allocations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,7 +246,7 @@ pub enum RemoteEngramAdmissionOutcome {
 pub struct ModelAdmissionResponse {
     pub rank: u32,
     pub resident_bytes: u64,
-    pub slices: Vec<RoutedSparkSlice>,
+    pub slices: Vec<SparkSlice>,
     pub runtime: SparkRuntimeInventory,
     pub mapped_ring_bytes: u64,
     pub host_exchange_bytes: u64,

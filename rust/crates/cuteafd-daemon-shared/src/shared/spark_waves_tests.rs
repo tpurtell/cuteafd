@@ -2111,7 +2111,7 @@ fn native_post_selects_reply_wire_and_preserves_bf16_slot_geometry() -> Result<(
         (vec![(65, MtpVerify)], false),
     ];
     for (family, hidden) in [("v41", 5120usize), ("v4-flash", 4096), ("v4-pro", 7168),
-        ("glm53", 6144), ("glm-flash", 4096), ("glm-flash-exlr8", 4096),
+        ("glm53", 6144), ("glm-flash", 4096),
         ("mimo-flash", 4096), ("mimo-pro", 6144), ("kimi", 3584),
         ("qwen", 2560), ("step5", 4096), ("ml4", 6144)] {
     let row_bytes = hidden * 2;

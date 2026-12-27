@@ -123,7 +123,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
         cuteafd_loader_muse_spark::families::muse_spark::replies::WideFormat::Nvfp4)?;
     let spark = super::admission::spark_plan(placement, prefill, cutoff, SEQUENCES, SPARKS, 64)?;
     let admission = SparkAdmission::plan_view(checkpoint.view.as_ref().context("Muse Spark admission requires selected checkpoint view")?, cuteafd_core::ExpertGeometry::MUSE_SPARK,
-        Some(&catalog), &spark.working, SPARKS, spark.model.clone(), None)?;
+        Some(&catalog), &spark.working, SPARKS, spark.model.clone())?;
     anyhow::ensure!(admission.coordinator_pushes(), "Muse max planned without a coordinator push group");
     let (layers, assignments) = admission.admitted();
     eprintln!("placement: {}; pool {} tokens; onboard {} RTX expert layers; Spark layers {:?}..={:?}",

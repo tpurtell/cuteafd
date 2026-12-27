@@ -1,5 +1,4 @@
 //! Family-specific test fixtures for `cuteafd-loader-glm5`.
-pub mod exlr8;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;

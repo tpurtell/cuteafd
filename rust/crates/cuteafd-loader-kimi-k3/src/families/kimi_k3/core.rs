@@ -256,36 +256,9 @@ impl CoreInventory {
         ranks == 2 && self.native.values().any(|p| p.split == CoreSplit::Input)
     }
 
-    /// True when TP2 peer receive slots must hold full F32 `[rows, 7168]` partials
-    /// (native split attention or native EXLR8 v4 K2 shared experts whose F32 partials
-    /// are summed across TP2 ranks before `down_tp2_egress`).
+    /// True when TP2 peer receive slots must hold full F32 `[rows, 7168]` partials.
     pub fn needs_f32_peer_receive(&self, ranks: usize) -> bool {
-        self.native_attention_split(ranks) || (ranks == 2 && self.shared_pmul_k2)
-    }
-
-    /// Named lane scratch stages for native EXLR8 v4 K2 shared experts, sized directly
-    /// from `pmul_k2_contract.py::workspace_bytes` (`rot = 2*M*K`, `partial = 4*M*N`)
-    /// plus disjoint TP1/TP2 F32 reduction & egress planes. Zero dequant weight cache.
-    pub fn shared_k2_stages(&self, rows: usize, unit: usize, ranks: usize)
-        -> Result<BTreeMap<&'static str, usize>> {
-        ensure!(matches!(ranks, 1 | 2), "Kimi shared K2 physical rank count");
-        if !self.shared_pmul_k2 {
-            return Ok(BTreeMap::new());
-        }
-        let width = cuteafd_ffi::pmul_k2::INTERMEDIATE / ranks;
-        let hidden = cuteafd_ffi::pmul_k2::HIDDEN;
-        let mut stages = BTreeMap::new();
-        // Phase-arena transient operands during the FFN phase on the lane stream.
-        stages.insert("shared k2 rot", unit.checked_mul(hidden * 2).context("shared K2 rot overflow")?);
-        stages.insert("shared k2 gate", unit.checked_mul(width * 2).context("shared K2 gate overflow")?);
-        stages.insert("shared k2 up", unit.checked_mul(width * 2).context("shared K2 up overflow")?);
-        // Exchange-visible / F32 meet planes outside the phase arena.
-        stages.insert("shared k2 partial", rows.checked_mul(hidden * 4).context("shared K2 partial overflow")?);
-        stages.insert("shared k2 egress", unit.checked_mul(hidden * 4).context("shared K2 egress overflow")?);
-        if ranks == 2 {
-            stages.insert("shared k2 summed", unit.checked_mul(hidden * 4).context("shared K2 summed overflow")?);
-        }
-        Ok(stages)
+        self.native_attention_split(ranks)
     }
 
     /// Native output projections retain unrotated F32 until the TP meet.
@@ -357,13 +330,8 @@ impl CoreInventory {
         -> Result<cuteafd_loader_placement::placement::Demand> {
         use cuteafd_core::memory_layout::{Basis, Category};
         let bytes = self.attention_receive_bytes(rows, ranks)? - exchange_recv_bytes(rows)?;
-        let group = if self.native_attention_split(ranks) {
-            "Kimi native attention F32 peer receive"
-        } else {
-            "Kimi shared K2 F32 peer receive"
-        };
         Ok(cuteafd_loader_placement::placement::Demand::new(rank, Category::Workspace,
-            group, bytes as u64, Basis::Exact))
+            "Kimi native attention F32 peer receive", bytes as u64, Basis::Exact))
     }
 }
 
@@ -549,8 +517,6 @@ pub struct CoreInventory {
     pub selected_core_view: Option<cuteafd_loader_placement::plan::checkpoint::CoreView>,
     pub projections: BTreeMap<String, CoreProjection>,
     pub native: BTreeMap<String, cuteafd_loader_placement::formats::native_attention::NativeProjection>,
-    /// Native EXLR8 v4 K2 `pmul1x-f16` shared experts on MoE layers `1..93`.
-    pub shared_pmul_k2: bool,
 }
 
 impl CoreInventory {
@@ -611,8 +577,7 @@ impl CoreInventory {
                 fp8: false });
         }
         let selected_core_view = checkpoint.view.as_ref().filter(|v| v.is_mc() || v.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Fp8Compact).map(|v| v.mode());
-        let shared_pmul_k2 = checkpoint.is_native_exlr8_v4();
-        let inventory = Self { selected_core_view, projections, native, shared_pmul_k2 };
+        let inventory = Self { selected_core_view, projections, native };
         inventory.validate_runtime_groups(cfg)?;
         Ok(inventory)
     }

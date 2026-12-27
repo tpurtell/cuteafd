@@ -115,7 +115,7 @@ impl Setup {
 /// does not serve ([`Setup::unsupported`]). The open-page writers are the fused K1 writers
 /// (`glm_producer_bf16`, `{glm,glm2}_stage_rank_pack`, `ml4_rank_pack{,_nope}`), so the bound
 /// open-page writer program is never launched; checkpoints whose plain FP8 attention weights
-/// take the unstaged `glm_producer` and EXLR8 stay refused as for every integer record.
+/// take the unstaged `glm_producer` stay refused as for every integer record.
 /// `setup` is `None` for an engine with no BMS wiring at all, which refuses every BMS launch.
 pub fn require_launchable(family: &'static str, record: MlaKvLayout, raw: &serde_json::Value,
     programs: &[PageProgram], setup: Option<Setup>) -> Result<()> {

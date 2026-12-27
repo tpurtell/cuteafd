@@ -131,32 +131,6 @@ fn whole_owners_preserve_checkpoint_shards_on_either_dense_rank() -> Result<()> 
 
 #[cfg(test)]
 #[test]
-fn exlr8_coordinator_plan_uses_actual_world_and_committed_native_inventory() -> Result<()> {
-    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-    let root = tempfile::tempdir()?;
-    cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
-    let catalog = crate::shared::memory::push_exlr8::tests::fixture_catalog(root.path())?;
-    for world in [1, 2] {
-        let budgets = (0..world).map(|rank| Residency::plan(root.path(), "mixed", 3,
-            world, rank, ExpertSet::Routed).map(|layout| layout.resident_bytes)).collect::<std::result::Result<Vec<_>, _>>()?;
-        let experts = CoordinatorExperts::Exlr8 { manifest: "mixed".into(), layers: vec![3], budgets: budgets.clone() };
-        experts.validate_ranks(world)?;
-        assert!(experts.validate_ranks(3 - world).is_err());
-        for (rank, budget) in budgets.into_iter().enumerate() {
-            let plan = experts.plan(&catalog, rank)?.context("native expert owner")?;
-            assert_eq!((plan.world, plan.gpu, plan.layout.bytes()), (world, rank, budget));
-            assert_eq!((plan.exlr8[0].world, plan.exlr8[0].rank), (world, rank));
-            assert_eq!(plan.exlr8[0].compact_unit_limit(), 3usize.div_ceil(world));
-            let checked = plan.checked(Some(&catalog), root.path(), world + 4, rank + 4)?;
-            assert!(!checked.plan.entries.is_empty());
-            assert!(checked.plan.entries.iter().all(|entry| entry.rank as usize == rank + 4));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
 fn dense_host_geometry_tracks_pools_and_large_quant_tables_without_allocating() -> Result<()> {
     use crate::shared::{experts::rtx::dense::{HostStaging, Job, RankLayout, Rect, Step, STEP_BYTES},
         fp8_load_quant::{Layout, Target}, fp8_linear::Fp8Scales};
@@ -595,11 +569,6 @@ fn dense_planning_error_sends_the_whole_group_to_mount() -> Result<()> {
     let root = tempfile::tempdir_in(fixture.directory())?;
     let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(),
         cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Fp8Block128, false)?;
-    mark(root.path(), c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
-    dense_error_mount_group(&library, root.path(), &catalog, false)?;
-    let root = tempfile::tempdir_in(fixture.directory())?;
-    cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
-    let catalog = crate::shared::memory::push_exlr8::tests::fixture_catalog(root.path())?;
     mark(root.path(), c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
     dense_error_mount_group(&library, root.path(), &catalog, false)?;
     Ok(())
@@ -1461,110 +1430,6 @@ fn coordinator_exl3_layers_push_byte_exact_at_world_one_and_two() -> Result<()> 
                     Device { library: &library, id: gpu as i32 }.run(|| library.copy_d2h_quiescent(&mut actual, view))?;
                     assert_eq!(actual, expected, "world {world} {}", load.tensor);
                 }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
-fn combined_exlr8_tp2_rank_is_mount_exact_and_drains_on_rejection() -> Result<()> {
-    use crate::shared::{experts::exlr8::{Exlr8Weights, view}, memory::push_exlr8::tests::fixture_catalog};
-    let fixture = Fixture::build()?;
-    let library = fixture.load()?;
-    for device in 0..2 { fixture.configure_memory(&library, device, 64 << 30)?; }
-    std::fs::write(fixture.directory().join("events"), b"")?;
-    for padded in [false, true] {
-        let root = tempfile::tempdir_in(fixture.directory())?;
-        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), padded);
-        let catalog = fixture_catalog(root.path())?;
-        for gpu in 0..2 {
-            for fail in [false, true] {
-                let device = Device { library: &library, id: gpu as i32 };
-                let (rank, world, base) = (6 + gpu, 8, 256u64);
-                let plan = CoordinatorExpertPlan::exlr8(&catalog, "mixed", &[3], 2, gpu, usize::MAX)?;
-                let checked_tp2 = plan.checked(Some(&catalog), root.path(), world, rank)?;
-                let mut arenas = vec![0; world];
-                arenas[rank] = base + plan.logical_bytes();
-                let mut builder = Builder::new(root.path(), arenas);
-                let dense_source = root.path().join("dense/exlr8-dense-000.safetensors");
-                let dense_bytes = std::fs::read(&dense_source)?[..32].to_vec();
-                builder.contiguous(&cuteafd_loader_placement::push_load::builder::Source {
-                    path: dense_source, offset: 0, bytes: dense_bytes.len() as u64 }, 0, dense_bytes.len() as u64,
-                    cuteafd_loader_placement::push_load::builder::Destination { rank: rank as u32, offset: 0,
-                        bytes: dense_bytes.len() as u64 })?;
-                plan.append_at(&mut builder, &catalog, rank as u32, base)?;
-                let combined = builder.finish()?;
-                let packed = pack(&combined, root.path(), rank as u32, DEFAULT_SLOT_BYTES)?;
-                let socket = root.path().join("c.sock").to_string_lossy().into_owned();
-                let listener = crate::shared::memory::push_testing::bind(&socket)?;
-                let (mut coordinator, mut worker) = control_pair()?;
-                let events_path = fixture.directory().join("events");
-                let before = fixture.events()?.len();
-                let server_socket = socket.clone();
-                let server = std::thread::spawn(move || -> Result<()> {
-                    let conn = crate::shared::memory::push_testing::accept_within(&listener, &server_socket,
-                        Duration::from_secs(120))?;
-                    conn.set_timeout(Some(Duration::from_secs(10)))?;
-                    let (request, fd) = conn.next_request()?.context("EXLR8 rank did not join")?;
-                    assert!(matches!(request, Request::Join { rank: r, .. } if r == rank as u32));
-                    let file = File::from(fd.context("EXLR8 ring fd absent")?);
-                    conn.send_event(&Event::Joined)?;
-                    assert_eq!(read_control(&coordinator)?["message"], "joined");
-                    for (index, bytes) in packed.into_iter().enumerate() {
-                        let slot = index % 8;
-                        file.write_all_at(&bytes, slot as u64 * DEFAULT_SLOT_BYTES as u64)?;
-                        conn.send_event(&Event::Filled { slot: slot as u32, len: bytes.len() as u32 })?;
-                        assert!(matches!(conn.next_request()?.context("missing release")?.0,
-                            Request::Release { slot: s } if s == slot as u32));
-                    }
-                    conn.send_event(&Event::Done)?;
-                    assert_eq!(read_control(&coordinator)?["success"], true);
-                    write_control(&mut coordinator, &serde_json::json!({"message":"commit", "success":!fail}))?;
-                    if fail {
-                        assert_eq!(read_control(&coordinator)?["message"], "drained");
-                        assert_eq!(std::fs::read_to_string(events_path)?[before..].matches('d').count(), 1,
-                            "EXLR8 arena retained at drained barrier");
-                        write_control(&mut coordinator, &serde_json::json!({"message":"mount"}))?;
-                    }
-                    Ok(())
-                });
-                let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let dense = HostDense { image: vec![0; 32], planned: vec![(0, 32)], delivered: delivered.clone(),
-                    device: gpu as i32 };
-                let client = PushClient::at(socket, Duration::from_secs(10))?;
-                let weights = receive_rank(device, Some((&catalog, plan, &checked_tp2)),
-                    Some(DenseRank { destination: dense, base }), rank, &client, &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES)?;
-                server.join().map_err(|_| anyhow::anyhow!("EXLR8 fake source panicked"))??;
-                if fail { assert!(weights.is_none()); continue; }
-                assert_eq!(*delivered.lock().unwrap(), dense_bytes);
-                let weights = weights.context("EXLR8 push fell back")?.exlr8()?;
-                assert_eq!(weights.len(), 1);
-                device.run(|| {
-                    let pushed = &weights[0];
-                    let mount = Exlr8Weights::load(&library, pushed.layout.clone(), usize::MAX)?;
-                    let mut actual = vec![0; pushed.image().bytes];
-                    let mut expected = vec![0; mount.image().bytes];
-                    library.copy_d2h_quiescent(&mut actual, pushed.image())?;
-                    library.copy_d2h_quiescent(&mut expected, mount.image())?;
-                    // Only absolute descriptor addresses relocate with the arena.
-                    let (pointers, _) = pushed.layout.descriptors(pushed.image().ptr as u64)?;
-                    let pointer_image = pointers.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
-                    let at = pushed.layout.pointers_offset;
-                    expected[at..at + pointer_image.len()].copy_from_slice(&pointer_image);
-                    // All bytes, including signs, compact maps and padding, must agree.
-                    assert_eq!(actual, expected);
-                    for (offset, bytes) in [(pushed.layout.bits_offset, pushed.bits()?.bytes),
-                        (pushed.layout.signs_offsets[0], pushed.layout.hidden)] {
-                        let mut image = vec![0; bytes];
-                        library.copy_d2h_quiescent(&mut image, view(pushed.image(), offset, bytes)?)?;
-                        assert_eq!(image, expected[offset..offset + bytes]);
-                    }
-                    Ok(())
-                })?;
-                device.run(|| { drop(weights); Ok(()) })?;
             }
         }
     }

@@ -28,10 +28,6 @@ pub(crate) mod experts {
     pub(crate) mod rtx {
         pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::*;
         mod local_physical_tests;
-        pub(crate) mod dense {
-            pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::dense::*;
-            mod tests;
-        }
         pub(crate) mod push {
             pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::push::*;
             mod tests;

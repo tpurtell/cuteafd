@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 #[test]
 fn python_identity_contract() {
@@ -83,7 +84,6 @@ struct ArchiveSpec {
     revision: String,
     source_tree_sha256: String,
     toolchain_xxh128: String,
-    pmul: BTreeMap<String, String>,
     batches: [Batch; 2],
     rebuilds: usize,
     changed_reads: usize,
@@ -143,11 +143,6 @@ fn request<'a>(checkout: &'a Path, pins: &'a ReaderPins) -> Request<'a> {
         selection_xxh128: &pins.selection,
         build_kind: "development",
         toolchain_xxh128: &spec().toolchain_xxh128,
-        pmul_aot_inputs: Some(Pmul {
-            sm120: &spec().pmul["sm120"],
-            sm121: &spec().pmul["sm121"],
-            worker_union: &spec().pmul["worker_union"],
-        }),
     }
 }
 
@@ -257,7 +252,7 @@ fn check_activated_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins)
     };
     let raw = canonical(json!({
         "schema":1, "set":pins.set, "receipt":pins.receipt, "selection":pins.selection,
-        "toolchain":spec().toolchain_xxh128, "pmul":spec().pmul,
+        "toolchain":spec().toolchain_xxh128,
         "fingerprints":{"all":fingerprint("all"), "v4":fingerprint("v4")}
     }))
     .unwrap();
@@ -379,10 +374,6 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
         },
         Request {
             build_kind: "release",
-            ..expected()
-        },
-        Request {
-            pmul_aot_inputs: None,
             ..expected()
         },
     ] {
@@ -523,6 +514,6 @@ fn check_producer_mutations(checkout: &Path, pins: &ReaderPins) {
         .unwrap()
         .write_all(b"\n")
         .unwrap();
-    let err = check().err().expect("changed PMUL verifier accepted");
+    let err = check().err().expect("changed source verifier accepted");
     assert_eq!(err.root_cause().to_string(), "wrong placement assembler");
 }

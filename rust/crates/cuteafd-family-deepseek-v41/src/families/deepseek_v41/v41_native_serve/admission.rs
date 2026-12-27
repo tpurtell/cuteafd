@@ -94,7 +94,7 @@ pub fn spark_admission(view: &cuteafd_loader_placement::plan::checkpoint::Checkp
         rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
     let links = families::deepseek_v41::admission::V41SparkLinks::for_placement(catalog, local_layers, lanes, decode_rows);
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
-        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, links, ranks)?, None)
+        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, links, ranks)?)
 }
 
 #[cfg(test)]

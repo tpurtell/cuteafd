@@ -43,25 +43,3 @@ pub fn detect(checkpoint: &Checkpoint) -> Option<&'static dyn Family> {
 pub fn by_id(id: &str) -> Option<&'static dyn Family> {
     registry().iter().copied().find(|family| family.id() == id)
 }
-
-#[cfg(test)]
-mod exlr8_execution_tests {
-    use cuteafd_loader_glm5::plan::families::glm::GLM5;
-    use cuteafd_loader_glm5_flash::plan::families::glm5_flash::GLM5_FLASH;
-    use cuteafd_loader_plan::plan::family::{Exlr8Execution, Family};
-
-    #[test]
-    fn dense_and_onboarding_worlds_are_independent_family_capabilities() {
-        assert!(GLM5.exlr8_execution().check(1, false).is_ok());
-        assert!(GLM5.exlr8_execution().check(1, true).is_ok());
-        for onboarded in [false, true] {
-            assert!(GLM5.exlr8_execution().check(2, onboarded).is_ok());
-            assert!(GLM5_FLASH.exlr8_execution().check(1, onboarded).is_ok());
-            assert!(GLM5_FLASH.exlr8_execution().check(2, onboarded).is_ok());
-            let error = GLM5_FLASH.exlr8_execution().check(3, onboarded).unwrap_err();
-            assert_eq!(error.operation, "dense execution");
-            assert_eq!(error.supported, &[1, 2]);
-        }
-        assert!(Exlr8Execution::default().check(1, false).is_err());
-    }
-}

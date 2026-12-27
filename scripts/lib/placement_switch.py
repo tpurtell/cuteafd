@@ -87,17 +87,14 @@ def state(root):
 
 def release(root, token):
     doc = read(directory(root, "placement-sets/releases") / hexdigest(token), token)
-    if (set(doc) != {"schema", "head", "set", "receipt", "selection", "toolchain", "pmul", "plan", "discovery", "fingerprints"}
+    if (set(doc) != {"schema", "head", "set", "receipt", "selection", "toolchain", "plan", "discovery", "fingerprints"}
             or type(doc["schema"]) is not int or doc["schema"] != 1
-            or set(doc["pmul"]) != {"sm120", "sm121", "worker_union"}
             or set(doc["fingerprints"]) != {"all", "v4"}):
         raise ValueError("incomplete grouped placement release")
     for name in ("set", "receipt", "selection", "toolchain", "plan"):
         hexdigest(doc[name])
     hexdigest(doc["head"], 40)
     hexdigest(doc["discovery"], 64)
-    for digest in doc["pmul"].values():
-        hexdigest(digest, 64)
     return doc
 
 
@@ -195,8 +192,7 @@ def install(root, token, stage=None, *, deep=False):
     doc = release(source, token)
     name = "placement-sets/sets/" + doc["set"]
     header = read(directory(source, name) / "SET.json", doc["receipt"])
-    if (header["set_xxh128"] != doc["set"] or header["pmul_aot_inputs"] != doc["pmul"]
-            or "all/share/PROGRAMS.spark.json" not in header["files"]
+    if (header["set_xxh128"] != doc["set"]
             or header["selection_xxh128"] != doc["selection"] or not header["groups"]):
         raise ValueError("placement release and set disagree")
     verified = () if stage or deep else verified_payloads(root, token)

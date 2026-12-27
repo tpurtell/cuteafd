@@ -215,7 +215,7 @@ pub fn spark_link<'a>(
     let census = (tracing::enabled!(target: "cuteafd::spark_memory", tracing::Level::INFO)
         && std::env::var("CUTEAFD_GRAPH_CENSUS").is_ok_and(|v| v == "1"))
         .then(|| model.clone());
-    SparkAdmission::plan_view(view, geometry, Some(&catalog), &working, peers.len(), model, None)?
+    SparkAdmission::plan_view(view, geometry, Some(&catalog), &working, peers.len(), model)?
         .select(peers)?;
     if let Some(model) = census {
         let plan = spark_census::plan(family, geometry, &catalog, &working, &model, decode_rows as u32);

@@ -269,9 +269,6 @@ def test_orchestration_edits_keep_all_publication_jobs_reusable(tmp_path, compil
     # identity must not need retired checkpoints in this synthetic source tree.
     monkeypatch.setattr(publisher, "live_configs", lambda: [])
     jobs = publisher.export_jobs()
-    for kind in ("all", "v4"):
-        assert {"scripts/build/import-pmul-aot.py", "scripts/build/package-pmul-programs.py"} <= set(
-            publisher.placement_sources()["compiled"][kind])
     for _, name, _ in jobs:
         (exporter.parent / name).write_bytes(exporter.read_bytes())
     previous = []
@@ -280,7 +277,7 @@ def test_orchestration_edits_keep_all_publication_jobs_reusable(tmp_path, compil
         previous.append((job, {"stage0_inputs": records.stage0_inputs(tmp_path, job, (12, 0)),
             "source_reads_sha256": {str(exporter.relative_to(tmp_path)): records.digest(exporter.read_bytes())}}))
     for script in ("kernel-records.py", "compare-sm-exports.py", "export-placement-inputs.py",
-                   "build-wip-artifacts.sh", "wip-native-store.sh", "import-pmul-aot.py", "package-pmul-programs.py"):
+                   "build-wip-artifacts.sh", "wip-native-store.sh"):
         (tmp_path / "scripts/build" / script).write_text("def report():\n    return 'new rsync/reporting'\n")
         for job, prior in previous:
             assert records.job_candidates(tmp_path, prior, records.stage0_inputs(tmp_path, job, (12, 0))) == []
@@ -713,17 +710,6 @@ def test_job_replay_checksums_and_verify_skips_reject_ir_drift(tmp_path, monkeyp
         publisher.verified_job_files(previous, "programs")
 
 
-@pytest.mark.parametrize("supplied", ["CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"])
-def test_pmul_requires_complete_selection_before_opening_packets(monkeypatch, supplied):
-    publisher = _publisher("pmul_selection")
-    for key in ("CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"):
-        monkeypatch.delenv(key, raising=False)
-    assert publisher.pmul_inputs() == {}
-    monkeypatch.setenv(supplied, "does-not-exist")
-    with pytest.raises(ValueError, match="requires both"):
-        publisher.pmul_inputs()
-
-
 def test_export_policy_environment_changes_invalidate_identity(monkeypatch):
     monkeypatch.delenv("CUTEAFD_BUILD_KIND", raising=False)
     monkeypatch.delenv("CUTEAFD_EXL3_ROUTE_BLOCKS", raising=False)
@@ -744,21 +730,15 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
              ROOT / "scripts/build/compare-sm-exports.py",
              ROOT / "scripts/build/export-placement-inputs.py"]
     names = set()
-    assembly = set()
     admission = set()
     for path in paths:
         tree = ast.parse(path.read_text())
-        # The final publisher independently fingerprints the supplied bundles by
-        # file contents. Those paths do not enter the generic CUDA compiler.
-        assembly_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
-                          and path.name == "export-placement-inputs.py"
-                          and f.name in {"pmul_inputs", "verified_pmul"} for child in ast.walk(f)}
         # The host grant receipt is parent-only, removed from compiler children.
         admission_nodes = {child for f in tree.body if isinstance(f, ast.FunctionDef)
                            and path.name == "export-placement-inputs.py"
                            and f.name == "admitted_placement_workers" for child in ast.walk(f)}
         for node in ast.walk(tree):
-            reads = assembly if node in assembly_nodes else admission if node in admission_nodes else names
+            reads = admission if node in admission_nodes else names
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 owner = ast.unparse(node.func.value)
                 if ((owner == "os.environ" and node.func.attr in ("get", "setdefault"))
@@ -774,25 +754,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
                         # The comparison context uses this fixed two-name loop.
                         assert (path.name == "compare-sm-exports.py"
                                 and ast.unparse(node.slice) == "key"), (path, node.lineno)
-    assert assembly == {"CUTEAFD_PMUL_AOT_ROOT", "CUTEAFD_PMUL_SPARK_PROGRAMS"}
     assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES"}
-    spec = importlib.util.spec_from_file_location("assembly_publisher", ROOT / "scripts/build/export-placement-inputs.py")
-    publisher = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(publisher)
-    inputs = {"worker_union": tmp_path / "worker.json"}
-    for target in ("sm120", "sm121"):
-        (tmp_path / target).mkdir()
-        inputs[target] = tmp_path / target / "manifest.json"
-    for name, file in inputs.items():
-        file.write_text(name)
-    monkeypatch.setenv("CUTEAFD_PMUL_AOT_ROOT", str(tmp_path))
-    monkeypatch.setenv("CUTEAFD_PMUL_SPARK_PROGRAMS", str(inputs["worker_union"]))
-    expected = {name: records.digest(file.read_bytes()) for name, file in inputs.items()}
-    assert publisher.pmul_inputs() == expected
-    for name, file in inputs.items():
-        file.write_text(name + " changed")
-        expected[name] = records.digest(file.read_bytes())
-        assert publisher.pmul_inputs() == expected
     assert names <= records.EXPORT_ENVIRONMENT_NAMES
     assert names <= records.export_environment().keys()
     for name in names - records.PROVENANCE_ENVIRONMENT_NAMES - {"CUTEAFD_SOURCE_ROOT", "CUTEAFD_SPARKINFER_SOURCE_DIR",
@@ -899,8 +861,6 @@ def test_publisher_writes_report_before_sealing(tmp_path, monkeypatch, case):
     monkeypatch.setattr(publisher, "admitted_placement_workers", lambda requested: requested)
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
     monkeypatch.setattr(publisher, "verified_generic", lambda *args: ({"programs": []}, "test-receipt"))
-    monkeypatch.delenv("CUTEAFD_PMUL_AOT_ROOT", raising=False)
-    monkeypatch.delenv("CUTEAFD_PMUL_SPARK_PROGRAMS", raising=False)
     def worker(job, staging, *args, runs):
         directory = staging / "programs"
         directory.mkdir()
@@ -1383,8 +1343,6 @@ def generic_job(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     publisher = _publisher("generic_publisher")
-    monkeypatch.delenv("CUTEAFD_PMUL_AOT_ROOT", raising=False)
-    monkeypatch.delenv("CUTEAFD_PMUL_SPARK_PROGRAMS", raising=False)
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
     job = ("programs", "export_b12x_dsv4_aot.py", ["--geometry", "flash"])
     source = "python/tools/aot/" + job[1]
@@ -1428,7 +1386,7 @@ def _seal_generic(tmp_path, generic_job):
     seed = tmp_path / "seed"
     seed.mkdir()
     publisher.publish_compiled(seed, tmp_path / "stage", [job], [summary], publisher.source_hashes(), lock,
-                               "test", publisher.pmul_inputs(), None, None, publisher.time.monotonic())
+                               "test", None, None, publisher.time.monotonic())
     return seed
 
 
@@ -1466,7 +1424,7 @@ def test_generic_replay_checks_receipt_and_producer_pin(tmp_path, monkeypatch, g
 
 
 @pytest.mark.parametrize("case,reason", [
-    ("name", "reserved PMUL"), ("companion", "reserved PMUL"), ("reverse", "program order"),
+    ("reverse", "program order"),
     ("split", "split or reordered"), ("scratch", "scratch differs"), ("object", "measured export"),
     ("header", "measured export"), ("sm170", "SM 170 / 188 OBJECT MISMATCH"),
     ("geometry", "measured export"),
@@ -1477,11 +1435,7 @@ def test_generic_rejects_drift(tmp_path, generic_job, case, reason):
     manifest = directory / "dsv4_programs.json"
     generic = json.loads(manifest.read_bytes())
     program = generic["programs"][0]
-    if case == "name":
-        program["name"] = publisher.pmul_package.PREFIX + "reserved"
-    elif case == "companion":
-        (directory / "PROGRAMS.spark.json").touch()
-    elif case == "reverse":
+    if case == "reverse":
         program["card_plans"].reverse()
     elif case == "split":
         program["card_plans"].pop()
@@ -1505,115 +1459,6 @@ def test_generic_rejects_drift(tmp_path, generic_job, case, reason):
     with pytest.raises(ValueError, match=reason):
         _seal_generic(tmp_path, generic_job)
     assert not (tmp_path / "seed/INPUTS.json").exists()
-
-
-@pytest.mark.parametrize("location", ["primary", "records"])
-def test_reattest_rejects_boolean_pmul_stack(tmp_path, monkeypatch, generic_job, location):
-    from types import SimpleNamespace
-
-    publisher, *_ = generic_job
-    name = publisher.pmul_package.PREFIX + "kernel"
-    key = f"pmul/{name}.o"
-    entry = dict(name=name, resources=[{"stack": 0}])
-    monkeypatch.setattr(publisher.compare, "load_file", lambda *_: SimpleNamespace(check_path=lambda _: None))
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {"worker_union": records.digest(b"{}")})
-    monkeypatch.setattr(publisher, "verified_pmul", lambda generic, _: (
-        {**generic, "programs": generic["programs"] + [entry]}, b"{}", {key: entry}))
-    seed = _seal_generic(tmp_path, generic_job)
-    publisher.reattest(tmp_path / "ok", seed)
-    metadata = json.loads((seed / "INPUTS.json").read_bytes())
-    if location == "primary":
-        primary = seed / "share/PROGRAMS.json"
-        merged = json.loads(primary.read_bytes())
-        merged["programs"][-1]["resources"][0]["stack"] = False
-        primary.write_text(json.dumps(merged))
-        metadata["files"]["share/PROGRAMS.json"] = records.digest(primary.read_bytes())
-    else:
-        metadata["program_records"][key]["resources"][0]["stack"] = False
-    (seed / "INPUTS.json").write_text(json.dumps(metadata))
-    with pytest.raises(ValueError, match="PMUL reattestation differs"):
-        publisher.reattest(tmp_path / "rejected", seed)
-    assert not (tmp_path / "rejected/INPUTS.json").exists()
-
-
-def test_pmul_replays_verified_generic_without_original_staging(tmp_path, monkeypatch):
-    """Use a real recorded CPU export and its source checkout, with no AOT subprocesses."""
-    import os
-    import time
-
-    paths = [os.getenv(key) for key in ("CUTEAFD_PMUL_TEST_GENERIC_DIR", "CUTEAFD_PMUL_TEST_RTX_PROGRAMS",
-                                        "CUTEAFD_PMUL_SPARK_PROGRAMS", "CUTEAFD_PMUL_AOT_ROOT")]
-    if not all(paths):
-        pytest.skip("requires recorded generic AOT, integrated coordinator, linked worker and both PMUL packets")
-    directory, native, worker, _ = map(Path, paths)
-    publisher = _publisher("pmul_replay")
-    context = json.loads((directory / "comparison-context.json").read_bytes())
-    job = ("programs", context["exporter"], context["args"])
-    context["execution_stats"] = {"stage0_skipped": False, "verified_skip": False}
-    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
-    previous = tmp_path / "seed"
-    previous.mkdir()
-    original_open = Path.open
-
-    def audited_open(path, *args, **kwargs):
-        assert path.name != "dsv4_programs.h"
-        if sealed:
-            assert not path.is_relative_to(directory)
-        return original_open(path, *args, **kwargs)
-
-    sealed = False
-    monkeypatch.setattr(Path, "open", audited_open)
-    publisher.publish_compiled(previous, directory.parent, [job], [context], publisher.source_hashes(), lock,
-                               "test", publisher.pmul_inputs(), None, None, time.monotonic())
-    sealed = True
-    assert (previous / "share/PROGRAMS.json").read_bytes() == native.read_bytes()
-    assert (previous / "share/PROGRAMS.spark.json").read_bytes() == worker.read_bytes()
-    assert not list(previous.rglob("*.h")) and not list(previous.rglob("*.o"))
-
-    # The export may predate these changes. Evaluate the recorded compiler
-    # identity and all source queries against its own exact checkout.
-    snapshot = Path(os.getenv("CUTEAFD_PMUL_TEST_GENERIC_SOURCE", ROOT))
-    recorder = publisher.kernel_records
-    stage0, candidates = recorder.stage0_inputs, recorder.job_candidates
-    monkeypatch.setattr(recorder, "compiler_identity", lambda *_: context["stage0_inputs"]["identity"])
-    monkeypatch.setattr(recorder, "stage0_inputs", lambda root, *args: stage0(snapshot, *args))
-    monkeypatch.setattr(recorder, "job_candidates", lambda root, *args: candidates(snapshot, *args))
-    monkeypatch.setattr(publisher, "admitted_placement_workers", lambda workers: workers)
-    monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
-    monkeypatch.setattr(publisher, "export_jobs", lambda: [job])
-    monkeypatch.setattr(publisher, "run_worker", lambda *a, **kw: pytest.fail("unexpected generic compile"))
-    replacement = tmp_path / "replacement.json"
-    replacement.write_bytes(worker.read_bytes() + b"\n")
-    monkeypatch.setenv("CUTEAFD_PMUL_SPARK_PROGRAMS", str(replacement))
-    for workers in (1, 2):
-        output, stage = tmp_path / f"out{workers}", tmp_path / f"stage{workers}"
-        publisher.publish(output, stage, 30, workers, previous=previous)
-        assert (output / "share/PROGRAMS.json").read_bytes() == native.read_bytes()
-        assert (output / "share/PROGRAMS.spark.json").read_bytes() == replacement.read_bytes()
-        assert not list(stage.rglob("*.h")) and not list(stage.rglob("*.o"))
-        report = json.loads((output / "CHANGES.json").read_text())
-        assert all(not report[field] for field in ("changed", "added", "removed", "sm170_mismatches"))
-        receipt = json.loads((output / "INPUTS.json").read_bytes())
-        assert receipt["exports"][0]["execution_stats"]["stage0_skipped"] is True
-        assert receipt["pmul_aot_inputs"] == publisher.pmul_inputs()
-        assert sum(v["group"] == "pmul" for v in receipt["program_records"].values()) == 6
-        del receipt
-
-    copied = tmp_path / "reattested"
-    publisher.reattest(copied, output)
-    assert (copied / "share/PROGRAMS.spark.json").read_bytes() == replacement.read_bytes()
-
-    # Changing an auxiliary record leaves the worker manifest and plans untouched.
-    # It must still fail, even if the mutated row advertises matching cubin IDs.
-    meta = json.loads((previous / "INPUTS.json").read_bytes())
-    record = next(v for v in meta["program_records"].values() if v["group"] == "programs")
-    first = next(iter(record["resources"][0]["kernels"].values()))
-    first["registers"] += 1
-    (previous / "INPUTS.json").write_text(json.dumps(meta))
-    del meta
-    with pytest.raises(ValueError, match="generic replay differs"):
-        publisher.publish(tmp_path / "bad", tmp_path / "bad-stage", 30, 1, previous=previous)
-    assert not (tmp_path / "bad/INPUTS.json").exists()
 
 
 @pytest.mark.parametrize("exporter_name", [

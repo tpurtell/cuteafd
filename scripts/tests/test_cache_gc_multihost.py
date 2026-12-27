@@ -1193,7 +1193,7 @@ def test_wip_containers_docker_top_gpu_serving_and_two_phase_apply(cluster):
     assert all(e['actor'] == 'agy' for e in audit_events)
 
 
-def test_placement_migration_freezes_current_staging_pmul_and_both_generations(cluster):
+def test_placement_migration_freezes_current_staging_and_both_generations(cluster):
     raptor_cache = cluster['raptor_cache']
     maxq_cache = cluster['remote_caches']['maxq']
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_p', cluster['tmp'] / 'dk_p.json', [])
@@ -1208,7 +1208,6 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
         metadata = {
             'schema': 1, 'required_features': [], 'set_xxh128': key, 'revision': 'a' * 40,
             'groups': [['shared-core', 'draft', shared, 'd' * 32]],
-            'pmul_aot_inputs': {},
         }
         _make_file(set_root / 'sets' / key / 'SET.json', content=json.dumps(metadata).encode())
     (set_root / 'current').symlink_to('sets/' + 'c' * 32)
@@ -1217,9 +1216,6 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     _backdate_tree(set_root)
     _make_file(maxq_cache / 'builds/fork-aaaaaaaa/artifact')
     _backdate_tree(maxq_cache / 'builds/fork-aaaaaaaa')
-
-    pmul_manifest_bytes = b'{"role":"sm121","version":1}\n'
-    pmul_sha = hashlib.sha256(pmul_manifest_bytes).hexdigest()
 
     for store, cur_name, old_pub_name, open_pr_name, staging_old, staging_fresh in [
         ('placement-inputs', 'cand-batch11', 'cand-batch1-old', 'cand-open-pr', 'staging-cand-old', 'staging-cand-batch12'),
@@ -1233,7 +1229,6 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
                 'schema': 1,
                 'engine_commit': '1' * 40,
                 'sparkinfer_revision': '5be0bd96a0a8e529963081672d952e79125c8520',
-                'pmul_aot_inputs': {'sm121': pmul_sha},
             }).encode(),
         )
         _backdate_tree(cur_dir)
@@ -1266,16 +1261,14 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     _make_file(maxq_cache / 'tmp/old-tmp-dir/x')
     _backdate_tree(maxq_cache / 'tmp/old-tmp-dir')
 
-    _make_file(raptor_cache / 'builds/pmul399-pinned01/roles/sm120/x')
-    _backdate_tree(raptor_cache / 'builds/pmul399-pinned01')
-    _make_file(raptor_cache / 'builds/pmul399-5be0bd96/roles/sm120/x')
-    _backdate_tree(raptor_cache / 'builds/pmul399-5be0bd96')
-    _make_file(raptor_cache / 'builds/pmul399-content1/roles/sm121/manifest.json', content=pmul_manifest_bytes)
-    _backdate_tree(raptor_cache / 'builds/pmul399-content1')
-    _make_file(raptor_cache / 'builds/pmul399-fresh123/roles/sm120/x', age=FRESH_TS)
-    _backdate_tree(raptor_cache / 'builds/pmul399-fresh123', age=FRESH_TS)
-    _make_file(raptor_cache / 'builds/pmul399-expired9/roles/sm120/x')
-    _backdate_tree(raptor_cache / 'builds/pmul399-expired9')
+    _make_file(raptor_cache / 'builds/fork-pinned01/roles/sm120/x')
+    _backdate_tree(raptor_cache / 'builds/fork-pinned01')
+    _make_file(raptor_cache / 'builds/fork-5be0bd96/roles/sm120/x')
+    _backdate_tree(raptor_cache / 'builds/fork-5be0bd96')
+    _make_file(raptor_cache / 'builds/fork-fresh123/roles/sm120/x', age=FRESH_TS)
+    _backdate_tree(raptor_cache / 'builds/fork-fresh123', age=FRESH_TS)
+    _make_file(raptor_cache / 'builds/fork-expired9/roles/sm120/x')
+    _backdate_tree(raptor_cache / 'builds/fork-expired9')
 
     _make_file(raptor_cache.parent / 'rollout-backups/backup1/data')
     _make_file(raptor_cache / 'rollout-backups/backup2/data')
@@ -1293,8 +1286,8 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     (raptor_cache / 'evidence-pins.json').write_text(json.dumps({
         'schema': 1,
         'pins': [
-            {'path': 'builds/pmul399-pinned01', 'owner': 'agy', 'expires': '2026-12-17', 'reason': 'Active Batch #10 PMUL'},
-            {'path': 'builds/pmul399-expired9', 'owner': 'agy', 'expires': '2026-12-01', 'reason': 'Expired PMUL past grace'},
+            {'path': 'builds/fork-pinned01', 'owner': 'agy', 'expires': '2026-12-17', 'reason': 'Active Batch #10 build'},
+            {'path': 'builds/fork-expired9', 'owner': 'agy', 'expires': '2026-12-01', 'reason': 'Expired build past grace'},
             {'path': 'builds/dev-targets/pinned-hash', 'owner': 'claude', 'expires': '2026-12-15', 'reason': 'Pinned dev target'},
             {'path': 'builds/wip-remote-pinned', 'owner': 'codex', 'expires': '2026-12-15', 'reason': 'Pinned remote wip'},
         ],
@@ -1322,7 +1315,7 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     assert ec_nopr == 0
     human = mh.format_human_report(rep_nopr)
     assert 'placement=frozen (#670)' in human and 'open_pr_check=' not in human
-    assert human.count('frozen placement + pmul399-* allocated=') >= 2
+    assert human.count('frozen placement allocated=') >= 2
     raptor_nopr_rels = {c['rel'] for c in rep_nopr['hosts'][0]['candidates']}
     assert 'builds/placement-inputs/cand-batch1-old' not in raptor_nopr_rels
     assert 'builds/placement-inputs/staging-cand-old' not in raptor_nopr_rels
@@ -1348,10 +1341,9 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     assert (raptor_cache / 'builds/placement-inputs/cand-open-pr/INPUTS.json').exists()
     assert (raptor_cache / 'builds/placement-inputs/staging-cand-batch12').exists()
     assert (raptor_cache / 'builds/v4-placement-inputs/staging-v4-fresh').exists()
-    assert (raptor_cache / 'builds/pmul399-pinned01').exists()
-    assert (raptor_cache / 'builds/pmul399-5be0bd96').exists()
-    assert (raptor_cache / 'builds/pmul399-content1').exists()
-    assert (raptor_cache / 'builds/pmul399-fresh123').exists()
+    assert (raptor_cache / 'builds/fork-pinned01').exists()
+    assert (raptor_cache / 'builds/fork-5be0bd96').exists()
+    assert (raptor_cache / 'builds/fork-fresh123').exists()
     assert (raptor_cache / 'builds/dev-targets/pinned-hash').exists()
     assert (raptor_cache.parent / 'rollout-backups/backup1/data').exists()
     assert (raptor_cache / 'rollout-backups/backup2/data').exists()
@@ -1365,7 +1357,7 @@ def test_placement_migration_freezes_current_staging_pmul_and_both_generations(c
     assert (set_root / 'transactions/incomplete.json').is_file()
     assert (set_root / 'current').is_symlink()
     assert len(list(set_root.glob('sets/*/SET.json'))) == 2
-    assert (raptor_cache / 'builds/pmul399-expired9').exists()
+    assert not (raptor_cache / 'builds/fork-expired9').exists()
     assert (raptor_cache / 'builds/placement-inputs/staging-cand-old').exists()
     assert (raptor_cache / 'builds/v4-placement-inputs/staging-v4-old').exists()
     assert (raptor_cache / 'builds/placement-inputs/cand-batch1-old').exists()
@@ -1946,14 +1938,14 @@ def test_malformed_json_sqlite_busy_bad_wip_slots_and_bad_current_inputs_fail_cl
     assert ssh_called['n'] == 0
     bad_slot.unlink()
 
-    # 5. Unparseable current/INPUTS.json fails closed on coordinator AND remote host (protects pmul399-*)!
+    # 5. Unparseable current/INPUTS.json fails closed on coordinator AND remote host!
     kakapo_cache = cluster['remote_caches']['kakapo']
     pi_store = kakapo_cache / 'builds/placement-inputs'
     _make_file(pi_store / 'cand-cur/INPUTS.json', content=b'{corrupt inputs')
     _backdate_tree(pi_store / 'cand-cur')
     (pi_store / 'current').symlink_to('cand-cur')
-    _make_file(kakapo_cache / 'builds/pmul399-shouldstay/roles/sm121/manifest.json')
-    _backdate_tree(kakapo_cache / 'builds/pmul399-shouldstay')
+    _make_file(kakapo_cache / 'builds/fork-shouldstay/roles/sm121/manifest.json')
+    _backdate_tree(kakapo_cache / 'builds/fork-shouldstay')
 
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_pi', cluster['tmp'] / 'dk_pi.json', [])
     ec_bad_in, rep_bad_in = mh.run_multihost_gc(
@@ -1971,7 +1963,7 @@ def test_malformed_json_sqlite_busy_bad_wip_slots_and_bad_current_inputs_fail_cl
     assert ec_bad_in == 2
     assert rep_bad_in['hosts'][0]['status'] == 'error'
     assert 'INPUTS.json' in rep_bad_in['hosts'][0]['error']
-    assert (kakapo_cache / 'builds/pmul399-shouldstay').exists()
+    assert (kakapo_cache / 'builds/fork-shouldstay').exists()
 
 
 def test_partial_failures_docker_rm_and_unlink_return_partial_error(cluster, monkeypatch):
@@ -8192,7 +8184,7 @@ def test_inline_c_dirname_chained_vars_env_and_container_paths_parsing(tmp_path,
     3. Bare chained dir vars (`T=$D`, `U=${T}` — N1), `$HOME/...`, `mktemp` ephemeral vars,
        and workdir-resolvable inherited vars (N2) work cleanly.
     4. Container-internal paths after `docker run`/`docker exec`/`bwrap` or under known container
-       mount prefixes (`/work/src/`, `/wip/`, `/workspace/`, `/opt/`, `/pmul-...`) are ignored
+       mount prefixes (`/work/src/`, `/wip/`, `/workspace/`, `/opt/`) are ignored
        while still extracting WIP container tokens and scanning post-`&&` host scripts."""
     state_dir = tmp_path / 'state'
     work_dir = state_dir / 'work' / 'task'
@@ -8299,7 +8291,7 @@ def test_inline_c_dirname_chained_vars_env_and_container_paths_parsing(tmp_path,
         '  cuteafd-coordinator-dev:tc-abc \\\n'
         '  pytest -v /work/src/tests/integration/test_a.py \\\n'
         '    /workspace/cuteafd/scripts/in_container.py \\\n'
-        '    /opt/gate/preflight.sh /pmul-abc/run.sh /export-slots/check.sh && bash ./post_docker.sh\n'
+        '    /opt/gate/preflight.sh /export-slots/check.sh && bash ./post_docker.sh\n'
         "'"
     )
     t6, _p6, f6 = mh._extract_wip_tokens_and_paths_from_job(docker_cmd, str(work_dir), base_roots)
@@ -10145,7 +10137,7 @@ def test_remote_parity_references_without_checkout(tmp_path):
         tmp_path, now=NOW_TS, cutoff=NOW_TS, keep_newest_placements=0, no_placement_prune=False,
         open_pr_commits={}, pins=[], surviving_mounts=[], reclaimable_wip_mounts={}, busy_paths={},
         held_inodes=set(), recent_wip_instances=set(), active_wip_instances=set(), wip_slots_map={},
-        active_refs=[], active_sparkinfer_revs=set(), current_pmul_shas={},
+        active_refs=[], active_sparkinfer_revs=set(),
     )
     assert {c.kind for c in kept if any(r.startswith('parity archive B') for r in c.reasons)} == {
         'placement_publication', 'placement_staging',
@@ -14453,7 +14445,7 @@ def test_g3_ad_hoc_top_level_cache_dirs_scoped_to_sparks_72h_closed_item_and_con
         _make_file(spark_root / dname / rel_marker, age=age_80h, content=b'keep')
         _backdate_tree(spark_root / dname, age=age_80h)
     # - Shared stores & open item #1017
-    for protected_name in ('ruff', 'uv', 'placement-sets', 'pmul399-active', 'kache', 'nemo1017-sm121'):
+    for protected_name in ('ruff', 'uv', 'placement-sets', 'kache', 'nemo1017-sm121'):
         _make_file(spark_root / protected_name / 'keep.bin', age=age_80h)
         _backdate_tree(spark_root / protected_name, age=age_80h)
 
@@ -14487,7 +14479,7 @@ def test_g3_ad_hoc_top_level_cache_dirs_scoped_to_sparks_72h_closed_item_and_con
         assert (spark_root / no_id / 'out.bin').is_file(), no_id
     for dname, rel_marker in guarded_markers.items():
         assert (spark_root / dname / rel_marker).is_file(), dname
-    for protected_name in ('ruff', 'uv', 'placement-sets', 'pmul399-active', 'kache', 'nemo1017-sm121'):
+    for protected_name in ('ruff', 'uv', 'placement-sets', 'kache', 'nemo1017-sm121'):
         assert (spark_root / protected_name / 'keep.bin').is_file(), protected_name
 
 

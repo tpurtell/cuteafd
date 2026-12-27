@@ -1260,7 +1260,6 @@ release_profile_spark_wrapper() {
 release_known_key() {
   case "$1" in
     FAMILY) return 0 ;; # Optional build family when checkpoint metadata is not local.
-    EXLR8_MANIFEST|EXLR8_PREFILL_ACTIVATIONS) return 0 ;; # Published native EXLR8 selection and opt-in prefill numerics.
     EXL3_DECODE) return 0 ;; # FITQ 2.0 decode precision. The planner resolves auto by family and installed programs. Also accepts int8, exact or part:mode items.
     EXL3_PREFILL) return 0 ;; # Int8 prefill of GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints: auto (default), int8, exact, or part:mode items (core:int8,rtx:exact).
     ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.

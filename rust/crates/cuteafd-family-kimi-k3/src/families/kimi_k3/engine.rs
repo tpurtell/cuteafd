@@ -176,7 +176,6 @@ impl<'a> Engine<'a> {
         peer: Option<Rc<PeerExchange<'a>>>, hops: Option<HopLink<'a>>, peers: Vec<std::net::SocketAddr>,
         config: cuteafd_transport::TcpTransportConfig,
         mut expert_modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; RANKS],
-        spark_programs: Option<cuteafd_ffi::pmul1x::RolePrograms>,
         memory: &mut crate::shared::inventory::StartupMemoryPhases<'_>) -> Result<Self> {
         use crate::shared::placement::{spark_rings, SparkAdmission};
         use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
@@ -226,23 +225,17 @@ impl<'a> Engine<'a> {
             .context("Kimi engine requires the immutable selected checkpoint view")?, cuteafd_loader_kimi_k3::FAMILIES)?;
         let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
         let decode_handoff = backend.decode_handoff_rows(u32::try_from(programs[0].decode_rows())?);
-        let executions = if catalog.pmul1x().is_some() {
-            cuteafd_loader_kimi_k3::families::kimi_k3::spark::pmul_executions(admission.waves() as u64,
-                u64::from(rows), u64::from(decode_handoff))?
-        } else {
-            cuteafd_loader_plan::plan::spark_executions::admit_family("kimi_k3", &backend.exports(),
-                Some(decode_handoff), u64::from(rows), admission.waves() as u64)?
-        };
+        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family("kimi_k3", &backend.exports(),
+            Some(decode_handoff), u64::from(rows), admission.waves() as u64)?;
         let model = ModelAdmission::new(endpoints, spark_rings(config.max_frame_bytes)?, executions)?;
         model.validate(ExpertGeometry::KIMI_K3)?;
         let view = checkpoint.view.as_ref()
             .context("Kimi bootstrap requires the immutable selected checkpoint view")?;
-        let v4_manifest = view.exlr8_v4_manifest().map(|m| m.name.as_str());
-        let spark = SparkAdmission::plan_view_programs(view, ExpertGeometry::KIMI_K3,
-            Some(&catalog), &admission.working_set(), peers.len(), model, v4_manifest, spark_programs.as_ref())?;
+        let spark = SparkAdmission::plan_view(view, ExpertGeometry::KIMI_K3,
+            Some(&catalog), &admission.working_set(), peers.len(), model)?;
         // Dense operands and TP2 halves land inside the Spark load (pushed as
         // coordinator ranks when the group pushes, else through the mount).
-        let (pending, expert_weights, weights) = admission.start_and_load(spark, &peers, devices, checkpoint, &catalog, programs.each_ref().map(|p| p.source_programs),
+        let (pending, expert_weights, weights) = admission.start_and_load(spark, &peers, devices, checkpoint, &catalog,
             exchange_streams.each_ref().map(|stream| stream.raw), draft_records, memory)?;
         (Some(pending), expert_weights, weights, decode_handoff as usize)
         };
@@ -271,7 +264,7 @@ impl<'a> Engine<'a> {
         let mut io = Vec::with_capacity(lanes);
         for (lane, allocated) in allocated.into_iter().enumerate() {
             experts.push((0..RANKS).map(|rank| expert_weights[rank].as_ref()
-                .map(|owner| owner.execution(&programs[rank], admission.unit_rows(), expert_modules[rank].take())).transpose())
+                .map(|owner| owner.execution(expert_modules[rank].take())).transpose())
                 .collect::<Result<Vec<_>>>()?);
             local.push(allocated.into_iter().enumerate().map(|(rank, allocated)| {
                 let mut local = admission.bind_local(rank, lane, allocated, programs[rank].clone())?;
@@ -348,7 +341,6 @@ impl<'a> Engine<'a> {
         if let Some(pair) = bms {
             execution.bind_bms_prefill(&local[0], pair.bindings, pair.owners)?;
         }
-        execution.pmul1x = target_view.hybrid_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();
         Ok(Self { probe_media: RefCell::new(Default::default()), host_prefix: None, max_pool_tokens_no_onboard: None, target_view, depth, draft: None, execution, lanes: RefCell::new(Lanes { local, routed, io, experts }),
@@ -842,10 +834,7 @@ impl<'a> Engine<'a> {
                     &mut routed[0], &mut experts[0], &units, self.depth.waves, &metadata[0], pool,
                     self.draft.as_deref()).map(|output| vec![output])
             } else {
-                let capacity = if self.execution.pmul1x
-                    && self.execution.usage_phase.get() == cuteafd_ffi::expert_usage::UsagePhase::Decode {
-                    geometry.decode_rows
-                } else { self.prefill.unit_rows };
+                let capacity = self.prefill.unit_rows;
                 ensure!(rows <= capacity, "Kimi {rows}-row step exceeds the admitted {capacity}-row owner");
                 self.execution.run(scope, self.peer.as_deref(), self.hops.as_ref(),
                     &mut local[..1], &mut routed[..1], &mut experts[..1], &[rows], speculative,

@@ -32,10 +32,8 @@ NON_NATIVE_LIB_IGNORES = (
 BUILD_SCRIPTS = (
     'scripts/build/build-wip-artifacts.sh',
     'scripts/build/host-isa.sh',
-    'scripts/build/import-pmul-aot.py',
     'scripts/build/mxfp4-layouts.json',
     'scripts/build/package-ling3-spark.py',
-    'scripts/build/package-pmul-programs.py',
     'scripts/build/package-qwen4moe-program-kit.py',
     'scripts/build/prepare-xgrammar-unicode.py',
     'scripts/build/spark-package-ranges.json',

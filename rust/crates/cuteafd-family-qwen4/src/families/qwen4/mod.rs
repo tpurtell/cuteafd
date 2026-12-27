@@ -3958,7 +3958,6 @@ impl Opened {
                         decode_rows,
                         self.spark_bf16(),
                     )?,
-                    None,
                 )?;
                 for (leftover, used) in leftovers.iter_mut().zip(admission.planned_rank_bytes()) {
                     *leftover = leftover.saturating_sub(used);

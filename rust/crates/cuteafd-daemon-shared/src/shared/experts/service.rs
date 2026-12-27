@@ -6,18 +6,13 @@ mod ergo_mxfp4;
 mod census;
 mod modules;
 pub(super) mod routes;
-mod exlr8;
-mod pmul1x;
 pub mod push;
 mod push_fitq2;
 pub use push_fitq2::Fitq2SparkGroup;
 mod push_fp8;
 mod push_native;
-mod push_exlr8;
-mod push_pmul1x;
 mod qwen4_moe;
 
-use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use crate::shared::experts::execution::HostExpertExchange;
 use crate::shared::experts::layer::{ExpertLayer, ExpertWeights};
 use anyhow::{ensure, Context, Result};
@@ -254,9 +249,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                     .snapshot
                     .as_ref()
                     .context("--snapshot required when co-hosting vision/audio encoders on --sidecar-only")?;
-                let view = args
-                    .attention
-                    .select_with_manifest(snap, args.exlr8_manifest.as_deref())?;
+                let view = args.attention.select(snap)?;
                 args.attention.validate_view(&view)?;
                 let (v, a, media_reserved) = crate::shared::vision::worker::start_encoders(
                     encoder.as_ref(),
@@ -381,9 +374,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
             .snapshot
             .context("--snapshot is required with --encoder-only / --audio-encoder-only")?;
         return tokio::task::spawn_blocking(move || -> Result<()> {
-            let view = args
-                .attention
-                .select_with_manifest(&snapshot, args.exlr8_manifest.as_deref())?;
+            let view = args.attention.select(&snapshot)?;
             args.attention.validate_view(&view)?;
             let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(
                 encoder.as_ref(),
@@ -402,12 +393,6 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
     let snapshot = args
         .snapshot
         .context("--snapshot is required for expert worker mode")?;
-    if args.exlr8_manifest.is_none() {
-        ensure!(
-            args.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
-            "EXLR8 options require --exlr8-manifest"
-        );
-    }
     let config = NativeExpertServiceConfig {
         attention: args.attention,
         library: args.native_lib,
@@ -416,8 +401,6 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         fitq_programs: None,
         fp8_package: args.fp8_package,
         snapshot,
-        exlr8_manifest: args.exlr8_manifest,
-        exlr8_prefill_activations: args.exlr8_prefill_activations,
         rank: args.rank as usize,
         world: args.world as usize,
         model_admission: None,
@@ -456,8 +439,6 @@ pub struct NativeExpertServiceConfig {
     /// FP8 package layout directory (default `<libdir>/fp8/fp8-<family>/tp<world>`).
     pub fp8_package: Option<PathBuf>,
     pub snapshot: PathBuf,
-    pub exlr8_manifest: Option<String>,
-    pub exlr8_prefill_activations: crate::shared::experts::exlr8::Exlr8PrefillActivations,
     pub rank: usize,
     pub world: usize,
     model_admission: Option<cuteafd_transport::worker_selection::ModelAdmission>,
@@ -483,7 +464,7 @@ pub struct NativeExpertServiceConfig {
 /// The native Spark TP role family a checkpoint's experts select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NativeSparkRoles {
-    /// EXL3, FP8 and EXLR8 load through their own workers.
+    /// EXL3 and FP8 load through their own workers.
     None,
     /// Native MXFP4 W4A8 TP slices at every packaged width.
     Mxfp4,
@@ -493,8 +474,7 @@ pub(super) enum NativeSparkRoles {
 
 impl NativeSparkRoles {
     pub(super) fn of(catalog: &OfficialV41Catalog) -> Self {
-        if catalog.exl3().is_some() || catalog.fp8().is_some()
-            || catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) { Self::None }
+        if catalog.exl3().is_some() || catalog.fp8().is_some() { Self::None }
         else if catalog.nvfp4().is_some() { Self::Nvfp4 } else { Self::Mxfp4 }
     }
 }
@@ -1251,7 +1231,7 @@ impl Fitq2SparkSource {
 
 /// Where a Spark worker reads its routed experts from.
 pub(super) enum Experts {
-    /// Every catalog-backed format: EXL3, FP8, EXLR8 and native MXFP4/NVFP4.
+    /// Every catalog-backed format: EXL3, FP8 and native MXFP4/NVFP4.
     Catalog(OfficialV41Catalog),
     /// Qwen4 MoE's own unit-major FP8 inventory. It has no expert catalog.
     Qwen4Moe(cuteafd_loader_qwen4::placement::families::qwen4::moe_experts::mount::ExpertSources),
@@ -1345,8 +1325,6 @@ impl Experts {
                 self.require_wire(world)?;
                 ensure!(config.world == world.topology().world_size() && config.rank < config.world,
                     "Spark worker rank/world differs from its declared topology");
-                ensure!(config.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
-                    "EXLR8 prefill activations require an EXLR8 checkpoint");
                 Ok(())
             }
             Self::Fitq2(source) => {
@@ -1390,12 +1368,6 @@ impl Experts {
                     "Spark worker rank/world differs from its declared topology"
                 );
                 source.admit_slot_class(config, selection.fitq_slot_class())?;
-                ensure!(
-                    config.exlr8_manifest.is_none()
-                        && config.exlr8_prefill_activations
-                            == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
-                    "FITQ 2.0 Spark worker forbids EXLR8 options"
-                );
                 Ok(())
             }
         }
@@ -1437,47 +1409,6 @@ fn check_worker_peaks(rank: usize, path: LoadPath, load_peak: usize, serve_peak:
     Ok(())
 }
 
-fn load_pmul1x<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig,
-    layers: &[usize], programs: &cuteafd_ffi::pmul1x::RolePrograms, push: Option<&mut std::net::TcpStream>)
-    -> Result<(backend::Weights<'a>, usize)> {
-    use super::pmul1x::weights::PmulWeights;
-    let source = catalog.pmul1x().context("expected selected Kimi PMUL1x source catalog")?;
-    use cuteafd_loader_kimi_k3::families::kimi_k3::pmul;
-    let required = pmul::uses_push(catalog.snapshot())?;
-    ensure!(!required || push.is_some(), "PMUL SparkNest weights require a coordinated push transaction");
-    let rank = pmul::spark_rank_source(source, programs, layers, config.world, config.rank, required)?;
-    let resident = rank.images.iter().try_fold(0usize, |sum, &bytes| sum.checked_add(usize::try_from(bytes)?)
-        .context("PMUL Spark weights overflow"))?;
-    let source_owners = rank.suffixes.first().context("missing PMUL source census")?;
-    let resident = resident.checked_add(usize::try_from(source_owners.arena_padding)?)
-        .context("PMUL physical backing overflow")?;
-    let unit_limit = rank.unit_limit;
-    ensure!(unit_limit > 0, "PMUL Spark rank has no selected layers");
-    let model = config.model_admission.as_ref().context("PMUL Spark worker requires coordinator admission")?;
-    model.validate_pmul1x()?;
-    let owners = model.executions.workspace_bytes(|extent|
-        cuteafd_loader_kimi_k3::families::kimi_k3::spark::pmul_owner_bytes(extent, unit_limit))?
-        .context("PMUL Spark execution workspace overflow")?;
-    let workspace = usize::try_from(owners.total().context("PMUL Spark workspace sum overflow")?)?;
-    let remaining = config.device_budget.checked_sub(resident).context("PMUL Spark arena exceeds budget")?;
-    let ready = workspace.checked_add(usize::try_from(source_owners.metadata)?)
-        .context("PMUL Spark ready metadata overflow")?;
-    let peak = spark_admission_budget(config, resident, 0, 0, usize::try_from(source_owners.load_peak)?, ready)?;
-    ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
-        "PMUL needs {} load and {} serve bytes, available {}", peak.load_peak, peak.serve_peak, config.device_budget);
-    let load_path = if required { LoadPath::Push } else { LoadPath::Mount };
-    admit_worker_peak(library, config.rank, load_path, peak.load_peak, peak.serve_peak)?;
-    if let Some(stream) = push {
-        if let Some(weights) = push_pmul1x::load(library, config, source, programs, layers, resident, &peak, stream)? {
-            ensure!(required, "PMUL worker namespace changed after source admission");
-            return Ok((backend::Weights::Pmul1x(weights), remaining));
-        }
-        ensure!(!required, "PMUL SparkNest transaction did not deliver weights");
-    }
-    let weights = PmulWeights::mount(library, library.cuda_get_device()?, source, layers, config.world, config.rank, programs)?;
-    Ok((backend::Weights::Pmul1x(weights), remaining))
-}
-
 fn load_weights<'a>(
     library: &'a NativeLibrary,
     catalog: &OfficialV41Catalog,
@@ -1492,12 +1423,6 @@ fn load_weights<'a>(
     validate_topology(config, catalog)?;
     // Release metadata temporaries after the final topology recheck, before admission.
     cuteafd_ffi::trim_startup_metadata();
-    match catalog.exlr8_codec() {
-        Some(Exlr8Codec::E4m3V2) => return exlr8::load(library, catalog, config, modules.exlr8()?, push),
-        Some(Exlr8Codec::Pmul1xF16K1p5) => return load_pmul1x(library, catalog, config, &layers,
-            modules.pmul1x()?.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)?, push),
-        None => (),
-    }
     if catalog.exl3().is_some() { return backend::load_exl3(library, catalog, config, modules, push); }
     if ergo_mxfp4::is_checkpoint(catalog)? { return ergo_mxfp4::load(library, catalog, config, push); }
     if catalog.fp8().is_some() { return backend::load_fp8(library, catalog, config, modules.take_fp8()?, push); }
@@ -2070,8 +1995,6 @@ mod tests {
             fitq_programs: Default::default(),
             fp8_package: None,
             snapshot: PathBuf::from("/model"),
-            exlr8_manifest: None,
-            exlr8_prefill_activations: Default::default(),
             rank,
             world,
             model_admission: Some(cuteafd_transport::worker_selection::ModelAdmission {
@@ -2227,41 +2150,6 @@ mod tests {
         let error = admit(5).unwrap_err();
         assert!(error.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>().is_some(),
             "{error:#}");
-        Ok(())
-    }
-
-    #[test]
-    fn exlr8_worker_admits_only_selected_routed_layers_when_supplied() -> Result<()> {
-        use cuteafd_transport::worker_selection::{WorkerIdentity, WorkerSelection};
-        let Some(snapshot) = std::env::var_os("CUTEAFD_EXLR8_TEST_SNAPSHOT") else { return Ok(()); };
-        let snapshot = PathBuf::from(snapshot);
-        let mut catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
-        cuteafd_loader::expert_catalog_dispatch::select_catalog_draft(&mut catalog, cuteafd_loader_plan::plan::spec::DraftOwnership::None)?;
-        let shape = catalog.routed_experts();
-        let mut worker = config(4, 0);
-        worker.snapshot = snapshot.clone();
-        worker.exlr8_manifest = Some("up1".into());
-        for endpoint in &mut worker.model_admission.as_mut().unwrap().endpoints {
-            endpoint.ingress = cuteafd_core::SparkIngress::Fp8K32;
-        }
-        let identity = WorkerIdentity::from_snapshot_manifest(&snapshot, shape.geometry()?,
-            worker.spark_world()?, Some("up1"))?;
-        let selection = |layers: &[usize]| -> Result<WorkerSelection> {
-            Ok(WorkerSelection::new(identity.clone(), layers)?
-                .with_model(worker.model_admission.clone().unwrap())?)
-        };
-        let valid = selection(&[shape.first_layer, shape.first_layer + 2])?;
-        let idle = selection(&[])?;
-        let dense = selection(&[0])?;
-        assert!(selection(&[shape.layers]).is_err());
-        local::admit_worker_selection(&mut worker, &valid, &catalog)?;
-        assert_eq!(worker.resident_layers(shape.layers)?, valid.layers());
-        assert!(local::admit_worker_selection(&mut worker, &dense, &catalog).is_err());
-        let mut other_world = config(6, 0);
-        assert!(local::admit_worker_selection(&mut other_world, &valid, &catalog).is_err());
-        // Idle identity acknowledgement intentionally needs no storage recipe.
-        local::admit_worker_selection(&mut worker, &idle, &catalog)?;
-        assert!(worker.resident_layers(shape.layers)?.is_empty());
         Ok(())
     }
 
@@ -2715,31 +2603,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn exlr8_push_group_declines_before_allocation_when_one_serve_peak_exceeds_live_memory() -> Result<()> {
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        let root = tempfile::tempdir_in(fixture.directory())?;
-        cuteafd_loader_placement::plan::testing::exlr8::fixture(root.path(), false);
-        sparknest_namespace(root.path())?;
-        let plan = |config: &NativeExpertServiceConfig| {
-            crate::shared::memory::push_exlr8::RankPlan::new(root.path(), "mixed", &[3], config.world, config.rank,
-                usize::MAX)
-        };
-        assert_serve_peak_declines_push_group_before_allocation(&fixture, &library, root.path(), |config| {
-            let plan = plan(config)?;
-            let headroom = spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
-            Ok((plan.layout.bytes(), push::load_peak(plan.layout.bytes(), 0, 0, headroom)?))
-        }, |config, admitted, stream| {
-            let plan = plan(config)?;
-            let budgets = plan.residencies.iter().map(crate::shared::experts::exlr8::Exlr8Weights::plan).collect::<Result<Vec<_>>>()?;
-            Ok(push_exlr8::load(&library, config, &plan.residencies, &budgets, usize::MAX, 0, 0, 0, admitted,
-                stream)?.is_some())
-        })
-    }
-
     /// Native planes and Qwen4 MoE have no CPU push fixture; the protocol tests
-    /// above cover the FP8, EXL3 and EXLR8 push loaders.
+    /// above cover the FP8 and EXL3 push loaders.
     #[test]
     fn native_planes_and_qwen4_push_admit_the_serve_peak_before_their_offer() {
         for (name, source) in [("push_native.rs", include_str!("service/push_native.rs")),
@@ -3329,12 +3194,6 @@ fn validate_topology(config: &NativeExpertServiceConfig, catalog: &OfficialV41Ca
     }
     ensure!(config.world == world.topology().world_size() && config.rank < config.world,
         "Spark worker rank/world differs from its declared topology");
-    if catalog.exlr8_codec() != Some(Exlr8Codec::E4m3V2) {
-        ensure!(
-            config.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
-            "EXLR8 prefill activations require an EXLR8 checkpoint"
-        );
-    }
     Ok(())
 }
 
@@ -3475,8 +3334,6 @@ mod fitq2_service_tests {
             fitq_programs: None,
             fp8_package: None,
             snapshot,
-            exlr8_manifest: None,
-            exlr8_prefill_activations: crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
             rank,
             world,
             model_admission: None,
@@ -3753,7 +3610,7 @@ mod fitq2_service_tests {
             let endpoint = SparkEndpoint { ring_depth: None, capacity: executions.capacity(), ingress: SparkIngress::Bf16,
                 partial_reply_bytes: None };
             let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings_for_ranks(world)?, 1, executions)?;
-            let identity = WorkerIdentity::from_view_programs(&view, geometry, topology, None, None)?;
+            let identity = WorkerIdentity::from_view(&view, geometry, topology)?;
             let selection = WorkerSelection::new(identity, &layers)?.with_model(model.clone())?.with_fitq_prefill(prefill);
             let mut config = test_service_config(snapshot.clone().into(), native.clone().into(), None, world, rank)?;
             config.device_budget = library.cuda_allocatable_memory_info()?.0;
@@ -3812,7 +3669,7 @@ mod fitq2_service_tests {
             let mut cfg = test_service_config(dir.path().to_owned(), dir.path().join("libcuteafd_native.so"), None, 2, 0)?;
             let experts = Experts::open(&cfg, &view, "nemochonk")?;
             let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected native FITQ") };
-            let id = WorkerIdentity::from_view_programs(&view, geometry, cfg.spark_world()?, None, None)?;
+            let id = WorkerIdentity::from_view(&view, geometry, cfg.spark_world()?)?;
             let selection = WorkerSelection::new(id, &[1])?.with_model(model.clone())?.with_fitq_programs(programs)?;
             let admission = experts.admit_selection(&mut cfg, &selection);
             if block == Some(128) {
@@ -3857,7 +3714,7 @@ mod fitq2_service_tests {
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected native FITQ") };
                 assert_eq!(source.tiers, SlotClass::H.menu());
                 assert!(!source.tiers.contains(&FITQ_Q3K5));
-                let id = WorkerIdentity::from_view_programs(&view, geometry, cfg.spark_world()?, None, None)?;
+                let id = WorkerIdentity::from_view(&view, geometry, cfg.spark_world()?)?;
                 let selection = WorkerSelection::new(id, &[1])?;
                 let int8 = selection.clone().with_model(model.clone())?.with_fitq_programs(programs)?;
                 experts.admit_selection(&mut cfg, &int8)?;
@@ -3933,12 +3790,10 @@ mod fitq2_service_tests {
             rings,
             q_exec,
         )?;
-        let id2 = WorkerIdentity::from_view_programs(
+        let id2 = WorkerIdentity::from_view(
             &q_view,
             ExpertGeometry::QWEN4_MOE,
             crate::shared::spark_topology::world(2)?,
-            None,
-            None,
         )?;
         let sel2 = WorkerSelection::new(id2.clone(), &[0, 1])?
             .with_model(q_model.clone())?
@@ -3975,12 +3830,10 @@ mod fitq2_service_tests {
 
         // Validate SM121 tp8-rank5 (EP2 x TP4: ep_rank=1, tp_rank=1, experts=128, width=128).
         let mut q_cfg8 = test_service_config(q_dir.path().to_path_buf(), q_lib.clone(), None, 8, 5)?;
-        let id8 = WorkerIdentity::from_view_programs(
+        let id8 = WorkerIdentity::from_view(
             &q_view,
             ExpertGeometry::QWEN4_MOE,
             crate::shared::spark_topology::world(8)?,
-            None,
-            None,
         )?;
         let sel8 = WorkerSelection::new(id8, &[0, 1])?
             .with_model(q_model)?
@@ -4064,12 +3917,10 @@ mod fitq2_service_tests {
             rings,
             n_exec,
         )?;
-        let n_id = WorkerIdentity::from_view_programs(
+        let n_id = WorkerIdentity::from_view(
             &n_view,
             ExpertGeometry::NEMOCHONK_NANO,
             crate::shared::spark_topology::world(2)?,
-            None,
-            None,
         )?;
         let n_sel = WorkerSelection::new(n_id.clone(), &[1, 3])?
             .with_model(n_model.clone())?
@@ -4261,12 +4112,10 @@ mod fitq2_service_tests {
             for bad_w in [3usize, 5, 6, 7] {
                 assert!(experts.require_wire(crate::shared::spark_topology::world(bad_w)?).is_err());
             }
-            let id = WorkerIdentity::from_view_programs(
+            let id = WorkerIdentity::from_view(
                 &view,
                 ExpertGeometry::GLM5_FLASH,
                 crate::shared::spark_topology::world(2)?,
-                None,
-                None,
             )?;
             let sel = WorkerSelection::new(id, &[43, 44])?
                 .with_model(model.clone())?
@@ -4353,7 +4202,7 @@ mod fitq2_service_tests {
                 (cfg.capacity, cfg.bf16_ingress) = (256, false);
                 let experts = Experts::open(&cfg, &view, "glm5_flash")?;
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-                let identity = WorkerIdentity::from_view_programs(&view, geometry, crate::shared::spark_topology::world(world)?, None, None)?;
+                let identity = WorkerIdentity::from_view(&view, geometry, crate::shared::spark_topology::world(world)?)?;
                 experts.admit_selection(&mut cfg, &WorkerSelection::new(identity, &[43, 44])?.with_model(model.clone())?
                     .with_fitq_programs(programs)?)?;
                 let package = source.package_directory(&cfg)?;
@@ -4424,7 +4273,7 @@ mod fitq2_service_tests {
             config.bf16_ingress = false;
             let experts = Experts::open(&config, &view, "hy4_flash")?;
             let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-            let identity = WorkerIdentity::from_view_programs(&view, geometry, config.spark_world()?, None, None)?;
+            let identity = WorkerIdentity::from_view(&view, geometry, config.spark_world()?)?;
             let mut selection = WorkerSelection::new(identity, &[1, 13])?.with_model(model(programs)?)?.with_fitq_programs(programs)?;
             if let Some(class) = class { selection = selection.with_fitq_slot_class(class); }
             experts.admit_selection(&mut config, &selection)?;
@@ -4518,8 +4367,8 @@ mod fitq2_service_tests {
                     let experts = Experts::open(&config, &view, "hy4_flash")?;
                     let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
                     assert_eq!(experts.geometry()?, geometry);
-                    let identity = WorkerIdentity::from_view_programs(&view, geometry,
-                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    let identity = WorkerIdentity::from_view(&view, geometry,
+                        crate::shared::spark_topology::world(world)?)?;
                     let selection = WorkerSelection::new(identity, &[1, 13, 41])?.with_model(model.clone())?
                         .with_fitq_programs(programs)?;
                     experts.admit_selection(&mut config, &selection)?;
@@ -4544,8 +4393,8 @@ mod fitq2_service_tests {
                     }
 
                     // Layer 0 has no experts, and a package without a program does not load.
-                    let identity = WorkerIdentity::from_view_programs(&view, geometry,
-                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    let identity = WorkerIdentity::from_view(&view, geometry,
+                        crate::shared::spark_topology::world(world)?)?;
                     let dense = WorkerSelection::new(identity, &[0, 1])?.with_model(model.clone())?.with_fitq_programs(programs)?;
                     assert!(experts.admit_selection(&mut config, &dense).is_err());
                 }
@@ -4614,8 +4463,8 @@ mod fitq2_service_tests {
                     config.capacity = 2752;
                     let experts = Experts::open(&config, &view, "qwen4_moe")?;
                     let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-                    let identity = WorkerIdentity::from_view_programs(&view, geometry,
-                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    let identity = WorkerIdentity::from_view(&view, geometry,
+                        crate::shared::spark_topology::world(world)?)?;
                     let selection = WorkerSelection::new(identity, &[38, 39])?.with_model(model.clone())?
                         .with_fitq_programs(programs)?;
                     experts.admit_selection(&mut config, &selection)?;
@@ -4743,8 +4592,8 @@ mod fitq2_service_tests {
                 let experts = Experts::open(&config, &view, "glm54")?;
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
                 let select = |layers: &[usize]| -> Result<WorkerSelection> {
-                    let identity = WorkerIdentity::from_view_programs(&view, routed::GEOMETRY,
-                        crate::shared::spark_topology::world(world)?, None, None)?;
+                    let identity = WorkerIdentity::from_view(&view, routed::GEOMETRY,
+                        crate::shared::spark_topology::world(world)?)?;
                     WorkerSelection::new(identity, layers)?.with_model(model.clone())?.with_fitq_programs(routed::PROGRAMS)
                 };
                 experts.admit_selection(&mut config, &select(&layers)?)?;
@@ -4800,7 +4649,7 @@ mod fitq2_service_tests {
                     (cfg.capacity, cfg.bf16_ingress) = (4096, false);
                     let experts = Experts::open(&cfg, &view, "ling33")?;
                     let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-                    let identity = WorkerIdentity::from_view_programs(&view, geometry, crate::shared::spark_topology::world(world)?, None, None)?;
+                    let identity = WorkerIdentity::from_view(&view, geometry, crate::shared::spark_topology::world(world)?)?;
                     let own = source.packages(&cfg)?;
                     for (package, class) in own.iter().zip(decode) {
                         for &cap in &caps {
@@ -4898,12 +4747,10 @@ mod fitq2_service_tests {
                 write_pkg(&clamp10_dir, ExpertGeometry::LING33_CLAMP10, expected_tp, expected_ep)?;
 
                 let select = |layers: &[usize]| -> Result<WorkerSelection> {
-                    let identity = WorkerIdentity::from_view_programs(
+                    let identity = WorkerIdentity::from_view(
                         &view,
                         ExpertGeometry::LING33_UNCLAMPED,
                         crate::shared::spark_topology::world(world)?,
-                        None,
-                        None,
                     )?;
                     Ok(WorkerSelection::new(identity, layers)?
                         .with_model(model.clone())?
@@ -4983,12 +4830,10 @@ mod fitq2_service_tests {
                 cfg.bf16_ingress = false;
                 let experts = Experts::open(&cfg, &view, "ling33")?;
                 let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected FITQ 2.0 worker") };
-                let identity = WorkerIdentity::from_view_programs(
+                let identity = WorkerIdentity::from_view(
                     &view,
                     ExpertGeometry::LING33_UNCLAMPED,
                     crate::shared::spark_topology::world(world)?,
-                    None,
-                    None,
                 )?;
                 let sel = WorkerSelection::new(identity, &[4, 63, 64, 71])?
                     .with_model(model.clone())?
@@ -5199,8 +5044,8 @@ mod fitq2_service_tests {
             config.bf16_ingress = false;
             let experts = Experts::open(&config, &view, "glm54")?;
             let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-            let identity = WorkerIdentity::from_view_programs(&view, routed::GEOMETRY,
-                crate::shared::spark_topology::world(world)?, None, None)?;
+            let identity = WorkerIdentity::from_view(&view, routed::GEOMETRY,
+                crate::shared::spark_topology::world(world)?)?;
             experts.admit_selection(&mut config, &WorkerSelection::new(identity, layers)?.with_model(model.clone())?
                 .with_fitq_programs(routed::PROGRAMS)?)?;
             let mut modules = super::modules::WarmModules::load_fitq2(library, source, &config, None)?;

@@ -212,7 +212,7 @@ def test_parity_archive_audit_and_retirement(cache, monkeypatch, capsys, retain_
     assert not (store / sha(4)).exists()
 
 
-@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'schema', 'batch', 'digest', 'pmul', 'duplicate_all'])
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'schema', 'batch', 'digest', 'duplicate_all'])
 def test_invalid_parity_refuses_retirement(cache, monkeypatch, tmp_path, bad):
     spec = json.loads(prune.GC.parity_manifest_text())
     path = tmp_path / 'archives.json'
@@ -225,8 +225,6 @@ def test_invalid_parity_refuses_retirement(cache, monkeypatch, tmp_path, bad):
         spec['batches'][1]['all'] = spec['batches'][0]['all']
     if bad == 'digest':
         spec['batches'][1]['all'] = 'f' * 63
-    if bad == 'pmul':
-        del spec['pmul']['worker_union']
     if bad != 'missing':
         path.write_text(('{"schema":1,' if bad == 'duplicate' else '{') + json.dumps(spec)[1:])
     assert run(cache, monkeypatch, '--delete', heads={}, mounts=[]) == 2

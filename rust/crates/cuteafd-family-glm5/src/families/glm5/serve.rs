@@ -162,9 +162,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     args.engine.attention.validate_view(&view)?;
     let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&view.config()?)?;
     let record = super::check_records(&args.engine, &cfg)?;
-    if !cuteafd_loader_placement::plan::exlr8::recognizes(&args.engine.snapshot)? {
-        super::check_view_record_writer(&cfg.clone().with_kv_cache(record), &view)?;
-    }
+    super::check_view_record_writer(&cfg.clone().with_kv_cache(record), &view)?;
     super::validate_selected_attention(&view, &cfg)?;
     args.engine.attention.selected_view = Some(view);
     let max_sequences = crate::shared::memory::budget::serving_concurrency(
@@ -178,10 +176,6 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     ensure!(!record.is_bms() || verify_rows as usize <= DECODE_ROWS,
         "{}", cuteafd_core::BmsError::DecodeRows(verify_rows as usize));
     args.prefix.resolve_entries(max_sequences);
-    if cuteafd_loader_placement::plan::exlr8::recognizes(&args.engine.snapshot)? {
-        super::check_native_record(args.engine.mla_kv_cache, true)?;
-        super::native_activation(&args.engine, cfg.first_moe_layer, cfg.layers, true)?;
-    }
     let api = args.api.load()?;
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let mut profile = ModelProfile::new(

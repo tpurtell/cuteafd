@@ -17,7 +17,7 @@
                     else { SparkResidentLayout::Native { world: 4, rank: 3 } };
                 let assignment = SparkAssignment::from_catalog(&catalog, &working, 3,
                     layout, &endpoints, rings).unwrap();
-                assert_eq!((assignment.slices[0].legacy().unwrap().first, assignment.slices[0].legacy().unwrap().width, assignment.slices[0].legacy().unwrap().stored_width),
+                assert_eq!((assignment.slices[0].first, assignment.slices[0].width, assignment.slices[0].stored_width),
                     (1728, 576, stored_width as u32));
                 let expected = if nvfp4 {
                     cuteafd_loader_deepseek::placement::families::deepseek_v41::resident_bytes(
@@ -74,10 +74,10 @@
         let plan = catalog.exl3().unwrap().balanced_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 4, 3).unwrap();
         assert_eq!(assignment.resident_bytes, plan.device_arena_layout().unwrap().1 as u64);
         assert!(assignment.resident_bytes > plan.bytes() as u64);
-        assert_eq!(assignment.slices[0].legacy().unwrap().unit_map, plan.unit_map.as_ref().map(|map| map.fingerprint()));
-        assert_eq!(assignment.slices[0].legacy().unwrap().width, plan.intermediate as u32);
-        assert_eq!(assignment.slices[0].legacy().unwrap().tiers, plan.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
-        assert_eq!(assignment.slices[0].legacy().unwrap().projection_counts,
+        assert_eq!(assignment.slices[0].unit_map, plan.unit_map.as_ref().map(|map| map.fingerprint()));
+        assert_eq!(assignment.slices[0].width, plan.intermediate as u32);
+        assert_eq!(assignment.slices[0].tiers, plan.tiers.iter().map(|&tier| tier as u32).collect::<Vec<_>>());
+        assert_eq!(assignment.slices[0].projection_counts,
             plan.projection_counts.iter().map(|row| row.map(|count| count as u32)).collect::<Vec<_>>());
     }
 
@@ -108,8 +108,8 @@
                 SparkResidentLayout::Fp8 { world: 6, rank: 5, slicing: Slicing::Blocks(128) }, &endpoints, rings).unwrap();
             let padded = SparkAssignment::from_catalog(&catalog, &working, 5,
                 SparkResidentLayout::Fp8 { world: 6, rank: 5, slicing: Slicing::Padded }, &endpoints, rings).unwrap();
-            assert_eq!((exact.slices[0].legacy().unwrap().first, exact.slices[0].legacy().unwrap().width, exact.slices[0].legacy().unwrap().stored_width), (1536, 256, 256));
-            assert_eq!(padded.slices[0].legacy().unwrap().stored_width, 384);
+            assert_eq!((exact.slices[0].first, exact.slices[0].width, exact.slices[0].stored_width), (1536, 256, 256));
+            assert_eq!(padded.slices[0].stored_width, 384);
             assert!(exact.resident_bytes < padded.resident_bytes);
             assert_eq!(exact.io, padded.io);
             let empty = SparkAssignment::from_catalog(&catalog, &working, 6,
@@ -160,7 +160,7 @@
                         * original.shape().experts) as u64);
                 let bf16 = assign(vec![2]);
                 let mixed = assign(vec![1, 2]);
-                let slice = bf16.slices[0].legacy().unwrap();
+                let slice = &bf16.slices[0];
                 assert_eq!(bf16.resident_bytes, 3 * 4096 * u64::from(slice.stored_width) * 2 * 2);
                 assert_eq!(mixed.resident_bytes, fp8.resident_bytes + bf16.resident_bytes);
                 assert_eq!(mixed.slices, [fp8.slices[0].clone(), bf16.slices[0].clone()]);

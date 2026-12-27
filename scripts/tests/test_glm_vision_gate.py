@@ -247,12 +247,12 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
     fitq = (glmf / "fitq2/runtime.rs").read_text().split("fn blas_head(", 1)[1].split("}", 1)[0]
     assert "fitq2::bf16_head(view)" in fitq
     assert "args.resolved_target_head().blas_head(bf16)" in fitq
-    assert ('args.resolved_target_head().blas_head(!self.native && core.get_weight("lm_head").is_none() '
+    assert ('args.resolved_target_head().blas_head(core.get_weight("lm_head").is_none() '
             '&& !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)') in " ".join(runtime.split())
     layout = (ROOT / "rust/crates/cuteafd-loader-glm5-flash/src/plan/layout/glm5_flash.rs").read_text()
     assert layout.index("representation.head.resolve(") < layout.index("blas_head:")
     selection = layout.split("blas_head:", 1)[1].split("resident, workspace", 1)[0]
-    assert 'exlr8.is_some() || core.get_weight("lm_head").is_some()' in selection
+    assert 'core.get_weight("lm_head").is_some()' in selection
     assert "representation.head != resident::GlmfHeadFormat::Bf16" in selection
     engine = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text()
     assert "native_head: head.bf16().is_none()" in engine

@@ -259,7 +259,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let model = ModelAdmission::for_clients(ExpertGeometry::MINIMAX_M3, endpoint, rings, 1, executions)?;
     let admission = SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
         &SparkWorkingSet { rtx_layers: vec![], spark_layers: (3..cfg.layers).collect(),
-            spark_ranks: args.peers.len(), prefill_lanes: 1 }, args.peers.len(), model, None)?;
+            spark_ranks: args.peers.len(), prefill_lanes: 1 }, args.peers.len(), model)?;
     let weight_load = crate::shared::memory::load_timing::Split::start();
     let target_load = crate::shared::memory::load_timing::Split::start();
     tracing::info!("MiniMax weight transaction start");
@@ -469,7 +469,7 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     let model = ModelAdmission::for_clients(ExpertGeometry::MINIMAX_M3, endpoint, rings, 1, executions)?;
     let spark_admission = SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3, Some(&catalog),
         &SparkWorkingSet { rtx_layers: vec![], spark_layers: inputs.routed.clone(), spark_ranks: args.peers.len(),
-            prefill_lanes: 1 }, args.peers.len(), model, None)?;
+            prefill_lanes: 1 }, args.peers.len(), model)?;
     let native_devices = devices.map(|id| Device { library: &library, id });
     let (pending, membership) = super::weights::push::prepare_serving(&view, &catalog, &checkpoint,
         &native_devices, &inputs, &admitted)?;

@@ -1687,7 +1687,7 @@ fn exl3_starts_name_their_engram_source() -> Result<()> {
 
     // A worker identifies the checkpoint it opens itself, so the view its admission names must be that one.
     let worker = |view: &CheckpointView| cuteafd_transport::worker_selection::WorkerIdentity::from_view(view,
-        first.routed_experts().geometry()?, crate::shared::spark_topology::world(2)?, None);
+        first.routed_experts().geometry()?, crate::shared::spark_topology::world(2)?);
     let opened = worker(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
     for (args, catalog) in [(&pinned, &first), (&named, &second)] {
         assert_eq!(worker(&admission::worker_view(args)?)?, opened);

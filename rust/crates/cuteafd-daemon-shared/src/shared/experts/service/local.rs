@@ -1,5 +1,4 @@
 //! The GPU owner polls admitted QPs and sends results without work queues.
-use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use super::*;
 use cuteafd_transport::{LocalVerbsExpertConnection, ProtocolV2ExecutorResponseRef};
 use super::backend::{Execution, Weights};
@@ -39,17 +38,6 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
 
 pub(super) fn admit_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection, catalog: &OfficialV41Catalog) -> Result<()> {
-    if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        if catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8V4 {
-            ensure!(config.exlr8_manifest.is_some(),
-                "native EXLR8 v4 Kimi PMUL1x-F16 worker requires --exlr8-manifest");
-        } else {
-            ensure!(config.exlr8_manifest.is_none(), "Kimi PMUL1x-F16 has no v2 worker manifest");
-        }
-        crate::shared::spark_topology::require_pmul1x_admission(
-            selection.model().context("Kimi PMUL1x-F16 worker requires typed model admission")?,
-            cuteafd_core::spark_reply::requested())?;
-    }
     apply_worker_selection(config, selection, catalog.routed_experts().first_layer,
         catalog.routed_experts().layers)?;
     if !selection.ranges().is_empty() { validate_topology(config, catalog)?; }
@@ -147,7 +135,7 @@ mod selection_tests {
         // Every backend consumes the same exact selected IDs within checkpoint bounds.
         let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None, sidecars: None,
             library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_programs: Default::default(), fp8_package: None,
-            snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
+            snapshot: dir.path().into(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None, fitq_slot_class: None };
         let model = cuteafd_transport::worker_selection::ModelAdmission {
             executions: cuteafd_core::SparkExecutions::admit(&[80], 80, 80, 1, &[80]).unwrap(),
@@ -265,7 +253,6 @@ mod selection_tests {
             attention: Default::default(), encoder: None, audio_encoder: None, sidecars: None,
             library: fixture.module_path().to_path_buf(), exl3_aot_dir: None,
             exl3_schedule: Default::default(), fitq_programs: Default::default(), fp8_package: None, snapshot: "/tmp".into(),
-            exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
             rank: 0, world: 4, model_admission: None, selected_layers: None,
             capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 1, declared_world: cuteafd_transport::expert::SparkWorld::canonical(4)?,
@@ -304,14 +291,14 @@ mod selection_tests {
         drop(_ws_dev);
         drop(arena);
 
-        // Case B: Pre-rounded 2 MiB-aligned arena (PMUL #386): pad is 0, no double charge.
-        let pmul = 3 * slice;
+        // Case B: Pre-rounded 2 MiB-aligned arena: pad is 0, no double charge.
+        let aligned = 3 * slice;
         let baseline = memory_ledger::snapshot();
         attic::install(make_lease(slice as u64)?);
         let arena = {
             let _guard = super::PendingCarveoutGuard;
-            let layout = WeightArenaLayout::new("experts/spark-pmul-test", [("layer.0".into(), pmul)])?;
-            DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-pmul1x"))?
+            let layout = WeightArenaLayout::new("experts/spark-aligned-test", [("layer.0".into(), aligned)])?;
+            DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-aligned"))?
         };
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
@@ -871,7 +858,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     );
     // The checkpoint fixes the process expert geometry before the native
     // library loads, so its helpers and every wire size agree with it.
-    let view = config.attention.select_with_manifest(&config.snapshot, config.exlr8_manifest.as_deref())?;
+    let view = config.attention.select(&config.snapshot)?;
     let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory_view(&view)?;
     let family = cuteafd_loader::plan::family_registry::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
@@ -879,9 +866,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     experts.require_wire(config.spark_world()?)?;
     let geometry = experts.geometry()?;
     let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
-    ensure!(!skip_compute || !experts.catalog().is_some_and(|catalog|
-        catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5)),
-        "Kimi PMUL1x-F16 Spark requires native expert computation");
     ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
     config.native_spark_roles = experts.native_spark_roles();
     // Ergo resolves its reply wires once, from the coordinator's forwarded keys and this
@@ -903,12 +887,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     census.sample("before_native_library", None)?;
     // SAFETY: this owner outlives media, weights, retained modules, RemoteArena hosts and executions.
     let library = Arc::new(unsafe { NativeLibrary::load(&config.library) }?);
-    let pmul_programs = if view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        let path = config.library.parent().context("native library directory")?.join("../share/PROGRAMS.json");
-        let programs = library.programs()?.with_manifest(&path)?;
-        programs.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)?;
-        Some(programs)
-    } else { None };
     census.identify_device(&library)?;
     census.sample("before_context", None)?;
     // cudaGetDevice can report the default ordinal with no context current.
@@ -1118,9 +1096,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             }
         };
         let selected = (|| -> Result<_> {
-            let role = pmul_programs.as_ref().map(|p| p.pmul1x_role(cuteafd_ffi::pmul1x::Role::Spark)).transpose()?;
-            let identity = cuteafd_transport::worker_selection::WorkerIdentity::from_view_programs(
-                &view, geometry, config.spark_world()?, config.exlr8_manifest.as_deref(), role)?;
+            let identity = cuteafd_transport::worker_selection::WorkerIdentity::from_view(
+                &view, geometry, config.spark_world()?)?;
             selection.validate_for(&identity)?;
             experts.admit_selection(&mut config, &selection)?;
             Ok(selection)
@@ -1263,7 +1240,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let epilogue = experts.epilogue();
     let partial_replies = epilogue == Exl3Epilogue::PartialReplies;
     let programs = (|| -> Result<_> {
-        if pmul_programs.is_some() { return Ok(pmul_programs); }
         // Qwen4 MoE ranks bind their programs from the linked role table.
         let required = match &experts {
             super::Experts::Catalog(catalog) => super::modules::requires_programs(catalog)?,
@@ -1694,7 +1670,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let role = match &experts {
         super::Experts::Fitq2(_) => Some(config.exl3_selection(resident[0])?.role()),
         super::Experts::Qwen4Moe(_) => None,
-        super::Experts::Catalog(catalog) if catalog.exlr8_codec().is_some() => None,
         super::Experts::Catalog(catalog) if catalog.exl3().is_some() => Some(config.exl3_selection(resident[0])?.role()),
         super::Experts::Catalog(_) => Some(config.selection(resident[0])?.role()),
     };

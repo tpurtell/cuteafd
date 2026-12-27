@@ -937,29 +937,24 @@ mod tests {
     }
 
     #[test]
-    fn pmul_carveout_admits_physical_tail_without_expanding_transfer_or_mount_views() -> Result<()> {
-        use cuteafd_loader_placement::{plan::exlr8::residency::pmul1x::PmulRankData, serving_capacity::WeightArenaLayout};
-        use crate::shared::experts::pmul1x::weights::arena_tag;
-        use cuteafd_ffi::pmul1x::Role;
-        assert_eq!(arena_tag(Role::Spark).tag().owner, "experts/spark-pmul1x");
-        assert_eq!(arena_tag(Role::Rtx).tag().owner, "experts/pmul1x");
-        let sizes = (7..93).map(|layer| Ok(PmulRankData::layout(layer, 6, 0)?.resident_bytes()))
-            .collect::<Result<Vec<_>>>()?;
-        let logical = sizes.iter().sum();
-        let physical = 79_974_891_520;
-        assert_eq!(logical, 79_973_956_608);
+    fn spark_carveout_admits_physical_tail_without_expanding_transfer_or_mount_views() -> Result<()> {
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        let sizes = vec![929_929_728usize; 86];
+        let logical: usize = sizes.iter().sum();
+        let physical = usize::try_from(WeightArenaLayout::spark_backing_bytes(logical as u64)?)?;
+        assert!(physical > logical);
         let original = ArenaLayout::new(sizes.iter().copied(), logical)?;
         assert!(original.clone().with_spark_carveout(physical - 1).is_err());
         let push = original.clone().with_spark_carveout(physical)?;
         assert_eq!((push.logical_bytes(), push.bytes(), push.backing_bytes()), (logical, logical, physical));
         assert_eq!(original.regions, push.regions);
-        let mount = WeightArenaLayout::new("experts/pmul1x",
-            sizes.into_iter().enumerate().map(|(index, bytes)| (format!("layer.{}", index + 7), bytes)))?;
+        let mount = WeightArenaLayout::new("experts/spark-test",
+            sizes.into_iter().enumerate().map(|(index, bytes)| (format!("layer.{index}"), bytes)))?;
         let rounded = mount.clone().with_spark_carveout()?;
         assert_eq!(rounded.views(), mount.views());
         assert_eq!(rounded.payload_bytes(), mount.payload_bytes());
         assert_eq!(rounded.bytes(), push.backing_bytes());
-        assert_eq!(rounded.padding_bytes() - mount.padding_bytes(), 934_912);
+        assert_eq!(rounded.padding_bytes() - mount.padding_bytes(), physical - logical);
         Ok(())
     }
 

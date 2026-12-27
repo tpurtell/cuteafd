@@ -256,7 +256,7 @@ pub fn manifest_from_files_view(snapshot: &Path, role: String, mut files: BTreeS
         if active && snapshot.join(name).is_file() { files.insert(name.into()); }
     }
     // Every metadata file opened by `CheckpointView::select*` (including selected MC views,
-    // `cuteafd-mc.json`, `fitq_manifest.json`, `cuteafd.json`, and native EXLR8 v4 manifests).
+    // `cuteafd-mc.json`, `fitq_manifest.json`, and `cuteafd.json`).
     if let Some(view) = view {
         files.extend(view.metadata_files().iter().cloned());
         files.insert(view.config_name().into());

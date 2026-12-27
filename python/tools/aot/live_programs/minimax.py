@@ -1,7 +1,7 @@
 """Zero-waste ``*_live`` decode programs for MiniMax M3 (#321).
 
 The twins of the MiniMax MXFP8 dense programs already in the worklist
-(``export_b12x_exlr8_dense_aot.minimax_programs``): every ``dense_mxfp8``
+(``export_b12x_dsv4_aot.minimax_programs``): every ``dense_mxfp8``
 GEMM and ``dense_mxfp8_quant`` quantizer, installed as
 ``exlr8_dense_{suffix}_live``. A twin keeps the exact program's operands plus a
 trailing ``live_rows_ptr``, its scalars and its geometry plus ``live_rows: true``

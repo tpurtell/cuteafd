@@ -3600,10 +3600,10 @@ def query_open_pr_commits(repository: str = REPOSITORY) -> dict[str, int] | None
         after = page['pageInfo']['endCursor']
 
 
-def _collect_coordinator_placement_metadata(cache_root: Path) -> tuple[set[str], dict[str, str]]:
-    """Propagate frozen sets and legacy current revisions and PMUL evidence to each host."""
+def _collect_coordinator_placement_metadata(cache_root: Path) -> set[str]:
+    """Propagate frozen sets and legacy current SparkInfer revisions to each host."""
     builds_dir = cache_root / 'builds'
-    revs, shas = host_agent._sealed_set_references(builds_dir)
+    revs = host_agent._sealed_set_references(builds_dir)
     for store_name in host_agent.PLACEMENT_STORES:
         store_dir = builds_dir / store_name
         if not store_dir.exists() and not store_dir.is_symlink():
@@ -3614,13 +3614,10 @@ def _collect_coordinator_placement_metadata(cache_root: Path) -> tuple[set[str],
             real_store = Path(os.path.realpath(store_dir))
             if resolved.parent != real_store or not resolved.is_dir():
                 raise LivenessError(f'invalid coordinator {store_name}/current symlink -> {resolved}')
-            s_revs, s_shas = host_agent._read_current_inputs_metadata(real_store, resolved)
-            revs.update(s_revs)
-            for k, v in s_shas.items():
-                shas.setdefault(k, v)
+            revs.update(host_agent._read_current_inputs_metadata(real_store, resolved))
         elif cur.exists():
             raise LivenessError(f'coordinator {store_name}/current is not a symlink: {cur}')
-    return revs, shas
+    return revs
 
 
 # ------------------------- Reviewed Plan (--plan-in) Validation (I8) -------------------------
@@ -4703,7 +4700,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         r.removeprefix('rechecked:').startswith((
                             'evidence_pin', 'current_symlink_target', 'active_container_processes',
                             'active_gpu_process', 'referenced_by_', 'active_sparkinfer_revision',
-                            'referenced_by_current_placement_pmul', 'locked_', 'locked by active cpu-gate',
+                            'locked_', 'locked by active cpu-gate',
                             'locked by active wip build', 'cargo_package_cache_locked',
                             'in_use_by_process', 'live_driver_process', 'hard_protected',
                             'invalid_current_symlink', 'crosses_filesystem_mount', 'unreadable_user_procs',
@@ -5161,7 +5158,7 @@ def run_multihost_gc(
         )
     ]
 
-    active_sparkinfer_revs, current_pmul_shas = _collect_coordinator_placement_metadata(cache_root)
+    active_sparkinfer_revs = _collect_coordinator_placement_metadata(cache_root)
     repo_si_rev = _read_repo_sparkinfer_revision(inventory.repo_root)
     if repo_si_rev:
         active_sparkinfer_revs.add(repo_si_rev)
@@ -5384,7 +5381,6 @@ def run_multihost_gc(
             'remote_script_jobs': list(cur_liveness.remote_script_jobs_by_host.get(spec.name, ())),
             'remote_script_allowed_roots': remote_script_allowed_roots,
             'active_sparkinfer_revs': sorted(active_sparkinfer_revs),
-            'current_pmul_shas': current_pmul_shas,
             'current_dev_toolchain': current_dev_toolchain,
             'current_base_digests': current_base_digests,
             'current_release_tag': current_release_tag,

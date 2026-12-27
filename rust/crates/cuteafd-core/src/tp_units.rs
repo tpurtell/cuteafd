@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_prototype_vectors_and_exlr8_reference() {
+    fn fixed_prototype_vectors_and_rotated_reference() {
         for (e, u, layer, world) in [
             (0, 0, 3, 6),
             (7, 15, 40, 6),

@@ -6,15 +6,9 @@
 # (CUTEAFD_ENABLE_MIMO_AOT, geometries CUTEAFD_MIMO_GEOMETRIES: "mimo", V2.6 Pro "mimop") and GLM 5.3 Flash
 # (CUTEAFD_ENABLE_GLMF_AOT, geometry "glmf") and Qwen 3.8 Flash Next
 # (CUTEAFD_ENABLE_QWEN4_AOT, geometry "qwen4") share one table and manifest.
-# EXLR8 (CUTEAFD_ENABLE_EXLR8_AOT, geometry "exlr8") joins the same table last:
-# on SM120 the fork's coordinator programs beside the family programs, on SM121
-# (the Spark expert build) its routed serving programs.
 # SM121 builds the Spark programs only: the union of what the enabled expert
-# families need (EXLR8's routed serving programs, and the partial-reply
-# epilogue `expert_partial` for families listed in CUTEAFD_PARTIAL_REPLY_FAMILIES).
-if(CUTEAFD_PMUL_AOT_DIR AND CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
-  set(CUTEAFD_ENABLE_KIMIK3_AOT ON)
-endif()
+# families need (the partial-reply epilogue `expert_partial` for families listed
+# in CUTEAFD_PARTIAL_REPLY_FAMILIES, plus enabled Spark expert programs).
 set(CUTEAFD_FAMILY_PROGRAMS OFF)
 if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
    CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
@@ -23,11 +17,11 @@ if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT
   set(CUTEAFD_FAMILY_PROGRAMS ON)
 endif()
 if(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
-  set(CUTEAFD_EXLR8_ROLE coordinator)
+  set(CUTEAFD_PROGRAM_ROLE coordinator)
   set(CUTEAFD_DSV4_CAPABILITY 120)
-elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_EXLR8_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
+elseif(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^121" AND (CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
        AND NOT CUTEAFD_FAMILY_PROGRAMS)
-  set(CUTEAFD_EXLR8_ROLE spark)
+  set(CUTEAFD_PROGRAM_ROLE spark)
   set(CUTEAFD_DSV4_CAPABILITY 121)
 else()
   message(FATAL_ERROR "coordinator programs require the SM120 build (SM121 builds only the Spark programs)")
@@ -173,23 +167,9 @@ if(CUTEAFD_ENABLE_ML4_AOT)
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
   endif()
 endif()
-if(CUTEAFD_EXLR8_ROLE STREQUAL "spark" AND CUTEAFD_PARTIAL_REPLY_PROGRAMS)
-  # The Spark partial-reply epilogue (before EXLR8, which stays last).
+if(CUTEAFD_PROGRAM_ROLE STREQUAL "spark" AND CUTEAFD_PARTIAL_REPLY_PROGRAMS)
+  # The Spark partial-reply epilogue.
   set(CUTEAFD_PROGRAM_GEOMETRY "expert_partial")
-endif()
-if(CUTEAFD_ENABLE_EXLR8_AOT)
-  # Last: every family program keeps its object and table index.
-  if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
-    set(CUTEAFD_PROGRAM_GEOMETRY "exlr8")
-  else()
-    set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},exlr8")
-  endif()
-  if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator")
-    set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},exlr8_dense")
-    if(NOT CUTEAFD_ENABLE_GLM_AOT)
-      set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},glm_stage,glm2_stage")
-    endif()
-  endif()
 endif()
 if(CUTEAFD_ENABLE_GLMF_AOT)
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES glmf)
@@ -283,7 +263,7 @@ if(CUTEAFD_ENABLE_V41_EXPERT_AOT)
   set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},native_experts")
 endif()
 if(CUTEAFD_ENABLE_ERGO_AOT)
-  if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator")
+  if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator")
     set(ergo_geometries "ergo_attention,ergo_mxfp4,ergo_exl3,ergo_tp")
     list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES ergo)
     if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
@@ -300,7 +280,7 @@ if(CUTEAFD_ENABLE_ERGO_AOT)
   endif()
 endif()
 if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
-  if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator")
+  if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator")
     # SM120 coordinator: 46 BF16 core templates + 32 widened coordinator routed W8A8 programs,
     # plus the MC compact views' K6/K8 dense trellis core shapes (#610).
     set(qwen4_moe_geometries "qwen4moe,qwen4moe_fp8")
@@ -318,7 +298,7 @@ if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
     set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},${qwen4_moe_geometries}")
   endif()
 endif()
-if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-k")
+if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-k")
   # DeepSeek V4.1 EXL3 (Mia, #887) runs its K6/K5 backbone and K4/K3 MTP dense
   # MUL1 projections through the shared dense_trellis_k6 program table; official
   # non-EXL3 V4.1 builds omit v41:exl3-k* and keep their PROGRAMS.json unchanged.
@@ -369,9 +349,6 @@ if(NOT context_split_aot MATCHES "^(off|on|only)$")
   message(FATAL_ERROR "CUTEAFD_CONTEXT_SPLIT_AOT must be OFF, ON or ONLY")
 endif()
 if(context_split_aot STREQUAL "only")
-  if(CUTEAFD_PMUL_AOT_DIR)
-    message(FATAL_ERROR "PMUL requires the shared program inventory; context-split ONLY cannot supply it")
-  endif()
   if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT)
     message(FATAL_ERROR "LFM3 and ERNIE target programs cannot be exported with context-split ONLY")
   endif()
@@ -403,7 +380,7 @@ if(context_split_aot STREQUAL "only")
 endif()
 if(NOT context_split_aot STREQUAL "only")
   if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
-    if(CUTEAFD_PMUL_AOT_DIR OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR
+    if(CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR
        CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
       set(CUTEAFD_PROGRAM_GEOMETRY "expert_reply")
     else()
@@ -540,42 +517,12 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
     list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --fitq-dense-codes "${_fitq_dense_codes}")
   endif()
 endif()
-if(CUTEAFD_ENABLE_EXLR8_AOT)
-  # Without EXLR8 the export arguments (and the stamp) are unchanged.
-  if(NOT CUTEAFD_EXLR8_FAMILIES)
-    message(FATAL_ERROR "EXLR8 enabled without explicit family scope")
-  endif()
-  foreach(family IN LISTS CUTEAFD_EXLR8_FAMILIES)
-    if(NOT family MATCHES "^(glm|glmf)$")
-      message(FATAL_ERROR "unsupported EXLR8 family scope: ${family}")
-    endif()
-  endforeach()
-  string(REPLACE ";" "," exlr8_families "${CUTEAFD_EXLR8_FAMILIES}")
-  list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --exlr8-role "${CUTEAFD_EXLR8_ROLE}"
-    --exlr8-family "${exlr8_families}")
-endif()
-set(pmul_import_command)
-set(pmul_import_inputs)
-set(pmul_stamp "")
-if(CUTEAFD_PMUL_AOT_DIR)
-  set(pmul_tool "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/import-pmul-aot.py")
-  file(SHA256 "${CUTEAFD_PMUL_AOT_DIR}/manifest.json" pmul_digest)
-  set(pmul_stamp "|pmul=${pmul_digest}")
-  set(pmul_import_command COMMAND "${Python3_EXECUTABLE}" "${pmul_tool}"
-    --export-dir "${CUTEAFD_PMUL_AOT_DIR}" --sm "${CUTEAFD_DSV4_CAPABILITY}" --host "${CMAKE_SYSTEM_PROCESSOR}"
-    --source "${CUTEAFD_SPARKINFER_SOURCE_DIR}" --lock "${CUTEAFD_SPARKINFER_LOCK_FILE}" --union "${CUTEAFD_DSV4_DIR}")
-  file(GLOB pmul_import_inputs CONFIGURE_DEPENDS "${CUTEAFD_PMUL_AOT_DIR}/*.o" "${CUTEAFD_PMUL_AOT_DIR}/*.h")
-  list(APPEND pmul_import_inputs "${CUTEAFD_PMUL_AOT_DIR}/manifest.json" "${pmul_tool}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/package-pmul-programs.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/kernel-records.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/qualify/deepseek_v41/inspect-cute-object.py")
-endif()
 set(glm54_module)
 if(CUTEAFD_ENABLE_GLM54_AOT)
   set(glm54_module "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/glm54_programs.py")
 endif()
 set(stamp "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.stamp")
-file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}${pmul_stamp}\n")
+file(GENERATE OUTPUT "${stamp}" CONTENT "${CUTEAFD_BUILD_KIND}|${CUTEAFD_DSV4_EXPORT_ARGS}\n")
 # The program list lives in the exporter; objects are collected into one
 # archive so CMake need not know each stem.
 set(CUTEAFD_DSV4_ARCHIVE "${CUTEAFD_DSV4_DIR}/libcuteafd_dsv4_programs.a")
@@ -587,9 +534,8 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
     ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py"
     --output-dir "${CUTEAFD_DSV4_DIR}" ${CUTEAFD_DSV4_EXPORT_ARGS}
-  ${pmul_import_command}
   COMMAND sh -c "${CMAKE_AR} qcs '${CUTEAFD_DSV4_ARCHIVE}' '${CUTEAFD_DSV4_DIR}'/*.o"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}" ${pmul_import_inputs}
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_nemochonk_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_hy4_aot.py"
@@ -599,8 +545,6 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ling3_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_ergo_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_muse_glimmer_aot.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_aot.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_exlr8_dense_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/_sparkinfer_capabilities.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_kimi_split_aot.py"

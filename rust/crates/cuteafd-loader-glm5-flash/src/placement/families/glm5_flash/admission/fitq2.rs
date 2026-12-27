@@ -537,10 +537,7 @@ fn admit_target<'a>(
         process.target_arenas.is_empty()
             && process.alternate_target_arenas.is_empty()
             && process.alternate_resident.is_none()
-            && process.shared_arenas.is_empty()
-            && process.native_load.is_none()
             && process.mount_load.is_none()
-            && process.retained_expert_metadata.is_empty()
             && process.push_required == push.is_some(),
         "conflicting GLM Flash target owners"
     );
@@ -589,7 +586,7 @@ fn admit_target<'a>(
     };
     // Preserve typed geometry errors before checking the worker inventory.
     ensure!(
-        (spark.is_empty() == (input.spark_ranks == 0)) && process.spark_candidates.is_empty(),
+        spark.is_empty() == (input.spark_ranks == 0),
         "conflicting Spark inventory"
     );
     let mut routed = Routed::new(view, &mut input, rtx, push)?;

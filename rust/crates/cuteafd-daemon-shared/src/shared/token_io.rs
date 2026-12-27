@@ -34,9 +34,6 @@ pub fn draft_mask_row(embedding: &TokenEmbedding<'_>, token: u32) -> Result<Vec<
     }
 }
 
-#[path = "token_io/native.rs"]
-#[allow(dead_code)] // Dormant until native dense switch-on; never selected by the official path.
-pub mod native;
 #[path = "token_io/scores.rs"]
 pub mod scores;
 pub use scores::ScoreRows;
@@ -114,12 +111,6 @@ impl EmbedSource {
         Self::request(id, home, bytes)
     }
 
-    pub fn placeholder_request(id: &str, rank: u8)
-        -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
-        Self::request(id, cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(rank),
-            cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes(0))
-    }
-
     fn request(id: &str, home: cuteafd_loader_placement::placement::planner::EmbeddingHome, bytes: usize)
         -> Result<cuteafd_loader_placement::placement::planner::Allocation> {
         use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::EmbeddingHome, placement::planner::Lifetime, placement::planner::Location};
@@ -161,10 +152,6 @@ pub struct TokenEmbedding<'a> {
     hidden: usize,
     rows: TableRows,
     table: ResidentWeight<'a>,
-    /// An EXLR8 checkpoint's row-FP8 table (the rank-0 vocabulary owner, shared
-    /// with its head): gathers decode `bf16(e4m3 * scale)` per row and
-    /// `table` is an unused 256-byte placeholder.
-    row_fp8: Option<std::rc::Rc<native::NativeVocabulary<'a>>>,
     host_landing: Option<crate::shared::memory::HostLanding>,
 }
 
@@ -187,9 +174,6 @@ impl<'a> TokenEmbedding<'a> {
         match &self.table {
             ResidentWeight::Device(owner) => owner.inventory(inventory, &field("table"))?,
             ResidentWeight::Host { storage, .. } => inventory.pinned(&field("table"), storage.buffer)?,
-        }
-        if let Some(vocabulary) = &self.row_fp8 {
-            vocabulary.embedding.inventory(inventory, &field("native"))?;
         }
         Ok(())
     }
@@ -216,10 +200,6 @@ impl<'a> TokenEmbedding<'a> {
             census.mapped(format!("{prefix}.table.mapped"), format!("{prefix}.table"), *alias, devices)?;
         }
         Ok(())
-    }
-
-    pub fn shares_vocabulary(&self, vocabulary: &std::rc::Rc<native::NativeVocabulary<'_>>) -> bool {
-        self.row_fp8.as_ref().is_some_and(|owner| std::rc::Rc::ptr_eq(owner, vocabulary))
     }
 
     /// Opens the table. With [`EmbedPlacement::Gpu`] the table is allocated
@@ -307,7 +287,7 @@ impl<'a> TokenEmbedding<'a> {
             ?placement, device_bytes = table.device_bytes(), pinned_bytes = if table.is_host() { source.bytes() } else { 0 },
             elapsed_ms = started.elapsed().as_millis() as u64, "token embedding placement (single residency)");
         Ok((Self { library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file }, table,
-            row_fp8: None, host_landing }, result))
+            host_landing }, result))
     }
 
     /// Bind a committed BF16 device table. Keep the shard handle for explicit
@@ -326,7 +306,7 @@ impl<'a> TokenEmbedding<'a> {
         ensure!(bytes > 0 && owner.buffer.bytes == bytes && !owner.buffer.ptr.is_null()
             && owner.buffer.device_id == owner.device.id, "invalid committed embedding");
         Ok(Self { library: owner.device.library, vocab, hidden, rows: TableRows::DeviceOnly,
-            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), host_landing: None })
     }
 
     /// Bind an embedding already staged into a target arena. Keep checkpoint
@@ -356,7 +336,7 @@ impl<'a> TokenEmbedding<'a> {
             _ => anyhow::bail!("{name}: unsupported FITQ embedding storage"),
         };
         Ok(Self { library: owner.device.library, vocab, hidden, rows,
-            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), host_landing: None })
     }
 
     /// Decode a FITQ 2.0 `int8row` table to BF16 into `owner`, on the owner's device.
@@ -373,7 +353,7 @@ impl<'a> TokenEmbedding<'a> {
         ensure!(rows.row_step() == 1, "an embedding is read row by row");
         ensure!(owner.buffer.bytes == vocab * hidden * 2, "a decoded embedding of {} bytes for [{vocab}, {hidden}]", owner.buffer.bytes);
         Ok(Self { library: device.library, vocab, hidden, rows: TableRows::Decoded(rows),
-            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), host_landing: None })
     }
 
     /// The BF16 table `source` names, which `owner` already holds.
@@ -381,40 +361,7 @@ impl<'a> TokenEmbedding<'a> {
         ensure!(owner.buffer.bytes == source.bytes(), "an embedding of {} bytes for [{}, {}]", owner.buffer.bytes, source.vocab, source.hidden);
         let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
         Ok(Self { library: owner.device.library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file },
-            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
-    }
-
-    /// The row-FP8 table of an EXLR8 checkpoint's vocabulary owner (`source`
-    /// names the payload `embed_tokens.fp8`; its scales follow the owner).
-    pub fn row_fp8(library: &'a NativeLibrary, source: EmbedSource,
-        owner: std::rc::Rc<native::NativeVocabulary<'a>>) -> Result<Self> {
-        Self::row_fp8_with(library, source, owner, |_, bytes| {
-            crate::shared::memory::device::Allocation::new(crate::shared::memory::device::Device {
-                library, id: library.cuda_get_device()?,
-            }, bytes, Tag::embedding("shared/embedding"))
-        })
-    }
-
-    /// Vocabulary planes are loaded through `NativeVocabulary::load_prepared_with`;
-    /// this owner injects only its distinct embedding placeholder.
-    pub fn row_fp8_with(library: &'a NativeLibrary, source: EmbedSource,
-        owner: std::rc::Rc<native::NativeVocabulary<'a>>,
-        mut allocate: impl FnMut(&str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>) -> Result<Self> {
-        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
-        ensure!(owner.embedding.payload().bytes == source.vocab * source.hidden
-            && owner.embedding.scales().bytes == source.vocab * 4
-            && owner.embedding.payload().device_id == owner.embedding.scales().device_id,
-            "row-FP8 embedding payload/scales differ from [{}, {}] on one device", source.vocab, source.hidden);
-        let request = EmbedSource::placeholder_request("embedding.table", 0)?;
-        let allocation = allocate("embedding.table", usize::try_from(request.bytes)?)?;
-        ensure!(std::ptr::eq(allocation.device.library, library), "embedding allocation library mismatch");
-        let table = ResidentWeight::Device(DeviceAllocation::from_allocation(allocation));
-        ensure!(table.buffer().bytes as u64 == request.bytes
-            && table.buffer().device_id == library.cuda_get_device()? && !table.buffer().ptr.is_null(),
-            "native embedding placeholder differs from request");
-        tracing::info!(vocab = source.vocab, hidden = source.hidden, "token embedding: checkpoint row-FP8 (single residency)");
-        Ok(Self { library, vocab: source.vocab, hidden: source.hidden, rows: TableRows::Shard { source, file }, table,
-            row_fp8: Some(owner), host_landing: None })
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), host_landing: None })
     }
 
     pub fn placement(&self) -> EmbedPlacement {
@@ -423,22 +370,17 @@ impl<'a> TokenEmbedding<'a> {
 
     /// CUDA owner of the resident table or mapped alias.
     pub fn owner(&self) -> crate::shared::memory::device::Device<'a> {
-        let id = self.row_fp8.as_ref().map_or_else(|| self.table.buffer().device_id,
-            |owner| owner.embedding.residency().device);
-        crate::shared::memory::device::Device { library: self.library, id }
+        crate::shared::memory::device::Device { library: self.library, id: self.table.buffer().device_id }
     }
 
     /// Device bytes of this table only; the vocabulary head charges its own table.
     pub fn device_bytes(&self) -> usize {
-        self.row_fp8.as_ref().map_or_else(|| self.table.device_bytes(),
-            |owner| owner.embedding.residency().bytes)
+        self.table.device_bytes()
     }
 
-    /// All owned device allocations, including the native table placeholder.
+    /// All owned device allocations.
     pub fn device_owner_bytes(&self) -> usize {
-        self.row_fp8.as_ref().map_or_else(|| self.table.device_bytes(),
-            |owner| cuteafd_loader_io::shared::token_table::native_embedding_owner_bytes(
-                owner.embedding.residency().bytes))
+        self.table.device_bytes()
     }
 
     pub fn validate_residency(&self, device: i32, bytes: u64) -> Result<()> {
@@ -454,7 +396,7 @@ impl<'a> TokenEmbedding<'a> {
         let ResidentWeight::Host { storage, alias } = &self.table else {
             anyhow::bail!("admitted host token embedding has no pinned allocation");
         };
-        ensure!(self.row_fp8.is_none() && self.device_bytes() == 0
+        ensure!(self.device_bytes() == 0
             && self.host_landing.as_ref().is_some_and(|landing|
                 landing.bytes() as u64 == admitted_bytes
                     && landing.ready.load(std::sync::atomic::Ordering::Acquire)),
@@ -516,12 +458,6 @@ impl<'a> TokenEmbedding<'a> {
             "host embedding is recorded but not committed");
         let row = self.hidden * 2;
         let mut out = vec![0u8; tokens.len() * row];
-        if let Some(owner) = &self.row_fp8 {
-            for (slot, &token) in out.chunks_exact_mut(row).zip(tokens) {
-                owner.embedding.host_row(self.library, token as usize, self.hidden, slot)?;
-            }
-            return Ok(out);
-        }
         if matches!(self.rows, TableRows::DeviceOnly) {
             let table = self.table.buffer();
             let _device = crate::shared::memory::device::Device { library: self.library, id: table.device_id }.enter()?;
@@ -543,7 +479,6 @@ impl<'a> TokenEmbedding<'a> {
 
     /// Explicit bounded checkpoint reads for startup constants needed before push commit.
     pub fn checkpoint_rows(&self, tokens: &[u32]) -> Result<Vec<u8>> {
-        if self.row_fp8.is_some() { return self.host_rows(tokens); }
         self.check(tokens)?;
         let row = self.hidden * 2;
         let mut out = vec![0; tokens.len() * row];
@@ -610,23 +545,9 @@ impl<'a> TokenEmbedding<'a> {
     /// `[rows, hidden]` BF16 on this device, live until the same stream drains.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gather(&self, ids: *const c_void, index: *const c_void, rows: usize, copies: usize,
-        fallback: *const c_void, out: *mut c_void, scratch: Option<CuteafdDeviceBuffer>,
+        fallback: *const c_void, out: *mut c_void, _scratch: Option<CuteafdDeviceBuffer>,
         producer: RankDevice) -> Result<()> {
-        let RankDevice { device, stream } = producer;
-        if let Some(owner) = &self.row_fp8 {
-            ensure!(index.is_null() && fallback.is_null(),
-                "the row-FP8 embedding gathers plain ids (no index or fallback)");
-            return gather_row_fp8_copies(rows, self.hidden, copies, out, scratch, device, |op| {
-                match op {
-                    // SAFETY: the caller retains ids, output and optional scratch through this stream.
-                    EmbeddingOp::Gather(output) => unsafe { owner.embed(ids.cast_mut(), output, rows, stream) },
-                    // SAFETY: checked disjoint pitched views, ordered after the gather on this stream.
-                    EmbeddingOp::Copy { dst, src, width, dst_pitch } => unsafe {
-                        self.library.copy_device_rows_async(dst, src, width, rows, dst_pitch, width, stream)
-                    },
-                }
-            });
-        }
+        let RankDevice { stream, .. } = producer;
         let table = self.table.buffer();
         // SAFETY: the caller's contract; the table is a live [vocab, hidden] BF16 buffer.
         unsafe { self.library.cuda_embed_gather_bf16_async(table.ptr, self.vocab, self.hidden,
@@ -635,7 +556,7 @@ impl<'a> TokenEmbedding<'a> {
 
     /// Whether [`Self::gather_live`] can run directly inside a bucketed decode graph.
     pub fn supports_live_gather(&self) -> bool {
-        self.row_fp8.is_none()
+        true
     }
 
     /// Zero-waste `*live_rows_ptr` variant of [`Self::gather`] for BF16 tables.
@@ -646,7 +567,6 @@ impl<'a> TokenEmbedding<'a> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gather_live(&self, ids: *const c_void, index: *const c_void, rows: usize, copies: usize,
         fallback: *const c_void, out: *mut c_void, live_rows_ptr: *const u32, producer: RankDevice) -> Result<()> {
-        ensure!(self.row_fp8.is_none(), "live embedding gather requires BF16 table (run row-FP8 outside bucketed capture)");
         let table = self.table.buffer();
         if live_rows_ptr.is_null() {
             // SAFETY: forwarded from caller contract.
@@ -679,7 +599,6 @@ impl<'a> TokenEmbedding<'a> {
     /// embedding gate); returns the bytes compared.
     pub fn verify_resident(&self) -> Result<usize> {
         ensure!(!matches!(self.rows, TableRows::DeviceOnly), "pushed embedding has no shard for verification");
-        ensure!(self.row_fp8.is_none(), "the row-FP8 table is verified by its owner's checksummed load");
         let table = self.table.buffer();
         let row = self.hidden * 2;
         let chunk = (64usize << 20).div_ceil(row) * row;
@@ -699,56 +618,11 @@ impl<'a> TokenEmbedding<'a> {
     }
 }
 
-enum EmbeddingOp {
-    Gather(*mut c_void),
-    Copy { dst: CuteafdDeviceBuffer, src: CuteafdDeviceBuffer, width: usize, dst_pitch: usize },
-}
-
-fn gather_row_fp8_copies(rows: usize, hidden: usize, copies: usize, out: *mut c_void,
-    scratch: Option<CuteafdDeviceBuffer>, device: i32, mut launch: impl FnMut(EmbeddingOp) -> Result<()>) -> Result<()> {
-    ensure!(rows > 0 && hidden > 0 && copies > 0 && !out.is_null(), "empty row-FP8 embedding gather");
-    let width = hidden.checked_mul(2).context("embedding row overflow")?;
-    let bytes = rows.checked_mul(width).context("embedding scratch overflow")?;
-    let pitch = copies.checked_mul(width).context("embedding copies overflow")?;
-    let output_bytes = rows.checked_mul(pitch).context("embedding output overflow")?;
-    let output_end = (out as usize).checked_add(output_bytes).context("embedding output address overflow")?;
-    if copies == 1 { return launch(EmbeddingOp::Gather(out)); }
-    let src = scratch.context("row-FP8 embedding copies require caller scratch")?;
-    ensure!(!src.ptr.is_null() && src.bytes >= bytes && src.device_id == device && src.flags == 0,
-        "row-FP8 embedding scratch differs from required device/extent");
-    let scratch_end = (src.ptr as usize).checked_add(bytes).context("embedding scratch address overflow")?;
-    ensure!(output_end <= src.ptr as usize || scratch_end <= out as usize,
-        "row-FP8 embedding scratch overlaps output");
-    launch(EmbeddingOp::Gather(src.ptr))?;
-    for copy in 0..copies {
-        let offset = copy * width;
-        let dst = CuteafdDeviceBuffer { ptr: out.cast::<u8>().wrapping_add(offset).cast(),
-            bytes: output_bytes - offset, device_id: device, flags: 0 };
-        launch(EmbeddingOp::Copy { dst, src, width, dst_pitch: pitch })?;
-    }
-    Ok(())
-}
-
 pub(super) fn validate_embedding_residency(actual_device: i32, actual_bytes: usize,
     device: i32, bytes: u64) -> Result<()> {
     ensure!(actual_device == device && actual_bytes as u64 == bytes,
         "embedding differs from admitted owner/bytes: actual GPU {actual_device}, {actual_bytes} bytes; admitted GPU {device}, {bytes} bytes");
     Ok(())
-}
-
-/// E4M3 byte to F32 (finite codes; NaN for 0x7f/0xff).
-fn e4m3_to_f32(b: u8) -> f32 {
-    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
-    let (e, m) = ((b >> 3) & 0xf, b & 7);
-    if e == 15 && m == 7 { return f32::NAN; }
-    sign * if e == 0 { f32::from(m) / 8.0 * 2f32.powi(-6) } else { (1.0 + f32::from(m) / 8.0) * 2f32.powi(i32::from(e) - 7) }
-}
-
-/// F32 to BF16 bits, round to nearest even (NaN quieted).
-fn bf16_rne(value: f32) -> u16 {
-    let bits = value.to_bits();
-    if value.is_nan() { return ((bits >> 16) | 0x40) as u16; }
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 
 fn host_table(device: i32, source: &EmbedSource, storage: &mut HostAllocation<'_>)
@@ -1607,113 +1481,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn row_fp8_copies_gather_once_then_expand_on_device() -> Result<()> {
-        use std::cell::RefCell;
-        for rows in [1, 3, 64] {
-            for copies in [1, 4] {
-                let hidden = 7;
-                let width = hidden * 2;
-                let output = RefCell::new(vec![0u8; rows * copies * width]);
-                let scratch = RefCell::new(vec![0u8; rows * width]);
-                let out = output.borrow_mut().as_mut_ptr().cast();
-                let src = CuteafdDeviceBuffer { ptr: scratch.borrow_mut().as_mut_ptr().cast(),
-                    bytes: rows * width, device_id: 2, flags: 0 };
-                let mut events = Vec::new();
-                gather_row_fp8_copies(rows, hidden, copies, out, (copies > 1).then_some(src), 2, |op| {
-                    match op {
-                        EmbeddingOp::Gather(ptr) => {
-                            assert!(events.is_empty());
-                            events.push("gather");
-                            let mut table = if ptr == out { output.borrow_mut() } else {
-                                assert_eq!(ptr, src.ptr); scratch.borrow_mut()
-                            };
-                            for (row, bytes) in table.chunks_exact_mut(width).enumerate() {
-                                bytes.fill((row + 1) as u8);
-                            }
-                        }
-                        EmbeddingOp::Copy { dst, src: actual_src, width: actual_width, dst_pitch } => {
-                            assert_eq!(events.first(), Some(&"gather"));
-                            assert_eq!(actual_src.ptr, src.ptr);
-                            assert_eq!(actual_width, width);
-                            assert_eq!(dst_pitch, copies * width);
-                            let offset = dst.ptr as usize - out as usize;
-                            assert_eq!(dst.bytes, rows * dst_pitch - offset);
-                            for row in 0..rows {
-                                let at = offset + row * dst_pitch;
-                                output.borrow_mut()[at..at + width]
-                                    .copy_from_slice(&scratch.borrow()[row * width..(row + 1) * width]);
-                            }
-                            events.push("copy");
-                        }
-                    }
-                    Ok(())
-                })?;
-                assert_eq!(events.iter().filter(|&&event| event == "gather").count(), 1);
-                assert_eq!(events.len(), if copies == 1 { 1 } else { 1 + copies });
-                for (row, bytes) in output.borrow().chunks_exact(copies * width).enumerate() {
-                    assert!(bytes.iter().all(|&byte| byte == (row + 1) as u8));
-                }
-                if copies > 1 {
-                    for bad in [None, Some(CuteafdDeviceBuffer { bytes: src.bytes - 1, ..src }),
-                        Some(CuteafdDeviceBuffer { device_id: 0, ..src }),
-                        Some(CuteafdDeviceBuffer { ptr: out, ..src })] {
-                        let mut launched = false;
-                        assert!(gather_row_fp8_copies(rows, hidden, copies, out, bad, 2,
-                            |_| { launched = true; Ok(()) }).is_err());
-                        assert!(!launched);
-                    }
-                }
-            }
-        }
-        let mut launches = 0;
-        let mut output = [0u8; 32];
-        let mut scratch = [0u8; 8];
-        let src = CuteafdDeviceBuffer { ptr: scratch.as_mut_ptr().cast(), bytes: 8,
-            device_id: 0, flags: 0 };
-        assert!(gather_row_fp8_copies(1, 4, 4, output.as_mut_ptr().cast(), Some(src), 0, |_| {
-            launches += 1; anyhow::bail!("injected gather failure")
-        }).is_err());
-        assert_eq!(launches, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn row_fp8_peer_table_copies_use_the_producing_stream_device() -> Result<()> {
-        // Every family's row-FP8 gather goes through this shared entry point.
-        let source = include_str!("token_io.rs").split("#[cfg(test)]").next().unwrap();
-        let gather = source.split("pub unsafe fn gather(").nth(1).unwrap()
-            .split("let table = self.table.buffer();").next().unwrap();
-        assert!(gather.contains("let RankDevice { device, stream } = producer;"));
-        assert!(!gather.contains("cuda_stream_device"), "stream queries invalidate graph capture");
-        assert!(!gather.contains("cuda_get_device"));
-        assert!(!gather.contains("embedding.residency().device"));
-        for (table_device, stream_device) in [(0, 1), (1, 0)] {
-            let mut output = [0u8; 64];
-            let mut scratch = [0u8; 16];
-            let src = CuteafdDeviceBuffer { ptr: scratch.as_mut_ptr().cast(), bytes: scratch.len(),
-                device_id: stream_device, flags: 0 };
-            let mut copies = 0;
-            gather_row_fp8_copies(2, 4, 4, output.as_mut_ptr().cast(), Some(src), stream_device, |op| {
-                match op {
-                    EmbeddingOp::Gather(ptr) => assert_eq!(ptr, src.ptr),
-                    EmbeddingOp::Copy { dst, src, .. } => {
-                        assert_eq!(dst.device_id, stream_device);
-                        assert_eq!(src.device_id, stream_device);
-                        assert_ne!(dst.device_id, table_device);
-                        copies += 1;
-                    }
-                }
-                Ok(())
-            })?;
-            assert_eq!(copies, 4);
-            assert!(gather_row_fp8_copies(2, 4, 4, output.as_mut_ptr().cast(),
-                Some(CuteafdDeviceBuffer { device_id: table_device, ..src }), stream_device,
-                |_| panic!("peer-device scratch must fail before launch")).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn selection_and_download_follow_the_producing_stream_device() {
         let source = include_str!("token_io.rs").split("#[cfg(test)]").next().unwrap();
         let download = source.split("fn download(").nth(1).unwrap().split("/// One row to select").next().unwrap();
@@ -1872,7 +1639,7 @@ mod tests {
         assert_eq!(embedding.device_bytes(), 0);
         assert!(embedding.host_rows(&[4]).unwrap_err().to_string().contains("not committed"));
         std::fs::write(&path, [vec![0xcc; 7], payload.clone()].concat())?;
-        // Reproduce GLM5 non-EXLR8 + host embedding + DFlash2: the drafter
+        // Reproduce GLM5 + host embedding + DFlash2: the drafter
         // captures its mask row inside the target's dense recording closure.
         let ((draft_embedding, mask), draft_records) = dense::recording(|| {
             let (table, ()) = TokenEmbedding::load(&library, source.clone(), EmbedPlacement::Host, || Ok(()))?;
@@ -2195,21 +1962,5 @@ mod tests {
         let mut masked_first = SelectBatch::default();
         masked_first.push_next_with_stop(TargetSamplingParams::greedy(), None, 10, vocab, &stops, policy).unwrap();
         assert!(masked_first.rows[0].mask.is_some());
-    }
-}
-
-#[cfg(test)]
-mod row_fp8_rule_tests {
-    #[test]
-    fn e4m3_decode_and_bf16_rounding() {
-        assert_eq!(super::e4m3_to_f32(0x38), 1.0);
-        assert_eq!(super::e4m3_to_f32(0xb8), -1.0);
-        assert_eq!(super::e4m3_to_f32(0x7e), 448.0);
-        assert_eq!(super::e4m3_to_f32(0x01), 2f32.powi(-9));
-        assert!(super::e4m3_to_f32(0x7f).is_nan());
-        assert_eq!(super::bf16_rne(1.0), 0x3f80);
-        // Ties to even: 1 + 2^-8 sits halfway between 0x3f80 and 0x3f81.
-        assert_eq!(super::bf16_rne(1.0 + 2f32.powi(-8)), 0x3f80);
-        assert_eq!(super::bf16_rne(1.0 + 3.0 * 2f32.powi(-8)), 0x3f82);
     }
 }

@@ -64,7 +64,36 @@ finally:
     else:
         os.environ["CUTEAFD_SOURCE_ROOT"] = source_root
 kernel_records = load("placement_kernel_records", ROOT / "scripts/build/kernel-records.py")
-pmul_package = load("placement_pmul_package", ROOT / "scripts/build/package-pmul-programs.py")
+
+
+def _strict_loads(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key in placement input")
+        return obj
+
+    def invalid(number):
+        raise ValueError(f"invalid JSON number {number}")
+
+    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def _same_json(left, right):
+    """Preserve array order and numeric types (Python equality treats False as 0)."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _verify_generic_union(manifest, pin):
+    if (type(manifest.get("schema")) is not int or manifest["schema"] != 1
+            or manifest.get("sparkinfer_revision") != pin or manifest.get("role", "coordinator") != "coordinator"
+            or manifest.get("capability") != [12, 0]
+            or any(type(n) is not int for n in manifest["capability"])):
+        raise ValueError("coordinator program union has a different schema, fork pin or capability")
+    names = [entry["name"] for entry in manifest["programs"]]
+    if (not names or any(not isinstance(name, str) or not name or "\0" in name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("empty or duplicate name in coordinator program inventory")
 
 
 def fp8_capacities(root=ROOT):
@@ -191,7 +220,7 @@ def export_jobs(ernie55f_target=False):
     geometries = [*compare.GEOMETRIES, "kimik3", "kimik31", "muse", "muse2", "ml4", "hy4f", "hy4f2",
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
-                  "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
+                  "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage",
                   "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano",
                   "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2",
                   "ling33"]
@@ -205,8 +234,7 @@ def export_jobs(ernie55f_target=False):
         # one out gives it only a part of its programs.
         "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
         # The codes besides fq6 and plain8 that the core matrices of the FITQ 2.0 checkpoints are stored in.
-        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5",
-        "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
+        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
         if kind.startswith("exl3-k"):
@@ -640,7 +668,7 @@ def merge_program_shards(catalog, directories, output, expected_shards=None):
                                 if path.suffix in (".o", ".h")}
             if actual_artifacts != expected_artifacts:
                 raise ValueError("shard artifacts differ from requested labels")
-        part = pmul_package.loads((directory / "dsv4_programs.json").read_bytes())
+        part = _strict_loads((directory / "dsv4_programs.json").read_bytes())
         if {key: value for key, value in part.items() if key != "programs"} != {key: value for key, value in manifest.items() if key != "programs"}:
             raise ValueError("shard manifest differs from catalog")
         part_names = set()
@@ -655,7 +683,7 @@ def merge_program_shards(catalog, directories, output, expected_shards=None):
         if expected_groups is not None and part_names != expected_groups:
             raise ValueError("shard programs differ from requested labels")
         for name, target in (("program-records.json", records), ("comparison-plans.json", plans)):
-            data = pmul_package.loads((directory / name).read_bytes())
+            data = _strict_loads((directory / name).read_bytes())
             if expected_shards is not None:
                 expected = {label + ".o" if name == "program-records.json" else label for label in expected_shards[index]}
                 if set(data) != expected:
@@ -663,7 +691,7 @@ def merge_program_shards(catalog, directories, output, expected_shards=None):
             if target.keys() & data.keys():
                 raise ValueError(f"duplicate shard metadata: {name}")
             target.update(data)
-        contexts.append(pmul_package.loads((directory / "comparison-context.json").read_bytes()))
+        contexts.append(_strict_loads((directory / "comparison-context.json").read_bytes()))
         for path in directory.iterdir():
             if path.suffix in (".o", ".h") or path.name.endswith(".rank-receipt.json"):
                 if (output / path.name).exists():
@@ -721,7 +749,7 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
     started = time.monotonic()
     with (catalog_dir / "export.log").open("w") as log:
         run_worker({**payload, "output": str(catalog_dir), "catalog_only": True}, staging, timeout, env, log, runs)
-    catalog = pmul_package.loads((catalog_dir / "program-catalog.json").read_bytes())
+    catalog = _strict_loads((catalog_dir / "program-catalog.json").read_bytes())
     setup = time.monotonic() - started
     shards = program_shards(catalog)
 
@@ -792,7 +820,7 @@ class PreviousPublication:
 
     def __init__(self, root):
         self.root = root
-        self.metadata = pmul_package.loads((root / "INPUTS.json").read_bytes())
+        self.metadata = _strict_loads((root / "INPUTS.json").read_bytes())
 
 
 def previous_publication(previous):
@@ -817,7 +845,7 @@ def verified_job_files(previous, name):
     if name == "programs" and "generic_replay_sha256" in metadata:
         # Check the producer's pin before refresh_replay_provenance stamps the new one.
         for relative in ("comparison-context.json", "dsv4_programs.json"):
-            if (relative not in files or pmul_package.loads((directory / relative).read_bytes()).get(
+            if (relative not in files or _strict_loads((directory / relative).read_bytes()).get(
                     "sparkinfer_revision") != metadata["sparkinfer_revision"]):
                 raise ValueError(f"generic replay producer pin differs: {relative}")
     rebuilt = None
@@ -831,7 +859,7 @@ def refresh_replay_provenance(directory, lock):
     for path in directory.rglob("*.json"):
         if path == directory / WORKER_RECORDS:
             continue  # Per-object records have no top-level fork stamp.
-        data = pmul_package.loads(path.read_bytes())
+        data = _strict_loads(path.read_bytes())
         if isinstance(data, dict) and "sparkinfer_revision" in data:
             data["sparkinfer_revision"] = lock["revision"]
             if "source_tree_sha256" in data:
@@ -880,7 +908,7 @@ def verify_job_metadata(previous, current, lock, name, prior_records=None):
 
 
 def _extract_sm170_hashes(directory, expected_paths=None):
-    data = pmul_package.loads((directory / "program-records.json").read_bytes())
+    data = _strict_loads((directory / "program-records.json").read_bytes())
     if not isinstance(data, dict):
         raise ValueError("malformed SM170 program-records.json")
     if expected_paths is not None and set(data) != set(expected_paths):
@@ -920,7 +948,7 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs
     records_path = directory / "program-records.json"
     if not records_path.exists():
         return {"sm170_seconds": 0, "sm170_programs": 0, "sm170_batches": 0}
-    records = pmul_package.loads(records_path.read_bytes())
+    records = _strict_loads(records_path.read_bytes())
     current = publication_records(staging, [job])
     prior_records = previous_publication(previous).metadata["program_records"] if previous else {}
     old = {path: record for path, record in prior_records.items() if path.startswith(name + "/")}
@@ -1030,7 +1058,7 @@ def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verif
         prior_directory, prior_files, prior_records = prior
         if "comparison-context.json" not in prior_files:
             raise ValueError(f"missing replay context: {name}")
-        prior_context = pmul_package.loads((prior_directory / "comparison-context.json").read_bytes())
+        prior_context = _strict_loads((prior_directory / "comparison-context.json").read_bytes())
         current_inputs = kernel_records.stage0_inputs(ROOT, payload, (12, 0))
         triggers = kernel_records.job_candidates(ROOT, prior_context, current_inputs)
         print(f"Placement job {name}: candidate triggers={triggers}", flush=True)
@@ -1081,18 +1109,6 @@ def refuse_current(*paths):
                                  "target; publish into <store>/<sha> and promote with scripts/dev/land-pr")
 
 
-def pmul_inputs():
-    root = os.environ.get("CUTEAFD_PMUL_AOT_ROOT")
-    worker = os.environ.get("CUTEAFD_PMUL_SPARK_PROGRAMS")
-    if bool(root) != bool(worker):
-        raise ValueError("PMUL placement requires both CUTEAFD_PMUL_AOT_ROOT and CUTEAFD_PMUL_SPARK_PROGRAMS")
-    if not root:
-        return {}
-    return {"sm120": compare.sha((Path(root) / "sm120/manifest.json").read_bytes()),
-            "sm121": compare.sha((Path(root) / "sm121/manifest.json").read_bytes()),
-            "worker_union": compare.sha(Path(worker).read_bytes())}
-
-
 def verify_generic_plan(directory, program, label, plan, measured, record):
     inputs = record["compile_inputs"]
     abi = measured["abi"]
@@ -1101,10 +1117,10 @@ def verify_generic_plan(directory, program, label, plan, measured, record):
     if geometry.get("runtime_sm_count"):
         scalars.append(["device_sm_count", "int32"])
     pointers = [[p[k] for k in ("name", "dtype", "shape", "role")] for p in program["pointers"]]
-    if (not pmul_package.same_json(measured, record["plan"])
-            or not pmul_package.same_json(measured["geometry"], geometry)
-            or not pmul_package.same_json(abi["pointers"], pointers)
-            or not pmul_package.same_json(abi["scalars"], scalars)
+    if (not _same_json(measured, record["plan"])
+            or not _same_json(measured["geometry"], geometry)
+            or not _same_json(abi["pointers"], pointers)
+            or not _same_json(abi["scalars"], scalars)
             or not plan["entry"].startswith(f"_mlir_cuteafd_{label}_")
             or record["export_prefix"] != "cuteafd_" + label
             or record["object_sha256"] != plan["object_sha256"]
@@ -1119,15 +1135,13 @@ def verify_generic_plan(directory, program, label, plan, measured, record):
 
 
 def verified_generic(directory, job, summary, records, pin, previous):
-    """Bind the ordered catalog to measured records before appending PMUL."""
+    """Bind the ordered catalog to measured records."""
     _, exporter, args = job
     if (summary["exporter"], summary["args"], summary["capability"], summary["sms"]) != (exporter, args, [12, 0], 188):
         raise ValueError("generic placement worker job or target differs")
-    generic = pmul_package.loads((directory / "dsv4_programs.json").read_bytes())
-    pmul_package.verify_union(generic, "coordinator", pin)
-    if pmul_package.entries(generic) or (directory / "PROGRAMS.spark.json").exists():
-        raise ValueError("generic placement already contains reserved PMUL entries")
-    plans = pmul_package.loads((directory / "comparison-plans.json").read_bytes())
+    generic = _strict_loads((directory / "dsv4_programs.json").read_bytes())
+    _verify_generic_union(generic, pin)
+    plans = _strict_loads((directory / "comparison-plans.json").read_bytes())
     labels = [label for program in generic["programs"] for label in program_labels(program)]
     observed = {name for name in records if name.startswith("programs/")}
     if labels != list(plans) or observed != {f"programs/{label}.o" for label in labels}:
@@ -1143,7 +1157,7 @@ def verified_generic(directory, job, summary, records, pin, previous):
     stats = summary["execution_stats"]
     if stats["stage0_skipped"] and not stats["verified_skip"]:
         if (not previous or previous.get("generic_replay_sha256") != receipt
-                or any(not pmul_package.same_json(previous["program_records"].get(key), records[key])
+                or any(not _same_json(previous["program_records"].get(key), records[key])
                        for key in observed)):
             raise ValueError("generic replay differs from the sealed placement records")
         return generic, receipt
@@ -1160,24 +1174,9 @@ def verified_generic(directory, job, summary, records, pin, previous):
             verify_generic_plan(directory, program, label, plan, plans[label], record)
             for key, size in plan["scratch_bytes_at_capacity"].items():
                 scratch[key] = max(scratch.get(key, 0), size)
-        if not pmul_package.same_json(scratch, program["scratch_bytes_at_capacity"]):
+        if not _same_json(scratch, program["scratch_bytes_at_capacity"]):
             raise ValueError(f"{name}: generic scratch differs from card plans")
     return generic, receipt
-
-
-def verified_pmul(generic, expected):
-    importer = load("pmul_import", ROOT / "scripts/build/import-pmul-aot.py")
-    source, lock = ROOT / "third_party/sparkinfer", ROOT / "third_party/sparkinfer.lock.json"
-    root = Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"])
-    worker = Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"])
-    merged, companion, rtx = importer.placement_union(generic, root, worker, source, lock, expected)
-    records = {}
-    for entry in rtx:
-        records["pmul/" + entry["name"] + ".o"] = {
-            "group": "pmul", "object_sha256": entry["object_sha256"], "resources": entry["resources"],
-            "cubin_sha256": entry["cubin_sha256s"], "planner_metadata": entry,
-            "scratch_bytes_at_capacity": {str(entry["capacity_rows"]): entry["scratch_bytes_at_capacity"]}}
-    return merged, companion, records
 
 
 def publish(destination, staging, timeout, workers, previous=None, expect=None,
@@ -1199,7 +1198,6 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
     engine = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     require_job_specs()
     jobs = export_jobs()
-    pmul_key = pmul_inputs()
     if previous:
         previous = PreviousPublication(previous)
 
@@ -1234,11 +1232,11 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
                 pool.shutdown(wait=True, cancel_futures=True)
         runs.check()
         publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
-                         pmul_key, previous, expect, started, runs=runs)
+                         previous, expect, started, runs=runs)
 
 
 def publish_compiled(destination, staging, jobs, summaries, sources, lock, engine,
-                     pmul_key, report_previous, expect, started, runs=None):
+                     report_previous, expect, started, runs=None):
     """Seal completed export jobs after checking their pinned source and CUDA provenance."""
     refuse_current(destination, staging)
     if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()):
@@ -1284,21 +1282,12 @@ def publish_compiled(destination, staging, jobs, summaries, sources, lock, engin
     require_reads_hashed(summaries, records, sources["engine_sources_sha256"])
     previous = previous_publication(report_previous).metadata if report_previous else None
     generic, receipt = verified_generic(staging / "programs", jobs[0], summaries[0], records, lock["revision"], previous)
-    primary = generic
-    if pmul_key:
-        primary, companion, pmul_records = verified_pmul(generic, pmul_key)
-        records.update(pmul_records)
-        (share / "PROGRAMS.spark.json").write_bytes(companion)
-    (share / "PROGRAMS.json").write_text(json.dumps(primary, indent=2) + "\n")
-    if pmul_key != pmul_inputs():
-        raise ValueError("PMUL export selection changed during publication")
+    (share / "PROGRAMS.json").write_text(json.dumps(generic, indent=2) + "\n")
     files = {str(path.relative_to(destination)): compare.sha(path.read_bytes())
              for path in sorted(destination.rglob("*.json"))}
     provenance = dict(schema=1, engine_commit=engine, sparkinfer_revision=lock["revision"],
                       source_tree_sha256=lock["source_tree_sha256"], **sources,
                       exports=summaries, files=files, wall_seconds=round(time.monotonic() - started, 3))
-    if pmul_key:
-        provenance["pmul_aot_inputs"] = pmul_key
     provenance["generic_replay_sha256"] = receipt
     provenance["program_records"] = records
     sm_report = kernel_records.change_report({}, records)
@@ -1320,7 +1309,7 @@ def publish_compiled(destination, staging, jobs, summaries, sources, lock, engin
             raise ValueError(f"UNEXPECTED KERNEL CHANGES outside --expect: {report['leaks']}")
     # Publish the completion marker only after the SM170/expect checks and
     # final snapshot verification. Diagnostics may remain on failure.
-    if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()) or pmul_key != pmul_inputs():
+    if sources != source_hashes("all") or lock != json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text()):
         raise ValueError("placement export sources changed before publication")
     if any(compare.sha((destination / name).read_bytes()) != digest for name, digest in files.items()):
         raise ValueError("placement file changed before publication")
@@ -1455,12 +1444,9 @@ def reattest(destination, source, kind="all"):
     filesystem.check_path(str(destination))
     if destination.exists() and any(destination.iterdir()):
         raise ValueError(f"output is not empty: {destination}")
-    metadata = pmul_package.loads((source / "INPUTS.json").read_bytes())
+    metadata = _strict_loads((source / "INPUTS.json").read_bytes())
     lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
     sources = source_hashes(kind)
-    pmul_key = metadata.get("pmul_aot_inputs", {})
-    if kind == "all" and pmul_key != pmul_inputs():
-        raise ValueError("PMUL input selection differs from the source publication; publish a fresh candidate")
     if (metadata.get("sparkinfer_revision"), metadata.get("source_tree_sha256")) != (
             lock["revision"], lock["source_tree_sha256"]):
         raise ValueError(f"{source} was compiled at a different fork pin; publish with a compile instead")
@@ -1479,18 +1465,6 @@ def reattest(destination, source, kind="all"):
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["cp", "--reflink=auto", "--preserve=mode,timestamps", str(source / name), str(target)],
                        check=True)
-    if kind == "all":
-        primary = pmul_package.loads((destination / "share/PROGRAMS.json").read_bytes())
-        companion = destination / "share/PROGRAMS.spark.json"
-        recorded = {k: v for k, v in metadata["program_records"].items() if k.startswith("pmul/")}
-        if pmul_key:
-            generic = pmul_package.loads((destination / ".workers/programs/dsv4_programs.json").read_bytes())
-            merged, worker, records = verified_pmul(generic, pmul_key)
-            if (not pmul_package.same_json(merged, primary) or worker != companion.read_bytes()
-                    or not pmul_package.same_json(records, recorded)):
-                raise ValueError("PMUL reattestation differs from the verified packets or worker")
-        elif recorded or pmul_package.entries(primary) or companion.exists() or (source / "share/PROGRAMS.spark.json").exists():
-            raise ValueError("unexpected PMUL entries or worker without packet selection")
     for name in ("CHANGES.json", "CHANGES.md"):
         if (source / name).is_file():
             shutil.copy2(source / name, destination / name)
@@ -1523,9 +1497,9 @@ def publication_records(staging, jobs):
         path = directory / "program-records.json"
         if not path.exists():
             continue  # Test fixtures can represent metadata-only workers.
-        job_records = pmul_package.loads(path.read_bytes())
+        job_records = _strict_loads(path.read_bytes())
         if (directory / "dsv4_programs.json").exists():
-            manifest = pmul_package.loads((directory / "dsv4_programs.json").read_bytes())
+            manifest = _strict_loads((directory / "dsv4_programs.json").read_bytes())
             for program in manifest.get("programs", []):
                 for label, plan in zip(program_labels(program), program.get("card_plans", [program]), strict=True):
                     if label + ".o" not in job_records:

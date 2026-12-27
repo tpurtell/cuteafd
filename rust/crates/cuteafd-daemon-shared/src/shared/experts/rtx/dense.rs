@@ -137,9 +137,7 @@ pub struct RankLayout {
 }
 
 /// Promotes a pure-`Job::Upload` [`Step`] into direct class-2 [`Operand`]s
-/// landing straight in each job's `dst` buffer (zero host staging). Shared
-/// between [`RankLayout::new`] and [`verify_split_pushed_dense_blocks`] so
-/// split checksum verification tracks promoted steps identically.
+/// landing straight in each job's `dst` buffer (zero host staging).
 fn promoted_step_operands(step: &Step) -> Result<Option<Vec<Operand>>> {
     if step.jobs.is_empty() || !step.jobs.iter().all(|job| matches!(job, Job::Upload { .. })) {
         return Ok(None);
@@ -310,226 +308,6 @@ impl RankLayout {
     }
 }
 
-/// Thread-safe collector of staged split/sub-block step rectangles retained by
-/// `DenseArena` ranks until [`verify_split_pushed_dense_blocks`] verifies their
-/// complete enclosing 128-row blocks before publication.
-#[derive(Default)]
-pub struct SplitPushCollector {
-    steps: std::sync::Mutex<Vec<(Rect, Vec<u8>)>>,
-}
-
-impl SplitPushCollector {
-    pub fn record_step(&self, rect: Rect, bytes: Vec<u8>) -> Result<()> {
-        ensure!(
-            bytes.len() == rect.bytes(),
-            "split dense step {} staged {} B != rect {} B",
-            rect.name,
-            bytes.len(),
-            rect.bytes()
-        );
-        let mut guard = self
-            .steps
-            .lock()
-            .map_err(|_| anyhow::anyhow!("split push collector lock poisoned"))?;
-        guard.push((rect, bytes));
-        Ok(())
-    }
-
-    fn take_steps(&self) -> Result<Vec<(Rect, Vec<u8>)>> {
-        let mut guard = self
-            .steps
-            .lock()
-            .map_err(|_| anyhow::anyhow!("split push collector lock poisoned"))?;
-        Ok(std::mem::take(&mut *guard))
-    }
-}
-
-struct VerifiedPushBlock {
-    logical_start: u64,
-    logical_end: u64,
-    device_buffer: CuteafdDeviceBuffer,
-    device_offset: usize,
-    checksums: std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseBlockChecksums>,
-    block_index: usize,
-    state: PushBlockState,
-}
-
-enum PushBlockState {
-    Pending,
-    Streaming {
-        next_offset: u64,
-        hasher: cuteafd_loader_placement::plan::exlr8::v4::DenseBlockByteHasher,
-    },
-    DeferredD2h,
-    Verified,
-}
-
-/// Inline push-ring `xxh64` verifier for full-width block-aligned native EXLR8 v4
-/// `dense/` BF16 operands. Sequential ring fragments hash zero-copy in host RAM;
-/// out-of-order fragments fall back to bounded per-block D2H verification before `Done`.
-struct PushBlockVerifier {
-    blocks: Vec<VerifiedPushBlock>,
-}
-
-impl PushBlockVerifier {
-    fn new(
-        layout: &RankLayout,
-        index: &cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex,
-        allow_split_rects: bool,
-    ) -> Result<Self> {
-        use cuteafd_loader_placement::plan::exlr8::v4::DENSE_BLOCK_ROWS;
-        let mut blocks = Vec::new();
-        for (operand_start, operand) in &layout.operands {
-            for (rect, at) in &operand.lands {
-                let Some(cs) = index.lookup_required(&rect.path, rect.base)? else { continue; };
-                ensure!(
-                    rect.row_bytes == cs.row_bytes
-                        && !rect.rows.is_empty()
-                        && !rect.cols.is_empty()
-                        && rect.rows.end <= cs.total_rows
-                        && rect.cols.end <= rect.row_bytes,
-                    "{}: dense push rectangle outside matrix bounds",
-                    rect.name
-                );
-                if rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone()) {
-                    let first_block = rect.rows.start / DENSE_BLOCK_ROWS;
-                    let last_block = (rect.rows.end - 1) / DENSE_BLOCK_ROWS;
-                    let mut rel_bytes = 0usize;
-                    for block_index in first_block..=last_block {
-                        let block_bytes = cs.block_byte_len(block_index)?;
-                        let device_offset = at
-                            .checked_add(rel_bytes)
-                            .context("push dense block device offset overflow")?;
-                        let logical_start = operand_start
-                            .checked_add(device_offset as u64)
-                            .context("push dense block logical start overflow")?;
-                        let logical_end = logical_start
-                            .checked_add(block_bytes as u64)
-                            .context("push dense block logical end overflow")?;
-                        blocks.push(VerifiedPushBlock {
-                            logical_start,
-                            logical_end,
-                            device_buffer: operand.buffer,
-                            device_offset,
-                            checksums: cs.clone(),
-                            block_index,
-                            state: PushBlockState::Pending,
-                        });
-                        rel_bytes = rel_bytes
-                            .checked_add(block_bytes)
-                            .context("push dense block span overflow")?;
-                    }
-                    ensure!(
-                        rel_bytes == rect.bytes(),
-                        "{}: dense push block coverage {} differs from rect bytes {}",
-                        rect.name,
-                        rel_bytes,
-                        rect.bytes()
-                    );
-                } else {
-                    ensure!(
-                        allow_split_rects,
-                        "single-rank dense push cannot defer split/unaligned block verification for {}",
-                        rect.name
-                    );
-                }
-            }
-        }
-        blocks.sort_unstable_by_key(|b| b.logical_start);
-        for pair in blocks.windows(2) {
-            ensure!(
-                pair[0].logical_end <= pair[1].logical_start,
-                "overlapping dense push verification blocks"
-            );
-        }
-        Ok(Self { blocks })
-    }
-
-    fn inspect(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        use cuteafd_loader_placement::plan::exlr8::v4::DenseBlockByteHasher;
-        let frag_end = offset
-            .checked_add(bytes.len() as u64)
-            .context("push dense fragment end overflow")?;
-        let mut idx = self.blocks.partition_point(|b| b.logical_end <= offset);
-        while idx < self.blocks.len() && self.blocks[idx].logical_start < frag_end {
-            let block = &mut self.blocks[idx];
-            let lo = offset.max(block.logical_start);
-            let hi = frag_end.min(block.logical_end);
-            let slice = &bytes[usize::try_from(lo - offset)?..usize::try_from(hi - offset)?];
-            match &mut block.state {
-                PushBlockState::Pending => {
-                    if lo == block.logical_start {
-                        let mut hasher =
-                            DenseBlockByteHasher::new(block.checksums.clone(), block.block_index)?;
-                        if hasher.update(slice)? {
-                            block.state = PushBlockState::Verified;
-                        } else {
-                            block.state = PushBlockState::Streaming {
-                                next_offset: hi,
-                                hasher,
-                            };
-                        }
-                    } else {
-                        block.state = PushBlockState::DeferredD2h;
-                    }
-                }
-                PushBlockState::Streaming { next_offset, hasher } => {
-                    if lo == *next_offset {
-                        if hasher.update(slice)? {
-                            block.state = PushBlockState::Verified;
-                        } else {
-                            *next_offset = hi;
-                        }
-                    } else {
-                        block.state = PushBlockState::DeferredD2h;
-                    }
-                }
-                PushBlockState::DeferredD2h => {}
-                PushBlockState::Verified => {
-                    anyhow::bail!(
-                        "duplicate push fragment overlapped already-verified block {} of {}:{}",
-                        block.block_index,
-                        block.checksums.shard,
-                        block.checksums.stem
-                    );
-                }
-            }
-            idx += 1;
-        }
-        Ok(())
-    }
-
-    fn finish(self, device: Device<'_>) -> Result<()> {
-        let mut readback = Vec::new();
-        for block in self.blocks {
-            match block.state {
-                PushBlockState::Verified => {}
-                PushBlockState::DeferredD2h => {
-                    let len = usize::try_from(block.logical_end - block.logical_start)?;
-                    readback.resize(len, 0);
-                    // SAFETY: `device_offset + len` lies inside the live drained operand buffer.
-                    let slice_buf = CuteafdDeviceBuffer {
-                        ptr: unsafe { block.device_buffer.ptr.cast::<u8>().add(block.device_offset) }.cast(),
-                        bytes: len,
-                        ..block.device_buffer
-                    };
-                    device.run(|| device.library.copy_d2h_quiescent(&mut readback[..len], slice_buf))?;
-                    block.checksums.verify_block(block.block_index, &readback[..len])?;
-                }
-                PushBlockState::Pending | PushBlockState::Streaming { .. } => {
-                    anyhow::bail!(
-                        "dense push block {} of {}:{} was not completely verified before Done",
-                        block.block_index,
-                        block.checksums.shard,
-                        block.checksums.stem
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// A rank's operands as a push destination: device fragments land in the
 /// operand allocations, host fragments fill their step's staging (taken from
 /// a pool on its first fragment); a complete step runs its jobs at once and
@@ -542,10 +320,6 @@ pub struct DenseArena<'a> {
     coverage: Coverage,
     kernels: LoadKernels<'a>,
     stream: *mut c_void,
-    dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
-    split_steps: Option<std::sync::Arc<SplitPushCollector>>,
-    allow_split_rects: bool,
-    push_verifier: Option<PushBlockVerifier>,
     /// Open steps: index -> (staging, delivered bytes).
     open: std::collections::HashMap<usize, (HostAllocation<'a>, u64)>,
     pool: Vec<HostAllocation<'a>>,
@@ -561,65 +335,7 @@ pub struct DenseArena<'a> {
 
 impl<'a> DenseArena<'a> {
     pub fn new(device: Device<'a>, layout: RankLayout, expected: ExpectedCoverage) -> Result<Self> {
-        Self::new_with_checksums(device, layout, expected, None, None, false)
-    }
-
-    pub fn new_with_checksums(
-        device: Device<'a>,
-        layout: RankLayout,
-        expected: ExpectedCoverage,
-        dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
-        split_steps: Option<std::sync::Arc<SplitPushCollector>>,
-        allow_split_rects: bool,
-    ) -> Result<Self> {
         ensure!(layout.device == device.id, "operand layout belongs to another GPU");
-        let push_verifier = dense_checksums
-            .as_ref()
-            .map(|index| PushBlockVerifier::new(&layout, index, allow_split_rects))
-            .transpose()?;
-        if let Some(index) = &dense_checksums {
-            for (_, step) in &layout.steps {
-                for rect in &step.rects {
-                    let Some(cs) = index.lookup_required(&rect.path, rect.base)? else { continue; };
-                    ensure!(
-                        rect.row_bytes == cs.row_bytes
-                            && !rect.rows.is_empty()
-                            && !rect.cols.is_empty()
-                            && rect.rows.end <= cs.total_rows
-                            && rect.cols.end <= rect.row_bytes,
-                        "{}: dense checksummed step rectangle outside matrix bounds",
-                        rect.name
-                    );
-                    if !(rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone())) {
-                        ensure!(
-                            split_steps.is_some(),
-                            "split/unaligned dense push step {} requires SplitPushCollector",
-                            rect.name
-                        );
-                    }
-                }
-            }
-            for (_, host) in &layout.host_operands {
-                let Some(cs) = index.lookup_required(&host.rect.path, host.rect.base)? else { continue; };
-                ensure!(
-                    host.rect.row_bytes == cs.row_bytes
-                        && !host.rect.rows.is_empty()
-                        && !host.rect.cols.is_empty()
-                        && host.rect.rows.end <= cs.total_rows
-                        && host.rect.cols.end <= host.rect.row_bytes
-                        && host.landing.bytes() == host.rect.bytes(),
-                    "{}: dense checksummed host operand outside matrix bounds",
-                    host.rect.name
-                );
-                if !(host.rect.width() == cs.row_bytes && cs.is_block_aligned(host.rect.rows.clone())) {
-                    ensure!(
-                        allow_split_rects,
-                        "single-rank dense push cannot defer split/unaligned host operand verification for {}",
-                        host.rect.name
-                    );
-                }
-            }
-        }
         for (index, output) in layout.generated.iter().enumerate() {
             let start = output.ptr as usize;
             let end = start.checked_add(output.bytes).context("generated load view pointer overflow")?;
@@ -642,7 +358,6 @@ impl<'a> DenseArena<'a> {
             }
         };
         Ok(Self { device, layout, expected, coverage: Coverage::default(), kernels, stream,
-            dense_checksums, split_steps, allow_split_rects, push_verifier,
             open: Default::default(), pool: Vec::new(), scratch: None, run: 0, staged: 0, peak: 0, held: 0, peak_held: 0 })
     }
 
@@ -709,10 +424,7 @@ impl PushDestination for DenseArena<'_> {
         // SAFETY: `at + bytes` lies inside this live operand allocation (checked above).
         Ok(CuteafdDeviceBuffer { ptr: unsafe { buffer.ptr.cast::<u8>().add(at).cast() }, bytes, ..buffer })
     }
-    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        if let Some(verifier) = &mut self.push_verifier {
-            verifier.inspect(offset, bytes)?;
-        }
+    fn inspect_device_fragment(&mut self, _offset: u64, _bytes: &[u8]) -> Result<()> {
         Ok(())
     }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -758,37 +470,6 @@ impl PushDestination for DenseArena<'_> {
         if *delivered == need as u64 {
             let (staging, _) = self.open.remove(&index).context("complete step")?;
             let (library, stream, step) = (self.device.library, self.stream, &self.layout.steps[index].1);
-            if let Some(checksums) = &self.dense_checksums {
-                let mut rect_at = 0usize;
-                for rect in &step.rects {
-                    let rect_end = rect_at
-                        .checked_add(rect.bytes())
-                        .context("dense push step rectangle extent overflow")?;
-                    if let Some(cs) = checksums.lookup_required(&rect.path, rect.base)? {
-                        ensure!(
-                            rect.row_bytes == cs.row_bytes
-                                && !rect.rows.is_empty()
-                                && !rect.cols.is_empty()
-                                && rect.rows.end <= cs.total_rows
-                                && rect.cols.end <= rect.row_bytes,
-                            "{}: dense checksummed step rectangle outside matrix bounds",
-                            rect.name
-                        );
-                        let staged = &staging.bytes()[rect_at..rect_end];
-                        if rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone()) {
-                            cs.verify_rows(rect.rows.start, staged)?;
-                        } else if let Some(collector) = &self.split_steps {
-                            collector.record_step(rect.clone(), staged.to_vec())?;
-                        } else {
-                            anyhow::bail!(
-                                "split/unaligned dense push step {} requires SplitPushCollector",
-                                rect.name
-                            );
-                        }
-                    }
-                    rect_at = rect_end;
-                }
-            }
             let (kernels, scratch) = (&mut self.kernels, &mut self.scratch);
             self.device.run(|| step.run(kernels, library, &staging.bytes()[..need], stream, scratch))?;
             self.run += 1;
@@ -802,46 +483,9 @@ impl PushDestination for DenseArena<'_> {
             "completed fragment is outside checked plan footprint");
         self.expected.record(&mut self.coverage, offset, bytes)
     }
-    fn done(mut self) -> Result<()> {
+    fn done(self) -> Result<()> {
         ensure!(self.expected.complete(&self.coverage), "rank Done before all planned operand bytes completed");
         ensure!(self.open.is_empty() && self.run == self.layout.steps.len(), "rank Done before every staged step ran");
-        if let Some(verifier) = self.push_verifier.take() {
-            verifier.finish(self.device)?;
-        }
-        if let Some(checksums) = &self.dense_checksums {
-            for (_, host) in &self.layout.host_operands {
-                let Some(cs) = checksums.lookup_required(&host.rect.path, host.rect.base)? else {
-                    continue;
-                };
-                ensure!(
-                    host.landing.bytes() == host.rect.bytes(),
-                    "dense push host operand {} landing length {} differs from rect {}",
-                    host.rect.name,
-                    host.landing.bytes(),
-                    host.rect.bytes()
-                );
-                if host.rect.width() == cs.row_bytes && cs.is_block_aligned(host.rect.rows.clone()) {
-                    // SAFETY: Every host-operand fragment lands in this rank's host tail via
-                    // synchronous CPU `copy_validation` -> `host.landing.copy` on this receiver
-                    // thread (never async GPU DMA). `push_consumer::consume` observed `Event::Done`
-                    // and dropped `rank`/`ring` before calling `done()`, and
-                    // `self.expected.complete(&self.coverage)` just succeeded above, proving every
-                    // byte of `host.landing` was written. `RankLayout::with_hosts` and
-                    // `plan_records_with_checksums` enforce that no other `HostOperand` (on this
-                    // rank or any sibling rank) shares or overlaps this `HostLanding`, `ready` is
-                    // still unpublished until whole-group commit, and the recording loader keeps
-                    // the owning `HostAllocation` live through commit.
-                    let host_bytes = unsafe { host.landing.as_bytes() };
-                    cs.verify_rows(host.rect.rows.start, host_bytes)?;
-                } else {
-                    ensure!(
-                        self.allow_split_rects,
-                        "single-rank dense push cannot defer split/unaligned host operand verification for {}",
-                        host.rect.name
-                    );
-                }
-            }
-        }
         let (library, stream) = (self.device.library, self.stream);
         let finished = std::time::Instant::now();
         self.device.run(|| {
@@ -878,16 +522,6 @@ pub fn plan_ranks<'a>(snapshot: &std::path::Path, operands: Vec<Operand>, steps:
 pub fn plan_records<'a>(snapshot: &std::path::Path, records: Records,
     devices: &[Device<'a>], sparks: usize)
     -> Result<(Vec<super::push::DensePlan>, Vec<DenseArena<'a>>)> {
-    plan_records_with_checksums(snapshot, records, devices, sparks, None, None)
-}
-
-/// [`plan_records`] with optional native EXLR8 v4 `dense/` BF16 block `xxh64` verification.
-#[allow(clippy::type_complexity)]
-pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Records,
-    devices: &[Device<'a>], sparks: usize,
-    dense_checksums: Option<std::sync::Arc<cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex>>,
-    split_steps: Option<std::sync::Arc<SplitPushCollector>>)
-    -> Result<(Vec<super::push::DensePlan>, Vec<DenseArena<'a>>)> {
     let Records { operands, host_operands, steps, finishes, peer_copies, media } = records;
     for (index, host) in host_operands.iter().enumerate() {
         ensure!(
@@ -902,7 +536,6 @@ pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Reco
         "dense finish on a GPU outside the push group");
     let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
     let world = sparks + devices.len();
-    let allow_split_rects = devices.len() > 1 || split_steps.is_some();
     let mut operands = operands;
     let mut hosts = host_operands;
     let mut steps = steps;
@@ -922,350 +555,10 @@ pub fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, records: Reco
         let mut plan = layout.plan();
         plan.peer_copies = peer_copies.iter().filter(|copy| copy.destination_device == device.id).cloned().collect();
         out.0.push(plan);
-        out.1.push(DenseArena::new_with_checksums(
-            *device,
-            layout,
-            expected,
-            dense_checksums.clone(),
-            split_steps.clone(),
-            allow_split_rects,
-        )?);
+        out.1.push(DenseArena::new(*device, layout, expected)?);
     }
     ensure!(operands.is_empty() && steps.is_empty() && hosts.is_empty(), "dense records on a GPU outside the push group");
     Ok(out)
-}
-
-/// Verify TP2 split-within-block and host-staged native EXLR8 v4 `dense/` BF16
-/// matrices (device operands, host operands, promoted upload steps, and split
-/// transform steps) directly from pushed allocations before weights are published —
-/// zero mount/disk re-reads.
-pub fn verify_split_pushed_dense_blocks(
-    devices: &[Device<'_>],
-    records: &Records,
-    index: &cuteafd_loader_placement::plan::exlr8::v4::DenseChecksumIndex,
-    split_steps: Option<&SplitPushCollector>,
-) -> Result<()> {
-    use cuteafd_loader_placement::{plan::exlr8::v4::DenseBlockChecksums, plan::exlr8::v4::DENSE_BLOCK_ROWS};
-    use std::collections::{BTreeMap, BTreeSet};
-
-    enum PieceSource<'r> {
-        Device {
-            device_id: i32,
-            buffer: CuteafdDeviceBuffer,
-            land_offset: usize,
-        },
-        Host(&'r [u8]),
-        Staged(Vec<u8>),
-    }
-
-    struct SplitPiece<'r> {
-        source: PieceSource<'r>,
-        rect: Rect,
-    }
-
-    type SplitStepKey = (std::path::PathBuf, u64, usize, usize, usize, usize);
-    let step_key = |rect: &Rect| -> SplitStepKey {
-        (
-            rect.path.clone(),
-            rect.base,
-            rect.rows.start,
-            rect.rows.end,
-            rect.cols.start,
-            rect.cols.end,
-        )
-    };
-
-    let mut grouped: BTreeMap<
-        (std::path::PathBuf, u64),
-        (std::sync::Arc<DenseBlockChecksums>, Vec<SplitPiece<'_>>),
-    > = BTreeMap::new();
-
-    for (host_index, host) in records.host_operands.iter().enumerate() {
-        ensure!(
-            records.host_operands[..host_index]
-                .iter()
-                .all(|prior| !prior.landing.overlaps(&host.landing)),
-            "{}: host operand shares or overlaps a pinned landing across push records",
-            host.rect.name
-        );
-    }
-
-    for host in &records.host_operands {
-        let Some(cs) = index.lookup_required(&host.rect.path, host.rect.base)? else {
-            continue;
-        };
-        ensure!(
-            host.rect.row_bytes == cs.row_bytes
-                && !host.rect.rows.is_empty()
-                && !host.rect.cols.is_empty()
-                && host.rect.rows.end <= cs.total_rows
-                && host.rect.cols.end <= host.rect.row_bytes
-                && host.landing.bytes() == host.rect.bytes(),
-            "{}: dense checksummed host operand outside matrix bounds",
-            host.rect.name
-        );
-        ensure!(
-            host.landing.ready.load(std::sync::atomic::Ordering::Acquire),
-            "{}: dense checksummed host landing is not ready (push group has not committed)",
-            host.rect.name
-        );
-        // SAFETY: `host.landing.ready` was just observed `true` with `Acquire`,
-        // establishing happens-before with the post-commit `Release` stored after every
-        // rank's `push_consumer::consume` and `DenseArena::done` finished and joined;
-        // landings are disjoint across all ranks; no writer mutates the landing after
-        // group commit; and the caller retains the backing `HostAllocation` owners
-        // until after this verification returns.
-        let host_bytes = unsafe { host.landing.as_bytes() };
-        if host.rect.width() == cs.row_bytes && cs.is_block_aligned(host.rect.rows.clone()) {
-            cs.verify_rows(host.rect.rows.start, host_bytes)?;
-        } else {
-            grouped
-                .entry((host.rect.path.clone(), host.rect.base))
-                .or_insert_with(|| (cs.clone(), Vec::new()))
-                .1
-                .push(SplitPiece {
-                    source: PieceSource::Host(host_bytes),
-                    rect: host.rect.clone(),
-                });
-        }
-    }
-
-    for operand in &records.operands {
-        for (rect, at) in &operand.lands {
-            let Some(cs) = index.lookup_required(&rect.path, rect.base)? else { continue; };
-            if rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone()) {
-                // Already verified inline per rank by `DenseArena::PushBlockVerifier`.
-                continue;
-            }
-            grouped
-                .entry((rect.path.clone(), rect.base))
-                .or_insert_with(|| (cs.clone(), Vec::new()))
-                .1
-                .push(SplitPiece {
-                    source: PieceSource::Device {
-                        device_id: operand.device,
-                        buffer: operand.buffer,
-                        land_offset: *at,
-                    },
-                    rect: rect.clone(),
-                });
-        }
-    }
-
-    let mut expected_split_steps: BTreeMap<SplitStepKey, usize> = BTreeMap::new();
-    for step in &records.steps {
-        if let Some(promoted) = promoted_step_operands(step)? {
-            for operand in promoted {
-                for (rect, at) in operand.lands {
-                    let Some(cs) = index.lookup_required(&rect.path, rect.base)? else { continue; };
-                    if rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone()) {
-                        continue;
-                    }
-                    grouped
-                        .entry((rect.path.clone(), rect.base))
-                        .or_insert_with(|| (cs.clone(), Vec::new()))
-                        .1
-                        .push(SplitPiece {
-                            source: PieceSource::Device {
-                                device_id: operand.device,
-                                buffer: operand.buffer,
-                                land_offset: at,
-                            },
-                            rect,
-                        });
-                }
-            }
-            continue;
-        }
-        for rect in &step.rects {
-            let Some(cs) = index.lookup_required(&rect.path, rect.base)? else { continue; };
-            if rect.width() == cs.row_bytes && cs.is_block_aligned(rect.rows.clone()) {
-                // Already verified inline in `DenseArena::copy_validation` before `step.run`.
-                continue;
-            }
-            *expected_split_steps.entry(step_key(rect)).or_insert(0) += 1;
-        }
-    }
-
-    if !expected_split_steps.is_empty() {
-        let collector = split_steps
-            .context("split/unaligned dense push step requires SplitPushCollector")?;
-        for (rect, bytes) in collector.take_steps()? {
-            let Some(cs) = index.lookup_required(&rect.path, rect.base)? else {
-                anyhow::bail!(
-                    "captured split dense step {} has no checksum entry at {}@{}",
-                    rect.name,
-                    rect.path.display(),
-                    rect.base
-                );
-            };
-            let key = step_key(&rect);
-            let remaining = expected_split_steps
-                .get_mut(&key)
-                .with_context(|| format!("unexpected captured split dense step {}", rect.name))?;
-            ensure!(*remaining > 0, "duplicate captured split dense step {}", rect.name);
-            *remaining -= 1;
-            grouped
-                .entry((rect.path.clone(), rect.base))
-                .or_insert_with(|| (cs.clone(), Vec::new()))
-                .1
-                .push(SplitPiece {
-                    source: PieceSource::Staged(bytes),
-                    rect,
-                });
-        }
-        for ((path, base, r0, r1, c0, c1), remaining) in expected_split_steps {
-            ensure!(
-                remaining == 0,
-                "split dense push step {}@{base} rows {r0}..{r1} cols {c0}..{c1} missing {remaining} captured piece(s)",
-                path.display()
-            );
-        }
-    } else if let Some(collector) = split_steps {
-        ensure!(
-            collector.take_steps()?.is_empty(),
-            "unexpected split dense step captured when none were planned"
-        );
-    }
-
-    let mut full_block = Vec::<u8>::new();
-    let mut piece_buf = Vec::<u8>::new();
-    for (_, (cs, pieces)) in grouped {
-        let mut touched_blocks = BTreeSet::new();
-        for piece in &pieces {
-            let enclosing = cs.enclosing_row_range(piece.rect.rows.clone())?;
-            let first = enclosing.start / DENSE_BLOCK_ROWS;
-            let last = (enclosing.end - 1) / DENSE_BLOCK_ROWS;
-            for b in first..=last {
-                touched_blocks.insert(b);
-            }
-        }
-        for block_index in touched_blocks {
-            let block_rows = cs.block_row_range(block_index)?;
-            let block_bytes = block_rows
-                .len()
-                .checked_mul(cs.row_bytes)
-                .context("split dense block extent overflow")?;
-            full_block.resize(block_bytes, 0);
-            let mut row_intervals: Vec<Vec<std::ops::Range<usize>>> =
-                vec![Vec::new(); block_rows.len()];
-
-            for piece in &pieces {
-                let r_lo = block_rows.start.max(piece.rect.rows.start);
-                let r_hi = block_rows.end.min(piece.rect.rows.end);
-                if r_lo >= r_hi {
-                    continue;
-                }
-                let rows_n = r_hi - r_lo;
-                let width = piece.rect.width();
-                let byte_len = rows_n
-                    .checked_mul(width)
-                    .context("split dense piece byte extent overflow")?;
-                let rel_row_off = (r_lo - piece.rect.rows.start)
-                    .checked_mul(width)
-                    .context("split dense piece row offset overflow")?;
-                let src_bytes: &[u8] = match &piece.source {
-                    PieceSource::Device {
-                        device_id,
-                        buffer,
-                        land_offset,
-                    } => {
-                        let dev_offset = land_offset
-                            .checked_add(rel_row_off)
-                            .context("split dense piece device offset overflow")?;
-                        ensure!(
-                            dev_offset.checked_add(byte_len).is_some_and(|end| end <= buffer.bytes),
-                            "split dense verification slice outside device buffer"
-                        );
-                        piece_buf.resize(byte_len, 0);
-                        let device = devices
-                            .iter()
-                            .find(|d| d.id == *device_id)
-                            .with_context(|| {
-                                format!("missing device {device_id} for split dense verification")
-                            })?;
-                        // SAFETY: `dev_offset + byte_len` lies inside the live drained GPU allocation.
-                        let slice_buf = CuteafdDeviceBuffer {
-                            ptr: unsafe { buffer.ptr.cast::<u8>().add(dev_offset) }.cast(),
-                            bytes: byte_len,
-                            ..*buffer
-                        };
-                        device.run(|| {
-                            device
-                                .library
-                                .copy_d2h_quiescent(&mut piece_buf[..byte_len], slice_buf)
-                        })?;
-                        &piece_buf[..byte_len]
-                    }
-                    PieceSource::Host(bytes) => {
-                        let end = rel_row_off
-                            .checked_add(byte_len)
-                            .context("split dense host piece end overflow")?;
-                        ensure!(
-                            end <= bytes.len(),
-                            "split dense verification slice outside host buffer"
-                        );
-                        &bytes[rel_row_off..end]
-                    }
-                    PieceSource::Staged(bytes) => {
-                        let end = rel_row_off
-                            .checked_add(byte_len)
-                            .context("split dense staged piece end overflow")?;
-                        ensure!(
-                            end <= bytes.len(),
-                            "split dense verification slice outside staged step buffer"
-                        );
-                        &bytes[rel_row_off..end]
-                    }
-                };
-                for r in 0..rows_n {
-                    let rel_row = r_lo - block_rows.start + r;
-                    let dst_off = rel_row
-                        .checked_mul(cs.row_bytes)
-                        .and_then(|o| o.checked_add(piece.rect.cols.start))
-                        .context("split dense destination offset overflow")?;
-                    let dst_end = dst_off
-                        .checked_add(width)
-                        .context("split dense destination end overflow")?;
-                    let src_off = r
-                        .checked_mul(width)
-                        .context("split dense source offset overflow")?;
-                    let src_end = src_off
-                        .checked_add(width)
-                        .context("split dense source end overflow")?;
-                    full_block[dst_off..dst_end].copy_from_slice(&src_bytes[src_off..src_end]);
-                    row_intervals[rel_row].push(piece.rect.cols.clone());
-                }
-            }
-
-            for (rel_row, intervals) in row_intervals.iter_mut().enumerate() {
-                intervals.sort_unstable_by_key(|range| range.start);
-                let mut cursor = 0usize;
-                for range in intervals.iter() {
-                    ensure!(
-                        range.start == cursor && range.start < range.end,
-                        "{}:{} split push block {block_index} row {} has gap/overlap at byte {cursor} (got {:?})",
-                        cs.shard,
-                        cs.stem,
-                        block_rows.start + rel_row,
-                        range
-                    );
-                    cursor = range.end;
-                }
-                ensure!(
-                    cursor == cs.row_bytes,
-                    "{}:{} split push block {block_index} row {} incomplete ({cursor}/{} B)",
-                    cs.shard,
-                    cs.stem,
-                    block_rows.start + rel_row,
-                    cs.row_bytes
-                );
-            }
-
-            cs.verify_block(block_index, &full_block[..block_bytes])?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1457,89 +750,6 @@ pub mod testing {
             let arena = super::DenseArena::new(device, layout, expected)?;
             crate::shared::memory::push_consumer::consume(device, arena, ring, fake, 8)
         })
-    }
-
-    pub fn write_padded_v4_dense_shard(
-        path: &std::path::Path,
-        metadata: std::collections::BTreeMap<String, String>,
-        matrices: &[(&str, usize, usize, &[u8])],
-        plain: &[(&str, &str, &[usize], &[u8])],
-    ) -> Result<()> {
-        use cuteafd_loader_placement::{plan::exlr8::v4::dense_block_xxh64, plan::exlr8::v4::DATA_START, plan::exlr8::v4::DENSE_BLOCK_ROWS, plan::exlr8::v4::RECORD_CODE_BF16, plan::exlr8::v4::RECORD_SIDE_REPLICATED};
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut mat_meta = serde_json::Map::new();
-        for &(stem, _, _, _) in matrices {
-            mat_meta.insert(
-                stem.into(),
-                serde_json::json!({"format": "bf16", "side": "replicated", "solve": "copy"}),
-            );
-        }
-        let mut meta = serde_json::Map::new();
-        for (k, v) in metadata {
-            meta.insert(k, serde_json::Value::String(v));
-        }
-        meta.insert(
-            "matrices".into(),
-            serde_json::Value::String(serde_json::to_string(&mat_meta)?),
-        );
-        let mut header = serde_json::Map::new();
-        header.insert("__metadata__".into(), serde_json::Value::Object(meta));
-        let mut offset = 0u64;
-        let mut body = Vec::new();
-        let mut add = |name: String, dtype: &str, shape: &[usize], bytes: &[u8]| {
-            let start = offset;
-            let end = start + bytes.len() as u64;
-            header.insert(
-                name,
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [start, end],
-                }),
-            );
-            body.extend_from_slice(bytes);
-            offset = end;
-        };
-        for &(stem, rows, cols, payload) in matrices {
-            let row_bytes = cols * 2;
-            assert_eq!(payload.len(), rows * row_bytes);
-            add(format!("{stem}.bf16"), "BF16", &[rows, cols], payload);
-            let record: [i64; 8] = [
-                RECORD_CODE_BF16,
-                rows as i64,
-                cols as i64,
-                RECORD_SIDE_REPLICATED,
-                0,
-                0,
-                0,
-                0,
-            ];
-            let rec_bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
-            add(format!("{stem}.record"), "I64", &[8], &rec_bytes);
-            let blocks = rows.div_ceil(DENSE_BLOCK_ROWS);
-            let mut cs_bytes = Vec::with_capacity(blocks * 8);
-            for b in 0..blocks {
-                let lo = b * DENSE_BLOCK_ROWS * row_bytes;
-                let hi = ((b + 1) * DENSE_BLOCK_ROWS).min(rows) * row_bytes;
-                cs_bytes.extend_from_slice(&dense_block_xxh64(&payload[lo..hi]).to_le_bytes());
-            }
-            add(format!("{stem}.checksum"), "U64", &[blocks], &cs_bytes);
-        }
-        for &(name, dtype, shape, payload) in plain {
-            add(name.into(), dtype, shape, payload);
-        }
-        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
-        let target_header = (DATA_START as usize) - 8;
-        assert!(header_bytes.len() <= target_header);
-        header_bytes.resize(target_header, b' ');
-        let mut out = Vec::with_capacity(DATA_START as usize + body.len());
-        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&header_bytes);
-        out.extend_from_slice(&body);
-        std::fs::write(path, out)?;
-        Ok(())
     }
 
 }

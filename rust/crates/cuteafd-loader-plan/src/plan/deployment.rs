@@ -57,9 +57,7 @@ pub enum SparkAdmission {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ArtifactRequirements<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pmul_roles: Option<&'a cuteafd_loader_placement::family_options::DeploymentRoles>,
+pub struct ArtifactRequirements {
     /// Exact package-relative directories required on every expert host.
     pub spark_packages: std::collections::BTreeMap<String, Vec<String>>,
     pub verify_live_identity: bool,
@@ -130,10 +128,6 @@ pub struct DeploymentSpec<'a> {
     pub admission: &'a AdmissionArgs,
     pub spark_admission: SparkAdmission,
     pub launch: Option<&'a super::spec::LaunchDescription>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exlr8: Option<&'a cuteafd_loader_placement::plan::exlr8::NativeSelection>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub spark_requirements: Option<&'a cuteafd_loader_placement::plan::exlr8::SparkRequirements>,
     pub estimated_placement: Option<&'a Placement>,
     /// Independently placed draft/MTP expert residency (mode, home, layers,
     /// arena bytes, and per-layer unit-map fingerprints), when solved.
@@ -145,7 +139,7 @@ pub struct DeploymentSpec<'a> {
     pub encoder_plan_hash: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub sidecar_plan_hash: &'a str,
-    pub artifact_requirements: ArtifactRequirements<'a>,
+    pub artifact_requirements: ArtifactRequirements,
     pub executable: bool,
     /// Includes release-ready deployments and native-admitted, unqualified WIP runtimes.
     pub wip_launchable: bool,
@@ -232,17 +226,6 @@ impl<'a> DeploymentSpec<'a> {
     }
 
     pub fn from_report(report: &'a PlanReport, options: &'a DeploymentOptions) -> Result<Self> {
-        Self::build(report, options, None)
-    }
-
-    pub fn from_exlr8(native: &'a crate::plan::exlr8_native_plan::NativePlan, options: &'a DeploymentOptions) -> Result<Self> {
-        ensure!((1..=2).contains(&options.rtx_gpus) && matches!(options.speculator.as_str(), "off" | "dflash2"),
-            "EXLR8 deployment requires one or two RTX GPUs and off or dflash2 speculation");
-        Self::build(&native.report, options, Some(native))
-    }
-
-    fn build(report: &'a PlanReport, options: &'a DeploymentOptions,
-        native: Option<&'a crate::plan::exlr8_native_plan::NativePlan>) -> Result<Self> {
         let family = report.family.as_deref().context("deployment requires a recognized family")?;
         let memory_layout = report.memory_layout.as_ref().context("deployment requires a memory layout")?;
         ensure!((1..=2).contains(&options.rtx_gpus), "deployment requires one or two RTX GPUs");
@@ -301,66 +284,50 @@ impl<'a> DeploymentSpec<'a> {
         let exl3 = report.experts.as_ref().is_some_and(|e| e.package.contains("exl3"));
         let topology = Topology { tp: ranks };
         let mut spark_packages = std::collections::BTreeMap::new();
-        let pmul = report.hybrid_codec == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5);
-        let pmul_roles = report.pmul_roles.as_ref();
-        ensure!(pmul_roles.is_some() == report.startup_admission.is_some()
-            && pmul_roles.is_some() == (pmul && report.wip_launchable()),
-            "incomplete Kimi PMUL role or pending startup admission");
-        if pmul {
-            ensure!(family == "kimi_k3" && native.is_none() && report.experts.is_none(),
-                "Kimi PMUL deployment requires its native expert format");
-            ensure!(pmul_roles.is_none() || (report.placement_supported && report.solver_placement.is_some()),
-                "Kimi PMUL deployment requires its selected native roles and placement");
-        }
         ensure!(ranks <= 8 && engram_ranks <= 8, "Spark transport supports at most eight ranks");
-        if ranks > 0 && !pmul {
+        if ranks > 0 {
             let experts = report.experts.as_ref().context("Spark deployment requires an expert package")?;
             let intermediate = report.spec.as_ref().and_then(|spec| spec.moe.as_ref())
                 .context("Spark deployment requires routed expert geometry")?.intermediate;
-            if native.is_none() {
-                for package in experts.package.split(" + ") {
-                    let package = package.split_whitespace().next().context("expert package key")?;
-                    // Ergo workers bind their native Spark programs (ergo_mxfp4,
-                    // ergo_exl3) from the sealed union PROGRAMS.json; they read no
-                    // fp8/ or exl3/ package directory.
-                    if family == "ergo" { continue; }
-                    if report.fitq2.is_some() {
-                        ensure!(
-                            experts.spark_worlds.contains(&ranks),
-                            "native FITQ 2.0 Spark deployment {package} does not support {ranks} Spark ranks (supported: {:?})",
-                            experts.spark_worlds
-                        );
-                        let (pkg_family, format) = package.split_once(':').context("expert package format")?;
-                        let tiers = format.strip_prefix("exl3-").with_context(|| {
-                            format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
-                        })?;
-                        let root = format!("exl3/exl3-{pkg_family}-{tiers}");
-                        let layouts = fitq_spark_layouts(report, ranks)?;
-                        spark_packages.insert(root, layouts);
-                        continue;
-                    }
-                    // Union-backed packages carry no generic fp8/ or exl3/ layouts.
-                    let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, intermediate, topology.tp)? {
-                        cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe) => recipe,
-                        cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(_)
-                        | cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { .. } => continue,
-                    };
-                    if !recipe.native_artifacts.is_empty() { continue; }
-                    let (family, format) = package.split_once(':').context("expert package format")?;
-                    let (root, layouts) = if let Some(tiers) = format.strip_prefix("exl3-") {
-                        (format!("exl3/exl3-{family}-{tiers}"), recipe.required_layouts.iter()
-                            .map(|layout| format!("{layout}/m1")).collect())
-                    } else {
-                        let suffix = match format { "fp8" | "mxfp4" => String::new(), "bf16" => "-bf16-weights".into(), "nvfp4" => "-nvfp4a4".into(),
-                            other => format!("-{other}") };
-                        (format!("fp8/fp8-{family}{suffix}"), recipe.required_layouts)
-                    };
+            for package in experts.package.split(" + ") {
+                let package = package.split_whitespace().next().context("expert package key")?;
+                // Ergo workers bind their native Spark programs (ergo_mxfp4,
+                // ergo_exl3) from the sealed union PROGRAMS.json; they read no
+                // fp8/ or exl3/ package directory.
+                if family == "ergo" { continue; }
+                if report.fitq2.is_some() {
+                    ensure!(
+                        experts.spark_worlds.contains(&ranks),
+                        "native FITQ 2.0 Spark deployment {package} does not support {ranks} Spark ranks (supported: {:?})",
+                        experts.spark_worlds
+                    );
+                    let (pkg_family, format) = package.split_once(':').context("expert package format")?;
+                    let tiers = format.strip_prefix("exl3-").with_context(|| {
+                        format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
+                    })?;
+                    let root = format!("exl3/exl3-{pkg_family}-{tiers}");
+                    let layouts = fitq_spark_layouts(report, ranks)?;
                     spark_packages.insert(root, layouts);
+                    continue;
                 }
+                // Union-backed packages carry no generic fp8/ or exl3/ layouts.
+                let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(package, intermediate, topology.tp)? {
+                    cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe) => recipe,
+                    cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(_)
+                    | cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { .. } => continue,
+                };
+                if !recipe.native_artifacts.is_empty() { continue; }
+                let (family, format) = package.split_once(':').context("expert package format")?;
+                let (root, layouts) = if let Some(tiers) = format.strip_prefix("exl3-") {
+                    (format!("exl3/exl3-{family}-{tiers}"), recipe.required_layouts.iter()
+                        .map(|layout| format!("{layout}/m1")).collect())
+                } else {
+                    let suffix = match format { "fp8" | "mxfp4" => String::new(), "bf16" => "-bf16-weights".into(), "nvfp4" => "-nvfp4a4".into(),
+                        other => format!("-{other}") };
+                    (format!("fp8/fp8-{family}{suffix}"), recipe.required_layouts)
+                };
+                spark_packages.insert(root, layouts);
             }
-            else { ensure!((1..=8).contains(&ranks) && matches!((family, experts.package.as_str()),
-                ("glm5", "glm:exlr8") | ("glm5_flash", "glmf:exlr8")),
-                "EXLR8 deployment requires a matching native family/package and canonical Sparks"); }
         }
         ensure!(options.peers.is_empty() || options.peers.len() >= transport_ranks,
             "deployment peer inventory does not cover selected Spark ranks");
@@ -401,8 +368,7 @@ impl<'a> DeploymentSpec<'a> {
                 .unwrap_or(cuteafd_loader_placement::serving_capacity::prefill_waves::RESERVE_ROWS), topology, roles, peers,
             speculator: report.speculator.unwrap_or(&options.speculator), admission: &options.admission,
             spark_admission: SparkAdmission::CoordinatorAuthoritative,
-            launch: report.launch.as_ref(), exlr8: native.map(|n| &n.selection),
-            spark_requirements: native.map(|n| &n.sparks),
+            launch: report.launch.as_ref(),
             estimated_placement: report.solver_placement.as_ref(), draft_experts, memory_layout,
             encoder: report.encoder.as_ref(), audio_encoder: report.audio_encoder.as_ref(),
             encoder_plan_hash: &report.encoder_plan_hash,
@@ -411,7 +377,7 @@ impl<'a> DeploymentSpec<'a> {
                 .as_ref()
                 .map(|p| p.sidecar_plan_hash.as_str())
                 .unwrap_or(report.sidecar_plan_hash.as_str()),
-            artifact_requirements: ArtifactRequirements { pmul_roles, spark_packages, verify_live_identity: true,
+            artifact_requirements: ArtifactRequirements { spark_packages, verify_live_identity: true,
                 verify_resolved_config_fingerprint: family == "deepseek_v41",
                 require_symbols_verified: spark_tp_role.is_some(),
                 verify_native_library_sha256: spark_tp_role.is_some(), spark_tp_role,
@@ -435,11 +401,7 @@ mod tests {
     fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
         PlanReport {
             fitq2: None,
-            startup_admission: None,
             companion: None,
-            hybrid_codec: None,
-            pmul_roles: None,
-            pmul_artifact_bytes: BTreeMap::new(),
             fp8_prefill: Vec::new(),
             exl3_decode: None,
             mapped_placement: MappedPlacement::default(),
@@ -507,7 +469,6 @@ mod tests {
             launch: None,
             expert_storage: None,
             hints: Vec::new(),
-            exlr8_prefill_activations: None,
             replay_records: None,
             speculator: None,
             memory_layout: Some(MemoryLayout {

@@ -15,8 +15,8 @@ fn changed_worker_placement_is_rejected_before_plan_upload() -> Result<()> {
         match field {
             0 => bad.rank = 0,
             1 => bad.arena_bytes += 256,
-            2 => bad.placement[0].slice.legacy_mut().unwrap().unit_map = Some("different-balanced-units".into()),
-            3 => bad.placement[0].slice.legacy_mut().unwrap().first = 128,
+            2 => bad.placement[0].slice.unit_map = Some("different-balanced-units".into()),
+            3 => bad.placement[0].slice.first = 128,
             4 => bad.placement[0].fingerprint = "different-destination-pitch".into(),
             _ => bad.placement.reverse(),
         }
@@ -45,7 +45,7 @@ fn rendezvous_rejects_changed_worker_placement_for_the_complete_group() -> Resul
         }
         clients.push(client);
         let mut placement = expected.clone();
-        if rank == 1 { placement[0].slice.legacy_mut().unwrap().unit_map = Some("different-source-units".into()); }
+        if rank == 1 { placement[0].slice.unit_map = Some("different-source-units".into()); }
         jobs.push(thread::spawn(move || -> Result<()> {
             assert!(push::offer(&mut worker, Some(Offer { rank, host: format!("rank-{rank}"),
                 arena_bytes: 4100, placement }))?.credentials().is_none(), "mismatched group joined push");
@@ -145,7 +145,7 @@ fn reported_rank_plans_match_balanced_layout_and_checked_sources() -> Result<()>
             let mounted = catalog.exl3().unwrap()
                 .balanced_residency(V41Exl3Layer::Backbone(0), world, rank)?;
             assert_eq!(serde_json::to_value(&mounted)?, serde_json::to_value(&plan.residencies[0])?);
-            assert_eq!(mounted.unit_map.as_ref().map(|m| m.fingerprint()), plan.placement[0].slice.legacy().unwrap().unit_map);
+            assert_eq!(mounted.unit_map.as_ref().map(|m| m.fingerprint()), plan.placement[0].slice.unit_map);
             let checked = plan.checked(&catalog, directory.path(), world, rank)?;
             assert!(!checked.plan.entries.is_empty());
             assert_eq!(checked.arenas[rank], plan.layout.logical_bytes() as u64);
@@ -249,7 +249,7 @@ pub fn coordinator_suffix(
     let snapshot = catalog.snapshot().to_path_buf();
     let calls = Arc::new(AtomicUsize::new(0));
     let appended = calls.clone();
-    let coordinator = CoordinatorRanks { pmul_future_host_bytes: None, ranks: 2, append: Box::new(move |builder, seen_catalog, offers| {
+    let coordinator = CoordinatorRanks { ranks: 2, append: Box::new(move |builder, seen_catalog, offers| {
         assert_eq!(seen_catalog.expect("Spark groups pass their catalog").snapshot(), snapshot);
         assert_eq!(serde_json::to_vec(offers)?, serde_json::to_vec(&suffix)?);
         appended.fetch_add(1, Ordering::SeqCst);
@@ -367,7 +367,7 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
         assert_eq!(rp_in.resident_bytes, p_in.arena_bytes);
         assert_ne!(rp_in.placement[0].fingerprint, rp_n64.placement[0].fingerprint);
 
-        let slice = rp_in.placement[0].slice.legacy().unwrap();
+        let slice = &rp_in.placement[0].slice;
         assert_eq!(slice.layer, layer as u32);
         assert_eq!(slice.width, expected_width);
         if ungated {
