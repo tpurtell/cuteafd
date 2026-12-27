@@ -18,13 +18,28 @@ use crate::shared::{
 #[derive(Clone, Copy, Debug)]
 pub struct RankHostBudget {
     /// Dense and exact tables plus their peak shared staging scratch, in bytes.
-    pub dense_and_exact: usize,
+    pub dense_and_exact: DenseHostDemand,
     /// Host bytes for validating routed signs before initialization.
     pub routed_tail: usize,
     /// Heap retained by the checked routed destination footprint.
     pub routed_coverage: usize,
     /// Peak pinned scratch for routed signs, descriptors and tile transforms, in bytes.
     pub routed_pinned: usize,
+}
+
+impl RankHostBudget {
+    fn staging_bytes(self) -> Result<usize> {
+        let peak = self
+            .dense_and_exact
+            .coordinator_pinned_peak(self.routed_pinned)?;
+        self.dense_and_exact
+            .staging
+            .table_bytes
+            .checked_add(self.routed_tail)
+            .and_then(|n| n.checked_add(self.routed_coverage))
+            .and_then(|n| n.checked_add(peak))
+            .context("FITQ rank host staging overflow")
+    }
 }
 
 /// One group owns both rank rings and keeps the packed and routed tails
@@ -56,7 +71,6 @@ impl<'v> StartupPush<'v> {
             &opened.topology,
             opened.staging.split_cut,
         )?;
-        let bytes = dense.host_bytes()?;
         let budget = |rank: usize| -> Result<RankHostBudget> {
             let layers = opened
                 .staging
@@ -79,34 +93,24 @@ impl<'v> StartupPush<'v> {
                 )
             };
             Ok(RankHostBudget {
-                dense_and_exact: bytes[rank],
+                dense_and_exact: DenseHostDemand {
+                    staging: dense.host[rank].with_packed(&dense.exact[rank])?,
+                    ..dense.host[rank]
+                },
                 routed_tail,
                 routed_coverage,
                 routed_pinned,
             })
         };
-        Ok(Self {
-            dense,
-            budgets: [budget(0)?, budget(1)?],
-        })
+        let budgets = [budget(0)?, budget(1)?];
+        Ok(Self { dense, budgets })
     }
 
     pub fn staging_bytes(&self) -> Result<u64> {
-        use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
-        let ring = DEFAULT_SLOTS
-            .checked_mul(DEFAULT_SLOT_BYTES)
-            .context("FITQ ring overflow")?;
-        let bytes = self
-            .budgets
-            .iter()
-            // consume() completes dense/exact initialization and drops the
-            // ring before set.initialize() takes its routed pinned scratch.
-            .try_fold(0usize, |sum, b| {
-                let receive = ring.checked_add(b.dense_and_exact)?;
-                sum.checked_add(b.routed_coverage)?
-                    .checked_add(b.routed_tail)?
-                    .checked_add(receive.max(b.routed_pinned))
-            })
+        let [left, right] = self.budgets;
+        let bytes = left
+            .staging_bytes()?
+            .checked_add(right.staging_bytes()?)
             .context("FITQ TP2 host staging overflow")?;
         Ok(u64::try_from(bytes)?)
     }
@@ -267,7 +271,8 @@ impl<'v> DenseAdmission<'v> {
         })
     }
 
-    pub fn host_bytes(&self) -> Result<[usize; 2]> {
+    #[cfg(test)]
+    fn host_bytes(&self) -> Result<[usize; 2]> {
         let rank_bytes = |rank: usize| self.host[rank].with_packed(&self.exact[rank])?.bytes();
         Ok([rank_bytes(0)?, rank_bytes(1)?])
     }
@@ -320,14 +325,18 @@ impl<'v> DenseAdmission<'v> {
             self.layouts,
             Some(Self::contract_for(&self.expected)),
             Some(self.exact),
-            admitted_host.map(|host| host.dense_and_exact),
+            [
+                admitted_host[0].dense_and_exact.staging.bytes()?,
+                admitted_host[1].dense_and_exact.staging.bytes()?,
+            ],
             sets,
             opened.bank.tile_order,
         )?;
         self.binding.bind(devices, ranks, targets)
     }
 
-    pub fn concurrent_host_bytes(&self) -> Result<usize> {
+    #[cfg(test)]
+    fn concurrent_host_bytes(&self) -> Result<usize> {
         let [left, right] = self.host_bytes()?;
         left.checked_add(right)
             .context("Qwen4 FITQ dense host overflow")
@@ -736,6 +745,30 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn fitq2_push_tables_survive_each_pinned_peak() -> Result<()> {
+    let ring = crate::shared::experts::rtx::push::ring_bytes()?;
+    for (dense, routed, peak) in [
+        (1, 0, ring),
+        (ring + 1, ring, ring + 1),
+        (1, ring + 2, ring + 2),
+    ] {
+        let mut demand = DenseHostDemand::default();
+        demand.staging.table_bytes = 37;
+        demand.staging.staging_bytes = dense;
+        let mut budget = RankHostBudget {
+            dense_and_exact: demand,
+            routed_tail: 13,
+            routed_coverage: 7,
+            routed_pinned: routed,
+        };
+        assert_eq!(budget.staging_bytes()?, peak + 37 + 13 + 7);
+        budget.routed_coverage = usize::MAX;
+        assert!(budget.staging_bytes().is_err());
+    }
+    Ok(())
+}
+
 /// Exercise binding and ownership on the real package's virtual extents.
 /// The shared real_fitq2_push_initialize test verifies the delivered payload.
 #[cfg(test)]
@@ -751,17 +784,24 @@ fn check_routed_binding(
     use cuteafd_loader_placement::formats::fitq2::rank_arena_layout;
     let devices = [0, 1].map(|id| Device { library, id });
     {
-        use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+        let ring = crate::shared::experts::rtx::push::ring_bytes()?;
         let startup = StartupPush::plan(&opened)?;
-        let mut expected =
-            startup.dense.concurrent_host_bytes()? + 2 * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
+        let mut expected = 0;
         for (rank, layers) in opened.staging.rtx_routed.iter().enumerate() {
             let refs = layers.iter().map(|(_, layer)| layer).collect::<Vec<_>>();
             let routed = RoutedPush::new(&refs, 0)?;
             let budget = startup.budgets[rank];
             assert!(budget.routed_coverage > 0);
-            assert!(budget.routed_pinned < DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
-            expected += routed.tail_bytes() + budget.routed_coverage;
+            let core = startup.dense.host[rank].staging;
+            let exact = startup.dense.exact[rank].staging();
+            expected += core.table_bytes
+                + exact.table_bytes
+                + routed.tail_bytes()
+                + budget.routed_coverage
+                + ring
+                    .max(core.staging_bytes)
+                    .max(exact.staging_bytes)
+                    .max(routed.pinned_bytes());
         }
         assert_eq!(startup.staging_bytes()?, expected as u64);
     }
@@ -769,7 +809,7 @@ fn check_routed_binding(
         let refs = [&opened.staging.rtx_routed[rank][0].1];
         let push = RoutedPush::new(&refs, 0)?;
         let host = RankHostBudget {
-            dense_and_exact: 0,
+            dense_and_exact: DenseHostDemand::default(),
             routed_tail: push.tail_bytes(),
             routed_coverage: 0,
             routed_pinned: push.pinned_bytes(),

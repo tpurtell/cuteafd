@@ -803,7 +803,7 @@ pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_load
     use crate::shared::experts::rtx::dense::RankLayout;
     let rank = sparks + gpu;
     let layout = RankLayout::new(records.operands.clone(), records.steps.clone(), device.id)?
-        .with_finishes(&records.finishes).with_hosts(records.host_operands.iter().filter(|h| h.device == device.id).cloned().collect())?;
+        .with_media(&records.media)?.with_finishes(&records.finishes).with_hosts(records.host_operands.iter().filter(|h| h.device == device.id).cloned().collect())?;
     let dense_plan = layout.plan();
     // As plan_records: the dense destination's coverage from its own plan alone.
     let expected = crate::shared::memory::weight_arena::ExpectedCoverage::from_plan(

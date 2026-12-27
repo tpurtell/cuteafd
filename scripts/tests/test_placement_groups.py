@@ -74,11 +74,11 @@ def test_dense_union_and_package_owners():
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 15 and len(dense.shapes_for(families)) == 370
+    assert len(families) == 16 and len(dense.shapes_for(families)) == 387
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 116
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 129
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -98,7 +98,10 @@ def test_dense_union_and_package_owners():
     # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
     glm = [name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")]
     assert [assigned[name] for name in glm] == ["glm", "glm"]
-    slots = hy4f + glm
+    # Ling-3.3's: slot classes M (2 bits) and H (4 bits), a package for each activation class.
+    ling = [name for name in assigned if name.startswith("exl3/exl3-ling33_")]
+    assert [assigned[name] for name in ling] == ["ling33"] * 4
+    slots = hy4f + glm + ling
     ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
     assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
     assert len(assigned) == 30 + len(packages) + len(slots) + len(ling_fp8)
@@ -151,14 +154,36 @@ def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
     found = _int8_decode_of_recipe(dense, recipe)
     assert set(found) == set(decode) and all(needed and needed == listed for needed, listed in found.values())
     stacks = {stack["core_program"] for stack in recipe["a8_decode_stacks"]}
-    for family in decode:
-        assert {stem for stem, *_ in dense.A8_DECODE_STACKS[family]} == {
-            stack["stack"] for stack in recipe["a8_decode_stacks"] if stack["core_program"].startswith(f"trellis_{family}_")}
+    # Families with a stack of equal sizes share the first one's (GLM Flash's Q+K is Ling-3.3's too).
+    assert {(stack["input_features"], tuple(stack["output_widths"])) for stack in recipe["a8_decode_stacks"]} == {
+        (k, widths) for family in decode for _, k, widths, _ in dense.A8_DECODE_STACKS[family]}
     assert len(stacks) == len(recipe["a8_decode_stacks"])
     # NemoChonk without Hy4-flash: 10 of Hy4-flash's 38 programs, a build that it refuses.
     without = catalog.dense_recipe(dense, families, tuple(family for family in decode if family != "hy4f"))
     needed, listed = _int8_decode_of_recipe(dense, without)["hy4f"]
     assert (len(needed), len(listed)) == (38, 10)
+
+
+def test_dense_recipe_has_the_fitq_codes_of_the_job(monkeypatch):
+    """The recipe is compared with the table of the exporter, which has rows for the codes of `--fitq-dense-codes`."""
+    for name in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + name, MagicMock())
+    dense, families = _dense()
+    args = JOBS["all"][0][2]
+    decode, codes = declarations.a8_decode_families(args), declarations.fitq_dense_codes(args)
+    assert codes and set(codes) <= set(dense.FITQ_EXTRA_CODES)
+    assert declarations.fitq_dense_codes(["--dense-trellis-families", "glm"]) == ()
+    plain, recipe = catalog.dense_recipe(dense, families, decode), catalog.dense_recipe(dense, families, decode, codes)
+    count = len(plain["row_policies"])
+    assert recipe["row_policies"][:count] == plain["row_policies"]
+    # What the exporter's own worklist writes (`build_worklist`), in its order.
+    header = {"row_policies": dense.row_policies(families)}
+    dense.add_fitq_extra_codes([], header, families, codes)
+    dense.add_fitq_a8_decode([], header, families, a8_families=decode)
+    assert {key: recipe[key] for key in header} == header
+    added = recipe["row_policies"][count:]
+    assert {(row["codebook"], row["bits"]) for row in added} == {dense.FITQ_EXTRA_CODES[code] for code in codes}
+    assert {row["shape"].split("_")[0] for row in added} >= {"ling33", "glm54", "glmf", "hy4f"}
 
 
 def test_no_int8_decode_program_of_the_catalog_can_go_missing(monkeypatch):

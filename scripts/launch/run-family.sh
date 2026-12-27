@@ -12,6 +12,37 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+# Host networking exposes every listener to ss, but only sockets held in
+# this container's private PID namespace get a pid. A healthy response alone
+# may come from another server while our coordinator is still trying to bind.
+coordinator_healthy() {
+  local url="$1" cid listeners
+  curl --max-time 5 -sf "$url/health" >/dev/null || return 1
+  cid="$(<"$2")" || release_die "missing coordinator ID in $2"
+  [[ -n "$cid" ]] || release_die "empty coordinator ID in $2"
+  if ! listeners="$(docker exec "$cid" ss -H -ltnp "sport = :${url##*:}")"; then
+    docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator exited during startup or could not inspect API port ${url##*:}"
+  fi
+  if [[ "$listeners" != *pid=* ]]; then
+    docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator does not own API port ${url##*:}"
+  fi
+  # The listener could have changed since the first probe. Require readiness
+  # after confirming ownership, before any authenticated model request.
+  curl --max-time 5 -sf "$url/health" >/dev/null
+}
+
+# Keep cleanup armed through the last HTTP probe, including V4.1 model discovery.
+check_started_coordinator() {
+  local cid
+  cid="$(<"$1")"
+  if [[ -z "$cid" || "$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)" != running ]]; then
+    [[ -z "$cid" ]] || docker logs --tail 200 "$cid" >&2 || true
+    release_die "coordinator exited during startup"
+  fi
+}
+
 wip_ephemeral_dirs=()
 cleanup_wip_ephemeral_dirs() {
   local dir
@@ -2058,6 +2089,7 @@ esac
 count_args+=(--decode-graphs "$v41_decode_graphs")
 v41_decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
 release_check_decode_graph_buckets deepseek_v41 "$v41_decode_graphs" "$v41_decode_graph_buckets"
+[[ -z "$v41_decode_graph_buckets" ]] || count_args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
 v41_decode_lanes="$(get DECODE_LANES)"
 [[ -z "$v41_decode_lanes" || "$v41_decode_lanes" =~ ^[12]$ ]] || release_die "DECODE_LANES must be 1 or 2"
 [[ -z "$v41_decode_lanes" ]] || count_args+=(--decode-lanes "$v41_decode_lanes")
@@ -2940,12 +2972,13 @@ done
 
 start_coordinator
 api_url="$(release_probe_url "$ADDR")"
-until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
+until coordinator_healthy "$api_url" "$v41_coordinator_cidfile" &&
   release_api_advertises_native_model "$api_url" "$RELEASE_NATIVE_API_MODEL_ID"; do
   [[ "$(docker inspect -f '{{.State.Status}}' "$coordinator" 2>/dev/null)" == running ]] || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native coordinator exited during startup"; }
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
+check_started_coordinator "${v41_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT
@@ -3623,8 +3656,12 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3 defaults to its separate, pinned dSpark checkpoint.
-if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
+# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. The server cannot run it yet (#1396), so nothing
+# selects it unless SPECULATOR=dspark asks for it.
+if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=off
+  echo "note: Ling-3.3 serves without a drafter: the server cannot run inclusionAI/Ling-3.3-flash-dspark yet (#1396)" >&2
+fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=dflash2
@@ -3893,7 +3930,7 @@ case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
 esac
-if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 ]]; then
+if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 || $family == ling33 ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) family_args+=(--expert-usage) ;;
     off) family_args+=(--expert-usage=false) ;;
@@ -4152,11 +4189,11 @@ decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
 if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
   release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
 fi
-# Ling-3.3's server settles auto itself: on, as every KV format it takes has programs for row buckets.
+# Ling-3.3's server settles auto itself: on, but off with BMS pages, whose programs take no row buckets.
 decode_graphs_flag=""
 if [[ "$family" == ling33 && "$decode_graphs" == auto ]]; then
   decode_graphs_flag=auto
-  decode_graphs=on
+  case "$(get MLA_KV_CACHE)" in i4m*) decode_graphs=off ;; *) decode_graphs=on ;; esac
 fi
 case "$decode_graphs" in
   on|off) ;;
@@ -5010,9 +5047,6 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
-    if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
-      plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
-    fi
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -5022,7 +5056,6 @@ audio_encoder_hash=""
     [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
     plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth")
     plan_draft_args+=(--mla-kv-cache "$ling_kv" --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -5057,7 +5090,6 @@ audio_encoder_hash=""
   if [[ "$family" == muse_spark ]]; then
     plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     # The serve command's partial-reply overrides and drafter rings, so plan == serve admission.
@@ -5079,11 +5111,9 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   fi
   if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
     if [[ "$family" == qwen4_moe ]]; then plan_draft_args+=(--embedding-placement "$embedding"); fi
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
     [[ "${qwen4_engram_placement:-auto}" == auto ]] || plan_draft_args+=(--engram-placement "$qwen4_engram_placement")
     [[ "${qwen4_engram_warm:-off}" != on ]] || plan_draft_args+=(--engram-warm)
@@ -5117,7 +5147,6 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
   fi
   if [[ "$family" == deepseek_v4 ]]; then
-    [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
@@ -5135,6 +5164,7 @@ audio_encoder_hash=""
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$step5_swa_kv")
   fi
   plan_draft_args+=(--decode-graphs "$decode_graphs" --max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
+  [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   for pair in 'CONCURRENCY:--concurrency' 'PREFIX_CACHE_ENTRIES:--prefix-cache-entries' \
     'PREFILL_BATCH_TOKENS:--prefill-rows' \
     'RTX_EXPERT_LAYERS:--rtx-expert-layers'; do
@@ -5414,10 +5444,11 @@ audio_encoder_hash=""
       release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$glm_mla_kv"
     [[ "$planned_mla_kv" == fp8 ]] || family_args+=(--mla-kv-cache "$planned_mla_kv")
   fi
-  if [[ "$family" == hy4 ]]; then
+  if [[ "$family" == hy4 || "$family" == ling33 ]]; then
+    if [[ "$family" == hy4 ]]; then served_mla_kv="$hy4_kv"; else served_mla_kv="$ling_kv"; fi
     planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
-    [[ "$planned_mla_kv" == "$hy4_kv" ]] ||
-      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$hy4_kv"
+    [[ "$planned_mla_kv" == "$served_mla_kv" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$served_mla_kv"
   fi
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"
@@ -5511,9 +5542,11 @@ if kind=="spark":
     assert len(ranks)==len(set(ranks)) and all(r in json.loads(sys.argv[2]) for r in ranks)
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)),cap)
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-",cap)
-elif kind=="off": print("off",h,"-",cap)
+elif kind=="off":
+    if sys.argv[3]=="auto" and e and e.get("reason"): print("vision auto disabled: "+e["reason"],file=sys.stderr)
+    print("off",h,"-",cap)
 else: raise ValueError("idle-host launch needs an explicit inventory")
-' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$deployment_json")"
+' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" "$vision" <<<"$deployment_json")"
   read -r vision encoder_hash rank_csv encoder_max_tokens <<<"$selected"
   if [[ "$vision" == spark:* ]]; then
     IFS=, read -r -a encoder_ranks <<<"$rank_csv"
@@ -6117,7 +6150,7 @@ release_save_launch_identity "$instance" "$addr" "$port" \
 generic_saved_identity=1
 url="$(release_probe_url "$addr")"
 ready_deadline=$((SECONDS + 900))
-until curl --max-time 5 -sf "$url/health" >/dev/null; do
+until coordinator_healthy "$url" "$generic_coordinator_cidfile"; do
   if (( SECONDS >= ready_deadline )); then
     echo "coordinator readiness timed out: $(curl --max-time 5 -s "$url/health" || true)" >&2
     docker logs --tail 30 "$coordinator_name" >&2
@@ -6127,6 +6160,7 @@ until curl --max-time 5 -sf "$url/health" >/dev/null; do
     { echo "coordinator exited:" >&2; docker logs --tail 30 "$coordinator_name" >&2; exit 1; }
   sleep 2
 done
+check_started_coordinator "${generic_coordinator_cidfile}"
 # Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
 # preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT

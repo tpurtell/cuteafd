@@ -28,7 +28,7 @@ use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 /// The tower's side of a request.
@@ -45,6 +45,18 @@ pub(super) struct Rowset<'r> {
     /// A single sequence wants the logits of its last rows; of several, each gets its last one.
     pub(super) logit_rows: usize,
     pub(super) taps: Vec<Rows>,
+}
+
+fn packed_taps(segments: &[prefill_packing::Segment], neural_slot: impl Fn(usize) -> Option<usize>) -> (Vec<Rows>, Vec<ContextRow>) {
+    let (mut taps, mut updates) = (Vec::new(), Vec::new());
+    for (n, segment) in segments.iter().enumerate() {
+        let Some(slot) = neural_slot(n) else { continue };
+        if segment.tap_rows == 0 { continue; }
+        taps.push(Rows { first: segment.end_row() - segment.tap_rows, rows: segment.tap_rows, to: segment.tap_offset });
+        let start = segment.start + segment.rows - segment.tap_rows;
+        updates.extend((0..segment.tap_rows).map(|row| ContextRow { slot, tap_row: segment.tap_offset + row, position: start + row }));
+    }
+    (taps, updates)
 }
 
 /// The part of `wanted` that lies in `unit`, counted from the unit's first row.
@@ -98,29 +110,7 @@ impl Runner for Units<'_, '_> {
     }
 }
 
-/// What the drafter knows of a request.
-#[derive(Default)]
-pub struct DraftState {
-    anchor: Option<u32>,
-    ready: bool,
-    /// Its context starts here: it is not part of a snapshot.
-    valid_from: usize,
-    confidence: Vec<f32>,
-}
-
-impl DraftState {
-    /// The context has the rows `start..` now.
-    fn extend(&mut self, start: usize, anchor: Option<u32>) {
-        if start == 0 || !self.ready { self.valid_from = self.valid_from.min(start); }
-        (self.ready, self.anchor) = (true, anchor);
-    }
-}
-
-impl scheduler::DraftState for DraftState {
-    fn pending_rows(&self) -> usize { usize::from(self.ready && self.anchor.is_some()) }
-    fn close(&mut self, token: u32) { self.anchor = Some(token); }
-    fn restored(&mut self, frontier: usize) { (self.ready, self.valid_from) = (false, frontier); }
-}
+pub use crate::shared::draft::state::DraftState;
 
 /// The sizes the plan has fixed.
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +179,13 @@ impl<'a, M> Backend<'a, M> {
             profile: RefCell::default(), failed: Cell::new(false) }
     }
 
+    /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
+    /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
+    pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
+        self.first_step().context("GLM-5.4's first step")?;
+        self.engine.record_graphs(reserves, placement)
+    }
+
     /// Runs `steps` without graphs.
     pub(super) fn eagerly<T>(&self, steps: impl FnOnce() -> Result<T>) -> Result<T> {
         let Some(graphs) = &self.engine.graphs else { return steps() };
@@ -207,6 +204,9 @@ impl<'a, M> Backend<'a, M> {
     #[cfg(test)]
     pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }
 
+    #[cfg(test)]
+    pub(super) fn host(&self) -> std::cell::RefMut<'_, Host<'a>> { self.host.borrow_mut() }
+
     /// A buffer of GPU `gpu`, once every step that is queued there has run.
     pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
         Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
@@ -216,9 +216,10 @@ impl<'a, M> Backend<'a, M> {
     fn terminate(&self) {
         if self.failed.replace(true) { return; }
         let mut host = self.host.borrow_mut();
-        let Host { spark, .. } = &mut *host;
         // A stream may wait for a reply that never comes; this releases it.
-        let mut spark = spark.take();
+        let mut spark = host.spark.take();
+        #[cfg(test)]
+        let test_exchange = host.test_exchange.take();
         let experts = host.pair().map(|pair| &pair.routes as &dyn TerminalOwner);
         // A drafter on GPU 1 and the stream of GPU 0 wait for each other, too.
         let drafter = host.drafter.as_ref().map(|drafter| &drafter.common as &dyn TerminalOwner);
@@ -226,10 +227,19 @@ impl<'a, M> Backend<'a, M> {
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
-        if let Some(spark) = &mut spark {
-            let _ = spark.terminal_drain_copies();
-            let _ = spark.terminal_release();
-        }
+        // Deregister all Spark RDMA MRs (including prefill RequestPlanes over `gpu.waves`)
+        // before `spark` drops and before `engine` can free `gpu.waves`.
+        let released = spark.as_mut().map_or(Ok(()), |spark| {
+            self.engine.lead().stream.device.run(|| {
+                spark.terminal_drain_copies()?;
+                spark.terminal_release()
+            })
+        });
+        if released.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
+        crate::shared::decode_graph::fatal_drain(released, "GLM-5.4");
+        drop(spark);
+        #[cfg(test)]
+        drop(test_exchange);
     }
 
     /// An error if anything that a step waits for has stopped. The scheduler asks before every round, and every step before it
@@ -440,24 +450,31 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
-    /// On two GPUs a unit gathers the pages of one sequence.
+    // Histories share a staging bank. Each owner writes every other page, starting at its rank.
+    fn packed_table_budget(&self) -> Option<prefill_packing::TableBudget> {
+        let pages = self.engine.layout.context.div_ceil(PAGE_ROWS);
+        (self.engine.gpus.len() == 2).then_some(prefill_packing::TableBudget([pages.div_ceil(2), pages / 2]))
+    }
+    fn packed_table_entries(&self, placement: &Placement) -> [usize; 2] {
+        let pages = placement.pages.len();
+        [pages.div_ceil(2), pages / 2]
+    }
     fn packed_limits(&self) -> Option<Limits> {
-        if self.engine.gpus.len() > 1 { return None; }
         let rows = self.sizes.prefill.rows;
         Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: self.drafts().then_some(TAP_ROWS) })
     }
     /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
     fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
-        let limits = self.checked_packed_limits()?.context("GLM-5.4 packs no prompts on two GPUs")?;
+        let limits = self.checked_packed_limits()?.context("GLM-5.4 packing is disabled")?;
         ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed GLM-5.4 prompt does not start at its end");
+        ensure!(self.packed_table_budget().is_none_or(|budget| budget.fits(sequences.iter().map(|seq| self.packed_table_entries(seq.placement)))),
+            "packed GLM-5.4 histories exceed staging");
         let segments = prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
-        let taps = segments.iter().filter(|s| s.tap_rows > 0).map(|s| Rows { first: s.end_row() - s.tap_rows, rows: s.tap_rows, to: s.tap_offset }).collect();
+        let (taps, updates) = packed_taps(&segments, |n| sequences[n].neural.then_some(sequences[n].placement.slot));
         let members = sequences.len();
         self.prefill(&mut sequences.iter_mut().map(|seq| (&mut *seq.placement, seq.tokens)).collect::<Vec<_>>(), 1, taps, pool)?;
-        let neural = || segments.iter().enumerate().filter(|(n, segment)| segment.tap_rows > 0 && sequences[*n].neural);
-        self.update_drafter(&neural().flat_map(|(n, s)| (0..s.tap_rows).map(move |row| (n, s, row))).map(|(n, s, row)| ContextRow {
-            tap_row: s.tap_offset + row, slot: sequences[n].placement.slot, position: s.start + s.rows - s.tap_rows + row }).collect::<Vec<_>>())?;
+        self.update_drafter(&updates)?;
         for (seq, segment) in sequences.iter_mut().zip(&segments).filter(|(seq, segment)| seq.neural && segment.tap_rows > 0) {
             seq.draft.extend(segment.start, seq.next);
         }
@@ -606,6 +623,18 @@ mod tests {
     }
 
     #[test]
+    fn packed_taps_keep_restored_positions_and_skip_non_neural_members() {
+        let limits = Limits { rows: 128, chunk_rows: 128, max_context: 1024, taps: Some(128) };
+        let chunks = [(63, 2), (0, 7), (257, 1)];
+        let segments = prefill_packing::plan(&chunks, &limits).unwrap();
+        let (taps, updates) = packed_taps(&segments, |n| [Some(4), None, Some(2)][n]);
+        assert_eq!(taps, [Rows { first: 0, rows: 2, to: 0 }, Rows { first: 9, rows: 1, to: 9 }]);
+        assert_eq!(updates, [(4, 0, 63), (4, 1, 64), (2, 9, 257)].map(|(slot, tap_row, position)| ContextRow { slot, tap_row, position }));
+        let exact = Limits { rows: PackingMode::Exact.unattested_route_cap().unwrap(), ..limits };
+        assert!(prefill_packing::plan(&chunks, &exact).is_err());
+    }
+
+    #[test]
     fn packed_prompts_get_the_logits_of_their_last_rows() {
         let set = Rowset { tokens: vec![7; 71], parts: vec![(0..50, 0, None), (50..51, 64, None), (51..71, 0, None)], logit_rows: 1, taps: Vec::new() };
         let jobs = jobs(&set);
@@ -647,15 +676,5 @@ mod tests {
         reserve(&mut pool, &[(0, 100, 1)]).unwrap();
         pool.commit(0, 100).unwrap();
         assert_eq!(pool.free(), before);
-    }
-
-    #[test]
-    fn a_restored_request_drafts_from_what_the_drafter_has_seen() {
-        let mut draft = DraftState::default();
-        scheduler::DraftState::restored(&mut draft, 500);
-        assert_eq!(scheduler::DraftState::pending_rows(&draft), 0);
-        draft.extend(500, None);
-        draft.extend(700, Some(9));
-        assert_eq!((draft.valid_from, scheduler::DraftState::pending_rows(&draft)), (500, 1));
     }
 }

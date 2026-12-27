@@ -11,6 +11,7 @@ use crate::shared::{
     token_io::SelectPlacement,
 };
 use cuteafd_api::openai::{InferenceChunk, NativeFailure, PrefixCacheSource};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_engine::media::MediaAdmission;
 use crate::shared::qwen::Encoder;
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
@@ -213,7 +214,7 @@ fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
 fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
-    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST, points: None }, entries, client)
+    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 }, entries, client)
 }
 
 /// What the plan of a launch has: the cards, the marks on each, and the main memory for snapshots.
@@ -223,6 +224,7 @@ struct Planned {
     host: u64,
     /// `--prefix-point-boundaries`, if the launch has it.
     points: Option<PointBoundaries>,
+    kv: MlaKvLayout,
 }
 
 fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
@@ -232,12 +234,12 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
 fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl FnOnce(&Client<'_>) + Send)
     -> Result<(Trace, (usize, usize))> {
     let mut counts = (0, 0);
-    let Planned { gpus, marks, host, points } = planned;
+    let Planned { gpus, marks, host, points, kv } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
     let watched = move |cfg: &Ling33Config| Watched { text: RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
-    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[] }, watched, |rig: Rig<'_, Watched>| {
+    on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[], kv }, watched, |rig: Rig<'_, Watched>| {
         let rig = rig.with_host(host).with_selector()?;
         let (backend, sizes) = (&rig.backend, rig.backend.sizes());
         let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);
@@ -339,6 +341,32 @@ fn requests_go_on_from_the_snapshots_that_the_loop_takes() -> Result<()> {
     Ok(())
 }
 
+/// The same with BMS records, on one GPU and on two: a turn goes on inside an open page, the prompt comes back whole, and two
+/// requests share steps while their pages fill up.
+#[test]
+fn requests_go_on_inside_open_pages_of_bms_records() -> Result<()> {
+    let first = text(300, 0);
+    for (gpus, kv) in [(1, MlaKvLayout::I4m), (2, MlaKvLayout::I4mRopeI8)] {
+        let calls = serve_on(Planned { gpus, marks: MARKS, host: HOST, points: None, kv }, 8, |client| {
+            let cold = client.ask(&first, 30);
+            assert_eq!((cold.prompt, cold.hit, cold.tokens), (300, 0, 30));
+            let turn = client.ask(&format!("{first}{}{}", cold.text, text(100, 1)), 8);
+            assert_eq!((turn.prompt, turn.hit, turn.tokens), (430, 329, 8));
+            let again = client.ask(&first, 8);
+            assert_eq!((again.prompt, again.hit, again.tokens), (300, 300, 8));
+            let (warm, new) = (client.send(&format!("{first}{}", text(150, 2)), 80), client.send(&text(200, 3), 80));
+            let (warm, new) = (warm.reply(), new.reply());
+            assert_eq!((warm.prompt, warm.hit, warm.tokens, new.prompt, new.hit, new.tokens), (450, 300, 80, 200, 0, 80));
+            let cache = client.rest(5, 0);
+            assert_eq!(numbers(&cache, ["hits", "restore_failures", "capture_skips"]), [3, 0, 0], "{cache}");
+        })?;
+        // The call behind a snapshot begins inside a page, and its first unit ends with it.
+        assert_eq!(calls, [[vec![(0, 256), (256, 44)], steps(300, 30)].concat(), [vec![(329, 101)], steps(430, 8)].concat(), steps(300, 8),
+            [vec![(300, 150)], steps(450, 80)].concat(), [vec![(0, 200)], steps(200, 80)].concat()], "{kv} on {gpus} GPUs");
+    }
+    Ok(())
+}
+
 /// With one snapshot of each kind on the card, a second prompt takes the place of the first one's. The first one is still
 /// in main memory, and the client that repeats it gets all of it back from there.
 #[test]
@@ -369,7 +397,7 @@ fn a_snapshot_that_the_card_gave_up_comes_back_from_main_memory() -> Result<()> 
 fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
     for gpus in [1, 2] {
         let prompt = text(300, 7);
-        let calls = serve_on(Planned { gpus, marks: 0, host: 0, points: None }, 0, |client| {
+        let calls = serve_on(Planned { gpus, marks: 0, host: 0, points: None, kv: MlaKvLayout::Fp8 }, 0, |client| {
             for _ in 0..2 {
                 let reply = client.ask(&prompt, 4);
                 assert_eq!((reply.prompt, reply.hit, reply.source, reply.tokens), (300, 0, "miss", 4), "{gpus} GPUs");
@@ -493,7 +521,7 @@ fn stills_restore_before_and_after_the_grid() -> Result<()> {
     let prefix = text(300, 1);
     let prompt = format!("{prefix}[:]{}", text(80, 2));
     let n = prompt.len() + first.tokens - 1;
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         let cold = c.picture(&prompt, &first).reply();
         assert_eq!((cold.hit, cold.prompt), (0, n));
@@ -519,7 +547,7 @@ fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
     let [image, _] = pictures()?;
     let plain = text(300, 5);
     let off = serve(8, |c| { assert_eq!(c.ask(&plain, 4).text, "AAAA"); })?;
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (on, counts) = serve_media(plan, 8, tower(usize::MAX), |c| {
         let pending = c.picture("[:]what", &image);
         // The same loop can serve the text to completion while the encoder is still pending.
@@ -535,7 +563,7 @@ fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
 fn a_still_crosses_a_prefill_unit_cold_and_after_a_text_restore() -> Result<()> {
     let [image, _] = ramps(640, 512)?;
     assert_eq!(image.tokens, 320);
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         let prompt = |prefix: &str| format!("{prefix}[:]{}", text(36, 2));
         let cold = c.picture(&prompt(&text(128, 1)), &image).reply();
@@ -557,7 +585,7 @@ fn a_turn_continues_after_a_still_only_if_the_image_matches() -> Result<()> {
     let [first, other] = pictures()?;
     let prompt = format!("{}[:]{}", text(300, 1), text(80, 2));
     let turn = format!("{prompt}{}", text(150, 4));
-    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None };
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
     let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
         assert_eq!(c.picture(&prompt, &first).reply().prompt, 388);
         let same = c.picture(&turn, &first).reply();
@@ -636,7 +664,7 @@ fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
 /// kind: two in flight with main memory, and without it one for every snapshot and two more.
 fn shared(host: u64, points: Option<PointBoundaries>) -> Planned {
     let marks = cuteafd_core::prefix::mark_slots_with_host(4, 8, 1, u64::MAX, host > 0) as usize;
-    Planned { gpus: 2, marks, host, points }
+    Planned { gpus: 2, marks, host, points, kv: MlaKvLayout::Fp8 }
 }
 
 /// The prefill calls of `rows` rows from row `from` on, in units, and what is left in a last call.
@@ -648,8 +676,7 @@ fn prefill(from: usize, rows: usize) -> Vec<(usize, usize)> { (from..from + rows
 /// that computed it. With main memory for snapshots and without. Off unless asked for, and nothing for a short system
 /// part.
 ///
-/// Not here: a cut that would fall into the rows of an image. The shared plan moves it in front of the image; a test with
-/// this family's images belongs here once it serves them (#1401).
+/// With this family's images: [`a_new_conversation_with_an_image_goes_on_at_the_first_user_message`] and the two tests behind it.
 #[test]
 fn a_new_conversation_goes_on_at_the_first_user_message() -> Result<()> {
     const SYSTEM: usize = 1101;
@@ -736,5 +763,129 @@ fn a_request_goes_on_at_the_start_of_one_of_the_last_messages() -> Result<()> {
         assert_eq!(calls, [[prefill(0, first), cold.clone()].concat(), [vec![(second, end - second)], steps(end, 4)].concat(),
             [vec![(reply, second - reply), (second, end - second)], steps(end, 4)].concat(), cold], "host {host}");
     }
+    Ok(())
+}
+
+/// The same with an image in the first user message, with main memory for snapshots and without. Another conversation
+/// behind the same tools and system prompt goes on at the first user message, whatever its image is, and runs the rows of
+/// the image behind the snapshot at their places in the grid ([`Rows`] compares every row of every call). Behind the first
+/// user message two conversations share nothing unless image and text are the same: another image under the same text
+/// goes on at the first user message and no further.
+#[test]
+fn a_new_conversation_with_an_image_goes_on_at_the_first_user_message() -> Result<()> {
+    const SYSTEM: usize = 1101;
+    let [first, second] = pictures()?;
+    let conversation = |salt: usize| format!("{}{USER}[:]{}", text(SYSTEM, 9), text(200, salt));
+    // The markers are a row each, and the image has its rows between them.
+    let prompt = SYSTEM + USER.len() + 2 + first.tokens + 200;
+    for host in [HOST, 0] {
+        let from = if host > 0 { "host" } else { "device" };
+        let (calls, encoded) = serve_media(shared(host, Some(PointBoundaries::Auto)), 8, tower(0), |client| {
+            let cold = client.picture(&conversation(1), &first).reply();
+            assert_eq!((cold.prompt, cold.hit, cold.source), (prompt, 0, "miss"), "host {host}");
+            let other = client.picture(&conversation(2), &first).reply();
+            assert_eq!((other.prompt, other.hit, other.source), (prompt, SYSTEM, from), "host {host}");
+            let changed = client.picture(&conversation(1), &second).reply();
+            assert_eq!((changed.prompt, changed.hit, changed.source), (prompt, SYSTEM, from), "host {host}");
+            let again = client.picture(&conversation(1), &first).reply();
+            assert_eq!((again.prompt, again.hit), (prompt, prompt), "host {host}");
+            // A conversation without an image shares the same start.
+            let plain = client.ask(&format!("{}{USER}{}", text(SYSTEM, 9), text(200, 1)), 4);
+            assert_eq!((plain.prompt, plain.hit, plain.source), (SYSTEM + USER.len() + 200, SYSTEM, from), "host {host}");
+            let cache = client.rest(5, 0);
+            eprintln!("host {host}, after five: {cache}");
+            assert_eq!(numbers(&cache, ["lookups", "hits", "exact_hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped"]),
+                [5, 4, 1, (3 * SYSTEM + prompt) as u64, 0, 0, 0], "host {host}: {cache}");
+        })?;
+        eprintln!("host {host}, calls: {calls:?}");
+        // Only the prompt that was there in full needed no image encoded.
+        assert_eq!(encoded, (3, 0), "host {host}");
+        let behind = [prefill(SYSTEM, prompt - SYSTEM), steps(prompt, 4)].concat();
+        let plain = SYSTEM + USER.len() + 200;
+        assert_eq!(calls, [[prefill(0, SYSTEM), behind.clone()].concat(), behind.clone(), behind, steps(prompt, 4),
+            [prefill(SYSTEM, plain - SYSTEM), steps(plain, 4)].concat()], "host {host}");
+    }
+    Ok(())
+}
+
+/// An image in front of the first user message, in the part that conversations share. The snapshot at the first user message
+/// has the image in it: a conversation with the same image goes on there, and its rows behind the image are at the places
+/// that follow the grid. One with another image at that place shares nothing, although every token is the same.
+#[test]
+fn a_shared_start_behind_an_image_is_shared_only_with_that_image() -> Result<()> {
+    let [first, second] = pictures()?;
+    let conversation = |salt: usize| format!("{}[:]{}{USER}{}", text(800, 9), text(300, 8), text(200, salt));
+    let system = 800 + 2 + first.tokens + 300;
+    let prompt = system + USER.len() + 200;
+    for host in [HOST, 0] {
+        let from = if host > 0 { "host" } else { "device" };
+        let (calls, encoded) = serve_media(shared(host, Some(PointBoundaries::Auto)), 8, tower(0), |client| {
+            let cold = client.picture(&conversation(1), &first).reply();
+            assert_eq!((cold.prompt, cold.hit, cold.source), (prompt, 0, "miss"), "host {host}");
+            let other = client.picture(&conversation(2), &first).reply();
+            assert_eq!((other.prompt, other.hit, other.source), (prompt, system, from), "host {host}");
+            let changed = client.picture(&conversation(3), &second).reply();
+            assert_eq!((changed.prompt, changed.hit, changed.source), (prompt, 0, "miss"), "host {host}");
+            // The second image has its own start by now.
+            let its_own = client.picture(&conversation(4), &second).reply();
+            assert_eq!((its_own.prompt, its_own.hit, its_own.source), (prompt, system, from), "host {host}");
+            let cache = client.rest(4, 0);
+            eprintln!("host {host}, after four: {cache}");
+            assert_eq!(numbers(&cache, ["lookups", "hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped"]),
+                [4, 2, 2 * system as u64, 0, 0, 0], "host {host}: {cache}");
+        })?;
+        eprintln!("host {host}, calls: {calls:?}");
+        // Where the snapshot has the image, nothing is encoded again.
+        assert_eq!(encoded, (2, 0), "host {host}");
+        let behind = [prefill(system, prompt - system), steps(prompt, 4)].concat();
+        let cold = [prefill(0, system), behind.clone()].concat();
+        assert_eq!(calls, [cold.clone(), behind.clone(), cold, behind], "host {host}");
+    }
+    Ok(())
+}
+
+/// No snapshot ends inside an image. A client goes away while the first unit of its prompt is computed, which ends in
+/// the middle of an image of 320 rows: nothing is kept, and the client that comes back computes all of it. (The 129 rows
+/// in front of the image could be kept; the loop skips the capture instead.) A client that goes away one unit later,
+/// behind the image, leaves a snapshot with the image in it, and the one that comes back goes on there, at the places
+/// that follow the grid.
+#[test]
+fn a_client_that_leaves_inside_an_image_leaves_no_snapshot() -> Result<()> {
+    let [image, _] = ramps(640, 512)?;
+    assert_eq!(image.tokens, 320);
+    // The opening marker is row 128, the image is rows 129 to 448, and the units end at rows 256 and 512.
+    let (inside, behind, rows) = (format!("{}[:]{}", text(128, 1), text(300, 2)), format!("{}[:]{}", text(128, 5), text(300, 6)), 128 + 2 + 320 + 300);
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST, points: None, kv: MlaKvLayout::Fp8 };
+    let (calls, _) = serve_media(plan, 8, tower(0), |client| {
+        let leave = |prompt: &str, at: usize| {
+            let (mut request, events) = native_request(prompt, 4);
+            request.media.push(image.clone());
+            *client.leaving.lock().unwrap() = Some((at, events));
+            client.queue.blocking_send(request).expect("the scheduler runs");
+        };
+        // At rest once the cache has looked up `lookups` requests: before that the loop has not seen the one that leaves.
+        let rest = |lookups: u64, requests: u64, parked: u64| loop {
+            let cache = client.rest(requests, parked);
+            if cache["lookups"] == lookups { break cache; }
+            std::thread::yield_now();
+        };
+        leave(&inside, 0);
+        let cache = rest(1, 0, 0);
+        eprintln!("after the client left inside the image: {cache}");
+        assert_eq!(numbers(&cache, ["capture_skips", "captures_prompt", "pages_retained"]), [1, 0, 0], "{cache}");
+        let back = client.picture(&inside, &image).reply();
+        assert_eq!((back.prompt, back.hit), (rows, 0));
+        leave(&behind, 256);
+        let cache = rest(3, 1, 1);
+        eprintln!("after the client left behind the image: {cache}");
+        let back = client.picture(&behind, &image).reply();
+        assert_eq!((back.prompt, back.hit), (rows, 512));
+        let cache = client.rest(2, 1);
+        assert_eq!(numbers(&cache, ["restore_failures", "capture_skips"]), [0, 1], "{cache}");
+    })?;
+    eprintln!("calls: {calls:?}");
+    let cold = [prefill(0, rows), steps(rows, 4)].concat();
+    assert_eq!((calls[0][0], &calls[1], calls[2][0]), ((0, 256), &cold, (0, 256)));
+    assert_eq!(calls[3], [vec![(512, rows - 512)], steps(rows, 4)].concat());
     Ok(())
 }

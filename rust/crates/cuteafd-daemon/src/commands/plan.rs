@@ -693,7 +693,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             resolved.insert("swa_kv_cache".into(), setting(defaults::selected(Some(swa.label()), None, "", "")));
         }
     }
-    if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+    if matches!(family, "hy4" | "ling33") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     if family == "ergo" && args.draft_fp8.is_none() {
@@ -823,6 +823,8 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
         "device_capacity_source": if args.memory.policy().gpu_cap.is_some() { "explicit: --gpu-memory-cap" } else { "simulated: RTX PRO 6000 CUDA total" },
         "measured_owners": "planner estimates; no live CUDA/context or fabric probe",
         "runtime_owner_items": owner_items,
+        "typical_card_baseline_beyond_tables_bytes": cuteafd_loader_placement::placement::reserve::untabled_baseline(
+            report.get("family").and_then(serde_json::Value::as_str).unwrap_or("")),
         "physical_sms": args.physical_sms,
     });
     value
@@ -930,8 +932,8 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("decode_graphs") {
         if let Some(value) = get("DECODE_GRAPHS") {
-            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "DECODE_GRAPHS must be on or off");
-            args.decode_graphs = value.clone();
+            anyhow::ensure!(matches!(value.as_str(), "on" | "off" | "auto"), "DECODE_GRAPHS must be on or off");
+            args.decode_graphs = value.clone(); // Which family takes auto: `resolve_family_config`.
         }
     }
     if !args.explicit_settings.contains("decode_graph_buckets") {
@@ -1229,8 +1231,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
             "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
-            // The same records, and the server's own refusal of BMS pages.
-            "ling33" => kv.mla = crate::families::ling33::options::mla_kv_cache(set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?).map_err(anyhow::Error::msg)?,
+            // The same records, and BMS pages.
+            "ling33" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -1470,8 +1472,13 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
         }
     }
     resolve_kv_config(args, family, cfg)?;
-    // Other families default to on. GLM-5.4 does not before a run with real weights has shown the gain.
-    if family == "glm54" && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
+    // Other families default to on. GLM-5.4 and Ling-3.3 do not before a run with real weights has shown the gain.
+    if matches!(family, "glm54" | "ling33") && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
+    if args.decode_graphs == "auto" {
+        anyhow::ensure!(family == "ling33", "DECODE_GRAPHS must be on or off");
+        // As the launcher plans it: the server records graphs where it can, and the programs of BMS pages have none.
+        args.decode_graphs = if args.kv.mla.is_bms() { "off" } else { "on" }.into();
+    }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
         && get("HOST_CACHE_BYTES").is_none()
@@ -1485,7 +1492,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)");
     }
     let glm = matches!(family, "glm5" | "mistral_large4");
-    if glm || matches!(family, "muse_glimmer" | "glm54") {
+    if glm || matches!(family, "muse_glimmer" | "glm54" | "ling33") {
         anyhow::ensure!(get("PREFILL_BATCH_TOKENS").is_none(), "unused configuration key: PREFILL_BATCH_TOKENS");
         if let Some(value) = get("MEDIA_CACHE_BYTES").filter(|_| args.media_cache_bytes.is_none()) {
             args.media_cache_bytes = Some(crate::shared::prefix::parse_bytes(value).map_err(anyhow::Error::msg)?);
@@ -4112,6 +4119,31 @@ mod tests {
         Ok(request.kv)
     }
 
+    /// As the launcher and the servers: these two run without graphs until they are asked for.
+    #[test]
+    fn decode_graphs_are_planned_where_the_family_records_them_unasked() {
+        let planned = |family: &str, config: &[(&str, &str)]| -> Result<String> {
+            let mut request = args(std::path::Path::new("/model"), 6, false);
+            let cfg = config.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+            resolve_config(&mut request, &cfg)?;
+            resolve_family_config(&mut request, family, &cfg)?;
+            Ok(request.decode_graphs)
+        };
+        for (family, graphs) in [("glm54", "off"), ("ling33", "off"), ("ling3", "on"), ("glm5", "on")] {
+            assert_eq!(planned(family, &[]).unwrap(), graphs, "{family}");
+            for asked in ["on", "off"] {
+                assert_eq!(planned(family, &[("DECODE_GRAPHS", asked)]).unwrap(), asked, "{family}");
+            }
+        }
+        // Only Ling-3.3's server and launcher take auto.
+        assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto")]).unwrap(), "on");
+        for record in ["i4m", "i4m:i8"] { assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto"), ("MLA_KV_CACHE", record)]).unwrap(), "off"); }
+        for (family, asked) in [("glm54", "auto"), ("glm5", "auto"), ("ling33", "true")] {
+            let error = planned(family, &[("DECODE_GRAPHS", asked)]).unwrap_err().to_string();
+            assert_eq!(error, "DECODE_GRAPHS must be on or off", "{family} {asked}");
+        }
+    }
+
     #[test]
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
@@ -4162,13 +4194,12 @@ mod tests {
         assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
         for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
-        // Ling-3.3 sizes what its server takes, and refuses BMS pages in the server's words.
-        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
-        for value in ["i4m", "i4m:i8"] {
-            let refused = format!("{:#}", resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap_err());
-            assert!(refused.ends_with(&crate::families::ling33::options::mla_kv_cache(Mla::parse_with_bms(value).unwrap()).unwrap_err()), "{refused}");
-            assert!(refused.contains(&format!("MLA_KV_CACHE={value} is refused")) && refused.contains("#1399"), "{refused}");
-        }
+        // Ling-3.3 sizes what its launcher offers, which is the same.
+        let offered = launcher.lines().find(|line| line.trim_start().starts_with("ling33) echo")).unwrap().split('\'').nth(1).unwrap()
+            .strip_prefix("MLA_KV_CACHE ").unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
+        for value in offered { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4741,17 +4772,19 @@ mod tests {
         }
     }
 
-    /// Hy4 plans also name their non-FP8 record so the launcher can assert plan == serve.
+    /// Hy4 and Ling-3.3 plans also name their non-FP8 record so the launcher can assert plan == serve.
     #[test]
-    fn a_hy4_plan_names_its_record_unless_it_is_fp8() {
-        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
-        for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
-            let mut request = args(std::path::Path::new("/model"), 0, false);
-            request.kv.mla = record;
-            let named = resolve_settings(&mut request, "hy4", &Default::default()).unwrap()
-                .remove("mla_kv_cache").map(|setting| setting.value);
-            assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{record}");
-            assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+    fn hy4_and_ling33_plans_name_their_record_unless_it_is_fp8() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I4m, I4mRopeI8, I8, I8RopeI8};
+        for family in ["hy4", "ling33"] {
+            for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8, I4m, I4mRopeI8] {
+                let mut request = args(std::path::Path::new("/model"), 0, false);
+                request.kv.mla = record;
+                let named = resolve_settings(&mut request, family, &Default::default()).unwrap()
+                    .remove("mla_kv_cache").map(|setting| setting.value);
+                assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{family} {record}");
+                assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+            }
         }
     }
 

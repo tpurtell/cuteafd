@@ -6,9 +6,12 @@ use crate::shared::{
     memory::{push_fitq2::{check_landing, RoutedPush, RtxSet}, push_fitq2_dense::check_group_landing, TEST_ARENA},
 };
 use cuteafd_loader_io::formats::{
-    fitq2::fixture::{int8row_record, linear_record, patterned_bytes, signs_record, write_package, PartSpec},
+    dense_trellis::TrellisSide,
+    fitq2::slots::code_kind,
+    fitq2::fixture::{int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
 };
-use cuteafd_loader_ling33::families::ling33::{catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{official_config, official_tensors}, Ling33Attention};
+use cuteafd_loader_ling33::families::ling33::{catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{fitq2_config, official_config, official_tensors, LOW_CODES},
+    Ling33Attention};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, testing::write_snapshot};
 use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
     RoutedLayerStaging};
@@ -60,7 +63,7 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
         records.push((name, layer, record));
     };
     let (hidden, wide) = (cfg.hidden, cfg.kda_width());
-    let core = ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+    let core = ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8", "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75"];
     let mut next = 0;
     let mut code = || { next += 1; core[next % core.len()] };
     for layer in 0..cfg.layers {
@@ -69,8 +72,11 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
         let signs = |of: &str| format!("L{layer}.in.{of}");
         for norm in ["input_layernorm", "post_attention_layernorm"] { put(at(&format!("{norm}.weight")), l, None, "BF16", &[hidden]); }
         if cfg.attention[layer] == Kda {
-            for name in ["q_proj", "k_proj", "v_proj"] {
-                put(at(&format!("attention.{name}.weight")), l, Some((code(), [wide, hidden], [128; 2], &signs("attn"))), "BF16", &[wide, hidden]);
+            // Layer 0 can stack Q+K like the stock package. Layer 1 exercises the mixed-code fallback.
+            let q = code();
+            let k = if layer == 0 { q } else { code() };
+            for (name, book) in [("q_proj", q), ("k_proj", k), ("v_proj", code())] {
+                put(at(&format!("attention.{name}.weight")), l, Some((book, [wide, hidden], [128; 2], &signs("attn"))), "BF16", &[wide, hidden]);
             }
             put(at("attention.o_proj.weight"), l, Some((code(), [hidden, wide], [128; 2], &signs("o"))), "BF16", &[hidden, wide]);
             for name in ["f_proj", "g_proj"] { put(at(&format!("attention.{name}.weight")), l, None, "BF16", &[wide, hidden]); }
@@ -719,4 +725,66 @@ fn pushed_sparks_match_mounted_ones() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A matrix in each code below 2 bits, written by stock FITQ 2.0.1 (`fixtures/fitq2_low_dense/make_cases.py`): what the
+/// loader puts on one card and on each of two has the values, row scales and signs that FITQ's own decoder reads.
+#[test]
+fn matrices_below_two_bits_load_as_fitq_decodes_them() {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cuteafd-loader-io/tests/fixtures/fitq2_low_dense");
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["model.safetensors", "model.safetensors.index.json", "fitq_manifest.json"] {
+        std::fs::copy(from.join(file), dir.path().join(file)).unwrap();
+    }
+    std::fs::write(dir.path().join("config.json"), fitq2_config().to_string()).unwrap();
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let expected = manifest(&view).unwrap().records.iter().map(|(name, record)| (name.clone(), record.shape.clone())).collect();
+    let decoded = std::fs::read(from.join("decoded.safetensors")).unwrap();
+    let start = 8 + u64::from_le_bytes(decoded[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&decoded[8..start]).unwrap();
+    let fitq = |name: &str| {
+        let [from, to] = [0, 1].map(|end| start + header[name]["data_offsets"][end].as_u64().unwrap() as usize);
+        &decoded[from..to]
+    };
+    for gpus in [1, 2] {
+        let mut codes = BTreeSet::new();
+        for gpu in 0..gpus {
+            let staging = plan_dense_staging(&view, &expected, CORE_WIDTHS, gpu, gpus, |stem| Card::split(gpus, stem)).unwrap();
+            let regions = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect::<Vec<_>>();
+            let mut sink = HostArenaSink::new(WeightArenaLayout::new("low", regions).unwrap());
+            Fitq2Stager::new(dir.path()).dense_projections(&staging, &mut sink).unwrap();
+            sink.verify_complete().unwrap();
+            for matrix in &staging {
+                let (name, [rows, columns]) = (&matrix.record_name, matrix.local_shape);
+                let code = code_kind(matrix.marker as usize).unwrap();
+                codes.insert(code);
+                let outputs = matrix.output_bands.iter().cloned().flatten().collect::<Vec<_>>();
+                let inputs = matrix.input_range.clone();
+                let at = |part: &str| sink.view_bytes(&format!("{}.{part}", matrix.stem)).unwrap();
+                let (tiles, scales) = at("trellis").split_at(matrix.tiles_bytes);
+                let tiles = tiles.chunks_exact(matrix.tile_bytes).map(|tile|
+                    low_tile(code, &tile.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>())).collect::<Vec<_>>();
+                // Blocks of 128 outputs over all inputs, or blocks of 128 inputs over all outputs.
+                let tile = |n: usize, k: usize| match matrix.side {
+                    TrellisSide::Output => (n / 8 * (columns / 16) + k) * 8 + n % 8,
+                    TrellisSide::Input => (k / 8 * (rows / 128) + n / 8) * 64 + k % 8 * 8 + n % 8,
+                };
+                let (values, width) = (fitq(name), matrix.global_shape[1]);
+                for (n, row) in outputs.iter().enumerate() {
+                    for (k, column) in inputs.clone().enumerate() {
+                        assert_eq!(tiles[tile(n / 16, k / 16)][n % 16 * 16 + k % 16], values[row * width + column],
+                            "{name} in {code}, card {gpu} of {gpus}: output {row}, input {column}");
+                    }
+                }
+                let stored = fitq(&format!("{name}.s_row"));
+                assert_eq!(scales, outputs.iter().flat_map(|row| stored[4 * row..][..4].to_vec()).collect::<Vec<_>>(), "{name}");
+                let sign = |negative: u8| if negative == 1 { 0xbc00u16 } else { 0x3c00 }.to_le_bytes();
+                let stored = fitq(&format!("{name}.inputs"));
+                assert_eq!(at("suh"), inputs.flat_map(|column| sign(stored[column])).collect::<Vec<_>>(), "{name}");
+                let stored = fitq(&format!("{name}.outputs"));
+                assert_eq!(at("svh"), outputs.iter().flat_map(|row| sign(stored[*row])).collect::<Vec<_>>(), "{name}");
+            }
+        }
+        assert_eq!(codes, LOW_CODES.into(), "{gpus} card(s)");
+    }
 }

@@ -21,9 +21,23 @@ pub enum Initializer {
     Blocks { block: usize, fill: Box<Fill> },
     /// The sources are BF16 and the view is FP32.
     WidenBf16,
+    /// Concatenate BF16 and F32 slices, expanding only the BF16 pieces.
+    F32Pieces,
+    /// Validate one aligned F32 slice before selecting rank-local F32 values.
+    HostF32 {
+        fill: Box<Fill>,
+    },
 }
 
 impl Initializer {
+    pub fn from_host_f32(
+        fill: impl Fn(&[u8], &mut [u8]) -> Result<()> + Copy + Send + Sync + 'static,
+    ) -> Self {
+        Self::HostF32 {
+            fill: Box::new(move |_, raw, dst| fill(raw, dst)),
+        }
+    }
+
     /// Capture inline parameters only. Scratch for input and output is shared
     /// with row decoding and tile transforms and charged before reception.
     pub fn new(
@@ -41,6 +55,7 @@ pub(super) struct Local {
     start: usize,
     bytes: usize,
     generated: bool,
+    pub(super) host: Option<Box<(Rect, usize)>>,
     block: usize,
     fill: Box<Fill>,
 }
@@ -79,7 +94,16 @@ impl Recipe {
             } = selected
                 .remove(name)
                 .with_context(|| format!("missing FITQ exact selection {name}"))?;
+            let from_host = matches!(initialize, Some(Initializer::HostF32 { .. }));
+            if from_host {
+                ensure!(
+                    sources.len() == 1 && target.bytes() % 4 == 0,
+                    "expected a single FITQ host source and F32 output for {name}"
+                );
+            }
+            let mut host = None;
             let generated = sources.is_empty();
+            let pieces = matches!(initialize, Some(Initializer::F32Pieces));
             let widen = matches!(initialize, Some(Initializer::WidenBf16));
             let wire = target.bytes() / if widen { 2 } else { 1 };
             let mut written = 0usize;
@@ -102,7 +126,17 @@ impl Recipe {
                             .is_some_and(|end| end as u64 <= part.byte_length),
                     "invalid FITQ source for {name}"
                 );
-                if widen {
+                let expand = pieces && dtype == Some(DType::Bf16);
+                if from_host || (pieces && !expand) {
+                    ensure!(
+                        dtype == Some(DType::F32)
+                            && [stride, columns.start, columns.end]
+                                .iter()
+                                .all(|at| at % 4 == 0),
+                        "{name}: expected whole F32 values"
+                    );
+                }
+                if widen || expand {
                     ensure!(
                         dtype == Some(DType::Bf16),
                         "{name}: only BF16 is widened, {} is {dtype:?}",
@@ -123,23 +157,50 @@ impl Recipe {
                     rows,
                     cols: columns,
                 };
+                if from_host {
+                    let at = self.tail;
+                    self.tail = at
+                        .checked_add(rect.bytes())
+                        .context("FITQ host tail overflow")?;
+                    host = Some(Box::new((rect, at)));
+                    continue;
+                }
                 let at = target.offset() + written;
+                let extent = rect
+                    .bytes()
+                    .checked_mul(if expand { 2 } else { 1 })
+                    .context("FITQ piece overflow")?;
                 written = written
-                    .checked_add(rect.bytes())
+                    .checked_add(extent)
                     .context("FITQ selection overflow")?;
                 ensure!(written <= wire, "excess FITQ data for {name}");
+                if expand {
+                    self.pinned = self.pinned.max(extent);
+                    self.fixes.push(packed::Fix::widen(at, extent));
+                }
                 self.exact.push((rect, at));
             }
             ensure!(
                 if generated {
-                    initialize.is_some() && !widen
+                    initialize.is_some() && !widen && !pieces
                 } else {
-                    written == wire && (!widen || target.bytes() % 4 == 0)
+                    from_host || (written == wire && (!widen || target.bytes() % 4 == 0))
                 },
                 "incomplete FITQ selection {name}"
             );
             match initialize {
-                None => {}
+                None | Some(Initializer::F32Pieces) => {}
+                Some(Initializer::HostF32 { fill }) => {
+                    self.pinned = self.pinned.max(target.bytes());
+                    self.local.push(Local {
+                        start: target.offset(),
+                        bytes: target.bytes(),
+                        generated: true,
+                        block: target.bytes(),
+                        host,
+                        fill,
+                    });
+                }
                 Some(Initializer::WidenBf16) => {
                     self.pinned = self.pinned.max(target.bytes());
                     self.fixes
@@ -158,6 +219,7 @@ impl Recipe {
                         start: target.offset(),
                         bytes: target.bytes(),
                         generated,
+                        host: None,
                         block,
                         fill,
                     });
@@ -178,7 +240,12 @@ impl Recipe {
             + self
                 .local
                 .iter()
-                .map(|l| std::mem::size_of_val(&*l.fill))
+                .map(|l| {
+                    std::mem::size_of_val(&*l.fill)
+                        + l.host.as_deref().map_or(0, |(r, _)| {
+                            size_of::<(Rect, usize)>() + r.name.capacity() + r.path.capacity()
+                        })
+                })
                 .sum::<usize>()
     }
 }
@@ -212,7 +279,11 @@ impl Local {
                     return Err(err);
                 }
             }
-            (self.fill)(offset, input, out)?;
+            let raw: &[u8] = match self.host.as_deref() {
+                Some((rect, start)) => &arena.validation()[*start..*start + rect.bytes()],
+                None => input,
+            };
+            (self.fill)(offset, raw, out)?;
             upload(at, block)?;
         }
         Ok(())

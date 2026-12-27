@@ -173,6 +173,11 @@ impl<'a> DraftProjections<'a> {
         !self.programs.is_empty() && self.programs.keys().all(|shape| self.live.contains_key(shape))
     }
 
+    /// Whether the specific admitted `(k, n)` shape has its zero-waste `*_live` twin bound.
+    pub fn has_live_shape(&self, k: usize, n: usize) -> bool {
+        self.live.contains_key(&(k, n))
+    }
+
     /// `*_live` program names a bucketed decode graph needs but the package lacks (sorted).
     /// An exported static twin not yet bound by [`Self::bind_static_live`] is not missing.
     pub fn missing_live(&self) -> Vec<String> {

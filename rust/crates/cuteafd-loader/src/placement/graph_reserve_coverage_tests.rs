@@ -40,9 +40,9 @@ fn model_family(model: &str) -> ExampleGraphFamily {
     if name.starts_with("qwen4-35b-a3b") {
         return ExampleGraphFamily::ReceiptGated("qwen4_moe");
     }
-    // Its decode graphs are off until a run with real weights has shown their gain.
-    if name.starts_with("glm-5.4-") {
-        return ExampleGraphFamily::ReceiptGated("glm54");
+    // Their decode graphs are off until a run with real weights has shown their gain.
+    for (prefix, family) in [("glm-5.4-", "glm54"), ("ling-3.3-flash-", "ling33")] {
+        if name.starts_with(prefix) { return ExampleGraphFamily::ReceiptGated(family); }
     }
     let family = [("muse-spark", "muse_spark"), ("kimi-k3", "kimi_k3"), ("mimo-v2", "mimo_v2"),
         ("step-5", "step5"), ("deepseek-v4.1", "deepseek_v41"), ("deepseek-v4-", "deepseek_v4"),
@@ -104,6 +104,13 @@ fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
         "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo", "nemochonk", "muse_glimmer"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
+}
+
+#[test]
+fn families_with_graphs_off_by_default_wait_for_a_measured_reserve() {
+    for (model, id) in [("wrldsuksgo2mars/GLM-5.4-FITQ2-K4", "glm54"), ("local/Ling-3.3-flash-FITQ2", "ling33")] {
+        assert!(matches!(model_family(model), ExampleGraphFamily::ReceiptGated(family) if family == id), "{model}");
+    }
 }
 
 #[test]
@@ -533,6 +540,11 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                     assert!(cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::reserve(&format!("{variant}{suffix}")).unwrap().bytes > 0);
                 }
                 assert!(cuteafd_loader_lfm3::serving_capacity::lfm3_graphs::policy(ranks, rank, true).unwrap().bytes > 0);
+                // Ling-3.3: an estimate from Ling-3.2 until its own graphs are measured, at both row budgets.
+                for rows in [64, 128] {
+                    let set = cuteafd_loader_ling33::families::ling33::admission::graph_working_set(ranks, rows);
+                    assert!(current_working_set(rank, set).unwrap().bytes > 0, "Ling-3.3 {ranks}x rows={rows}");
+                }
             }
         }
         for sequences in 0..=128 {

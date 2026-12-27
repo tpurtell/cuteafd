@@ -1033,6 +1033,7 @@ impl Fitq2Catalog {
             arena,
             scratch,
             max_output_rows,
+            decoded_host_bytes: 0,
         }))
     }
 }

@@ -64,7 +64,7 @@ pub struct DensePrecision {
     pub decode: Policy,
 }
 
-/// Resolved FITQ 2.0 dense programs, shared scratch, and 2-way `gate+up` INT8 decode stacks
+/// Resolved FITQ 2.0 dense programs, shared scratch, and 2-way INT8 decode stacks
 /// for one card's [`DenseProjectionStaging`] list (usable directly without a full [`Catalog`]).
 #[derive(Debug, Clone)]
 pub struct StagedDensePrograms {
@@ -72,9 +72,9 @@ pub struct StagedDensePrograms {
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch for an encoded `Kind::Linear` LM head (`None` when absent or decoded BF16).
     pub head_scratch: Option<ProjectionScratchLayout>,
-    /// Stacked 2-way INT8 decode bundles (`gate+up` on FFN, keyed by `gate_proj` stem).
+    /// INT8 decode of Q+K or gate+up, keyed by the first matrix's stem.
     pub stacks: BTreeMap<String, A8StackKey>,
-    /// `gate_proj+up_proj` 2-way stack keys whose stack program was absent in this build and fell back
+    /// Pairs whose stack program was absent in this build and fell back
     /// to individual INT8 decode programs (surfaced in `PlanReport::notes` and startup logs; never silent).
     pub unstacked_pairs: Vec<String>,
     /// Joined output buffer bytes for the widest INT8 decode stack on this card.
@@ -97,9 +97,9 @@ pub struct DenseCard {
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch for an encoded `Kind::Linear` LM head (card 0 only; `None` when head is BF16/decoded).
     pub head_scratch: Option<ProjectionScratchLayout>,
-    /// Stacked 2-way INT8 decode bundles (`gate+up` on FFN, keyed by `gate_proj` stem).
+    /// INT8 decode of Q+K or gate+up, keyed by the first matrix's stem.
     pub stacks: BTreeMap<String, A8StackKey>,
-    /// `gate_proj+up_proj` 2-way stack keys whose stack program was absent in this build and fell back
+    /// Pairs whose stack program was absent in this build and fell back
     /// to individual INT8 decode programs (surfaced in `PlanReport::notes` and startup logs; never silent).
     pub unstacked_pairs: Vec<String>,
     /// Joined output buffer bytes for the widest INT8 decode stack on this card.
@@ -425,27 +425,28 @@ fn layer_programs(
     Ok((layout, names))
 }
 
-/// Homogeneous 2-way INT8 decode stacks on one card:
-/// - Dense / shared FFN `gate_proj` + `up_proj` (2-way stack keyed by `gate_proj` stem;
-///   SparkInfer dense INT8 stacks support 2-way and 4-way only, so KDA `q/k/v` run unstacked).
-fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8StackKey>> {
+/// Each pair reads one input with the first matrix's signs. BF16 members are absent from staging.
+const PAIRS: [(&str, &str); 2] = [("q_proj", "k_proj"), ("gate_proj", "up_proj")];
+
+fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<A8StackKey, Vec<&str>>> {
     let by_stem: BTreeMap<&str, &DenseProjectionStaging> =
         staging.iter().map(|s| (s.stem.as_str(), s)).collect();
-    let mut out = BTreeMap::new();
-    for (stem, first) in &by_stem {
-        if let Some(prefix) = stem.strip_suffix("gate_proj") {
-            let Some(up) = by_stem.get(format!("{prefix}up_proj").as_str()) else {
-                continue;
-            };
-            if first.marker != up.marker || first.sign_in_record != up.sign_in_record {
+    let mut out = BTreeMap::<_, Vec<_>>::new();
+    for (&stem, first) in &by_stem {
+        let Some((prefix, name)) = stem.rsplit_once('.') else { continue };
+        for (left, right) in PAIRS {
+            if name != left { continue; }
+            let Some(second) = by_stem.get(format!("{prefix}.{right}").as_str()) else { continue };
+            if first.side != TrellisSide::Output || second.side != TrellisSide::Output
+                || first.local_shape != second.local_shape || first.input_range != second.input_range
+                || first.marker != second.marker || first.sign_in_record != second.sign_in_record
+            {
                 continue;
             }
             let (k, n, _, width, book) = key(first);
-            out.insert(
-                stem.to_string(),
-                A8StackKey::new(k, vec![n, up.local_shape[0]], width, book)
-                    .with_context(|| format!("{stem}: invalid gate+up stack"))?,
-            );
+            let stack = A8StackKey::new(k, vec![n, n], width, book)
+                .with_context(|| format!("{stem}: invalid {left}+{right} stack"))?;
+            out.entry(stack).or_default().push(stem);
         }
     }
     Ok(out)
@@ -537,15 +538,14 @@ fn resolve_card_staging_into(
 
     let (mut stacked, mut unstacked_pairs, mut joined_bytes) = (BTreeMap::new(), Vec::new(), 0usize);
     if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
-        let stacks = stacks(staging)?;
         let decode_rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
-        for stack in stacks.values().collect::<BTreeSet<_>>() {
-            let bundle = package_a8_stack(programs, stack, decode_rows)?;
+        for (stack, stems) in stacks(staging)? {
+            let bundle = package_a8_stack(programs, &stack, decode_rows)?;
             let named = bundle
                 .as_ref()
                 .map(|b| b.programs.each_ref().map(|n| live_program_name(n)));
             let live = match twins {
-                Twins::Listed => package_a8_stack_live(programs, stack, decode_rows)?
+                Twins::Listed => package_a8_stack_live(programs, &stack, decode_rows)?
                     .map(|live| live.programs),
                 Twins::Planned => named,
             };
@@ -553,16 +553,14 @@ fn resolve_card_staging_into(
                 scratch.cover_a8_decode_stack(decode_rows, stack.output(), bundle.scratch)?;
                 joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
                 bound.extend(bundle.programs.into_iter().chain(live));
-                stacked.extend(
-                    stacks
-                        .iter()
-                        .filter(|(_, k)| *k == stack)
-                        .map(|(stem, k)| (stem.clone(), k.clone())),
-                );
+                stacked.extend(stems.into_iter().map(|stem| (stem.to_owned(), stack.clone())));
             } else {
-                let count = stacks.values().filter(|k| *k == stack).count();
+                let pairs = PAIRS.iter().filter_map(|(left, right)| {
+                    let count = stems.iter().filter(|stem| stem.ends_with(left)).count();
+                    (count > 0).then(|| format!("{count} {left}+{right}"))
+                }).collect::<Vec<_>>().join(", ");
                 let note = format!(
-                    "card {gpu}: {} K{} N{:?} ({count} gate_proj+up_proj pair(s)) fell back to individual INT8 decode programs",
+                    "card {gpu}: {} K{} N{:?} ({pairs} pair(s)) fell back to individual INT8 decode programs",
                     stack.codebook(),
                     stack.input(),
                     stack.widths()
@@ -616,7 +614,7 @@ fn check_dense_refusals(
 }
 
 impl DenseCard {
-    /// Resolve FITQ 2.0 encoded dense scratch, 2-way `gate+up` INT8 decode stacks, and bound
+    /// Resolve FITQ 2.0 encoded dense scratch, 2-way INT8 decode stacks, and bound
     /// program names directly from one card's staging list (without requiring a full [`Catalog`]).
     pub fn resolve_staging(
         staging: &[DenseProjectionStaging],

@@ -57,49 +57,67 @@ fn admitted(planned: &mut Planned, peers: &[SocketAddr], installed: bool) -> Res
     Ok(admission)
 }
 
-/// One or two cards with one, two or four Sparks, mounted and pushed: the plan gives the cards the layers from 4 upwards
-/// and the Sparks the rest, and the admission asks every Spark for exactly what the plan charged it. One Spark has room
-/// for the experts of the 2 bpw package only, and two cards hold all of those unless told otherwise.
-#[test]
-fn every_layout_of_cards_and_sparks_is_planned_and_admitted() -> Result<()> {
-    for (cards, sparks, code, flags) in [(1, 1, BPW2, &[][..]), (1, 2, BPW4, &[]), (1, 4, BPW4, &[]), (2, 1, BPW2, &["--rtx-expert-layers", "40"]),
-        (2, 2, BPW4, &[]), (2, 4, BPW4, &[])] {
-        for pushed in [false, true] {
-            let case = format!("{cards} cards, {sparks} Sparks, {}", if pushed { "pushed" } else { "mounted" });
-            let fixture = on(cards, sparks, code, flags)?;
-            if pushed { fixture.in_sparknest(true)?; }
-            let mut planned = fixture.planned().with_context(|| case.clone())?;
-            let receivers = match &planned.transfer { None => 0, Some(Transfer::Single(_)) => 1, Some(Transfer::Pair(_)) => 2 };
-            assert_eq!((planned.launch.bank.sparks(), receivers), (sparks, if pushed { cards } else { 0 }), "{case}");
-            let (held, remote) = (planned.on_cards(), planned.on_sparks());
-            assert_eq!(held.iter().chain(&remote).copied().collect::<Vec<_>>(), (4..72).collect::<Vec<_>>(), "{case}");
-            assert!(!remote.is_empty() && planned.inputs.links.len() == 1, "{case}: {} layers on the cards", held.len());
-            // A push has its receiver on every Spark, and a mounted package what the serving owners cover.
-            assert!(planned.inputs.spark_experts[held.len()].iter().all(|charge| (charge.load > 0) == pushed), "{case}");
+/// A test of its own for each layout and way to load, so that they run at the same time. Each has a package of its own, where
+/// the Sparks' programs are written.
+macro_rules! layouts {
+    ($($name:ident: $cards:literal, $sparks:literal, $code:ident, $flags:expr, $pushed:literal;)*) => { $(
+        #[test]
+        fn $name() -> Result<()> { is_planned_and_admitted($cards, $sparks, $code, &$flags, $pushed) }
+    )* };
+}
 
-            let classes = classes_for_layers(&planned.launch.catalog.cfg, &remote);
-            let model = planned.spark_model()?;
-            assert_eq!(model.capacity() as usize, planned.launch.shape.most_rows(), "{case}");
-            let budgets = budget::available(&planned.admitted.solved, "spark", sparks)?;
-            for installed in [true, false] {
-                let admission = admitted(&mut planned, &fixture.args.peers, installed).with_context(|| case.clone())?;
-                let (layers, assignments) = admission.admitted();
-                assert_eq!((layers, assignments.len()), (remote.clone(), sparks), "{case}");
-                let owners = admission.execution_owners().context("the admission keeps no workspace")?;
-                for (rank, assignment) in assignments.iter().enumerate() {
-                    let workspace = planned.launch.bank.fitq().unwrap().spark_workspace_for(rank, &model.executions, &classes)?;
-                    assert_eq!((assignment.rank as usize, owners[rank].total()), (rank, workspace.total()), "{case}, Spark {rank}");
-                    let serve = assignment.resident_bytes + assignment.io.serve_owners(owners[rank])?;
-                    assert!(assignment.resident_bytes > 0 && serve <= budgets[rank] as u64, "{case}, Spark {rank}: {serve} of {}", budgets[rank]);
-                    // Halves and groups: every Spark of a layout holds as much as the others.
-                    assert_eq!(assignment.resident_bytes, assignments[0].resident_bytes, "{case}, Spark {rank}");
-                }
-                if installed {
-                    println!("{case}: {} layers on the cards, {} on the Sparks, {:.1} GiB of experts and {:.2} GiB of workspace a Spark, budget {:.1} GiB",
-                        held.len(), remote.len(), assignments[0].resident_bytes as f64 / (1u64 << 30) as f64,
-                        owners[0].total().unwrap_or(0) as f64 / (1u64 << 30) as f64, budgets[0] as f64 / (1u64 << 30) as f64);
-                }
-            }
+// One Spark has room for the experts of the 2 bpw package only, and two cards hold all of those unless told otherwise.
+layouts! {
+    one_card_and_one_spark_mounted: 1, 1, BPW2, [], false;
+    one_card_and_one_spark_pushed: 1, 1, BPW2, [], true;
+    one_card_and_two_sparks_mounted: 1, 2, BPW4, [], false;
+    one_card_and_two_sparks_pushed: 1, 2, BPW4, [], true;
+    one_card_and_four_sparks_mounted: 1, 4, BPW4, [], false;
+    one_card_and_four_sparks_pushed: 1, 4, BPW4, [], true;
+    two_cards_and_one_spark_mounted: 2, 1, BPW2, ["--rtx-expert-layers", "40"], false;
+    two_cards_and_one_spark_pushed: 2, 1, BPW2, ["--rtx-expert-layers", "40"], true;
+    two_cards_and_two_sparks_mounted: 2, 2, BPW4, [], false;
+    two_cards_and_two_sparks_pushed: 2, 2, BPW4, [], true;
+    two_cards_and_four_sparks_mounted: 2, 4, BPW4, [], false;
+    two_cards_and_four_sparks_pushed: 2, 4, BPW4, [], true;
+}
+
+/// The plan gives the cards the layers from 4 upwards and the Sparks the rest, and the admission asks every Spark for exactly
+/// what the plan charged it.
+fn is_planned_and_admitted(cards: usize, sparks: usize, code: Code, flags: &[&str], pushed: bool) -> Result<()> {
+    let case = format!("{cards} cards, {sparks} Sparks, {}", if pushed { "pushed" } else { "mounted" });
+    let fixture = on(cards, sparks, code, flags)?;
+    if pushed { fixture.in_sparknest(true)?; }
+    let mut planned = fixture.planned().with_context(|| case.clone())?;
+    let receivers = match &planned.transfer { None => 0, Some(Transfer::Single(_)) => 1, Some(Transfer::Pair(_)) => 2 };
+    assert_eq!((planned.launch.bank.sparks(), receivers), (sparks, if pushed { cards } else { 0 }), "{case}");
+    let (held, remote) = (planned.on_cards(), planned.on_sparks());
+    assert_eq!(held.iter().chain(&remote).copied().collect::<Vec<_>>(), (4..72).collect::<Vec<_>>(), "{case}");
+    assert!(!remote.is_empty() && planned.inputs.links.len() == 1, "{case}: {} layers on the cards", held.len());
+    // A push has its receiver on every Spark, and a mounted package what the serving owners cover.
+    assert!(planned.inputs.spark_experts[held.len()].iter().all(|charge| (charge.load > 0) == pushed), "{case}");
+
+    let classes = classes_for_layers(&planned.launch.catalog.cfg, &remote);
+    let model = planned.spark_model()?;
+    assert_eq!(model.capacity() as usize, planned.launch.shape.most_rows(), "{case}");
+    let budgets = budget::available(&planned.admitted.solved, "spark", sparks)?;
+    for installed in [true, false] {
+        let admission = admitted(&mut planned, &fixture.args.peers, installed).with_context(|| case.clone())?;
+        let (layers, assignments) = admission.admitted();
+        assert_eq!((layers, assignments.len()), (remote.clone(), sparks), "{case}");
+        let owners = admission.execution_owners().context("the admission keeps no workspace")?;
+        for (rank, assignment) in assignments.iter().enumerate() {
+            let workspace = planned.launch.bank.fitq().unwrap().spark_workspace_for(rank, &model.executions, &classes)?;
+            assert_eq!((assignment.rank as usize, owners[rank].total()), (rank, workspace.total()), "{case}, Spark {rank}");
+            let serve = assignment.resident_bytes + assignment.io.serve_owners(owners[rank])?;
+            assert!(assignment.resident_bytes > 0 && serve <= budgets[rank] as u64, "{case}, Spark {rank}: {serve} of {}", budgets[rank]);
+            // Halves and groups: every Spark of a layout holds as much as the others.
+            assert_eq!(assignment.resident_bytes, assignments[0].resident_bytes, "{case}, Spark {rank}");
+        }
+        if installed {
+            println!("{case}: {} layers on the cards, {} on the Sparks, {:.1} GiB of experts and {:.2} GiB of workspace a Spark, budget {:.1} GiB",
+                held.len(), remote.len(), assignments[0].resident_bytes as f64 / (1u64 << 30) as f64,
+                owners[0].total().unwrap_or(0) as f64 / (1u64 << 30) as f64, budgets[0] as f64 / (1u64 << 30) as f64);
         }
     }
     Ok(())
@@ -363,8 +381,21 @@ fn a_spark_that_cannot_be_reached_ends_the_start_before_the_card_loads() -> Resu
         let error = format!("{error:#}");
         assert!(!ran.get() && error.contains(&gone.to_string()) && error.contains("The cards have not started loading the text model"), "{error}");
         assert!(error.contains("no Spark goes on loading for this start"), "{error}");
-        // The Spark that was reached got no request, so it has nothing to load.
-        if let Some(listener) = workers.listeners.first() { assert!(closed(&mut accept(listener)?), "the first Spark got a request"); }
+        // The Spark that was reached got no request, so it has nothing to load. The Sparks are connected at the same time, and
+        // the one that refuses ends the others' attempts: the first may not have been connected at all. The start has ended,
+        // so no connection comes later.
+        if let Some(listener) = workers.listeners.first() {
+            listener.set_nonblocking(true)?;
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(GUARD))?;
+                    assert!(closed(&mut stream), "the first Spark got a request");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(())
 }

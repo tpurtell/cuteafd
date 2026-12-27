@@ -253,6 +253,244 @@ impl RequestPlane {
     }
 }
 
+/// Inputs for one Spark expert wave dispatched through [`PrefillRequestPlanes::send`].
+///
+/// Format-agnostic: carries raw wire row width and a caller-supplied request builder
+/// so families with different expert formats or wire encodings share the exact same
+/// prefill in-place vs decode host-staged dispatch path.
+pub struct WaveSend {
+    /// `true` for decode/verify (always host-staged via [`Waves::send`] for strict
+    /// `spec == decode` bitwise invariance); `false` for prefill (uses the slot's
+    /// registered [`RequestPlane`] via [`Waves::send_from`]).
+    pub decode: bool,
+    /// Prefill flight slot (`0..planes.len()`) when `!decode`; must be `0` when `decode`.
+    pub slot: usize,
+    /// Live rows in this wave.
+    pub rows: usize,
+    /// Top-k routed experts per row.
+    pub topk: usize,
+    /// Wire bytes per row (e.g. `hidden + hidden / 32` for FP8 K32, `hidden * 2` for BF16).
+    pub wire_row_bytes: usize,
+    /// Device buffers in staging order: `[route_ids, route_weights, wire_input]`.
+    pub sources: [CuteafdDeviceBuffer; 3],
+    /// Optional packed-prefill request origins (used to compute `combined_reply` and
+    /// applied identically to the built request on both staged and in-place sends).
+    pub origins: Option<Arc<crate::shared::prefill_pipeline::ReplyOrigins>>,
+}
+
+/// Per-prefill-slot [`RequestPlane`] registry shared by families whose prefill slots
+/// send expert input rows directly from GPU memory ([`Waves::send_from`]) while
+/// keeping decode/verify waves host-staged ([`Waves::send`]).
+pub struct PrefillRequestPlanes {
+    planes: Vec<RequestPlane>,
+}
+
+impl PrefillRequestPlanes {
+    /// Registers one [`RequestPlane`] per prefill slot from `(plane, allocation)` pairs,
+    /// verifying host-page containment, identical device ownership, and pairwise disjointness
+    /// across all slots.
+    ///
+    /// # Safety
+    /// As [`RequestPlane::new`] for every `(plane, allocation)` pair.
+    pub unsafe fn new(
+        slots: impl IntoIterator<Item = (CuteafdDeviceBuffer, CuteafdDeviceBuffer)>,
+    ) -> Result<Self> {
+        let mut planes: Vec<RequestPlane> = Vec::new();
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (slot, (plane, allocation)) in slots.into_iter().enumerate() {
+            // SAFETY: forwarded from caller.
+            let rp = unsafe { RequestPlane::new(plane, allocation) }
+                .with_context(|| format!("Spark prefill request plane for slot {slot}"))?;
+            let slice = rp.slice();
+            let start = slice.ptr as usize;
+            let end = start
+                .checked_add(slice.bytes)
+                .context("Spark prefill request plane extent overflow")?;
+            if let Some(first) = planes.first() {
+                ensure!(
+                    slice.device_id == first.slice().device_id,
+                    "Spark prefill request plane slot {slot} is on GPU {}, expected GPU {}",
+                    slice.device_id,
+                    first.slice().device_id
+                );
+            }
+            for &(other_slot, other_start, other_end) in &spans {
+                ensure!(
+                    end <= other_start || other_end <= start,
+                    "Spark prefill request plane slot {slot} overlaps slot {other_slot}"
+                );
+            }
+            spans.push((slot, start, end));
+            planes.push(rp);
+        }
+        Ok(Self { planes })
+    }
+
+    /// Registers one [`RequestPlane`] per prefill wave [`crate::shared::memory::weight_arena::DeviceArena`]
+    /// over its named `field` buffer (e.g. `"wire"`), backed by each arena's raw physical allocation.
+    ///
+    /// # Safety
+    /// As [`RequestPlane::new`] for each arena's `field` slice and backing allocation.
+    pub unsafe fn from_arenas<'a>(
+        arenas: &[crate::shared::memory::weight_arena::DeviceArena<'a, cuteafd_core::memory_layout::arena_class::ReadWrite>],
+        field: &str,
+    ) -> Result<Self> {
+        let slots = arenas
+            .iter()
+            .enumerate()
+            .map(|(slot, arena)| {
+                let view = arena.layout().view(field).with_context(|| {
+                    format!(
+                        "prefill wave arena {} (slot {slot}) has no buffer {field}",
+                        arena.layout().id()
+                    )
+                })?;
+                let plane = crate::shared::prefix::view(
+                    arena.allocation().buffer,
+                    view.offset(),
+                    view.bytes(),
+                )?;
+                Ok((plane, arena.allocation().raw_buffer()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // SAFETY: forwarded from caller.
+        unsafe { Self::new(slots) }
+    }
+
+    /// Number of registered prefill slot planes.
+    pub fn len(&self) -> usize {
+        self.planes.len()
+    }
+
+    /// Whether zero prefill slot planes are registered.
+    pub fn is_empty(&self) -> bool {
+        self.planes.is_empty()
+    }
+
+    /// The registered [`RequestPlane`] for prefill `slot`, if present.
+    pub fn slot(&self, slot: usize) -> Option<&RequestPlane> {
+        self.planes.get(slot)
+    }
+
+    /// Combined-reply eligibility for a wave of `rows` rows, honoring packed `origins`
+    /// identically on staged (`Waves::send`) and in-place (`Waves::send_from`) dispatches.
+    pub fn combined_reply(
+        rows: usize,
+        decode: bool,
+        origins: Option<&crate::shared::prefill_pipeline::ReplyOrigins>,
+    ) -> bool {
+        let kind = if decode {
+            cuteafd_transport::ExpertV2SourceKind::Decode
+        } else {
+            cuteafd_transport::ExpertV2SourceKind::Prefill
+        };
+        origins.map_or_else(
+            || single_reply_eligible(rows, kind),
+            crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible,
+        )
+    }
+
+    /// Resolves the [`RequestPlane`] to use for a wave:
+    /// - Decode/verify (`decode == true`): always returns `Ok(None)` so decode stays
+    ///   strictly host-staged (`Waves::send`) for bitwise `spec == decode` invariance.
+    /// - Prefill (`decode == false`): returns `Ok(Some(plane))` after verifying `slot`
+    ///   is in bounds and `input` matches the registered plane's address, extent, and device.
+    pub fn select(
+        &self,
+        decode: bool,
+        slot: usize,
+        input: CuteafdDeviceBuffer,
+    ) -> Result<Option<&RequestPlane>> {
+        if decode {
+            ensure!(slot == 0, "Spark decode wave must use slot 0, got {slot}");
+            return Ok(None);
+        }
+        let plane = self.planes.get(slot).with_context(|| {
+            format!(
+                "Spark prefill slot {slot} exceeds {} registered request plane(s)",
+                self.planes.len()
+            )
+        })?;
+        let slice = plane.slice();
+        ensure!(
+            slice.ptr == input.ptr && slice.device_id == input.device_id && slice.bytes == input.bytes,
+            "Spark prefill slot {slot} wire buffer ({:p}, {} B, gpu {}) differs from registered RequestPlane ({:p}, {} B, gpu {})",
+            input.ptr,
+            input.bytes,
+            input.device_id,
+            slice.ptr,
+            slice.bytes,
+            slice.device_id
+        );
+        Ok(Some(plane))
+    }
+
+    /// Dispatches one Spark expert wave on `waves`:
+    /// - Prefill (`!send.decode`) sends via [`Waves::send_from`] against the slot's
+    ///   registered [`RequestPlane`].
+    /// - Decode/verify (`send.decode`) stays host-staged via [`Waves::send`].
+    ///
+    /// Computes `combined_reply` and applies `send.origins` identically on both paths.
+    ///
+    /// # Safety
+    /// - `send.sources` hold live device buffers on `stream`'s device written in `stream`
+    ///   order before this call.
+    /// - For prefill (`!send.decode`), `stream` is the single writer stream for this plane
+    ///   and the slot's wire buffer is not rewritten before the returned ticket is landed
+    ///   via [`Waves::land`].
+    /// - Every plane's backing allocation outlives `waves` and its transport MR registrations.
+    pub unsafe fn send(
+        &self,
+        waves: &mut Waves<'_>,
+        send: WaveSend,
+        stream: *mut c_void,
+        build: BuildRequest,
+    ) -> Result<WaveTicket> {
+        let combined = Self::combined_reply(send.rows, send.decode, send.origins.as_deref());
+        let origins = send.origins;
+        let build: BuildRequest = Box::new(move |routes, wire| {
+            let mut request = build(routes, wire)?;
+            if let Some(origins) = origins {
+                origins.apply(&mut request)?;
+            }
+            Ok(request)
+        });
+        let layout = RouteStaging::new(send.rows, send.topk, send.wire_row_bytes)?;
+        let payload_bytes = waves.compact_payload(send.rows);
+        match self.select(send.decode, send.slot, send.sources[2])? {
+            Some(plane) => {
+                // SAFETY: forwarded from caller; `select` verified `plane.slice() == send.sources[2]`.
+                unsafe {
+                    waves.send_from(
+                        send.rows,
+                        payload_bytes,
+                        layout,
+                        [send.sources[0], send.sources[1]],
+                        plane,
+                        stream,
+                        combined,
+                        build,
+                    )
+                }
+            }
+            None => {
+                // SAFETY: forwarded from caller; decode/verify stays strictly host-staged.
+                unsafe {
+                    waves.send(
+                        send.rows,
+                        payload_bytes,
+                        layout,
+                        send.sources,
+                        stream,
+                        combined,
+                        build,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
 pub fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
     ensure!(payload_bytes > 0 && payload_bytes <= capacity,
@@ -2061,6 +2299,279 @@ impl Drop for Waves<'_> {
         }
         // No wave of this exchange is out any more: its planes take sends again.
         for (_, out) in self.sent_from.drain(..) { out.store(false, Ordering::Relaxed); }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    //! CPU-only mock Spark exchange over a real [`super::Waves`] worker thread,
+    //! capturing every dispatched [`ExpertProtocolV2Request`] and its optional
+    //! GPUDirect [`cuteafd_transport::DevicePayload`] without real hardware or RDMA.
+    use super::*;
+    use std::sync::Mutex;
+
+    /// One request dispatched by the real [`Waves`] worker to its transport.
+    #[derive(Debug, Clone)]
+    pub struct CapturedWave {
+        pub header: cuteafd_transport::ExpertProtocolV2RequestHeader,
+        pub rows: Vec<cuteafd_transport::ExpertProtocolV2RowDescriptor>,
+        pub routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>,
+        pub hidden_payload: Vec<u8>,
+        pub device_payload: Option<cuteafd_transport::DevicePayload>,
+        pub landing: Option<Vec<cuteafd_transport::LandingSlice>>,
+    }
+
+    struct EmptyFrame;
+    impl ReplyFrame for EmptyFrame {
+        fn len(&self) -> usize { 0 }
+        fn device_address(&self) -> Option<u64> { None }
+    }
+
+    struct CaptureTransport {
+        sends_device: bool,
+        captured: Arc<Mutex<Vec<CapturedWave>>>,
+    }
+
+    impl Transport for CaptureTransport {
+        type Wave = ();
+        type Frame = EmptyFrame;
+        fn dispatch(
+            &mut self,
+            request: &ExpertProtocolV2Request,
+            landing: Option<&[cuteafd_transport::LandingSlice]>,
+        ) -> Result<()> {
+            // Copy `hidden_payload` into an owned Vec so staged sends release their
+            // `StagingArena` view immediately, matching real verbs transport semantics.
+            self.captured.lock().unwrap().push(CapturedWave {
+                header: request.header.clone(),
+                rows: request.rows.clone(),
+                routes: request.routes.clone(),
+                hidden_payload: request.hidden_payload.to_vec(),
+                device_payload: request.device_payload(),
+                landing: landing.map(|s| s.to_vec()),
+            });
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+            _wave: &mut (),
+            _sink: &mut dyn FnMut(usize, u32, EmptyFrame) -> Result<()>,
+        ) -> Result<Option<u8>> {
+            Ok(Some(1))
+        }
+        fn timeout(&self) -> Duration { Duration::from_secs(30) }
+        fn abandon(&mut self) {}
+        fn retained_reply_slots(&self) -> Vec<usize> { vec![0] }
+        fn sends_device_payloads(&self) -> bool { self.sends_device }
+    }
+
+    /// Manifest JSON entry for a CPU-fixture stub of `expert_reply_reduce` so
+    /// [`Waves::reduce`] executes through [`ReplyReduction`] without CUDA kernels.
+    pub fn reply_reduce_manifest_entry(capacity_rows: usize) -> serde_json::Value {
+        serde_json::json!({
+            "name": "expert_reply_reduce",
+            "pointers": [
+                {"name": "p0"}, {"name": "p1"}, {"name": "p2"}, {"name": "p3"},
+                {"name": "p4"}, {"name": "p5"}, {"name": "p6"}, {"name": "p7"},
+                {"name": "shared"}, {"name": "out"}, {"name": "mode"}
+            ],
+            "scalars": [
+                {"type": "int32"}, {"type": "int32"}, {"type": "int32"},
+                {"type": "int32"}, {"type": "int32"}
+            ],
+            "capacity_rows": capacity_rows
+        })
+    }
+
+    /// Binds the CPU-fixture stub of `expert_reply_reduce` from `programs`.
+    pub fn bind_reply_reduce<'a>(
+        programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    ) -> Result<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>> {
+        Ok(std::rc::Rc::new(programs.bound(
+            "expert_reply_reduce",
+            &["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "shared", "out", "mode"],
+        )?))
+    }
+
+    /// Owns a live [`Waves`] backed by [`CaptureTransport`] plus its device intake
+    /// range and staging arenas. `waves` is declared first so it drops (and joins its
+    /// worker thread) before `_intake_range` is freed.
+    pub struct MockExchange<'a> {
+        pub waves: Waves<'a>,
+        captured: Arc<Mutex<Vec<CapturedWave>>>,
+        arenas: Vec<StagingArena>,
+        _intake_range: crate::shared::memory::DeviceAllocation<'a>,
+    }
+
+    impl<'a> MockExchange<'a> {
+        #[allow(clippy::too_many_arguments)]
+        pub fn new(
+            library: &'a Arc<NativeLibrary>,
+            device_id: i32,
+            slots: usize,
+            unit_rows: usize,
+            reply_row_bytes: usize,
+            topk: usize,
+            wire_row_bytes: usize,
+            sends_device: bool,
+            reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
+        ) -> Result<Self> {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let max_layout = RouteStaging::new(unit_rows, topk, wire_row_bytes)?;
+            let arenas: Vec<_> = (0..slots)
+                .map(|_| StagingArena::with_library(Arc::clone(library), max_layout.bytes))
+                .collect::<Result<_>>()?;
+            let arena_alias: Vec<usize> = arenas
+                .iter()
+                .map(|a| {
+                    library
+                        .cuda_host_buffer_device_alias(a.host())
+                        .map(|buf| buf.ptr as usize)
+                })
+                .collect::<Result<_>>()?;
+            library.cuda_set_device(device_id)?;
+            let intake_range = crate::shared::memory::DeviceAllocation::new(
+                library,
+                slots * unit_rows * reply_row_bytes,
+                crate::shared::memory::TEST,
+            )?;
+            let geometry = SlotGeometry::new(slots, unit_rows)?;
+            let storage = std::rc::Rc::new(ExchangeStorage {
+                control: HostAllocation::new(
+                    library,
+                    Counter::words(slots) * LINE,
+                    crate::shared::memory::TEST,
+                )?,
+                pull_block: None,
+                reply_reduce,
+                geometry: geometry.clone(),
+                prefill: true,
+                format: cuteafd_core::SparkReplyFormat::Bf16,
+            });
+            let words = Words {
+                base: storage.control.buffer.ptr as usize,
+                slots,
+            };
+            let mut native = Native {
+                transport: CaptureTransport {
+                    sends_device,
+                    captured: Arc::clone(&captured),
+                },
+                reply_formats: cuteafd_core::spark_reply::requested(),
+                reply_payloads: vec![0; slots],
+                prefill_rows: 0,
+                compressed_prefill_rows: 0,
+                mixed_decode_rows: 0,
+                timing: false,
+                arenas: arenas.clone(),
+                unstaged_rows: bytes::Bytes::from(vec![
+                    0u8;
+                    if sends_device { max_layout.bytes } else { 0 }
+                ]),
+                words,
+                pulls: Pulls { base: 0 },
+                slots,
+                ranks: 1,
+                row_bytes: reply_row_bytes,
+                landing: 1,
+                placed: true,
+                receiving: vec![(0, Vec::new(), Vec::new())],
+                retained: VecDeque::new(),
+            };
+            let (jobs, inbox) = mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name("mock-spark-exchange".into())
+                .spawn(move || {
+                    let (result, highest) =
+                        run_worker(&mut native, &inbox, Duration::from_secs(30), false);
+                    let result = finish_worker(&mut native, &inbox, result, highest);
+                    let frames = native.frames();
+                    (
+                        Box::new((native.transport, frames)) as Box<dyn std::any::Any + Send>,
+                        result,
+                    )
+                })?;
+            let waves = Waves {
+                library,
+                jobs: Some(Arc::new(jobs)),
+                worker: Some(worker),
+                _storage: storage,
+                words,
+                arenas: arenas.clone(),
+                arena_alias,
+                pulls: None,
+                pinned: 0,
+                ranges: vec![intake_range.buffer],
+                geometry,
+                layouts: vec![None; slots],
+                unread: vec![false; slots],
+                uses: vec![0; slots],
+                ranks: 1,
+                row_bytes: reply_row_bytes,
+                next_slot: 0,
+                sequence: 0,
+                outstanding: VecDeque::new(),
+                grouping: Vec::new(),
+                released: false,
+                in_place: sends_device,
+                sent_from: Vec::new(),
+            };
+            Ok(Self {
+                waves,
+                captured,
+                arenas,
+                _intake_range: intake_range,
+            })
+        }
+
+        /// Zeroes all pinned host staging arenas (only safe when no waves are in flight).
+        pub fn zero_staging(&self) {
+            for arena in &self.arenas {
+                // SAFETY: caller ensures no wave is currently reading the staging arena.
+                unsafe {
+                    std::ptr::write_bytes(arena.host().ptr.cast::<u8>(), 0, arena.bytes());
+                }
+            }
+        }
+
+        /// Inspects a byte slice of slot `slot`'s pinned host staging arena (for verifying
+        /// in-place sends did not copy wire bytes to the host).
+        pub fn staging_bytes(&self, slot: usize, offset: usize, len: usize) -> Result<Vec<u8>> {
+            let arena = self.arenas.get(slot).context("staging arena slot out of range")?;
+            ensure!(
+                offset.checked_add(len).is_some_and(|end| end <= arena.bytes()),
+                "staging slice {offset}..+{len} exceeds {}-byte arena",
+                arena.bytes()
+            );
+            // SAFETY: bounds checked above against the live pinned staging arena.
+            Ok(unsafe {
+                std::slice::from_raw_parts(arena.host().ptr.cast::<u8>().add(offset), len).to_vec()
+            })
+        }
+
+        /// Waits until `ticket` has been posted and marked `Landed` by the mock worker.
+        pub fn wait_landed(&self, ticket: &WaveTicket) -> Result<()> {
+            let started = Instant::now();
+            while !self.waves.landed(ticket) {
+                ensure!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "mock Spark exchange timed out waiting for wave {}",
+                    ticket.sequence
+                );
+                std::thread::yield_now();
+            }
+            Ok(())
+        }
+
+        /// Takes all waves captured so far.
+        pub fn take_captured(&self) -> Vec<CapturedWave> {
+            std::mem::take(&mut *self.captured.lock().unwrap())
+        }
+
+        /// Snapshot of all waves captured so far.
+        pub fn captured(&self) -> Vec<CapturedWave> {
+            self.captured.lock().unwrap().clone()
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
 use super::{
+    bms,
     graphs::Graphs,
     layers::{Buf, Join, Op, Schedule, Shape},
     memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
@@ -11,6 +12,8 @@ use super::{
     weights::Weights,
 };
 use crate::shared::{
+    bms_mla::open_pages::{CardPages, OpenPages},
+    bms_seal::{BmsSeal, PrefillSealer},
     decode_graph::sections::warm_with_retry,
     launch_grid::Fp8QuantizeGrid,
     memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag},
@@ -75,6 +78,8 @@ pub struct Cache<'a> {
     keys: Rc<Allocation<'a>>,
     /// For every index page its place in its sequence ([`IndexTable`]).
     logical: Rc<Allocation<'a>>,
+    /// BMS records: the rows of the pages that are still open.
+    pub open: Option<OpenPages<'a>>,
 }
 
 impl<'a> Cache<'a> {
@@ -84,7 +89,7 @@ impl<'a> Cache<'a> {
         let logical = (layout.index_history_pages + 1) * 4;
         Ok(Self { records: Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("ling33/records"))?),
             keys: Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("ling33/index-keys"))?),
-            logical: Rc::new(Allocation::new(device, logical, Tag::kv("ling33/index-pages"))?), layout })
+            logical: Rc::new(Allocation::new(device, logical, Tag::kv("ling33/index-pages"))?), layout, open: None })
     }
 
     pub fn records(&self) -> Buffer { self.records.buffer }
@@ -164,6 +169,8 @@ pub struct Frame {
     wave: usize,
     route: Route,
     pub tables: StepTables,
+    /// BMS records: what a prefill unit seals.
+    seals: Option<PrefillSealer>,
 }
 
 impl Frame {
@@ -182,6 +189,8 @@ impl Turns {
 /// Everything on one GPU.
 pub struct Gpu<'a> {
     rank: Rank,
+    /// BMS records: open pages, and the seals of the full ones.
+    pub(super) bms: Option<CardPages<'a>>,
     pub cache: Cache<'a>,
     pub states: States<'a>,
     pub weights: Weights<'a>,
@@ -282,7 +291,7 @@ impl<'a> Engine<'a> {
         let gpus = parts.len();
         ensure!(matches!(gpus, 1 | 2), "Ling-3.3 on {gpus} GPUs");
         let decode_route = Route::decode(plan.decode_rows)?;
-        let list = Schedule::new(&cfg, gpus, taps);
+        let list = Schedule::over(&cfg, gpus, taps, parts[0].cache.kv_cache);
         let rows = plan.decode_rows.max(plan.prefill_rows);
         let cache = &parts[0].cache;
         let state_rows = (0..parts[0].states.slots).map(|_| Cell::new(0)).collect();
@@ -319,10 +328,12 @@ impl<'a> Engine<'a> {
             let backing = gpu.weights.backing()?;
             out.push(Owner::device(backing.id, backing.buffer));
             out.extend(gpu.projections.owners(n));
-            for (id, table) in &gpu.uploaded {
-                let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(*table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
-                out.push(Owner { id: id.clone(), card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 });
-            }
+            let pinned = |id: String, table: Buffer| {
+                let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
+                Ok(Owner { id, card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 })
+            };
+            for (id, table) in &gpu.uploaded { out.push(pinned(id.clone(), *table)?); }
+            if let Some(bms) = &gpu.bms { out.extend(bms.owners(n, pinned)?); }
         }
         if let Some(halves) = &self.halves {
             out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
@@ -392,7 +403,7 @@ impl<'a> Engine<'a> {
         // The card says how many rows count, as before a step: all of the bucket. The next step says it anew.
         self.count_rows(rows, rows)?;
         // No graph holds a launch that takes the widths of the tables.
-        let frame = Frame { wave: 0, route: self.decode_route, tables: StepTables::extents(rows, self.layout.strides(1), spec) };
+        let frame = Frame { wave: 0, route: self.decode_route, tables: StepTables::extents(rows, self.layout.strides(1), spec), seals: None };
         let mut complete = true;
         graphs.cycle(|| {
             for section in &graphs.sections {
@@ -448,15 +459,29 @@ impl<'a> Engine<'a> {
         let bucket = self.bucket(live);
         self.issue(0, || {
             self.count_rows(live, bucket)?;
+            self.open_slots(true, || bms::step(spans))?;
             // Rows that may be rejected change no state before `commit`.
-            self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? }, spans, !spec)
+            self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)?, seals: None }, spans, !spec)
         })
     }
 
-    /// Uploads the tables of the prefill unit in flight slot `slot`.
-    pub fn begin_prefill(&self, slot: usize, pool: &IndexTable, spans: &[Span<'_>]) -> Result<Frame> {
+    /// With BMS records, tells every GPU in whose open page each row of the next step goes.
+    fn open_slots(&self, decode: bool, slots: impl FnOnce() -> Result<Vec<i32>>) -> Result<()> {
+        // Both GPUs have the open pages of the same requests.
+        if self.lead().bms.is_none() { return Ok(()); }
+        let slots = slots()?;
+        self.gpus.iter().try_for_each(|gpu| gpu.upload(gpu.bms()?.slots(decode)?, bytes(&slots)))
+    }
+
+    /// Uploads the tables of the prefill unit in flight slot `slot`. `ends`: where the call ends for each of `spans`.
+    pub fn begin_prefill(&self, slot: usize, pool: &IndexTable, spans: &[Span<'_>], ends: &[usize]) -> Result<Frame> {
         ensure!(spans.iter().map(|span| span.rows).sum::<usize>() <= self.prefill_rows, "Ling-3.3 prefill unit of more than {} rows", self.prefill_rows);
-        self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)? }, spans, true)
+        let seals = self.lead().bms.as_ref().map(|_| {
+            let (slots, seals) = bms::unit(spans, ends)?;
+            self.open_slots(false, || Ok(slots))?;
+            Ok::<_, anyhow::Error>(seals)
+        }).transpose()?;
+        self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)?, seals }, spans, true)
     }
 
     /// `last`: the rows of `spans` are final, and the states have them once the step has run.
@@ -512,6 +537,12 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
+
+    /// Whether the records are BMS pages, which are sealed when they are full.
+    pub fn bms_pages(&self) -> bool { self.lead().bms.is_some() }
+
+    /// Seals the pages that accepted rows have completed, in all MLA layers of every GPU.
+    pub fn seal_committed(&self, seals: &[BmsSeal]) -> Result<()> { self.gpus.iter().try_for_each(|gpu| gpu.bms()?.seal_committed(0, seals)) }
 
     /// Queues the launches `ops` of a step or unit, on both GPUs. A whole decode step runs as graphs, if there are any.
     pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
@@ -627,6 +658,8 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            // The rows of a decode step are sealed once they are accepted ([`Self::seal_committed`]).
+            Op::Seal { n: layer, after } => frame.seals.as_ref().map_or(Ok(()), |seals| gpu.bms()?.seal(0, gpu.cache.local(layer)?, seals, after)),
             Op::SendExperts { .. } | Op::LandExperts { .. } | Op::Embed | Op::Tap { .. } | Op::Head => bail!("{op:?} needs the host"),
             Op::Share => self.send_rows(n, 0, frame.wave, Buf::Hidden, hidden),
             Op::Hand { owner } => self.send_rows(n, owner, frame.wave, Buf::Delta, hidden),
@@ -718,8 +751,17 @@ impl<'a> Gpu<'a> {
             states: States::new(device, states)?,
             stream: Rc::new(Stream::new(device)?),
             turns: Turns::default(),
-            rank, weights, projections, decode, prefill, commit, uploaded: Vec::new(),
+            rank, weights, projections, decode, prefill, commit, uploaded: Vec::new(), bms: None,
         };
+        if rank.kv.is_bms() {
+            let layout = &out.cache.layout;
+            let banks = (0..layout.banks).map(|bank| { let range = layout.bank(bank); view(out.cache.records(), range.start, range.len()) }).collect::<Result<_>>()?;
+            let extent = bms::Rows { sequences: extent.sequences, decode: plan.decode_rows, unit: plan.prefill_rows };
+            // SAFETY: the banks are those of this GPU's cache, which only its own stream writes; `Drop` drains it first.
+            let bms = unsafe { bms::card(device, out.stream.raw, programs, layout, banks, &extent)? };
+            out.cache.open = Some(bms.open.clone());
+            out.bms = Some(bms);
+        }
         // Pinned memory for every table, before one GPU can wait for the other.
         for (wave, (_, uploads)) in step.uploads.iter().enumerate() {
             for (id, name, part) in pinned_tables(uploads) { out.uploaded.push((id, view(out.wave_buffer(wave, name)?, part.start, part.len())?)); }
@@ -739,7 +781,12 @@ impl<'a> Gpu<'a> {
         self.stream.device.run(|| unsafe { self.stream.device.library.reserve_h2d_ordered(buffer, self.stream.raw) })
     }
 
+    fn bms(&self) -> Result<&CardPages<'a>> { self.bms.as_ref().context("Ling-3.3 has no BMS records") }
+
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
+
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
 
     /// A buffer of a step's own arena.
     pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
@@ -757,6 +804,9 @@ impl<'a> Gpu<'a> {
             Buf::Records(n) => self.cache.bank(n),
             Buf::IndexKeys(n) => self.cache.index_bank(n),
             Buf::PoolLogical => Ok(self.cache.logical.buffer),
+            Buf::OpenRows(n) => self.bms()?.open.bank(self.cache.local(n)?),
+            Buf::OpenSlots => self.bms()?.slots(wave == 0),
+            Buf::LaunchRows => Ok(self.bms()?.launch_rows.buffer),
             Buf::KdaState(n) => States::part(&states.recurrent, states.layout.layer_state(n)),
             Buf::KdaConv(n) => States::part(&states.conv, states.layout.conv_layer(n)),
             Buf::KdaReplay(n) => States::part(&states.replay, states.layout.kda_replay_layer(n)),
@@ -804,6 +854,8 @@ pub fn operands(list: &Schedule, gpu: usize, gpus: usize) -> BTreeSet<Buf> {
             Op::Tap { .. } => bufs.extend([Buf::Hidden, Buf::Input]),
             Op::Share => { bufs.insert(Buf::Hidden); }
             Op::Hand { .. } => { bufs.insert(Buf::Delta); }
+            // Only what lies outside of the step's arenas.
+            Op::Seal { .. } => {}
             Op::SendExperts { .. } | Op::LandExperts { .. } => bufs.extend([Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::RouterLogits,
                 Buf::Shared, if gpus == 2 { Buf::Half } else { Buf::Delta }]),
         }

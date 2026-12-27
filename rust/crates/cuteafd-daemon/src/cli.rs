@@ -769,7 +769,7 @@ mod tests {
         let policy = cli.memory.policy();
         assert_eq!(policy, cuteafd_core::memory_policy::MemoryPolicy { gpu_cap: Some(32 << 30), spark_cap: Some(100 << 30),
             gpu_reserve: Some(3 << 30), spark_reserve: Some(512 << 20), family_reserve: Some(2_000_000_000), memory_padding: Some(100 << 20),
-            graph_node_padding: "rtx=2.5%,spark=100".parse().unwrap(), kv_target: Some(1 << 20), kv_min: Some(65_536), kv_max: Some(4 << 20) });
+            graph_node_padding: "rtx=2.5%,spark=100".parse().unwrap(), kv_target: Some(1 << 20), kv_min: Some(65_536), kv_max: Some(4 << 20), unsampled_cards: false });
         assert!(policy.validate().is_ok());
         assert_eq!(super::Cli::try_parse_from(["cuteafd", "plan", "/model"]).unwrap().memory.policy(), Default::default());
         for (flag, value) in [("--gpu-memory-cap", "50%"), ("--gpu-reserve", "10%"), ("--spark-memory-cap", "1TB"),
@@ -1391,7 +1391,7 @@ mod tests {
     fn plan_and_every_serve_command_share_context_syntax() {
         use clap::Parser;
         let mut commands = vec![vec!["cuteafd", "plan", "/model"]];
-        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-glm54", "serve-mimo",
+        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-glm54", "serve-ling33", "serve-mimo",
             "serve-qwen4", "serve-qwen35", "serve-kimi", "serve-step5", "serve-muse", "serve-muse-glimmer"] {
             let mut command = vec!["cuteafd", family, "--snapshot", "/model", "--native-lib", "/native.so"];
             if !matches!(family, "serve-qwen35" | "serve-muse-glimmer") { command.extend(["--peers", "127.0.0.1:19441"]); }

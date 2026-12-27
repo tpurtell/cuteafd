@@ -53,7 +53,8 @@ def _catalog(output):
             entries[scope] = recipes.catalog_only(exporter, args, torch.cuda.get_device_properties(0))
         families = declarations._option(commands["all"]["args"], "--dense-trellis-families").split(",")
         data = dict(catalogs=entries, dense=catalog.dense_recipe(
-            dense, families, declarations.a8_decode_families(commands["all"]["args"])))
+            dense, families, declarations.a8_decode_families(commands["all"]["args"]),
+            declarations.fitq_dense_codes(commands["all"]["args"])))
     if torch.cuda.is_initialized() or any(output.iterdir()):
         raise ValueError("catalog generated artifacts or initialized CUDA")
     _write(output.parent / "catalogs.json", data)

@@ -5,8 +5,8 @@
 //! its own before the engine's weights, so the plan charges the larger of the two groups ([`admit_transfer`]).
 use crate::families::ling33::weights_push::{Delivered, Group, Peers, Sets};
 use crate::shared::{
-    experts::{layer::ExpertLayer, rtx::{dense::HostStaging, push::{ring_bytes, CoordinatorExperts, PushPolicy, WholeOwner}}},
-    memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}, push_fp8::RankPlan},
+    experts::{layer::ExpertLayer, rtx::{dense::HostStaging, push::{alone_host_bytes, CoordinatorExperts, PushPolicy, WholeOwner}}},
+    memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}, push_fitq2_dense::DenseHostDemand, push_fp8::RankPlan},
     vision::TowerSpec,
 };
 use anyhow::{ensure, Context, Result};
@@ -90,16 +90,16 @@ impl Charges {
         }
     }
 
-    /// Each card's ring and what its dense weights take on the host, which is returned.
-    fn dense<const N: usize>(&mut self, group: &Group<N>) -> Result<[usize; N]> {
-        let mut dense = [0; N];
-        for (rank, demand) in group.demand()?.iter().enumerate() {
-            self.add(rank, "ring", Location::PINNED, ring_bytes()?);
-            self.add(rank, "transform", Location::PINNED, demand.staging.staging_bytes);
+    /// What each card takes for its dense weights: the ring or the transforms, whichever is larger, because the ring goes before
+    /// they run, and the tables. Returns the host bytes of each receiver without its ring, and their parts.
+    fn dense<const N: usize>(&mut self, group: &Group<N>) -> Result<([usize; N], [DenseHostDemand; N])> {
+        let (mut dense, demands) = ([0; N], group.demand()?);
+        for (rank, demand) in demands.iter().enumerate() {
+            self.add(rank, "pinned_peak", Location::PINNED, demand.coordinator_pinned_peak(0)?);
             self.add(rank, "tables", Location::HOST, demand.staging.table_bytes);
             dense[rank] = demand.staging.bytes()?;
         }
-        Ok(dense)
+        Ok((dense, demands))
     }
 }
 
@@ -108,19 +108,20 @@ impl<const N: usize> Receivers<N> {
     pub fn plan(group: &Group<N>, experts: &Experts<N>) -> Result<Self> {
         let snapshot = group.cards[0].view.snapshot();
         let mut charges = Charges::default();
-        let dense = charges.dense(group)?;
+        let (dense, demands) = charges.dense(group)?;
         let mut routed = Charges::default();
-        let mut charge = |rank, name, location, bytes| routed.add(rank, name, location, bytes);
-
         let held = experts.cards.iter().filter(|layers| !layers.is_empty()).count();
         ensure!(held == 0 || held == N, "Ling-3.3 push group: {held} of {N} cards hold experts");
         let mut sets = Vec::new();
         for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
             let plans = layers.iter().collect::<Vec<_>>();
             let push = RoutedPush::new(&plans, 0)?;
-            charge(rank, "routed_tail", Location::HOST, push.tail_bytes());
-            charge(rank, "routed_coverage", Location::HOST, push.coverage_bytes(snapshot)?);
-            charge(rank, "routed_transform", Location::PINNED, push.pinned_bytes());
+            routed.add(rank, "routed_tail", Location::HOST, push.tail_bytes());
+            routed.add(rank, "routed_coverage", Location::HOST, push.coverage_bytes(snapshot)?);
+            // The ring, the dense and the routed transforms never hold pinned memory together, so only the largest counts.
+            let demand = &demands[rank];
+            routed.add(rank, "routed_pinned", Location::PINNED,
+                demand.coordinator_pinned_peak(push.pinned_bytes())? - demand.coordinator_pinned_peak(0)?);
             sets.push(RtxSet::new(snapshot, layers.clone().into(), experts.admitted[rank], push.tail_bytes(), push.pinned_bytes())
                 .with_context(|| format!("experts of card {rank}"))?);
         }
@@ -138,7 +139,7 @@ impl<const N: usize> Receivers<N> {
         let Fp8Experts { bank, cards, admitted, sparks } = experts;
         let snapshot = group.cards[0].view.snapshot();
         let mut charges = Charges::default();
-        let dense = charges.dense(group)?;
+        let (dense, _) = charges.dense(group)?;
         let sliced = |layers: &[usize]| layers.iter().map(|&layer| (layer, SLICING)).collect::<Vec<_>>();
 
         let (mut routed, mut owners) = (Charges::default(), Vec::new());
@@ -177,13 +178,6 @@ impl<const N: usize> Receivers<N> {
     }
 }
 
-/// The coordinator push registers one ring per card even if only one card holds the tower.
-fn tower_host_bytes(cards: usize, staging: HostStaging) -> Result<u64> {
-    let payload = staging.bytes()?;
-    Ok(ring_bytes()?.checked_mul(cards).and_then(|rings| rings.checked_add(payload))
-        .context("Ling-3.3 tower push staging overflow")?.try_into()?)
-}
-
 /// The receivers of one card or two.
 pub enum Transfer {
     Single(Receivers<1>),
@@ -218,7 +212,7 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
     loop {
         let (held, on_card) = (admitted.placement.onboard_layers, tower_on_card(&inputs, &admitted));
         if on_card && tower_bytes.is_none() {
-            tower_bytes = Some(tower_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?);
+            tower_bytes = Some(alone_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?);
         }
         if !priced.contains_key(&held) {
             let receivers = Receivers::<N>::of(launch, &inputs, held)?;

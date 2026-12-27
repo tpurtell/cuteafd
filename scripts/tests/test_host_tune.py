@@ -78,7 +78,7 @@ def snapshot(root):
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", 200)])
+@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", None)])
 def test_report_and_dry_run_select_by_latency(tmp_path, role, threshold):
     latencies = fixture(tmp_path, role)
     before = snapshot(tmp_path)
@@ -86,8 +86,8 @@ def test_report_and_dry_run_select_by_latency(tmp_path, role, threshold):
     assert report.returncode == 0, report.stderr
     for cpu in (0, 1):
         for index, latency in enumerate(latencies):
-            expected = int(latency >= threshold)
-            marker = "differs" if expected else "pass"
+            expected = "inspect-only" if threshold is None else int(latency >= threshold)
+            marker = {"inspect-only": "unknown", 1: "differs", 0: "pass"}[expected]
             assert (f"[{marker}] cpu{cpu}/state{index} "
                     f"name=arbitrary-{index} latency_us={latency} usage=123 disable: 0 "
                     f"| target={expected}") in report.stdout
@@ -113,7 +113,7 @@ def test_report_and_dry_run_select_by_latency(tmp_path, role, threshold):
         expected.add(str(tmp_path / "devices/system/cpu/cpufreq/policy0/energy_performance_preference"))
     for cpu in (0, 1):
         for index, latency in enumerate(latencies):
-            if latency >= threshold:
+            if threshold is not None and latency >= threshold:
                 expected.add(str(tmp_path / f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable"))
     assert writes == expected
     assert snapshot(tmp_path) == before
@@ -122,18 +122,40 @@ def test_report_and_dry_run_select_by_latency(tmp_path, role, threshold):
 @pytest.mark.parametrize("role", ["coordinator", "spark"])
 def test_idempotent_preview_and_shallow_state_preserved(tmp_path, role):
     latencies = fixture(tmp_path, role)
-    threshold = 50 if role == "coordinator" else 200
     put(tmp_path, "devices/system/cpu/cpufreq/policy0/scaling_governor", "performance")
     put(tmp_path, "devices/system/cpu/cpufreq/policy0/energy_performance_preference", "performance")
     put(tmp_path, "proc/sys/vm/compaction_proactiveness", 0)
     put(tmp_path, "proc/sys/vm/swappiness", 10)
     for cpu in (0, 1):
-        for index in range(len(latencies)):
-            put(tmp_path, f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable", 1)
+        for index, latency in enumerate(latencies):
+            # On a Spark, apply clears a disabled deep state: tested below.
+            disabled = int(role == "coordinator" or latency < 200)
+            put(tmp_path, f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable", disabled)
     result = run(tmp_path, "apply", "--role", role, "--dry-run")
     assert result.returncode == 0, result.stderr
     assert "write " not in result.stdout
-    assert f"idle_disable_latency_us>={threshold}" in result.stdout
+    header = "idle_disable_latency_us>=50" if role == "coordinator" else "idle states: no policy"
+    assert result.stdout == f"role={role} {header} mode=apply\n"
+
+
+def test_spark_install_clears_only_the_old_deep_idle_bits(tmp_path):
+    latencies = fixture(tmp_path, "spark")
+    states = [(tmp_path / f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable", latency)
+              for cpu in (0, 1) for index, latency in enumerate(latencies)]
+    for path, _ in states:
+        path.write_text("1\n")
+    put(tmp_path, "devices/system/cpu/cpu0/cpuidle/state5/latency", "unavailable")
+    unknown = states[5][0]
+    cleared = {path for path, latency in states if latency >= 200 and path != unknown}
+
+    dry = run(tmp_path, "install", "--role", "spark", "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert {line for line in dry.stdout.splitlines() if "cpuidle" in line} == {
+        f"DRY-RUN write {path} <- 0 (was 1)" for path in cleared}
+    result = run(tmp_path, "install", "--role", "spark")
+    assert result.returncode == 0, result.stderr
+    assert all(path.read_text() == ("0\n" if path in cleared else "1\n") for path, _ in states)
+    assert "cpuidle" not in run(tmp_path, "install", "--role", "spark", "--dry-run").stdout
 
 
 def test_refuses_apply_without_root(tmp_path):
@@ -272,12 +294,13 @@ def test_persist_prints_only_unit(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", 200)])
+@pytest.mark.parametrize("role,threshold", [("coordinator", 50), ("spark", None)])
 def test_install_applies_persists_and_uninstalls(tmp_path, role, threshold):
     latencies = fixture(tmp_path, role)
     original = snapshot(tmp_path)
     deep = [tmp_path / f"devices/system/cpu/cpu{cpu}/cpuidle/state{index}/disable"
-            for cpu in (0, 1) for index, latency in enumerate(latencies) if latency >= threshold]
+            for cpu in (0, 1) for index, latency in enumerate(latencies)
+            if threshold is not None and latency >= threshold]
     script = tmp_path / "usr/local/sbin/cuteafd-host-tune"
     unit = tmp_path / "etc/systemd/system/cuteafd-host-tune.service"
     link = tmp_path / "etc/systemd/system/multi-user.target.wants/cuteafd-host-tune.service"

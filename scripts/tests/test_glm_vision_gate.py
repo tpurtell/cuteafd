@@ -157,7 +157,12 @@ def test_glm_pointwise_kernels_cover_capped_grid_tail():
     source = (ROOT / "native/shared/cuda/vision_glm.cuh").read_text()
     for name in ("glm_rgb_patches", "glm_bias", "glm_conv_gather"):
         body = re.search(r"__global__ void " + name + r"\(.*?(?=\n(?:__global__|//|int encode_glm))", source, re.S).group()
-        assert "i+=size_t(gridDim.x)*blockDim.x" in body, name
+        # The temporal kernel maps its loop counter to a separate output index.
+        loop = re.compile(
+            r"for\(size_t (\w+)=size_t\(blockIdx\.x\)\*blockDim\.x\+threadIdx\.x;"
+            r"\1<\w+;\1\+=size_t\(gridDim\.x\)\*blockDim\.x\)"
+        )
+        assert loop.search(re.sub(r"\s*([=;+<*])\s*", r"\1", body)), name
     assert "namespace {" not in source, "included inside the shared owner's anonymous namespace"
 
 
@@ -330,7 +335,8 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert "if self.startup_primed.get() { return Ok(()); }" in prime
     assert "self.prime_metadata()?" in prime
     assert "self.reset_context(0, 0)?" in prime
-    assert "self.reset_context(slot, TAP_ROWS)?" in prime
+    assert "DraftContext::Gqa(_) => TAP_ROWS," in prime
+    assert "self.reset_context(slot, primed)?" in prime
     assert "self.discard_context(slot)?" in prime
     assert prime.index("self.prime_metadata()?") < prime.index("self.update(") < prime.index("self.draft_from_rank(")
     assert prime.index("self.prime_rank(false)?") < prime.index("split.peer.prime_remote()")

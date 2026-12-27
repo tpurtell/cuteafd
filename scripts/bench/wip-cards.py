@@ -3380,7 +3380,7 @@ KV_DEFAULTS = {
         'fp8': {'qwen4', 'qwen4_moe', 'step5', 'minimax_m3', 'ergo', 'lfm3', 'nemochonk'},
     },
     'MLA_KV_CACHE': {
-        'fp8': {'glm5', 'glm5_flash', 'glm54', 'mistral_large4', 'kimi_k3', 'hy4'},
+        'fp8': {'glm5', 'glm5_flash', 'glm54', 'mistral_large4', 'kimi_k3', 'hy4', 'ling33'},
         'i8': {'hy4_flash', 'ernie55_flash'},
     },
     'SWA_KV_CACHE': {
@@ -4216,7 +4216,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
             for m in metrics:
                 decode = decode_metric(m)
                 deltas, percentages, repeat_percents, unmatched, unverifiable, throttled_pairs = [], [], {}, [], [], []
-                output_differs, contaminated_pairs, asymmetric, rematched = [], [], [], {}
+                output_differs, output_excluded, contaminated_pairs, asymmetric, rematched = [], [], [], [], {}
                 clean_subset_repeats, empty_clean_repeats, count_mismatch_repeats, clean_subsets = [], [], [], {}
                 power_mismatches = []
                 clean_ratios, window_subset_adjusted = [], False
@@ -4227,6 +4227,14 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         wp = matched_window_pair(pair[baseline], pair[candidate], m)
                         if decode and _power_limit_mismatch(pair[baseline], pair[candidate], m, wp):
                             power_mismatches.append(repeat)
+                        # Output differences remain evidence even when throttling rules out timing.
+                        if decode:
+                            ia, ib = prompt_identity(pair[baseline], m), prompt_identity(pair[candidate], m)
+                            oa, ob = output_identity(pair[baseline], m), output_identity(pair[candidate], m)
+                            if ia is not None and ia == ib and (
+                                (oa is not None and ob is not None and oa != ob) or (wp and wp['output_differs_in_clean'])
+                            ):
+                                output_differs.append(repeat)
                         # Either arm's cell ran throttled: the pair compares power caps, not builds.
                         if throttled(pair[baseline], m) or throttled(pair[candidate], m):
                             throttled_pairs.append(repeat)
@@ -4240,16 +4248,12 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         # here: its prompt token hashes differ, so
                         # validate_matched_pairs fails both whole rows (exit 81).
                         if decode:
-                            ia, ib = prompt_identity(pair[baseline], m), prompt_identity(pair[candidate], m)
                             if ia is None and ib is None:
                                 unverifiable.append(repeat)
                                 continue
                             if ia != ib:
                                 unmatched.append(repeat)
                                 continue
-                            oa, ob = output_identity(pair[baseline], m), output_identity(pair[candidate], m)
-                            if oa is not None and ob is not None and oa != ob:
-                                output_differs.append(repeat)
                         band_contaminated = (
                             ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated')
                             or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated')
@@ -4257,6 +4261,9 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         if wp is None:
                             if band_contaminated:
                                 contaminated_pairs.append(repeat)
+                            if repeat in output_differs:
+                                output_excluded.append(repeat)
+                                continue
                             deltas.append(b - a)
                             if a:
                                 pct = 100 * (b - a) / a
@@ -4270,8 +4277,13 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             window_subset_adjusted = True
                             count_mismatch_repeats.append(repeat)
                             continue
-                        if wp['output_differs_in_clean'] and repeat not in output_differs:
-                            output_differs.append(repeat)
+                        # The level digest spans even discarded windows. Keep a rematched
+                        # subset only when every contributing window proves equal output.
+                        exclude_text = repeat in output_differs
+                        if exclude_text and wp['total_windows'] > 1:
+                            compared = [w for w in wp['windows'] if w['in_clean_intersection'] and w['attempt_matched']]
+                            if len(compared) < wp['total_windows'] and all(w['output_matched'] for w in compared):
+                                exclude_text = False
                         if band_contaminated or wp['empty_clean_intersection']:
                             contaminated_pairs.append(repeat)
                         if wp['subset_mismatch'] or wp['empty_clean_intersection']:
@@ -4283,7 +4295,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                 candidate_clean_windows=wp['candidate_clean_windows'],
                                 clean_intersection=wp['clean_intersection'],
                                 clean_intersection_count=len(wp['clean_intersection']),
-                                clean_ratio=wp['clean_ratio'],
+                                clean_ratio=None if exclude_text else wp['clean_ratio'],
                                 paired_output_matched=wp['paired_output_matched'],
                                 **({'output_differs_windows': wp['output_differs_in_clean']} if wp['output_differs_in_clean'] else {}),
                             )
@@ -4295,6 +4307,9 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             rematched[repeat] = wp['attempt_windows']
                         if wp['matched_delta'] is None:
                             asymmetric.append(repeat)
+                            continue
+                        if exclude_text:
+                            output_excluded.append(repeat)
                             continue
                         if (not wp['subset_mismatch'] and wp['all_attempts_matched']
                                 and len(wp['clean_intersection']) == wp['total_windows']):
@@ -4325,17 +4340,16 @@ def summary_math(rows, arm_names, metrics=METRICS):
                 # simulated row's throttle record never switches the Ratio.
                 if power_mismatches:
                     extra['power_limit_mismatch_repeats'] = power_mismatches
-                if window_subset_adjusted:
-                    # Clean-window subset mismatch or empty clean intersection left the
-                    # arms' headlines on different prompt subsets: Ratio compares only
-                    # the clean prompt-matched window intersections (None: none exist).
+                if window_subset_adjusted or (output_differs and rematched):
+                    # When exclusions and retries change the windows behind the
+                    # comparison, use the same matched subset as the paired deltas.
                     extra['matched_ratio'] = statistics.median(clean_ratios) if clean_ratios else None
-                elif throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
+                elif output_excluded or throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
                                           and r['status'] == 'pass' and not r['simulated'] and _metric_raw_value(r, m) is not None):
                     # Exclusions left the arms' medians on different repeats: the
                     # Ratio uses only repeats eligible in both arms (None: none are).
                     base_values, cand_values = eligible(rows, card, baseline, m), eligible(rows, card, candidate, m)
-                    common = sorted(set(base_values) & set(cand_values))
+                    common = sorted((set(base_values) & set(cand_values)) - set(output_excluded))
                     base_median = statistics.median([base_values[r] for r in common]) if common else None
                     extra['matched_ratio'] = (statistics.median([cand_values[r] for r in common]) / base_median
                                               if base_median else None)
@@ -4344,6 +4358,7 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                    **({'unmatched_prompt_repeats': unmatched} if unmatched else {}),
                                    **({'unverifiable_prompt_repeats': unverifiable} if unverifiable else {}),
                                    **({'output_differs_repeats': output_differs} if output_differs else {}),
+                                   **({'output_excluded_repeats': output_excluded} if output_excluded else {}),
                                    **({'contaminated_repeats': contaminated_pairs} if contaminated_pairs else {}),
                                    **({'asymmetric_retry_repeats': asymmetric} if asymmetric else {}),
                                    **({'retry_attempt_windows': {str(r): w for r, w in rematched.items()}} if rematched else {}),
@@ -5400,6 +5415,8 @@ def write_summary(state, rows, arms, early_stop=None, *, qualification=None):
                     notes = []
                     if pair.get('power_limit_mismatch_repeats'):
                         notes.append("CONFOUNDED power limits r" + "/r".join(map(str, pair['power_limit_mismatch_repeats'])))
+                    if pair.get('output_excluded_repeats'):
+                        notes.append(f"+{len(pair['output_excluded_repeats'])} text-excluded")
                     if skipped:
                         notes.append(f'+{skipped} throttle-excluded')
                     if empty_clean:

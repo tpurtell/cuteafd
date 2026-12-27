@@ -8,13 +8,13 @@ const GIB: u64 = 1 << 30;
 /// One GPU and two with every expert on them, and one GPU whose layer 2 has its experts on Sparks.
 const LAUNCHES: [(usize, &[usize]); 3] = [(1, &[]), (2, &[]), (1, &[2])];
 
-fn setup(gpus: usize, sparks: &'static [usize]) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks } }
+fn setup(gpus: usize, sparks: &'static [usize]) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks, kv: cuteafd_core::MlaKvLayout::Fp8 } }
 
 fn reserves(gpus: usize) -> Result<Vec<Resolved>> { Ok((0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<_, _>>()?) }
 
 fn record_graphs(rig: &mut Rig<'_>) -> Result<()> {
-    let (on_cards, gpus) = (rig.backend.host().onboard.clone(), rig.gpus());
-    rig.backend.engine.record_graphs(&reserves(gpus)?, &on_cards)
+    let gpus = rig.gpus();
+    rig.backend.record_graphs(&reserves(gpus)?)
 }
 
 impl Rig<'_> {
@@ -103,8 +103,9 @@ fn graphs_launch_what_eager_steps_do() -> Result<()> {
     Ok(())
 }
 
-/// The graphs that are made at the start run nothing, and are all that steps of any bucket and sequences of any length need;
-/// those for rows that may be rejected are made on request.
+/// Before the graphs are made a first step runs without any, so that no program's first launch falls into the measured growth
+/// of the graphs. Making them runs nothing more. They are all that steps of any bucket and sequences of any length need; those
+/// for rows that may be rejected are made on request.
 #[test]
 fn graphs_can_be_made_in_advance() -> Result<()> {
     let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
@@ -115,7 +116,9 @@ fn graphs_can_be_made_in_advance() -> Result<()> {
             fixture.configure_capture_nodes(library, 3)?;
             let mut trace = Trace::new(fixture, library);
             let (launched, made) = trace.of(|| record_graphs(&mut rig))?;
-            ensure!(launched.iter().all(|launched| launched.is_empty()) && fixture.graph_launches(library)?.is_empty(), "the start ran something");
+            // A step that ran after the graphs were made would have run them.
+            ensure!(launched[..gpus].iter().all(|launched| !launched.is_empty()) && fixture.graph_launches(library)?.is_empty(),
+                "the first step did not run on every GPU, or ran graphs");
             let held = |rig: &Rig<'_>| Ok::<_, anyhow::Error>(rig.backend.engine.graphs.as_ref().context("no graphs")?.held());
             let first = held(&rig)?;
             // Seven buckets of every section with more than two launches.

@@ -2546,7 +2546,7 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
         if fn is export_slots:  # a FITQ 2.0 slot package: its class stands for the codes
             assert not form
             topk, dtype, routing = options.pop("topk"), options.pop("output_dtype"), "auto"
-            bits = package.FITQ_SLOT_CLASSES[options["slot_class"]]
+            bits = package.FITQ_SLOT_CLASSES[options.get("package_class") or options["slot_class"]]  # as `export_slots`
         else:
             bits, routing, topk, dtype = form
         recorded.append((str(target.relative_to(output)), json.dumps(

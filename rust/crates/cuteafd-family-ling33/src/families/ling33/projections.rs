@@ -5,7 +5,7 @@ use anyhow::Result;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader_ling33::families::ling33::{dense::{DenseCard, DensePrecision}, Ling33Attention, Ling33Config};
 use cuteafd_ffi::dense_trellis::A8StackKey;
-use std::{collections::BTreeMap, ops::Deref};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Deref};
 
 pub use shared::Live;
 
@@ -42,7 +42,7 @@ pub fn used(schedule: &Schedule, gpu: usize) -> Vec<(usize, Matrix)> {
     }).collect()
 }
 
-/// INT8 decode of `q`, `k` and `v`, or of `gate` and `up`, in one launch: the plan has them by their first matrix.
+/// INT8 decode of Q+K or gate+up in one launch. The plan keys each pair by its first matrix.
 pub fn stacks(cfg: &Ling33Config, schedule: &Schedule, gpu: usize, card: &DenseCard) -> BTreeMap<(usize, Matrix), A8StackKey> {
     own(schedule, gpu).filter_map(|op| {
         let Op::ProjectStack { layer, matrices, .. } = op else { return None };
@@ -69,6 +69,7 @@ impl<'a> Projections<'a> {
             family: "Ling-3.3", stacked: "stacked matrices", scratch_tag: Tag::workspace("ling33/dense"), joined_tag: Tag::workspace("ling33/joined"),
             matrices: used(schedule, gpu).into_iter().map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
             scratch: card.scratch.as_ref(), fp8_scratch: card.fp8_scratch, joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
+            optional_bf16_live: BTreeSet::new(),
         })?))
     }
 

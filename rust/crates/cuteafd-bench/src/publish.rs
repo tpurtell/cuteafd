@@ -49,6 +49,7 @@ pub fn family_title(family: &str) -> &str {
         "ernie55_flash" => "ERNIE 5.5 Flash",
         "lfm3" => "LFM3",
         "ergo" => "Ergo",
+        "ling33" => "Ling-3.3-flash",
         other => other,
     }
 }
@@ -662,9 +663,9 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 21] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mistral_large4",
+const FAMILIES: [&str; 22] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mistral_large4",
     "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
-    "ernie55_flash", "lfm3", "ergo"];
+    "ernie55_flash", "lfm3", "ergo", "ling33"];
 
 fn without_release_candidate(name: &str) -> &str {
     name.rsplit_once("-rc").filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1205,6 +1206,14 @@ mod tests {
         assert!(super::FAMILIES.contains(&"glm54"));
         let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
         assert!(root.join("docs/models/glm54.md").is_file());
+    }
+
+    #[test]
+    fn ling33_is_named_and_has_its_publication_page() {
+        assert_eq!(super::family_title("ling33"), "Ling-3.3-flash");
+        assert!(super::FAMILIES.contains(&"ling33"));
+        let root = cuteafd_core::paths::crate_manifest_dir("cuteafd-bench").join("../../..");
+        assert!(root.join("docs/models/ling33.md").is_file());
     }
 
     #[test]

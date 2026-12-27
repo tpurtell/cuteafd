@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_daemon_shared::shared::speculation::dflash::physical_tests::{
     assert_arena_bindings, with_mla_arena_fixture, with_mla_arena_fixture_config,
-    with_mla_arena_fixture_precision,
+    with_mla_arena_fixture_precision, with_mla_fixture,
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_plan::{draft_physical::GlmDflashPhysicalLayout, draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
@@ -510,13 +510,80 @@ fn complete_mla_fp8_arena_covers_actual_loader_scale_views_and_bounded_steps() -
 
 #[test]
 fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
+    ml4_loaded(false).map(|_| ())
+}
+
+/// The programs that one context update over two producer launches and one draft launch: their order, their scalars and
+/// which of their operands are the same buffer. Addresses differ from run to run; which operands share one does not.
+/// `drafter` is on the current device, with memory that exists.
+fn update_and_draft_launches(fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture, library: &NativeLibrary,
+    drafter: &DflashDrafter<'_>, label: &str) -> Result<String> {
+    fixture.accept_program_launches(library)?;
+    fixture.accept_fp8_linear(library)?;
+    drafter.prepare_workspace()?;
+    drafter.reset_context(0, 0)?;
+    let rows = (0..69).map(|row| ContextRow { tap_row: row, slot: 0, position: row }).collect::<Vec<_>>();
+    let (vocab, mask) = (drafter.cfg.vocab, drafter.cfg.mask_token);
+    let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
+        // SAFETY: the admitted draft workspace owns every output byte.
+        unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
+    };
+    let head = |_: *const c_void, output: *mut f32, rows: usize, stream| {
+        let bytes = rows * vocab * 4;
+        // SAFETY: the head's rows lie in the admitted logits.
+        unsafe { library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+    };
+    fixture.record_program_launches(library)?;
+    drafter.update(&rows)?;
+    let drafts = drafter.draft_device_with(&[DraftSeq { slot: 0, anchor: mask, position: 69, valid_from: 0 }], &input,
+        TargetHead::Launch(Box::new(head)))?;
+    ensure!(drafts.len() == 1 && !drafts[0].tokens.is_empty(), "{label}: no draft");
+    let launches = fixture.program_launches(library)?;
+    ensure!(!launches.is_empty(), "{label}: nothing was launched");
+    let (mut seen, mut found) = (Vec::new(), String::new());
+    for launch in launches {
+        let operands = launch.ptrs.iter().map(|&address| match seen.iter().position(|&known| known == address) {
+            Some(at) => at,
+            None => { seen.push(address); seen.len() - 1 }
+        }).collect::<Vec<_>>();
+        found += &format!("{label}: program {} on GPU {}, scalars {:?}, operands {operands:?}\n", launch.index, launch.device, launch.scalars);
+    }
+    Ok(found)
+}
+
+/// Fails if `found` is not the pin, and leaves it in the temporary folder under `name` to replace the pin after a wanted change.
+fn same_as_pin(found: &str, pin: &str, name: &str) -> Result<()> {
+    if found == pin { return Ok(()); }
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, found)?;
+    anyhow::bail!("the drafter launches something else than the pin says; what it launches is in {}", path.display())
+}
+
+/// The launches of the MLA DFlash2 drafter (GLM 5.3, Kimi K3) in both representations and with both ring formats, and
+/// those of Mistral Large 4's block drafter. Work on the shared drafter for another model (#1396) must not change them.
+#[test]
+fn mla_drafter_launches_are_pinned() -> Result<()> {
+    let mut found = String::new();
+    let mut load = 0;
+    with_mla_fixture(false, false, true, |fixture, library, drafter, layout, _| {
+        load += 1;
+        found += &update_and_draft_launches(fixture, library, drafter, &format!("DFlash2, load {load}, {} rings", layout.cache_format().label()))?;
+        Ok(())
+    })?;
+    found += &ml4_loaded(true)?;
+    same_as_pin(&found, include_str!("mla_draft_launches.txt"), "mla-draft-launches.txt")
+}
+
+/// Loads the synthetic Mistral Large 4 drafter and checks its arena. With `real` on memory that exists, and then it also
+/// returns [`update_and_draft_launches`].
+fn ml4_loaded(real: bool) -> Result<String> {
     use cuteafd_loader_glm5::{families::mistral_large4::Ml4Config, families::mistral_large4::dspark::Ml4DsparkConfig};
     use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
     use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    fixture.extent_only(&library)?;
+    if real { fixture.immediate_copies(&library)?; } else { fixture.extent_only(&library)?; }
     fixture.quiet_events(&library, true)?;
     fixture.configure_memory(&library, 1, 96usize << 30)?;
     let device = Device { library: &library, id: 1 };
@@ -589,6 +656,7 @@ fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
     assert!(!records.operands.is_empty());
     assert_arena_bindings(&planned, &requests, &bound);
     assert!(bound.iter().any(|(name, _, _)| name == "markov_norms"));
+    let found = if real { device.run(|| update_and_draft_launches(&fixture, &library, &drafter, "Mistral Large 4"))? } else { String::new() };
     drop(arena);
     let devices = CoordinatorDevices::new(&[1])?;
     let common = drafter.allocation_receipts(devices, "draft")?;
@@ -604,7 +672,7 @@ fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
     drop(drafter);
     fixture.finish_ordered_uploads(&library)?;
     assert_eq!(fixture.mapped_bytes(&library)?, 0);
-    Ok(())
+    Ok(found)
 }
 
 #[test]

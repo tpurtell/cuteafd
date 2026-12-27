@@ -65,6 +65,10 @@ pub trait Runner {
 pub trait Packed: Runner {
     /// Commits the tokens of every sequence in one unit: the logits of each one's last row, in their order.
     fn prefill_packed(&mut self, s: &mut [(&mut Self::Sequence, &[u32])]) -> Result<Rows>;
+    /// A whole prompt by itself, with the logits of its last row: what the same prompt in a pack must equal. In a pack a
+    /// prompt is one call. A launch where the end of a call shows in the bits overrides this if its [`Runner::prefill`] makes
+    /// several calls of a prompt.
+    fn prefill_solo(&mut self, s: &mut Self::Sequence, tokens: &[u32]) -> Result<Rows> { self.prefill(s, tokens, 1, 1) }
 }
 
 /// A launch whose decode rows can be proposed first and rejected afterwards.
@@ -72,6 +76,8 @@ pub trait Proposer: Runner {
     /// One step over rows that may be rejected, of which the first `keep` of each sequence become final: the logits of
     /// every proposed row, in the order of the sequences.
     fn propose(&mut self, s: &mut [(&mut Self::Sequence, &[u32], usize)]) -> Result<Rows>;
+    /// The most rows of a sequence that a step may propose, at least one. The scheduler ends a step of BMS records with the page.
+    fn proposal_room(&self, _s: &Self::Sequence) -> usize { usize::MAX }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,7 +534,7 @@ pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, gated: bool
     let mut alone = Vec::with_capacity(count);
     for i in 0..count {
         let mut s = runner.open(0, head(i)?.len())?;
-        let rows = runner.prefill(&mut s, head(i)?, 1, 1)?;
+        let rows = runner.prefill_solo(&mut s, head(i)?)?;
         alone.push(Outcome { rows, state: runner.state(&s)? });
         runner.close(s)?;
     }
@@ -566,7 +572,7 @@ fn proposed<R: Proposer>(runner: &mut R, cases: &Cases, set: &[usize], width: us
         let mut turns = Vec::new();
         for (n, &i) in set.iter().enumerate() {
             let (head, tail) = split(i);
-            let take = width.min(cases.decode - done[n]);
+            let take = width.min(cases.decode - done[n]).min(runner.proposal_room(&sequences[n]));
             if take == 0 { continue; }
             let keep = if partial { (step + n) % (take + 1) } else { take };
             let mut tokens = tail[done[n]..done[n] + take].to_vec();

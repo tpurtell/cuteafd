@@ -197,7 +197,7 @@ impl Planned {
     }
 
     /// The loaded launch, ready for its first step. `experts`: by card what is on it, `link`: to the Sparks with the rest.
-    fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, mut engine: Engine<'a>,
+    fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, engine: Engine<'a>,
         experts: OnCards<'a>, link: Option<SparkLink<'a>>, still: Option<super::media::StillProcessor>) -> Result<Backend<'a, RequestProcessor, Keep>> {
         let (sizes, cfg) = (self.sizes()?, &self.launch.catalog.cfg);
         let mut host = Host::new(programs, &engine, &self.launch.dense.cards[0], sizes.prefill.logit_rows, experts, link)?;
@@ -205,11 +205,12 @@ impl Planned {
         host.usage = self.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(library, geometry,
             &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
         memory_report::release_load_staging(library)?;
-        if args.decode_graphs { engine.record_graphs(&self.inputs.graph_reserve, &host.onboard)?; }
         let table = engine.index_table()?;
         let media = RequestProcessor { still, vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
         let memory = Memory { plan: self.admitted.solved.clone(), devices: args.devices() };
-        Ok(Backend::new(engine, host, table, media, Keep, sizes, memory, args.prefill_packing))
+        let mut backend = Backend::new(engine, host, table, media, Keep, sizes, memory, args.prefill_packing);
+        if args.decode_graphs { backend.record_graphs(&self.inputs.graph_reserve)?; }
+        Ok(backend)
     }
 
     /// Says what this launch runs, and records it for the server's reports.
@@ -226,7 +227,6 @@ impl Planned {
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
             prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(), "Ling-3.3 launch");
-        tracing::info!("Ling-3.3 has no prefix cache yet (#1399): every request is computed in full");
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -234,7 +234,7 @@ impl Planned {
             .value("mla-kv-cache", self.launch.kv_cache)
             .value("kda-state", self.launch.kda_state.label())
             .value("speculator", "off")
-            .value("prefix-cache-entries", 0)
+            .value("prefix-cache-entries", args.prefix.prefix_cache_entries)
             .publish();
         ResolvedSettings::placement(placement).publish();
         cuteafd_bench::context::set_kv(placement.pool_tokens, placement.max_pool_tokens_no_onboard, placement.pool_tokens / PAGE_ROWS as u64,

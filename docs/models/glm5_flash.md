@@ -94,16 +94,33 @@ except a head that may have no output rotation.
 The loader rejects other FITQ input rotation sizes.
 The token embedding has no rotation: a package holds it as BF16 or as `int8row`, 8 bits per value and one F16 scale
 per row. `int8row` and a head without output rotation are decoded to BF16 while loading, so they take the memory of
-a BF16 matrix on the card. The MTP drafter does not run with such a head.
+a BF16 matrix on the card. The bundled MTP drafter does not run with such a head.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2`, `SPARK_COUNT=0` and `SPECULATOR=off`.
+For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2` and `SPARK_COUNT=0`.
 The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
+The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
+`TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
+parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
+4,416,512 to 4,082,688 tokens. Only the package itself has to be mounted, the drafter may load by push.
+`SPECULATOR=dspark` is accepted for FITQ 2.0 packages too, but has not been tested with them.
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
-runtime, `EXL3_DECODE=auto` stays at 16 bits until hardware qualification. See
+runtime, `EXL3_DECODE=auto` decodes the dense core and the experts in INT8. If the build has none of a part's INT8
+programs, or they lack one of the experts' codes, that part runs at 16 bits and the log says why. A build with only
+some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core.
+Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter):
+
+| INT8 against 16 bits | Generated positions | KL | First choice | Decode step |
+| --- | --- | --- | --- | --- |
+| Core and experts, 2026-12-27, build `82520dbdb3` | 7,500 (Standard-v2) | 0.0244 / 0.0245 | 95.47% / 95.51%, -0.04 points | 9.46 / 10.60 ms at 1 row, 23.58 / 27.27 ms at 9 to 16 |
+| Experts only, 2026-12-25, earlier build | 7,500 (Standard-v2) | 0.0253 / 0.0246 | 95.15% / 95.61%, -0.47 points | 9.44 / 10.67 ms at 1 row, 22.46 / 24.94 ms at 16 (synchronized steps) |
+
+The 95% interval of the first row's -0.04 points is -0.41 to +0.36. One request ran at 102 instead of 91 tokens per
+second, 16 requests at 581 instead of 510. With the bundled drafter (developer builds), the text is the same with drafts
+on and off in both modes (10 of 10). See
 [FITQ INT8 decode](../options.md#fitq-int8-decode) for row and topology limits.
 Core, head and drafter matrices may also be `fq0p5` through `fq5p5`, each in its own code, on a build with
 [`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes) (`fq0p5` through `fq1p75` are CPU-tested so far;

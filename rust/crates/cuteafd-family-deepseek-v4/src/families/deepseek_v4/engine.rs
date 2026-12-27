@@ -467,6 +467,13 @@ fn c4_units(shape: PoolShape, context: bool, decode_rows: usize) -> usize {
     if context { shape.units / 2 + metadata::c4_scratch_units(decode_rows) } else { shape.units }
 }
 
+fn rotary_positions(max_context: usize) -> usize { max_context.max(metadata::WINDOW) }
+
+/// Every input in the non-causal dSpark block indexes the window RoPE table.
+pub(super) fn draft_fits(start: usize, block: usize, max_context: usize) -> bool {
+    block <= rotary_positions(max_context).saturating_sub(start)
+}
+
 fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
     // SAFETY: plain-old-data slices viewed as bytes for host->device copies.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
@@ -767,7 +774,7 @@ impl<'a> Engine<'a> {
             shape.ring_pages, shape.units, context, stages, positions, waves, decode_rows)?;
         let arena = KvArena::new(library, layout)?;
         for compressed in [false, true] {
-            let values = metadata::rope_table(cfg, compressed, positions.max(metadata::WINDOW));
+            let values = metadata::rope_table(cfg, compressed, rotary_positions(positions));
             let table = arena.view(if compressed { "rope.compressed" } else { "rope.window" })?;
             library.copy_h2d(table.buffer, bytes_of(&values))?;
         }

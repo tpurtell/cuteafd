@@ -280,7 +280,7 @@ impl<'a> Engine<'a> {
                 Ok(Owner { id, card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 })
             };
             for (id, table) in &gpu.uploaded { out.push(pinned(id.clone(), *table)?); }
-            if let Some(bms) = &gpu.bms { out.extend(bms.owners(n, pinned)?); }
+            if let Some(bms) = &gpu.bms { out.extend(bms.pages.owners(n, pinned)?); }
         }
         if let Some(Exchange { attention, halves }) = &self.exchange {
             out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), buffer)));
@@ -403,7 +403,7 @@ impl<'a> Engine<'a> {
         if let Some(bms) = &self.lead().bms {
             for span in spans { ensure!(span.start % PAGE_ROWS + span.rows <= PAGE_ROWS, "GLM-5.4 decodes {} rows from {} on, past the end of a page", span.rows, span.start); }
             let slots = spans.iter().flat_map(|span| std::iter::repeat_n(span.slot as i32, span.rows)).collect::<Vec<_>>();
-            self.lead().upload(bms.slots(true)?, bytes(&slots))?;
+            self.lead().upload(bms.pages.slots(true)?, bytes(&slots))?;
         }
         self.begin(Frame { wave: 0, route: self.decode_route, tables, gathered: None, seals: None })
     }
@@ -417,14 +417,20 @@ impl<'a> Engine<'a> {
                 let parts = spans.iter().zip(ends).map(|(span, &end)| bms::Part { slot: span.slot, pages: span.pages, rows: span.start..span.start + span.rows, end })
                     .collect::<Vec<_>>();
                 let (slots, seals) = bms::unit(&parts, window)?;
-                self.lead().upload(bms.slots(false)?, bytes(&slots))?;
+                self.lead().upload(bms.pages.slots(false)?, bytes(&slots))?;
                 Ok::<_, anyhow::Error>(seals)
             }).transpose()?;
             return self.begin(Frame { wave, route, tables: vec![StepTables::prefill(&self.layout, window, spans)?], gathered: None, seals });
         }
-        let [span] = spans else { bail!("GLM-5.4 on two GPUs prefills one sequence per unit, not {}", spans.len()) };
         let half = self.lead().half.as_ref().context("the staging buffer")?;
-        let unit = Gathered::new(&self.layout, window, span, half.staging_pages)?;
+        // Both cards use the same page indices. Bound them by the actual KV views, excluding arena padding.
+        let mut end = usize::MAX;
+        for gpu in &self.gpus {
+            let peer = gpu.half()?;
+            ensure!(peer.staging_pages == half.staging_pages, "GLM-5.4 staging history lengths disagree");
+            end = end.min(named(&peer.staging, "kv")?.bytes / gpu.cache.layout.page_bytes);
+        }
+        let unit = Gathered::new(&self.layout, window, spans, half.staging_pages..end)?;
         let mut counts = [[0; 4]; 2];
         for (gpu, counts) in self.gpus.iter().zip(&mut counts) { *counts = gpu.upload_gathered(slot, &unit)?; }
         self.begin(Frame { wave, route, tables: vec![unit.tables.clone(); 2], gathered: Some((unit, counts)), seals: None })
@@ -639,10 +645,9 @@ impl<'a> Engine<'a> {
                             half.staging_pages * gpu.cache.layout.page_bytes)?;
                     }
                 }
-                // Of the page in which the unit begins only the rows in front of it: its owner may already be storing the others.
+                // Copy only each member’s partial prefix. Its owner may already be storing the new rows.
                 let parts = if second { 3..4 } else if keys.is_some() { 0..3 } else { 0..1 };
-                for plane in parts {
-                    let Some((owner, block)) = unit.tail(plane, &gpu.cache.layout) else { break };
+                for (plane, owner, block) in parts.flat_map(|plane| unit.tails(plane, &gpu.cache.layout).map(move |(owner, block)| (plane, owner, block))) {
                     let other = &self.gpus[owner].cache;
                     let (pool, staging) = if let (1 | 2, Some(keys)) = (plane, keys) { (other.index_bank(keys)?, "index") } else { (other.bank(bank)?, "kv") };
                     let (from, to) = (view(pool, block.from, block.bytes)?, view(named(&half.staging, staging)?, block.to, block.bytes)?);
@@ -687,7 +692,7 @@ impl<'a> Engine<'a> {
             let staging = gpu.half.iter().map(|half| &half.staging);
             let arenas = std::iter::once(&gpu.step).chain(&gpu.waves).chain(staging).map(|arena| arena.allocation().buffer);
             for buffer in arenas.chain([gpu.scratch.buffer, gpu.cache.records(), gpu.cache.keys()]) { poison(gpu.stream.device, buffer, value)?; }
-            for buffer in gpu.bms.iter().flat_map(Bms::buffers) { poison(gpu.stream.device, buffer, value)?; }
+            for buffer in gpu.bms.iter().flat_map(|bms| bms.pages.buffers()) { poison(gpu.stream.device, buffer, value)?; }
             gpu.projections.poison(gpu.stream.device, value)?;
             for (buffer, data) in kept { gpu.stream.device.run(|| gpu.stream.device.library.copy_h2d(buffer, &data))?; }
         }
@@ -778,7 +783,7 @@ impl<'a> Gpu<'a> {
         if cfg.kv_cache.is_bms() {
             let cache = &mut out.cache;
             let bms = Bms::new(device, out.stream.raw, programs, cfg, &cache.layout, |bank| cache.bank(bank), plan.sequences, plan.decode_rows, plan.prefill_rows)?;
-            cache.open = Some(bms.open.clone());
+            cache.open = Some(bms.pages.open.clone());
             out.bms = Some(bms);
         }
         // Pinned memory for every table, before one GPU can wait for the other.
@@ -810,6 +815,9 @@ impl<'a> Gpu<'a> {
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
 
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
+
     fn bms(&self) -> Result<&Bms<'a>> { self.bms.as_ref().context("GLM-5.4 has no BMS records") }
 
     fn half(&self) -> Result<&Half<'a>> { self.half.as_ref().context("GLM-5.4 on one GPU has no such buffers") }
@@ -830,9 +838,9 @@ impl<'a> Gpu<'a> {
         match buf {
             Buf::Records(bank) => self.cache.bank(bank),
             Buf::IndexKeys(bank) => self.cache.index_bank(bank),
-            Buf::OpenRows(bank) => self.bms()?.open.bank(bank),
-            Buf::OpenSlots => self.bms()?.slots(wave == 0),
-            Buf::LaunchRows => Ok(self.bms()?.launch_rows.buffer),
+            Buf::OpenRows(bank) => self.bms()?.pages.open.bank(bank),
+            Buf::OpenSlots => self.bms()?.pages.slots(wave == 0),
+            Buf::LaunchRows => Ok(self.bms()?.pages.launch_rows.buffer),
             Buf::Weight(weight) => self.weights.weight(weight),
             Buf::CosSin => self.weights.buffer("cos_sin"),
             Buf::Scratch | Buf::TopkScratch => Ok(self.scratch.buffer),
@@ -979,7 +987,8 @@ mod tests {
                 pool.reserve(0, start, rows).unwrap();
                 let pages = (0..128).collect::<Vec<_>>();
                 let rope = Default::default();
-                let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, pair.staging_pages).unwrap();
+                let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }],
+                    pair.staging_pages..pair.staging.view("kv").unwrap().bytes() / cache.page_bytes).unwrap();
                 for gpu in 0..2 {
                     assert!(unit.history[gpu].len() * 4 <= bytes("gather") / 2 && unit.window[gpu].len() * 4 <= bytes("gather_windows.1") / 2);
                     let (table, counts) = unit.store_table(gpu, &cache, bytes("commit.1") / 96).unwrap();
@@ -1016,7 +1025,8 @@ mod tests {
                     for at in (0..start).step_by(256) { pool.reserve(0, at, 256.min(start - at)).unwrap(); }
                     pool.reserve(0, start, rows).unwrap();
                     let (pages, rope) = ((0..64).collect::<Vec<_>>(), Default::default());
-                    let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, 64).unwrap();
+                    let unit = Gathered::new(&layout, &pool, &[Span { slot: 0, pages: &pages, start, rows, rope: &rope }],
+                        64..64 + 2 * cache.window_pages).unwrap();
                     for owner in 0..2 {
                         let (table, counts) = unit.store_table(owner, &cache, 4).unwrap();
                         let stored = |planes: &[usize]| planes.iter().flat_map(|plane| (0..counts[*plane]).map(|n| {
@@ -1024,7 +1034,7 @@ mod tests {
                             part(1)..part(1) + part(2)
                         }).collect::<Vec<_>>()).collect::<Vec<_>>();
                         let gathered = |list: &[i32], bytes: usize, planes: &[usize]| list.iter().map(|&id| id as usize * bytes..(id as usize + 1) * bytes)
-                            .chain(planes.iter().filter_map(|&plane| unit.tail(plane, &cache)).filter(|&(of, _)| of == owner)
+                            .chain(planes.iter().flat_map(|&plane| unit.tails(plane, &cache)).filter(|&(of, _)| of == owner)
                                 .map(|(_, block)| block.from..block.from + block.bytes)).collect::<Vec<_>>();
                         let history = &unit.history[owner][..unit.pages(owner, false)];
                         let front = |from: usize| (from..start).filter(|row| row / 64 % 2 == owner).count();

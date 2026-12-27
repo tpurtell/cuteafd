@@ -2,7 +2,7 @@
 use super::layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{MlaKvLayout, KV_BMS_MLA_CHANNELS};
 use cuteafd_ffi::{ling33::{self as attested, Kind}, programs::{BoundProgram, Programs, Scalar}, projected_kda::StateDtype, LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
 use std::collections::BTreeMap;
@@ -180,6 +180,8 @@ pub fn scalars(values: &[Value], shape: &Shape, route: Route, plan_rows: usize, 
         Value::PageStride => int(shape.pages.stride),
         Value::PoolWidth => int(shape.pools.width),
         Value::PoolStride => int(shape.pools.stride),
+        Value::OpenStride(numbers) => Ok(Scalar::I64(numbers)),
+        Value::LaunchStride => Ok(Scalar::I64(if route == Route::Prefill { KV_BMS_MLA_CHANNELS as i64 } else { 0 })),
         Value::QuantizeBlocks => int(quantize_blocks),
         Value::Fixed(value) => Ok(Scalar::I32(value)),
     }).collect()

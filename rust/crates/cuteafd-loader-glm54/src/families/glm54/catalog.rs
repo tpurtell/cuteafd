@@ -6,12 +6,8 @@
 use super::GlmLoopConfig;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::{
-    core_width, fitq_dense_code, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5,
-    FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
-    FITQ_Q3K5P5,
-};
-use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, Record};
+use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code, FITQ_DENSE_WIDTHS};
+use cuteafd_loader_io::formats::fitq2::{Bf16Rows, Kind, Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::glm::GLM54;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, Fitq2RoutedPrograms,
@@ -29,24 +25,7 @@ pub const HEAD: &str = "lm_head.weight";
 pub const VISION: &str = "model.visual.";
 
 /// Program widths (`core_width`) of the dense matrices: `fq0p5` through `fq6` and `plain8`.
-pub const CORE_WIDTHS: &[usize] = &[
-    4,
-    6,
-    8,
-    FITQ_FQ0P5,
-    FITQ_FQ0P75,
-    FITQ_FQ1,
-    FITQ_FQ1P25,
-    FITQ_FQ1P5,
-    FITQ_FQ1P75,
-    FITQ_FQ2,
-    FITQ_Q3K2P5,
-    FITQ_FQ3,
-    FITQ_Q2K3P5,
-    FITQ_Q3K4P5,
-    FITQ_Q3K5,
-    FITQ_Q3K5P5,
-];
+pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
 /// One tensor of a layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +80,25 @@ pub enum Stored {
     Fitq { code: usize },
     /// 8 bits per value and one scale per row: the embedding, which the host decodes to BF16 rows.
     Int8Row,
+    /// Encoded in FITQ without a native device kernel (`lm_head.weight` with `rot_out=1`, `kv_a`
+    /// with `rot_out=64`, or 2D vision matrices with `rot_out=1`): decoded to BF16 rows at load.
+    Decoded { code: usize, rot_in: usize, rot_out: usize },
+}
+
+impl Stored {
+    /// Whether the host/push loader decodes this tensor to BF16 rows at load.
+    pub fn is_decoded(&self) -> bool {
+        matches!(self, Self::Int8Row | Self::Decoded { .. })
+    }
+
+    /// Device-resident element dtype when not stored as native FITQ tiles.
+    pub fn device_dtype(&self) -> Option<DType> {
+        match self {
+            Self::Exact(dtype) => Some(dtype.clone()),
+            Self::Int8Row | Self::Decoded { .. } => Some(DType::Bf16),
+            Self::Fitq { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +123,10 @@ pub(super) enum Forms {
     F32,
     /// BF16 or `int8row`.
     Embedding,
+    /// BF16, FITQ `rot_out=128`, or input-rotated FITQ (`rot_in=128, rot_out=1`, decoded to BF16).
+    Head,
+    /// BF16, or FITQ `Kind::Decoded` (decoded to BF16 at load via `Bf16Rows`).
+    DecodedBf16,
     /// FITQ, or left in BF16.
     Core,
     /// FITQ only.
@@ -232,7 +234,7 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
     let (h, vocab) = (cfg.hidden, cfg.vocab_size);
     add(EMBEDDING.into(), Role::Embedding, &[vocab, h], Forms::Embedding);
     add(FINAL_NORM.into(), Role::FinalNorm, &[h], Forms::Bf16);
-    add(HEAD.into(), Role::Head, &[vocab, h], Forms::Core);
+    add(HEAD.into(), Role::Head, &[vocab, h], Forms::Head);
     for cycle in 0..cfg.loops.cycles {
         add(format!("loop_region_gate_1_{cycle}.weight"), Role::LoopGate { cycle }, &[1, h], Forms::Bf16);
         add(format!("loop_region_gate_1_{cycle}.bias"), Role::LoopGateBias { cycle }, &[1], Forms::Bf16);
@@ -247,15 +249,17 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         put(Operand::QA, &[cfg.q_lora_rank, h], Forms::Core);
         put(Operand::QANorm, &[cfg.q_lora_rank], Forms::Bf16);
         put(Operand::QB, &[cfg.heads * (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim), cfg.q_lora_rank], Forms::Core);
-        // FITQ takes whole blocks of 128 outputs. This one has 576, so the package keeps it in BF16.
-        put(Operand::KvA, &[cfg.kv_lora_rank + cfg.qk_rope_head_dim, h], Forms::Bf16);
+        // 576 outputs are no multiple of 128: exact BF16 (under --protect auto) or rot_out=64 decoded to BF16.
+        put(Operand::KvA, &[cfg.kv_lora_rank + cfg.qk_rope_head_dim, h], Forms::DecodedBf16);
         put(Operand::KvANorm, &[cfg.kv_lora_rank], Forms::Bf16);
-        // Absorbed into the attention's key and value parts at load, from BF16.
-        put(Operand::KvB, &[cfg.heads * (cfg.qk_nope_head_dim + cfg.v_head_dim), cfg.kv_lora_rank], Forms::Bf16);
+        // Absorbed into the attention's key and value parts at load, from BF16. Unused MTP may be FITQ-encoded.
+        put(Operand::KvB, &[cfg.heads * (cfg.qk_nope_head_dim + cfg.v_head_dim), cfg.kv_lora_rank],
+            if draft { Forms::Core } else { Forms::Bf16 });
         put(Operand::O, &[h, cfg.heads * cfg.v_head_dim], Forms::Core);
         if draft || cfg.indexer[layer] {
-            put(Operand::IndexQ, &[cfg.index_heads * cfg.index_head_dim, cfg.q_lora_rank], Forms::Bf16);
-            put(Operand::IndexK, &[cfg.index_head_dim, h], Forms::Bf16);
+            let idx_linear = if draft { Forms::Core } else { Forms::Bf16 };
+            put(Operand::IndexQ, &[cfg.index_heads * cfg.index_head_dim, cfg.q_lora_rank], idx_linear);
+            put(Operand::IndexK, &[cfg.index_head_dim, h], idx_linear);
             put(Operand::IndexKNorm, &[cfg.index_head_dim], Forms::Bf16);
             put(Operand::IndexKNormBias, &[cfg.index_head_dim], Forms::Bf16);
             put(Operand::IndexWeights, &[cfg.index_heads, h], Forms::Bf16);
@@ -273,7 +277,7 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         if draft {
             put(Operand::DraftEmbeddingNorm, &[h], Forms::Bf16);
             put(Operand::DraftHiddenNorm, &[h], Forms::Bf16);
-            put(Operand::DraftInput, &[h, 2 * h], Forms::Bf16);
+            put(Operand::DraftInput, &[h, 2 * h], Forms::Core);
             put(Operand::DraftHeadNorm, &[h], Forms::Bf16);
         }
         if !cfg.is_moe(layer) { continue; }
@@ -285,7 +289,9 @@ pub(super) fn expected(cfg: &GlmLoopConfig) -> BTreeMap<String, Expected> {
         }
     }
     for (name, shape) in GLM54.tensors() {
-        add(format!("{VISION}{name}"), Role::Vision, &shape, Forms::Bf16);
+        let full = format!("{VISION}{name}");
+        let forms = if GLM54.is_decoded_matrix(&full) { Forms::DecodedBf16 } else { Forms::Bf16 };
+        add(full, Role::Vision, &shape, forms);
     }
     out
 }
@@ -309,16 +315,28 @@ pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit
 pub(super) fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
     let unencoded = if forms == Forms::F32 { DType::F32 } else { DType::Bf16 };
     Ok(match (&record.kind, forms) {
-        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Core) => {
+        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::Core) => {
             let found = &record.parts.get("data").with_context(|| format!("{name}: no data"))?.dtype;
             ensure!(*found == unencoded, "{name}: expected {unencoded:?}, found {found:?}");
             Stored::Exact(unencoded)
         }
-        (Kind::Linear { marker, .. }, Forms::Core | Forms::Expert) => {
+        (Kind::Linear { marker, .. }, Forms::Core | Forms::Head | Forms::Expert) => {
             let code = *marker as usize;
             ensure!(forms == Forms::Expert || fitq_dense_code(code) && CORE_WIDTHS.contains(&core_width(code)),
                 "{name}: no GLM-5.4 program runs a dense matrix in {} (only fq0p5 to fq6 and plain8)", code_name(*marker));
             Stored::Fitq { code }
+        }
+        (Kind::InputRotated { marker, .. }, Forms::Head) => {
+            let code = *marker as usize;
+            ensure!(fitq_dense_code(code),
+                "{name}: no GLM-5.4 decoder handles input-rotated head in {}", code_name(*marker));
+            Stored::Decoded { code, rot_in: 128, rot_out: 1 }
+        }
+        (Kind::Decoded { marker, rot_in, rot_out, .. }, Forms::DecodedBf16) => {
+            let code = *marker as usize;
+            ensure!(fitq_dense_code(code),
+                "{name}: no GLM-5.4 decoder handles decoded tensor in {}", code_name(*marker));
+            Stored::Decoded { code, rot_in: *rot_in, rot_out: *rot_out }
         }
         (Kind::Int8Row, Forms::Embedding) => Stored::Int8Row,
         (kind, _) => bail!("{name}: GLM-5.4 has no program for this tensor stored as {kind:?}"),
@@ -362,17 +380,37 @@ impl Catalog {
     pub fn vision(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.tensors.iter().filter(|(_, t)| t.role == Role::Vision).map(|(name, t)| (name.as_str(), t))
     }
-    /// Refuse what `cards` cards can't run. Two cards split the inputs of `o_proj` and `down_proj`, and only the FITQ
-    /// programs do that. [`Self::dense_slices`] and [`Self::dense_staging`] check it too.
+    /// Refuse invalid card counts. Both one and two cards run FITQ and BF16 dense matrices
+    /// (on two cards, `o_proj` and `down_proj` split along input columns K).
     pub fn check_cards(&self, cards: usize) -> Result<()> {
         ensure!(matches!(cards, 1 | 2), "GLM-5.4 runs on 1 or 2 cards, not on {cards}");
-        for (layer, operand) in (0..self.cfg.layers).flat_map(|layer| [(layer, Operand::O), (layer, Operand::Down)]) {
-            let name = layer_tensor(&self.cfg, layer, operand);
-            ensure!(cards == 1 || self.get(&name)?.stored != Stored::Exact(DType::Bf16),
-                "{name}: no GLM-5.4 program splits this matrix between two cards in BF16; it must be encoded in FITQ, or \
-                 the model must run on one card");
-        }
         Ok(())
+    }
+
+    /// Peak host staging bytes required by [`Bf16Rows`] across the named decoded matrices (`names`).
+    /// Matrices are decoded sequentially on host during load, so the maximum over `names` bounds peak RAM.
+    pub fn decoded_host_bytes<'a>(
+        &self,
+        view: &CheckpointView,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<usize> {
+        let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
+        let mut peak = 0usize;
+        for name in names {
+            let tensor = self.get(name)?;
+            if !tensor.stored.is_decoded() {
+                continue;
+            }
+            let record = manifest
+                .records
+                .get(name)
+                .with_context(|| format!("missing FITQ 2.0 record {name}"))?;
+            let &[rows, cols] = tensor.shape.as_slice() else {
+                bail!("{name}: decoded tensor is not a 2D matrix ({:?})", tensor.shape);
+            };
+            peak = peak.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])?);
+        }
+        Ok(peak)
     }
 
     fn dense_shapes(&self) -> BTreeMap<String, Vec<usize>> {

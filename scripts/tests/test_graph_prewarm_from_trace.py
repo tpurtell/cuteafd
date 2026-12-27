@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -2512,6 +2513,47 @@ def test_ling_census_keeps_cold_siblings_and_exact_routes(tmp_path, monkeypatch)
         MODULE.generate_ling3([document], 1)
 
 
+def test_ling33_census_counts_request_replays_by_bucket(tmp_path, monkeypatch):
+    def section(first, rows, spec, **cycles):
+        return {"site": "ling33.decode", "device": 0, "spans_devices": False, "capture_bytes": 100, "cycles": cycles,
+                "hits": sum(cycles.values()), "count": 1, "shape": f"Key {{ first: {first}, rows: {rows}, spec: {spec} }}"}
+
+    # The key's Rust fields, in the order that Debug prints them.
+    graphs = (SCRIPT.parents[2] / "rust/crates/cuteafd-family-ling33/src/families/ling33/graphs.rs").read_text()
+    key = graphs.split("pub struct Key {")[1].split("}")[0]
+    assert re.findall(r"pub (\w+):", key) == ["first", "rows", "spec"]
+
+    document = trace()
+    document.update(schema_version=2, graphs=[section(0, 8, "false", decode=5, other=2), section(9, 8, "false", decode=5),
+                                              section(9, 8, "true", verify=3), section(0, 64, "false", other=1)])
+    document["cache"].update(hard_stopped=False, pending_capture=0)
+    path, out = tmp_path / "trace.json", tmp_path / "census.json"
+    path.write_text(json.dumps(document))
+    monkeypatch.setattr("sys.argv", [str(SCRIPT), "--family", "ling33", "--ranks", "1", "--trace", str(path), "--output", str(out)])
+    MODULE.main()
+    rank, = json.loads(out.read_text())["ranks"]
+    assert rank["charged_bytes"] == document["cache"]["charged"]
+    assert rank["entries"] == [
+        dict(rows=8, spec=False, sections=2, replay_hits=10, capture_bytes=200),
+        dict(rows=8, spec=True, sections=1, replay_hits=3, capture_bytes=100),
+        dict(rows=64, spec=False, sections=1, replay_hits=0, capture_bytes=100)]
+    with pytest.raises(ValueError, match="one trace per rank"):
+        MODULE.generate_ling33([document], 2)
+    with pytest.raises(ValueError, match="distinct devices"):
+        MODULE.generate_ling33([document, document], 2)
+    for change, message in (({"spans_devices": True}, "isolated"), ({"site": "ling3.segment"}, "isolated"),
+                            ({"shape": "Key { first: 0, rows: 8, columns: 1 }"}, "graph key"),
+                            ({"shape": "Key { first: 9, rows: 8, spec: false }"}, "duplicate")):
+        invalid = copy.deepcopy(document)
+        invalid["graphs"][0].update(change)
+        with pytest.raises(ValueError, match=message):
+            MODULE.generate_ling33([invalid], 1)
+    idle = copy.deepcopy(document)
+    idle["graphs"] = [section(0, 64, "false", other=1)]
+    with pytest.raises(ValueError, match="no Ling-3.3 request replays"):
+        MODULE.generate_ling33([idle], 1)
+
+
 def test_glm54_table_keys_and_placement_requirements():
     # Debug identity of graphs::Key. A non-reader has no stride evidence.
     assert MODULE.glm54_identity("Key { first: 0, rows: 1, columns: 0 }") == (0, 1, 0)
@@ -2520,3 +2562,26 @@ def test_glm54_table_keys_and_placement_requirements():
         MODULE.glm54_identity("Key { first: 17, rows: 8 }")
     with pytest.raises(ValueError, match="one trace per rank"):
         MODULE.generate_glm54([], 2, 0, 0)
+
+
+def test_glm54_single_request_capture_is_not_a_replay_or_a_cold_startup_key():
+    # #38980, device 0. Project keys 1031, 1500 and 1538 and keep the
+    # cumulative site totals, which also cover keys outside this sample.
+    requests = dict(hits=747029, misses=133, captures=133, evictions=0, donor_rekeys=0, eager_runs=0)
+    cache = dict(device=0, pending_capture=0, charged=253755392, level=253755392, reserve=358612992,
+                 hard_stopped=False, update_sites={"glm54.decode": {"decode": requests}})
+    common = dict(site="glm54.decode", device=0, spans_devices=False, captures=1)
+    graphs = [
+        dict(common, shape="Key { first: 1, rows: 48, columns: 64 }", hits=0, capture_bytes=162885,
+             count=1, cycles=dict(decode=0, verify=0, other=1)),
+        dict(common, shape="Key { first: 1, rows: 4, columns: 256 }", hits=4, capture_bytes=0,
+             count=5, cycles=dict(decode=5, verify=0, other=0)),
+        dict(common, shape="Key { first: 1, rows: 16, columns: 256 }", hits=0, capture_bytes=110376,
+             count=1, cycles=dict(decode=1, verify=0, other=0)),
+    ]
+    proposal = MODULE.generate_glm54([dict(schema_version=2, cache=cache, graphs=graphs)], 1, 4, 0)
+    assert proposal["entries"] == [
+        dict(rows=4, columns=256, replay_hits=4),
+        dict(rows=16, columns=256, replay_hits=0, unreplayed_captures=1),
+    ]
+    assert proposal["arenas"][0]["selected_capture_bytes"] == 110376

@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::experts::rtx::push::ring_bytes;
 use crate::families::ling33::weights::tests::{package, plan, Package, Planned, BPW2, BPW4};
 use cuteafd_loader_ling33::families::ling33::placement::spark_location;
 use cuteafd_loader_placement::placement::planner::{evaluate, Baseline, Budget, Device as Place, Facts, PhaseOrder};
@@ -52,12 +53,20 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
     let bytes = |id: &str| charges.iter().find(|owner| owner.id == format!("ling33.push.{id}")).map_or(0, |owner| owner.bytes as usize);
     let total = |place: fn(&Allocation) -> bool| charges.iter().filter(|owner| place(owner)).map(|owner| owner.bytes as usize).sum::<usize>();
     // Everything that the receivers allocate, counted again from their own plans.
-    let mut host = N * ring_bytes()? + receivers.dense.iter().sum::<usize>();
-    for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
-        assert_eq!(bytes(&format!("{rank}.ring")), ring_bytes()?);
-        let refs = layers.iter().collect::<Vec<_>>();
-        let push = RoutedPush::new(&refs, 0)?;
-        host += push.tail_bytes() + push.pinned_bytes() + push.coverage_bytes(package.view.snapshot())?;
+    let mut host = 0;
+    for (rank, demand) in group.demand()?.iter().enumerate() {
+        let mut peak = ring_bytes()?.max(demand.staging.staging_bytes);
+        if on_cards > 0 {
+            let refs = experts.cards[rank].iter().collect::<Vec<_>>();
+            let push = RoutedPush::new(&refs, 0)?;
+            peak = peak.max(push.pinned_bytes());
+            host += push.tail_bytes() + push.coverage_bytes(package.view.snapshot())?;
+        }
+        // The cards' experts add only what their transforms take beyond the ring and the dense ones.
+        assert_eq!(bytes(&format!("{rank}.pinned_peak")), demand.coordinator_pinned_peak(0)?);
+        assert_eq!(bytes(&format!("{rank}.pinned_peak")) + bytes(&format!("{rank}.routed_pinned")), peak);
+        assert_eq!(receivers.dense[rank], demand.staging.bytes()?);
+        host += demand.staging.table_bytes + peak;
     }
     assert_eq!(total(|owner| [Location::HOST, Location::PINNED].contains(&owner.location)), host);
     let remote = experts.sparks.iter().map(|layers| {
@@ -212,7 +221,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     }
     let [(engine, small), (charged, large)] = loads[..] else { unreachable!() };
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
-    assert_eq!(on_host(&pushed), engine.max(tower_host_bytes(2, actual)?));
+    assert_eq!(on_host(&pushed), engine.max(alone_host_bytes(2, actual)?));
     Ok(())
 }
 

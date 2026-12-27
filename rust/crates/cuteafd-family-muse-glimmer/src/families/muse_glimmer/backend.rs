@@ -531,6 +531,7 @@ impl<'a, M: Media> Backend<'a> for Glimmer<'a, M> {
     fn user_header(&self) -> Option<(&str, &str)> {
         Some(crate::shared::prefix::MUSE_USER)
     }
+    fn shared_start_by_default(&self) -> bool { true }
     fn library(&self) -> &'a NativeLibrary {
         self.engine.borrow().ranks()[0].stream.device.library
     }

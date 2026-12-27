@@ -44,7 +44,11 @@ impl TowerSpec {
             return Err(VisionError::Unsupported("Qwen tower config/merger geometry or image capacity".into()));
         }
         let depth = v["depth"].as_u64().unwrap() as usize;
-        let tensors = tower_catalog(snapshot, "model.visual.")?;
+        let tensors = if cuteafd_loader_io::formats::fitq2::detected(cfg) {
+            fitq_tower_catalog(snapshot, "model.visual.")?
+        } else {
+            tower_catalog(snapshot, "model.visual.")?
+        };
         let mut reads = Vec::new();
         let mut cursor = 0usize;
         let mut put = |name: &str, shape: &[usize], vector: bool| -> Result<u64> {
@@ -237,6 +241,37 @@ mod tests {
         cfg["model_type"] = "qwen4_exp".into();
         std::fs::write(&p, serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(TowerSpec::from_snapshot(dir.path(), 1024).unwrap_err().to_string().contains("merger.linear_fc2.weight"));
+    }
+
+    #[test]
+    fn qwen_moe_tower_of_a_fitq_package_reads_as_the_plain_one() {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{QWEN4_FITQ2_3BPW_PAIR,
+            test_fixture::{write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec}};
+        let package = |tensors| {
+            let dir = tempfile::tempdir().unwrap();
+            write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+                vision_tensors: tensors, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) }).unwrap();
+            dir
+        };
+        let (plain, fitq) = (snapshot("qwen4_moe", 2048), package(333));
+        let [plain, spec] = [&plain, &fitq].map(|dir| TowerSpec::from_snapshot(dir.path(), 1024).unwrap());
+        super::super::push::tests::assert_vision_plan(fitq.path(), &spec);
+        let layout = |spec: &TowerSpec| spec.reads.iter().map(|read| (read.metadata.name.clone(), read.metadata.shape.clone(),
+            read.destination, read.transform.resident_bytes(&read.metadata).unwrap())).collect::<Vec<_>>();
+        assert_eq!(layout(&spec), layout(&plain));
+        assert_eq!(spec.native.weight_bytes, plain.native.weight_bytes);
+        // Each read points at stored bytes of its shard, no two at the same ones.
+        let mut stored = BTreeSet::new();
+        for read in &spec.reads {
+            let headers = read_safetensors_metadata(&read.path).unwrap();
+            assert!(headers.iter().any(|header| (header.byte_offset, header.byte_length)
+                == (read.metadata.byte_offset, read.metadata.byte_length)), "{}", read.metadata.name);
+            assert!(stored.insert(read.metadata.byte_offset), "{}", read.metadata.name);
+        }
+        for (tensors, missing) in [(332, "model.visual.blocks.26.norm2.weight"), (0, "model.visual.patch_embed.proj.weight")] {
+            let error = TowerSpec::from_snapshot(package(tensors).path(), 1024).unwrap_err().to_string();
+            assert!(error.contains(&format!("missing {missing}")), "{error}");
+        }
     }
 
     #[test]

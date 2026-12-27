@@ -185,6 +185,20 @@ if args[0] == "inspect":
             print(json.dumps(rec))
     sys.exit(0)
 
+if args[0] == "exec" and args[2] == "ss":
+    p = _find_container(args[1])
+    if p is None:
+        sys.exit(1)
+    rec = json.loads(p.read_text())
+    if not rec["running"] or args[1] != rec["id"]:
+        sys.exit(1)
+    port = rec["cmd"][rec["cmd"].index("--listen") + 1].rsplit(":", 1)[-1]
+    if args[3:] != ["-H", "-ltnp", f"sport = :{port}"]:
+        sys.exit(1)
+    owner = '' if os.environ.get("FAKE_FAIL_COORDINATOR_STARTUP") == "before-bind" else ' users:(("cuteafd",pid=7,fd=8))'
+    print(f"LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:*{owner}")
+    sys.exit(0)
+
 if args[0] == "top":
     p = host_dir / args[1]
     print("PID")
@@ -357,7 +371,7 @@ if args[0] == "run":
             i += 2
         else:
             i += 1
-    fail_coord = os.environ.get("FAKE_FAIL_COORDINATOR_STARTUP") == "1" and name.startswith("cuteafd-coordinator")
+    fail_coord = os.environ.get("FAKE_FAIL_COORDINATOR_STARTUP") in ("1", "other-listener") and name.startswith("cuteafd-coordinator")
     cid = uuid.uuid4().hex + uuid.uuid4().hex
     rec = {
         "name": name,
@@ -646,7 +660,8 @@ def test_pre3b_managed_launch_and_stop_legacy_sparks_without_pool_envs(tmp_path)
 # 2. Concurrent split-Spark AND GPU-only launches on default ports (codex #1, claude #7)
 # ---------------------------------------------------------------------------
 
-def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path):
+@pytest.mark.parametrize("failure", ["1", "other-listener", "before-bind"])
+def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path, failure):
     """(gpu0 + ostrich,dodo) beside (gpu1 + emu,kiwi) on identical default-port configs:
     failed startup, --restart, --restart --all, stop.sh, and stop.sh --all NEVER touch sibling."""
     repo, cfg, base_env, list_containers, _dlog, ssh_log, ident_dir = _build_cluster_sandbox(tmp_path)
@@ -719,10 +734,16 @@ def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path):
     r_fail = subprocess.run(
         ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
         cwd=repo,
-        env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": "1"},
+        env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": failure},
         capture_output=True, text=True, timeout=60,
     )
     assert r_fail.returncode != 0
+    if failure == "other-listener":
+        # A competing server answers health (and even advertises the same model).
+        assert "coordinator exited during startup" in r_fail.stderr
+    if failure == "before-bind":
+        # The competing server is healthy while our coordinator still reports running.
+        assert "does not own API port" in r_fail.stderr
     ssh_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
     assert ssh_hosts <= {"ostrich", "dodo"}
     live = list_containers()
@@ -1534,7 +1555,8 @@ def test_non_serving_release_load_config_succeeds_under_cpu_and_maxq_leases(tmp_
         assert "grants no coordinator GPU" in r_serve.stderr
 
 
-def test_v41_managed_launch_failure_trap_and_auto_gpu_rules(tmp_path):
+@pytest.mark.parametrize("failure", ["1", "other-listener", "before-bind"])
+def test_v41_managed_launch_failure_trap_and_auto_gpu_rules(tmp_path, failure):
     """Claude #7 & OCR #7: V4.1 launch path under managed lease labels containers, cleans ONLY
     containers it started on failure (sparing sibling), preserves 32 GB single-card auto rule under
     2-GPU lease, and generic opt-in split keeps operator_coordinator_gpus empty under 2-GPU lease."""
@@ -1619,10 +1641,16 @@ def test_v41_managed_launch_failure_trap_and_auto_gpu_rules(tmp_path):
     ssh_log.write_text("")
     r_fail = subprocess.run(
         ["bash", str(repo / "run.sh"), "--config", str(v41_cfg), "--restart"],
-        cwd=repo, env={**env_v41, "FAKE_FAIL_COORDINATOR_STARTUP": "1"},
+        cwd=repo, env={**env_v41, "FAKE_FAIL_COORDINATOR_STARTUP": failure},
         capture_output=True, text=True, timeout=60,
     )
     assert r_fail.returncode != 0
+    if failure == "other-listener":
+        # A competing server answers health (and even advertises the same model).
+        assert "coordinator exited during startup" in r_fail.stderr
+    if failure == "before-bind":
+        # The competing server is healthy while our coordinator still reports running.
+        assert "does not own API port" in r_fail.stderr
     live2 = list_containers()
     assert live2.get("raptor") == {"cuteafd-coordinator-ps-t499"}
     assert "ostrich" not in live2 and "dodo" not in live2

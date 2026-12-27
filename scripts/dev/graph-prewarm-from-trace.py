@@ -667,7 +667,7 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     if (ranks not in (1, 2) or len(traces) != ranks or spark_ranks is None
             or onboard_layers is None or min(spark_ranks, onboard_layers) < 0):
         raise ValueError("GLM-5.4 needs --ranks 1 or 2, one trace per rank, --spark-ranks and --onboard-layers")
-    devices, hits = {}, {}
+    devices, hits, captures = {}, {}, {}
     for trace in traces:
         cache = trace["cache"]
         device = cache["device"]
@@ -688,6 +688,13 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
             replays = glm_request_replays(graph)
             if columns and replays > 0:
                 hits[geometry] = hits.get(geometry, 0) + replays
+            # A single decode can allocate a page without ever replaying
+            # the key. Count captures only for request-only histories so a
+            # cold startup key (Other) cannot justify another stride.
+            cycles = graph["cycles"]
+            requests = cycles["decode"] + cycles["verify"]
+            if columns and requests == graph["count"] and requests > 0 and graph["captures"] > 0:
+                captures[geometry] = captures.get(geometry, 0) + graph["captures"]
         if not any(columns for _, columns in shares):
             raise ValueError("missing GLM-5.4 table readers")
         devices[device] = cache, shares
@@ -695,7 +702,10 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
         raise ValueError("no GLM-5.4 table reader request replays")
     entries = [dict(rows=r, columns=c, replay_hits=hits[r, c])
                for r, c in sorted(hits, key=lambda key: (-hits[key], key))]
-    selected = set(hits) | {(rows, 0) for rows, _ in hits}
+    entries.extend(dict(rows=r, columns=c, replay_hits=0, unreplayed_captures=captures[r, c])
+                   for r, c in sorted(captures.keys() - hits.keys()))
+    selected = hits.keys() | captures.keys()
+    selected |= {(rows, 0) for rows, _ in selected}
     arenas = []
     for device, (cache, shares) in sorted(devices.items()):
         # Key histories can expire. Use cumulative site counters for churn,
@@ -2355,10 +2365,46 @@ def generate_ling3(traces, ranks):
     return {"schema_version": 1, "family": "ling3", "ranks": [devices[d] for d in sorted(devices)]}
 
 
+LING33_KEY = re.compile(r"Key \{ first: (\d+), rows: (\d+), spec: (true|false) \}")
+
+
+def generate_ling33(traces, ranks):
+    """Inventory one settled trace per rank, by row bucket and whether its rows
+    may be rejected. The engine warms every bucket at the start, so there is no
+    list to select: this says what each bucket costs and how often requests
+    replay it. Shares are not a reserve estimate."""
+    if ranks not in (1, 2) or len(traces) != ranks:
+        raise ValueError("Ling-3.3 needs --ranks 1 or 2 and one trace per rank")
+    devices = {}
+    for trace in traces:
+        cache = trace["cache"]
+        device = cache["device"]
+        if (trace["schema_version"] != 2 or device < 0 or device in devices
+                or cache["pending_capture"] or cache["charged"] <= 0):
+            raise ValueError("Ling-3.3 needs settled schema-2 traces on distinct devices")
+        seen, buckets = set(), {}
+        for graph in trace["graphs"]:
+            if graph["site"] != "ling33.decode" or graph["device"] != device or graph["spans_devices"]:
+                raise ValueError("expected an isolated Ling-3.3 decode bank")
+            match = LING33_KEY.fullmatch(graph["shape"])
+            if not match or int(match[2]) == 0 or match.groups() in seen:
+                raise ValueError(f"invalid or duplicate Ling-3.3 graph key {graph['shape']!r}")
+            seen.add(match.groups())
+            bucket = buckets.setdefault((int(match[2]), match[3] == "true"), dict(sections=0, replay_hits=0, capture_bytes=0))
+            bucket["sections"] += 1
+            bucket["replay_hits"] += glm_request_replays(graph)
+            bucket["capture_bytes"] += graph["capture_bytes"] or 0
+        if not any(bucket["replay_hits"] for bucket in buckets.values()):
+            raise ValueError(f"no Ling-3.3 request replays on device {device}")
+        devices[device] = dict(device=device, charged_bytes=cache["charged"], hard_stopped=cache["hard_stopped"],
+                               entries=[dict(rows=rows, spec=spec, **buckets[rows, spec]) for rows, spec in sorted(buckets)])
+    return {"schema_version": 1, "family": "ling33", "ranks": [devices[d] for d in sorted(devices)]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True,
-                        choices=sorted((*SITE_PREFIX, "glm54", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling3")))
+                        choices=sorted((*SITE_PREFIX, "glm54", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling3", "ling33")))
     parser.add_argument("--layout",
                         help="coordinator layout the trace was recorded on (glm5, mistral_large4, deepseek_v41), "
                              "or the deepseek_v4 layout key to replace in --list")
@@ -2427,6 +2473,8 @@ def main():
             return
         if args.family == "ling3":
             result = generate_ling3([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
+        elif args.family == "ling33":
+            result = generate_ling33([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
         elif args.family == "qwen3_5":
             result = generate_qwen35([json.loads(Path(path).read_text()) for path in args.trace], args.variant, summary)
         elif args.family == "muse_spark":
@@ -2473,9 +2521,10 @@ def main():
         args.merge.write_text(json.dumps(document, indent=2) + "\n")
     else:
         args.output.write_text(json.dumps(result, indent=2) + "\n")
-    if args.family == "ling3":
+    if args.family in ("ling3", "ling33"):
+        entries = "identities" if args.family == "ling3" else "buckets"
         for rank in result["ranks"]:
-            print(f"Ling device {rank['device']}: {len(rank['entries'])} identities, "
+            print(f"Ling device {rank['device']}: {len(rank['entries'])} {entries}, "
                   f"charged={rank['charged_bytes']} bytes, hard_stopped={rank['hard_stopped']}")
         return
     if args.family == "muse_spark":

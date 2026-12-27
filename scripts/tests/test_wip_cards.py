@@ -215,6 +215,57 @@ def test_summary_pairs_decode_metrics_only_on_matched_prompts_and_suppresses_unm
     assert '| c | 8K | 1000 | 1100 | 1.1 | 10 | 1 |' in text
 
 
+def test_output_differences_reported_even_when_throttled_and_never_paired(tmp_path):
+    # Reduced from #38801, using the recorded rates and digest prefixes.
+    def sweep(arm, c1, c16, out1, out16):
+        prompts = {'sweep C1': 'faaaaec3', 'sweep C16': 'acfad919'}
+        outputs = {'sweep C1': out1, 'sweep C16': out16}
+        rates = {'sweep C1': c1, 'sweep C16': c16}
+        return dict(
+            card='nc275', arm=arm, repeat=1, status='pass', simulated=False,
+            prompt_identity=prompts, output_identity=outputs, **rates,
+            sweep_windows=[dict(metric=m, value=v, prompt_sha256=prompts[m], output_sha256=outputs[m])
+                           for m, v in rates.items()],
+            throttle={'sweep C1': {'verdict': 'clean'}, 'sweep C16': {'verdict': 'throttled'}},
+        )
+
+    rows = [
+        sweep('exact', 120.50886596513293, 780.5877019888103, '2d5b76e3', '142df360'),
+        sweep('int8', 127.60067972494694, 919.5737525688205, '39c2aef5', '28afe491'),
+    ]
+    cards.write_summary(tmp_path, rows, {'exact': {}, 'int8': {}})
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    text = (tmp_path / 'summary.md').read_text()
+    pairs = {p['metric']: p for p in summary['paired_deltas']}
+    for metric in ('sweep C1', 'sweep C16'):
+        pair = pairs[metric]
+        assert f'nc275 {metric} int8/exact r1' in text
+        assert pair['output_differs_repeats'] == [1]
+        assert pair['pairs'] == 0 and pair['median_percent'] is None and pair['matched_ratio'] is None
+        assert 'repeat_percents' not in pair
+    assert pairs['sweep C1']['output_excluded_repeats'] == [1]
+    assert pairs['sweep C16']['throttle_excluded_repeats'] == [1]
+    assert '| nc275 | sweep C1 | 120.5 | 127.6 | n/a |  | 0 ' in text
+    assert '| sweep C16 | 780.6 | throttled |' in text and '| sweep C16 | 919.6 | throttled |' in text
+
+
+def test_output_exclusions_keep_matching_repeats_and_clean_subsets():
+    rows = [_ab_row('a', 1), _ab_row('b', 1, c1=110.0),
+            _ab_row('a', 2), _ab_row('b', 2, c1=190.0, output_sha='other')]
+    medians, (pair,) = cards.summary_math(rows, ['a', 'b'], ('C1',))
+    assert medians[1]['C1'] == 150.0
+    assert pair['matched_ratio'] == pytest.approx(1.1) and pair['repeat_percents'] == {'1': 10.0}
+
+    # The aggregate hashes cover both windows. Only the second window enters the comparison.
+    base = _k_window_row('a', 1, [(100, True, 0, 'p1', 'x'), (100, False, 0, 'p2', 'y')])
+    for output, expected in [('y', 1.1), ('z', None)]:
+        cand = _k_window_row('b', 1, [(170, False, 0, 'p1', 'other'), (110, False, 0, 'p2', output)])
+        _, (pair,) = cards.summary_math([base, cand], ['a', 'b'], ('sweep C8',))
+        assert pair['output_differs_repeats'] == [1]
+        assert pair['matched_ratio'] == pair['clean_window_subsets']['1']['clean_ratio'] == expected
+        assert pair['pairs'] == (1 if expected else 0)
+
+
 def test_symmetric_attempt_and_clean_window_subset_pairing(tmp_path):
     # Dirty-window retries pair only on matching attempt indices.
     retry_rows = [
@@ -336,10 +387,11 @@ def _kv_quality_pair(tmp_path, candidate_kv='i4m', *, control_kv='i8', family='m
     return jobs, variants
 
 
-def test_glm54_kv_formats_beside_its_default_are_opt_in():
-    assert not cards.opt_in_kv_format('glm54', 'MLA_KV_CACHE', 'fp8', None)
-    for value in ('i8', 'i4m', 'i4m:i8'):
-        assert cards.opt_in_kv_format('glm54', 'MLA_KV_CACHE', value, None), value
+@pytest.mark.parametrize('family, others', [('glm54', ('i8', 'i4m', 'i4m:i8')), ('ling33', ('bf16', 'i8', 'i4:i8'))])
+def test_mla_kv_formats_beside_the_default_are_opt_in(family, others):
+    assert not cards.opt_in_kv_format(family, 'MLA_KV_CACHE', 'fp8', None)
+    for value in others:
+        assert cards.opt_in_kv_format(family, 'MLA_KV_CACHE', value, None), value
 
 
 @pytest.mark.parametrize('format', ['i4', 'i4m', 'i8:i4m', 'fp8'])

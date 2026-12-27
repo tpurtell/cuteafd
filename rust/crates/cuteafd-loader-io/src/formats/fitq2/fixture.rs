@@ -1,5 +1,6 @@
 //! Metadata fixture generator. Sparse files provide extents only, never numeric references.
 use super::*;
+use crate::formats::exl3_storage::fitq_low_code;
 use rayon::prelude::*;
 use serde_json::json;
 pub const VERSION: &str = "2.0";
@@ -180,10 +181,14 @@ pub struct FixtureLinearSpec {
     pub layer: i64,
     pub role: String,
     pub shape: [usize; 2],
+    /// A FITQ 2.0 code or `plain8`, or [`UNROTATED_HEAD`].
     pub code: String,
     pub sign_in: String,
     pub shard: usize,
 }
+
+/// `plain8` without output rotation, which only a head may have.
+pub const UNROTATED_HEAD: &str = "plain8 rot_out=1";
 
 /// Build a full, spec-valid FITQ 2.0 synthetic checkpoint (single-file or multi-shard)
 /// with opaque physical part keys (`p0`, `p1`, ... — never HF suffixes!), arbitrary dense
@@ -216,7 +221,7 @@ pub fn generate_sparse_checkpoint(
     assert!(shards_count >= 1);
     let names = json!({
         "embedding": "embed_tokens",
-        "head": "lm_head",
+        "head": linears.iter().find(|l| l.code == UNROTATED_HEAD).map_or("lm_head", |l| l.record_name.as_str()),
         "layers": "model.layers",
         "experts": "experts"
     });
@@ -265,6 +270,7 @@ pub fn generate_sparse_checkpoint(
         assert!(spec.shard < shards_count);
         let [n, k] = spec.shape;
         let s_row_key = alloc_key();
+        let rotated = spec.code != UNROTATED_HEAD;
         let out_signs_key = alloc_key();
         phys.push(PhysicalSpec {
             shard: spec.shard,
@@ -274,15 +280,17 @@ pub fn generate_sparse_checkpoint(
             len: n * 4,
             align256: true,
         });
-        phys.push(PhysicalSpec {
-            shard: spec.shard,
-            key: out_signs_key.clone(),
-            dtype: "U32".into(),
-            shape: vec![n / 32],
-            len: n / 8,
-            align256: (n / 8) >= 256,
-        });
-        if spec.code == "plain8" {
+        if rotated {
+            phys.push(PhysicalSpec {
+                shard: spec.shard,
+                key: out_signs_key.clone(),
+                dtype: "U32".into(),
+                shape: vec![n / 32],
+                len: n / 8,
+                align256: (n / 8) >= 256,
+            });
+        }
+        if spec.code == "plain8" || !rotated {
             let u8_key = alloc_key();
             phys.push(PhysicalSpec {
                 shard: spec.shard,
@@ -292,6 +300,10 @@ pub fn generate_sparse_checkpoint(
                 len: n * k,
                 align256: true,
             });
+            let mut parts = json!({ "u8": u8_key, "s_row": s_row_key });
+            if rotated {
+                parts["out_signs"] = out_signs_key.into();
+            }
             tensors.insert(
                 spec.record_name.clone(),
                 json!({
@@ -300,13 +312,9 @@ pub fn generate_sparse_checkpoint(
                     "role": spec.role,
                     "shape": [n, k],
                     "shard": spec.shard,
-                    "parts": {
-                        "u8": u8_key,
-                        "s_row": s_row_key,
-                        "out_signs": out_signs_key
-                    },
+                    "parts": parts,
                     "rot_in": 128,
-                    "rot_out": 128,
+                    "rot_out": if rotated { 128 } else { 1 },
                     "sign_in": spec.sign_in
                 }),
             );
@@ -575,14 +583,108 @@ pub fn linear_record(
     (record, parts)
 }
 
+/// The 256 values of a tile in a code below 2 bits, output-major: value `p` is output `p / 16`, input `p % 16`. The
+/// engine has no host decoder of these codes; stock FITQ's reader gives the same (`tests/fixtures/fitq2_low_dense`).
+pub fn low_tile(code: &str, words: &[u32]) -> Vec<u8> {
+    const K0: [u32; 4] = [0xa4b0_a0d3, 0x56a3_8bfb, 0x67bc_822d, 0xed74_4423];
+    const K1: [u32; 4] = [0xca26_0199, 0xe0a3_bae7, 0x3054_1ca5, 0x6764_aa37];
+    let (values, step) = match code {
+        "fq0p5" => (16, 8), "fq0p75" => (16, 12), "fq1" => (8, 8), "fq1p25" => (8, 10), "fq1p5" => (8, 12), "fq1p75" => (4, 7),
+        _ => panic!("{code} is not below 2 bits"),
+    };
+    let ring = 32 * words.len();
+    assert_eq!(ring, 256 / values * step, "{code}");
+    let mut out = Vec::with_capacity(256);
+    for t in 0..256 / values {
+        // The state is the 32 bits of the ring that end with this step's, the first one highest.
+        let start = (step * (t + 1) + ring - 32) % ring;
+        let pair = u64::from(words[start / 32]) << 32 | u64::from(words[(start / 32 + 1) % words.len()]);
+        let state = (pair >> (32 - start % 32)) as u32;
+        let (a, b) = (state.wrapping_mul(K0[t % 4]), state.wrapping_mul(K1[t % 4]));
+        for quad in 0..values / 4 {
+            let four = match code {
+                "fq0p5" => a >> (2 * quad) & 0x0303_0303,
+                "fq0p75" => (a - (a >> 1 & 0x5555_5555)) >> (2 * quad) & 0x0303_0303,
+                "fq1" => a >> (4 * quad) & 0x0f0f_0f0f,
+                _ => {
+                    let x = [a, b][quad];
+                    x.wrapping_sub(15u32.wrapping_mul(x >> 4 & 0x0f0f_0f0f))
+                }
+            };
+            out.extend(four.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Refuses a matrix without whole blocks of 128, and inputs that are not whole rows.
+fn whole_rows([n, k]: [usize; 2], x: &[f32]) -> Result<()> {
+    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0 && !x.is_empty() && x.len() % k == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    Ok(())
+}
+
+/// The outputs `[rows, N]` of a matrix in a code below 2 bits with both rotations, for the inputs `x`, `[rows, K]`.
+/// `parts` are the stored bytes of its `streams` and `s_row`, of its input signs and of its `out_signs`.
+pub fn low_outputs(code_name: &str, [n, k]: [usize; 2], [streams, s_row, inputs, outputs]: [&[u8]; 4], x: &[f32]) -> Result<Vec<f32>> {
+    whole_rows([n, k], x)?;
+    let (_, words, unit) = code(code_name)?;
+    let (found, wanted) = ([streams, s_row, inputs, outputs].map(<[u8]>::len), [n / 16 * (k / 16) * words * 4, n * 4, k / 8, n / 8]);
+    ensure!(found == wanted, "a [{n}, {k}] matrix in {code_name} has parts of {found:?} bytes, not {wanted:?}");
+    let centre = match code_name { "fq0p5" => 1.5, "fq0p75" => 1.0, "fq1" => 7.5, _ => 15.0 };
+    let flips = unpack_signs(inputs, k)?;
+    let x: Vec<f32> = x.chunks_exact(k).flat_map(|x| {
+        let x = x.iter().zip(&flips).map(|(x, flip)| x * f32::from(*flip)).collect::<Vec<_>>();
+        x.chunks_exact(128).flat_map(hadamard).collect::<Vec<_>>()
+    }).collect();
+    let word = |i: usize| u32::from_le_bytes(streams[4 * i..][..4].try_into().unwrap());
+    let sums = (0..n / 16).into_par_iter().flat_map_iter(|band| {
+        let mut sums = vec![0f32; 16 * x.len() / k];
+        let rows = x.len() / k;
+        for column in 0..k / 16 {
+            // The file has all output tiles of the first 16 inputs, then those of the next.
+            let first = (column * (n / 16) + band) * words;
+            let tile = low_tile(code_name, &(first..first + words).map(word).collect::<Vec<_>>());
+            for (output, values) in tile.chunks_exact(16).enumerate() {
+                for row in 0..rows {
+                    sums[output * rows + row] += values.iter().zip(&x[row * k + column * 16..]).map(|(q, x)| (f32::from(*q) - centre) * x).sum::<f32>();
+                }
+            }
+        }
+        for (output, sums) in sums.chunks_exact_mut(rows).enumerate() {
+            let scale = f32::from_le_bytes(s_row[4 * (band * 16 + output)..][..4].try_into().unwrap()) * f32::from_bits(unit);
+            sums.iter_mut().for_each(|sum| *sum *= scale);
+        }
+        sums
+    }).collect::<Vec<_>>();
+    Ok(rotate_outputs(&sums, &unpack_signs(outputs, n)?))
+}
+
+fn hadamard(block: &[f32]) -> Vec<f32> {
+    (0..128).map(|i| (0..128).map(|j: usize| if (i & j).count_ones() % 2 == 0 { block[j] } else { -block[j] }).sum::<f32>() / 128f32.sqrt()).collect()
+}
+
+/// `sums` is `[N, rows]`, before the output rotation; the result is `[rows, N]`.
+fn rotate_outputs(sums: &[f32], flips: &[i8]) -> Vec<f32> {
+    let rows = sums.len() / flips.len();
+    (0..rows).flat_map(|row| flips.chunks_exact(128).enumerate().flat_map(move |(block, flips)| {
+        let sums = (0..128).map(|j| sums[(block * 128 + j) * rows + row]).collect::<Vec<_>>();
+        hadamard(&sums).into_iter().zip(flips).map(|(out, flip)| out * f32::from(*flip)).collect::<Vec<_>>()
+    })).collect()
+}
+
 /// The rows of outputs `[rows, N]` that [`linear_record`]`(code, shape, [128, 128], signs, seed)` with the input signs
-/// [`signs_record`]`(K, 128, sign_seed)` gives for the inputs `x`, `[rows, K]`. The matrix comes from [`Bf16Rows`], so
-/// from no program of a card. `dir` is an empty folder for its package.
+/// [`signs_record`]`(K, 128, sign_seed)` gives for the inputs `x`, `[rows, K]`. The matrix comes from [`Bf16Rows`], or
+/// below 2 bits from [`low_outputs`], so from no program of a card. `dir` is an empty folder for its package.
 pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, seed]: [u32; 2], x: &[f32]) -> Result<Vec<f32>> {
     const NAME: &str = "lm_head.weight";
     const BAND: usize = 1024;
     let [n, k] = shape;
-    ensure!(n > 0 && k > 0 && n % 128 == 0 && k % 128 == 0 && !x.is_empty() && x.len() % k == 0, "{} inputs for a [{n}, {k}] matrix", x.len());
+    whole_rows(shape, x)?;
+    if slots::FITQ2_CODE_LADDER.iter().any(|&(name, marker)| name == code && fitq_low_code(marker)) {
+        let (_, parts) = linear_record(code, shape, [128, 128], "HEAD.in", seed);
+        let part = |field: &str| parts.iter().find(|part| part.0 == field).unwrap().3.as_slice();
+        return low_outputs(code, shape, [part("streams"), part("s_row"), &signs_record(k, 128, sign_seed).1[0].3, part("out_signs")], x);
+    }
     write_package(dir, json!({}), vec![
         ("HEAD.in", -1, signs_record(k, 128, sign_seed)),
         (NAME, -1, linear_record(code, shape, [128, 1], "HEAD.in", seed)),
@@ -605,20 +707,7 @@ pub fn linear_outputs(dir: &Path, code: &str, shape: [usize; 2], [sign_seed, see
         })).collect())
     };
     let bands = (0..n).step_by(BAND).collect::<Vec<_>>().into_par_iter().map(band).collect::<Result<Vec<_>>>()?;
-    let (sums, rows) = (bands.concat(), x.len() / k);
-    let mut out = vec![0f32; rows * n];
-    for (row, out) in out.chunks_exact_mut(n).enumerate() {
-        for (block, out) in out.chunks_exact_mut(128).enumerate() {
-            for (i, out) in out.iter_mut().enumerate() {
-                let sum: f32 = (0..128).map(|j| {
-                    let value = sums[(block * 128 + j) * rows + row];
-                    if (i & j).count_ones() % 2 == 0 { value } else { -value }
-                }).sum();
-                *out = sum / 128f32.sqrt() * flips[block * 128 + i] as f32;
-            }
-        }
-    }
-    Ok(out)
+    Ok(rotate_outputs(&bands.concat(), &flips))
 }
 
 /// The matrix `[N, K]` behind [`linear_outputs`], row by row.

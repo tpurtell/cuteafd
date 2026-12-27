@@ -8,7 +8,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_loader_ling33::{families::ling33::{cache::KdaState, launch, routed}, plan::ID};
+use cuteafd_loader_ling33::{families::ling33::{cache::{self, KdaState}, launch, routed}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
     plan::{fitq_decode, fitq_prefill},
@@ -16,19 +16,6 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows};
 use std::{net::SocketAddr, path::PathBuf};
-
-/// `MLA_KV_CACHE` as the server and `cuteafd plan` both read it. BMS pages have open-page seals and tails of their own,
-/// which no part of this engine keeps yet, so they are refused here and not at the first sealed page.
-pub fn mla_kv_cache(layout: MlaKvLayout) -> Result<MlaKvLayout, String> {
-    if layout.is_bms() {
-        return Err(format!("Ling-3.3-flash has no BMS pages yet (#1399): MLA_KV_CACHE={layout} is refused; use fp8, bf16, i8, i8:i8, i4 or i4:i8"));
-    }
-    Ok(layout)
-}
-
-fn parse_mla_kv_cache(raw: &str) -> Result<MlaKvLayout, String> {
-    mla_kv_cache(MlaKvLayout::parse_with_bms(raw).map_err(|error| error.to_string())?)
-}
 
 fn parse_kda_state(raw: &str) -> Result<KdaState, String> {
     match raw {
@@ -68,7 +55,7 @@ pub struct EngineArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `MLA_KV_CACHE`: how the KV records of the MLA layers are stored.
-    #[arg(long, default_value = "fp8", value_parser = parse_mla_kv_cache)]
+    #[arg(long, default_value = "fp8", value_parser = MlaKvLayout::parse_with_bms)]
     pub mla_kv_cache: MlaKvLayout,
     /// `KDA_STATE`: the recurrent state of the KDA layers, `f32` or `bf16`.
     #[arg(long, default_value = "f32", value_parser = parse_kda_state)]
@@ -99,7 +86,7 @@ pub struct EngineArgs {
     /// KV records have programs for row buckets.
     #[arg(long = "decode-graphs", value_enum, default_value_t)]
     pub graphs: Graphs,
-    /// What `--decode-graphs` comes to, once [`Self::check`] has settled it.
+    /// [`Self::records_graphs`], once [`Self::check`] has settled it.
     #[arg(skip)]
     pub decode_graphs: bool,
     /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
@@ -133,6 +120,15 @@ pub enum Graphs {
 impl EngineArgs {
     pub fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
 
+    /// Whether `--decode-graphs` comes to graphs with the KV records of this launch.
+    pub fn records_graphs(&self) -> bool {
+        match self.graphs {
+            Graphs::False => false,
+            Graphs::Auto => !self.mla_kv_cache.is_bms(),
+            Graphs::True => true,
+        }
+    }
+
     /// Refuses what no package and no machine could make possible, and settles the options that depend on others.
     pub fn check(&mut self) -> Result<()> {
         let gpus = self.devices().len();
@@ -143,11 +139,7 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        self.decode_graphs = match self.graphs {
-            Graphs::False => false,
-            Graphs::Auto => !self.mla_kv_cache.is_bms(),
-            Graphs::True => true,
-        };
+        self.decode_graphs = self.records_graphs();
         launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
@@ -155,8 +147,7 @@ impl EngineArgs {
         // The plan and the cache count with the same number of snapshots.
         prefix::check_partial(&self.prefix)?;
         self.prefix.resolve_entries(self.max_sequences);
-        self.resolved_decode_rows()?;
-        Ok(())
+        cache::check_record(self.mla_kv_cache, self.resolved_decode_rows()?)
     }
 
     /// The rows of a decode step. Their limit counts the drafter's five tokens a request, as Ling-3.2 counts its own, so a
@@ -260,15 +251,29 @@ mod tests {
         }
     }
 
-    /// Every record without BMS pages is taken; the two with them name the ticket they wait for.
+    /// Every record is taken, FP8 without being asked for. BMS pages come with 64 decode rows at most, one unit at a time and
+    /// no graphs, which `auto` settles.
     #[test]
-    fn bms_pages_are_refused_by_name() -> Result<()> {
-        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] {
-            assert_eq!(parsed(&["--mla-kv-cache", value])?.mla_kv_cache.label(), value);
+    fn bms_pages_are_taken_with_what_their_programs_can_do() -> Result<()> {
+        assert_eq!(parsed(&[])?.mla_kv_cache, MlaKvLayout::Fp8);
+        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"] {
+            let args = parsed(&["--mla-kv-cache", value, "--decode-graphs", "auto"])?;
+            assert_eq!((args.mla_kv_cache.label(), args.records_graphs()), (value, !value.starts_with("i4m")));
         }
+        for value in ["i4mr", "i8:i4m"] { assert!(parsed(&["--mla-kv-cache", value]).is_err(), "{value}"); }
         for value in ["i4m", "i4m:i8"] {
-            let error = parsed(&["--mla-kv-cache", value]).err().unwrap_or_else(|| panic!("{value} was accepted")).to_string();
-            assert!(error.contains(&format!("MLA_KV_CACHE={value} is refused")) && error.contains("#1399"), "{error}");
+            assert_eq!(parsed(&["--mla-kv-cache", value])?.prefill(0)?.waves, 1);
+            for (flags, message) in [(&["--prefill-waves", "2"][..], "PREFILL_WAVES=1"), (&["--decode-graphs", "true"], "DECODE_GRAPHS=off"),
+                (&["--decode-rows", "128", "--max-sequences", "64"], "DECODE_ROWS 128")] {
+                let refused = (|| {
+                    let mut args = parsed(&[&["--mla-kv-cache", value], flags].concat())?;
+                    args.check()?;
+                    args.prefill(0)?;
+                    args.resolved_decode_rows()
+                })();
+                let error = format!("{:#}", refused.err().with_context(|| format!("{value} with {flags:?} was accepted"))?);
+                assert!(error.contains(message), "{value} with {flags:?}: {error}");
+            }
         }
         Ok(())
     }
