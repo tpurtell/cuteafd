@@ -136,6 +136,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         host_prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) },
         budgets,
         resident_weight_limit: request.resident_weight_limit,
+        static_expert_cache: None,
     })
 }
 

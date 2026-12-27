@@ -209,6 +209,34 @@ pub fn onboard_order(catalog: &Catalog, plan: &LayerPlan) -> Vec<usize> {
     layers
 }
 
+/// Deterministic startup fill specs for GLM-5.4 (`#1520` Step 2): looped layers (`calls > 1`,
+/// e.g. `L26..53`) receive [`PRIORITY_TIER_HIGH`] bottom-up, followed by standard routed layers
+/// (`PRIORITY_TIER_STANDARD`) bottom-up. Header-only (zero weight reads).
+pub fn startup_fill_specs(
+    view: &CheckpointView,
+    catalog: &Catalog,
+    plan: &LayerPlan,
+    pinned_whole: &std::collections::BTreeSet<usize>,
+    world: usize,
+    rank: usize,
+) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
+    use cuteafd_core::expert_cache::{PRIORITY_TIER_HIGH, PRIORITY_TIER_STANDARD};
+    let layers: Vec<(usize, String, u8, bool)> = (0..catalog.cfg.layers)
+        .filter(|&layer| catalog.cfg.is_moe(layer))
+        .map(|layer| {
+            let tier = if calls(plan, layer) > 1 {
+                PRIORITY_TIER_HIGH
+            } else {
+                PRIORITY_TIER_STANDARD
+            };
+            (layer, catalog::routed_prefix(layer), tier, pinned_whole.contains(&layer))
+        })
+        .collect();
+    cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        view, &layers, world, rank,
+    )
+}
+
 /// How often a step calls the experts of a physical layer.
 pub fn calls(plan: &LayerPlan, layer: usize) -> usize {
     plan.runs(layer).count()

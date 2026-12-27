@@ -1675,4 +1675,130 @@ mod tests {
         }
         Ok(())
     }
+
+    /// #1520 Step 2: opt-in GLM-5-Flash bottom-up static startup fill & partial FITQ 2.0 staging.
+    #[test]
+    fn glm5_flash_opt_in_static_startup_fill_fills_bottom_up_and_charges_p0_workspace() -> Result<()> {
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            plan::checkpoint::CoreView,
+        };
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let routed_ids = vec![0usize, 1, 2];
+        let exec_ws = 1u64 << 20;
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 4 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 4096,
+            exec_workspace_bytes: exec_ws,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let (plan, staged) = plan_static_startup_fill(
+            &view,
+            &routed_ids,
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(plan.fill_order, vec![0, 1, 2]);
+        assert!(plan.ledger.charges_exec_workspace);
+        assert_eq!(plan.ledger.exec_workspace_bytes, exec_ws);
+        assert_eq!(plan.ledger.other_bytes, 0);
+        assert!(!staged.is_empty());
+        for (_, layer) in &staged {
+            layer.verify_accounting()?;
+        }
+
+        // Default `Off` leaves every remote layer empty and charges zero workspace/cache bytes!
+        let (off_plan, off_staged) = plan_static_startup_fill(
+            &view,
+            &routed_ids,
+            0,
+            &StartupFillBudget {
+                boundary: ExpertSwapBoundary::Off,
+                ..budget
+            },
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(off_staged.is_empty());
+        assert_eq!(off_plan.ledger.total_card_bytes, 0);
+        assert!(!off_plan.ledger.charges_exec_workspace);
+        Ok(())
+    }
+}
+
+/// Opt-in `#1520` Step 2 deterministic static startup fill for GLM-5-Flash (`EXPERT_SWAP_BOUNDARY=static`).
+///
+/// Keeps the first `pinned_layers` routed layers whole-pinned in `P` and fills remaining routed
+/// layers bottom-up inside `budget.cache_bytes`, charging `budget.exec_workspace_bytes` cleanly
+/// whenever `P == 0 && S > 0`. When `budget.boundary == ExpertSwapBoundary::Off`, returns an empty
+/// staged list and zero cache charge (leaving v10 default admission 100% untouched).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_static_startup_fill(
+    view: &CheckpointView,
+    routed_layer_ids: &[usize],
+    pinned_layers: usize,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    world: usize,
+    rank: usize,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+)> {
+    use cuteafd_core::expert_cache::{PRIORITY_TIER_STANDARD, plan_deterministic_startup_fill};
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_fitq2_static_startup_fill,
+        placement::expert_cache::fitq2_startup_layer_specs,
+    };
+
+    ensure!(
+        pinned_layers <= routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill pinned_layers {pinned_layers} > routed layers {}",
+        routed_layer_ids.len()
+    );
+    let mut sorted_ids = routed_layer_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+    ensure!(
+        sorted_ids.len() == routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill routed_layer_ids must be distinct"
+    );
+
+    let layer_specs_input: Vec<(usize, String, u8, bool)> = sorted_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &layer_id)| {
+            (
+                layer_id,
+                format!("model.layers.{layer_id}.mlp"),
+                PRIORITY_TIER_STANDARD,
+                idx < pinned_layers,
+            )
+        })
+        .collect();
+    let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;
+    let plan = plan_deterministic_startup_fill(&specs, budget)?;
+    let prefixes: BTreeMap<usize, String> = layer_specs_input
+        .into_iter()
+        .map(|(id, prefix, _, _)| (id, prefix))
+        .collect();
+    let staged =
+        plan_fitq2_static_startup_fill(view, &plan, &prefixes, world, rank, a8, tile_order)?;
+    Ok((plan, staged))
 }

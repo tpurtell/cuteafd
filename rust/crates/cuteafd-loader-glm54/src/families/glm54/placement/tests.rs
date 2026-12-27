@@ -711,3 +711,92 @@ fn stock_fitq2_placement_admits_tp1_and_tp2_with_fq6_head_vision_and_bf16_shared
         assert!(fitq_lanes.bytes >= expected_head_decode);
     }
 }
+
+/// #1520 Step 2: opt-in GLM-5.4 static startup fill prioritizes looped layers `L26..53` first,
+/// charges `P == 0 && S > 0` card expert execution workspace (`scratch`, `output`, tail) + named
+/// cache owners with zero duplicate/unattributed bytes, while `None` (default `off`) remains
+/// 100% bit-identical to v10.
+#[test]
+fn glm54_static_expert_cache_charges_p0_workspace_and_prioritizes_looped_layers() -> anyhow::Result<()> {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        plan_deterministic_startup_fill,
+    };
+    use cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge;
+
+    let package = package("fq4");
+    let launch = CASE.launch()?;
+    let view = package.checkpoint.view.as_ref().unwrap();
+
+    // 1) Verify GLM-5.4 startup_fill_specs orders looped layers (26..=53) strictly before non-looped.
+    let specs = crate::families::glm54::routed::startup_fill_specs(
+        view,
+        &launch.catalog,
+        &launch.plan,
+        &std::collections::BTreeSet::new(),
+        1,
+        0,
+    )?;
+    let exec_ws: u64 = launch.card_experts()?.workspace.iter().sum();
+    let budget = StartupFillBudget {
+        boundary: ExpertSwapBoundary::Static,
+        cache_bytes: 8 * GIB,
+        per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        arena_alignment_bytes: 2 << 20,
+        exec_workspace_bytes: exec_ws,
+        decode_lanes: 1,
+        split_work_bytes: 4 << 20,
+    };
+    let plan = plan_deterministic_startup_fill(&specs, &budget)?;
+    // First 28 remote layers in fill_order must be the 28 looped layers L26..=53 bottom-up!
+    assert_eq!(&plan.fill_order[..28], &(26..=53).collect::<Vec<_>>()[..]);
+    assert!(plan.has_cached_experts());
+    assert!(plan.ledger.charges_exec_workspace);
+    assert_eq!(plan.ledger.other_bytes, 0);
+
+    // 2) Verify `static_expert_cache: None` (default) vs `Some(...)` at `Pin::Exact(0)` (`P = 0, S > 0`)!
+    let base_inputs = CASE.gather();
+    assert!(base_inputs.static_expert_cache.is_none());
+    let base_p0 = base_inputs.admit(base_inputs.request(Onboard::Layers(0), SparkReplyFormats::default()))?;
+    let base_owners = owners(&base_p0.solved);
+    assert!(!base_owners.contains_key("glm54.experts.0.scratch.0"));
+    assert!(!base_owners.contains_key("glm54.experts.0.output.0"));
+    assert!(!base_owners.contains_key("glm54.expert_cache.0.arena"));
+
+    let mut static_inputs = base_inputs.clone();
+    static_inputs.static_expert_cache = Some(StaticExpertCacheCharge { plan: plan.clone() });
+    let static_p0 = static_inputs.admit(static_inputs.request(Onboard::Layers(0), SparkReplyFormats::default()))?;
+    let static_owners = owners(&static_p0.solved);
+    // P == 0 && S > 0 MUST charge GLM-5.4 card expert workspace (scratch + output) AND cache owners
+    // without double-charging `glm54.expert_cache.0.exec_workspace`!
+    assert_eq!(
+        static_owners.get("glm54.experts.0.scratch.0").copied(),
+        Some(static_inputs.card_experts.workspace[0])
+    );
+    assert_eq!(
+        static_owners.get("glm54.experts.0.output.0").copied(),
+        Some(static_inputs.card_experts.workspace[1])
+    );
+    assert!(!static_owners.contains_key("glm54.expert_cache.0.exec_workspace"));
+    assert_eq!(
+        static_owners.get("glm54.expert_cache.0.arena").copied(),
+        Some(plan.ledger.cache_arena_bytes)
+    );
+    assert_eq!(
+        static_owners.get("glm54.expert_cache.0.rotations").copied(),
+        Some(plan.ledger.rotations_bytes)
+    );
+    assert_eq!(
+        static_owners.get("glm54.expert_cache.0.lane_meta").copied(),
+        Some(plan.ledger.lane_meta_bytes)
+    );
+    assert_eq!(
+        static_owners.get("glm54.expert_cache.0.split_work").copied(),
+        Some(plan.ledger.split_work_bytes)
+    );
+    assert_eq!(
+        static_owners.get("glm54.expert_cache.0.lane_meta_stage").copied(),
+        Some(plan.ledger.host_lane_meta_stage_bytes)
+    );
+    Ok(())
+}
