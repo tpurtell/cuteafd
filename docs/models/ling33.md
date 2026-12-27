@@ -1,11 +1,11 @@
 # Ling-3.3-flash
 
 `inclusionAI/Ling-3.3-flash` (`model_type` `bailing_moe_v3_vl`, text part `bailing_hybrid`, family `ling33`,
-`cuteafd serve-ling33`), from FITQ 2.0 packages only.
+`cuteafd serve-ling33`), from FITQ 2.0 packages or from the original FP8 checkpoint.
 
 **Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
 no drafter, no decode graphs, no prefix cache and no Spark: [what has run on hardware](#what-has-run-on-hardware). The quality has
-not been measured, and no package has been published. The other numbers on this page are read from the checkpoint or calculated by the
+not been measured, and no package has been published. **The original checkpoint is planned and tested on the CPU only.** The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
 ## The model
@@ -33,7 +33,6 @@ Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compr
 
 - The code can differ from layer to layer, between the experts of a layer, and between an expert's two matrices (`gate_up` and `down`).
   The head has 8 bits. The vision matrices have 6 bits and are decoded to BF16 when they are loaded.
-- The original FP8 checkpoint can't be served yet; it is planned for later.
 - A package needs `cuteafd.json` with its source beside FITQ's own files, and `base_model: inclusionAI/Ling-3.3-flash` with
   `base_model_relation: quantized` in its `README.md`. The quality test refuses it otherwise.
 
@@ -63,6 +62,32 @@ Two cards hold this package without a Spark. The package with 4 bits has no numb
 - With two cards, both share the KDA heads and the MLPs, and each MLA layer lies whole on one of them (`ATTENTION_PLACEMENT=layers`,
   the only placement there). The first card has 5 of the 9, the embedding and the head.
 - `RTX_EXPERT_LAYERS=auto` puts as many expert layers on the cards as fit, from layer 4 upwards. With `all` no Spark is started.
+
+## The original FP8 checkpoint
+
+`serve-ling33` also takes the snapshot of `inclusionAI/Ling-3.3-flash` itself, 566.65 GB. It is meant as the reference for the quality of the
+packages, and for those with enough Sparks. **Planned and tested on the CPU: it has not run on a card or a Spark yet.**
+
+- No tensor is converted: the FP8 matrices run with the checkpoint's own scales, everything else in its BF16 or FP32.
+- It needs its own programs in the build slot: the FP8 matrices of the core, and the expert packages `fp8-ling33` (layers 4 to 63) and
+  `fp8-ling33_post10` (64 to 71) for the cards and, by number of Sparks, for the Sparks.
+- It runs with 1 to 8 Sparks if they have the memory. Every Spark has a part of every expert. Where the 10 blocks of 128 rows
+  don't divide evenly, as with 4 Sparks, the larger parts change from layer to layer.
+
+What the planner calculates with every option at its default (27 December 2026, not measured). It takes 115 GiB for each Spark:
+
+| Layout | Expert layers on the cards, of 68 | Most used on a Spark |
+| --- | --- | --- |
+| 2 RTX + 4 Sparks | 18 | 99.5 GiB |
+| 2 RTX + 6 Sparks | 18 | 67.9 GiB |
+| 1 RTX + 5 Sparks | 8, or 7 with a KV pool of 2,097,152 tokens | 96.7 GiB |
+| 1 RTX + 6 Sparks | 8, or 7 with a KV pool of 2,097,152 tokens | 81.6 GiB |
+| 1 RTX + 4 Sparks | does not fit: the start names the Spark and what it lacks | |
+
+- **What stops at 18 layers on two cards is not their free memory but the limit of 80 GiB of weights per card.**
+- The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
+  60 layers is refused, which no layout has room for anyway.
+- `EXL3_PREFILL` and `EXL3_DECODE` choose the arithmetic of a FITQ package and are refused here.
 
 ## Memory
 
@@ -163,6 +188,7 @@ As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX
 | Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes, see above. 1 RTX: not yet |
 | Memory plan | every layout above, against what the engine allocates | yes, both cards stayed within the plan |
 | Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push: yes. From the mount: not yet |
+| The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | not yet, neither cards nor Sparks |
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | not yet |
 | Prefix cache on the cards and in main memory | snapshots, restores, eviction | not yet: a memory-pressure guard on the machine ended the self-test from outside, just before the restores |
 | Self-test `ling33-golden` | all cases | INT8, without prefix cache: all 29 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
