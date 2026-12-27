@@ -27,6 +27,9 @@ struct Entry {
     rows: usize,
     columns: usize,
     replay_hits: u64,
+    // A request can grow the arena even if its stride never recurs.
+    #[serde(default)]
+    unreplayed_captures: u64,
 }
 
 pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
@@ -56,10 +59,10 @@ fn with_baseline(layout: &Layout, ranks: usize, entries: Vec<(usize, usize)>) ->
 fn select(layout: &Layout, ranks: usize, entries: Vec<Entry>) -> Vec<(usize, usize)> {
     let buckets = effective_zero_waste_row_buckets(layout.decode_rows);
     entries.into_iter().filter_map(|entry| {
-        let Entry { rows, columns, replay_hits } = entry;
+        let Entry { rows, columns, replay_hits, unreplayed_captures } = entry;
         // Test a fixed point of the very same rounding and caps as decode.
         // In TP2 the last rank can be one page short at the context cap.
-        if replay_hits == 0 || !buckets.contains(&rows) || columns == 0 || columns > layout.history_pages
+        if (replay_hits == 0 && unreplayed_captures == 0) || !buckets.contains(&rows) || columns == 0 || columns > layout.history_pages
             || StepTables::stride(layout, ranks, columns * ranks) != columns { return None; }
         Some((rows, columns))
     }).collect()
@@ -91,9 +94,24 @@ mod tests {
     }
 
     #[test]
+    fn four_sparks_without_onboard_layers_warm_measured_table_readers() {
+        let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
+        let baseline = plan(&layout, 1, None).unwrap();
+        let shapes = plan(&layout, 1, Some((4, 0))).unwrap();
+        // #38980 first encountered (16, 256) during packed waves, once.
+        let measured = [(8, 128), (4, 128), (16, 128), (32, 128), (64, 256), (64, 128),
+            (1, 128), (4, 256), (8, 256), (16, 256)];
+        assert_eq!(shapes, [baseline.as_slice(), &measured].concat());
+        assert_eq!(plan(&layout, 1, Some((4, 1))).unwrap(), baseline);
+        assert_eq!(plan(&layout, 2, Some((4, 0))).unwrap(), plan(&layout, 2, None).unwrap());
+        let cold = Entry { rows: 16, columns: 256, replay_hits: 0, unreplayed_captures: 0 };
+        assert!(select(&layout, 1, vec![cold]).is_empty());
+    }
+
+    #[test]
     fn clipped_context_and_row_buckets() {
         let layout = Layout { history_pages: 200, context: 257 * PAGE_ROWS, topk: 1, decode_rows: 7 };
-        let entry = |rows, columns| Entry { rows, columns, replay_hits: 1 };
+        let entry = |rows, columns| Entry { rows, columns, replay_hits: 1, unreplayed_captures: 0 };
         let entries = vec![entry(7, 129), entry(4, 64), entry(2, 64), entry(4, 65), entry(1, 130), entry(1, 32)];
         assert_eq!(select(&layout, 2, entries), [(7, 129), (4, 64), (1, 32)]);
         let partial = select(&layout, 2, vec![entry(7, 129), entry(7, 129), entry(1, 32)]);
