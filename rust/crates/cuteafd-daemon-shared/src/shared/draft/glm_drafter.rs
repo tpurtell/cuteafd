@@ -166,8 +166,7 @@ impl<'a> GlmDrafter<'a> {
         use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Phase, Receipt};
         let mut receipts = (**self).allocation_receipts(devices, prefix)?;
         // The shared contract covers push: its draft survives later Load work.
-        let arenas = format!("{}/", prefix.replace('.', "/"));
-        let is_draft_arena = |id: &str| id.starts_with(&arenas);
+        let is_draft_arena = |id: &str| ["glm/draft/", "glm54/draft/", "ling33/draft/"].iter().any(|arena| id.starts_with(arena));
         for receipt in &mut receipts {
             let allocation = &mut receipt.allocation;
             if is_draft_arena(&allocation.id) || allocation.view.as_ref()
