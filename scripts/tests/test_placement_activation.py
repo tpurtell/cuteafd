@@ -442,3 +442,58 @@ def test_placement_cleanup_does_not_mask_install_outcome(hosts, production, monk
     fail_install = True
     with pytest.raises(ValueError, match="installation refused"):
         activation.stage(hosts[:1], source, doc)
+
+
+def test_legacy_pmul_release_mismatches_cleanly_and_does_not_block_resume(hosts, production):
+    from scripts.lib import placement_publications as publications
+    from scripts.tests.test_cpu_gate import REAL_PLACEMENT_INPUTS, gate, _placement_args
+
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    assert "pmul" not in doc
+    # Stage the valid post-#1478 release onto both hosts first.
+    token = activation.stage(hosts, source, doc)
+    root = hosts[0].builds
+    # Write a historical pre-#1478 release containing the legacy "pmul" key directly
+    # into placement-sets/releases (as hosts retain pre-upgrade releases across cutovers).
+    stale_all = dict(fingerprints["all"], source_tree_sha256=args.discovery_sha256[::-1])
+    legacy_pmul = {"sm120": "a" * 64, "sm121": "b" * 64, "worker_union": "c" * 64}
+    legacy_doc = dict(doc, fingerprints=dict(fingerprints, all=stale_all), pmul=legacy_pmul)
+    legacy_token = identity.xxh128(identity.canonical(legacy_doc))
+    releases = switch.directory(root, "placement-sets/releases")
+    switch.replace(releases / legacy_token, legacy_doc)
+    assert switch.release(root, legacy_token) == legacy_doc
+
+    # Newly staged releases must still omit "pmul".
+    with pytest.raises(ValueError, match="legacy pmul"):
+        activation.stage(hosts[:1], source, legacy_doc)
+
+    # Malformed "pmul" payloads remain rejected.
+    bad_pmul = dict(legacy_doc, pmul={"sm120": "a" * 64})
+    bad_token = identity.xxh128(identity.canonical(bad_pmul))
+    switch.replace(releases / bad_token, bad_pmul)
+    with pytest.raises(ValueError, match="incomplete grouped placement release"):
+        switch.release(root, bad_token)
+    (releases / bad_token).unlink()
+
+    # Pointing ACTIVE.json at the legacy release yields an ordinary PlacementMismatch
+    # (not a plain ValueError), so cpu-gate relaxed mode degrades cleanly to unmatched.
+    tx = activation.transaction([None], head, legacy_token, False)
+    marker = root / "placement-sets/ACTIVE.json"
+    switch.replace(marker, dict(tx, phase="ready"))
+    with pytest.raises(publications.PlacementMismatch, match="differs from this checkout"):
+        publications.grouped(root, fingerprints)
+    env = {"CUTEAFD_BUILD_ROOT": str(root)}
+    missing, error = REAL_PLACEMENT_INPUTS(activation.ROOT, env, _placement_args(dev_mode=True))
+    assert error is None
+    assert all(missing[k]["how"] == "unmatched" for k in gate.PLACEMENT_VARIABLES)
+
+    # --resume-promotion scans every record in placement-sets/releases; the retained
+    # legacy "pmul" record must not abort recovery of the valid new release.
+    marker.unlink()
+    args.resume_promotion = True
+    args.dry_run = False
+    transition = activation.prepare(hosts, args, head, fingerprints)
+    assert transition.tx["release"] == token
+    transition.finish()
+    assert activation.unchanged(hosts, fingerprints) == token

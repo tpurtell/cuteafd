@@ -277,7 +277,6 @@ def installed_inputs(root, family, index):
         require(model["name"] == "mimo_v26_flash"
                 and [model[k] for k in ("hidden", "routed_experts", "top_k", "moe_inter")] == CARDS[family][3][:4],
                 "wrong coordinator MiMo geometry")
-    if family == "mimo_v2":
         return dict(pin=pin, engine=index["engine_commit"], hashes=hashes)
     package = {"glm5": "exl3-glm-k45", "glm5_flash": "exl3-glmf-k34", "step5": "exl3-step5-k46"}[family]
     for capacity in (80, 2752):

@@ -1614,6 +1614,31 @@ fn validate_glmf_precision(args: &PlanArgs, family: &str) -> Result<(), PlanErro
     Ok(())
 }
 
+fn reject_retired_exlr8_checkpoint(snapshot: &std::path::Path) -> Result<()> {
+    for (dir, prefix, suffix) in [
+        ("experts", "exlr8-layer-", ".index.safetensors"),
+        ("manifests", "exlr8-manifest-", ".json"),
+    ] {
+        let path = snapshot.join(dir);
+        if !path.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&path)
+            .with_context(|| format!("reading {}", path.display()))?
+        {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(prefix) && name.ends_with(suffix) {
+                anyhow::bail!(
+                    "EXLR8 checkpoints are no longer supported (#1478): found {dir}/{name} in {}",
+                    snapshot.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn run_plan(mut args: PlanArgs) -> Result<()> {
     args.test_host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
@@ -1676,6 +1701,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             .snapshot_path
             .with_context(|| format!("no snapshot of {} under {}", args.model, hf_home.display()))?
     };
+    reject_retired_exlr8_checkpoint(&snapshot)?;
     // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
     // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
     let cfg = launch_config(args.config.as_deref())?;
@@ -9864,5 +9890,28 @@ mod tests {
         post_args.card_memory_sample_label = Some("/host/post.log".into());
         let err = options(&post_args).unwrap_err().to_string();
         assert!(err.contains("PostLoad") && err.contains("/host/post.log"), "{err}");
+    }
+
+    #[test]
+    fn retired_exlr8_checkpoints_fail_closed_in_settings_only_and_full_plan() {
+        for (dir, file) in [
+            ("experts", "exlr8-layer-003.index.safetensors"),
+            ("manifests", "exlr8-manifest-k4.json"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("config.json"), b"{\"model_type\":\"glm_moe_dsa\"}").unwrap();
+            let sub = tmp.path().join(dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(file), b"{}").unwrap();
+            for settings_only in [true, false] {
+                let mut req = args(tmp.path(), 0, false);
+                req.resolve_settings_only = settings_only;
+                let err = run_plan(req).unwrap_err().to_string();
+                assert!(
+                    err.contains("EXLR8 checkpoints are no longer supported (#1478)"),
+                    "{dir}/{file} settings_only={settings_only}: {err}"
+                );
+            }
+        }
     }
 }

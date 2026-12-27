@@ -1947,3 +1947,11 @@ include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
     for geometry in ("ling33", "ling33_post10"):
         assert f"capacities={after}|" in (build / f"fp8_moe_{geometry}.stamp").read_text()
         assert any(f"--geometry {geometry} --capacities {after} " in line for line in commands)
+
+
+def test_exlr8_manifest_setting_fails_fast() -> None:
+    wip = _load_module("wip_aot_scopes_exlr8_retired", SCRIPT)
+    for family in ("glm5", "glm5_flash", "kimi_k3"):
+        card = {"family": family, "name": "stale-exlr8", "config": None}
+        with pytest.raises(ValueError, match=r"EXLR8 was retired \(#1478\)"):
+            wip.family_scopes([card], lambda _: {"EXLR8_MANIFEST": "k4", "MODEL_ID": "zai-org/GLM-5-FP8"})

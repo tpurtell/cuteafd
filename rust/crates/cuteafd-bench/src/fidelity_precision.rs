@@ -1687,7 +1687,34 @@ fn config_precision(config: &Value) -> Result<Precision> {
     config_precision_in(config, None)
 }
 
+fn has_retired_exlr8_layout(snapshot: &Path) -> Result<bool> {
+    for (dir, prefix, suffix) in [
+        ("manifests", "exlr8-manifest-", ".json"),
+        ("experts", "exlr8-layer-", ".index.safetensors"),
+    ] {
+        let path = snapshot.join(dir);
+        if !path.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&path)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(prefix) && name.ends_with(suffix) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn config_precision_in(config: &Value, snapshot: Option<&Path>) -> Result<Precision> {
+    if let Some(dir) = snapshot {
+        if has_retired_exlr8_layout(dir)? {
+            return Err(Error::UnknownFormat(
+                "retired EXLR8 checkpoint (#1478)".into(),
+            ));
+        }
+    }
     let q = config
         .get("text_config")
         .and_then(|t| t.get("quantization_config"))
@@ -3199,6 +3226,26 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             write_fitq2_precision_fixture(dir.path(), &moe_cfg, &core_only_manifest);
             assert!(config_precision_in(&moe_cfg, Some(dir.path())).is_err(), "{label} must fail closed");
+        }
+    }
+
+    #[test]
+    fn retired_exlr8_snapshot_fails_closed_instead_of_recording_unquantized_bf16() {
+        for (dir, file) in [
+            ("manifests", "exlr8-manifest-k4.json"),
+            ("experts", "exlr8-layer-003.index.safetensors"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("config.json"), b"{}").unwrap();
+            let sub = tmp.path().join(dir);
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(file), b"{}").unwrap();
+            let err = resolve_in("candidate", Some(tmp.path()), &json!([]), "root", None, tmp.path())
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::UnknownFormat(ref msg) if msg.contains("retired EXLR8")),
+                "{dir}/{file}: {err:?}"
+            );
         }
     }
 }

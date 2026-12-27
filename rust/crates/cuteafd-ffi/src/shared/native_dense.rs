@@ -529,16 +529,48 @@ mod tests {
             assert!(validate_linear_launch(g, pointers, records, 17, 0).is_err());
         }
         for (field, value) in [("input_dtype", json!("f16")), ("encoding", json!("trellis")),
-            ("rotation_count", json!(4)), ("abi_version", json!(1)), ("max_rows", json!(64))] {
+            ("rotation_count", json!(4)), ("abi_version", json!(1)), ("abi_version", json!(null)),
+            ("max_rows", json!(64)), ("input_features", json!(4096)),
+            ("output_features", json!(4096)), ("sharded_side", json!(2))] {
             let mut bad = spec.clone();
             bad.geometry[field] = value;
             assert!(validate_entry(&bad, &entry).is_err(), "{field}");
         }
-        for (pointer, field, value) in [(0, "shape", "[4]"), (2, "dtype", "float16"),
-            (3, "role", "scratch")] {
+        for (pointer, field, value) in [(0, "shape", "[4]"), (1, "name", "weights"),
+            (2, "dtype", "float16"), (3, "role", "scratch")] {
             let mut bad = entry.clone();
             bad["pointers"][pointer][field] = json!(value);
             assert!(validate_entry(&spec, &bad).is_err(), "{pointer}/{field}");
+        }
+        let mut bad = spec.clone();
+        bad.pointers.swap(0, 1);
+        assert!(validate_entry(&bad, &entry).is_err(), "pointer order");
+        let mut bad = spec.clone();
+        bad.scalar_kinds[0] = b'l';
+        assert!(validate_entry(&bad, &entry).is_err(), "scalar kind");
+        let mut bad = spec.clone();
+        bad.scalar_kinds.pop();
+        assert!(validate_entry(&bad, &entry).is_err(), "scalar count");
+        let mut bad = entry.clone();
+        bad["scalars"][1]["name"] = json!("groups");
+        assert!(validate_entry(&spec, &bad).is_err(), "scalar name");
+        let mut bad = entry.clone();
+        bad["scalars"][0]["type"] = json!("int64");
+        assert!(validate_entry(&spec, &bad).is_err(), "scalar type");
+        let mut bad = spec.clone();
+        bad.scratch.insert("records".into(), 0);
+        assert!(validate_entry(&bad, &entry).is_err(), "non-empty scratch");
+        let mut bad = spec.clone();
+        bad.capacity_rows = 64;
+        assert!(validate_entry(&bad, &entry).is_err(), "capacity_rows");
+        for bad_name in [
+            "exlr8_dense_mxfp8_k6144_n8192_s1",
+            "other_dense_mxfp8_k6144_n8192_s1_a8",
+            "exlr8_dense_mxfp8_k06144_n8192_s1_a8",
+        ] {
+            let mut bad = spec.clone();
+            bad.name = bad_name.into();
+            assert!(validate_entry(&bad, &entry).is_err(), "{bad_name}");
         }
     }
 

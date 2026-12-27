@@ -1100,6 +1100,10 @@ mod tests {
             .map(|p| (p["name"].as_str().expect("program name"), p)).collect();
         assert_eq!(by_name.len(), entries.len(), "duplicate names in published PROGRAMS.json");
 
+        for name in by_name.keys() {
+            assert!(!name.starts_with("kimi_"), "unexpected Kimi program name {name}");
+        }
+
         let kimi_split: Vec<&str> = entries.iter()
             .filter(|p| p["family"].as_str() == Some("kimi_split"))
             .map(|p| p["name"].as_str().unwrap())

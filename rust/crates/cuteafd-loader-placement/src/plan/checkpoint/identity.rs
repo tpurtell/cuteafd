@@ -78,3 +78,37 @@ impl CheckpointIdentity {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn hf_single_identity_reads_header_not_payload() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.json"), b"{}").unwrap();
+        crate::plan::testing::write_safetensors(
+            &root.path().join("model.safetensors"),
+            &[crate::plan::testing::t("weight", "BF16", &[2])],
+        );
+        let first = CheckpointIdentity::from_snapshot(root.path()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.path().join("model.safetensors"))
+            .unwrap();
+        file.write_all(&[1; 8]).unwrap();
+        assert_eq!(
+            first,
+            CheckpointIdentity::from_snapshot(root.path()).unwrap()
+        );
+        crate::plan::testing::write_safetensors(
+            &root.path().join("model.safetensors"),
+            &[crate::plan::testing::t("weight", "BF16", &[4])],
+        );
+        assert_ne!(
+            first,
+            CheckpointIdentity::from_snapshot(root.path()).unwrap()
+        );
+    }
+}

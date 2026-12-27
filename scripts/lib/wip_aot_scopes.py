@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 
@@ -506,16 +504,6 @@ def exl3_codebook_suffix(family, values):
     if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
     return {'.mcg': '', '.mul1': '-mul1'}[present[0]]
-
-
-def _safetensors_metadata(path: Path) -> dict:
-    with path.open('rb') as handle:
-        size = struct.unpack('<Q', handle.read(8))[0]
-        if size > 64 * 1024 * 1024:
-            raise ValueError(f'oversized safetensors header: {path}')
-        header = json.loads(handle.read(size))
-    meta = header.get('__metadata__')
-    return meta if isinstance(meta, dict) else {}
 
 
 _FITQ2_MANIFEST = 'fitq_manifest.json'
@@ -1077,6 +1065,8 @@ def family_scopes(cards, config_reader):
         family = card.get('family')
         require_mapping(family)
         values = card['resolved_values'] if 'resolved_values' in card else {**config_reader(card['config']), **card.get('set', {})}
+        if str(values.get('EXLR8_MANIFEST') or '').strip():
+            raise ValueError('EXLR8 was retired (#1478); remove EXLR8_MANIFEST from config/card')
         count = int(values.get('SPARK_COUNT', len(card.get('sparks', []))))
         card_config = _local_checkpoint_config(values)
         card_model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()

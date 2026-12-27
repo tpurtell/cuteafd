@@ -168,14 +168,36 @@ mod tests {
         }
         for (field, value) in [("input_features", json!(129)), ("input_features", json!(33554432)),
             ("input_dtype", json!("f16")), ("rotation_count", json!(4)),
-            ("max_rows", json!(64)), ("abi_version", json!(1))] {
+            ("max_rows", json!(64)), ("abi_version", json!(1)), ("abi_version", json!(null))] {
             let mut bad = quant.clone();
             bad["geometry"][field] = value;
             assert!(validate_entry(&spec("q", &bad, 4096), &bad).is_err(), "{field}");
         }
+        for (pointer, field, value) in [(0, "shape", "[4]"), (1, "name", "partial"),
+            (1, "dtype", "float32"), (1, "shape", "[0]"), (1, "role", "scratch")] {
+            let mut bad = quant.clone();
+            bad["pointers"][pointer][field] = json!(value);
+            assert!(validate_entry(&spec("q", &quant, 4096), &bad).is_err(), "{pointer}/{field}");
+        }
+        let mut bad = spec("q", &quant, 4096);
+        bad.pointers.swap(0, 1);
+        assert!(validate_entry(&bad, &quant).is_err(), "pointer order");
+        let mut bad = spec("q", &quant, 4096);
+        bad.scalar_kinds[0] = b'l';
+        assert!(validate_entry(&bad, &quant).is_err(), "scalar kind");
+        let mut bad = spec("q", &quant, 4096);
+        bad.scalar_kinds.pop();
+        assert!(validate_entry(&bad, &quant).is_err(), "scalar count");
         let mut bad = quant.clone();
-        bad["pointers"][0]["shape"] = json!("[4]");
-        assert!(validate_entry(&spec("q", &bad, 4096), &bad).is_err());
+        bad["scalars"][1]["name"] = json!("c0");
+        assert!(validate_entry(&spec("q", &bad, 4096), &bad).is_err(), "scalar name");
+        let mut bad = quant.clone();
+        bad["scalars"][0]["type"] = json!("int64");
+        assert!(validate_entry(&spec("q", &bad, 4096), &bad).is_err(), "scalar type");
+        let mut bad = spec("q", &quant, 4096);
+        bad.scratch.insert("records".into(), 1);
+        assert!(validate_entry(&bad, &quant).is_err(), "nonzero scratch");
+        assert!(validate_entry(&spec("q", &quant, 64), &quant).is_err(), "capacity_rows");
         assert!(op_of(&json!({"op": "trellis_linear"})).unwrap().is_none());
     }
 }

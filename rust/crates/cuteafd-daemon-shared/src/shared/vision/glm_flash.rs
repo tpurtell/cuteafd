@@ -372,7 +372,6 @@ mod tests {
     }
     #[test]
     fn header_plan_fuses_gate_up_and_does_not_open_text_shards() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let end = write_tower(dir.path(), &config(), &GLM_FLASH);
         let spec = TowerSpec::from_snapshot(dir.path(), 4096).unwrap();

@@ -586,7 +586,7 @@ fn admit_target<'a>(
     };
     // Preserve typed geometry errors before checking the worker inventory.
     ensure!(
-        spark.is_empty() == (input.spark_ranks == 0),
+        spark.is_empty() == (input.spark_ranks == 0) && process.spark_candidates.is_empty(),
         "conflicting Spark inventory"
     );
     let mut routed = Routed::new(view, &mut input, rtx, push)?;
