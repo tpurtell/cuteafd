@@ -43,7 +43,7 @@ uuid.workspace = true
 cuteafd-loader = { path = "../cuteafd-loader", features = ["test-support"] }
 cuteafd-loader-glm5 = { path = "../cuteafd-loader-glm5", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
-cuteafd-loader-ling33 = { path = "../cuteafd-loader-ling33" }
+cuteafd-loader-ling33 = { path = "../cuteafd-loader-ling33", features = ["test-support"] }
 cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
 cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
