@@ -4253,16 +4253,21 @@ def _ling33_config(suffix=""):
     return next(case["config"] for case in cases if case["name"].startswith(f"Ling-3.3-flash{suffix} @"))
 
 
-@pytest.mark.parametrize("rtx,sparks,spec", [(1, 4, ""), (2, 0, "SPECULATOR=off\n")])
+@pytest.mark.parametrize("rtx,sparks,spec", [
+    (1, 4, "SPECULATOR=dspark\n"), (2, 0, "SPECULATOR=off\n"), (1, 4, ""), (1, 4, "SPECULATOR=auto\n"),
+])
 def test_ling33_launch(tmp_path, rtx, sparks, spec):
+    # Until the server can run the drafter (#1396), only an explicit SPECULATOR=dspark selects it.
+    drafts = "dspark" in spec
     result = _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
         f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
         "PREFILL_ROWS=2752\nMLA_KV_CACHE=i8\nVISION=off\n", extra_args=("--wip", "ling33-test"),
-        stage_ling33_dspark=not spec,
+        stage_ling33_dspark=drafts,
     )
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
+    assert ("note: Ling-3.3 serves without a drafter" in result.stderr) == (spec in ("", "SPECULATOR=auto\n"))
     serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
@@ -4271,13 +4276,41 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
     assert "--mtp" not in serve and "--native-mtp-layers" not in plan
     assert "--prefill-packing exact" in serve
     assert ("--split-device 1" in serve) == (rtx == 2)
-    assert _kv_flag(plan, "--speculator") == ("off" if spec else "dspark")
-    if not spec:
+    assert _kv_flag(plan, "--speculator") == ("dspark" if drafts else "off")
+    if drafts:
         draft = _kv_flag(plan, "--drafter-snapshot")
         assert draft == _kv_flag(serve, "--draft")
         assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
     else:
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
+
+
+@pytest.mark.parametrize("key,flag", [("", "--expert-usage"), ("EXPERT_USAGE=on\n", "--expert-usage"),
+                                      ("EXPERT_USAGE=off\n", "--expert-usage=false")])
+def test_ling33_expert_usage_reaches_the_plan_and_the_server(tmp_path, key, flag):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert all(flag in line.split() for line in (plan, serve))
+
+
+@pytest.mark.parametrize("record,planned", [("fp8", None), ("i4:i8", "i4:i8"), ("i8", None), ("i8", "bf16"), ("fp8", "i8"),
+                                           ("i4m", "i4m"), ("i4m:i8", "i4m:i8"), ("i4m", "i4"), ("i4m:i8", "i4m")])
+def test_ling33_starts_only_with_the_kv_record_that_the_plan_sized(tmp_path, record, planned):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"}}
+    if planned:
+        settings["mla_kv_cache"] = {"value": planned, "provenance": "explicit"}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE={record}\n",
+                            deployment_overrides={"resolved_settings": settings})
+    serve = next((line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line), None)
+    if (planned or "fp8") == record:
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(serve, "--mla-kv-cache") == record
+    else:
+        assert result.returncode == 2 and serve is None, result.stderr
+        assert f"the deployment plan sizes {planned or 'fp8'} MLA KV records, not MLA_KV_CACHE={record}" in result.stderr
 
 
 def _ling33_launch(tmp_path, keys, **kwargs):
@@ -4321,7 +4354,7 @@ def test_ling33_drafter_as_primary_refused(tmp_path):
     ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
 ])
 def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
-    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=dspark\n" + override)
     assert result.returncode != 0, result.stderr
     assert f"hf download {model} --revision {revision}" in result.stderr
     assert "serve-ling33 --snapshot" not in result.stderr
@@ -4335,7 +4368,7 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
     result = _family_launch_result(
         tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
-        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
         f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
         "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
         "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
@@ -4368,7 +4401,22 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
 
 
-# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+# The programs of BMS pages take no row buckets, so auto is off with them.
+@pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
+def test_ling33_auto_graphs_are_off_with_bms_pages(tmp_path, record):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"},
+                "mla_kv_cache": {"value": record, "provenance": "explicit"}}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE={record}\nDECODE_GRAPHS=auto\n",
+                            deployment_overrides={"resolved_settings": settings})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == ("auto", "off")
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+
+
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format but BMS pages.
 @pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
     ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("", "off", "false", None),
@@ -4402,7 +4450,7 @@ def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, 
     ("ATTENTION_PLACEMENT=context", "context is not implemented"),
     ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers", "ATTENTION_PLACEMENT=layers requires two RTX"),
     ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
-    ("MLA_KV_CACHE=i4m", "is not a ling33 KV cache format"),
+    ("MLA_KV_CACHE=i4mr", "is not a ling33 KV cache format"),
     ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
     ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
     ("DECODE_LANES=2", "Ling supports one decode lane"),

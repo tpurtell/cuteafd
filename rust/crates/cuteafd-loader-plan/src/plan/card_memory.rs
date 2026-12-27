@@ -10,8 +10,11 @@ use std::str::FromStr;
 use thiserror::Error;
 
 pub const SUPPORTED_FAMILIES: &[&str] = &[
-    "glm54", "ergo", "lfm3", "ling3", "nemochonk", "inkling2", "inkling2_mini", "minimax_m3",
+    "glm54", "ergo", "lfm3", "ling3", "ling33", "nemochonk", "inkling2", "inkling2_mini", "minimax_m3",
 ];
+
+/// Families whose server logs the program code it has yet to load. Their plan charges it, so a sample without it is refused.
+pub fn logs_pending_code(family: &str) -> bool { matches!(family, "glm54" | "ling33") }
 
 #[derive(Debug, Error)]
 pub enum CardMemorySampleError {
@@ -209,7 +212,7 @@ pub fn resolve_for_family(samples: &CardMemorySamples, family: &str, rtx_caps: &
         }
     }
     samples.gpus.iter().zip(rtx_caps).enumerate().map(|(rank, (gpu, &cap))| {
-        if family == "glm54" && gpu.pending_code_bytes.is_none() {
+        if logs_pending_code(family) && gpu.pending_code_bytes.is_none() {
             return Err(CardMemorySampleError::MissingPendingCode { origin: samples.origin.clone(), family: family.to_owned(), device: gpu.device });
         }
         Ok(ResolvedCardSample {
@@ -341,7 +344,7 @@ mod tests {
                 "2026-12-26T04:00:00Z INFO inv: {family} runtime inventory prose without phase is ignored\n\
                  2026-12-26T04:00:01Z INFO inv: runtime inventory device=0 family=\"{family}\" total_bytes={GPU0_TOTAL} free_bytes={FREE} context_bytes=680787968 sms=188 phase=PreWeight\n"
             );
-            let expected_pending = (family == "glm54").then_some(71_303_168);
+            let expected_pending = logs_pending_code(family).then_some(71_303_168);
             if let Some(pending) = expected_pending {
                 log.push_str(&format!("2026-12-26T04:00:01Z INFO inv: loaded code reserved beside admission device=0 family=\"{family}\" pending_bytes={pending}\n"));
             }

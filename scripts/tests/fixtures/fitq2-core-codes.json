@@ -1,0 +1,85 @@
+{
+ "note": "The codes that each kind of core matrix and the experts have in agy's width maps of Ling-3.3-flash and GLM-5.4. A matrix without a code in its map stays plain8, as in the fitq_manifest.json of Ling-3.3's 2-bit package.",
+ "ling33-4bpw": {
+  "width_map": "4bpw_shrink_kl_ep_default.width_map.json",
+  "sha256": "f944f6257db832fad0fb260f5b227bcf717e417a6b2ec6a3699725afd9e5f36c",
+  "codes": {
+   "attention.dense": ["fq6", "plain8"],
+   "attention.k_proj": ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "attention.kv_a_proj_with_mqa": ["plain8"],
+   "attention.o_proj": ["fq5p5", "fq6", "plain8"],
+   "attention.q_a_proj": ["plain8"],
+   "attention.q_b_proj": ["plain8"],
+   "attention.q_proj": ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "attention.v_proj": ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "experts": ["fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5"],
+   "lm_head": ["plain8"],
+   "mlp.down_proj": ["fq5p5", "fq6"],
+   "mlp.gate_proj": ["fq5", "fq5p5"],
+   "mlp.shared_experts.down_proj": ["plain8"],
+   "mlp.shared_experts.gate_proj": ["plain8"],
+   "mlp.shared_experts.up_proj": ["plain8"],
+   "mlp.up_proj": ["fq5", "fq5p5"]
+  }
+ },
+ "ling33-2bpw": {
+  "width_map": "2bpw_shrink_kl_ep_default.width_map.json",
+  "sha256": "ba35493438fba7fe94c6afead8931eafe18239feed63b62dd710f2c3ffba9e4c",
+  "codes": {
+   "attention.dense": ["fq4", "fq5", "fq5p5", "fq6"],
+   "attention.k_proj": ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5"],
+   "attention.kv_a_proj_with_mqa": ["plain8"],
+   "attention.o_proj": ["fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"],
+   "attention.q_a_proj": ["plain8"],
+   "attention.q_b_proj": ["fq3p5", "fq4", "fq4p5", "fq5", "fq6"],
+   "attention.q_proj": ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5"],
+   "attention.v_proj": ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5"],
+   "experts": ["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3"],
+   "lm_head": ["plain8"],
+   "mlp.down_proj": ["fq3p5", "fq4"],
+   "mlp.gate_proj": ["fq2p5", "fq3", "fq3p5"],
+   "mlp.shared_experts.down_proj": ["plain8"],
+   "mlp.shared_experts.gate_proj": ["plain8"],
+   "mlp.shared_experts.up_proj": ["plain8"],
+   "mlp.up_proj": ["fq2p5", "fq3", "fq3p5"]
+  }
+ },
+ "glm54-3p25bpw": {
+  "width_map": "3p25bpw_stock_default.width_map.json",
+  "sha256": "9e179aaca99853def238aef332920abd28888fa08b1cd251ab075c872be7e830",
+  "codes": {
+   "experts": ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5"],
+   "lm_head": ["plain8"],
+   "mlp.down_proj": ["fq4", "fq4p5"],
+   "mlp.gate_proj": ["fq4", "fq4p5", "fq5"],
+   "mlp.shared_experts.down_proj": ["plain8"],
+   "mlp.shared_experts.gate_proj": ["plain8"],
+   "mlp.shared_experts.up_proj": ["plain8"],
+   "mlp.up_proj": ["fq4", "fq4p5", "fq5"],
+   "self_attn.kv_a_proj_with_mqa": ["plain8"],
+   "self_attn.kv_b_proj": ["plain8"],
+   "self_attn.o_proj": ["fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "self_attn.q_a_proj": ["plain8"],
+   "self_attn.q_b_proj": ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"]
+  }
+ },
+ "glm54-2p0bpw": {
+  "width_map": "2p0bpw_stock_default.width_map.json",
+  "sha256": "0da52b3e620006131d5fee4c9a80799ca417cfb4a547d6b83260032ffde2781a",
+  "codes": {
+   "experts": ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3"],
+   "lm_head": ["plain8"],
+   "mlp.down_proj": ["fq3", "fq3p5"],
+   "mlp.gate_proj": ["fq2p5", "fq3p5", "fq4"],
+   "mlp.shared_experts.down_proj": ["fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "mlp.shared_experts.gate_proj": ["fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"],
+   "mlp.shared_experts.up_proj": ["fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"],
+   "mlp.up_proj": ["fq2p5", "fq3p5", "fq4"],
+   "self_attn.kv_a_proj_with_mqa": ["fq2", "fq2p5", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "self_attn.kv_b_proj": ["fq1p25", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "self_attn.o_proj": ["fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"],
+   "self_attn.q_a_proj": ["fq2", "fq2p5", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"],
+   "self_attn.q_b_proj": ["fq0p75", "fq1", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"]
+  }
+ }
+}

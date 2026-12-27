@@ -705,15 +705,24 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
         let (args, planned) = (&deployment.args, &deployment.planned);
         let reserves = &planned.inputs.graph_reserve;
         ensure!(reserves.len() == 2 && reserves.iter().all(|reserve| (reserve.bytes > 0) == graphs), "graphs {graphs}: {reserves:?}");
-        on_fixture(&deployment, true, |fixture, library, mut engine, host| {
+        on_fixture(&deployment, true, |fixture, library, engine, host| {
             fixture.trace_program_launches(library)?;
             fixture.configure_capture_nodes(library, 3)?;
-            if args.decode_graphs { engine.record_graphs(reserves, None)?; }
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
             let counted = counter_buffer(&host)?;
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
-            let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            let mut backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            if args.decode_graphs {
+                // A first step runs without graphs before any is made: no program's first launch falls into their measured growth.
+                // Only recorded launches are events.
+                fixture.record_program_launches(library)?;
+                let before = fixture.events()?.len();
+                backend.record_graphs(reserves, None)?;
+                let events = fixture.events()?;
+                ensure!(events[before..].split('[').next().is_some_and(|first| first.contains('k')) && fixture.graph_launches(library)?.is_empty(),
+                    "no step ran before the graphs were made, or one ran them");
+            }
             let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
             ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
             let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
@@ -1163,6 +1172,58 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
             ensure!((prepared > 0) == (gpus == 2), "{what}: {prepared} buffers for an unbound drafter");
             Ok(())
         }).context(what)?;
+    }
+    Ok(())
+}
+
+/// The programs that a context update and a draft launch: their order, their scalars and which of their operands are the
+/// same buffer, on one GPU and behind the bridge. Work on the shared drafter for another model must not change them, and
+/// would show here. After a wanted change the test leaves what it found in the temporary folder, to replace the pin.
+#[test]
+fn the_drafters_launches_are_pinned() -> Result<()> {
+    let mut found = String::new();
+    for gpus in [1, 2] {
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
+        let admitted = &deployment.planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
+        with_programs(&deployment, true, &[], |fixture, library, programs, engine, host| {
+            fixture.accept_fp8_linear(library)?;
+            let (engine, host) = (&engine, &host);
+            let drafter = Drafter::start(library, programs, admitted, engine, host, |load| load())?;
+            ensure!(drafter.common.is_remote() == (gpus == 2));
+            // One row and one draft; then an update over two launches with a row of a second request, and both draft.
+            let cases: [(&str, Vec<ContextRow>, Vec<DraftSeq>); 2] = [
+                ("one row, one draft", vec![ContextRow { tap_row: 0, slot: 0, position: 0 }],
+                    vec![DraftSeq { slot: 0, anchor: 9, position: 1, valid_from: 0 }]),
+                ("69 rows and one of another request, two drafts",
+                    (0..69).map(|row| ContextRow { tap_row: row, slot: 0, position: 1 + row })
+                        .chain([ContextRow { tap_row: 69, slot: 1, position: 0 }]).collect(),
+                    vec![DraftSeq { slot: 0, anchor: 9, position: 70, valid_from: 0 }, DraftSeq { slot: 1, anchor: 9, position: 1, valid_from: 0 }]),
+            ];
+            for (case, rows, sequences) in cases {
+                fixture.record_program_launches(library)?;
+                drafter.common.update(&rows)?;
+                let drafts = drafter.common.draft_device(&sequences, engine.lead().weights.embedding()?, host.target_head(engine))?;
+                ensure!(drafts.len() == sequences.len());
+                let launches = fixture.program_launches(library)?;
+                ensure!(!launches.is_empty(), "{gpus} GPUs, {case}: nothing was launched");
+                // Addresses differ from run to run; which operands share one does not.
+                let mut seen = Vec::new();
+                for launch in launches {
+                    let operands = launch.ptrs.iter().map(|&address| match seen.iter().position(|&known| known == address) {
+                        Some(at) => at,
+                        None => { seen.push(address); seen.len() - 1 }
+                    }).collect::<Vec<_>>();
+                    found += &format!("{gpus} GPUs, {case}: program {} on GPU {}, scalars {:?}, operands {operands:?}\n",
+                        launch.index, launch.device, launch.scalars);
+                }
+            }
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
+    if found != include_str!("draft_launches.txt") {
+        let path = std::env::temp_dir().join("glm54-draft-launches.txt");
+        std::fs::write(&path, &found)?;
+        bail!("the drafter launches something else than the pin says; what it launches is in {}", path.display());
     }
     Ok(())
 }

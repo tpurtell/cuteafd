@@ -11,10 +11,12 @@ pub mod clock;
 pub mod copy;
 pub mod glm_drafter;
 pub mod history;
+pub mod home;
 pub mod length;
 pub mod remote;
 pub mod remote_dflash;
 pub mod report;
+pub mod state;
 pub mod timing;
 
 /// Explicit device timing profiles.

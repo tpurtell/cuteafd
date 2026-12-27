@@ -169,6 +169,7 @@ def export_jobs(ernie55f_target=False):
     # The Mistral Large 4 examples retired (#1370), but release images still serve this package.
     experts.add("ml4:exl3-k45")
     experts.add("nemochonk_nano:mxfp4")
+    experts.update(f"{geometry}:fp8" for geometry in compare.LING33_FP8_GEOMETRIES)
     # Inkling 2 has no live example config yet; its MXFP8 W8A8, native dynamic-amax
     # NVFP4 W4A4 and K4 MC EXL3 expert packages are registered here.
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
@@ -180,6 +181,10 @@ def export_jobs(ernie55f_target=False):
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = registry.fitq_slot_classes("glm")
     experts.update(f"glm:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
+    # Ling-3.3's layers have two activation classes, a package each: class M holds the 2-bit checkpoint, H the 4-bit one.
+    for geometry in registry.LING33_EXPERTS:
+        slots = registry.fitq_slot_classes(geometry)
+        experts.update(f"{geometry}:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
     # FP32 K=3/4 dSpark MTP (no Mia example config checked in yet).
     experts.update(("v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"))
@@ -188,16 +193,19 @@ def export_jobs(ernie55f_target=False):
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage", "exlr8", "exlr8_dense",
                   "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano",
-                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2"]
+                  "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2",
+                  "ling33"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
-        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk",
+        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,ling33",
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
-        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk",
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
+        # The codes besides fq6 and plain8 that the core matrices of the FITQ 2.0 checkpoints are stored in.
+        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5",
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
@@ -229,7 +237,8 @@ def export_jobs(ernie55f_target=False):
             geometry = family + ("_bf16" if kind == "bf16" else "")
             suffix = "-bf16-weights" if kind == "bf16" else ""
             jobs.append((f"fp8/fp8-{family}{suffix}", "package_fp8_moe_aot.py", [
-                "--geometry", geometry, "--capacities", native_capacities,
+                "--geometry", geometry, "--capacities",
+                compare.routed_capacities(geometry, native_capacities),
                 "--layouts", "tp1" if family == "nemochonk_nano" else "tp1,tp2", "--role", "coordinator"]))
         elif family in ("inkling2", "inkling2_mini") and kind in ("mxfp8", "nvfp4a4"):
             jobs.append((f"fp8/fp8-{family}-{kind}", "package_fp8_moe_aot.py", [

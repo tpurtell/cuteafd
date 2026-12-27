@@ -193,3 +193,37 @@ fn every_buffer_of_the_list_has_a_name_or_an_owner() {
     assert_eq!((row_bytes(&cfg, Buf::KdaQ, 1), row_bytes(&cfg, Buf::KdaQ, 2), row_bytes(&cfg, Buf::KdaBeta, 2)), (Some(16384), Some(8192), Some(64)));
     assert_eq!(row_bytes(&cfg, Buf::Wire, 1), Some(4096 + 128));
 }
+
+/// With BMS records the writer has the open pages of its own layer, 64 rows of 512 numbers for every MLA layer of its GPU in a slot,
+/// and each attention lies between its layer's two seals, on the GPU that has the layer. Nothing else of the list changes.
+#[test]
+fn bms_records_add_open_rows_and_seals() {
+    let cfg = cfg();
+    for (gpus, layers) in [(1, [9, 9]), (2, [5, 4])] {
+        let (plain, bms) = (Schedule::new(&cfg, gpus, &[63]), Schedule::over(&cfg, gpus, &[63], MlaKvLayout::I4m));
+        assert!(!plain.bms() && bms.bms());
+        let mut writers = 0;
+        for (at, op) in bms.ops.iter().enumerate() {
+            match op {
+                Op::Program { kernel: Kernel::RankPack, pointers, scalars, .. } => {
+                    let owner = Schedule::owner(writers, gpus);
+                    assert_eq!(pointers[8..], [("kv_cache", Buf::Records(writers)), ("staging", Buf::OpenRows(writers)), ("staging_slots", Buf::OpenSlots), ("launch_rows", Buf::LaunchRows)]);
+                    assert_eq!(*scalars, [Value::Rows, Value::OpenStride(layers[owner] * 64 * 512), Value::LaunchStride, Value::RopeScale]);
+                    assert!(bms.runs_on(at, owner) && (gpus == 1 || !bms.runs_on(at, 1 - owner)));
+                    writers += 1;
+                }
+                Op::Program { kernel: Kernel::Attention, pointers, .. } => {
+                    let n = writers - 1;
+                    assert!(pointers.contains(&("kv_cache", Buf::Records(n))));
+                    assert_eq!([&bms.ops[at - 1], &bms.ops[at + 1]], [&Op::Seal { n, after: false }, &Op::Seal { n, after: true }]);
+                    for at in [at - 1, at + 1] { assert!((0..gpus).all(|gpu| bms.runs_on(at, gpu) == (gpu == Schedule::owner(n, gpus)))); }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((writers, bms.ops.len()), (9, plain.ops.len() + 18));
+        let rest = |list: &Schedule| list.ops.iter().filter(|op| !matches!(op, Op::Seal { .. } | Op::Program { kernel: Kernel::RankPack, .. })).cloned().collect::<Vec<_>>();
+        assert_eq!(rest(&plain), rest(&bms));
+        assert_eq!(bms.layers.last().unwrap().land.end, bms.exit.start);
+    }
+}

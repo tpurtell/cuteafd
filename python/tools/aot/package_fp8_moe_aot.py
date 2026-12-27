@@ -895,7 +895,9 @@ def build(args: argparse.Namespace) -> None:
     if (props.major, props.minor) != ROLE_COMPUTE[args.role]:
         raise SystemExit(f"{args.role} packages need compute {ROLE_COMPUTE[args.role]}")
     base = GEOMETRIES[args.geometry]
-    capacities = sorted({int(v) for v in args.capacities.split(",")})
+    from spark_packages import LING33_FP8_GEOMETRIES, LING33_FP8_CAPACITIES
+    default_caps = LING33_FP8_CAPACITIES if args.geometry in LING33_FP8_GEOMETRIES else "1,16,80,128,256,1024,4096"
+    capacities = sorted({int(v) for v in (args.capacities or default_caps).split(",")})
     layouts = package_layouts(base, args)
     kind = input_kind(args.role, base.weights, args.input)
     wire, nvfp4_input = kind == "wire", kind == "nvfp4"
@@ -1091,7 +1093,8 @@ def command_line() -> argparse.ArgumentParser:
     create = commands.add_parser("build")
     create.add_argument("--wip-nano-reply", action="store_true", help=argparse.SUPPRESS)
     create.add_argument("--role", choices=sorted(ROLE_COMPUTE), required=True)
-    create.add_argument("--geometry", choices=("mimo", "mimop", "mimof", "glm", "glmf", "qwen4", "glm_nvfp4", "glmf_nvfp4",
+    from spark_packages import LING33_FP8_GEOMETRIES
+    create.add_argument("--geometry", choices=(*LING33_FP8_GEOMETRIES, "mimo", "mimop", "mimof", "glm", "glmf", "qwen4", "glm_nvfp4", "glmf_nvfp4",
                                                "qwen4_nvfp4", "glm_nvfp4a4", "glmf_nvfp4a4", "qwen4_nvfp4a4",
                                                "glmfdense_nvfp4", "glmfdense_nvfp4a4", "step5", "step5_bf16", "step5_nvfp4", "minimax_nvfp4a4",
                                                "inkling2_mxfp8", "inkling2_nvfp4", "inkling2_mini_mxfp8", "inkling2_mini_nvfp4",
@@ -1101,7 +1104,7 @@ def command_line() -> argparse.ArgumentParser:
                         "tp1 for coordinator)")
     create.add_argument("--all-spark-counts", action="store_true",
                         help="build TP1..6 with at least one H128 block per rank, including unequal exact slices")
-    create.add_argument("--capacities", default="1,16,80,128,256,1024,4096")
+    create.add_argument("--capacities", help="comma-separated row capacities (default: native package recipe)")
     create.add_argument("--exact-slices", action="store_true",
                         help="also build tp<n>-w<width> layouts: ranks own whole 128-row blocks, each stored at its "
                         "own width (no zero padding; the worker prefers them when every width is present)")

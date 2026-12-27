@@ -1,5 +1,7 @@
 //! Prefill: cuts a call into units, and runs them through the shared executor with the parts of the launch list.
 use super::{layers::Schedule, tables::Span};
+pub use crate::shared::bms_seal::scored_calls;
+use crate::shared::bms_seal::units_behind_open_page;
 use crate::shared::prefill_pipeline::{retained_logits_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{ensure, Context, Result};
 use std::ops::Range;
@@ -13,8 +15,9 @@ pub trait Runner {
     type Frame;
     /// Whether the experts of a layer answer later, so that other units run meanwhile.
     fn route(&self, layer: usize) -> FfnRoute;
-    /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses.
-    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>]) -> Result<Self::Frame>;
+    /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses. `ends`: where the call ends for
+    /// each of them.
+    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame>;
     fn run(&mut self, unit: &Unit, frame: &mut Self::Frame, ops: Range<usize>) -> Result<()>;
     /// All launches of the unit are queued. Units end in order.
     fn finish(&mut self, unit: &Unit, frame: Self::Frame) -> Result<()>;
@@ -37,9 +40,12 @@ pub struct Limits {
 ///
 /// A unit of `n` sequences launches the KDA core and the three index programs `n` times a layer instead of once:
 /// `(63 + 9 * 3) * (n - 1)` launches more than a unit of one sequence.
-pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usize) -> Result<Vec<Unit>> {
+///
+/// `bms`: with BMS records, a unit that begins inside a page ends with it at the latest.
+pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usize, bms: bool) -> Result<Vec<Unit>> {
     if let [span] = spans {
-        let rows = retained_logits_units(span.rows, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows)?;
+        let rows = units_behind_open_page(bms, span.start, span.rows, |rows|
+            retained_logits_units(rows, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows))?;
         return Ok(rows.into_iter().enumerate().map(|(index, rows)| Unit { index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers,
             slot: index % limits.waves, barrier: false }).collect());
     }
@@ -52,11 +58,6 @@ pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usi
         UnitSegment { sequence, rows, tokens: span.start..span.start + span.rows, prompt_end: false, snapshot: false, head: true }
     }).collect();
     Ok(vec![Unit { segments, ..Unit::single(0..rows, layers) }])
-}
-
-/// The calls that give the logits of all `rows` rows: a call keeps those of its last unit, up to `logit_rows`.
-pub fn scored_calls(rows: usize, logit_rows: usize) -> impl Iterator<Item = Range<usize>> {
-    (0..rows).step_by(logit_rows.max(1)).map(move |at| at..rows.min(at + logit_rows))
 }
 
 struct Hooks<'r, 'p, R: Runner> {
@@ -91,7 +92,8 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
         // A unit of a longer sequence holds a part of its rows, a packed unit all rows of every sequence.
         let rows = |span: &Span<'_>| if unit.segments.is_empty() { unit.rows.clone() } else { 0..span.rows };
         let spans = self.spans.iter().map(|span| part(span, rows(span))).collect::<Vec<_>>();
-        self.frames[unit.slot] = Some(self.runner.begin(unit, &spans)?);
+        let ends = self.spans.iter().map(|span| span.start + span.rows).collect::<Vec<_>>();
+        self.frames[unit.slot] = Some(self.runner.begin(unit, &spans, &ends)?);
         self.run(unit, self.schedule.entry.clone())
     }
 
@@ -128,7 +130,7 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
 /// After an error the sequences cannot go on: later units may have changed states that their next row reads. Their
 /// slots are released once the stream has drained; no other sequence is touched.
 pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, spans: &[Span<'_>], limits: &Limits, logit_rows: usize) -> Result<()> {
-    let units = units(spans, limits, logit_rows, schedule.layers.len())?;
+    let units = units(spans, limits, logit_rows, schedule.layers.len(), schedule.bms())?;
     for (n, span) in spans.iter().enumerate() {
         ensure!(spans[..n].iter().all(|other| other.slot != span.slot), "Ling-3.3 slot {} is twice in a prefill call", span.slot);
     }

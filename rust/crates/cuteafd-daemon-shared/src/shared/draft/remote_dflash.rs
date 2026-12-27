@@ -3,7 +3,7 @@
 //! (`shared::draft::remote`): taps, input rows, hidden rows and logits. GLM
 //! Flash taps the mean of its mHC streams, GLM 5.3 and Mistral Large 4 their
 //! plain residual rows; both write only target-side staging on the target stream.
-use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, DflashDrafter, ReplayDrafter, TargetHead, TargetProjection, TAP_ROWS};
+use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, DflashDrafter, ReplayDrafter, Rotary, TargetHead, TargetProjection, TAP_ROWS};
 use crate::shared::draft::remote::{Prepared, RemoteBridge};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner};
 use crate::shared::peer_split::RankDevice;
@@ -213,11 +213,16 @@ impl<'a> RemoteDflash<'a> {
         self.bridge.validate_target_peer(producer)
     }
 
-    pub fn update(&self, rows: &[ContextRow]) -> Result<()> {
+    pub fn update(&self, rows: &[ContextRow]) -> Result<()> { self.update_at(rows, None) }
+
+    /// [`Self::update`] for rows whose rotary positions are not their places in the sequence.
+    pub fn update_rotary(&self, rows: &[ContextRow], rotary: &[Rotary]) -> Result<()> { self.update_at(rows, Some(rotary)) }
+
+    fn update_at(&self, rows: &[ContextRow], rotary: Option<&[Rotary]>) -> Result<()> {
         let Some((first, last)) = tap_frontier(rows)? else { return Ok(()) };
         let pitch = self.draft.cfg.taps.len() * self.draft.cfg.hidden * 2;
         self.checked(|| {
-            self.draft.device.run(|| self.draft.update_with(rows, || {
+            self.draft.device.run(|| self.draft.update_at(rows, rotary, || {
                 // SAFETY: the checked row frontier is inside both tap owners.
                 let plane = unsafe { PeerPlane {
                     source: self.target.taps.buffer.ptr.cast::<u8>().add(first * pitch).cast(),
@@ -244,15 +249,22 @@ impl<'a> RemoteDflash<'a> {
 
     pub fn draft_device(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_device_from(sequences, embedding, head, true)
+        self.draft_device_from(sequences, None, embedding, head, true)
+    }
+
+    /// [`Self::draft_device`] for sequences whose block rows stand `shifts` ahead of their places in the sequence for
+    /// the rotary embedding.
+    pub fn draft_device_rotary(&self, sequences: &[DraftSeq], shifts: &[i64], embedding: &TokenEmbedding<'_>,
+        head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        self.draft_device_from(sequences, Some(shifts), embedding, head, true)
     }
 
     pub fn draft_device_diagnostic(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
-        self.draft_device_from(sequences, embedding, head, false)
+        self.draft_device_from(sequences, None, embedding, head, false)
     }
 
-    fn draft_device_from(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
+    fn draft_device_from(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>, serving: bool) -> Result<Vec<Draft>> {
         self.checked(|| {
             let input = |ids: &[u32], out: CuteafdDeviceBuffer, stream: *mut c_void| {
@@ -269,8 +281,10 @@ impl<'a> RemoteDflash<'a> {
                     |hidden, logits, stream| self.launch_head_at(&head, hidden, logits, rows, serving, stream),
                     self.target.logits.buffer.ptr.cast_const(), logits.cast(), rows * self.draft.cfg.vocab * 4)
             };
-            self.draft.device.run(|| self.draft.draft_device_with(sequences, &input,
-                TargetHead::Launch(Box::new(launch))))
+            self.draft.device.run(|| match shifts {
+                None => self.draft.draft_device_with(sequences, &input, TargetHead::Launch(Box::new(launch))),
+                Some(shifts) => self.draft.draft_device_with_rotary(sequences, shifts, &input, TargetHead::Launch(Box::new(launch))),
+            })
         })
     }
 }

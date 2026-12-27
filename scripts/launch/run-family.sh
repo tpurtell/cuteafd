@@ -3636,8 +3636,12 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3 defaults to its separate, pinned dSpark checkpoint.
-if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
+# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. The server cannot run it yet (#1396), so nothing
+# selects it unless SPECULATOR=dspark asks for it.
+if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=off
+  echo "note: Ling-3.3 serves without a drafter: the server cannot run inclusionAI/Ling-3.3-flash-dspark yet (#1396)" >&2
+fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=dflash2
@@ -3906,7 +3910,7 @@ case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
 esac
-if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 ]]; then
+if [[ $family == deepseek_v4 || $family == mimo_v2 || $family == glm5 || $family == kimi_k3 || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == glm54 || $family == ling33 ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) family_args+=(--expert-usage) ;;
     off) family_args+=(--expert-usage=false) ;;
@@ -4165,11 +4169,11 @@ decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
 if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
   release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
 fi
-# Ling-3.3's server settles auto itself: on, as every KV format it takes has programs for row buckets.
+# Ling-3.3's server settles auto itself: on, but off with BMS pages, whose programs take no row buckets.
 decode_graphs_flag=""
 if [[ "$family" == ling33 && "$decode_graphs" == auto ]]; then
   decode_graphs_flag=auto
-  decode_graphs=on
+  case "$(get MLA_KV_CACHE)" in i4m*) decode_graphs=off ;; *) decode_graphs=on ;; esac
 fi
 case "$decode_graphs" in
   on|off) ;;
@@ -5427,10 +5431,11 @@ audio_encoder_hash=""
       release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$glm_mla_kv"
     [[ "$planned_mla_kv" == fp8 ]] || family_args+=(--mla-kv-cache "$planned_mla_kv")
   fi
-  if [[ "$family" == hy4 ]]; then
+  if [[ "$family" == hy4 || "$family" == ling33 ]]; then
+    if [[ "$family" == hy4 ]]; then served_mla_kv="$hy4_kv"; else served_mla_kv="$ling_kv"; fi
     planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
-    [[ "$planned_mla_kv" == "$hy4_kv" ]] ||
-      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$hy4_kv"
+    [[ "$planned_mla_kv" == "$served_mla_kv" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$served_mla_kv"
   fi
   if [[ "$checkpoint_family" == mistral_large4 ]]; then
     planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"

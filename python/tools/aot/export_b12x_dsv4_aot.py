@@ -4677,7 +4677,7 @@ def build_worklist(args, props):
         )
     if "ling33" in geometries:
         from live_programs import ling33
-        ling33.append_projections(work, compile_draft_bf16_projection)
+        ling33.append_projections(work, compile_draft_bf16_projection, compile_native_attention_projection)
     live_namespaces: tuple[str, ...] = ()
     if not args.context_split_only:
         try:

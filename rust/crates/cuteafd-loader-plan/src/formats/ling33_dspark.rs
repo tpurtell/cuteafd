@@ -8,7 +8,7 @@
 //! `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` (1,204 tensors, `12,857,202,690` bytes /
 //! `11.974203 GiB` BF16 + F32 router bias).
 //!
-//! Uses shared [`MlaDraftCacheLayout`] / [`MlaDraftCacheState`], [`WeightArenaLayout`],
+//! Uses shared [`MlaDraftCacheLayout`] / [`MlaDraftCacheState`],
 //! [`MlaKvLayout`], and [`cuteafd_core::prefix::mark_slots_with_host`] verbatim with zero
 //! `"other"` ledger scope and zero weight expansion.
 
@@ -16,12 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::memory_layout::{Basis, Category, MemoryKind};
 use cuteafd_core::{DType, MlaKvLayout, TapSite};
 use cuteafd_loader_io::{read_json_file, read_safetensors_metadata, SafetensorsTensorMetadata};
 use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
-use cuteafd_loader_placement::placement::{Demand, ResidentWeights};
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use serde_json::{json, Value};
 
 use super::block_dspark::{DsparkRope, DsparkRotaryPlan};
@@ -357,50 +354,6 @@ impl Ling33DsparkConfig {
             "Ling-3.3-flash-dspark header tensor count {} != expected {}", headers.len(), expected.len());
         Ok(total_bytes)
     }
-
-    /// Exact named weight-arena requests for the separate TP1 drafter arena (`"ling33/draft"`).
-    ///
-    /// Preserves native BF16/F32 storage with zero expansion: `q_a_proj + kv_a_proj_with_mqa`
-    /// pack into `attention.qkv_a`; `kv_b_proj [heads * 256, 512]` splits into `w_uk` transposed
-    /// to `[heads, 512, 128]` and `w_uv [heads, 128, 512]` (same total bytes);
-    /// `shared_experts.{gate,up}_proj` and `experts.{0..127}.{gate,up}_proj` stack into `gate_up`.
-    /// Also includes the load-time `markov_norms` (`vocab * 4` B) and `inv_freq` (`32 * 4` B) tables.
-    pub fn arena_requests(&self) -> Vec<(String, usize)> {
-        let mut reqs = Vec::with_capacity(9 + self.layers * 16);
-        let mut add = |name: String, bytes: usize| reqs.push((name, bytes));
-        let p = |s: &str| format!("{LING33_DSPARK_PREFIX}{s}");
-
-        add(p("target_proj.weight"), self.hidden * self.taps.len() * self.hidden * 2);
-        add(p("target_norm.weight"), self.hidden * 2);
-        add(p("final_layernorm.weight"), self.hidden * 2);
-        add(p("markov_head.markov_w1.weight"), self.vocab_size * self.markov_rank * 2);
-        add(p("markov_head.markov_w2.weight"), self.vocab_size * self.markov_rank * 2);
-        add(p("confidence_head.proj.weight"), (self.hidden + self.markov_rank) * 2);
-        add(p("confidence_head.proj.bias"), 2);
-        add("markov_norms".into(), self.vocab_size * 4);
-        add("inv_freq".into(), (self.qk_rope_head_dim / 2) * 4);
-
-        for layer in 0..self.layers {
-            let l = |s: &str| p(&format!("layers.{layer}.{s}"));
-            add(l("input_layernorm.weight"), self.hidden * 2);
-            add(l("post_attention_layernorm.weight"), self.hidden * 2);
-            add(l("attention.qkv_a"), (self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim) * self.hidden * 2);
-            add(l("attention.q_a_layernorm.weight"), self.q_lora_rank * 2);
-            add(l("attention.kv_a_layernorm.weight"), self.kv_lora_rank * 2);
-            add(l("attention.q_b_proj.weight"), self.heads * self.qk_head_dim() * self.q_lora_rank * 2);
-            add(l("attention.w_uk"), self.heads * self.kv_lora_rank * self.qk_nope_head_dim * 2);
-            add(l("attention.w_uv"), self.heads * self.v_head_dim * self.kv_lora_rank * 2);
-            add(l("attention.g_proj.weight"), self.heads * self.hidden * 2);
-            add(l("attention.dense.weight"), self.hidden * self.heads * self.v_head_dim * 2);
-            add(l("mlp.gate.weight"), self.num_experts * self.hidden * 2);
-            add(l("mlp.gate.expert_bias"), self.num_experts * 4);
-            add(l("mlp.shared_experts.gate_up"), 2 * self.shared_expert_intermediate_size * self.hidden * 2);
-            add(l("mlp.shared_experts.down_proj.weight"), self.hidden * self.shared_expert_intermediate_size * 2);
-            add(l("mlp.experts.gate_up"), self.num_experts * 2 * self.moe_intermediate_size * self.hidden * 2);
-            add(l("mlp.experts.down"), self.num_experts * self.hidden * self.moe_intermediate_size * 2);
-        }
-        reqs
-    }
 }
 
 /// Validates that `kv` is an allowed draft KV record format (`bf16`, `fp8`, or `i8`).
@@ -425,14 +378,6 @@ pub fn context_append_rows(
     ensure!((1..=LING33_DSPARK_TAP_ROWS).contains(&rows),
         "Ling-3.3-flash-dspark context append rows {rows} outside 1..={LING33_DSPARK_TAP_ROWS} (TAP_ROWS)");
     state.context_rows(layer, slot, start, rows).map_err(Into::into)
-}
-
-/// Named device buffer owner in the Ling-3.3-flash-dspark runtime admission ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ling33DsparkOwner {
-    pub name: String,
-    pub bytes: usize,
-    pub kind: MemoryKind,
 }
 
 /// Prefix-cache snapshot mark geometry for one sequence slot's 3-layer SWA-2048 MLA ring.
@@ -480,29 +425,6 @@ impl Ling33DsparkMarkLayout {
     }
 }
 
-/// Complete physical admission layout for `inclusionAI/Ling-3.3-flash-dspark` (TP1).
-///
-/// Owns a separate drafter weight arena (`"ling33/draft"`, `~11.97 GiB` BF16+F32),
-/// 3 per-layer SWA-2048 MLA KV rings, tap staging (capped at [`LING33_DSPARK_TAP_ROWS`]),
-/// draft workspaces, and prefix marks. Every allocation is named and charged once (zero `"other"`).
-#[derive(Debug, Clone)]
-pub struct Ling33DsparkRuntimeLayout {
-    pub snapshot: PathBuf,
-    pub config: Ling33DsparkConfig,
-    pub kv_layout: MlaKvLayout,
-    pub slots: usize,
-    pub tap_rows: usize,
-    pub max_batch_rows: usize,
-    pub verify_rows: usize,
-    pub cache: MlaDraftCacheLayout,
-    pub weights: WeightArenaLayout,
-    pub owners: Vec<Ling33DsparkOwner>,
-    pub marks: Ling33DsparkMarkLayout,
-    pub host_landing_bytes: usize,
-}
-
-fn align_1024(n: usize) -> usize { n.div_ceil(1024) * 1024 }
-
 fn dtype_element_bytes(dtype: &DType) -> usize {
     match dtype {
         DType::Bf16 | DType::F16 | DType::I16 => 2,
@@ -510,156 +432,6 @@ fn dtype_element_bytes(dtype: &DType) -> usize {
         DType::I64 => 8,
         DType::F8E4M3 | DType::F8E5M2 | DType::F8E8M0 | DType::I8 | DType::U8 => 1,
         DType::F4 | DType::Unknown(_) => 0,
-    }
-}
-
-impl Ling33DsparkRuntimeLayout {
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan(
-        snapshot: &Path,
-        config: Ling33DsparkConfig,
-        kv_layout: MlaKvLayout,
-        slots: usize,
-        context: usize,
-        tap_rows: usize,
-        waves: usize,
-        max_decode_rows: usize,
-        prefix_entries: usize,
-        mark_budget: u64,
-        host_prefix: bool,
-    ) -> Result<Self> {
-        let record_bytes = validate_ling33_dspark_kv_layout(kv_layout)?;
-        ensure!(slots > 0 && slots <= cuteafd_core::concurrency::MAX_CONCURRENCY as usize,
-            "Ling-3.3-flash-dspark slots {slots} outside 1..={}", cuteafd_core::concurrency::MAX_CONCURRENCY);
-        ensure!((1..=LING33_DSPARK_TAP_ROWS).contains(&tap_rows),
-            "Ling-3.3-flash-dspark tap_rows {tap_rows} outside 1..={LING33_DSPARK_TAP_ROWS} (TAP_ROWS)");
-        ensure!((1..=4).contains(&waves), "Ling-3.3-flash-dspark waves {waves} outside 1..=4");
-        ensure!((1..=128).contains(&max_decode_rows), "Ling-3.3-flash-dspark max_decode_rows {max_decode_rows} outside 1..=128");
-
-        let cache = config.cache_layout(slots, context, kv_layout)?;
-        let weights = WeightArenaLayout::new("ling33/draft", config.arena_requests())?;
-        let mut owners = Vec::new();
-        let mut add = |name: String, raw_bytes: usize, kind: MemoryKind| {
-            owners.push(Ling33DsparkOwner { name, bytes: WeightArenaLayout::allocation_bytes(raw_bytes), kind });
-        };
-
-        // 1. Separate 3-layer SWA-2048 MLA KV rings (up to 2,112 rows/slot/layer via MlaDraftCacheLayout).
-        for (layer, cache_layer) in cache.layers.iter().enumerate() {
-            let ring_layer_bytes = slots.checked_mul(cache_layer.rows_per_slot())
-                .and_then(|n| n.checked_mul(record_bytes))
-                .context("Ling-3.3-flash-dspark KV ring bytes overflow")?;
-            add(format!("layer.{layer}.kv_ring"), ring_layer_bytes, MemoryKind::DrafterKv);
-        }
-
-        // 2. Prefix-cache snapshot marks (byte-exact SWA-2048 ring + frontier restore).
-        let marks = Ling33DsparkMarkLayout::new(&cache, kv_layout, slots, prefix_entries, mark_budget, host_prefix)?;
-        let marks_bytes = marks.total_bytes()?;
-        if marks_bytes > 0 { add("prefix.marks".into(), marks_bytes, MemoryKind::DrafterKv); }
-
-        // 3. Target tap capture & context KV injection staging (capped at TAP_ROWS = 2,048).
-        let (h, heads, taps_w) = (config.hidden, config.heads, config.taps.len() * config.hidden);
-        let verify_rows = slots.checked_mul(config.verify_tokens_per_proposal())
-            .context("Ling-3.3-flash-dspark verify rows overflow")?.min(max_decode_rows);
-        for wave in 0..waves {
-            add(format!("unit.{wave}.target_taps"), tap_rows * taps_w * 2, MemoryKind::DrafterWorkspace);
-        }
-        let ctx_rows = tap_rows.max(verify_rows);
-        for (name, bytes) in [
-            ("decode.target_taps", verify_rows * taps_w * 2),
-            ("context.fused", ctx_rows * h * 2),
-            ("context.positions_3d", ctx_rows * 3 * 8),
-            ("context.slots", ctx_rows * 8),
-            ("scratch.target_fuse", align_1024(ctx_rows * h * 2)),
-            ("scratch.context_kv", align_1024(ctx_rows * (config.kv_lora_rank + config.qk_rope_head_dim) * 2)),
-        ] {
-            add(name.into(), bytes, MemoryKind::DrafterWorkspace);
-        }
-
-        // 4. Draft block forward & MoE / MLA / Markov / Confidence workspaces.
-        let max_batch_rows = (slots * config.block_size).min(max_decode_rows).max(config.block_size);
-        let page_table_width = cache.layers[0].table_width();
-        let max_splits = 16usize;
-        let attn_part_bytes = align_1024(max_batch_rows * heads * max_splits * config.kv_lora_rank * 2)
-            + align_1024(max_batch_rows * heads * max_splits * 4);
-        let producer_scratch = align_1024(max_batch_rows * (config.q_lora_rank + config.kv_lora_rank + config.qk_rope_head_dim) * 2)
-            + align_1024(max_batch_rows * heads * config.qk_head_dim() * 2);
-        let output_scratch = align_1024(max_batch_rows * heads * config.v_head_dim * 2);
-        let router_scratch = align_1024(max_batch_rows * config.num_experts * 4);
-        let moe_scratch = align_1024(max_batch_rows * config.num_experts_per_tok * config.moe_intermediate_size * 2);
-        let shared_scratch = align_1024(max_batch_rows * 2 * config.shared_expert_intermediate_size * 2)
-            + align_1024(max_batch_rows * config.shared_expert_intermediate_size * 2);
-        let markov_chunks = config.vocab_size / 512;
-        let markov_scratch = align_1024(slots * markov_chunks * 4) + align_1024(slots * markov_chunks * 4);
-
-        for (name, bytes) in [
-            ("workspace.h", max_batch_rows * h * 2),
-            ("workspace.n", max_batch_rows * h * 2),
-            ("workspace.delta", max_batch_rows * h * 2),
-            ("workspace.shared_out", max_batch_rows * h * 2),
-            ("workspace.query", max_batch_rows * heads * (config.kv_lora_rank + config.qk_rope_head_dim) * 2),
-            ("workspace.q_resid", max_batch_rows * config.q_lora_rank * 2),
-            ("workspace.g_logits", max_batch_rows * heads * 2),
-            ("workspace.attn", max_batch_rows * heads * config.kv_lora_rank * 2),
-            ("workspace.lse", max_batch_rows * heads * 4),
-            ("workspace.topk_ids", max_batch_rows * config.num_experts_per_tok * 4),
-            ("workspace.topk_weights", max_batch_rows * config.num_experts_per_tok * 4),
-            ("workspace.logits", max_batch_rows * config.vocab_size * 4),
-            ("workspace.positions_3d", max_batch_rows * 3 * 8),
-            ("workspace.slots", max_batch_rows * 8),
-            ("workspace.page_table", slots * page_table_width * 4),
-            ("workspace.cache_seqlens", slots * 4),
-            ("workspace.cu_seqlens_q", (slots + 1) * 4),
-            ("workspace.anchors", slots * 4),
-            ("workspace.drafts", slots * config.block_size * 4),
-            ("workspace.confidence", slots * config.block_size * 4),
-            ("workspace.confidence_raw", slots * config.block_size * 4),
-            ("workspace.head", cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE),
-            ("scratch.producer", producer_scratch),
-            ("scratch.attention", attn_part_bytes),
-            ("scratch.output", output_scratch),
-            ("scratch.router", router_scratch),
-            ("scratch.moe", moe_scratch),
-            ("scratch.shared_ffn", shared_scratch),
-            ("scratch.markov", markov_scratch),
-            ("verify.logits", verify_rows * config.vocab_size * 4),
-        ] {
-            add(name.into(), bytes, MemoryKind::DrafterWorkspace);
-        }
-
-        let unique: BTreeSet<&str> = owners.iter().map(|o| o.name.as_str()).collect();
-        ensure!(unique.len() == owners.len(), "duplicate owner name in Ling-3.3-flash-dspark layout");
-        let host_landing_bytes = slots * config.block_size * 8;
-
-        Ok(Self {
-            snapshot: snapshot.to_owned(), config, kv_layout, slots, tap_rows,
-            max_batch_rows, verify_rows, cache, weights, owners, marks, host_landing_bytes,
-        })
-    }
-
-    pub fn weight_arena_bytes(&self) -> usize { self.weights.bytes() }
-    pub fn kv_ring_and_marks_bytes(&self) -> usize {
-        self.owners.iter().filter(|o| o.kind == MemoryKind::DrafterKv).map(|o| o.bytes).sum()
-    }
-    pub fn workspace_bytes(&self) -> usize {
-        self.owners.iter().filter(|o| o.kind == MemoryKind::DrafterWorkspace).map(|o| o.bytes).sum()
-    }
-    pub fn total_device_bytes(&self) -> usize {
-        self.weight_arena_bytes() + self.kv_ring_and_marks_bytes() + self.workspace_bytes()
-    }
-
-    /// Placement demands for `gpu`: separate drafter weights (charged against
-    /// `resident_weight_limit`) + drafter KV rings + workspaces.
-    pub fn demands(&self, gpu: u8) -> Vec<Demand> {
-        let mut out = Vec::with_capacity(1 + self.owners.len());
-        let weights = self.weight_arena_bytes() as u64;
-        out.push(
-            Demand::new(gpu, Category::Drafter, "ling33/draft weight arena", weights, Basis::Formula)
-                .with_resident_weights(ResidentWeights(weights)),
-        );
-        for owner in &self.owners {
-            out.push(Demand::new(gpu, Category::Drafter, format!("ling33/draft {}", owner.name), owner.bytes as u64, Basis::Formula));
-        }
-        out
     }
 }
 
@@ -742,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_1204_tensor_manifest_header_refusals_and_resident_demands() {
+    fn exact_1204_tensor_manifest_and_header_refusals() {
         let cfg = Ling33DsparkConfig::from_hf(&official_drafter_config()).unwrap();
         let tensors = cfg.checkpoint_tensors();
         assert_eq!(tensors.len(), LING33_DSPARK_TENSOR_COUNT);
@@ -790,30 +562,6 @@ mod tests {
             eprintln!("Skipping Ling-3.3 dSpark mounted header check, missing {MOUNTED_SNAPSHOT}/draft_model.safetensors");
         }
 
-        // Oversized tap_rows (> TAP_ROWS = 2,048) refused by name.
-        for bad_tap_rows in [0usize, 2049, 2752, 4096] {
-            let err = format!("{:#}", Ling33DsparkRuntimeLayout::plan(
-                Path::new("/tmp/ling33-dspark"), cfg.clone(), MlaKvLayout::Fp8,
-                16, 262_144, bad_tap_rows, 3, 64, 64, 2 << 30, true,
-            ).unwrap_err());
-            assert!(err.contains("tap_rows"), "tap_rows={bad_tap_rows}: {err}");
-        }
-
-        // Valid TP1 admission with TAP_ROWS = 2,048 charges resident_weights on the weight arena.
-        let layout = Ling33DsparkRuntimeLayout::plan(
-            Path::new("/tmp/ling33-dspark"), cfg.clone(), MlaKvLayout::Fp8,
-            16, 262_144, LING33_DSPARK_TAP_ROWS, 3, 64, 64, 2 << 30, true,
-        ).unwrap();
-        assert_eq!(layout.weights.id(), "ling33/draft");
-        assert!(layout.weight_arena_bytes() >= LING33_DSPARK_CHECKPOINT_BYTES + 157_184 * 4 + 128);
-        assert!(layout.weight_arena_bytes() < LING33_DSPARK_CHECKPOINT_BYTES + 2 * 1024 * 1024);
-
-        let demands = layout.demands(0);
-        assert_eq!(demands[0].bytes, layout.weight_arena_bytes() as u64);
-        assert_eq!(demands[0].resident_weights, ResidentWeights(layout.weight_arena_bytes() as u64));
-        assert!(demands[1..].iter().all(|d| d.resident_weights == ResidentWeights(0)));
-        assert_eq!(demands.iter().map(|d| d.bytes as usize).sum::<usize>(), layout.total_device_bytes());
-
         // Mark sizing across all 3 allowed draft KV formats (both host-staged and device-resident marks).
         for (kv, expected_raw) in [
             (MlaKvLayout::Bf16, 16usize + 3 * 2112 * 1152),
@@ -833,15 +581,13 @@ mod tests {
     #[test]
     fn short_context_marks_copy_only_the_admitted_ring() {
         let cfg = Ling33DsparkConfig::from_hf(&official_drafter_config()).unwrap();
-        let layout = Ling33DsparkRuntimeLayout::plan(
-            Path::new("/tmp/ling33-dspark"), cfg, MlaKvLayout::Fp8,
-            2, 1024, 1024, 1, 64, 8, 2 << 30, true,
-        ).unwrap();
-        assert_eq!(layout.marks.rows_per_slot, 1024);
-        assert_eq!(layout.marks.layer_bytes, 1024 * 656);
-        assert_eq!(layout.marks.mark_bytes, (16usize + 3 * 1024 * 656).div_ceil(256) * 256);
-        for layer in &layout.cache.layers {
-            assert_eq!(layout.marks.rows_per_slot, layer.rows_per_slot());
+        let cache = cfg.cache_layout(2, 1024, MlaKvLayout::Fp8).unwrap();
+        let marks = Ling33DsparkMarkLayout::new(&cache, MlaKvLayout::Fp8, 2, 8, 2 << 30, true).unwrap();
+        assert_eq!(marks.rows_per_slot, 1024);
+        assert_eq!(marks.layer_bytes, 1024 * 656);
+        assert_eq!(marks.mark_bytes, (16usize + 3 * 1024 * 656).div_ceil(256) * 256);
+        for layer in &cache.layers {
+            assert_eq!(marks.rows_per_slot, layer.rows_per_slot());
         }
     }
 

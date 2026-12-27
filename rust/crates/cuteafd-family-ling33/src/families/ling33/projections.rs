@@ -42,7 +42,7 @@ pub fn used(schedule: &Schedule, gpu: usize) -> Vec<(usize, Matrix)> {
     }).collect()
 }
 
-/// INT8 decode of `q`, `k` and `v`, or of `gate` and `up`, in one launch: the plan has them by their first matrix.
+/// INT8 decode of Q+K or gate+up in one launch. The plan keys each pair by its first matrix.
 pub fn stacks(cfg: &Ling33Config, schedule: &Schedule, gpu: usize, card: &DenseCard) -> BTreeMap<(usize, Matrix), A8StackKey> {
     own(schedule, gpu).filter_map(|op| {
         let Op::ProjectStack { layer, matrices, .. } = op else { return None };

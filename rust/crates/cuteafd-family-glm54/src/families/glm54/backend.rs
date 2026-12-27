@@ -28,7 +28,7 @@ use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use cuteafd_loader_placement::placement::{graph_reserve::Resolved, planner::ResolvedPlan};
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 /// The tower's side of a request.
@@ -110,29 +110,7 @@ impl Runner for Units<'_, '_> {
     }
 }
 
-/// What the drafter knows of a request.
-#[derive(Default)]
-pub struct DraftState {
-    anchor: Option<u32>,
-    ready: bool,
-    /// Its context starts here: it is not part of a snapshot.
-    valid_from: usize,
-    confidence: Vec<f32>,
-}
-
-impl DraftState {
-    /// The context has the rows `start..` now.
-    fn extend(&mut self, start: usize, anchor: Option<u32>) {
-        if start == 0 || !self.ready { self.valid_from = self.valid_from.min(start); }
-        (self.ready, self.anchor) = (true, anchor);
-    }
-}
-
-impl scheduler::DraftState for DraftState {
-    fn pending_rows(&self) -> usize { usize::from(self.ready && self.anchor.is_some()) }
-    fn close(&mut self, token: u32) { self.anchor = Some(token); }
-    fn restored(&mut self, frontier: usize) { (self.ready, self.valid_from) = (false, frontier); }
-}
+pub use crate::shared::draft::state::DraftState;
 
 /// The sizes the plan has fixed.
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +177,13 @@ impl<'a, M> Backend<'a, M> {
     pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
         Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, memory, marks: RefCell::default(), packing,
             profile: RefCell::default(), failed: Cell::new(false) }
+    }
+
+    /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
+    /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
+    pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
+        self.first_step().context("GLM-5.4's first step")?;
+        self.engine.record_graphs(reserves, placement)
     }
 
     /// Runs `steps` without graphs.
@@ -678,15 +663,5 @@ mod tests {
         reserve(&mut pool, &[(0, 100, 1)]).unwrap();
         pool.commit(0, 100).unwrap();
         assert_eq!(pool.free(), before);
-    }
-
-    #[test]
-    fn a_restored_request_drafts_from_what_the_drafter_has_seen() {
-        let mut draft = DraftState::default();
-        scheduler::DraftState::restored(&mut draft, 500);
-        assert_eq!(scheduler::DraftState::pending_rows(&draft), 0);
-        draft.extend(500, None);
-        draft.extend(700, Some(9));
-        assert_eq!((draft.valid_from, scheduler::DraftState::pending_rows(&draft)), (500, 1));
     }
 }

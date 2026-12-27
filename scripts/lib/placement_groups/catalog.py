@@ -24,7 +24,7 @@ FAMILIES = {
     "ernie55f": ("ernie55", "ernie55f"),
     "lfm3": ("lfm3",),
     "ling3": ("ling3", "ling32"),
-    "ling33": ("ling33", "ling332", "ling33_unclamped", "ling33_clamp10"),
+    "ling33": ("ling33", "ling332", "ling33_post10", "ling33_unclamped", "ling33_clamp10"),
     "nemochonk": ("nemochonk", "nemochonk_nano"),
 }
 OWNERS = {family: owner for owner, families in FAMILIES.items() for family in families}
@@ -73,10 +73,11 @@ def local_owner(name):
     return name.split("/")[2]
 
 
-def dense_recipe(dense, families, a8_decode=()):
+def dense_recipe(dense, families, a8_decode=(), fitq_codes=()):
     """Use the native reducer with every contributor, including non-winning prefixes.
 
-    `a8_decode`: the families whose core has INT8 decode programs (`--fitq-a8-decode-families`)."""
+    `a8_decode`: the families whose core has INT8 decode programs (`--fitq-a8-decode-families`).
+    `fitq_codes`: the FITQ codes that the core has programs of besides fq6 and plain8 (`--fitq-dense-codes`)."""
     families = list(families)
     if len(families) != len(set(families)) or not families:
         raise ValueError("invalid dense family order")
@@ -90,6 +91,8 @@ def dense_recipe(dense, families, a8_decode=()):
         if actual != list(dense._codebooks(name, bits, shared)):
             raise ValueError(f"incomplete shared codebooks for {name}")
     decode = {"row_policies": policies}
+    if fitq_codes:
+        dense.add_fitq_extra_codes([], decode, families, fitq_codes)
     if a8_decode:
         dense.add_fitq_a8_decode([], decode, families, a8_families=a8_decode)
     # This catalog is built for SM120 alone (`normalizer.split`).
