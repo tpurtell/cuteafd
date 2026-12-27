@@ -4381,7 +4381,8 @@ pub(super) mod tests {
             i.lanes = 1; i.state_slots = concurrency as usize; i.prefix_marks = 2;
             i.lane_layouts = vec![std::array::from_fn(|_| LaneLayout::new(&cfg, rows, unit, 49_152,
                 allocation::NativeScratch::from_manifest(&manifest).unwrap()).unwrap())];
-            i.fixed = super::super::startup::exchange_demands(unit, false)?;
+            i.fixed = super::super::startup::exchange_demands(&i.core, unit,
+                cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?;
             i.startup = allocation::graph_reserve_demands(
                 cuteafd_loader_kimi_k3::serving_capacity::kimi_prewarm::KimiCoreFormat::Bf16, 2, true)?;
             for rank in 0..2 {
