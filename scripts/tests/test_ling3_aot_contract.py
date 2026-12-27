@@ -667,11 +667,11 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     assert used - {"fq6", "plain8"} <= set(extra) == set(dense.FITQ_EXTRA_CODES)
     for family in dense.FITQ_EXTRA_FAMILIES:
         assert family in families
-        for code in (*extra, "fq6", "plain8"):
+        for code in (*dense.fitq_extra_codes(family), "fq6", "plain8"):
             check_stacks(family, code)
         for name, k, n, side, *bits in dense.shapes_for((family,)):
             if not bits and any(map(dense._is_fitq_codebook, dense._codebooks(name))):
-                for code in extra:
+                for code in dense.fitq_extra_codes(family):
                     check_matrix(name, k, n, side, code, int8=dense._runs_a8(name))
     spec = importlib.util.spec_from_file_location("ling33_placement_scope", ROOT / "scripts/build/release-scope.py")
     release = importlib.util.module_from_spec(spec)

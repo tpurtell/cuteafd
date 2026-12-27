@@ -26,7 +26,7 @@ LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOM
 # programs of, and the families that have them. FITQ picks the code of each core matrix, so a package can hold any.
 FITQ_DENSE_CODES = ('fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75', 'fq2', 'fq2p5', 'fq3', 'fq3p5',
                     'fq4', 'fq4p5', 'fq5', 'fq5p5')
-FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT')
+FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT', 'QWEN4_MOE_AOT')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
 PREVIOUS_RELEASE_FLOOR = {
     'EXPERT_FAMILIES': {'dsv4p:exl3-k23', 'glm:exl3-k45', 'glmf:exl3-k34', 'qwen4:exl3-k45',
@@ -502,9 +502,9 @@ def fitq_dense_int8_decode(repo):
             return None
         exporter._probed = lambda name: True
         needs = exporter.fitq_a8_decode_needs()
-        codes = [list(exporter.FITQ_EXTRA_CODES[code][::-1]) for code in FITQ_DENSE_CODES]
         for family, need in needs.items():
-            need['codes'] = codes if family in exporter.FITQ_EXTRA_FAMILIES else []
+            need['codes'] = [list(exporter.FITQ_EXTRA_CODES[code][::-1]) for code in FITQ_DENSE_CODES
+                             if code in exporter.fitq_extra_codes(family)]
         return needs
     finally:
         sys.path[:] = search_path

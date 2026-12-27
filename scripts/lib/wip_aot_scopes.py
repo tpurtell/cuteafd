@@ -641,7 +641,7 @@ _LING33_VISION_DECODED_RE = re.compile(
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
-                              'ling33': 'Ling-3.3-flash'}
+                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
