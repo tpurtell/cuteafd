@@ -3379,7 +3379,7 @@ impl Opened {
                         crate::shared::experts::rtx::exl3::fitq2::preload_fitq2_modules(
                             devices[rank],
                             cuteafd_core::ExpertGeometry::QWEN4_MOE,
-                            &plan.package,
+                            plan.package()?,
                             live_fitq2.topology.rtx_ranks,
                             live_fitq2.topology.bound_rows(),
                             live_fitq2.topology.routed_programs(live_fitq2.catalog.routed, live_fitq2.bank.resolved_prefill.rtx_routed),

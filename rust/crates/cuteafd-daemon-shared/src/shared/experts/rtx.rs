@@ -151,6 +151,11 @@ pub trait RtxExpertLayer {
     }
     /// Strictly increasing absolute backbone layer IDs this rank holds.
     fn layers(&self) -> &[usize];
+    /// One layer for each set of programs this rank binds, the first of all layers first. Startup runs each of them
+    /// once, so that no program is launched for the first time while a peer waits.
+    fn prime_layers(&self) -> Vec<usize> {
+        self.layers().first().copied().into_iter().collect()
+    }
     /// The device this rank executes on.
     fn device(&self) -> i32;
     /// Exact device bytes of the execution workspace (scratch and the routed

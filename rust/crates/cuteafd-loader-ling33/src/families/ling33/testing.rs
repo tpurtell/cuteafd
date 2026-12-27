@@ -1,12 +1,2418 @@
-//! The Ling configs that share one `model_type`, as the launch fixtures hold them.
-use serde_json::Value;
+//! Ling-3.3-flash config fixtures and stock `fitq v2.0.1` package/program generators for CPU tests.
+use super::{
+    cache::KdaState,
+    catalog::{self, Forms, Operand, Role},
+    programs,
+    routed::{self, ActivationClass},
+    Ling33Config,
+};
+use cuteafd_core::{Exl3RowPolicy, MlaKvLayout};
+use cuteafd_loader_io::formats::fitq2::{
+    fixture::{linear_extents, signs_record, write_package, PartSpec},
+    MANIFEST,
+};
+use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 /// The launch fixture whose name starts with `name`.
 pub fn fixture(name: &str) -> Value {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../../../cuteafd-loader/tests/fixtures/launch-families.json")).unwrap();
-    cases.into_iter().find(|case| case["name"].as_str().unwrap().starts_with(name)).unwrap()["config"].take()
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../cuteafd-loader/tests/fixtures/launch-families.json"
+    ))
+    .unwrap();
+    cases
+        .into_iter()
+        .find(|case| case["name"].as_str().unwrap().starts_with(name))
+        .unwrap()["config"]
+        .take()
 }
 
 /// `config.json` of inclusionAI/Ling-3.3-flash at dc830a57, without its list of unquantized modules.
-pub fn official_config() -> Value { fixture("Ling-3.3-flash @") }
+pub fn official_config() -> Value {
+    fixture("Ling-3.3-flash @")
+}
+
+/// Official `config.json` annotated as a stock `fitq v2.0.1` `input_major` package.
+pub fn fitq2_config() -> Value {
+    let mut config = official_config();
+    config["quantization_config"] = json!({
+        "quant_method": "fitq",
+        "version": "2.0.1",
+        "tile_order": "input_major",
+        "manifest": MANIFEST,
+    });
+    config
+}
+
+/// Representative 4bpw routed code assignment (`fq3p5` + `fq4`, class `H`).
+pub fn expert_code_4bpw(expert: usize) -> &'static str {
+    if expert % 2 == 0 { "fq4" } else { "fq3p5" }
+}
+
+/// Representative 2bpw routed code assignment (`fq1p5` + `fq2`, class `L`).
+pub fn expert_code_2bpw(expert: usize) -> &'static str {
+    if expert % 2 == 0 { "fq2" } else { "fq1p5" }
+}
+
+/// Representative dense code ladder exercising ALL 10 FITQ 2.0 dense codes (`fq2..fq6 + plain8`).
+pub fn full_dense_ladder_code(name: &str) -> &'static str {
+    // Shared experts and q_a_proj are protected as `plain8` in stock fitq v2.0.1.
+    if name.contains(".shared_experts.") || name.ends_with(".q_a_proj.weight") {
+        return "plain8";
+    }
+    let layer = name
+        .strip_prefix(catalog::LAYERS)
+        .and_then(|r| r.split_once('.'))
+        .and_then(|(l, _)| l.parse::<usize>().ok())
+        .unwrap_or(0);
+    const LADDER: [&str; 10] = [
+        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8",
+    ];
+    LADDER[layer % LADDER.len()]
+}
+
+/// Stock `fitq v2.0.1` 4bpw dense code assignment (`fq4..fq6 + plain8`).
+pub fn dense_code_4bpw(name: &str) -> &'static str {
+    if name.contains(".shared_experts.")
+        || name.ends_with(".q_a_proj.weight")
+        || name.ends_with(".q_b_proj.weight")
+    {
+        return "plain8";
+    }
+    let layer = name
+        .strip_prefix(catalog::LAYERS)
+        .and_then(|r| r.split_once('.'))
+        .and_then(|(l, _)| l.parse::<usize>().ok())
+        .unwrap_or(0);
+    const LADDER: [&str; 6] = ["fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8"];
+    LADDER[layer % LADDER.len()]
+}
+
+/// The record of the signs that matrix `name` takes its input with. Matrices with one input share it.
+fn input_signs(name: &str) -> String {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    if name == catalog::HEAD {
+        return "HEAD.in.lm_head".into();
+    }
+    let Some((layer, matrix)) = stem.strip_prefix(catalog::LAYERS).and_then(|rest| rest.split_once('.')) else {
+        return format!("VISION.in.{stem}");
+    };
+    let leader = match matrix {
+        "attention.k_proj" | "attention.v_proj" => "attention.q_proj",
+        "attention.kv_a_proj_with_mqa" => "attention.q_a_proj",
+        "mlp.up_proj" => "mlp.gate_proj",
+        "mlp.shared_experts.gate_proj" | "mlp.shared_experts.up_proj" => "mlp.experts.gate_up",
+        expert if expert.ends_with(".gate_up") => "mlp.experts.gate_up",
+        own => own,
+    };
+    format!("L{layer}.in.{leader}")
+}
+
+/// Write a full-size header-only stock `fitq v2.0.1` Ling-3.3-flash package into `dir`:
+/// - `model.word_embeddings.weight` as `int8row`
+/// - `lm_head.weight` as `plain8` `rot_in=128, rot_out=1` (`Kind::InputRotated`)
+/// - `attention.kv_a_proj_with_mqa.weight` as `plain8` `rot_in=128, rot_out=64` (`Kind::Decoded`)
+/// - all 111 vision matrices as `fq6` `rot_out=1` (`linear_fc2` `rot_in=16`, others `rot_in=128`, `Kind::Decoded`)
+/// - `f_proj`, `g_proj`, `b_proj`, `w_kc`, `w_vc`, `indexer.*`, conv1d, norms as `exact` BF16/F32
+/// - dense core linears using `dense_code`
+/// - all 68 × 512 routed experts as `gate_up` in the code `expert_code` gives the expert and `down` in that of the next one
+/// - the input signs that FITQ shares, by its names ([`input_signs`])
+pub fn write_stock_package(
+    dir: &Path,
+    dense_code: fn(&str) -> &'static str,
+    expert_code: fn(usize) -> &'static str,
+    edit: impl Fn(&mut Value),
+) {
+    let config = fitq2_config();
+    let cfg = Ling33Config::from_hf(&config).unwrap();
+    let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+    let mut signs = BTreeSet::new();
+
+    for (name, tensor) in catalog::expected(&cfg) {
+        let shape = tensor.shape;
+        let exact = |dtype: &'static str| {
+            (
+                json!({"kind":"exact","dtype":dtype,"role":"exact","shape":shape}),
+                vec![PartSpec("data", dtype, shape.clone(), Vec::new())],
+            )
+        };
+        let layer = match tensor.role {
+            Role::Layer { layer, .. } | Role::Expert { layer, .. } => layer as i64,
+            _ => -1,
+        };
+        let mut ensure_sign = |k: usize, rot_in: usize| -> String {
+            let sign = input_signs(&name);
+            if signs.insert(sign.clone()) {
+                let (rec, mut parts) = signs_record(k, rot_in, (layer.max(0) as u32) * 31 + k as u32);
+                parts[0].3.clear();
+                records.push((sign.clone(), layer, (rec, parts)));
+            }
+            sign
+        };
+        let record = match (tensor.forms, tensor.role) {
+            (Forms::Bf16, _) => exact("BF16"),
+            (Forms::F32, _) => exact("F32"),
+            (Forms::Embedding, _) => (
+                json!({"kind":"int8row","role":"embedding","shape":shape}),
+                vec![
+                    PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])),
+                    PartSpec("u8", "U8", shape.clone(), Vec::new()),
+                ],
+            ),
+            (Forms::Head, _) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = ensure_sign(k, 128);
+                linear_extents("plain8", [n, k], [128, 1], &sign)
+            }
+            (Forms::DecodedBf16, Role::Layer { operand: Operand::KvA, .. }) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = ensure_sign(k, 128);
+                linear_extents("plain8", [n, k], [128, 64], &sign)
+            }
+            (Forms::DecodedBf16, Role::Vision) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let rot_in = if name.ends_with("mlp.linear_fc2.weight") { 16 } else { 128 };
+                let sign = ensure_sign(k, rot_in);
+                linear_extents("fq6", [n, k], [rot_in, 1], &sign)
+            }
+            (Forms::DecodedBf16, _) => exact("BF16"),
+            (Forms::Core, _) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = ensure_sign(k, 128);
+                linear_extents(dense_code(&name), [n, k], [128, 128], &sign)
+            }
+            (Forms::Expert, Role::Expert { expert, operand, .. }) => {
+                let [n, k] = shape[..] else { unreachable!("{name}") };
+                let sign = ensure_sign(k, 128);
+                let code = expert_code(if operand == Operand::Down { expert + 1 } else { expert });
+                linear_extents(code, [n, k], [128, 128], &sign)
+            }
+            (Forms::Expert, _) => unreachable!("{name}"),
+        };
+        records.push((name, layer, record));
+    }
+
+    write_package(dir, config, records, |manifest| {
+        manifest["meta"]["names"] = json!({
+            "embedding": catalog::EMBEDDING,
+            "head": catalog::HEAD,
+            "layers": catalog::LAYERS,
+            "experts": "mlp.experts",
+        });
+        edit(manifest);
+    });
+}
+
+/// All 10 dense FITQ 2.0 codes in `(codebook_name, core_width_bits, suffix)` form.
+const DENSE_CODE_SPECS: [(&str, usize, &str); 10] = [
+    ("fitq_fq2", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2, "_fq2"),
+    ("fitq_q3k2p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5, "_fq2p5"),
+    ("fitq_fq3", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ3, "_fq3"),
+    ("fitq_q2k3p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5, "_fq3p5"),
+    ("fitq_t4", 4, "_fq4"),
+    ("fitq_q3k4p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5, "_fq4p5"),
+    ("fitq_q3k5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5, "_fq5"),
+    ("fitq_q3k5p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5, "_fq5p5"),
+    ("fitq_q4k6", 6, ""),
+    ("fitq_plain8", 8, "_k8"),
+];
+
+/// Generate `PROGRAMS.json` covering every Ling-3.3 dense FITQ (`fq2..fq6 + plain8`, 64-row max INT8 decode,
+/// `q+k+v` & `gate+up` stacks) and BF16 GEMM shape on 1 and 2 cards.
+pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
+    use cuteafd_ffi::dense_trellis::{
+        fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, fitq_a8_scratch_bytes,
+        FITQ_A8_DECODE_MAX_ROWS,
+    };
+    use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::AttentionPlacement};
+    const DECODE: usize = FITQ_A8_DECODE_MAX_ROWS;
+
+    let (mut encoded, mut exact, mut stacks) =
+        (BTreeMap::<(usize, usize, usize), bool>::new(), BTreeSet::new(), BTreeSet::new());
+    for (name, tensor) in catalog::expected(cfg) {
+        let [n, k] = tensor.shape[..] else { continue };
+        if name == catalog::HEAD {
+            encoded.entry((k, n, 1)).or_insert(true);
+            continue;
+        }
+        let Role::Layer { operand, .. } = tensor.role else { continue };
+        for gpus in [1, 2] {
+            match (
+                operand,
+                catalog::core_split(
+                    name.strip_suffix(".weight").unwrap_or(&name),
+                    AttentionPlacement::Layers,
+                ),
+            ) {
+                (_, Some(CoreSplit::Whole)) => {
+                    encoded.insert((k, n, 1), false);
+                    exact.insert((k, n));
+                }
+                (_, Some(CoreSplit::Output)) => {
+                    encoded.insert((k, n / gpus, 1), false);
+                    exact.insert((k, n / gpus));
+                    if operand == Operand::Gate {
+                        stacks.insert((k, vec![n / gpus, n / gpus]));
+                    }
+                }
+                (_, Some(CoreSplit::Input)) => {
+                    encoded.insert((k / gpus, n, gpus), false);
+                    exact.insert((k / gpus, n));
+                }
+                (Operand::F | Operand::G | Operand::B, None) => {
+                    exact.insert((k, n / gpus));
+                }
+                (Operand::KvA | Operand::HeadGate | Operand::IndexQ, None) => {
+                    exact.insert((k, n));
+                }
+                (Operand::IndexK, None) => {
+                    exact.insert((k, n + cfg.index_heads + cfg.index_head_dim));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut programs = BTreeMap::<String, Value>::new();
+    let mut add = |name: &str, rows: usize, pointers: &[String], scalars: usize, scratch: Value, geometry: Value| {
+        programs.insert(
+            name.to_owned(),
+            json!({
+                "name": name,
+                "capacity_rows": rows,
+                "geometry": geometry,
+                "pointers": pointers.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars],
+                "scratch_bytes_at_capacity": scratch,
+            }),
+        );
+        if ["_a8_decode", "_stack"].iter().any(|end| name.ends_with(end))
+            || name.starts_with("draft_bf16")
+            || name.contains("trellis_output")
+        {
+            let mut live = programs[name].clone();
+            live["name"] = json!(format!("{name}{}", programs::LIVE));
+            live["pointers"].as_array_mut().unwrap().push(json!({"name": "live_rows_ptr"}));
+            live["geometry"]["live_rows"] = json!(true);
+            programs.insert(live["name"].as_str().unwrap().to_owned(), live);
+        }
+    };
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+    for (k, n) in exact {
+        add(
+            &format!("draft_bf16_k{k}_n{n}"),
+            4096,
+            &list(&["x", "w", "out"]),
+            1,
+            json!({}),
+            json!({
+                "width": k,
+                "outputs": n,
+                "output_dtype": "torch.bfloat16",
+                "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]],
+            }),
+        );
+    }
+
+    let dense = |name: &str| format!("dense_trellis_k6_{name}");
+    let (mut policies, mut stack_records) = (Vec::new(), Vec::new());
+    for (book, bits, suffix) in DENSE_CODE_SPECS {
+        let int8 = |k: usize, n: usize, rows: usize| {
+            json!({
+                "input_features": k,
+                "output_features": n,
+                "codebook": book,
+                "max_rows": rows,
+                "exact_row_cap": rows,
+                "activation_precision": "int8_k128",
+            })
+        };
+        let with = |mut geometry: Value, more: Value| {
+            geometry.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            geometry
+        };
+        let core = |side: usize| {
+            json!({
+                "abi_version": 1,
+                "fitq_abi": 1,
+                "bits": bits,
+                "sharded_side": side,
+                "rotation_count": 1,
+                "input_dtype": "bf16",
+            })
+        };
+        for (&(k, n, side), &head) in &encoded {
+            let dtype = if head { "f32" } else { "bf16" };
+            let native = format!("trellis_ling33_k{k}_n{n}_s{side}_{book}{suffix}");
+            let input = format!("trellis_input_k{k}_bf16_fitq2");
+            let output = format!("trellis_output_n{n}_{dtype}");
+            let splits = k.div_ceil(1024);
+            let geometry = json!({
+                "abi_version": 1,
+                "input_features": k,
+                "output_features": n,
+                "bits": bits,
+                "codebook": book,
+                "max_rows": 4096,
+                "sharded_side": side,
+                "split_k_blocks": 8,
+                "splits": splits,
+                "input_dtype": "bf16",
+                "ctas_per_sm": 4,
+                "fitq_abi": 1,
+                "rotation_count": 1,
+            });
+            add(
+                &dense(&input),
+                4096,
+                &list(&["input", "suh", "rotated", "input_block_scales"]),
+                2,
+                json!({}),
+                json!({
+                    "features": k,
+                    "input_dtype": "bf16",
+                    "output_dtype": "bf16",
+                    "k_order": "fitq2",
+                    "max_rows": 4096,
+                }),
+            );
+            add(
+                &dense(&output),
+                4096,
+                &list(&["input", "svh", "output"]),
+                2,
+                json!({}),
+                json!({"features": n, "output_dtype": dtype, "max_rows": 4096}),
+            );
+            add(
+                &dense(&native),
+                4096,
+                &list(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+                3,
+                json!({"partial": 4096 * splits * n * 4}),
+                geometry,
+            );
+            let mut policy = json!({
+                "shape": format!("ling33_k{k}_n{n}_s{side}"),
+                "input_features": k,
+                "output_features": n,
+                "sharded_side": side,
+                "codebook": book,
+                "bits": bits,
+                "native_program": native,
+                "native_input": input,
+                "output_program": output,
+            });
+            if !head {
+                let prefill = format!("{native}_a8");
+                add(
+                    &dense(&prefill),
+                    4096,
+                    &list(&["x", "suh", "payload", "scratch", "output"]),
+                    2,
+                    json!({"scratch": fitq_a8_scratch_bytes(4096, k).unwrap()}),
+                    with(with(int8(k, n, 4096), core(side)), json!({"fused_h128_ingress": true})),
+                );
+                policy["a8_program"] = json!(prefill);
+                if include_a8_decode {
+                    let step = format!("trellis_input_k{k}_n{n}_{book}_a8_decode");
+                    let decode = format!("{native}_a8_decode");
+                    add(
+                        &dense(&step),
+                        DECODE,
+                        &list(&["x", "suh", "scratch"]),
+                        2,
+                        json!({"scratch": fitq_a8_decode_scratch_bytes(DECODE, k, n).unwrap()}),
+                        int8(k, n, DECODE),
+                    );
+                    add(
+                        &dense(&decode),
+                        DECODE,
+                        &list(&["payload", "scratch", "output"]),
+                        2,
+                        json!({"scratch": fitq_a8_decode_core_scratch_bytes(DECODE, k, n, true).unwrap()}),
+                        with(with(int8(k, n, DECODE), core(side)), json!({"prequant_input": true, "counter_owner": true})),
+                    );
+                    policy["a8_decode_input"] = json!(step);
+                    policy["a8_decode_program"] = json!(decode);
+                }
+            }
+            policies.push(policy);
+        }
+        if include_a8_decode {
+            for (k, widths) in &stacks {
+                let total_out: usize = widths.iter().sum();
+                let count = widths.len();
+                let tag = format!("k{k}_w{count}x{}", widths[0]);
+                let step = format!("trellis_input_ling33_{tag}_{book}_a8_decode");
+                let core_name = format!("trellis_ling33_{tag}_{book}_a8_decode");
+                let output = format!("trellis_output_ling33_{tag}");
+                let scratch = json!({"scratch": fitq_a8_decode_scratch_bytes(DECODE, *k, total_out).unwrap()});
+                let mut core_ptrs: Vec<String> = (0..count).map(|i| format!("payload_{i}")).collect();
+                core_ptrs.extend(["scratch".into(), "output".into()]);
+                let mut out_ptrs = vec!["input".into()];
+                out_ptrs.extend((0..count).map(|i| format!("svh_{i}")));
+                out_ptrs.push("output".into());
+                add(&dense(&step), DECODE, &list(&["x", "suh", "scratch"]), 2, scratch.clone(), int8(*k, total_out, DECODE));
+                add(
+                    &dense(&core_name),
+                    DECODE,
+                    &core_ptrs,
+                    2,
+                    scratch,
+                    with(
+                        with(int8(*k, total_out, DECODE), core(1)),
+                        json!({"prequant_input": true, "counter_owner": true, "output_widths": widths}),
+                    ),
+                );
+                add(
+                    &dense(&output),
+                    DECODE,
+                    &out_ptrs,
+                    2,
+                    json!({}),
+                    json!({
+                        "features": total_out,
+                        "widths": widths,
+                        "output_dtype": "bf16",
+                        "max_rows": DECODE,
+                        "exact_row_cap": DECODE,
+                    }),
+                );
+                stack_records.push(json!({
+                    "stack": format!("ling33_{tag}"),
+                    "input_features": k,
+                    "output_widths": widths,
+                    "bits": bits,
+                    "codebook": book,
+                    "input_program": step,
+                    "input_owner": total_out,
+                    "core_program": core_name,
+                    "output_program": output,
+                }));
+            }
+        }
+    }
+
+    json!({
+        "families": {
+            "dense_trellis_k6": {
+                "abi_version": 1,
+                "fitq_abi": 1,
+                "row_policies": policies,
+                "a8_decode_stacks": stack_records,
+            }
+        },
+        "programs": programs.into_values().collect::<Vec<_>>(),
+    })
+}
+
+/// Write both `ling33_unclamped` and `ling33_clamp10` routed FITQ 2.0 slot packages beside `PROGRAMS.json`.
+pub fn write_routed_packages(
+    dir: &Path,
+    routed_programs: Fitq2RoutedPrograms,
+    cards: &[usize],
+    sparks: &[usize],
+    include_a8_decode: bool,
+) -> PathBuf {
+    let Fitq2RoutedPrograms::Slots(slots) = routed_programs else {
+        panic!("Ling-3.3-flash uses FITQ 2.0 slot programs only");
+    };
+    let programs_path = dir.join("PROGRAMS.json");
+    if !programs_path.is_file() {
+        std::fs::write(&programs_path, b"{\"programs\":[]}").unwrap();
+    }
+    let policies: Vec<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms> = if include_a8_decode {
+        vec![
+            routed::PROGRAMS,
+            cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+                prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
+                decode: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+                c6_decode: false,
+            },
+        ]
+    } else {
+        vec![cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
+            decode: cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+            c6_decode: false,
+        }]
+    };
+
+    for class in ActivationClass::ALL {
+        let geom = class.geometry();
+        let pkg_name = routed::package_name(class, routed_programs);
+        let activation = match class {
+            ActivationClass::Unclamped => "silu",
+            ActivationClass::Clamp10 => "silu_post_clamp",
+        };
+        let swiglu_limit = match class {
+            ActivationClass::Unclamped => Value::Null,
+            ActivationClass::Clamp10 => json!(10.0),
+        };
+        let layouts: Vec<(String, usize, usize, bool)> = cards
+            .iter()
+            .map(|&c| (format!("rtx-tp{c}"), 1, c, false))
+            .chain(sparks.iter().flat_map(|&world| {
+                let (ep, tp) = routed::ep_tp(world).unwrap();
+                (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), ep, tp, true))
+            }))
+            .collect();
+
+        for (layout_name, ep_groups, routed_tp, spark) in layouts {
+            let layout_dir = dir.join("exl3").join(&pkg_name).join(layout_name);
+            let local_width = geom.intermediate as usize / routed_tp;
+            let local_experts = geom.experts as usize / ep_groups;
+            for policy in &policies {
+                for capacity in policy.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
+                    let kernel = policy.slot_kernel(capacity);
+                    let prefill = capacity > 128;
+                    let a8 = kernel.a8();
+                    let mut manifest = offline_capacity_manifest(
+                        geom,
+                        OfflineRecipe::Slots { spark },
+                        local_width,
+                        local_experts,
+                        capacity,
+                        prefill && a8,
+                    );
+                    let program_class = if slots.class == cuteafd_loader_io::formats::fitq2::slots::SlotClass::H
+                        && kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A8Decode
+                    {
+                        cuteafd_loader_io::formats::fitq2::slots::SlotClass::X
+                    } else {
+                        slots.class
+                    };
+                    for (k, v) in json!({
+                        "intermediate": local_width,
+                        "experts": local_experts,
+                        "top_k": geom.topk,
+                        "activation": activation,
+                        "swiglu_limit": swiglu_limit,
+                        "compute": [12, u8::from(spark)],
+                        "sms": if spark { 48 } else { 188 },
+                        "output_dtype": if spark { "bf16" } else { "fp32" },
+                        "codebook": "fitq",
+                        "fitq_abi": 1,
+                        "fitq2_routed_layout": "option_c_input_major",
+                        "bits": routed_programs.bits(),
+                        "decode_capacity": !prefill,
+                        "direct": false,
+                        "activations": if a8 { "a8" } else { "a16" },
+                        "native_info_version": cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+                        "fitq2_slots": {
+                            "abi_version": 1,
+                            "slot_count": 4,
+                            "slot_class": program_class.name(),
+                            "menu": kernel.menu(program_class),
+                            "fitq_code_menu": kernel.menu_mask(program_class),
+                            "tile_order": "input_major",
+                            "path": kernel.path(),
+                            "kernel": kernel.kernel(),
+                        },
+                    })
+                    .as_object()
+                    .unwrap()
+                    {
+                        if k == "fitq2_slots" {
+                            let mut obj = v.clone();
+                            if obj["kernel"].is_null() {
+                                obj.as_object_mut().unwrap().remove("kernel");
+                            }
+                            manifest[k] = obj;
+                        } else {
+                            manifest[k] = v.clone();
+                        }
+                    }
+                    if prefill && a8 {
+                        manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation": spark});
+                    } else if !prefill && a8 {
+                        manifest["a8_decode"] = json!(true);
+                    }
+                    let export_dir = layout_dir.join(policy.export(capacity));
+                    std::fs::create_dir_all(&export_dir).unwrap();
+                    std::fs::write(
+                        export_dir.join("v41_exl3.json"),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    programs_path
+}
+
+/// Install a complete `PROGRAMS.json` (all step programs + all dense programs) and both routed packages
+/// into `dir`, returning the path to `PROGRAMS.json`.
+pub fn install(
+    dir: &Path,
+    cfg: &Ling33Config,
+    routed_programs: Fitq2RoutedPrograms,
+    sparks: &[usize],
+    include_a8_decode: bool,
+    scratch: impl Fn(&str) -> usize,
+) -> PathBuf {
+    let path = write_routed_packages(dir, routed_programs, &[1, 2], sparks, include_a8_decode);
+    let mut all = dense_programs_of(cfg, include_a8_decode);
+    let list = all["programs"].as_array_mut().unwrap();
+    let mut names = BTreeSet::new();
+    for kv in [
+        MlaKvLayout::Fp8,
+        MlaKvLayout::Bf16,
+        MlaKvLayout::I8,
+        MlaKvLayout::I8RopeI8,
+        MlaKvLayout::I4,
+        MlaKvLayout::I4RopeI8,
+        MlaKvLayout::I4m,
+        MlaKvLayout::I4mRopeI8,
+    ] {
+        let decode_caps: &[usize] = if kv.is_bms() { &[64] } else { &[64, 128] };
+        for kda_state in [KdaState::F32, KdaState::Bf16] {
+            for gpus in [1, 2] {
+                for &decode_rows in decode_caps {
+                    for program in programs::manifest(cfg, kv, kda_state, gpus, decode_rows, &scratch)
+                        ["programs"]
+                        .as_array()
+                        .unwrap()
+                    {
+                        if names.insert(program["name"].to_string()) {
+                            list.push(program.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    path
+}
+
+/// Default test scratch matching T2's measured SM120 receipt ceilings.
+pub fn exported_scratch(name: &str) -> usize {
+    if name.starts_with("ling33_kda_core_m4096") || name.starts_with("ling332_kda_core_m4096") {
+        813_693_952
+    } else if name == "ling33_index_topk_prefill_m4096" {
+        591_561_728
+    } else if name.starts_with("ling33_sparse_mla_decode_") && name.contains("_m128") {
+        277_905_408
+    } else if name.starts_with("ling33_sparse_mla_decode_") && name.contains("_m64") {
+        138_952_704
+    } else {
+        1 << 20
+    }
+}
+
+/// Write a complete stock Ling-3.3 FITQ 2.0 package and matching `PROGRAMS.json` + routed packages into `dir`.
+pub fn write_planner_inputs(
+    dir: &Path,
+    dense_code: fn(&str) -> &'static str,
+    expert_code: fn(usize) -> &'static str,
+) -> PathBuf {
+    write_stock_package(dir, dense_code, expert_code, |_| {});
+    let programs_dir = dir.join("programs");
+    std::fs::create_dir_all(&programs_dir).unwrap();
+    let view = CheckpointView::select(dir, CoreView::Original).unwrap();
+    let catalog = catalog::Catalog::open(&view).unwrap();
+    install(
+        &programs_dir,
+        &catalog.cfg,
+        catalog.routed_programs(&view).unwrap(),
+        &[1, 2, 4],
+        true,
+        exported_scratch,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::ling33::{
+        admission,
+        cache::{
+            host_cache_geometry, index_page_for_kv_page, index_pages, owned_mla_layers,
+            pool_index_pages, CacheLayout, KdaState, MarkLayout, StateLayout, CSA_REPLAY_ROW_BYTES,
+            CSA_TAIL_BYTES, INDEX_PAGE_BYTES, INDEX_TOKENS_PER_PAGE,
+        },
+        catalog::{Catalog, Stored},
+        dense::{DenseCard, DenseCore, DensePrecision},
+        launch::{Launch, LaunchRequest},
+        programs::{Purpose, StepPrograms, Twins},
+        routed::{ep_tp, spark_rank_partition, ActivationClass, RoutedBank, RoutedRequest},
+        step::StepShape,
+    };
+    use cuteafd_core::{DType, MlaKvLayout};
+    use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Bf16Rows};
+    use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
+    use cuteafd_loader_placement::plan::fitq_decode;
+    use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy};
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions,
+        testing::SimulatedHost,
+        ExpertPlacement, Family, MediaMode, PlanOptions,
+    };
+    use std::sync::Arc;
+
+    fn fnv1a_128(bytes: &[u8]) -> u128 {
+        let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+        for &b in bytes {
+            hash ^= u128::from(b);
+            hash = hash.wrapping_mul(0x0000000001000000000000000000013b);
+        }
+        hash
+    }
+
+    fn is_representative_official_tensor(name: &str) -> bool {
+        !name.ends_with("_scale_inv")
+            && ((!name.starts_with("model.layers.")
+                && (!name.starts_with("model.visual.blocks.")
+                    || name.starts_with("model.visual.blocks.0.")))
+                || ((name.starts_with("model.layers.0.")
+                    || name.starts_with("model.layers.4.")
+                    || name.starts_with("model.layers.7.")
+                    || name.starts_with("model.layers.64."))
+                    && (!name.contains(".mlp.experts.") || name.contains(".mlp.experts.0."))))
+    }
+
+    /// The tensors of the original checkpoint, where a routed expert has `gate_proj`, `up_proj` and `down_proj`.
+    fn official(cfg: &Ling33Config) -> BTreeMap<String, catalog::Expected> {
+        let mut out = BTreeMap::new();
+        for (name, tensor) in catalog::expected(cfg) {
+            let Role::Expert { operand, .. } = tensor.role else {
+                out.insert(name, tensor);
+                continue;
+            };
+            let expert = name.rsplit_once('.').unwrap().0;
+            let (leaves, rows): (&[&str], _) = match operand {
+                Operand::GateUp => (&["gate_proj", "up_proj"], tensor.shape[0] / 2),
+                _ => (&["down_proj"], tensor.shape[0]),
+            };
+            for leaf in leaves {
+                out.insert(format!("{expert}.{leaf}.weight"), catalog::Expected { shape: vec![rows, tensor.shape[1]], ..tensor });
+            }
+        }
+        out
+    }
+
+    /// Names, kinds, shapes, rotations and shared signs of a package that FITQ has written, against the catalog and the
+    /// package that all other tests load. The package's own bytes are 152 GB, so this is a cut of its manifest.
+    #[test]
+    fn a_package_that_fitq_wrote_has_the_records_of_the_catalog_and_of_the_test_package() {
+        let real: Value = serde_json::from_str(include_str!("fitq-records.json")).unwrap();
+        let cfg = Ling33Config::from_hf(&fitq2_config()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_package(dir.path(), full_dense_ladder_code, expert_code_2bpw, |_| {});
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+
+        let cut = |name: &str| match name.strip_prefix(catalog::LAYERS).and_then(|rest| rest.split_once('.')) {
+            Some((layer, rest)) => {
+                let expert = rest.strip_prefix("mlp.experts.").and_then(|rest| rest.split_once('.'));
+                ["0", "4", "7", "64"].contains(&layer) && expert.is_none_or(|(expert, _)| ["0", "511"].contains(&expert))
+            }
+            None => !name.starts_with("model.visual.blocks.") || name.starts_with("model.visual.blocks.0."),
+        };
+        let expected = catalog::expected(&cfg).into_iter().filter(|(name, _)| cut(name)).map(|(name, tensor)| (name, tensor.shape));
+        let records = real["records"].as_array().unwrap();
+        let shapes = records.iter().map(|record| (record[0].as_str().unwrap().to_owned(), serde_json::from_value(record[3].clone()).unwrap()));
+        assert_eq!(shapes.collect::<BTreeMap<String, Vec<usize>>>(), expected.collect());
+
+        for record in records {
+            let (name, ours) = (record[0].as_str().unwrap(), &written["tensors"][record[0].as_str().unwrap()]);
+            let rotation = |side: &str| ours.get(side).cloned().unwrap_or(json!(1));
+            assert_eq!(
+                (&ours["kind"], &ours["shape"], json!([rotation("rot_in"), rotation("rot_out")]), &ours["sign_in"]),
+                (&record[1], &record[3], record[4].clone(), &record[5]),
+                "{name}"
+            );
+            if record[1] == "exact" {
+                assert_eq!(ours["dtype"], record[2], "{name}");
+            }
+        }
+        for signs in real["signs"].as_array().unwrap() {
+            let ours = &written["tensors"][signs[0].as_str().unwrap()];
+            assert_eq!((&ours["n"], &ours["block"]), (&signs[1], &signs[2]), "{signs}");
+        }
+
+        // The codes of each layer's experts, from 0.75 to 3 bits: one class of programs decodes them all.
+        let ladder = BTreeMap::from(FITQ2_CODE_LADDER);
+        let layers: Vec<(String, BTreeSet<usize>)> = real["expert_codes"].as_array().unwrap().iter().zip(4..)
+            .map(|(codes, layer)| (layer.to_string(), codes.as_str().unwrap().split(' ').map(|name| ladder[name]).collect()))
+            .collect();
+        assert_eq!(layers.len(), 68);
+        let programs = Fitq2RoutedPrograms::slots(layers.iter().map(|(layer, codes)| (layer.clone(), codes)), true).unwrap();
+        assert_eq!(routed::package_name(ActivationClass::Clamp10, programs), "exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq");
+        for (layer, codes) in &layers {
+            programs.layer_tiers(codes).unwrap_or_else(|error| panic!("layer {layer}: {error:#}"));
+        }
+    }
+
+    /// Checked-in 128-bit FNV-1a digest over all 114 representative non-scale `(name|dtype|shape)` entries
+    /// from `inclusionAI/Ling-3.3-flash` (`dc830a57e4d00d675978946b7a48f33115a6af6c`): envelope, L0 dense KDA,
+    /// L4 MoE KDA (+ expert 0), L7 Sparse CSA-MLA (+ expert 0), L64 clamp10 MoE KDA (+ expert 0), and vision.
+    /// Always runs offline without any mount dependency (#45838).
+    const OFFICIAL_REPRESENTATIVE_HEADER_DIGEST: u128 = 0xefafab4213783ca7da75c7cc80a99380_u128;
+
+    #[test]
+    fn official_header_digest_names_shapes_dtypes_per_layer_kind() {
+        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        // Their `gate` and `up` in one record each, as FITQ writes the experts.
+        assert_eq!(catalog::expected(&cfg).len(), 106_243 - 68 * 512);
+        let expected = official(&cfg);
+        assert_eq!(expected.len(), 106_243);
+        let mut lines = Vec::new();
+        for (name, spec) in &expected {
+            if !is_representative_official_tensor(name) {
+                continue;
+            }
+            let official_dtype = match spec.role {
+                Role::Layer { layer, operand } => match (cfg.attention[layer], operand, spec.forms) {
+                    (_, _, catalog::Forms::F32) => "F32",
+                    (_, _, catalog::Forms::Core) => "F8_E4M3",
+                    (crate::families::ling33::Ling33Attention::Kda, Operand::F | Operand::G, _) => "F8_E4M3",
+                    (crate::families::ling33::Ling33Attention::SparseMla, Operand::KvA, _) => "F8_E4M3",
+                    _ => "BF16",
+                },
+                Role::Expert { .. } => "F8_E4M3",
+                Role::Embedding | Role::FinalNorm | Role::Head | Role::Vision => "BF16",
+            };
+            lines.push(format!("{name}|{official_dtype}|{:?}", spec.shape));
+        }
+        assert_eq!(lines.len(), 114);
+        let digest = fnv1a_128(lines.join("\n").as_bytes());
+        assert_eq!(
+            digest, OFFICIAL_REPRESENTATIVE_HEADER_DIGEST,
+            "the catalog's representative (name, dtype, shape) digest drifted from official Ling-3.3-flash"
+        );
+    }
+
+    #[test]
+    fn real_mounted_ling33_headers_and_config_if_present() {
+        let snapshot = Path::new(
+            "/mnt/sparknest/hf-home/hub/models--inclusionAI--Ling-3.3-flash/snapshots/dc830a57e4d00d675978946b7a48f33115a6af6c",
+        );
+        let cfg_path = snapshot.join("config.json");
+        let idx_path = snapshot.join("model.safetensors.index.json");
+        if !cfg_path.is_file() || !idx_path.is_file() {
+            return;
+        }
+        let cfg_val: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        let cfg = Ling33Config::from_hf(&cfg_val).unwrap();
+        assert_eq!(cfg.layers, 72);
+        assert_eq!(cfg.kda_layers().len(), 63);
+        assert_eq!(cfg.mla_layers(), vec![7, 15, 23, 31, 39, 47, 55, 63, 71]);
+        assert_eq!(cfg.routed_layers().len(), 68);
+        let idx: Value = serde_json::from_slice(&std::fs::read(&idx_path).unwrap()).unwrap();
+        let weight_map = idx["weight_map"].as_object().unwrap();
+        let actual: BTreeSet<String> = weight_map
+            .keys()
+            .filter(|name| !name.ends_with("_scale_inv"))
+            .cloned()
+            .collect();
+        let expected: BTreeSet<String> = official(&cfg).into_keys().collect();
+        assert_eq!(actual.len(), 106_243);
+        assert_eq!(actual, expected, "mounted Ling-3.3-flash tensor inventory must match the catalog 1:1");
+
+        // Also read real safetensors JSON headers for the 114 representative tensors and verify exact digest.
+        let selected: Vec<&String> = actual.iter().filter(|n| is_representative_official_tensor(n)).collect();
+        assert_eq!(selected.len(), 114);
+        let mut headers: BTreeMap<String, Value> = BTreeMap::new();
+        for name in &selected {
+            let shard = weight_map[name.as_str()].as_str().unwrap().to_owned();
+            if !headers.contains_key(&shard) {
+                let mut f = std::fs::File::open(snapshot.join(&shard)).unwrap();
+                let mut len_buf = [0u8; 8];
+                std::io::Read::read_exact(&mut f, &mut len_buf).unwrap();
+                let header_len = u64::from_le_bytes(len_buf) as usize;
+                let mut raw = vec![0u8; header_len];
+                std::io::Read::read_exact(&mut f, &mut raw).unwrap();
+                headers.insert(shard, serde_json::from_slice(&raw).unwrap());
+            }
+        }
+        let disk_lines: Vec<String> = selected
+            .iter()
+            .map(|name| {
+                let shard = weight_map[name.as_str()].as_str().unwrap();
+                let meta = &headers[shard][name.as_str()];
+                let dt = meta["dtype"].as_str().unwrap();
+                let shape: Vec<usize> = meta["shape"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as usize)
+                    .collect();
+                format!("{name}|{dt}|{shape:?}")
+            })
+            .collect();
+        assert_eq!(
+            fnv1a_128(disk_lines.join("\n").as_bytes()),
+            OFFICIAL_REPRESENTATIVE_HEADER_DIGEST,
+            "on-disk safetensors header digest must match checked-in official digest"
+        );
+    }
+
+    #[test]
+    fn stock_fitq2_catalog_full_dense_ladder_decoded_kva_and_111_vision() {
+        let dir = tempfile::tempdir().unwrap();
+        let programs_path = write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_4bpw);
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        let manifest = view.fitq2().unwrap();
+
+        // Embedding is model.word_embeddings.weight (int8row); lm_head is Decoded plain8 rot_in=128 rot_out=1.
+        assert_eq!(catalog.get(catalog::EMBEDDING).unwrap().stored, Stored::Int8Row);
+        assert_eq!(
+            catalog.get(catalog::HEAD).unwrap().stored,
+            Stored::Decoded { code: 8, rot_in: 128, rot_out: 1 }
+        );
+
+        // All 9 kv_a matrices stay Stored::Decoded (NOT Stored::Exact), exposing Bf16 on device.
+        let mut total_kva_device = 0usize;
+        for layer in catalog.cfg.mla_layers() {
+            let name = catalog::layer_tensor(&catalog.cfg, layer, Operand::KvA);
+            let tensor = catalog.get(&name).unwrap();
+            assert_eq!(
+                tensor.stored,
+                Stored::Decoded { code: 8, rot_in: 128, rot_out: 64 },
+                "{name}"
+            );
+            assert_eq!(tensor.stored.device_dtype(), Some(DType::Bf16));
+            assert_eq!(tensor.shape, vec![576, 4096]);
+            let dev_bytes = tensor.shape.iter().product::<usize>() * 2;
+            assert_eq!(dev_bytes, 2 * 576 * 4096);
+            total_kva_device += dev_bytes;
+        }
+        assert_eq!(total_kva_device, 9 * 2 * 576 * 4096);
+
+        // Verify Bf16Rows::host_bytes accounting for kv_a + all 111 stock fq6 vision matrices.
+        let kva_names: Vec<String> = catalog
+            .cfg
+            .mla_layers()
+            .into_iter()
+            .map(|l| catalog::layer_tensor(&catalog.cfg, l, Operand::KvA))
+            .collect();
+        let kva0_rec = &manifest.records[&kva_names[0]];
+        assert_eq!(
+            catalog.decoded_host_bytes(&view, kva_names.iter().map(String::as_str)).unwrap(),
+            Bf16Rows::host_bytes(&kva0_rec.kind, [kva0_rec.shape[0], kva0_rec.shape[1]]).unwrap()
+        );
+        let decoded_vision: Vec<String> = catalog
+            .vision()
+            .filter(|(name, tensor)| matches!(tensor.stored, Stored::Decoded { .. }) && catalog::is_decoded_vision_matrix(name))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        assert_eq!(decoded_vision.len(), 111);
+        assert_eq!(
+            catalog.get("model.visual.blocks.0.mlp.linear_fc2.weight").unwrap().stored,
+            Stored::Decoded { code: cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6, rot_in: 16, rot_out: 1 }
+        );
+        let (vis_weights, _) = catalog::vision_arena_and_scratch(catalog::VISION_MAX_MERGED_ROWS).unwrap();
+        assert_eq!(vis_weights.bytes(), 903_927_880);
+        let expected_vision_host = decoded_vision
+            .iter()
+            .map(|name| {
+                let rec = &manifest.records[name];
+                Bf16Rows::host_bytes(&rec.kind, [rec.shape[0], rec.shape[1]]).unwrap()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(
+            catalog.decoded_host_bytes(&view, decoded_vision.iter().map(String::as_str)).unwrap(),
+            expected_vision_host
+        );
+
+        // Confirm ALL 10 FITQ 2.0 dense codes (fq2..fq6 + plain8) are present in the core catalog.
+        let dense_codes_seen: BTreeSet<usize> = catalog
+            .tensors
+            .values()
+            .filter(|t| matches!(t.role, Role::Layer { .. }))
+            .filter_map(|t| match t.stored {
+                Stored::Fitq { code } => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dense_codes_seen.len(), 10, "expected all 10 fq2..fq6+plain8 dense codes, saw {dense_codes_seen:?}");
+
+        // Verify DenseCore arena layout on TP1 and TP2 (f_proj/g_proj output-sharded BF16,
+        // conv_w FP32 [3W, 4], indexer.w_ikw BF16 [288, 4096], w_kc_t/w_vc_t, inv_freq, stacks).
+        let programs_json: Value = serde_json::from_slice(&std::fs::read(&programs_path).unwrap()).unwrap();
+        let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        for gpus in [1usize, 2] {
+            let shape = StepShape {
+                gpus,
+                gpu: 0,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 2,
+                context: 32768,
+                sequences: 8,
+            };
+            let core = DenseCore::resolve(&catalog, &view, &programs_json, &shape, precision).unwrap();
+            assert_eq!(core.cards.len(), gpus);
+            for (gpu, card) in core.cards.iter().enumerate() {
+                assert!(card.arena.view("inv_freq").unwrap().bytes() == 32 * 4);
+                // Layer 0 (KDA): f_proj & g_proj BF16 output-sharded ([8192/gpus, 4096] * 2); conv_w FP32 [3 * 8192/gpus, 4].
+                let f_bytes = card.arena.view("model.layers.0.attention.f_proj.weight").unwrap().bytes();
+                let g_bytes = card.arena.view("model.layers.0.attention.g_proj.weight").unwrap().bytes();
+                let conv_bytes = card.arena.view("model.layers.0.attention.conv_w").unwrap().bytes();
+                assert_eq!(f_bytes, (8192 / gpus) * 4096 * 2);
+                assert_eq!(g_bytes, (8192 / gpus) * 4096 * 2);
+                assert_eq!(conv_bytes, 3 * (8192 / gpus) * 4 * 4);
+                // Individual q/k/v conv weights have no separate region.
+                assert!(card.arena.view("model.layers.0.attention.q_conv1d.weight").is_none());
+                // Alternating whole MLA ownership on TP2: L7 on GPU 0, L15 on GPU 1.
+                let owns_7 = gpu == 0;
+                let owns_15 = gpus == 1 || gpu == 1;
+                assert_eq!(card.arena.view("model.layers.7.attention.kv_a_proj_with_mqa.weight").is_some(), owns_7);
+                assert_eq!(card.arena.view("model.layers.7.attention.indexer.w_ikw").is_some(), owns_7);
+                assert_eq!(card.arena.view("model.layers.7.attention.w_kc_t").is_some(), owns_7);
+                assert_eq!(card.arena.view("model.layers.7.attention.w_vc_t").is_some(), owns_7);
+                assert_eq!(card.arena.view("model.layers.15.attention.indexer.w_ikw").is_some(), owns_15);
+                if owns_7 {
+                    assert_eq!(card.arena.view("model.layers.7.attention.kv_a_proj_with_mqa.weight").unwrap().bytes(), 2 * 576 * 4096);
+                    assert_eq!(card.arena.view("model.layers.7.attention.indexer.w_ikw").unwrap().bytes(), 288 * 4096 * 2);
+                    assert!(card.arena.view("model.layers.7.attention.indexer.wk.weight").is_none());
+                    assert!(card.arena.view("model.layers.7.attention.w_kc").is_none());
+                }
+                // 2-way gate_proj+up_proj stacks only (SparkInfer dense INT8 stacks support 2-way and 4-way, not 3-way #45805).
+                assert!(!card.stacks.contains_key("model.layers.0.attention.q_proj"));
+                assert!(card.stacks.contains_key("model.layers.0.mlp.gate_proj"));
+                assert!(card.stacks.contains_key("model.layers.4.mlp.shared_experts.gate_proj"));
+                // Exact mounted host charge includes exact staging lanes + up-to-4 MiB widen/transpose scratch (#45714).
+                assert!(
+                    card.exact_mount_host_bytes > (4 << 20),
+                    "expected exact_mount_host_bytes > 4 MiB on card {gpu}, got {}",
+                    card.exact_mount_host_bytes
+                );
+                assert!(card.unstacked_pairs.is_empty(), "fixture provides all 2-way gate+up stacks");
+            }
+
+            // Pin exact per-card byte totals for one KDA layer (L0, fq2) and alternating whole MLA layers
+            // (L7 fq5p5 on card 0, L15 fq4p5 on card 1), so a matrix left unsplit on TP2 fails immediately (#4984).
+            let layer_bytes = |gpu: usize, prefix: &str| -> usize {
+                core.cards[gpu]
+                    .arena
+                    .views()
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(prefix))
+                    .map(|(_, view)| view.bytes())
+                    .sum()
+            };
+            if gpus == 2 {
+                // L0 KDA: attention splits 168,935,936 -> 84,492,672/card; dense MLP splits 31,641,600 -> 15,841,280/card;
+                // layernorms replicate (16,384/card) -> 100,350,336 B per card.
+                assert_eq!(layer_bytes(0, "model.layers.0.attention."), 84_492_672);
+                assert_eq!(layer_bytes(1, "model.layers.0.attention."), 84_492_672);
+                assert_eq!(layer_bytes(0, "model.layers.0.mlp."), 15_841_280);
+                assert_eq!(layer_bytes(1, "model.layers.0.mlp."), 15_841_280);
+                assert_eq!(layer_bytes(0, "model.layers.0."), 100_350_336);
+                assert_eq!(layer_bytes(1, "model.layers.0."), 100_350_336);
+                // L7 MLA attention (fq5p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 0 (0 on card 1);
+                // L15 MLA attention (fq4p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 1 (0 on card 0).
+                assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
+                assert_eq!(layer_bytes(1, "model.layers.7.attention."), 0);
+                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 0);
+                assert_eq!(layer_bytes(1, "model.layers.15.attention."), 72_885_760);
+                // Shared FFN (plain8, split) + router (BF16+F32, replicated) = 12,110,592/card.
+                assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(1, "model.layers.7.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(0, "model.layers.15.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(1, "model.layers.15.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(0, "model.layers.7."), 79_439_360 + 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(1, "model.layers.7."), 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(0, "model.layers.15."), 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(1, "model.layers.15."), 72_885_760 + 12_110_592 + 16_384);
+            } else {
+                // Single card owns full unsplit L0, L7, and L15 bytes.
+                assert_eq!(layer_bytes(0, "model.layers.0.attention."), 168_935_936);
+                assert_eq!(layer_bytes(0, "model.layers.0.mlp."), 31_641_600);
+                assert_eq!(layer_bytes(0, "model.layers.0."), 200_593_920);
+                assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
+                assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 19_983_872);
+                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 72_885_760);
+                assert_eq!(layer_bytes(0, "model.layers.15.mlp."), 19_983_872);
+            }
+        }
+
+        // Missing 2-way `gate_proj+up_proj` stack program falls back cleanly (non-silent: populates
+        // `unstacked_pairs`, logs via `log_dense_stack_fallback`, and surfaces in `PlanReport::notes`, #4984).
+        let mut no_stacks = programs_json.clone();
+        no_stacks["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
+        let shape_fallback = StepShape {
+            gpus: 1,
+            gpu: 0,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            waves: 1,
+            context: 32768,
+            sequences: 8,
+        };
+        let fallback_core = DenseCore::resolve(&catalog, &view, &no_stacks, &shape_fallback, precision).unwrap();
+        assert!(fallback_core.cards[0].stacks.is_empty());
+        assert!(
+            !fallback_core.cards[0].unstacked_pairs.is_empty()
+                && fallback_core.cards[0]
+                    .unstacked_pairs
+                    .iter()
+                    .all(|n| n.contains("gate_proj+up_proj") && n.contains("fell back")),
+            "expected gate_proj+up_proj fallback notes, got: {:?}",
+            fallback_core.cards[0].unstacked_pairs
+        );
+        let no_stacks_dir = tempfile::tempdir().unwrap();
+        let no_stacks_path = write_routed_packages(
+            no_stacks_dir.path(),
+            catalog.routed_programs(&view).unwrap(),
+            &[1, 2],
+            &[2],
+            true,
+        );
+        std::fs::write(&no_stacks_path, serde_json::to_vec(&no_stacks).unwrap()).unwrap();
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let plan_input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let fallback_report = plan_input
+            .plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 2 },
+                vision: MediaMode::Off,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![96 << 30],
+                    workspace_manifest: Some(no_stacks_path),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fallback_report.fits);
+        assert!(
+            fallback_report
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.contains("dense stack fallback") && n.contains("gate_proj+up_proj")),
+            "expected PlanReport::notes to mention dense stack fallback"
+        );
+    }
+
+    #[test]
+    fn dense_card_resolve_staging_small_fixture_without_catalog_and_vocab_collision() {
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        use cuteafd_loader_placement::formats::fitq2::{
+            DenseProjectionStaging, DenseTileTransform, PhysicalPart,
+        };
+
+        // Tiny synthetic config where vocab == hidden (256) so `dense_programs_of` would have
+        // misclassified `down_proj` ([256, 512]) as the LM head if it checked `n == cfg.vocab` (#45898).
+        let mut tiny_cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        tiny_cfg.vocab = 256;
+        tiny_cfg.hidden = 256;
+        tiny_cfg.dense_intermediate = 512;
+        tiny_cfg.moe_intermediate = 256;
+        tiny_cfg.shared_intermediate = 256;
+        tiny_cfg.layers = 2;
+        tiny_cfg.first_dense = 1;
+        tiny_cfg.attention = vec![
+            crate::families::ling33::Ling33Attention::Kda,
+            crate::families::ling33::Ling33Attention::SparseMla,
+        ];
+        tiny_cfg.heads = 4;
+        tiny_cfg.experts = 4;
+        tiny_cfg.topk = 2;
+        tiny_cfg.n_group = 2;
+        tiny_cfg.topk_group = 1;
+        tiny_cfg.q_lora_rank = 256;
+        tiny_cfg.routed_limits = vec![0.0, 0.0];
+        tiny_cfg.shared_limits = vec![0.0, 0.0];
+        let tiny_programs = dense_programs_of(&tiny_cfg, true);
+
+        let part = || PhysicalPart {
+            shard: "tiny.safetensors".into(),
+            tensor_name: "p".into(),
+            byte_offset: 0,
+            byte_length: 0,
+        };
+        let make_staging = |stem: &str, shape: [usize; 2], sign_in: &str| DenseProjectionStaging {
+            record_name: format!("{stem}.weight"),
+            stem: stem.to_owned(),
+            marker: cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 as u32,
+            tile_transform: DenseTileTransform::Fq6StagedOrder,
+            side: TrellisSide::Output,
+            rank: 0,
+            ranks: 1,
+            global_shape: shape,
+            local_shape: shape,
+            input_range: 0..shape[1],
+            output_bands: vec![0..shape[0]],
+            sign_in_record: sign_in.to_owned(),
+            weights_part: part(),
+            s_row_part: part(),
+            out_signs_part: part(),
+            in_signs_part: part(),
+            tile_bytes: 192,
+            tiles_bytes: shape[0] * shape[1] * 6 / 8,
+            row_scales_bytes: shape[0] * 4,
+            payload_bytes: shape[0] * shape[1] * 6 / 8 + shape[0] * 4,
+            input_signs_bytes: shape[1] * 2,
+            output_signs_bytes: shape[0] * 2,
+            resident_bytes: shape[0] * shape[1] * 6 / 8 + shape[0] * 6 + shape[1] * 2,
+            transient_staging_bytes: 0,
+        };
+        // Includes `down_proj` with `n = 256 == tiny_cfg.vocab`, plus a 2-way `gate_proj+up_proj` pair.
+        let staging = vec![
+            make_staging("model.layers.0.mlp.gate_proj", [512, 256], "L0.in.mlp"),
+            make_staging("model.layers.0.mlp.up_proj", [512, 256], "L0.in.mlp"),
+            make_staging("model.layers.0.mlp.down_proj", [256, 512], "L0.in.down"),
+        ];
+        let shape = StepShape {
+            gpus: 1,
+            gpu: 0,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            waves: 1,
+            context: 4096,
+            sequences: 4,
+        };
+        let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        let resolved =
+            DenseCard::resolve_staging(&staging, &tiny_programs, &shape, precision, Twins::Listed).unwrap();
+        assert!(resolved.scratch.is_some());
+        assert!(resolved.head_scratch.is_none());
+        assert!(resolved.stacks.contains_key("model.layers.0.mlp.gate_proj"));
+        assert!(resolved.unstacked_pairs.is_empty());
+        assert_eq!(resolved.joined_bytes, 64 * 1024 * 2);
+        assert!(
+            resolved.programs.iter().any(|p| p.contains("k512_n256") && p.ends_with("_a8_decode")),
+            "down_proj (n == vocab == 256) must bind BF16 + INT8 decode, not lm_head F32"
+        );
+
+        // Removing the 2-way stack from `tiny_programs` surfaces `unstacked_pairs` cleanly.
+        let mut unstacked_programs = tiny_programs;
+        unstacked_programs["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
+        let fallback =
+            DenseCard::resolve_staging(&staging, &unstacked_programs, &shape, precision, Twins::Listed).unwrap();
+        assert!(fallback.stacks.is_empty());
+        assert_eq!(fallback.unstacked_pairs.len(), 1);
+        assert!(fallback.unstacked_pairs[0].contains("gate_proj+up_proj"));
+    }
+
+    #[test]
+    fn csa_cache_state_step_buffers_and_sm120_card_plans() {
+        let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        assert_eq!(INDEX_PAGE_BYTES, 8_448);
+        assert_eq!(CSA_TAIL_BYTES, 1_680);
+        assert_eq!(CSA_REPLAY_ROW_BYTES, 640);
+        assert_eq!(index_pages(1), 1);
+        assert_eq!(index_pages(4), 1);
+        assert_eq!(index_pages(5), 2);
+        // 256-token cache units pair record pages 4u..=4u+3 with index page u, so history_pages.div_ceil(4) is exact (#45909).
+        assert_eq!(pool_index_pages(320, 64), 80);
+        assert_eq!(index_page_for_kv_page(0), (0, 0));
+        assert_eq!(index_page_for_kv_page(3), (0, 48));
+        assert_eq!(index_page_for_kv_page(4), (1, 0));
+        assert_eq!(owned_mla_layers(&cfg, 0, 2), vec![7, 23, 39, 55, 71]);
+        assert_eq!(owned_mla_layers(&cfg, 1, 2), vec![15, 31, 47, 63]);
+
+        let c_single = CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
+        let c0 = CacheLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
+        let c1 = CacheLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, 8, 16).unwrap();
+        assert_eq!((c0.banks, c1.banks), (5, 4));
+        assert_eq!(c0.index_history_pages, 2);
+        assert_eq!(c0.index_bytes().unwrap(), 5 * (2 + 1) * 8_448);
+        assert_eq!(c0.pool_logical_bytes().unwrap(), (2 + 1) * 4);
+        assert_eq!(c1.index_bytes().unwrap(), 4 * (2 + 1) * 8_448);
+        // One 256-token unit = 4 record pages + 1 index page per owned MLA layer (plan.md §1, #45909).
+        assert_eq!(c_single.unit_bytes().unwrap(), 1_587_456);
+        assert_eq!(c0.unit_bytes().unwrap(), 881_920);
+        assert_eq!(c1.unit_bytes().unwrap(), 705_536);
+        assert_eq!(c0.unit_bytes().unwrap() + c1.unit_bytes().unwrap(), 1_587_456);
+        for gpus in [1usize, 2] {
+            let geom_f32 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::F32).unwrap();
+            assert_eq!(geom_f32.unit_rows, INDEX_TOKENS_PER_PAGE as u64);
+            assert_eq!(geom_f32.page_bytes, 1_587_456);
+            assert_eq!(geom_f32.mark_bytes, 273_546_000);
+            let geom_bf16 = host_cache_geometry(&cfg, gpus, MlaKvLayout::Fp8, KdaState::Bf16).unwrap();
+            assert_eq!(geom_bf16.unit_rows, 256);
+            assert_eq!(geom_bf16.page_bytes, 1_587_456);
+            assert_eq!(geom_bf16.mark_bytes, 141_425_424);
+        }
+
+        // Exact KDA replay bytes match T2's measured receipts (9,453,568 B at m64, 18,907,136 B at m128).
+        let s64 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s128 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 128).unwrap();
+        assert_eq!(s64.kda.replay_layer_bytes(64).unwrap(), 9_453_568);
+        assert_eq!(s128.kda.replay_layer_bytes(128).unwrap(), 18_907_136);
+        assert_eq!(s64.tails_bytes().unwrap(), 9 * 8 * 1_680);
+        assert_eq!(s64.index_replay_bytes().unwrap(), 9 * 64 * 640);
+        let s_bf16 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::Bf16, 8, 2, 64).unwrap();
+        assert_eq!(s64.kda_state_bytes().unwrap(), 2 * s_bf16.kda_state_bytes().unwrap());
+
+        // Explicit mark byte ranges in fixed order: KDA states, convolution tails, CSA tails, BMS rows (#45909).
+        let check_marks = |state: &StateLayout, exp_state: usize, exp_conv: usize, exp_tails: usize, exp_bms: usize| {
+            let ml = state.mark_layout().unwrap();
+            let stride = exp_state + exp_conv + exp_tails + exp_bms;
+            assert_eq!(ml.bytes().unwrap(), stride);
+            assert_eq!(state.mark_bytes().unwrap(), stride);
+            assert_eq!(state.marks_bytes().unwrap(), state.marks * stride);
+            for slot in 0..state.marks {
+                let base = slot * stride;
+                assert_eq!(state.mark(slot), base..base + stride);
+                let parts = state.mark_parts(slot);
+                assert_eq!(parts, ml.mark_parts(slot));
+                assert_eq!(parts.total, base..base + stride);
+                assert_eq!(parts.kda_state, base..base + exp_state);
+                assert_eq!(parts.kda_conv, parts.kda_state.end..parts.kda_state.end + exp_conv);
+                assert_eq!(parts.csa_tails, parts.kda_conv.end..parts.kda_conv.end + exp_tails);
+                assert_eq!(parts.bms_rows, parts.csa_tails.end..parts.csa_tails.end + exp_bms);
+                assert_eq!(parts.bms_rows.end, parts.total.end);
+                // Per-layer ranges tile each part contiguously.
+                assert_eq!(state.mark_kda_state(slot, 0).start, parts.kda_state.start);
+                assert_eq!(state.mark_kda_state(slot, 62).end, parts.kda_state.end);
+                assert_eq!(state.mark_kda_conv(slot, 0).start, parts.kda_conv.start);
+                assert_eq!(state.mark_kda_conv(slot, 62).end, parts.kda_conv.end);
+                assert_eq!(state.mark_csa_tail(slot, 0).start, parts.csa_tails.start);
+                assert_eq!(state.mark_csa_tail(slot, state.mla_layers - 1).end, parts.csa_tails.end);
+                assert_eq!(state.mark_bms_rows(slot, 0).start, parts.bms_rows.start);
+                assert_eq!(state.mark_bms_rows(slot, state.mla_layers - 1).end, parts.bms_rows.end);
+            }
+        };
+        check_marks(&s64, 264_241_152, 9_289_728, 15_120, 0);
+        check_marks(&s_bf16, 132_120_576, 9_289_728, 15_120, 0);
+        let s_tp2_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s_tp2_1 = StateLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        check_marks(&s_tp2_0, 132_120_576, 4_644_864, 8_400, 0);
+        check_marks(&s_tp2_1, 132_120_576, 4_644_864, 6_720, 0);
+        assert_eq!(s_tp2_0.mark_bytes().unwrap(), 136_773_840);
+        assert_eq!(s_tp2_1.mark_bytes().unwrap(), 136_772_160);
+        assert_eq!(s_tp2_0.mark_bytes().unwrap() + s_tp2_1.mark_bytes().unwrap(), 273_546_000);
+        assert_eq!(
+            MarkLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32).unwrap().parts().total,
+            0..136_773_840
+        );
+        let s_bms_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::I4m, KdaState::F32, 8, 2, 64).unwrap();
+        check_marks(&s_bms_0, 132_120_576, 4_644_864, 8_400, 5 * 64 * cuteafd_core::KV_BMS_MLA_CHANNELS * 2);
+
+        // StepLayout matches step-buffers.md names & widths on 1 and 2 GPUs (both card 0 and card 1),
+        // at both decode_rows=64 and decode_rows=128; `half` and `reduction` exist on 2 cards only (#45838).
+        for (gpus, gpu, decode_rows) in [(1usize, 0usize, 64usize), (2, 0, 64), (2, 1, 64), (2, 1, 128)] {
+            let layout = StepShape {
+                gpus,
+                gpu,
+                decode_rows,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 4096,
+                sequences: 4,
+            }
+            .layout(&cfg)
+            .unwrap();
+            for (name, bpr) in [
+                ("kda_q", 16384 / gpus),
+                ("kda_k", 16384 / gpus),
+                ("kda_v", 16384 / gpus),
+                ("kda_decay", 16384 / gpus),
+                ("kda_gate", 16384 / gpus),
+                ("kda_beta", 128 / gpus),
+                ("kda_out", 16384 / gpus),
+                ("gate", 20480 / gpus),
+                ("up", 20480 / gpus),
+                ("activated", 20480 / gpus),
+                ("router_logits", 2048),
+                ("q_a", 3072),
+                ("kv_a", 1152),
+                ("query_residual", 3072),
+                ("query_raw", 24576),
+                ("query", 73728),
+                ("index_fp8", 4096),
+                ("index_weights", 128),
+                ("pools", 2048),
+                ("indices", 8448),
+                ("lengths", 4),
+                ("attention", 65536),
+                ("gate_logits", 128),
+                ("values", 16384),
+            ] {
+                assert_eq!(layout.step.view(name).unwrap().bytes(), 4096 * bpr, "step.{name} gpus={gpus} gpu={gpu}");
+            }
+            if gpus == 2 {
+                assert_eq!(layout.step.view("half").unwrap().bytes(), 4096 * 8192);
+                assert_eq!(layout.step.view("reduction").unwrap().bytes(), 4096 * 16384);
+            } else {
+                assert!(layout.step.view("half").is_none(), "1-card step arena must omit `half`");
+                assert!(layout.step.view("reduction").is_none(), "1-card step arena must omit `reduction`");
+            }
+            assert_eq!(layout.step.view("logits").is_some(), gpu == 0);
+            let decode_wave = &layout.waves[0].1;
+            for (name, bpr) in [
+                ("hidden", 8192),
+                ("delta", 8192),
+                ("input", 8192),
+                ("wire", 4224),
+                ("shared", 8192),
+                ("kda_slots", 4),
+                ("seq_first", 4),
+                ("kv_slots", 8),
+                ("positions_3d", 24),
+                ("pool_slots", 8),
+                ("seq_positions", 8),
+                ("pool_lengths", 4),
+            ] {
+                assert_eq!(
+                    decode_wave.view(name).unwrap().bytes(),
+                    decode_rows * bpr,
+                    "wave.{name} gpus={gpus} gpu={gpu} decode_rows={decode_rows}"
+                );
+            }
+            assert!(decode_wave.view("pool_table").is_some());
+            assert!(decode_wave.view("page_table").is_some());
+        }
+        // StepPrograms at decode_rows=128 requires m128 KDA/CSA/Sparse-MLA programs on both cards.
+        let m128 = programs::manifest(&cfg, MlaKvLayout::Fp8, KdaState::F32, 2, 128, exported_scratch);
+        let r128 = StepPrograms::resolve(&cfg, MlaKvLayout::Fp8, KdaState::F32, &m128, &[170, 188], 128).unwrap();
+        assert!(r128.names.contains("ling332_kda_core_m128_live"));
+        assert!(r128.names.contains("ling332_kda_commit_c_m128"));
+        assert_eq!(
+            r128.binaries[0]["ling33_sparse_mla_decode_h64_fp8_m128_live"],
+            "ling33_sparse_mla_decode_h64_fp8_m128_live_sm170"
+        );
+        assert_eq!(
+            r128.binaries[1]["ling33_sparse_mla_decode_h64_fp8_m128_live"],
+            "ling33_sparse_mla_decode_h64_fp8_m128_live_sm188"
+        );
+
+        // StepPrograms SM120 _sm170 / _sm188 card-plan resolution (both card_plans and explicit entries) + BMS m128 refusal.
+        let m64 = programs::manifest(&cfg, MlaKvLayout::Fp8, KdaState::F32, 1, 64, exported_scratch);
+        assert_eq!(programs::required(&cfg, MlaKvLayout::Fp8, KdaState::F32, 1, 64).len(), 28);
+        let r170 = StepPrograms::resolve(&cfg, MlaKvLayout::Fp8, KdaState::F32, &m64, &[170], 64).unwrap();
+        let r188 = StepPrograms::resolve(&cfg, MlaKvLayout::Fp8, KdaState::F32, &m64, &[188], 64).unwrap();
+        assert_eq!(
+            r170.binaries[0]["ling33_sparse_mla_decode_h64_fp8_m64_live"],
+            "ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"
+        );
+        assert_eq!(
+            r188.binaries[0]["ling33_sparse_mla_decode_h64_fp8_m64_live"],
+            "ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"
+        );
+        assert_eq!(r188.scratch, 813_693_952);
+
+        // Explicit base_program + card_sm_count format (T2 receipts) resolves and fails closed if _sm188 is missing.
+        let mut explicit = m64.clone();
+        let list = explicit["programs"].as_array_mut().unwrap();
+        list.retain(|p| p["name"].as_str() != Some("ling33_sparse_mla_decode_h64_fp8_m64_live"));
+        for sm in [170u32, 188] {
+            list.push(json!({
+                "name": format!("ling33_sparse_mla_decode_h64_fp8_m64_live_sm{sm}"),
+                "base_program": "ling33_sparse_mla_decode_h64_fp8_m64_live",
+                "card_sm_count": sm,
+                "scratch_bytes": { "scratch": 138_952_704 },
+            }));
+        }
+        let r_exp = StepPrograms::resolve(&cfg, MlaKvLayout::Fp8, KdaState::F32, &explicit, &[170], 64).unwrap();
+        assert_eq!(
+            r_exp.binaries[0]["ling33_sparse_mla_decode_h64_fp8_m64_live"],
+            "ling33_sparse_mla_decode_h64_fp8_m64_live_sm170"
+        );
+        explicit["programs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| p["name"].as_str() != Some("ling33_sparse_mla_decode_h64_fp8_m64_live_sm188"));
+        assert!(StepPrograms::resolve(&cfg, MlaKvLayout::Fp8, KdaState::F32, &explicit, &[170], 64).is_err());
+
+        // BMS m64 succeeds (card-independent); BMS m128 refuses.
+        let bms = programs::manifest(&cfg, MlaKvLayout::I4m, KdaState::F32, 1, 64, exported_scratch);
+        StepPrograms::resolve_with(&cfg, MlaKvLayout::I4m, KdaState::F32, &bms, &[188], 64, Twins::Listed).unwrap();
+        assert!(StepPrograms::resolve(&cfg, MlaKvLayout::I4m, KdaState::F32, &bms, &[188], 128).is_err());
+    }
+
+    #[test]
+    fn routed_dual_activation_ep2_tp2_six_spark_refusal_and_int8_decode_resolve() {
+        assert_eq!(ep_tp(1).unwrap(), (1, 1));
+        assert_eq!(ep_tp(2).unwrap(), (1, 2));
+        assert_eq!(ep_tp(4).unwrap(), (2, 2));
+        for (rank, expected) in [(0, (2, 0, 2, 0)), (1, (2, 0, 2, 1)), (2, (2, 1, 2, 0)), (3, (2, 1, 2, 1))] {
+            assert_eq!(spark_rank_partition(4, rank).unwrap(), expected);
+        }
+        let err6 = format!("{:#}", ep_tp(6).unwrap_err());
+        assert!(err6.contains("1280 % 6 != 0") && err6.contains("512 % 6 != 0") && err6.contains("2 Sparks") && err6.contains("4 Sparks"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let programs_path = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        for layer in 4..64 {
+            assert_eq!(ActivationClass::for_layer(&catalog.cfg, layer), Some(ActivationClass::Unclamped));
+        }
+        for layer in 64..72 {
+            assert_eq!(ActivationClass::for_layer(&catalog.cfg, layer), Some(ActivationClass::Clamp10));
+        }
+
+        // INT8 decode default via Request::resolve works at BOTH 64 AND 128 decode rows (NO m128 INT8 decode!).
+        let catalog_arc = Arc::new(catalog.clone());
+        for decode_rows in [64usize, 128] {
+            let launch = Launch::open(
+                &view,
+                catalog_arc.clone(),
+                &LaunchRequest {
+                    purpose: Purpose::Serve,
+                    programs: &programs_path,
+                    sms: &[188, 188],
+                    sparks: 4,
+                    kv_cache: MlaKvLayout::Fp8,
+                    kda_state: KdaState::F32,
+                    decode_rows,
+                    prefill_rows: 4096,
+                    waves: 2,
+                    context: 32768,
+                    sequences: 8,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::AUTO,
+                },
+            )
+            .unwrap();
+            assert_eq!(launch.decode_decision.decode, fitq_decode::Decode::INT8);
+            assert!(launch.decode_decision.why_exact.is_none());
+            // Verify EP2xTP2 staging across ALL 4 ranks 0..=3 (`ep_rank = rank / 2`, `tp_rank = rank % 2`, #45838).
+            for rank in 0..4usize {
+                let expected_ep = rank / 2;
+                let expected_tp = rank % 2;
+                let staged = launch.bank.spark_layers(&view, rank, &[4, 64]).unwrap();
+                for (_, plan) in staged {
+                    assert_eq!(
+                        (plan.experts, plan.local_intermediate, plan.intermediate_start),
+                        (256, 640, expected_tp * 640),
+                        "EP2xTP2 rank {rank} partition mismatch"
+                    );
+                    verify_fitq2_ep_expert_block(&plan, expected_ep, 2, 512).unwrap();
+                }
+            }
+        }
+
+        // Negative test: missing INT8 decode falls back cleanly on Auto and fails closed on explicit Int8.
+        let no_a8_dir = tempfile::tempdir().unwrap();
+        let no_a8_prog = install(
+            no_a8_dir.path(),
+            &catalog.cfg,
+            catalog.routed_programs(&view).unwrap(),
+            &[1, 2, 4],
+            false,
+            exported_scratch,
+        );
+        let fallback = Launch::open(
+            &view,
+            catalog_arc.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &no_a8_prog,
+                sms: &[188],
+                sparks: 2,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback.decode_decision.decode, fitq_decode::Decode::EXACT);
+        assert!(fallback.decode_decision.why_exact.is_some());
+        assert!(Launch::open(
+            &view,
+            catalog_arc,
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &no_a8_prog,
+                sms: &[188],
+                sparks: 2,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::INT8,
+            },
+        )
+        .is_err());
+
+        // Negative test: swapping unclamped activation into clamp10 package fails closed.
+        let clamp_m1 = programs_path
+            .parent()
+            .unwrap()
+            .join("exl3")
+            .join(routed::package_name(ActivationClass::Clamp10, catalog.routed_programs(&view).unwrap()))
+            .join("rtx-tp1/m1-a8-decode/v41_exl3.json");
+        let original = std::fs::read(&clamp_m1).unwrap();
+        let mut bad: Value = serde_json::from_slice(&original).unwrap();
+        bad["activation"] = json!("silu");
+        std::fs::write(&clamp_m1, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(RoutedBank::open(
+            &view,
+            &catalog,
+            &RoutedRequest {
+                programs: &programs_path,
+                cards: 1,
+                sparks: 2,
+                rows: 4096,
+                decode_rows: 64,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::INT8,
+            },
+        )
+        .is_err());
+        std::fs::write(&clamp_m1, original).unwrap();
+
+        // Unclamped programs may leave their activation out, but not give one that is no name.
+        let plain_m1 = programs_path
+            .parent()
+            .unwrap()
+            .join("exl3")
+            .join(routed::package_name(ActivationClass::Unclamped, catalog.routed_programs(&view).unwrap()))
+            .join("rtx-tp1/m1-a8-decode/v41_exl3.json");
+        let original = std::fs::read(&plain_m1).unwrap();
+        let open = || {
+            RoutedBank::open(
+                &view,
+                &catalog,
+                &RoutedRequest {
+                    programs: &programs_path,
+                    cards: 1,
+                    sparks: 2,
+                    rows: 4096,
+                    decode_rows: 64,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::INT8,
+                },
+            )
+        };
+        for wrong in [Value::Null, json!(1), json!({"name": "silu"})] {
+            let mut bad: Value = serde_json::from_slice(&original).unwrap();
+            bad["activation"] = wrong.clone();
+            std::fs::write(&plain_m1, serde_json::to_vec(&bad).unwrap()).unwrap();
+            let error = format!("{:#}", open().err().expect("an activation that is no name"));
+            assert!(error.contains(&format!("activation {wrong} differs")), "{error}");
+        }
+        std::fs::write(&plain_m1, original).unwrap();
+        open().unwrap();
+    }
+
+    #[test]
+    fn planner_2bpw_zero_spark_2rtx_and_ep1_tp1() {
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw);
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let cp = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+
+        // 1. 2bpw on 0 Sparks / 2x RTX PRO 6000 (all 68 routed layers local + vision on GPU 0).
+        let options = PlanOptions {
+            placement: ExpertPlacement::from_spark_ranks(0),
+            vision: MediaMode::Auto,
+            layout: Some(LayoutOptions {
+                host_memory: Some(host.host_ram),
+                rtx_bytes: vec![96 << 30; 2],
+                workspace_manifest: Some(programs.clone()),
+                context_tokens: 32768,
+                concurrency: 8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = input.plan(&options).unwrap();
+        assert!(report.fits && report.placement_supported, "2bpw 0-Spark 2xRTX refused: {:?}", report.hints);
+        assert_eq!(report.solver_placement.as_ref().unwrap().onboard_layers, 68);
+        for dev in &report.memory_layout.as_ref().unwrap().devices {
+            assert!(dev.items.iter().all(|i| i.group != "other"), "found forbidden 'other' scope on {:?}", dev.name());
+        }
+
+        // Verify 0-Spark gather + admit + plan_transfer run cleanly (no Sparks required, per T7 §1.5!).
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        let launch = Launch::open(
+            &view,
+            catalog,
+            &LaunchRequest {
+                purpose: Purpose::Plan,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 0,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        let inputs = admission::gather(&admission::FactsRequest {
+            checkpoint: &cp,
+            launch: &launch,
+            cards: admission::Cards::Planned(vec![96 << 30; 2]),
+            sparks: Vec::new(),
+            explicit_context: false,
+            pool_tokens: None,
+            target_pool_tokens: Some(2_097_152),
+            vision: MediaMode::Auto,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            host: host.host_ram,
+            host_cache_bytes: Some(0),
+            prefix_entries: 0,
+            prefix_mark_budget: 0,
+            prefix_slots: None,
+            replies: Default::default(),
+            decode_graphs: true,
+            expert_usage: false,
+            resident_weight_limit: None,
+        })
+        .unwrap();
+        assert!(!inputs.weight_load.is_empty());
+        let prior = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
+        // Verify planned logical allocation bytes match CacheLayout::bytes / index_bytes / pool_logical_bytes
+        // to the exact byte at multiple explicit pool sizes (#45725).
+        for pool_tokens in [32_768u64, 65_536, 131_072] {
+            let mut pinned = inputs.clone();
+            pinned.pool_facts.requested = Some(pool_tokens);
+            pinned.pool = cuteafd_loader_placement::placement::prepare_pool(pinned.pool_facts.clone()).unwrap();
+            let req = pinned.request(Default::default(), Default::default());
+            let admitted = pinned.admit(req).unwrap();
+            let pages = (admitted.solved.pool_tokens / 64) as usize;
+            for gpu in 0..2 {
+                let expected = pinned.cache(gpu, pages).unwrap();
+                let find = |suffix: &str| {
+                    let id = format!("ling33.cache.{gpu}.{suffix}");
+                    admitted
+                        .solved
+                        .facts
+                        .allocations
+                        .iter()
+                        .find(|a| a.id == id)
+                        .unwrap_or_else(|| panic!("missing planned allocation {id}"))
+                        .bytes
+                };
+                let rounded = |bytes: usize| {
+                    cuteafd_loader_placement::placement::planner::sm120_request_backing(bytes as u64).unwrap()
+                };
+                assert_eq!(find("kv"), rounded(expected.bytes().unwrap()), "gpu={gpu} pool={pool_tokens}");
+                assert_eq!(find("index"), rounded(expected.index_bytes().unwrap()), "gpu={gpu} pool={pool_tokens}");
+                assert_eq!(
+                    find("index_pages"),
+                    rounded(expected.pool_logical_bytes().unwrap()),
+                    "gpu={gpu} pool={pool_tokens}"
+                );
+                assert_eq!(
+                    find("index_pages.upload"),
+                    expected.pool_logical_bytes().unwrap() as u64,
+                    "gpu={gpu} pool={pool_tokens}"
+                );
+            }
+        }
+        let transferred = admission::plan_transfer(&launch, &inputs, prior).unwrap();
+        assert_eq!(transferred.placement.onboard_layers, 68);
+
+        // 2. 2bpw also fits 1xRTX + 1 Spark (EP1xTP1)!
+        let ep1tp1 = input
+            .plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 1 },
+                vision: MediaMode::Auto,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![96 << 30],
+                    workspace_manifest: Some(programs),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ep1tp1.fits && ep1tp1.placement_supported, "2bpw 1xRTX+1Sp refused: {:?}", ep1tp1.hints);
+    }
+
+    #[test]
+    fn planner_4bpw_ep1_tp2_ep2_tp2_shortfall_and_six_spark_refusal() {
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+
+        // 1. 4bpw (~264 GiB) exceeds 1xRTX (96 GiB) + 1 Spark (128 GiB) -> reports clean Shortfall naming spark0.
+        let too_small = input
+            .plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 1 },
+                vision: MediaMode::Auto,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![96 << 30],
+                    workspace_manifest: Some(programs.clone()),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!too_small.fits, "4bpw must not falsely fit 1xRTX+1Sp");
+        assert!(too_small.hints.iter().any(|h| h.what.contains("spark0")));
+
+        // 2. 4bpw fits 1xRTX+2Sp (EP1xTP2) and 2xRTX+4Sp (EP2xTP2) with Spark-first vision & exact CSA owners.
+        for (gpus, sparks) in [(1usize, 2usize), (2, 4)] {
+            let options = PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: sparks },
+                vision: MediaMode::Auto,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![96 << 30; gpus],
+                    workspace_manifest: Some(programs.clone()),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let report = input
+                .plan(&options)
+                .unwrap_or_else(|e| panic!("{gpus}xRTX+{sparks}Sp failed: {e:#}"));
+            assert!(report.fits && report.placement_supported, "{gpus}xRTX+{sparks}Sp refused: {:?}", report.hints);
+            let ml = report.memory_layout.as_ref().unwrap();
+            for dev in &ml.devices {
+                assert!(dev.items.iter().all(|i| i.group != "other"), "{gpus}xRTX+{sparks}Sp found 'other'");
+            }
+            let rtx0 = ml
+                .devices
+                .iter()
+                .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && d.index == 0)
+                .unwrap();
+            assert!(rtx0.items.iter().any(|i| i.group.contains("8448 B/page")));
+            assert!(rtx0.items.iter().any(|i| i.group.contains("1680 B/slot")));
+            assert!(rtx0.items.iter().any(|i| i.group.contains("pool logical")));
+            assert!(
+                ml.devices
+                    .iter()
+                    .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
+                    .any(|d| d.items.iter().any(|i| i.group.contains("vision"))),
+                "{gpus}xRTX+{sparks}Sp should place vision Spark-first under VISION=auto"
+            );
+            // #4984 Finding 10: ExpertContract & DeploymentSpec name BOTH unclamped and clamp10 Spark packages.
+            let view_pkg = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let routed_progs = Catalog::open(&view_pkg).unwrap().routed_programs(&view_pkg).unwrap();
+            let unclamped_pkg = routed::package_name(ActivationClass::Unclamped, routed_progs);
+            let clamp10_pkg = routed::package_name(ActivationClass::Clamp10, routed_progs);
+            let expected_unclamped =
+                unclamped_pkg.replacen("exl3-ling33_unclamped-", "ling33_unclamped:exl3-", 1);
+            let expected_clamp10 =
+                clamp10_pkg.replacen("exl3-ling33_clamp10-", "ling33_clamp10:exl3-", 1);
+            let contract = report.experts.as_ref().expect("4bpw plan must emit ExpertContract");
+            assert_eq!(
+                contract.package,
+                format!("{expected_unclamped} + {expected_clamp10}"),
+                "ExpertContract.package must name both activation packages"
+            );
+            let deploy_opts = cuteafd_loader_plan::plan::deployment::DeploymentOptions {
+                rtx_gpus: gpus,
+                speculator: "off".into(),
+                ..Default::default()
+            };
+            let deployment =
+                cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+            assert!(
+                deployment
+                    .artifact_requirements
+                    .spark_packages
+                    .contains_key(&format!("exl3/{unclamped_pkg}"))
+                    && deployment
+                        .artifact_requirements
+                        .spark_packages
+                        .contains_key(&format!("exl3/{clamp10_pkg}")),
+                "DeploymentSpec.spark_packages must require both activation packages: {:?}",
+                deployment.artifact_requirements.spark_packages.keys().collect::<Vec<_>>()
+            );
+        }
+
+        // #45770: Spark-placed vision decodes `fq6` on that Spark's unified memory (NOT coordinator HOST),
+        // while RTX-placed vision keeps `vision Bf16Rows host decode` on coordinator HOST.
+        let view_vis = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog_vis = Arc::new(Catalog::open(&view_vis).unwrap());
+        let launch_vis = Launch::open(
+            &view_vis,
+            catalog_vis.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188],
+                sparks: 2,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        let cp_vis = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+        let solve_vision = |mode: MediaMode| {
+            let inputs = admission::gather(&admission::FactsRequest {
+                checkpoint: &cp_vis,
+                launch: &launch_vis,
+                cards: admission::Cards::Planned(vec![96 << 30]),
+                sparks: vec![128 << 30; 2],
+                explicit_context: false,
+                pool_tokens: None,
+                target_pool_tokens: Some(2_097_152),
+                vision: mode,
+                vision_replicas: 1,
+                media_cache_bytes: Some(256 << 20),
+                host: host.host_ram,
+                host_cache_bytes: Some(0),
+                prefix_entries: 64,
+                prefix_mark_budget: 0,
+                prefix_slots: None,
+                replies: Default::default(),
+                decode_graphs: true,
+                expert_usage: false,
+                resident_weight_limit: None,
+            })
+            .unwrap();
+            let req = inputs.request(cuteafd_loader_placement::placement::Onboard::Auto, Default::default());
+            inputs.admit(req).unwrap()
+        };
+        let spark_vis = solve_vision(MediaMode::Auto);
+        assert!(
+            spark_vis.solved.facts.allocations.iter().any(|a| {
+                a.id.ends_with(".decode")
+                    && matches!(a.location.device, cuteafd_loader_placement::placement::planner::Device::Spark(_))
+                    && a.group == "vision Bf16Rows host decode"
+            }) && !spark_vis.solved.facts.allocations.iter().any(|a| {
+                a.location == cuteafd_loader_placement::placement::planner::Location::HOST
+                    && a.group == "vision Bf16Rows host decode"
+            }),
+            "VISION=auto (Spark-placed) must charge vision Bf16Rows host decode on Spark, not coordinator HOST"
+        );
+        let rtx_vis = solve_vision(MediaMode::Rtx(None));
+        assert!(
+            rtx_vis.solved.facts.allocations.iter().any(|a| {
+                a.location == cuteafd_loader_placement::placement::planner::Location::HOST
+                    && a.group == "vision Bf16Rows host decode"
+            }) && !rtx_vis.solved.facts.allocations.iter().any(|a| {
+                matches!(a.location.device, cuteafd_loader_placement::placement::planner::Device::Spark(_))
+                    && a.group == "vision Bf16Rows host decode"
+            }),
+            "VISION=rtx must charge vision Bf16Rows host decode on coordinator HOST, not Spark"
+        );
+
+        // #45767 / #45787: CardExperts and SparkCharge workspaces follow exact bound activation packages:
+        // - cards: held <= 60 binds [Unclamped] (1 pkg), held >= 61 binds [Unclamped, Clamp10] (2 pkgs: +private owners)
+        // - Sparks: held <= 59 binds [Unclamped, Clamp10] (2 pkgs), held >= 60 binds [Clamp10] (1 pkg)
+        let view_ws = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog_ws = Arc::new(Catalog::open(&view_ws).unwrap());
+        let launch_ws = Launch::open(
+            &view_ws,
+            catalog_ws.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 4,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        let card_pkgs = launch_ws.bank.card_packages(&catalog_ws.cfg);
+        let spark_pkgs = launch_ws.bank.spark_packages(&catalog_ws.cfg, 0);
+        cuteafd_core::ExpertPackage::check_cover(&card_pkgs, &launch_ws.order()).unwrap();
+        cuteafd_core::ExpertPackage::check_cover(&spark_pkgs, &launch_ws.order()).unwrap();
+        let card_experts = launch_ws.card_experts().unwrap();
+        assert_eq!(card_experts.workspace[0], card_experts.workspace[59]); // held=1..=60 all bind [Unclamped] only
+        assert!(
+            card_experts.workspace[60][0] > card_experts.workspace[59][0],
+            "held=61 must add Clamp10 private workspace above held=60 ({} vs {})",
+            card_experts.workspace[60][0],
+            card_experts.workspace[59][0]
+        );
+        assert_eq!(card_experts.workspace[60][1], card_experts.workspace[59][1]); // one shared output buffer
+        assert_eq!(card_experts.workspace[60], card_experts.workspace[67]); // held=61..=68 all bind both packages
+        assert!(card_experts.scratch[60].len() > card_experts.scratch[59].len());
+        let spark_charges = launch_ws.spark_charges().unwrap();
+        assert_eq!(spark_charges[0][0].owners, spark_charges[59][0].owners); // Sparks hold both classes for held=0..=59
+        assert!(
+            spark_charges[59][0].owners > spark_charges[60][0].owners,
+            "Sparks at held=59 (2 packages) must charge more workspace than held=60 (Clamp10 only): {} vs {}",
+            spark_charges[59][0].owners,
+            spark_charges[60][0].owners
+        );
+        assert_eq!(spark_charges[60][0].owners, spark_charges[67][0].owners); // held=60..=67 Sparks hold [Clamp10] only
+
+        // 3. 6 Sparks FITQ 2.0 must fail closed in both PlanInput::plan and Launch::open.
+        let bad6 = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 6 },
+            layout: Some(LayoutOptions {
+                host_memory: Some(host.host_ram),
+                rtx_bytes: vec![96 << 30; 2],
+                workspace_manifest: Some(programs.clone()),
+                context_tokens: 32768,
+                concurrency: 8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let err6 = format!("{:#}", bad6.unwrap_err());
+        assert!(
+            err6.contains("6 Sparks") && err6.contains("1280"),
+            "6-Spark FITQ 2.0 plan refusal message mismatch: {err6}"
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        let bad6_launch = format!(
+            "{:#}",
+            Launch::open(
+                &view,
+                catalog,
+                &LaunchRequest {
+                    purpose: Purpose::Serve,
+                    programs: &programs,
+                    sms: &[188, 188],
+                    sparks: 6,
+                    kv_cache: MlaKvLayout::Fp8,
+                    kda_state: KdaState::F32,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    waves: 1,
+                    context: 32768,
+                    sequences: 8,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::AUTO,
+                },
+            )
+            .unwrap_err()
+        );
+        assert!(
+            bad6_launch.contains("1280 % 6 != 0") && bad6_launch.contains("512 % 6 != 0"),
+            "6-Spark FITQ 2.0 launch refusal mismatch: {bad6_launch}"
+        );
+
+        // 4. Phase-2 official FP8 refusal hook fails closed cleanly without blocking FITQ 2.0.
+        let fp8_err = crate::plan::Ling33
+            .read_expert_catalog(dir.path(), &official_config(), None)
+            .unwrap()
+            .unwrap_err();
+        assert!(fp8_err.to_string().contains("Phase-2") || fp8_err.to_string().contains("FITQ 2.0"));
+    }
+
+    #[test]
+    fn tp2_peer_bf16_exact_owner_ids_no_hops_full_scale_1m_and_refusals() {
+        use cuteafd_loader_placement::placement::planner::Location;
+        use cuteafd_loader_placement::serving_capacity::{peer_wait_diagnostics, PeerStorageLayout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let cp = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        let host = SimulatedHost::raptor();
+
+        // 1. Two cards (2xRTX + 4 Sparks): assert peer slot = rows * 4096 * 2 (BF16), zero `ling33.hops.*`,
+        //    and exact expected set of `ling33.*` device owners on card 0 and card 1 (#45838).
+        let launch_tp2 = Launch::open(
+            &view,
+            catalog.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 4,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        let inputs_tp2 = admission::gather(&admission::FactsRequest {
+            checkpoint: &cp,
+            launch: &launch_tp2,
+            cards: admission::Cards::Planned(vec![96 << 30; 2]),
+            sparks: vec![128 << 30; 4],
+            explicit_context: false,
+            pool_tokens: Some(32768),
+            target_pool_tokens: Some(32768),
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            host: host.host_ram,
+            host_cache_bytes: Some(0),
+            prefix_entries: 64,
+            prefix_mark_budget: 0,
+            prefix_slots: Some(8),
+            replies: Default::default(),
+            decode_graphs: true,
+            expert_usage: false,
+            resident_weight_limit: None,
+        })
+        .unwrap();
+        let admitted_tp2 = inputs_tp2
+            .admit(inputs_tp2.request(
+                cuteafd_loader_placement::placement::Onboard::Layers(0),
+                Default::default(),
+            ))
+            .unwrap();
+        let expected_peer = PeerStorageLayout::new(2, 4096 * 4096 * 2, peer_wait_diagnostics()).unwrap();
+        assert!(
+            !admitted_tp2
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .any(|a| a.id.starts_with("ling33.hops.")),
+            "engine has no dedicated ling33.hops.* buffers"
+        );
+        for gpu in 0..2usize {
+            let loc = Location::coordinator(gpu as u8);
+            for slot in ["recv.0", "recv.1"] {
+                let id = format!("ling33.peer.{gpu}.{slot}");
+                let alloc = admitted_tp2
+                    .solved
+                    .facts
+                    .allocations
+                    .iter()
+                    .find(|a| a.id == id && a.location == loc)
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                assert_eq!(alloc.bytes, expected_peer.receive_bytes as u64, "{id} must be BF16 (rows*4096*2)");
+            }
+            // Exact set of root (non-view) `ling33.*` device owner IDs on card `gpu` (with held=0).
+            let actual_roots: BTreeSet<String> = admitted_tp2
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == loc && a.view.is_none() && a.id.starts_with("ling33."))
+                .map(|a| a.id.clone())
+                .collect();
+            let mut expected_roots: BTreeSet<String> = [
+                format!("ling33.dense.{gpu}.scratch"),
+                format!("ling33.dense.{gpu}.joined"),
+                format!("ling33.scratch.{gpu}"),
+                format!("ling33.r{gpu}.kda.state"),
+                format!("ling33.r{gpu}.kda.conv"),
+                format!("ling33.r{gpu}.csa.tails"),
+                format!("ling33.r{gpu}.kda.replay"),
+                format!("ling33.r{gpu}.csa.replay"),
+                format!("ling33.r{gpu}.marks"),
+                format!("ling33.peer.{gpu}.recv.0"),
+                format!("ling33.peer.{gpu}.recv.1"),
+                format!("ling33.peer.{gpu}.control"),
+                format!("ling33.peer.{gpu}.abort"),
+                format!("ling33.step.{gpu}"),
+                format!("ling33.wave.{gpu}.decode"),
+                format!("ling33.wave.{gpu}.prefill.0"),
+                format!("ling33.weights.{gpu}"),
+                format!("ling33.cache.{gpu}.kv"),
+                format!("ling33.cache.{gpu}.index"),
+                format!("ling33.cache.{gpu}.index_pages"),
+            ]
+            .into_iter()
+            .collect();
+            if expected_peer.progress_bytes > 0 {
+                expected_roots.insert(format!("ling33.peer.{gpu}.progress"));
+            }
+            if gpu == 0 {
+                for rank in 0..4usize {
+                    expected_roots.insert(format!("ling33.spark.intake.rank.{rank}.storage"));
+                }
+                // Card 0 holds no head_scratch for Decoded plain8 head; confirm exact match either way.
+                if let Some(hs) = &launch_tp2.dense.cards[0].head_scratch {
+                    for (name, _) in hs.storage().unwrap().owners {
+                        expected_roots.insert(format!("ling33.head.0.scratch.{}", name.replace(' ', "_")));
+                    }
+                }
+            }
+            assert_eq!(actual_roots, expected_roots, "card {gpu} exact ling33.* root owner ID mismatch");
+        }
+
+        // #45909: TP2 mark slot count uses sum-over-cards mark bytes (273,546,000 B):
+        // 2 marks with host cache on, 7 marks (not 15) under the default 2,048 MiB budget with host cache off.
+        let gather_marks = |host_cache_bytes: Option<u64>| {
+            admission::gather(&admission::FactsRequest {
+                checkpoint: &cp,
+                launch: &launch_tp2,
+                cards: admission::Cards::Planned(vec![96 << 30; 2]),
+                sparks: vec![128 << 30; 4],
+                explicit_context: false,
+                pool_tokens: Some(32768),
+                target_pool_tokens: Some(32768),
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host: host.host_ram,
+                host_cache_bytes,
+                prefix_entries: 64,
+                prefix_mark_budget: 2 << 30,
+                prefix_slots: None,
+                replies: Default::default(),
+                decode_graphs: true,
+                expert_usage: false,
+                resident_weight_limit: None,
+            })
+            .unwrap()
+        };
+        let marks_host_on = gather_marks(None);
+        assert_eq!(marks_host_on.mark_slots, 2, "TP2 with host cache on keeps 2 marks in flight");
+        assert!(marks_host_on.host_prefix.quota_bytes > 0);
+        let marks_host_off = gather_marks(Some(0));
+        assert_eq!(
+            marks_host_off.mark_slots, 7,
+            "TP2 with host cache off and 2 GiB mark budget uses sum-over-cards (7 marks, not 15)"
+        );
+        assert_eq!(marks_host_off.host_prefix.quota_bytes, 0);
+
+        // 2. Full-size launch: decode_rows=128, concurrency=64, context=1_048_576 on 2xRTX + 4 Sparks (#45838).
+        let launch_1m = Launch::open(
+            &view,
+            catalog.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 4,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 128,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 1_048_576,
+                sequences: 64,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )
+        .unwrap();
+        let inputs_1m = admission::gather(&admission::FactsRequest {
+            checkpoint: &cp,
+            launch: &launch_1m,
+            cards: admission::Cards::Planned(vec![96 << 30; 2]),
+            sparks: vec![128 << 30; 4],
+            explicit_context: false,
+            pool_tokens: None,
+            target_pool_tokens: Some(2_097_152),
+            vision: MediaMode::Auto,
+            vision_replicas: 1,
+            media_cache_bytes: Some(256 << 20),
+            host: host.host_ram,
+            host_cache_bytes: Some(0),
+            prefix_entries: 64,
+            prefix_mark_budget: 0,
+            prefix_slots: Some(8),
+            replies: Default::default(),
+            decode_graphs: true,
+            expert_usage: false,
+            resident_weight_limit: None,
+        })
+        .unwrap();
+        let admitted_1m = inputs_1m
+            .admit(inputs_1m.request(
+                cuteafd_loader_placement::placement::Onboard::Auto,
+                Default::default(),
+            ))
+            .unwrap();
+        assert!(
+            admitted_1m.placement.pool_tokens >= 1_048_576,
+            "full-size 1M context launch must admit >= 1M KV tokens, got {}",
+            admitted_1m.placement.pool_tokens
+        );
+
+        // 3. Clear diagnostic refusal when concurrency > decode_rows (64 requests vs 32 decode rows).
+        let bad_step_err = format!(
+            "{:#}",
+            StepShape {
+                gpus: 2,
+                gpu: 0,
+                decode_rows: 32,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 64,
+            }
+            .layout(&catalog.cfg)
+            .unwrap_err()
+        );
+        assert!(
+            bad_step_err.contains("64") && bad_step_err.contains("32"),
+            "concurrency > decode_rows refusal must name both 64 and 32: {bad_step_err}"
+        );
+        let mut bad_inputs = inputs_tp2.clone();
+        bad_inputs.shape.sequences = 64;
+        bad_inputs.shape.decode_rows = 32;
+        let bad_place_err = format!(
+            "{:#}",
+            bad_inputs
+                .admit(inputs_tp2.request(
+                    cuteafd_loader_placement::placement::Onboard::Layers(0),
+                    Default::default(),
+                ))
+                .unwrap_err()
+        );
+        assert!(
+            bad_place_err.contains("64") && bad_place_err.contains("32"),
+            "Ling33Inputs::check concurrency > decode_rows must name both 64 and 32: {bad_place_err}"
+        );
+
+        // 4. Undersized launch fails with clear shortfall diagnostic naming the tight device.
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let too_tight = input
+            .plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 2 },
+                vision: MediaMode::Off,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![12 << 30], // far below dense core weights + state
+                    workspace_manifest: Some(programs),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!too_tight.fits, "12 GiB RTX card must not fit Ling-3.3-flash");
+        assert!(
+            too_tight.hints.iter().any(|h| h.what.contains("rtx0")),
+            "undersized launch must clearly name rtx0 in hints: {:?}",
+            too_tight.hints
+        );
+    }
+}

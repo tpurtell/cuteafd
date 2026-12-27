@@ -2,6 +2,7 @@
 pub mod a8_pairs;
 pub mod mul1;
 pub mod mul1_prefill;
+pub mod projections;
 
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};

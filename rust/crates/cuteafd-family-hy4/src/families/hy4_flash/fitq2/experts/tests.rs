@@ -96,7 +96,7 @@ fn cards_bind_the_planned_programs_and_bytes() -> Result<()> {
         let checked = check(need)?;
         assert_eq!(checked.len(), cards);
         for (rank, card) in checked.iter().enumerate() {
-            assert_eq!((card.check.rank, &card.check.package), (rank, &bank.package.join(format!("rtx-tp{cards}"))));
+            assert_eq!((card.check.rank, card.check.package()?), (rank, bank.package.join(format!("rtx-tp{cards}")).as_path()));
             assert_eq!((card.check.arena_bytes, card.check.workspace.requests), (arena(cards), requests));
             assert_eq!(card.check.required_budget_bytes, need);
             assert_eq!((card.check.workspace.rows, card.check.workspace.policy), (4096, bank.programs));

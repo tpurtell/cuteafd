@@ -1,0 +1,189 @@
+use super::*;
+use clap::Parser;
+use cuteafd_loader_ling33::families::ling33::testing;
+use cuteafd_loader_placement::{placement::planner::Phase, plan::checkpoint::CoreView};
+use rustix::fs::{setxattr, XattrFlags};
+
+#[derive(Parser)]
+pub(super) struct Line {
+    #[command(flatten)]
+    pub(super) args: EngineArgs,
+}
+
+/// A package with the official names and sizes but no data, and the programs of a build.
+pub(super) struct Fixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) args: EngineArgs,
+}
+
+const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
+
+/// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
+pub(super) fn machine(args: &EngineArgs) -> Machine {
+    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30) }
+}
+
+impl Fixture {
+    fn new(expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> { Self::on(2, expert_code, flags) }
+
+    /// On one card or two.
+    pub(super) fn on(cards: usize, expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
+        let (snapshot, programs) = (dir.path().display().to_string(), programs.display().to_string());
+        let line = ["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs,
+            "--max-context-tokens", "131072", "--max-sequences", "4", "--media-cache-bytes", "0"];
+        let second: &[&str] = if cards == 2 { &["--split-device", "1"] } else { &[] };
+        let mut args = Line::try_parse_from(line.iter().chain(second).chain(flags))?.args;
+        args.check()?;
+        Ok(Self { dir, args })
+    }
+
+    pub(super) fn view(&self) -> Result<CheckpointView> { Ok(CheckpointView::select(self.dir.path(), CoreView::Original)?) }
+
+    pub(super) fn planned_on(&self, machine: Machine) -> Result<Planned> {
+        let view = self.view()?;
+        let (launch, prefill) = open(&self.args, &view, &vec![188; self.args.devices().len()])?;
+        Planned::solve(&self.args, launch, prefill, machine, SparkReplyFormats::default())
+    }
+
+    pub(super) fn planned(&self) -> Result<Planned> { self.planned_on(machine(&self.args)) }
+
+    /// As SparkNest shows a snapshot that it pushes; `complete` if it has the shard too.
+    pub(super) fn in_sparknest(&self, complete: bool) -> Result<()> {
+        setxattr(self.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        if complete { setxattr(self.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
+        Ok(())
+    }
+}
+
+fn charged(planned: &Planned, part: &str) -> u64 {
+    planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
+}
+
+/// The tower is not built in and takes no memory. Snapshots are: the plan of a text server has two marks on every card for
+/// copies on their way, and main memory for the snapshots themselves.
+#[test]
+fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
+    let planned = fixture.planned()?;
+    assert!(planned.transfer.is_none() && planned.inputs.vision.is_none());
+    let sizes = planned.sizes()?;
+    assert_eq!((sizes.slots, sizes.decode_rows, sizes.context, sizes.marks), (4, 64, 131072, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize));
+    assert_eq!((sizes.prefill.rows, sizes.prefill.waves), (planned.launch.shape.prefill_rows, planned.launch.shape.waves));
+    assert_eq!(planned.pages()? as u64 * PAGE_ROWS as u64, planned.admitted.placement.pool_tokens);
+    assert!(planned.pages()? * PAGE_ROWS >= sizes.context);
+    let marks = planned.inputs.states.iter().map(|states| Ok(states.marks_bytes()? as u64)).sum::<Result<u64>>()?;
+    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks")), (0, marks));
+    assert!(marks > 0 && sizes.host_bytes > 0 && charged(&planned, "host.prefix.") > 0);
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(sizes.host_bytes));
+    // Every routed layer is on a card or on the Sparks, and the mount is charged while loading.
+    let (cards, sparks) = (planned.on_cards(), planned.on_sparks());
+    assert_eq!(cards.len() + sparks.len(), 68);
+    assert!(!sparks.is_empty() && cards.iter().all(|layer| !sparks.contains(layer)));
+    assert!(planned.inputs.weight_load.iter().all(|owner| !owner.id.starts_with("ling33.push.")) && !planned.inputs.weight_load.is_empty());
+    Ok(())
+}
+
+/// The server's plan of a pushed snapshot is the one that `cuteafd plan` shows for it.
+#[test]
+fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
+    for (code, flags, pair) in [(testing::expert_code_4bpw as fn(usize) -> &'static str, &["--peers", SPARKS][..], true),
+        (testing::expert_code_2bpw, &["--rtx-expert-layers", "all"], true)] {
+        let fixture = Fixture::new(code, flags)?;
+        let mounted = fixture.planned()?;
+        fixture.in_sparknest(true)?;
+        let pushed = fixture.planned()?;
+        assert_eq!(matches!(pushed.transfer, Some(Transfer::Pair(_))), pair);
+        assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")) && !pushed.inputs.weight_load.is_empty());
+        // The push changes what loading takes and nothing of the placement.
+        assert_eq!(pushed.admitted.solved.decisions, mounted.admitted.solved.decisions);
+        assert_eq!(pushed.admitted.solved.pool_tokens, mounted.admitted.solved.pool_tokens);
+        let host = |planned: &Planned| planned.admitted.solved.remaining("host", Phase::Load);
+        assert!(host(&pushed).is_some() && host(&pushed) != host(&mounted), "{:?}", host(&pushed));
+
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(register_push_planner);
+        let offline = admission::plan_transfer(&mounted.launch, &mounted.inputs, mounted.admitted.clone())?;
+        assert!(offline.solved == pushed.admitted.solved, "`cuteafd plan` and the server plan a push differently");
+    }
+    Ok(())
+}
+
+/// A push that cannot run ends the start. The mount is not tried instead.
+#[test]
+fn a_push_that_cannot_be_planned_is_no_mounted_launch() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
+    fixture.in_sparknest(false)?;
+    let error = format!("{:#}", fixture.planned().err().context("planned without the shard")?);
+    assert!(error.contains("model.safetensors"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_machine_that_is_too_small_is_refused_with_a_remedy() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
+    let small = Machine { cards: Cards::Planned(vec![16 << 30; 2]), ..machine(&fixture.args) };
+    let error = format!("{:#}", fixture.planned_on(small).err().context("planned on 16 GiB cards")?);
+    assert!(error.contains("Ling-3.3 does not fit") && error.contains("Lower MAX_CONTEXT"), "{error}");
+    Ok(())
+}
+
+/// The launch has the formats that the options name, and INT8 where nothing is said.
+#[test]
+fn the_launch_runs_what_the_options_say() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS, "--kda-state", "bf16", "--mla-kv-cache", "i8"])?;
+    let planned = fixture.planned()?;
+    assert_eq!((planned.launch.kda_state.label(), planned.launch.kv_cache.to_string().as_str()), ("bf16", "i8"));
+    assert_eq!(planned.inputs.kda_state.label(), "bf16");
+    for (phase, Decode { core, routed }) in planned.launch.activations() { assert!(core.is_int8() && routed.is_int8(), "{phase}"); }
+    let exact = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS, "--exl3-decode", "core:exact,rtx:int8"])?.planned()?;
+    let [_, (_, decode)] = exact.launch.activations();
+    assert!(!decode.core.is_int8() && decode.routed.is_int8());
+    Ok(())
+}
+
+/// The first launch this server starts: the 2 bpw package with every expert layer on two cards. Its plan has nothing for
+/// Sparks, and a budget for the experts of each card.
+#[test]
+fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Result<()> {
+    let planned = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all"])?.planned()?;
+    assert_eq!((planned.launch.bank.sparks, planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
+    assert!(planned.admit_sparks(&[])?.is_none());
+    let budgets = budget::available(&planned.admitted.solved, "rtx", 2)?;
+    assert!(budgets.len() == 2 && budgets.iter().all(|&bytes| bytes > 0 && bytes <= 96 << 30), "{budgets:?}");
+    let error = budget::available(&planned.admitted.solved, "rtx", 3).unwrap_err();
+    assert!(error.to_string().contains("no budget rtx2"), "{error:#}");
+    Ok(())
+}
+
+/// What no layout has is refused without the library: the path of these launches names none. So is a launch whose
+/// Sparks nobody has measured. Peers of a launch with every layer on the cards hold nothing and stop nothing.
+#[test]
+fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
+    let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
+    let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
+    let six = format!("{three},192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441");
+    for (peers, message) in [(three, "not on 3"), (&six, "cannot run on 6 Sparks"), (SPARKS, "needs the memory of every Spark")] {
+        let error = refusal(&["--peers", peers])?;
+        assert!(error.contains(message) && !error.contains("/n.so"), "{peers}: {error}");
+    }
+    for peers in [SPARKS, three] {
+        let error = refusal(&["--rtx-expert-layers", "all", "--peers", peers])?;
+        assert!(error.contains("/n.so") && !error.contains("Sparks"), "{error}");
+    }
+    Ok(())
+}
+
+/// A cache of no entries is no cache: no marks on the cards, no slots for them, and no main memory for copies.
+#[test]
+fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all", "--prefix-cache-entries", "0"])?;
+    let planned = fixture.planned()?;
+    let sizes = planned.sizes()?;
+    assert_eq!((sizes.marks, sizes.host_bytes, planned.inputs.mark_slots, planned.inputs.host_prefix.quota_bytes), (0, 0, 0, 0));
+    for states in &planned.inputs.states { assert_eq!(states.marks_bytes()?, 0); }
+    assert_eq!((charged(&planned, ".marks"), charged(&planned, "host.prefix."), charged(&planned, "prefix")), (0, 0, 0));
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
+    Ok(())
+}

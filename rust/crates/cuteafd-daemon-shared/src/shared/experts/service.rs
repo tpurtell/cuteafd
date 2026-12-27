@@ -823,15 +823,52 @@ impl Fitq2SparkSource {
                     qwen4_catalog: None,
                 })
             }
+            "ling33" => {
+                use cuteafd_loader_ling33::families::ling33::{catalog::{routed_prefix, Catalog}, routed};
+                let catalog = Catalog::open(view)?;
+                let layers = catalog.cfg.routed_layers();
+                // `packages` and `clamp10_package_directory` divide the layers at 64.
+                for &layer in &layers {
+                    let expected = if layer < 64 { ExpertGeometry::LING33_UNCLAMPED } else { ExpertGeometry::LING33_CLAMP10 };
+                    ensure!(catalog.cfg.geometry(layer) == Some(expected), "Ling-3.3-flash layer {layer} does not run {expected:?}");
+                }
+                let programs = catalog.routed_programs(view)?;
+                Ok(Self {
+                    family: "ling33",
+                    view: view.clone(),
+                    geometry: routed::GEOMETRY,
+                    layer_prefixes: layers.into_iter().map(|layer| (layer, routed_prefix(layer))).collect(),
+                    tiers: programs.bits().to_vec(),
+                    abi: programs.abi(),
+                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
+                    qwen4_catalog: None,
+                })
+            }
             other => anyhow::bail!(
                 "native FITQ 2.0 Spark expert worker does not support family {other:?} \
-                 (supported: glm5_flash, glm54, hy4_flash, qwen4_moe, nemochonk)"
+                 (supported: glm5_flash, glm54, hy4_flash, ling33, qwen4_moe, nemochonk)"
             ),
         }
     }
 
     /// `(ep_groups, routed_tp)` split for `world` Spark ranks.
     pub(super) fn ep_tp(&self, world: usize) -> Result<(usize, usize)> {
+        if self.family == "ling33" {
+            return match world {
+                1 => Ok((1, 1)),
+                2 => Ok((1, 2)),
+                4 => Ok((2, 2)),
+                6 => anyhow::bail!(
+                    "ling33 native FITQ 2.0 Spark worker does not support world=6 \
+                     (1280 % 6 != 0 && 512 % 6 != 0); use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2)"
+                ),
+                _ => anyhow::bail!(
+                    "ling33 native FITQ 2.0 Spark worker does not support world={world} \
+                     (supported: {:?}); use 2 Sparks (EP1xTP2) or 4 Sparks (EP2xTP2)",
+                    self.supported_worlds
+                ),
+            };
+        }
         ensure!(
             self.supported_worlds.contains(&world),
             "{} native FITQ 2.0 Spark worker does not support world={world} (supported: {:?})",
@@ -853,10 +890,46 @@ impl Fitq2SparkSource {
         ensure!(self.abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots
             && self.tiers.iter().all(|code| class.menu().contains(code)),
             "FITQ 2.0 slot class {}, which the coordinator chose, does not decode this checkpoint", class.name());
-        let directory = self.package_directory(config)?;
-        ensure!(directory.is_dir(), "the coordinator runs the experts with FITQ 2.0 slot class {}, and this Spark's build \
-            has no such programs: {} is missing", class.name(), directory.display());
+        let packages = self.packages(config)?;
+        // Without a selection the rank holds every layer, so every package.
+        let held: Vec<&cuteafd_core::ExpertPackage> = match config.selected_layers.as_deref() {
+            Some(layers) => cuteafd_core::ExpertPackage::held(&packages, layers).into_iter().map(|(entry, _)| entry).collect(),
+            None => packages.iter().collect(),
+        };
+        for entry in held {
+            ensure!(entry.package.is_dir(), "the coordinator runs the experts with FITQ 2.0 slot class {}, and this Spark's build \
+                has no such programs: {} is missing", class.name(), entry.package.display());
+        }
         Ok(())
+    }
+
+    fn package_directory_for_family(
+        &self,
+        config: &NativeExpertServiceConfig,
+        pkg_family: &str,
+    ) -> PathBuf {
+        let pkg = crate::shared::experts::exl3::package_name_for(
+            pkg_family,
+            config.fitq_slot_class.map_or(&self.tiers, |class| class.menu()),
+            cuteafd_loader_io::Exl3Codebook::FitqF32,
+        );
+        let layout = format!("tp{}-rank{}", config.world, config.rank);
+        crate::shared::experts::exl3::aot_package_layout(
+            config.library.parent().unwrap_or(std::path::Path::new(".")),
+            &pkg,
+            &layout,
+        )
+    }
+
+    /// Secondary `ling33_clamp10` package directory for Ling-3.3-flash layers `64..72`
+    /// (`silu_post_clamp(10.0)`), when using installed packages beside `config.library`.
+    #[cfg(test)]
+    pub(super) fn clamp10_package_directory(
+        &self,
+        config: &NativeExpertServiceConfig,
+    ) -> Option<Result<PathBuf>> {
+        (self.family == "ling33" && config.exl3_aot_dir.is_none())
+            .then(|| Ok(self.package_directory_for_family(config, "ling33_clamp10")))
     }
 
     /// Resolve this rank's local SM121 FITQ 2.0 package layout directory (`tp{world}-rank{rank}`).
@@ -864,32 +937,141 @@ impl Fitq2SparkSource {
         if let Some(dir) = &config.exl3_aot_dir {
             return Ok(dir.clone());
         }
-        let pkg_family = self.geometry.family().with_context(|| {
-            format!(
-                "{} FITQ 2.0 geometry {:?} has no registered EXL3 package family",
-                self.family, self.geometry
-            )
-        })?;
-        let pkg = crate::shared::experts::exl3::package_name_for(
-            pkg_family,
-            config.fitq_slot_class.map_or(&self.tiers, |class| class.menu()),
-            cuteafd_loader_io::Exl3Codebook::FitqF32,
-        );
-        let layout = format!("tp{}-rank{}", config.world, config.rank);
-        Ok(crate::shared::experts::exl3::aot_package_layout(
-            config.library.parent().unwrap_or(std::path::Path::new(".")),
-            &pkg,
-            &layout,
-        ))
+        let pkg_family = if self.family == "ling33" {
+            "ling33_unclamped"
+        } else {
+            self.geometry.family().with_context(|| {
+                format!(
+                    "{} FITQ 2.0 geometry {:?} has no registered EXL3 package family",
+                    self.family, self.geometry
+                )
+            })?
+        };
+        Ok(self.package_directory_for_family(config, pkg_family))
+    }
+
+    /// The deployment's full list of [`cuteafd_core::ExpertPackage`] entries for this rank
+    /// (1 entry for single-activation families; `[Unclamped(L4..63), Clamp10(L64..71)]` for Ling-3.3).
+    pub(super) fn packages(
+        &self,
+        config: &NativeExpertServiceConfig,
+    ) -> Result<Vec<cuteafd_core::ExpertPackage>> {
+        use cuteafd_core::{ExpertGeometry, ExpertPackage};
+        if self.family == "ling33" {
+            let unclamped_dir = self.package_directory(config)?;
+            let clamp10_dir = match &config.exl3_aot_dir {
+                None => self.package_directory_for_family(config, "ling33_clamp10"),
+                Some(dir) => {
+                    // If `--exl3-aot-dir` points inside a `ling33_unclamped` package tree, resolve the
+                    // sibling `ling33_clamp10` layout; otherwise keep `dir` so any active clamp10 layer
+                    // fails closed on activation mismatch.
+                    let sibling = dir.parent().and_then(|pkg| {
+                        let name = pkg.file_name()?.to_str()?;
+                        let layout = dir.file_name()?;
+                        name.strip_prefix("ling33_unclamped").map(|suffix| {
+                            pkg.with_file_name(format!("ling33_clamp10{suffix}")).join(layout)
+                        })
+                    });
+                    sibling.unwrap_or_else(|| dir.clone())
+                }
+            };
+            let unclamped_layers: Vec<usize> = self
+                .layer_prefixes
+                .keys()
+                .copied()
+                .filter(|&layer| layer < 64)
+                .collect();
+            let clamp10_layers: Vec<usize> = self
+                .layer_prefixes
+                .keys()
+                .copied()
+                .filter(|&layer| layer >= 64)
+                .collect();
+            let entries = vec![
+                ExpertPackage {
+                    geometry: ExpertGeometry::LING33_UNCLAMPED,
+                    package: unclamped_dir,
+                    layers: unclamped_layers,
+                },
+                ExpertPackage {
+                    geometry: ExpertGeometry::LING33_CLAMP10,
+                    package: clamp10_dir,
+                    layers: clamp10_layers,
+                },
+            ];
+            ExpertPackage::check(&entries)?;
+            return Ok(entries);
+        }
+        let entries = vec![ExpertPackage {
+            geometry: self.geometry,
+            package: self.package_directory(config)?,
+            layers: self.layer_prefixes.keys().copied().collect(),
+        }];
+        ExpertPackage::check(&entries)?;
+        Ok(entries)
+    }
+
+    /// Validate every active entry in `packages` covering `selected_layers` against SM121 `[12, 1]`,
+    /// Option-C `fitq2_routed_layout`, `fitq_abi == 1`, output dtype, and per-entry activation/limit,
+    /// returning the single consistent `ExpertTileOrder`.
+    pub(super) fn validate_packages_and_tile_order(
+        &self,
+        config: &NativeExpertServiceConfig,
+        packages: &[cuteafd_core::ExpertPackage],
+        selected_layers: &[usize],
+    ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
+        cuteafd_core::ExpertPackage::check_cover(packages, selected_layers)?;
+        let mut order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
+        for (entry, _) in cuteafd_core::ExpertPackage::held(packages, selected_layers) {
+            // Both of a deployment's packages have one geometry key: name the directory and the activation.
+            let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry)
+                .with_context(|| format!("expert package {} ({:?})", entry.package.display(), entry.geometry.activation))?;
+            if let Some(prev) = order {
+                ensure!(
+                    prev == entry_order,
+                    "{} Spark rank {} package {} tile order {entry_order:?} disagrees with {prev:?}",
+                    self.family,
+                    config.rank,
+                    entry.package.display()
+                );
+            } else {
+                order = Some(entry_order);
+            }
+        }
+        order.context("FITQ 2.0 Spark worker had no active expert package for selected layers")
     }
 
     /// Validate every required capacity manifest inside `directory` against SM121 `[12, 1]`,
     /// Option-C `fitq2_routed_layout`, `fitq_abi == 1`, `output_dtype == "bf16"`, and
     /// no row-addressed segments, returning the single consistent `ExpertTileOrder`.
+    /// For `ling33`, validates both `ling33_unclamped` (`L4..63`) and `ling33_clamp10` (`L64..71`).
+    #[cfg(test)]
     pub(super) fn validate_package_and_tile_order(
         &self,
         config: &NativeExpertServiceConfig,
         directory: &std::path::Path,
+    ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
+        let order = self.validate_directory_for_geometry(config, directory, self.geometry)?;
+        if let Some(clamp_dir) = self.clamp10_package_directory(config).transpose()? {
+            let clamp_order = self.validate_directory_for_geometry(
+                config,
+                &clamp_dir,
+                cuteafd_core::ExpertGeometry::LING33_CLAMP10,
+            )?;
+            ensure!(
+                clamp_order == order,
+                "Ling-3.3-flash Spark rank {} clamp10 tile order {clamp_order:?} disagrees with unclamped {order:?}",
+                config.rank
+            );
+        }
+        Ok(order)
+    }
+
+    fn validate_directory_for_geometry(
+        &self,
+        config: &NativeExpertServiceConfig,
+        directory: &std::path::Path,
+        geometry: cuteafd_core::ExpertGeometry,
     ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
         use crate::shared::experts::exl3::{
             execution::{Exl3Epilogue, Exl3Execution, Exl3RowPolicy},
@@ -910,12 +1092,12 @@ impl Fitq2SparkSource {
             config.rank,
             directory.display()
         );
-        let expected_output = if self.geometry.fp32_combined_reply() {
+        let expected_output = if geometry.fp32_combined_reply() {
             "fp32"
         } else {
             "bf16"
         };
-        let row_policy = Exl3RowPolicy::for_geometry(self.geometry);
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let caps = programs.capacities(row_policy, config.capacity as usize)?;
         ensure!(
             !caps.is_empty(),
@@ -959,7 +1141,7 @@ impl Fitq2SparkSource {
             }
             Exl3Execution::validate_fitq2_manifest(
                 &meta,
-                self.geometry,
+                geometry,
                 cap,
                 routed_tp,
                 ep_groups,
@@ -3520,7 +3702,11 @@ mod fitq2_service_tests {
                 let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
                 assert_eq!(admitted.join("m1"), root.path().join(package).join(&layouts[rank]));
                 let (_, plan) = source.plan_rank_staging(&config, ExpertTileOrder::InputMajor)?;
-                let mut modules = WarmModules::Fitq2 { modules: None, directory: admitted.clone(), prepared: None };
+                let mut modules = WarmModules::Fitq2 {
+                    modules: None,
+                    packages: source.packages(&config)?,
+                    prepared: None,
+                };
                 assert_eq!(plan.residencies.len(), 2);
                 for residency in plan.residencies {
                     let tiers = residency.tiers.clone();
@@ -4542,6 +4728,324 @@ mod fitq2_service_tests {
                     &view, "glm54")?;
                 assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
             }
+        }
+        Ok(())
+    }
+
+    /// Ling-3.3-flash FITQ 2.0 Spark worker: EP1xTP1 (1 Spark), EP1xTP2 (2 Sparks),
+    /// EP2xTP2 (4 Sparks, `ep_rank = rank / 2`, `tp_rank = rank % 2`), dual-activation
+    /// `ling33_unclamped` (`L4..63`, `silu`) + `ling33_clamp10` (`L64..71`, `silu_post_clamp(10.0)`),
+    /// and fail-closed 6-Spark refusal.
+    #[test]
+    fn ling33_spark_ep_tp_dual_activation_and_six_spark_refusal() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+        use cuteafd_loader::plan::testing::{ling33_dense_code_4bpw, ling33_expert_code_4bpw, write_ling33_stock_package};
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, RoutedProjectionKind};
+        use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
+        use cuteafd_loader_plan::plan::spark_executions::admit_family;
+
+        let dir = tempfile::tempdir()?;
+        write_ling33_stock_package(dir.path(), ling33_dense_code_4bpw, ling33_expert_code_4bpw, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let programs = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false };
+        let caps = programs.capacities(Exl3RowPolicy::for_geometry(ExpertGeometry::LING33_UNCLAMPED), 4096)?;
+        assert!(!caps.contains(&128), "Ling-3.3 INT8 decode must never require m128: {caps:?}");
+        let executions = admit_family("ling33", &caps, Some(64), 4096, 1)?;
+        let model = ModelAdmission::for_clients(
+            ExpertGeometry::LING33_UNCLAMPED,
+            SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?,
+            1,
+            executions,
+        )?;
+        let order = ExpertTileOrder::InputMajor;
+        let class = SlotClass::H;
+
+        let write_pkg = |root: &std::path::Path, geometry: ExpertGeometry, tp: usize, ep: usize| -> Result<()> {
+            for &cap in &caps {
+                let mut doc = slot_export_manifest(geometry, tp, ep, class, programs.slot_kernel(cap), order, [12, 1], "bf16", cap);
+                if geometry == ExpertGeometry::LING33_CLAMP10 {
+                    doc["activation"] = serde_json::json!("silu_post_clamp");
+                }
+                let out = root.join(programs.export(cap));
+                std::fs::create_dir_all(&out)?;
+                std::fs::write(out.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+            }
+            Ok(())
+        };
+
+        for (world, expected_ep, expected_tp) in [(1usize, 1usize, 1usize), (2, 1, 2), (4, 2, 2)] {
+            for rank in 0..world {
+                let mut config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
+                config.capacity = 4096;
+                config.bf16_ingress = false;
+                let experts = Experts::open(&config, &view, "ling33")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected FITQ 2.0 worker") };
+                assert_eq!(source.ep_tp(world)?, (expected_ep, expected_tp));
+                let unclamped_dir = source.package_directory(&config)?;
+                let clamp10_dir = source.clamp10_package_directory(&config).unwrap()?;
+                write_pkg(&unclamped_dir, ExpertGeometry::LING33_UNCLAMPED, expected_tp, expected_ep)?;
+                write_pkg(&clamp10_dir, ExpertGeometry::LING33_CLAMP10, expected_tp, expected_ep)?;
+
+                let select = |layers: &[usize]| -> Result<WorkerSelection> {
+                    let identity = WorkerIdentity::from_view_programs(
+                        &view,
+                        ExpertGeometry::LING33_UNCLAMPED,
+                        crate::shared::spark_topology::world(world)?,
+                        None,
+                        None,
+                    )?;
+                    Ok(WorkerSelection::new(identity, layers)?
+                        .with_model(model.clone())?
+                        .with_fitq_programs(programs)?
+                        .with_fitq_slot_class(class))
+                };
+                // Dense layer 3 must be refused; routed layers spanning unclamped (4, 63) and clamp10 (64, 71) succeed.
+                assert!(experts.admit_selection(&mut config, &select(&[3])?).is_err());
+                experts.admit_selection(&mut config, &select(&[4, 63, 64, 71])?)?;
+                assert_eq!(source.validate_package_and_tile_order(&config, &unclamped_dir)?, order);
+
+                let (staged, plan) = source.plan_rank_staging(&config, order)?;
+                assert_eq!(staged.len(), 4);
+                assert_eq!((plan.ep_groups, plan.routed_tp), (expected_ep, expected_tp));
+                let expected_ep_rank = rank / expected_tp;
+                let expected_tp_rank = rank % expected_tp;
+                let expected_experts = 512 / expected_ep;
+                let expected_width = 1280 / expected_tp;
+                for (_, layer_plan) in &staged {
+                    assert_eq!(layer_plan.experts, expected_experts);
+                    cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block(
+                        layer_plan,
+                        expected_ep_rank,
+                        expected_ep,
+                        512,
+                    )?;
+                    assert_eq!(layer_plan.local_intermediate, expected_width);
+                    assert_eq!(layer_plan.intermediate_start, expected_tp_rank * expected_width);
+                    // FITQ writes an expert's gate over its up in one record, and each rank reads its rows of both halves.
+                    let start = expected_tp_rank * expected_width;
+                    let prefix = format!("{}.experts.{}", layer_plan.layer_prefix, expected_ep_rank * expected_experts);
+                    let read: Vec<_> = layer_plan.projections[..3].iter()
+                        .map(|p| (p.kind, p.record_name.clone(), p.global_shape, p.s_row_range.clone(), p.in_sign_range.clone())).collect();
+                    assert_eq!(read, [
+                        (RoutedProjectionKind::Gate, format!("{prefix}.gate_up"), [2560, 4096], start..start + expected_width, 0..4096),
+                        (RoutedProjectionKind::Up, format!("{prefix}.gate_up"), [2560, 4096], 1280 + start..1280 + start + expected_width, 0..4096),
+                        (RoutedProjectionKind::Down, format!("{prefix}.down"), [4096, 1280], 0..4096, start..start + expected_width),
+                    ]);
+                }
+
+                // Swapping unclamped activation into clamp10 package must fail closed.
+                if world == 4 && rank == 0 {
+                    let pkgs = source.packages(&config)?;
+                    cuteafd_core::ExpertPackage::check_process(&pkgs, ExpertGeometry::LING33_UNCLAMPED)?;
+                    cuteafd_core::ExpertPackage::check_process(&pkgs, ExpertGeometry::LING33_CLAMP10)?;
+                    assert!(cuteafd_core::ExpertPackage::check_process(&pkgs, ExpertGeometry::GLM5_FLASH).is_err());
+                    assert_eq!(source.validate_packages_and_tile_order(&config, &pkgs, &[4, 63, 64, 71])?, order);
+
+                    write_pkg(&clamp10_dir, ExpertGeometry::LING33_UNCLAMPED, expected_tp, expected_ep)?;
+                    assert!(source.validate_package_and_tile_order(&config, &unclamped_dir).is_err());
+                    assert!(source.validate_packages_and_tile_order(&config, &pkgs, &[4, 63, 64, 71]).is_err());
+                    // When only unclamped layers (4, 63) are selected, Clamp10 isn't bound/checked.
+                    assert_eq!(source.validate_packages_and_tile_order(&config, &pkgs, &[4, 63])?, order);
+                    write_pkg(&clamp10_dir, ExpertGeometry::LING33_CLAMP10, expected_tp, expected_ep)?;
+                }
+            }
+        }
+
+        // End-to-end 4-Spark EP2xTP2 multi-package SparkAdmission::plan_fitq2_packages vs
+        // backend::fitq2_workspace equality: 2 active packages (L4..71) vs 1 active package (L64..71).
+        {
+            use crate::shared::experts::service::modules::Fitq2PreparedRank;
+            use crate::shared::placement::{
+                Fitq2RemoteSparkRankInput, Fitq2SparkPackagesRankInput, SparkAdmission,
+            };
+            use cuteafd_core::ExpertPackage;
+            use cuteafd_loader_io::Exl3Codebook;
+            use cuteafd_loader_placement::placement::SparkWorkingSet;
+
+            let world = 4usize;
+            let budget = 128usize << 30;
+            let mut rank_configs = Vec::with_capacity(world);
+            let mut rank_pkgs = Vec::with_capacity(world);
+            for rank in 0..world {
+                let mut cfg = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
+                cfg.capacity = 4096;
+                cfg.bf16_ingress = false;
+                let experts = Experts::open(&cfg, &view, "ling33")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected FITQ 2.0 worker") };
+                let identity = WorkerIdentity::from_view_programs(
+                    &view,
+                    ExpertGeometry::LING33_UNCLAMPED,
+                    crate::shared::spark_topology::world(world)?,
+                    None,
+                    None,
+                )?;
+                let sel = WorkerSelection::new(identity, &[4, 63, 64, 71])?
+                    .with_model(model.clone())?
+                    .with_fitq_programs(programs)?
+                    .with_fitq_slot_class(class);
+                experts.admit_selection(&mut cfg, &sel)?;
+                rank_pkgs.push(source.packages(&cfg)?);
+                rank_configs.push(cfg);
+            }
+
+            let admit_subset = |spark_layers: &[usize]| -> Result<(SparkAdmission, Vec<usize>)> {
+                let mut staged_by_rank = Vec::with_capacity(world);
+                let mut worker_ws = Vec::with_capacity(world);
+                for rank in 0..world {
+                    let mut cfg = rank_configs[rank].clone();
+                    cfg.selected_layers = Some(spark_layers.to_vec());
+                    let experts = Experts::open(&cfg, &view, "ling33")?;
+                    let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected FITQ 2.0 worker") };
+                    let (staged, rank_plan) = source.plan_rank_staging(&cfg, order)?;
+                    let prepared = Fitq2PreparedRank {
+                        packages: rank_pkgs[rank].clone(),
+                        exports: cfg.exl3_exports(Exl3Codebook::FitqF32)?,
+                        staged_layers: staged.clone(),
+                        rank_plan,
+                    };
+                    worker_ws.push(backend::fitq2_workspace(&cfg, &prepared)?);
+                    staged_by_rank.push(staged.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
+                }
+                let working = SparkWorkingSet {
+                    rtx_layers: Vec::new(),
+                    spark_layers: spark_layers.to_vec(),
+                    spark_ranks: world,
+                    prefill_lanes: 1,
+                };
+                let inputs: Vec<Fitq2SparkPackagesRankInput<'_>> = (0..world)
+                    .map(|r| Fitq2SparkPackagesRankInput {
+                        plans: &staged_by_rank[r],
+                        packages: &rank_pkgs[r],
+                        device_budget: budget,
+                    })
+                    .collect();
+                let admitted = SparkAdmission::plan_fitq2_packages(
+                    &view,
+                    &rank_pkgs[0],
+                    &working,
+                    world,
+                    model.clone(),
+                    programs,
+                    &inputs,
+                )?;
+                Ok((admitted, worker_ws))
+            };
+
+            let (both_adm, both_worker_ws) = admit_subset(&[4, 63, 64, 71])?;
+            let (clamp_adm, clamp_worker_ws) = admit_subset(&[64, 71])?;
+            let both_owners = both_adm.execution_owners().context("missing 2-pkg owners")?;
+            let clamp_owners = clamp_adm.execution_owners().context("missing 1-pkg owners")?;
+            for r in 0..world {
+                assert_eq!(
+                    both_owners[r].total().unwrap() as usize,
+                    both_worker_ws[r],
+                    "rank {r}: coordinator plan_fitq2_packages and Spark worker fitq2_workspace must agree (2 packages)"
+                );
+                assert_eq!(
+                    clamp_owners[r].total().unwrap() as usize,
+                    clamp_worker_ws[r],
+                    "rank {r}: coordinator plan_fitq2_packages and Spark worker fitq2_workspace must agree (1 package)"
+                );
+                assert!(
+                    both_owners[r].device_bytes > clamp_owners[r].device_bytes,
+                    "rank {r}: 2 active packages must charge private allocations of both ({} vs {})",
+                    both_owners[r].device_bytes,
+                    clamp_owners[r].device_bytes
+                );
+                assert_eq!(
+                    both_owners[r].pinned_bytes, clamp_owners[r].pinned_bytes,
+                    "rank {r}: pinned route staging is shared once across packages"
+                );
+            }
+
+            // Remote-worker multi-package admission accepts valid entries and fails closed on bad entries.
+            let mut staged_all = Vec::with_capacity(world);
+            for rank in 0..world {
+                let experts = Experts::open(&rank_configs[rank], &view, "ling33")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected FITQ 2.0 worker") };
+                let (staged, _) = source.plan_rank_staging(&rank_configs[rank], order)?;
+                staged_all.push(staged.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
+            }
+            let working_all = SparkWorkingSet {
+                rtx_layers: Vec::new(),
+                spark_layers: vec![4, 63, 64, 71],
+                spark_ranks: world,
+                prefill_lanes: 1,
+            };
+            let remote_inputs: Vec<Fitq2RemoteSparkRankInput<'_>> = (0..world)
+                .map(|r| Fitq2RemoteSparkRankInput {
+                    plans: &staged_all[r],
+                    workspace_bound: both_owners[r],
+                    device_budget: budget,
+                })
+                .collect();
+            SparkAdmission::plan_fitq2_remote_workers_packages(
+                &view,
+                &rank_pkgs[0],
+                &working_all,
+                world,
+                model.clone(),
+                programs,
+                &remote_inputs,
+            )?;
+
+            // Negative fail-closed tests: uncovered layer, doubly-covered layer, non-activation geometry mismatch.
+            let mut uncovered = rank_pkgs[0].clone();
+            uncovered[1].layers.retain(|&l| l != 64);
+            let err_uncovered = format!(
+                "{:#}",
+                SparkAdmission::plan_fitq2_remote_workers_packages(
+                    &view, &uncovered, &working_all, world, model.clone(), programs, &remote_inputs
+                )
+                .err()
+                .context("expected uncovered layer refusal")?
+            );
+            assert!(err_uncovered.contains("layer 64"), "uncovered error must name layer 64: {err_uncovered}");
+
+            let mut twice = rank_pkgs[0].clone();
+            twice[0].layers.push(64);
+            let err_twice = format!(
+                "{:#}",
+                SparkAdmission::plan_fitq2_remote_workers_packages(
+                    &view, &twice, &working_all, world, model.clone(), programs, &remote_inputs
+                )
+                .err()
+                .context("expected doubly-covered layer refusal")?
+            );
+            assert!(
+                err_twice.contains("both cover layer 64"),
+                "doubly-covered error must name layer 64: {err_twice}"
+            );
+
+            let mut bad_geom = rank_pkgs[0].clone();
+            bad_geom[1].geometry = ExpertGeometry { intermediate: 2560, ..ExpertGeometry::LING33_CLAMP10 };
+            let err_geom = format!(
+                "{:#}",
+                SparkAdmission::plan_fitq2_remote_workers_packages(
+                    &view, &bad_geom, &working_all, world, model.clone(), programs, &remote_inputs
+                )
+                .err()
+                .context("expected non-activation geometry mismatch refusal")?
+            );
+            assert!(
+                err_geom.contains("differs from") && err_geom.contains("i2560"),
+                "geometry mismatch error must name package & geometry: {err_geom}"
+            );
+            let _ = ExpertPackage::check(&rank_pkgs[0])?;
+        }
+
+        // Fail-closed 6-Spark refusal citing 1280 % 6 != 0 && 512 % 6 != 0 and recommending 2 or 4 Sparks.
+        let cfg1 = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?;
+        let experts = Experts::open(&cfg1, &view, "ling33")?;
+        let err6 = format!("{:#}", experts.require_wire(crate::shared::spark_topology::world(6)?).unwrap_err());
+        assert!(
+            err6.contains("1280 % 6 != 0") && err6.contains("512 % 6 != 0") && err6.contains("2 Sparks") && err6.contains("4 Sparks"),
+            "unexpected 6-Spark refusal: {err6}"
+        );
+        for unsupported in [3usize, 5, 7, 8] {
+            assert!(experts.require_wire(crate::shared::spark_topology::world(unsupported)?).is_err(), "{unsupported}");
         }
         Ok(())
     }

@@ -842,7 +842,7 @@ impl Opened {
                     .collect()
             };
             if gpus == 1 {
-                let package = &rtx_preflight[0].package;
+                let package = rtx_preflight[0].package()?;
                 tracing::info!(
                     requested = %args.fitq_prefill,
                     resolved = ?rtx_policy,
@@ -876,7 +876,7 @@ impl Opened {
             } else {
                 let mut owners: Vec<Box<dyn RtxExpertLayer + 'a>> = Vec::with_capacity(2);
                 for rank in 0..2 {
-                    let package = &rtx_preflight[rank].package;
+                    let package = rtx_preflight[rank].package()?;
                     if rank == 0 {
                         tracing::info!(
                             requested = %args.fitq_prefill,

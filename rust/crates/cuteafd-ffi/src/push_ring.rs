@@ -22,12 +22,8 @@ pub struct RegisteredRing<'a> {
     registered: bool,
 }
 impl<'a> RegisteredRing<'a> {
-    /// `tag` names what the pushed bytes are staged for (`Staging`, owner such
-    /// as `experts/spark-push-ring`); the registered mapping is recorded under
-    /// it as host-registered memory and retired after a successful unregister.
-    #[track_caller]
-    pub fn new(library: &'a NativeLibrary, slots: usize, slot_bytes: usize,
-        tag: crate::memory_ledger::Tag) -> Result<Self> {
+    /// What [`Self::new`] registers.
+    pub fn registered_bytes(slots: usize, slot_bytes: usize) -> Result<usize> {
         ensure!(
             (1..=4096).contains(&slots)
                 && slot_bytes >= 4096
@@ -35,9 +31,16 @@ impl<'a> RegisteredRing<'a> {
                 && slot_bytes % 4096 == 0,
             "invalid RDMA push ring geometry"
         );
-        let bytes = slots
-            .checked_mul(slot_bytes)
-            .context("push ring size overflow")?;
+        slots.checked_mul(slot_bytes).context("push ring size overflow")
+    }
+
+    /// `tag` names what the pushed bytes are staged for (`Staging`, owner such
+    /// as `experts/spark-push-ring`); the registered mapping is recorded under
+    /// it as host-registered memory and retired after a successful unregister.
+    #[track_caller]
+    pub fn new(library: &'a NativeLibrary, slots: usize, slot_bytes: usize,
+        tag: crate::memory_ledger::Tag) -> Result<Self> {
+        let bytes = Self::registered_bytes(slots, slot_bytes)?;
         let _diagnostic_guard = crate::memory_ledger::load_diagnostic::host_request(bytes, tag, crate::memory_ledger::Space::Host)?;
         let name = CString::new("weight-push")?;
         // SAFETY: valid NUL-terminated name; ownership of the new fd is transferred once.

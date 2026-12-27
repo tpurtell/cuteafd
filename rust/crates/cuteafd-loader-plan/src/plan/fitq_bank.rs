@@ -14,7 +14,7 @@ use cuteafd_loader_placement::{
         fitq_prefill::{Policy, Request, ROUTED_DECODE_ROWS},
         fitq_programs::Int8Programs,
     },
-    serving_capacity::{exl3_workspace_bytes, Exl3Epilogue},
+    serving_capacity::Exl3Epilogue,
 };
 use serde_json::Value;
 use std::{
@@ -172,13 +172,35 @@ pub fn spark_program_workspace_bound(
     programs: RoutedPrograms,
     manifests: impl Fn(&[u32]) -> Result<Vec<Value>>,
 ) -> Result<SparkWorkspaceBytes> {
+    spark_packages_workspace_bound(geometry, executions, programs, |caps| Ok(vec![manifests(caps)?]))
+}
+
+/// Multi-package version of [`spark_program_workspace_bound`]: sizes shared scratch once (widest
+/// package) plus the private allocations of every bound package
+/// ([`cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align`]).
+pub fn spark_packages_workspace_bound(
+    geometry: ExpertGeometry,
+    executions: &SparkExecutions,
+    programs: RoutedPrograms,
+    manifests: impl Fn(&[u32]) -> Result<Vec<Vec<Value>>>,
+) -> Result<SparkWorkspaceBytes> {
+    use cuteafd_loader_placement::serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout};
     programs.check_spark_executions(executions)?;
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     executions
         .workspace_bytes(|extent| -> Result<OwnerBytes> {
             let caps = programs.capacities(row_policy, extent.capacity as usize)?;
-            let scratch = exl3_workspace_bytes(&manifests(&caps)?, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)
-                .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?;
+            let packages = manifests(&caps)?;
+            let refs: Vec<&[Value]> = packages.iter().map(Vec::as_slice).collect();
+            let scratch = Exl3WorkspaceLayout::from_packages_with_align(
+                &refs,
+                !geometry.exl3_bf16_input(),
+                Exl3Epilogue::Sum,
+                Exl3WorkspaceAlign::Standard,
+            )
+            .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?
+            .bytes()
+            .map_err(|e| anyhow::anyhow!("Spark offline workspace overflow: {e}"))?;
             exl3_singleton_owner_bytes(scratch, geometry, extent)
         })?
         .context("FITQ 2.0 Spark offline workspace overflow")
@@ -261,6 +283,34 @@ impl RoutedLayout {
             self.geometry.swiglu_limit(),
             self.geometry.key()
         );
+        let expected_activation = match self.geometry.activation() {
+            cuteafd_core::FfnActivation::SiluBf16Product { .. }
+            | cuteafd_core::FfnActivation::SiluFp32Once => "silu",
+            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
+            cuteafd_core::FfnActivation::Situ { .. } => "situ",
+            cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
+            cuteafd_core::FfnActivation::Relu2 => "relu2",
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+        };
+        if let Some(activation) = manifest.get("activation") {
+            ensure!(
+                activation == expected_activation,
+                "{}: activation {} differs from {:?} of {}",
+                path.display(),
+                activation,
+                expected_activation,
+                self.geometry.key()
+            );
+        } else if matches!(
+            self.geometry.activation(),
+            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. }
+        ) {
+            bail!(
+                "{}: {} requires explicit activation=\"{expected_activation}\" in manifest",
+                path.display(),
+                self.geometry.key()
+            );
+        }
         ensure!(
             manifest.get("compute") == Some(&serde_json::json!(expected_compute)),
             "{}: compute target {:?} != {expected_compute:?} (requires exact SM{} manifest)",

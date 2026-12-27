@@ -334,6 +334,48 @@ impl Exl3WorkspaceLayout {
         Ok(Self { owners, bindings })
     }
 
+    /// Several expert packages bound on one lane, each given as its capacities' manifests: every shared scratch
+    /// buffer once, as wide as the widest package needs it, and the private owners of every package, since two
+    /// compiled programs never share counters, an accumulator or a LUT. One package is
+    /// [`Self::from_manifests_with_align`] unchanged; with more, the private owners and views of package `n` are
+    /// named `package.{n}.…`.
+    pub fn from_packages_with_align(
+        packages: &[&[Value]],
+        fp8_k32: bool,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<Self, CacheGeometryError> {
+        let mut layouts = packages.iter()
+            .map(|manifests| Self::from_manifests_with_align(manifests, fp8_k32, epilogue, align))
+            .collect::<Result<Vec<_>, _>>()?;
+        if layouts.len() < 2 {
+            return layouts.pop().ok_or_else(|| invalid("packages", "no expert package"));
+        }
+        let private = |n: usize, name: &str| match name.strip_prefix("shared.") {
+            Some(_) => name.to_owned(),
+            None => format!("package.{n}.{name}"),
+        };
+        let mut shared = BTreeMap::<String, (u64, String)>::new();
+        let (mut owners, mut bindings) = (Vec::new(), Vec::new());
+        for (n, layout) in layouts.into_iter().enumerate() {
+            for owner in layout.owners {
+                if owner.name.starts_with("shared.") {
+                    let widest = shared.entry(owner.name.clone()).or_insert((0, owner.dtype.clone()));
+                    if widest.1 != owner.dtype {
+                        return Err(invalid(&owner.name, "expert packages share this scratch buffer with conflicting dtypes"));
+                    }
+                    widest.0 = widest.0.max(owner.bytes);
+                } else {
+                    owners.push(Exl3WorkspaceOwner { name: private(n, &owner.name), ..owner });
+                }
+            }
+            bindings.extend(layout.bindings.into_iter().map(|binding| Exl3WorkspaceBinding {
+                name: private(n, &binding.name), backing: private(n, &binding.backing), bytes: binding.bytes }));
+        }
+        owners.extend(shared.into_iter().map(|(name, (bytes, dtype))| Exl3WorkspaceOwner { name, bytes, dtype }));
+        Ok(Self { owners, bindings })
+    }
+
     pub fn bytes(&self) -> Result<u64, CacheGeometryError> {
         sum(
             "EXL3 capacity arenas",
@@ -782,6 +824,44 @@ mod layout_tests {
 
     /// #1053 (a4): a slot-class binary's absent-slot guard is a 64 B private owner right after
     /// its LUT, receipted as the next storage index; a paired export has none.
+    #[test]
+    fn packages_share_the_widest_scratch_and_keep_their_private_owners() {
+        let package = |scratch: u64, zeroed: u64, lut: u64| -> Vec<Value> {
+            [1u64, 64].into_iter().map(|rows| serde_json::json!({"capacity": rows, "hidden": 8,
+                "trellis_lut": {"bytes": lut}, "buffers": {
+                    "scratch": {"bytes": scratch * rows, "dtype": "f16", "allocation": "scratch", "zero_on_create": false},
+                    "workspace": {"bytes": zeroed, "dtype": "i32", "allocation": "workspace", "zero_on_create": true}}})).collect()
+        };
+        let plan = |packages: &[&[Value]]| Exl3WorkspaceLayout::from_packages_with_align(packages, true, Exl3Epilogue::Sum,
+            Exl3WorkspaceAlign::Standard);
+        let (plain, clamped) = (package(100, 48, 32), package(80, 64, 32));
+        // One package is the plan of its manifests, names and order included.
+        let one = Exl3WorkspaceLayout::from_manifests(&plain, true, Exl3Epilogue::Sum).unwrap();
+        assert_eq!(plan(&[&plain]).unwrap(), one);
+        // Two: scratch and wire once at the widest, both packages' counters and LUTs.
+        let both = plan(&[&plain, &clamped]).unwrap();
+        let owners: Vec<_> = both.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)).collect();
+        assert_eq!(owners, [("package.0.capacity.1.storage.workspace", 48), ("package.0.capacity.1.trellis_lut", 32),
+            ("package.0.capacity.64.storage.workspace", 48), ("package.0.capacity.64.trellis_lut", 32),
+            ("package.1.capacity.1.storage.workspace", 64), ("package.1.capacity.1.trellis_lut", 32),
+            ("package.1.capacity.64.storage.workspace", 64), ("package.1.capacity.64.trellis_lut", 32),
+            ("shared.scratch", 6400), ("shared.wire", 64 * 8 * 2)]);
+        let private = |layout: &Exl3WorkspaceLayout| layout.private_bytes().unwrap();
+        let alone = plan(&[&clamped]).unwrap();
+        assert_eq!(both.bytes().unwrap(), one.bytes().unwrap() + private(&alone));
+        assert!(both.bytes().unwrap() > one.bytes().unwrap().max(alone.bytes().unwrap()));
+        // Whichever comes first, the scratch is the widest one's.
+        assert_eq!(plan(&[&clamped, &plain]).unwrap().bytes().unwrap(), both.bytes().unwrap());
+        assert!(both.bindings.iter().any(|view| view.name == "package.1.capacity.64.view.workspace"
+            && view.backing == "package.1.capacity.64.storage.workspace"));
+        assert!(both.bindings.iter().any(|view| view.name == "package.1.capacity.64.view.scratch" && view.backing == "shared.scratch"));
+        let mut other = clamped.clone();
+        other[0]["buffers"]["scratch"]["dtype"] = "f32".into();
+        other[1]["buffers"]["scratch"]["dtype"] = "f32".into();
+        assert!(plan(&[&plain, &other]).unwrap_err().to_string().contains("conflicting dtypes"));
+        assert!(plan(&[]).is_err());
+    }
+
     #[test]
     fn slot_exports_plan_their_sentinel_after_the_lut() {
         let mut slot = manifest(1, 64);

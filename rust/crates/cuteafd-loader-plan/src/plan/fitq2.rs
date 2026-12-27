@@ -26,6 +26,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const UNAVAILABLE_HINT: &str = "Native FITQ 2.0 weight staging is unavailable in this build";
 
+/// Log when a dense INT8 decode 2-way pair stack program is absent and falls back to individual
+/// matrix INT8 decode programs (fires during both `cuteafd plan` and server startup).
+pub fn log_dense_stack_fallback(family: &str, gpu: usize, detail: &str) {
+    tracing::info!(
+        target: "cuteafd::dense_stack",
+        family,
+        gpu,
+        detail,
+        "dense INT8 decode pair stack program unavailable; using individual matrix programs"
+    );
+}
+
 /// Layout on one participating device for each dense projection.
 pub type DenseSlices = BTreeMap<String, DenseSlice>;
 
@@ -2061,5 +2073,65 @@ mod tests {
         apply_executable(&mut report_with_encoder, with_encoder)?;
         assert_eq!(report_with_encoder.encoder, Some(spark_encoder));
         Ok(())
+    }
+
+    #[test]
+    fn log_dense_stack_fallback_emits_info_event() {
+        use std::sync::{Arc, Mutex};
+        use tracing::{
+            field::{Field, Visit},
+            level_filters::LevelFilter,
+            span::{Attributes, Id, Record},
+            Event, Level, Metadata, Subscriber,
+        };
+
+        struct Capture(Arc<Mutex<Vec<(String, String)>>>);
+        struct Fields(Vec<String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push(format!("{}={value:?}", field.name()));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push(format!("{}={value}", field.name()));
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::INFO
+            }
+            fn max_level_hint(&self) -> Option<LevelFilter> {
+                Some(LevelFilter::INFO)
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut f = Fields(Vec::new());
+                event.record(&mut f);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.metadata().target().to_owned(), f.0.join(" ")));
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&captured)), || {
+            log_dense_stack_fallback("ling33", 1, "card 1: fitq_q4k6 K4096 N[5120, 5120] fallback");
+        });
+        let events = captured.lock().unwrap();
+        assert!(
+            events.iter().any(|(target, body)| {
+                target == "cuteafd::dense_stack"
+                    && body.contains("family=ling33")
+                    && body.contains("gpu=1")
+                    && body.contains("fitq_q4k6 K4096 N[5120, 5120]")
+            }),
+            "expected cuteafd::dense_stack INFO event, captured: {events:?}"
+        );
     }
 }

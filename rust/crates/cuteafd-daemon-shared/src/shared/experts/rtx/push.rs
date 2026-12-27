@@ -47,6 +47,46 @@ pub fn load_alone_with_media<'a, T>(snapshot: &std::path::Path,
     Ok(owners)
 }
 
+/// The receive ring of one coordinator rank, in any group.
+pub fn ring_bytes() -> Result<usize> {
+    use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES)
+}
+
+/// The group of `SparkAdmission::load_fitq2_core_routed` for a layout without Sparks: the cards hold every expert.
+pub fn load_fitq2_alone<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    devices: [crate::shared::memory::device::Device<'d>; N],
+    layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+    sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>)
+    -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    load_fitq2_alone_at(view, devices, layouts, contract, dense_host_bytes, sets, None)
+}
+
+fn load_fitq2_alone_at<'d, const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    devices: [crate::shared::memory::device::Device<'d>; N],
+    layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+    sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>, socket: Option<String>)
+    -> Result<Vec<crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    use crate::shared::memory::{push_fitq2_dense, push_fitq2_exact::CoordinatorWeights};
+    let policy = PushPolicy::for_snapshot(view.snapshot())?;
+    ensure!(policy == PushPolicy::Required, "a FITQ push without Sparks requires SparkNest");
+    ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d| d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
+        "FITQ needs one or two distinct coordinator devices in one library");
+    let mut core = std::array::from_fn(|_| None);
+    let planned = policy.plan(|| {
+        let dense = push_fitq2_dense::prepare(view, layouts, devices, Some(contract), dense_host_bytes, &mut core)?;
+        let push = CoordinatorPush::prepare_alone_group(view.snapshot(), None, N, CoordinatorExperts::fitq2_sets(sets), socket,
+            Some(view.clone()))?;
+        Ok((dense, push))
+    })?;
+    let (dense, push) = planned.context("required FITQ group was not planned")?;
+    let (received, ()) = push.receive_sets_with(devices.to_vec(), None, 0, Some(Ok(dense)), || ());
+    let received = policy.committed(received)?.context("required FITQ group did not commit")?;
+    CoordinatorWeights::committed(core, std::array::from_fn(|_| None), received)
+}
+
 /// A coordinator rank's logical space: its dense operands (a family-provided
 /// destination) in `[0, base)`, then the TP2 expert arena (device bytes, then
 /// its host validation tail) from `base`, then the dense destination's staged
@@ -299,7 +339,7 @@ fn receive_sets_rank<'a, D: PushDestination<Delivered = ()>>(
             })
         }).collect::<Result<Vec<_>>>()?;
         let arena = if arena.is_empty() { None } else { Some(Sets::new(arena)?) };
-        let ring_bytes = slots.checked_mul(slot_bytes).context("push ring bytes overflow")?;
+        let ring_bytes = RegisteredRing::registered_bytes(slots, slot_bytes)?;
         let ring = join_stage(group, rank, device.id, "host-ring registration", ring_bytes,
             || RegisteredRing::new(library, slots, slot_bytes, Tag::staging("experts/rtx-push-ring"))
                 .map_err(|source| PushStartupError::StagingAllocation { device: device.id,
@@ -601,7 +641,6 @@ struct HostStagingBound {
 }
 
 fn sets_host_envelope(plans: &[&[CoordinatorExpertPlan]], dense: &[super::dense::HostStaging]) -> Result<HostStagingBound> {
-    use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     ensure!(dense.is_empty() || dense.len() == plans.len(), "push dense host rank identity");
     let sum = |plans: &[CoordinatorExpertPlan], bytes: fn(&CoordinatorExpertPlan) -> Result<usize>| -> Result<u64> {
         plans.iter().try_fold(0u64, |total, plan| total.checked_add(u64::try_from(bytes(plan)?)?)
@@ -611,7 +650,7 @@ fn sets_host_envelope(plans: &[&[CoordinatorExpertPlan]], dense: &[super::dense:
     let dense = (0..plans.len()).map(|rank| dense.get(rank).map_or(Ok(0), |p| p.bytes())
         .and_then(|bytes| Ok(u64::try_from(bytes)?))).collect::<Result<Vec<_>>>()?;
     let retained = plans.iter().map(|plans| sum(plans, CoordinatorExpertPlan::retained_host_bytes)).collect::<Result<Vec<_>>>()?;
-    let rings = (plans.len() * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES) as u64;
+    let rings = (plans.len() * ring_bytes()?) as u64;
     let total = expert.iter().chain(&dense).chain(&retained).try_fold(rings, |sum, bytes|
         sum.checked_add(*bytes).context("coordinator push host staging extent overflow"))?;
     Ok(HostStagingBound { total, expert, dense, retained })

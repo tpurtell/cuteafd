@@ -1012,8 +1012,39 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
         covered.insert("glm54");
     }
 
-    // ling33 opens no checkpoint before #1394, which replaces this line with its case.
-    covered.insert("ling33");
+    // 27. ling33 (stock FITQ 2.0 with kv_a + 111 decoded vision matrices, full fq2..fq6+plain8 dense ladder)
+    {
+        let src = tempfile::tempdir().unwrap();
+        cuteafd_loader_ling33::families::ling33::testing::write_stock_package(
+            src.path(),
+            cuteafd_loader_ling33::families::ling33::testing::dense_code_4bpw,
+            cuteafd_loader_ling33::families::ling33::testing::expert_code_4bpw,
+            |_| {},
+        );
+        for name in ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "preprocessor_config.json"] {
+            std::fs::write(src.path().join(name), b"{}").unwrap();
+        }
+        let (dst, _, copied) = verify_copy_only_open(
+            "ling33",
+            src.path(),
+            CoreView::Original,
+            None,
+            &[coord_media[0], ReadRole::Vision, ReadRole::Spark { rank: 0, world: 4 }],
+            &["config.json", "fitq_manifest.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
+                "chat_template.jinja", "generation_config.json", "preprocessor_config.json"],
+        );
+        let required = copied.iter().filter(|name| name.ends_with(".safetensors") || matches!(name.as_str(),
+            "config.json" | "fitq_manifest.json" | "model.safetensors.index.json")).collect::<Vec<_>>();
+        assert!(required.len() > 3, "{required:?}");
+        for name in required {
+            let (file, aside) = (dst.path().join(name), dst.path().join("aside"));
+            std::fs::rename(&file, &aside).unwrap();
+            assert!(open_role(dst.path(), coord_all[0]).is_err(), "ling33 opened without {name}");
+            std::fs::rename(&aside, &file).unwrap();
+        }
+        open_role(dst.path(), coord_all[0]).unwrap();
+        covered.insert("ling33");
+    }
 
     let registered: BTreeSet<&'static str> = family_registry::registry().iter().map(|f| f.id()).collect();
     assert_eq!(
