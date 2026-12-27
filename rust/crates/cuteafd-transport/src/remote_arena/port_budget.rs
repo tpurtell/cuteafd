@@ -17,7 +17,9 @@
 //!
 //! Writes (page saves) take a credit too, so that they have a class and stop for a drained
 //! device, but they do not count against the read limits: those were measured for what the
-//! port receives, and the engine paces its writes itself.
+//! port receives, and the engine paces its writes itself. A write announced with
+//! [`PortBudget::waiting_write`] that has waited [`TURN_AFTER`] behind higher classes gets
+//! through, one at a time; that is apart from the turns of reads.
 //!
 //! Two cards share a port one at a time. While work of the same class waits for the other
 //! card, the card that has the port takes reads of up to [`Limits::read_bytes`] in all and
@@ -91,7 +93,7 @@ impl Account {
     fn busy(&self) -> bool { self.requests > 0 || self.writes.iter().any(|entry| entry.1 > 0) }
 }
 #[derive(Debug, Clone, Copy)]
-struct Waiter { id: u64, class: Class, device: i32, since: Instant }
+struct Waiter { id: u64, class: Class, device: i32, since: Instant, write: bool }
 #[derive(Debug, Clone, Copy)]
 struct Claim { class: Class, device: i32, until: Instant }
 #[derive(Default)]
@@ -99,8 +101,9 @@ struct Inner {
     out: [Account; CLASSES],
     waiters: Vec<Waiter>,
     next_waiter: u64,
-    /// When each class last got a read.
+    /// When each class last got a read, and when a write.
     granted: [Option<Instant>; CLASSES],
+    written: [Option<Instant>; CLASSES],
     /// The device that got the last read, and the bytes granted to it since it took the port.
     last: Option<i32>,
     taken: usize,
@@ -112,8 +115,8 @@ struct Inner {
 impl Inner {
     fn reads(&self) -> usize { self.out.iter().map(|account| account.requests).sum() }
     fn closed(&self) -> bool { self.unproven }
-    /// Waiters that count: a drained device's are passed over.
-    fn ready(&self) -> impl Iterator<Item = &Waiter> { self.waiters.iter().filter(|waiter| !self.draining.contains(&waiter.device)) }
+    /// Waiters for reads that count: a drained device's are passed over.
+    fn ready(&self) -> impl Iterator<Item = &Waiter> { self.waiters.iter().filter(|waiter| !waiter.write && !self.draining.contains(&waiter.device)) }
     /// Whether `device` may get the next read of `class`, as far as the other card goes.
     /// `window` is what a card may take while the other one waits with the same class.
     fn device_turn(&self, class: Class, device: i32, window: usize) -> bool {
@@ -199,11 +202,15 @@ impl PortBudget {
     /// credit, a lower class gets no new one for another device, and this class gets there
     /// only what is left of that device's window.
     pub fn waiting(self: &Arc<Self>, class: Class, device: i32) -> Waiting { self.waiting_at(Instant::now(), class, device) }
-    fn waiting_at(self: &Arc<Self>, since: Instant, class: Class, device: i32) -> Waiting {
+    fn waiting_at(self: &Arc<Self>, since: Instant, class: Class, device: i32) -> Waiting { self.announce(since, class, device, false) }
+    /// A write of `class` from `device` is ready. It holds back nothing; its age gives the
+    /// write its turn behind higher classes.
+    pub fn waiting_write(self: &Arc<Self>, class: Class, device: i32) -> Waiting { self.announce(Instant::now(), class, device, true) }
+    fn announce(self: &Arc<Self>, since: Instant, class: Class, device: i32, write: bool) -> Waiting {
         let mut inner = self.lock();
         inner.next_waiter += 1;
         let id = inner.next_waiter;
-        inner.waiters.push(Waiter { id, class, device, since });
+        inner.waiters.push(Waiter { id, class, device, since, write });
         Waiting { budget: Arc::clone(self), id }
     }
 
@@ -257,12 +264,22 @@ impl PortBudget {
     }
 
     /// A credit for one write from CUDA device `device` (a page save). It gives the write its
-    /// class and stops it for a drained device; the read limits do not apply to it.
-    pub fn try_write(self: &Arc<Self>, class: Class, device: i32) -> Option<Credit> {
+    /// class and stops it for a drained device; the read limits do not apply to it. Behind a
+    /// higher class it is `None`, until a write announced for this device has waited
+    /// [`TURN_AFTER`]: then one gets through.
+    pub fn try_write(self: &Arc<Self>, class: Class, device: i32) -> Option<Credit> { self.try_write_at(Instant::now(), class, device) }
+    fn try_write_at(self: &Arc<Self>, now: Instant, class: Class, device: i32) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
         if inner.draining.contains(&device) { return None; }
-        if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) { return None; }
+        if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) {
+            let from = |waiter: &Waiter| inner.written[me].map_or(waiter.since, |written| written.max(waiter.since));
+            let due = inner.out[me].writes.iter().all(|entry| entry.1 == 0) && inner.waiters.iter().any(|waiter| {
+                waiter.write && waiter.class == class && waiter.device == device && now.saturating_duration_since(from(waiter)) >= TURN_AFTER
+            });
+            if !due { return None; }
+        }
+        inner.written[me] = Some(now);
         *count(&mut inner.out[me].writes, device) += 1;
         Some(Credit { budget: Arc::clone(self), class, rank: 0, device, bytes: 0, write: true })
     }
@@ -585,6 +602,30 @@ mod tests {
         let first = port.try_read(Class::Prefix, 0, 1, 128 << 10).expect("card 1, at the narrow limits");
         assert!(port.try_read(Class::Prefix, 1, 1, 128 << 10).is_none(), "one Spark");
         drop(first);
+    }
+
+    #[test]
+    fn a_waiting_save_gets_through_constant_misses_apart_from_the_read_turns() {
+        let (port, start) = (budget(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // A save that is only announced holds back no read.
+        let save = port.announce(at(0), Class::Prefix, 0, true);
+        assert!(port.try_read_at(at(0), Class::Pull, 0, 0, PIECE).is_some());
+        let _misses = port.waiting(Class::Miss, 0);
+        let _miss = port.try_read_at(at(0), Class::Miss, 0, 0, 4096).unwrap();
+        let _pull = port.waiting_at(at(0), Class::Pull, 0);
+        assert!(port.try_write_at(at(0), Class::Prefix, 0).is_none() && port.try_write_at(at(99), Class::Prefix, 0).is_none());
+        assert!(port.try_write_at(at(100), Class::Prefix, 1).is_none(), "the save waits for card 0");
+        let first = port.try_write_at(at(100), Class::Prefix, 0).expect("waited 100 ms: one save, with a miss still out");
+        assert!(port.try_write_at(at(300), Class::Prefix, 0).is_none(), "one at a time");
+        // The pull's read turn is its own: the save did not use it up, nor the other way round.
+        let piece = port.try_read_at(at(100), Class::Pull, 1, 0, PIECE).expect("the read turn");
+        drop((first, piece));
+        assert!(port.try_write_at(at(199), Class::Prefix, 0).is_none());
+        assert!(port.try_write_at(at(200), Class::Prefix, 0).is_some());
+        // Without an announced save nothing ages.
+        drop(save);
+        assert!(port.try_write_at(at(900), Class::Prefix, 0).is_none());
     }
 
     #[test]
