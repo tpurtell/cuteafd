@@ -56,6 +56,13 @@ pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
     Ok(())
 }
 
+/// CUDA context and loaded programs of each card, as the server samples them before its weights. With two cards
+/// both contexts are larger. The same in all thirteen starts of 2026-12-27 on RTX PRO 6000 (jobs 38140 to 39156),
+/// with and without Sparks, drafter and tower; bucketed decode graphs load 2 MiB less.
+pub(crate) fn runtime_baseline(cards: usize) -> &'static [(u64, u64)] {
+    if cards == 1 { &[(601_096_192, 98_566_144)] } else { &[(613_679_104, 98_566_144), (596_901_888, 123_731_968)] }
+}
+
 /// The program manifest of a plan. The packages of the experts lie beside it.
 pub(crate) fn installed_programs(options: &cuteafd_loader_plan::plan::layout::LayoutOptions) -> &Path {
     options.workspace_manifest.as_deref().unwrap_or_else(|| Path::new("/opt/cuteafd/share/PROGRAMS.json"))

@@ -2379,6 +2379,10 @@ fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
         let layout = report.memory_layout.as_ref().context("no layout")?;
         let planned: Vec<_> = layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark)
             .map(|device| charges(&device.items)).collect();
+        // `context_bytes` of the servers' "runtime inventory" lines (jobs 39045, 39069 and 39156).
+        let runtime: Vec<u64> = layout.devices.iter().filter(|device| device.kind == DeviceKind::Rtx)
+            .map(|device| device.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Runtime && item.group == "context+modules").map(|item| item.bytes).sum()).collect();
+        assert_eq!(runtime, if gpus == 1 { vec![699_662_336] } else { vec![712_245_248, 720_633_856] }, "{at}");
         let sparks = if cards == 4 { 0 } else { world };
         assert_eq!(planned.len(), sparks, "{at}");
         assert_eq!(sparks > 0, report.spark_rank_share > 0.0, "{at}");
