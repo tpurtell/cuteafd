@@ -311,7 +311,7 @@ pub(super) fn prepare_prefix_cache<'a>(
     arenas: super::prefix::Arenas<'a>,
     draft: bool,
     admitted: &mut super::admission::Admitted,
-    staged: Option<crate::shared::prefix::cuda_copy::StagedChunks>,
+    staged: super::admission::StagedPrefix<'a>,
     shared_remote_ctx: Option<std::sync::Arc<cuteafd_transport::remote_arena::NativeArenaContext>>,
 ) -> Result<PrefixCache<'a>> {
     let prefix = &args.prefix;
@@ -333,7 +333,8 @@ pub(super) fn prepare_prefix_cache<'a>(
         admitted.host.prefix_bytes
     };
     let enabled = prefix.host_cache_bytes.enabled() && entries > 0 && bytes > 0;
-    ensure!(staged.is_none() || enabled && !spark_kv, "staged V4.1 prefix tier changed after admission");
+    ensure!(staged.snapshots.is_none(), "snapshot streams were not transferred to the V4.1 cache");
+    ensure!(staged.slabs.is_none() || enabled && !spark_kv, "staged V4.1 prefix tier changed after admission");
     let host = if enabled {
         // Fail closed under `local`/`auto` if `HOST_CACHE_PLACEMENT=spark` is set without an active Spark KV grant.
         let mut config = prefix.host_config_for_placement(
@@ -389,19 +390,14 @@ pub(super) fn prepare_prefix_cache<'a>(
                 crate::shared::prefix::HostCopyEngine::Remote,
             )?
         } else {
-            // SAFETY: `buffers` is empty — EVERY registered V4.1 source-cache plane and mark arena
-            // is passed as a strong `Rc<Allocation<'a>>` in `owners`.
-            let mut engine = unsafe {
-                crate::shared::prefix::HostTier::build(
-                    cuteafd_core::remote_arena::HostCachePlacementMode::Local,
-                    lib.as_ref(),
-                    &[],
-                    owners,
-                    Vec::new(),
-                    None,
-                )
-            }?;
-            if let Some(slabs) = staged {
+            // All registered buffers have strong owners. Retain those owners
+            // through teardown, whether the copy queues were staged or not.
+            use crate::shared::prefix::HostCopyEngine;
+            let mut engine = match staged.copies {
+                Some(streams) => HostCopyEngine::Cuda(streams.register(owners)?),
+                None => HostCopyEngine::registered_owned(lib, owners)?,
+            };
+            if let Some(slabs) = staged.slabs {
                 ensure!(slabs.matches(config.chunk_bytes as usize, (config.bytes / config.chunk_bytes) as usize),
                     "V4.1 prefix geometry changed after admission");
                 engine.adopt(slabs)?;
