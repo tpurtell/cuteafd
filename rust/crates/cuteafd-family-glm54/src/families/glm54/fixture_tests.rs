@@ -715,6 +715,8 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
             let mut backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
             if args.decode_graphs {
                 // A first step runs without graphs before any is made: no program's first launch falls into their measured growth.
+                // Only recorded launches are events.
+                fixture.record_program_launches(library)?;
                 let before = fixture.events()?.len();
                 backend.record_graphs(reserves, None)?;
                 let events = fixture.events()?;
