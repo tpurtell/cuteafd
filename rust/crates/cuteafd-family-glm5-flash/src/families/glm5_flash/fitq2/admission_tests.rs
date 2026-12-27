@@ -1800,45 +1800,64 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         assert!(pending.push.is_none());
         pending.mount(&cfg, &admitted, &devices, Default::default())?;
     }
-    // A pushed target takes none yet, from wherever it comes.
+    // So does a pushed target: a drafter that is pushed too, or one from a mount.
     push::mark_namespace(dir.path())?;
-    for split in [true, false] {
-        args.tp2_dflash = split;
-        let (input, mut process) = with_drafter(&args, input.clone(), draft.path(), Some(split))?;
-        process.push_required = true;
-        let error = runtime::prepare_tp2(&args, &view, input, 188, process).err().context("started")?.to_string();
-        assert!(error.contains("push loading of the target does not take a drafter"), "{split}: {error}");
-    }
-    (args.draft, args.tp2_dflash) = (None, false);
-    let (input, mut process) = with_drafter(&args, input, draft.path(), None)?;
-    process.push_required = true;
+    let local = tempfile::tempdir_in(fixture.directory())?;
+    cuteafd_loader_glm5_flash::plan::testing::write_dflash2(local.path(), cfg.vocab_size);
     let tower = crate::shared::vision::TowerSpec::glm_flash_view(&view, 4096)?;
-    process.encoders.push(cuteafd_loader_plan::plan::encoder::EncoderPlacement {
-        kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu: 1 },
+    let on_card = |gpu| cuteafd_loader_plan::plan::encoder::EncoderPlacement {
+        kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu },
         weights: tower.native.weight_bytes,
         scratch: cuteafd_loader_glm5_flash::plan::layout::glm5_flash::GLM_FLASH_ENCODER_SCRATCH_BYTES,
         replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
-    });
-    let (mut pushed, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
-    assert!(pending.push.is_some() && pending.workers.is_none());
-    let owners = &pushed.solved.facts.allocations;
-    assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
-    // Both cards receive together. Their transforms fit inside each card's
-    // ring footprint and start only after that ring has been unregistered.
-    let ring = crate::shared::experts::rtx::push::ring_bytes()? as u64;
-    for rank in 0..2 {
-        for name in ["pinned_peak", "tables", "routed_tail", "routed_coverage"] {
-            let id = format!("glmf.fitq2.push.{rank}.{name}");
-            let mut matches = owners.iter().filter(|a| a.id == id);
-            let owner = matches.next().with_context(|| id.clone())?;
-            assert!(matches.next().is_none() && owner.bytes > 0, "{id}");
-            if name == "pinned_peak" {
-                assert_eq!(owner.bytes, ring);
-                assert_eq!(owner.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+    };
+    push::register_push_pricer();
+    for (split, from) in [(None, &draft), (Some(true), &draft), (Some(false), &draft), (Some(true), &local), (Some(false), &local)] {
+        args.draft = split.map(|_| from.path().to_owned());
+        args.tp2_dflash = split == Some(true);
+        let (input, mut process) = with_drafter(&args, input.clone(), from.path(), split)?;
+        process.encoders.push(on_card(1));
+        let (mounted, _) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
+        process.push_required = true;
+        let (mut pushed, pending) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
+        assert!(pending.push.is_some() && pending.workers.is_none());
+        // The drafter's owners are those of a mounted target, and the KV pool too.
+        let drafter = |admitted: &AdmittedGlmf| admitted.solved.facts.allocations.iter()
+            .filter(|a| ["glmf.draft.", "glm5_flash/draft/", "glmf.load.draft."].iter().any(|id| a.id.starts_with(id))).cloned().collect::<Vec<_>>();
+        assert_eq!(drafter(&pushed), drafter(&mounted), "{split:?}");
+        assert_eq!(drafter(&pushed).is_empty(), split.is_none());
+        assert_eq!(pushed.placement.pool_tokens, mounted.placement.pool_tokens, "{split:?}");
+        let owners = &pushed.solved.facts.allocations;
+        assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
+        // Both cards receive together. Their transforms fit inside each card's
+        // ring footprint and start only after that ring has been unregistered.
+        let ring = crate::shared::experts::rtx::push::ring_bytes()? as u64;
+        for rank in 0..2 {
+            for name in ["pinned_peak", "tables", "routed_tail", "routed_coverage"] {
+                let id = format!("glmf.fitq2.push.{rank}.{name}");
+                let mut matches = owners.iter().filter(|a| a.id == id);
+                let owner = matches.next().with_context(|| id.clone())?;
+                assert!(matches.next().is_none() && owner.bytes > 0, "{id}");
+                if name == "pinned_peak" {
+                    assert_eq!(owner.bytes, ring);
+                    assert_eq!(owner.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+                }
             }
         }
+        // The plan first chooses among the encoder's homes. It then charges what the start with that home charges.
+        let off = cuteafd_loader_plan::plan::encoder::EncoderPlacement {
+            kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Off, weights: 0, scratch: 0, ..on_card(0) };
+        for homes in [vec![on_card(0), on_card(1), off.clone()], vec![on_card(1), off.clone()], vec![off]] {
+            process.encoders = homes;
+            let rtx = local_rtx(&view, &input, &[0, 1], &package, Policy::Exact.into())?;
+            let planned = cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::plan_rtx_push(&view, input.clone(), 188, rtx, process.clone())?;
+            process.encoders = vec![planned.encoder.clone().context("no encoder home")?];
+            let (started, _) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
+            assert_eq!(planned.solved.facts.allocations, started.solved.facts.allocations, "{split:?} {:?}", planned.encoder);
+            assert_eq!(planned.placement.pool_tokens, started.placement.pool_tokens);
+        }
+        pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
     }
-    pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
     Ok(())
 }
 
@@ -2154,17 +2173,24 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     (target.speculation, target.drafter_bytes, target.drafter_weights.0) = (false, 0, 0);
     (target.expert_workspace, target.tp2_workspace) = (0, [0; 2]);
     let mut pools = Vec::new();
-    // Last with a drafter that is pushed, for the same mounted target.
-    for (split, pushed) in [(None, false), (Some(true), false), (Some(false), false), (Some(true), true), (Some(false), true)] {
+    push::register_push_pricer();
+    // First everything mounted, then the drafter pushed, then the target too.
+    for (split, pushed, target_pushed) in [(None, false, false), (Some(true), false, false), (Some(false), false, false),
+        (Some(true), true, false), (Some(false), true, false), (None, true, true), (Some(true), true, true), (Some(false), true, true)] {
         if pushed { push::mark_namespace(kit.draft.path())?; }
+        if target_pushed { push::mark_namespace(view.snapshot())?; }
         let report = plan(split, kit.draft.path())?;
         assert!(report.hints.is_empty(), "{split:?}: {:?}", report.hints);
         let layout = report.memory_layout.as_ref().context("no layout")?;
         args.draft = split.map(|_| kit.draft.path().to_owned());
         args.tp2_dflash = split == Some(true);
-        let (input, process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
-        assert_eq!(process.draft_push.is_some(), pushed);
-        let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process)?;
+        let (input, mut process) = with_drafter(&args, target.clone(), kit.draft.path(), split)?;
+        process.push_required = target_pushed;
+        assert_eq!(process.draft_push.is_some(), split.is_some() && pushed);
+        let read = process.allocations.iter().any(|a| a.id == "glmf.load.draft.file");
+        assert_eq!(read, split.is_some() && !pushed, "only a mounted drafter is read into host memory");
+        let (admitted, pending) = runtime::prepare_tp2(&args, view, input, 188, process)?;
+        assert_eq!(pending.push.is_some(), target_pushed);
         for (rank, (device, started)) in layout.devices.iter().zip(&admitted.placement.items).enumerate() {
             let drafter = |items: &[cuteafd_core::memory_layout::Item]| {
                 let mut items: Vec<_> = items.iter().filter(|i| i.category == Drafter).map(|i| (i.group.clone(), i.format.clone(), i.bytes)).collect();
@@ -2179,8 +2205,8 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     }
     // The one MLA layer is on the second card, so a whole drafter costs this pool nothing.
     assert!(pools[1] < pools[0] && pools[1] < pools[2], "{pools:?}");
-    // How the drafter loads changes nothing after the load.
-    assert_eq!(pools[1..3], pools[3..], "{pools:?}");
+    // How the drafter and the target load changes nothing after the load.
+    assert_eq!((&pools[1..3], &pools[..3]), (&pools[3..5], &pools[5..]), "{pools:?}");
 
     // A drafter that is missing, or lacks its weights, is refused by its path.
     let bare = kit.kit.path().join("bare-drafter");
@@ -2190,13 +2216,6 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
         let report = plan(Some(true), &snapshot)?;
         let named = format!("drafter {}: No such file", snapshot.display());
         assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains(&named)), "{:?}", report.hints);
-    }
-
-    // A pushed target is refused for that, with a drafter or without one.
-    push::mark_namespace(view.snapshot())?;
-    for split in [None, Some(true), Some(false)] {
-        let report = plan(split, kit.draft.path())?;
-        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("push loading")), "{split:?}: {:?}", report.hints);
     }
     Ok(())
 }

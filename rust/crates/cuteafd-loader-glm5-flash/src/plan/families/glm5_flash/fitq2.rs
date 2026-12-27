@@ -184,7 +184,7 @@ pub(crate) fn admit_local(
     options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
     process: crate::placement::families::glm5_flash::admission::ProcessOwners,
 ) -> Result<crate::placement::families::glm5_flash::admission::AdmittedGlmf> {
-    use crate::placement::families::glm5_flash::admission::fitq2::{Rtx, admit_rtx};
+    use crate::placement::families::glm5_flash::admission::fitq2::{Rtx, admit_rtx, plan_rtx_push};
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::{
         placement::rtx_onboard::package_ships_a8,
@@ -229,6 +229,9 @@ pub(crate) fn admit_local(
         requests: requests.into_iter().map(|(name, n)| Ok((name, usize::try_from(n)?))).collect::<Result<_>>()?,
         int8_codes: codes.into_iter().collect(),
     };
+    if process.push_required {
+        return plan_rtx_push(view, input, sms, rtx, process);
+    }
     Ok(admit_rtx(view, input, sms, rtx, process)?.0)
 }
 

@@ -649,11 +649,11 @@ mod tests {
         } }
         let draft = root.path().join("draft");
         std::fs::create_dir_all(&draft)?;
-        std::fs::write(draft.join("config.json"), json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
+        testing::write_drafter(&draft, &json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
             "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":154880,
             "rms_norm_eps":1e-6,"sliding_window":2048,"rope_theta":10000.0,
             "dflash_config":{"target_layer_ids":[0,8,16,24,32],"conv_group_size":16,"selector_rank":256,"block_size":8,
-                "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}).to_string())?;
+                "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}));
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         assert_eq!(input.checkpoint().tensors.len(), 151198);
         assert_eq!(input.checkpoint().tensors.iter().map(|t| t.meta.byte_length).sum::<u64>(), 165621841672);
@@ -1424,11 +1424,11 @@ mod tests {
         }
         let draft = root.join("draft");
         std::fs::create_dir_all(&draft)?;
-        std::fs::write(draft.join("config.json"), json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
+        testing::write_drafter(&draft, &json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
             "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":154880,
             "rms_norm_eps":1e-6,"sliding_window":2048,"rope_theta":10000.0,
             "dflash_config":{"target_layer_ids":[0,8,16,24,32],"conv_group_size":16,"selector_rank":256,"block_size":8,
-                "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}).to_string())?;
+                "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}));
         Ok((manifest_path, draft))
     }
 
