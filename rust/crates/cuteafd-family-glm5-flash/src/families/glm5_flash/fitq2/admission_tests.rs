@@ -1847,14 +1847,38 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
         // The plan first chooses among the encoder's homes. It then charges what the start with that home charges.
         let off = cuteafd_loader_plan::plan::encoder::EncoderPlacement {
             kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Off, weights: 0, scratch: 0, ..on_card(0) };
-        for homes in [vec![on_card(0), on_card(1), off.clone()], vec![on_card(1), off.clone()], vec![off]] {
-            process.encoders = homes;
+        let plan = |process: ProcessOwners| {
             let rtx = local_rtx(&view, &input, &[0, 1], &package, Policy::Exact.into())?;
-            let planned = cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::plan_rtx_push(&view, input.clone(), 188, rtx, process.clone())?;
+            cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::plan_rtx_push(&view, input.clone(), 188, rtx, process)
+        };
+        for homes in [vec![on_card(0), on_card(1), off.clone()], vec![on_card(1), off.clone()], vec![off.clone()]] {
+            process.encoders = homes;
+            let planned = plan(process.clone())?;
             process.encoders = vec![planned.encoder.clone().context("no encoder home")?];
             let (started, _) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
             assert_eq!(planned.solved.facts.allocations, started.solved.facts.allocations, "{split:?} {:?}", planned.encoder);
             assert_eq!(planned.placement.pool_tokens, started.placement.pool_tokens);
+        }
+        // The tower comes through one ring after both cards have given theirs back, so it needs no more host memory than
+        // the target. The plan may choose its home before it prices the receivers: to the byte, no home needs more.
+        if split.is_none() {
+            assert!(tower.push_host_staging()?.bytes()? as u64 <= ring);
+            let with = |homes, free| {
+                let mut process = process.clone();
+                (process.encoders, process.host.1) = (homes, free);
+                process
+            };
+            let starts = |home, free| runtime::prepare_tp2(&args, &view, input.clone(), 188, with(vec![home], free)).is_ok();
+            let (mut short, mut least) = (0, 512 << 30);
+            while least - short > 1 {
+                let middle = short + (least - short) / 2;
+                if starts(off.clone(), middle) { least = middle } else { short = middle }
+            }
+            for (free, fits) in [(least, true), (least - 1, false)] {
+                for home in [on_card(0), on_card(1), off.clone()] { assert_eq!(starts(home, free), fits, "{free}"); }
+                let planned = plan(with(vec![on_card(0), on_card(1), off.clone()], free));
+                assert_eq!(planned.is_ok_and(|plan| plan.encoder.is_some_and(|home| home.vision_on())), fits, "{free}");
+            }
         }
         pending.push.unwrap().check_refusals(&mut pushed, &devices, &package, &pending.plans, &tower)?;
     }
