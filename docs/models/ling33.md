@@ -155,18 +155,22 @@ The speed says little about the finished model: the drafter is missing, and deco
 
 Runs of 27 December 2026 with **the quickly encoded 2-bit package** (142 GiB), INT8 in prefill and decode, no drafter, no decode graphs.
 34 of the 68 expert layers were on the cards, 38 to 71 on the Sparks. With two cards that was set by hand, because the server's own choice
-leaves only one layer to 4 Sparks. The machine that sent the package was busy with other work.
+leaves only one layer to 4 Sparks. The runs with 1 and 2 Sparks are of commit `34da47663e`, those with 4 of `34ea7de688`, which adds the
+expert halves of 4 Sparks. The machine that sent the package was busy with other work.
 
 | | 1 RTX + 1 Spark | 1 RTX + 2 Sparks | 1 RTX + 4 Sparks | 2 RTX + 4 Sparks |
 | --- | --- | --- | --- | --- |
 | Self-test `ling33-golden`, compared cases that are equal | not run | 129 of 129 | 129 of 129 | 129 of 129 |
-| Most likely token as in the FP32 reference, 64 rows of prefill | not compared | 54, mean KL 0.103 | 56, mean KL 0.080 | not compared |
+| Diagnostic against the FP32 reference: same most likely token in 64 rows, mean KL | not compared | 54, 0.103 | 56, 0.080 | not compared |
 | Answers, and going on from the prefix cache | not run | yes | yes | yes |
 | Memory of a Spark when ready, measured and charged | 69.6 of 70.4 GiB | 34.1 of 35.6 GiB | 16.1 of 17.9 GiB | 16.1 of 17.9 GiB |
 
+- The diagnostic takes the last 64 prefill rows of one fixed prompt of 211 tokens. Its KL covers only the tokens that are in both top-1024
+  sets, renormalized over them. It can show a fault in the engine, but it's no quality score: the quality of generated rows with the real
+  packages is still to be measured.
 - 4 Sparks are two pairs with half of the experts each. If all experts of a row lie in one pair, the first expert layer on the Sparks
   gives the same bits as with 2 Sparks.
-- With 2 Sparks and 16-bit prefill, 56 of the 64 tokens were the same as in the reference, with a mean KL of 0.066.
+- With 2 Sparks and 16-bit prefill, the same diagnostic gave 56 rows and 0.066.
 - One start through `run.sh` with 1 RTX + 2 Sparks and `VISION=auto` had the image tower on a Spark. Three requests with pictures (two
   halves in two colours, twice, and a number) were answered correctly.
 
@@ -181,17 +185,18 @@ Loading, for each Spark, with SparkNest 0.11.0 and all files on one NVMe drive o
 A push sends the card its 77 GB at the same time. The goals of 3 GB/s pushed and 2 GB/s mounted were missed. The drive was busy for less than
 half of the time during the pushes, so it isn't the limit. The push is to be measured again with SparkNest 0.11.1 (#1432).
 
-**Prefill units in flight** (#1446). Cold prompts of ordinary text with 8,192 / 16,384 rows, one start for each setting, median of 5 runs in
-rows per second:
+**Prefill units in flight** (#1446), for 1 RTX with FP8 key/value records. Cold prompts of ordinary text with 8,192 / 16,384 rows, one start
+for each setting, median of 5 runs in rows per second:
 
 | Units | 1 Spark | 2 Sparks | 4 Sparks |
 | --- | --- | --- | --- |
 | 1 x 4,096 | 2,773 / 2,754 | 3,140 / 3,134 | 3,616 / 3,652 |
 | 2 x 4,096 | **3,844 / 3,838** | 4,481 / 4,465 | 4,580 / 4,512 |
-| 3 x 2,752, the fixed setting | 3,626 / 3,637 | **4,749 / 4,803** | **5,296 / 5,196** |
+| 3 x 2,752, the default with Sparks | 3,626 / 3,637 | **4,749 / 4,803** | **5,296 / 5,196** |
 | 4 x 2,048 | 3,329 / 3,322 | 4,449 / 4,434 | 5,119 / 5,049 |
 
-The engine's fixed 3 is the best setting with 2 and 4 Sparks. With 1 Spark, 2 units are 6% faster. The fixed 3 stays for every layout.
+3 units were the best setting with 2 and 4 Sparks. With 1 Spark, 2 units were 6% faster. 3 stays the default with Sparks, unless
+`PREFILL_WAVES` sets another number. Without Sparks, and with the block formats `i4m` and `i4m:i8`, it's 1.
 
 ### Distance from an FP32 reference
 

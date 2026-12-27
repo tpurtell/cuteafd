@@ -46,9 +46,8 @@ is a static, CPU-only descriptor. It is registered in `REGISTRY` (`:162`).
 - **`prefill_limits() -> PrefillLimits`**
   ([serving_capacity/prefill_waves.rs](../../rust/crates/cuteafd-loader-placement/src/serving_capacity/prefill_waves.rs)):
   what the family's executor can hold, not a preference: `max_waves`, `min_unit_rows`, `max_unit_rows`,
-  `max_span_rows` and `capacities`. The depth is the same for every family: a fixed `DEPTH` = 3 with Sparks and
-  one unit without. `max_waves` lowers it only where the executor holds fewer units (Ling-3.3-flash and
-  GLM-5.4: 1 with BMS key/value records). See "Waves and the 8192-row reserve" in section 3.
+  `max_span_rows` and `capacities`. No family sets its own default depth: it is `DEPTH` = 3 with Sparks, capped by
+  `max_waves`, and one unit without Sparks. See "Waves and the 8192-row reserve" in section 3.
 - **`open() -> FamilyModel`** (`family.rs:55`), which carries the tensor
   contract (`accepts`, `experts`) and `placement()` (`:70`). `placement()` is
   the family's adapter over the shared solver (section 5).
@@ -274,15 +273,16 @@ is large (≈10 ms at 1024 rows).
 
 ### Waves and the 8192-row reserve
 
-This is all in [loader/serving_capacity/prefill_waves.rs](../../rust/crates/cuteafd-loader/src/serving_capacity/prefill_waves.rs).
+This is all in [serving_capacity/prefill_waves.rs](../../rust/crates/cuteafd-loader-placement/src/serving_capacity/prefill_waves.rs).
 
 - **The reserve and units:** one fixed `RESERVE_ROWS` = 8192 for every
   family, or the planner's fit cap on a card that cannot hold it (the largest
   64-row multiple that fits; never shrunk for KV or onboarded layers). The
-  depth is a fixed `DEPTH` = 3 (TJ 2026-10-28): units of roundup64(reserve / 3)
-  rows, 3 × 2752 = 8256 in the standard reserve (the `RESERVE_ROWS + 64` cap).
-  Zero Sparks use one unit; a family's hard executor capacity
-  (`PrefillLimits::max_waves`, e.g. Qwen 4's two-slot PLE ring) caps it.
+  default depth with Sparks is `DEPTH` = 3 (TJ 2026-10-28): units of
+  roundup64(reserve / 3) rows, 3 × 2752 = 8256 in the standard reserve (the
+  `RESERVE_ROWS + 64` cap). Zero Sparks use one unit; a family's hard executor
+  capacity (`PrefillLimits::max_waves`) caps it, e.g. 1 for Ling-3.3-flash and
+  GLM-5.4 with BMS key/value records.
 - **Pins:** `PREFILL_WAVES`/`PREFILL_ROWS` are plain config for measurement
   arms; a pin either fits or fails with a typed `PrefillError`.
 - **Short prompts:** `waves_used` uses fewer waves when a prompt cannot keep
@@ -290,8 +290,9 @@ This is all in [loader/serving_capacity/prefill_waves.rs](../../rust/crates/cute
   graphs are not recaptured.
 - **Why fixed:** the #762 adaptive controller (calibration, serving
   re-tests, per-call re-cut, four admitted slots) was removed after every
-  measured layout ran best at three and the controller itself cost 5–7%
-  (PLAN "Prefill contract").
+  layout measured for it ran best at three and the controller itself cost 5–7%
+  (PLAN "Prefill contract"). That doesn't hold for every later layout:
+  Ling-3.3-flash with 1 RTX + 1 Spark ran 6% faster with two units (#1446).
 
 **What waves assume of kernels.** A unit's Spark time must scale roughly
 linearly with its rows across the whole 2048–4096 band. If a kernel has a
@@ -302,9 +303,10 @@ The example that exposed this was Step-5's BF16-input FP8 kernel. It switched
 GEMV→GEMM above 2048 rows, costing 33–54% more per row on GB10, so 3 × 2752
 measured slower than 3 × 2048 ([#762 audit](https://github.com/tpurtell/cuteafd/issues/762#issuecomment-6413296191)).
 The guard is the kernel row-curve rule in
-[AGENTS.md "Build and run"](../../AGENTS.md#build-and-run). If a kernel keeps a
-cliff, add a descriptor preference such as `initial_unit_rows` that avoids the
-bad unit.
+[AGENTS.md "Measurement, Fidelity & Kernel Duels"](../../AGENTS.md#measurement-fidelity--kernel-duels). Fix a cliff in the
+kernel. There is no field for a preferred unit: in the standard reserve the
+automatic unit is the widest of `capacities` that fits. `PREFILL_WAVES` and
+`PREFILL_ROWS` pin one for a measurement.
 
 ### Packing short prompts into one unit
 
@@ -653,8 +655,8 @@ the operator before cutting release cards.
    - `decode_lanes`: `One { reason }` until a two-lane A/B wins, and the reason
      must cite the issue;
    - `spark_decode` rows;
-   - `prefill_limits`: only the capacity of the executor; the depth is the
-     fixed 3 for every family;
+   - `prefill_limits`: only the capacity of the executor. The default depth is
+     shared: 3 with Sparks, capped by `max_waves`, and 1 without;
 3. Write the placement adapter: a `PlacementRequest` builder over the shared
    solver (`loader/placement/families/`). Charge every owner with a category
    and group before allocation, and don't run a private pool or onboard policy.
