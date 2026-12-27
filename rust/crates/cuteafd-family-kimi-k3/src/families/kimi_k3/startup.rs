@@ -277,13 +277,8 @@ pub fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>
     load_formats(library, programs, checkpoint, full, cfg, options, formats, checked.as_ref(), None)
 }
 
-/// Only golden prefill can bind the paired BMS readers and writers. The
-/// ordinary projection and index programs are independent of the MLA pages.
-pub(super) fn load_bms_prefill<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
-    programs: &'a cuteafd_ffi::programs::Programs<'a>,
-    checkpoint: &cuteafd_loader_placement::plan::Checkpoint, full: &KimiK3Config,
-    cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
-    use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
+pub(super) fn validate_bms_prefill<const RANKS: usize>(
+    full: &KimiK3Config, cfg: &KimiK3Config, options: &Options<'_, RANKS>) -> Result<()> {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     let routed = options.role == (Role::Golden { skip_routed_experts: false })
         && !options.peers.is_empty() && options.hosted_layers.is_some() && cfg.layers == full.layers;
@@ -298,6 +293,17 @@ pub(super) fn load_bms_prefill<'a, const RANKS: usize>(library: &'a Arc<cuteafd_
         && options.verify_rows == 0 && options.decode_rows == 64
         && options.media.is_none() && options.marks > 0 && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
         "Kimi BMS requires eager TP2 Context golden prefill and exact marks");
+    Ok(())
+}
+
+/// Only golden prefill can bind the paired BMS readers and writers. The
+/// ordinary projection and index programs are independent of the MLA pages.
+pub(super) fn load_bms_prefill<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    checkpoint: &cuteafd_loader_placement::plan::Checkpoint, full: &KimiK3Config,
+    cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
+    use cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole;
+    validate_bms_prefill(full, cfg, &options)?;
     let manifest = serde_json::from_slice(&std::fs::read(options.manifest)?)?;
     let pin: serde_json::Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
     let role = KimiBmsCandidateRole::check_canonical(&manifest,

@@ -339,6 +339,9 @@ impl GoldenArgs {
 
     fn selected_provenance(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Value {
         let mut provenance = self.provenance();
+        if let Some(manifest) = &self.exlr8_manifest {
+            provenance["exlr8_manifest"] = serde_json::json!(manifest);
+        }
         for (name, value) in crate::cli::core_view_settings(view) {
             provenance[name.replace('-', "_")] = serde_json::json!(value);
         }
@@ -702,6 +705,39 @@ fn full_reference(args: &GoldenArgs, cfg: &KimiK3Config) -> Result<cuteafd_bench
     Ok(reference)
 }
 
+struct Scoring {
+    panel: cuteafd_bench::reference::Reference,
+    bms: Option<BmsTarget>,
+}
+
+struct BmsTarget {
+    layout: cuteafd_core::MlaKvLayout,
+    model: String,
+    precision: cuteafd_bench::fidelity_precision::Precision,
+}
+
+impl GoldenArgs {
+    /// Resolve the same active core and expert manifest as the golden loader
+    /// before native startup, including for a headers-only preflight.
+    fn bms_target(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        reference_root: &str) -> Result<Option<BmsTarget>> {
+        let Some(layout) = self.bms_prefill else { return Ok(None); };
+        if let Some(selected) = view.exlr8_v4_manifest() {
+            ensure!(self.exlr8_manifest.as_deref() == Some(selected.name.as_str()),
+                "Kimi BMS expert manifest differs from the selected EXLR8 view");
+        }
+        let model = cuteafd_api::openai::snapshot_model_id(view.snapshot())
+            .unwrap_or_else(|| view.snapshot().display().to_string());
+        let mut settings = vec![serde_json::json!({"name":"core-view", "value":view.mode().name()})];
+        if let Some(manifest) = &self.exlr8_manifest {
+            settings.push(serde_json::json!({"name":"exlr8-manifest", "value":manifest}));
+        }
+        let precision = cuteafd_bench::fidelity_precision::resolve(&model, Some(view.snapshot()),
+            &Value::Array(settings), reference_root, None)?;
+        Ok(Some(BmsTarget { layout, model, precision }))
+    }
+}
+
 fn full_run(args: GoldenArgs) -> Result<()> {
     ensure!(args.last_layer.is_none() || args.skip_routed_experts,
         "Kimi partial --last-layer --nll requires --skip-routed-experts");
@@ -720,8 +756,9 @@ fn full_run(args: GoldenArgs) -> Result<()> {
     args.hosted(&cfg)?;
     let panel = full_reference(&args, &full)?;
     let windows = &panel.windows;
-    let mut provenance = args.selected_provenance(checkpoint.view.as_ref()
-        .context("Kimi golden requires the immutable selected checkpoint view")?);
+    let view = checkpoint.view.as_ref().context("Kimi golden requires the immutable selected checkpoint view")?;
+    let bms = args.bms_target(view, &panel.checkpoint)?;
+    let mut provenance = args.selected_provenance(view);
     if args.last_layer.is_some() {
         provenance["diagnostic_only"] = serde_json::json!(true);
         provenance["partial_prefix"] = serde_json::json!(true);
@@ -742,7 +779,7 @@ fn full_run(args: GoldenArgs) -> Result<()> {
     let output = args.save_logits.as_deref().context("--nll requires --save-logits")?;
     ensure!(!output.try_exists()? && output.parent().is_some_and(Path::is_dir),
         "Kimi logits output needs an existing parent and a new directory");
-    native(&args, &checkpoint, &full, &cfg, Reference { tokens: vec![], hidden: vec![] }, Some(&panel))
+    native(&args, &checkpoint, &full, &cfg, Reference { tokens: vec![], hidden: vec![] }, Some(&Scoring { panel, bms }))
 }
 
 fn forward_chunks(tokens: usize, capacity: usize) -> Result<Vec<std::ops::Range<usize>>> {
@@ -754,7 +791,7 @@ fn forward_chunks(tokens: usize, capacity: usize) -> Result<Vec<std::ops::Range<
 }
 
 fn score_windows(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engine::prefix::RefPagePool,
-    panel: &cuteafd_bench::reference::Reference, capacity: usize,
+    scoring: &Scoring, capacity: usize,
     full: &KimiK3Config, cfg: &KimiK3Config, ownership: &super::startup::Ownership) -> Result<()> {
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     use cuteafd_bench::{fidelity_rows, reference::Fidelity};
@@ -762,6 +799,7 @@ fn score_windows(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engi
     let root = args.save_logits.as_deref().context("--nll requires --save-logits")?;
     std::fs::create_dir(root).context("Kimi logits output must be a new directory")?;
     let provenance = args.loaded_provenance(engine.target_view(), full, cfg, ownership, engine.decode_buckets_active()?);
+    let panel = &scoring.panel;
     let windows = &panel.windows;
     let started = std::time::Instant::now();
     let capture = Capture::new(args, windows, capacity, args.prefill()?.unit_rows as usize,
@@ -822,37 +860,26 @@ fn score_windows(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engi
         pool.release(&pages);
     }
     let score = Fidelity::from_records(records);
-    if let Some(layout) = args.bms_prefill {
-        use cuteafd_bench::{fidelity, fidelity_dataset as dataset, fidelity_precision};
+    if let Some(target) = &scoring.bms {
+        use cuteafd_bench::{fidelity, fidelity_dataset as dataset};
         let seconds = started.elapsed().as_secs_f64();
         let (revision, config, manifest) = if full.dsa.is_some() {
             (dataset::KIMI_K31_REVISION, dataset::KIMI_K31_CONFIG, dataset::KIMI_K31_MANIFEST_SHA256)
         } else {
             (dataset::KIMI_K3_REVISION, dataset::KIMI_K3_CONFIG, dataset::KIMI_K3_MANIFEST_SHA256)
         };
-        let model = cuteafd_api::openai::snapshot_model_id(&args.snapshot)
-            .unwrap_or_else(|| args.snapshot.display().to_string());
-        let precision = fidelity_precision::resolve(&model, Some(&args.snapshot),
-            &serde_json::json!([{"name":"core-view", "value":engine.target_view().mode().name()}]),
-            &panel.checkpoint, None)?;
         let run = fidelity::Run {
-            schema: "cuteafd.fidelity.run/2".into(), arm: layout.label().into(), checkpoint: model,
+            schema: "cuteafd.fidelity.run/2".into(), arm: target.layout.label().into(), checkpoint: target.model.clone(),
             family: Some(full.family_id().into()), set_sha256: panel.set_sha256.clone(),
             reference_sha256: manifest.into(), tier: "quick".into(), path_shape: "prefill-shaped".into(),
             kl_kind: "reference-top1024-plus-tail".into(), verify_rows: None,
             dataset: Some(serde_json::json!({"repository":dataset::REPOSITORY, "revision":revision, "config":config})),
             reference_selection: None, standard_balance: None, engine: "kimi-golden".into(),
-            settings: provenance, seconds, score, precision: Some(precision),
+            settings: provenance, seconds, score, precision: Some(target.precision.clone()),
             floor_top1: panel.expect.top1_min, floor_kl: panel.expect.kl_max,
             tripwire_expect: panel.expect.tripwires.clone(),
         };
-        let verdict = fidelity::verdict(&run);
-        let out = std::fs::File::create_new(root.join("fidelity.json"))?;
-        serde_json::to_writer(out, &serde_json::json!({"run":run, "verdict":verdict}))?;
-        println!("Kimi BMS prefill generated rows={} pass={} top-1={:.4}% KL={:.8}",
-            verdict.generated.positions, verdict.pass, verdict.generated.top1 * 100.0, verdict.generated.kl);
-        ensure!(verdict.pass, "Kimi BMS prefill generated-row fidelity failed: {:?}", verdict.reasons);
-        return Ok(());
+        return write_bms_report(root, &run);
     }
     println!("Kimi prefill logits: rows={} top-1 agreement {:.4}% | mean NLL engine {:.8} | mean KL(top1024+tail) {:.8}",
         score.positions, score.top1 * 100.0, score.nll, score.kl);
@@ -860,6 +887,16 @@ fn score_windows(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_engi
     serde_json::to_writer(out, &serde_json::json!({"schema":"cuteafd.kimi.golden/1",
         "reference":args.reference_receipt()?,
         "path_shape":"prefill-shaped","kl_kind":"top1024+tail","provenance":provenance,"score":score}))?;
+    Ok(())
+}
+
+fn write_bms_report(root: &Path, run: &cuteafd_bench::fidelity::Run) -> Result<()> {
+    let verdict = cuteafd_bench::fidelity::verdict(run);
+    let out = std::fs::File::create_new(root.join("fidelity.json"))?;
+    serde_json::to_writer(out, &serde_json::json!({"run":run, "verdict":verdict}))?;
+    println!("Kimi BMS prefill generated rows={} pass={} top-1={:.4}% KL={:.8}",
+        verdict.generated.positions, verdict.pass, verdict.generated.top1 * 100.0, verdict.generated.kl);
+    ensure!(verdict.pass, "Kimi BMS prefill generated-row fidelity failed: {:?}", verdict.reasons);
     Ok(())
 }
 
@@ -1284,15 +1321,13 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
         [follow_solo_vs_eager_bit, follow_solo_vs_rep_bit, follow_rep1_vs_rep2_bit])
 }
 
-fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cuteafd_ffi::NativeLibrary>,
-    opened: &'a super::kv_programs::Opened<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
-    full: &KimiK3Config, cfg: &KimiK3Config, devices: [i32; RANKS],
+fn target_options<const RANKS: usize>(args: &GoldenArgs, devices: [i32; RANKS], hosted_layers: Option<Vec<usize>>,
     prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan, graphs: bool, verify: usize)
-    -> Result<super::startup::Loaded<'a>> {
+    -> Result<super::startup::Options<'_, RANKS>> {
     let decode_rows = args.resolved_decode_rows()?;
     ensure!(verify <= decode_rows, "Kimi golden --verify-rows {verify} exceeds resolved --decode-rows {decode_rows}");
     let slots = if args.wide_batch { 16 } else { 1 };
-    let options = super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
+    Ok(super::startup::Options { token_select: crate::shared::token_io::SelectPlacement::Device, media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
         cache_format: args.bms_prefill.unwrap_or(args.kv_cache), devices,
         attention: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
         native_lib: args.native_lib.as_deref().context("--native-lib required")?,
@@ -1302,9 +1337,17 @@ fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cutea
         prefill_rows: Some(usize::try_from(prefill.unit_rows)?),
         context: cuteafd_loader_placement::placement::planner::Context::pinned(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT as u64), slots, marks: 1, max_context: cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT,
         pool_tokens: Some(1_048_576), graphs, decode_graphs: graphs, decode_graph_buckets: args.decode_graph_buckets, draft: None, ffn_mode: args.ffn_mode(),
-        hosted_layers: args.hosted(cfg)?, verify_rows: verify, decode_rows, prefix: None,
+        hosted_layers, verify_rows: verify, decode_rows, prefix: None,
         #[cfg(test)] prove_serve_admission: false,
-    };
+    })
+}
+
+fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    opened: &'a super::kv_programs::Opened<'a>, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
+    full: &KimiK3Config, cfg: &KimiK3Config, devices: [i32; RANKS],
+    prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan, graphs: bool, verify: usize)
+    -> Result<super::startup::Loaded<'a>> {
+    let options = target_options(args, devices, args.hosted(cfg)?, prefill, graphs, verify)?;
     if args.bms_prefill.is_some() {
         // The table supplies stock projections. Only the verified candidate
         // below can touch MLA pages, whose layout travels in options.
@@ -1316,7 +1359,7 @@ fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cutea
 
 fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     full: &KimiK3Config, cfg: &KimiK3Config, reference: Reference,
-    scoring: Option<&cuteafd_bench::reference::Reference>) -> Result<()> {
+    scoring: Option<&Scoring>) -> Result<()> {
     cuteafd_core::set_expert_geometry(ExpertGeometry::KIMI_K3)
         .map_err(|_| anyhow::anyhow!("Kimi golden needs an isolated process"))?;
     if !args.skip_routed_experts {
@@ -1351,8 +1394,8 @@ fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader_placement::plan::Checkp
             "Kimi diagnostic loaded usage against admission");
     }
     let mut pool = super::prefix::diagnostic_pool(layout);
-    let actual = if let Some(panel) = scoring {
-        let windows = &panel.windows;
+    let actual = if let Some(scoring) = scoring {
+        let windows = &scoring.panel.windows;
         if args.wide_batch {
             score_wide_batch(args, &engine, &mut pool, windows, full, cfg, &ownership)?;
         } else if let Some(verify) = verify {
@@ -1360,7 +1403,7 @@ fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader_placement::plan::Checkp
         } else if args.decode {
             score_decode(args, &engine, &mut pool, windows, rows, graphs, full, cfg, &ownership)?;
         } else {
-            score_windows(args, &engine, &mut pool, panel, rows, full, cfg, &ownership)?;
+            score_windows(args, &engine, &mut pool, scoring, rows, full, cfg, &ownership)?;
         }
         None
     } else {
@@ -1862,7 +1905,21 @@ mod tests {
         let base = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
             "--golden", "/reference", "--save-logits", "/output", "--split-device", "1",
             "--peers", "127.0.0.1:9000", "--bms-prefill"];
+        for invalid in ["i4m:fp8", "i4mr", "fp8", "i8:i4m"] {
+            assert!(crate::cli::Cli::try_parse_from(base.into_iter().chain([invalid])).is_err(), "{invalid}");
+        }
+        for required in ["--split-device", "--peers"] {
+            let at = base.iter().position(|arg| *arg == required).unwrap();
+            let mut missing = base.to_vec();
+            drop(missing.drain(at..at + 2));
+            assert!(crate::cli::Cli::try_parse_from(missing.into_iter().chain(["i4m"])).is_err(), "{required}");
+        }
         for format in ["i4m", "i4m:i8"] {
+            let crate::cli::Commands::KimiGolden(defaults) = crate::cli::Cli::try_parse_from(
+                base.into_iter().chain([format]))?.command else { panic!("Kimi command"); };
+            assert_eq!(defaults.resolved_attention(), cuteafd_loader_placement::placement::AttentionPlacement::Context);
+            assert_eq!(defaults.resolved_decode_rows()?, 64);
+            assert!(!defaults.startup_graphs()?);
             let argv = base.into_iter().chain([format, "--attention-placement", "context", "--decode-rows", "64"]);
             let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from(argv.clone())?.command
                 else { panic!("Kimi command"); };
@@ -1870,6 +1927,7 @@ mod tests {
             assert_eq!(args.provenance()["kv_cache"], format);
             assert_eq!(args.provenance()["graphs"], "off");
             for extra in [&["--window", "a20"][..], &["--decode"], &["--verify-rows", "8"],
+                &["--wide-batch"], &["--last-layer", "7"], &["--graphs", "off"],
                 &["--mla-kv-cache", "fp8"], &["--skip-routed-experts"]] {
                 assert!(crate::cli::Cli::try_parse_from(argv.clone().chain(extra.iter().copied())).is_err(), "{extra:?}");
             }
@@ -1880,6 +1938,78 @@ mod tests {
                 assert!(args.startup_graphs().is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_precision_uses_the_selected_exlr8_manifest_before_native_startup() -> Result<()> {
+        use clap::Parser;
+        let checkpoint = tempfile::tempdir()?;
+        crate::test_support::seed_synthetic_kimi_exlr8_v4(checkpoint.path())?;
+        let crate::cli::Commands::KimiGolden(mut args) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "kimi-golden", "--snapshot", checkpoint.path().to_str().unwrap(), "--nll",
+            "--golden", "/reference", "--save-logits", "/output", "--split-device", "1",
+            "--peers", "127.0.0.1:9000", "--bms-prefill", "i4m:i8", "--core-view", "original",
+            "--exlr8-manifest", "k1p5", "--check-headers",
+        ])?.command else { panic!("Kimi command"); };
+        let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
+        let root = "moonshotai/Kimi-K3.1-Pro";
+        let target = args.bms_target(&view, root)?.expect("BMS target");
+        assert_eq!(target.precision.expert_bpw, 1.5);
+        assert!(target.precision.source.contains("exlr8-manifest-k1p5.json"));
+        assert_eq!(args.selected_provenance(&view)["exlr8_manifest"], "k1p5");
+        for invalid in [None, Some("missing".to_owned())] {
+            args.exlr8_manifest = invalid;
+            assert!(args.bms_target(&view, root).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_report_gates_only_generated_rows_and_retains_failures() -> Result<()> {
+        use cuteafd_bench::{fidelity::test_support, reference::Fidelity};
+        let mut run = test_support::run(1, 2);
+        let mut records = run.score.records;
+        records[0].role = "ctx".into();
+        records[0].kl = 1.0;
+        for fail in [false, true] {
+            if fail { records[1].kl = records[0].kl; }
+            run.score = Fidelity::from_records(records.clone());
+            let output = tempfile::tempdir()?;
+            let result = write_bms_report(output.path(), &run);
+            let report: Value = serde_json::from_slice(&std::fs::read(output.path().join("fidelity.json"))?)?;
+            assert_eq!(report["verdict"]["generated"]["positions"], 1);
+            assert_eq!(report["verdict"]["generated"]["kl"], records[1].kl);
+            assert_eq!(report["verdict"]["pass"], !fail);
+            assert_eq!(result.is_err(), fail);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_startup_rejects_serving_partial_single_rank_graphs_and_wide_rows() -> Result<()> {
+        use clap::Parser;
+        use super::super::startup::{validate_bms_prefill, Role};
+        let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll", "--native-lib", "/native",
+            "--golden", "/reference", "--save-logits", "/output", "--split-device", "1",
+            "--peers", "127.0.0.1:9000", "--bms-prefill", "i4m",
+        ])?.command else { panic!("Kimi command"); };
+        let full = KimiK3Config::from_hf(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?;
+        let hosted = || Some((1..full.layers).collect());
+        let mut opts = target_options(&args, [0, 1], hosted(), args.prefill()?, args.startup_graphs()?, 0)?;
+        validate_bms_prefill(&full, &full, &opts)?;
+        let single = target_options(&args, [0], hosted(), args.prefill()?, false, 0)?;
+        assert!(validate_bms_prefill(&full, &full, &single).is_err());
+        assert!(validate_bms_prefill(&full, &admission::prefix(&full, 8)?, &opts).is_err());
+        opts.role = Role::Serve;
+        assert!(validate_bms_prefill(&full, &full, &opts).is_err());
+        opts.role = args.role();
+        opts.graphs = true;
+        assert!(validate_bms_prefill(&full, &full, &opts).is_err());
+        opts.graphs = false;
+        opts.decode_rows = 128;
+        assert!(validate_bms_prefill(&full, &full, &opts).is_err());
         Ok(())
     }
 
