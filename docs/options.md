@@ -1074,8 +1074,8 @@ tokens, and video is refused.
 ### Ling-3.3-flash Serving
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. It is planned. So far it has served a 2-bit package on two RTX without Sparks; [its page](models/ling33.md#what-has-run-on-hardware)
-says what has run. It serves text, without a drafter. With
+alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
+with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded. With
 `./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
 for decode graphs, which the server refuses until it has them.
 
@@ -1097,8 +1097,22 @@ for decode graphs, which the server refuses until it has them.
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--draft` | none | refused: no drafter is built in |
-| `--vision` | `auto` | `auto`, `off`; both serve text only, and requests with images are refused |
+| `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
+
+With a loaded tower, `/v1/chat/completions` accepts one `video_url` part per request, without still images.
+Provide a self-contained MP4 or WebM clip under the image fetch policy. The server needs FFmpeg and FFprobe.
+Ling samples at 2 fps up to 512 frames. Each temporal pair uses one vision grid and its mean timestamp.
+The release image includes FFmpeg and FFprobe. A WIP image missing either program returns HTTP 503.
+The decoder applies quarter-turn display rotation and uses the source rate for timestamps even below 1 fps.
+Each grid must fit 4,096 vision tokens after resizing. Short 4K clips with fewer than 16 sampled frames
+can exceed this limit. Downscale the source in that case. With vision enabled the plan reserves
+384 MiB of host memory for RGB pairs even when idle. Concurrent requests share this space until
+encoding or prefix restoration completes. If it is busy the server returns HTTP 503 with `Retry-After`.
+Fetching and preparing a clip share a 60-second deadline. Each submitted pair has 60 seconds to encode.
+Queued pairs time out after 60 seconds without a submission or completion on the video lane.
+There is no cumulative timeout across all pair encodes.
+The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
 packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.

@@ -1922,6 +1922,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if closed { accepted_events.retire(&f.ready.job().job.events); }
             !closed
         });
+        media.progress_temporal(|prompt| {
+            let closed = prompt.job.events.is_closed();
+            if closed { accepted_events.retire(&prompt.job.events); }
+            closed
+        });
         while active.len() + stalled.len() + prefills.len() < max_sequences {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty();
             let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,

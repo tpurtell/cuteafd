@@ -42,11 +42,11 @@ fn arrived<'a>(device: Device<'a>, layout: &WeightArenaLayout, layers: &[(usize,
     })
 }
 
-/// Starts the launch that `flags` describe with every expert layer on `gpus` cards, and hands it to `run` where
+/// Starts the text-only launch that `flags` describe with every expert layer on `gpus` cards, and hands it to `run` where
 /// [`with_runtime`] does, with the bytes that the cards have allocated since they were measured.
 fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineArgs, Runtime<'_, '_>, &dyn Fn(usize) -> Result<u64>) -> Result<()>) -> Result<()> {
     let (snapshot, programs) = (build.dir.path().display().to_string(), build.programs.display().to_string());
-    let mut line = vec!["ling33-golden", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--rtx-expert-layers", "all"];
+    let mut line = vec!["ling33-golden", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--rtx-expert-layers", "all", "--vision", "off"];
     if gpus == 2 { line.extend(["--split-device", "1"]); }
     let mut args = Line::try_parse_from(line.iter().chain(flags))?.args;
     args.check()?;
@@ -88,7 +88,7 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     let arenas = devices.iter().zip(&planned.inputs.card_experts.arenas).zip(&checked).map(|((&device, arenas), card)|
         arrived(device, arenas.last().context("no layers")?, &card.layers)).collect::<Result<_>>()?;
     let experts = experts::adopt_cards(&devices, &view, &launch.bank, checked, arenas)?;
-    let backend = planned.backend(&args, &library, &programs, engine, experts, None)?;
+    let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 
     let in_use = |gpu: usize| -> Result<u64> {
@@ -98,7 +98,8 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     let allocated = |gpu: usize| -> Result<u64> { Ok(in_use(gpu)? - measured[gpu].1) };
     // As `ready::check_usage`, whose count of allocations is that of the whole test process.
     let check_usage = || (0..gpus).try_for_each(|gpu| ready::check_sample_bounds(solved, gpu, ids[gpu], in_use(gpu)?, allocated(gpu)?));
-    run(&args, Runtime { planned: &planned, backend, check_usage: &check_usage }, &allocated)
+    let media = MediaAdmission::new(EmbeddingCache::new(0), super::super::media::ClipEncoder::new(Encoder::Off, None), args.max_sequences);
+    run(&args, Runtime { planned: &planned, backend, media, preparer: None, check_usage: &check_usage }, &allocated)
 }
 
 /// What the plan has on card `gpu` once the launch is ready, without the owners that `other` names.

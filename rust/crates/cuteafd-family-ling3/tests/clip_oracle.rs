@@ -38,7 +38,7 @@ fn paired_clip_matches_vendor() -> Result<()> {
     let case = Case::load(None)?;
     ensure!(
         case.reference.backend == "cuda",
-        "paired clip parity requires the SM120 CUDA BF16 eager vendor reference"
+        "paired clip parity requires the SM120 CUDA BF16 vendor reference"
     );
     check_staging(case)
 }

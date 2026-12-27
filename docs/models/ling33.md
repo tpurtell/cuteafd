@@ -3,7 +3,7 @@
 `inclusionAI/Ling-3.3-flash` (`model_type` `bailing_moe_v3_vl`, text part `bailing_hybrid`, family `ling33`,
 `cuteafd serve-ling33`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-27: first answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
+**Status, 2026-12-27: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
 no drafter, no decode graphs, no prefix cache and no Spark: [what has run on hardware](#what-has-run-on-hardware). The quality has
 not been measured, and no package has been published. The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
@@ -95,7 +95,7 @@ DECODE_GRAPHS=off
 | --- | --- |
 | `SPECULATOR` | `off`. The server has no drafter yet |
 | `DECODE_GRAPHS` | `off` |
-| `VISION` | `auto` and `off` both serve text only, and requests with images are refused |
+| `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`. The block formats `i4m` and `i4m:i8` are refused |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
 | `EXL3_PREFILL`, `EXL3_DECODE` | INT8 in the core and the experts. `exact` runs both in 16 bits. `core:exact` in prefill and `core:exact,rtx:int8` in decode run only the core in 16 bits |
@@ -169,4 +169,5 @@ As of 2026-12-27. "Cards" is always the quickly encoded 2-bit package on two RTX
 | Self-test `ling33-golden` | all cases | INT8, without prefix cache: all 29 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | not yet |
 | Text answers | the chat format | yes, see above |
-| Images, video, drafter, decode graphs | not built into the server | |
+| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | No image or video requests tested on cards yet |
+| Drafter, decode graphs | not built into the server | |

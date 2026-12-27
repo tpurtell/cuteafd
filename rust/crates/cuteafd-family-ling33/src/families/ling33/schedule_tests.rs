@@ -12,6 +12,7 @@ use crate::shared::{
 };
 use cuteafd_api::openai::{InferenceChunk, NativeFailure, PrefixCacheSource};
 use cuteafd_engine::media::MediaAdmission;
+use crate::shared::qwen::Encoder;
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
 use serde_json::Value;
 use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -22,6 +23,7 @@ type Events = mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, Native
 type Leaving = Arc<Mutex<Option<(usize, Events)>>>;
 /// First row and rows of every prefill call and decode step of one request.
 type Calls = Rc<RefCell<Vec<(usize, usize)>>>;
+type Trace = Vec<Vec<(usize, usize)>>;
 
 /// The loop looks up how a message opens, so the test's tokenizer has the control token of this family's template too.
 fn snapshot() -> tempfile::TempDir {
@@ -34,15 +36,16 @@ fn snapshot() -> tempfile::TempDir {
     dir
 }
 
-/// Text only. It notes what every request is asked to run, in the order of their admission. The client that goes away
+/// It notes what every request is asked to run, in the order of their admission. The client that goes away
 /// during a prefill does so here, on the scheduler's thread, so that it is always between the same two chunks.
 struct Watched {
-    text: TextOnly,
+    text: RequestProcessor,
     requests: Rc<RefCell<Vec<Calls>>>,
     leaving: Leaving,
 }
 
 struct Rows {
+    grid: Option<(crate::families::ling33::media::Positions, usize, [usize; 2])>,
     calls: Calls,
     leaving: Leaving,
 }
@@ -52,7 +55,24 @@ impl RowPositions for Rows {
         self.calls.borrow_mut().push((start, rows));
         let mut leaving = self.leaving.lock().unwrap();
         if leaving.as_ref().is_some_and(|(at, _)| *at == start) { *leaving = None; }
-        Ok(text_positions(start, rows))
+        let Some((grid, first, [height, width])) = &self.grid else { return Ok(text_positions(start, rows)); };
+        let xyz = grid.rows(start, rows)?;
+        // Compare every requested slice with the absolute grid, even when a unit starts inside it.
+        let end = first + height * width;
+        for (row, axes) in (start..).zip(xyz.chunks_exact(3)) {
+            let expected = if row < *first {
+                [row as i64; 3]
+            } else if row < end {
+                let t = *first as i64;
+                let cell = row - first;
+                [t, t + (cell / width) as i64 - ((height - 1) / 2) as i64,
+                    t + (cell % width) as i64 - ((width - 1) / 2) as i64]
+            } else {
+                [(first + 1 + row - end) as i64; 3]
+            };
+            assert_eq!(axes, expected, "prompt or decode row {row}");
+        }
+        Ok(xyz)
     }
 }
 
@@ -60,13 +80,36 @@ impl Media for Watched {
     /// The tokenizer of the test knows single letters and takes a text without spaces for one unknown word, so the
     /// prompt's bytes are its tokens here: what the loop makes of an answer's tokens is then that answer's text again.
     fn prepare(&self, job: NativeRequest, _: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
-        let tokens = job.prompt.bytes().map(u32::from).collect();
+        let tokens: Vec<_> = job.prompt.bytes().map(u32::from).collect();
+        if let [image] = job.media.as_slice() {
+            // The fixture's byte tokenizer uses [:] as the bounded still marker.
+            let markers = cuteafd_loader_io::media::SpanExpander {
+                start: b'['.into(), placeholder: b':'.into(), end: b']'.into(), vocabulary: self.text.vocab,
+            };
+            let expanded = markers.expand(&tokens, std::slice::from_ref(image.as_ref()), context)?;
+            let keys = cuteafd_engine::media::MediaKeys::new(&expanded.tokens, self.text.vocab, &expanded.media)?;
+            let media = RequestMedia::new(expanded.media, self.text.hidden, expanded.tokens.len())?;
+            let grid = image.grid;
+            let encode = EncodeJob::image_with_pixels(image.key, [grid.t, grid.h, grid.w], image.rgb8.clone(),
+                image.pixels, image.tokens, self.text.hidden);
+            return Ok((Prompt { job, tokens: expanded.tokens, keys }, media, vec![encode]));
+        }
         self.text.prepare(job, tokens, context)
     }
-    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+    fn positions(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
         let calls = Calls::default();
         self.requests.borrow_mut().push(calls.clone());
-        Ok(Some(Rc::new(Rows { calls, leaving: self.leaving.clone() })))
+        use crate::families::ling33::media::{Positions, VideoPolicy};
+        let grid = match media.spans() {
+            [] => None,
+            [span] => {
+                let shape = job.media[0].grid;
+                Some((Positions::from_request_for(VideoPolicy::Flash33, tokens, job, media)?, span.start,
+                    [shape.h as usize / 2, shape.w as usize / 2]))
+            }
+            _ => bail!("expected a single still"),
+        };
+        Ok(Some(Rc::new(Rows { grid, calls, leaving: self.leaving.clone() })))
     }
     fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
 }
@@ -162,7 +205,7 @@ fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 
 ///
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
-fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
     serve_on(Planned { gpus: 1, marks: MARKS, host: HOST }, entries, client)
 }
 
@@ -173,11 +216,17 @@ struct Planned {
     host: u64,
 }
 
-fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
+    serve_media(planned, entries, Encoder::Off, client).map(|(calls, _)| calls)
+}
+
+fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl FnOnce(&Client<'_>) + Send)
+    -> Result<(Trace, (usize, usize))> {
+    let mut counts = (0, 0);
     let Planned { gpus, marks, host } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
-    let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
+    let watched = move |cfg: &Ling33Config| Watched { text: RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
     on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[] }, watched, |rig: Rig<'_, Watched>| {
         let rig = rig.with_host(host).with_selector()?;
@@ -188,7 +237,8 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
         let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
         let (snapshot, stats) = (snapshot(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
-        let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
+        let encoder = super::super::media::ClipEncoder::new(encoder, None);
+        let mut media = MediaAdmission::new(EmbeddingCache::new(0), encoder, sizes.slots);
         // A reply of one letter over and over is no loop here.
         let quiet = LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 };
         std::thread::scope(|scope| -> Result<()> {
@@ -204,10 +254,14 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
             if let Err(panic) = client { std::panic::resume_unwind(panic); }
             Ok(())
         })?;
+        if let Encoder::Fixture(fake, _) = &media.encoder().inner {
+            counts = (fake.submitted, fake.cancelled);
+            assert_eq!(fake.pending(), 0);
+        }
         calls = backend.media.requests.borrow().iter().map(|calls| calls.borrow().clone()).collect();
         Ok(())
     })?;
-    Ok(calls)
+    Ok((calls, counts))
 }
 
 /// The decode steps of a request alone that ends after `tokens` tokens: its prompt's last row gave the first one.
@@ -322,5 +376,249 @@ fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
         let cold = |tokens| [vec![(0, 256), (256, 44)], steps(300, tokens)].concat();
         assert_eq!(calls, [cold(4), cold(4), cold(8), [vec![(0, 200)], steps(200, 8)].concat()], "{gpus} GPUs");
     }
+    Ok(())
+}
+
+/// Compare with the pinned vendor processor and template, independently of a GPU or a running server.
+#[test]
+#[ignore = "requires official Ling-3.3 snapshot and the T1 processed image case"]
+fn vendor_image_prompt_and_prefix() -> Result<()> {
+    use crate::families::ling33::media::StillProcessor;
+    use cuteafd_loader_io::media::{decode, ImageProcessor};
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+    let dir = PathBuf::from(std::env::var("CUTEAFD_LING_IMAGE_ORACLE")?);
+    let reference: Value = cuteafd_loader_io::read_json_file(&dir.join("image-provisional.json"))?;
+    let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    ensure!(root.ends_with(revision));
+    let (still, _) = StillProcessor::load(&root, revision, 120, 4096)?;
+    let prep = still.preparer();
+    let plain = RequestProcessor { still: None, vocab: still.markers().vocabulary, hidden: still.hidden() };
+    let processor = RequestProcessor { still: Some(still), vocab: plain.vocab, hidden: plain.hidden };
+    let png = std::fs::read(dir.join("4729.png"))?;
+    assert_eq!(format!("{:x}", Sha256::digest(&png)), reference["png_sha256"]);
+    let image = Arc::new(prep.config().prepare_rgb(decode(&png, Default::default())?, prep.encoder())?);
+    let rendered = reference["rendered"].as_str().context("vendor template")?;
+    let tokens = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids(rendered)?;
+    let request = || {
+        let (mut job, _) = native_request(rendered, 4);
+        job.media.push(image.clone());
+        job
+    };
+    let expected: Vec<u32> = serde_json::from_value(reference["tokens"].clone())?;
+    assert!(plain.prepare(request(), tokens.clone(), expected.len()).is_err());
+    assert!(processor.prepare(request(), tokens.clone(), expected.len() - 1).is_err());
+    let (prompt, media, jobs) = processor.prepare(request(), tokens, expected.len())?;
+    assert_eq!(prompt.tokens, expected);
+    assert_eq!(jobs.len(), 1);
+    let start = reference["image_start"].as_u64().unwrap() as usize;
+    let end = reference["image_stop"].as_u64().unwrap() as usize;
+    assert_eq!(media.spans(), prompt.keys.spans());
+    let [span] = media.spans() else { bail!("expected one image"); };
+    assert_eq!((span.start, span.len, span.key), (start, end - start, image.key.into()));
+    assert_ne!(prompt.keys.tokens()[start..end], expected[start..end]);
+    assert_eq!(&prompt.keys.tokens()[end..], &expected[end..]);
+    for cut in start..end { assert_eq!(round_frontier(cut, media.spans()), start); }
+    assert_eq!(round_frontier(end, media.spans()), end);
+    let policy = cuteafd_engine::prefix::PointPolicy { gap: 32, boundaries: 4, per_request: 8 };
+    let plan = cuteafd_engine::prefix::plan_media_points(0, expected.len(), 64, &[start + 1, end - 1], 0, 1, policy, media.spans());
+    assert!(plan.points.iter().any(|&(_, row)| row == start));
+    assert!(plan.points.iter().all(|&(_, row)| row <= start || row >= end));
+    let positions = processor.positions(&expected, &prompt.job, &media)?.context("missing coordinates")?;
+    let rows = positions.rows(0, expected.len())?;
+    let mut hash = Sha256::new();
+    for axis in 0..3 {
+        for row in rows.chunks_exact(3) { hash.update(i32::try_from(row[axis])?.to_le_bytes()); }
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), reference["positions_i32_sha256"]);
+    for i in (0..expected.len()).step_by(4) { assert_eq!(positions.rows(i, 1)?, rows[i*3..i*3+3]); }
+    let text = || native_request("hello", 4).0;
+    let ids = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids("hello")?;
+    let (without, _, _) = plain.prepare(text(), ids.clone(), 128)?;
+    let (with, media, jobs) = processor.prepare(text(), ids, 128)?;
+    assert_eq!(without.tokens, with.tokens);
+    assert_eq!(without.keys.tokens(), with.keys.tokens());
+    assert!(jobs.is_empty() && processor.positions(&with.tokens, &with.job, &media)?.is_none());
+    Ok(())
+}
+
+fn tower(delay: usize) -> Encoder {
+    let mut encoder = cuteafd_engine::media::FakeEncoder::default();
+    encoder.delay_polls = delay;
+    Encoder::Fixture(encoder, Arc::new(std::sync::atomic::AtomicBool::new(true)))
+}
+
+type Image = Arc<cuteafd_loader_io::media::PreparedImage>;
+
+fn pictures() -> Result<[Image; 2]> { ramps(95, 65) }
+
+fn ramps(width: usize, height: usize) -> Result<[Image; 2]> {
+    use cuteafd_loader_io::media::{EncoderId, ImageFamily, ImageProcessor, ProcessorConfig, RgbImage};
+    let processor = ProcessorConfig::for_family(ImageFamily::LingStill);
+    // Same RGB ramp as loader-io's ling_still_matches_bailingmm2_pil_patch_bytes.
+    let ramp = |offset: usize| -> Result<Image> {
+        let data = (0..width * height * 3).map(|i| ((i + offset) % 251) as u8).collect();
+        Ok(Arc::new(processor.prepare_rgb(RgbImage { width: width as u32, height: height as u32, data }, EncoderId([0; 32]))?))
+    };
+    let images = [ramp(0)?, ramp(1)?];
+    assert_ne!(images[0].key, images[1].key);
+    assert_eq!(images[0].tokens, images[1].tokens);
+    Ok(images)
+}
+
+impl Client<'_> {
+    fn picture(&self, prompt: &str, image: &Image) -> Pending {
+        let (mut request, events) = native_request(prompt, 4);
+        request.media.push(image.clone());
+        let source = request.prefix_cache_source.clone();
+        self.queue.blocking_send(request).expect("scheduler running");
+        Pending { events, source }
+    }
+}
+
+#[test]
+fn stills_restore_before_and_after_the_grid() -> Result<()> {
+    let [first, second] = pictures()?;
+    let prefix = text(300, 1);
+    let prompt = format!("{prefix}[:]{}", text(80, 2));
+    let n = prompt.len() + first.tokens - 1;
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        let cold = c.picture(&prompt, &first).reply();
+        assert_eq!((cold.hit, cold.prompt), (0, n));
+        let other = c.picture(&prompt, &second).reply();
+        assert_eq!((other.hit, other.prompt), (0, n));
+        let again = c.picture(&prompt, &first).reply();
+        assert_eq!((again.hit, again.prompt), (n, n));
+        let before = text(300, 3);
+        c.ask(&before, 4);
+        let warm = c.picture(&format!("{before}[:]{}", text(80, 2)), &first).reply();
+        assert_eq!((warm.hit, warm.prompt), (300, n));
+    })?;
+    // The embedding cache is disabled. Only the complete prompt hit bypasses encoding.
+    assert_eq!(counts, (3, 0));
+    assert_eq!(calls[2], steps(n, 4));
+    assert_eq!(calls[4][0].0, 300);
+    assert!(calls[4].ends_with(&steps(n, 4)));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
+    let [image, _] = pictures()?;
+    let plain = text(300, 5);
+    let off = serve(8, |c| { assert_eq!(c.ask(&plain, 4).text, "AAAA"); })?;
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (on, counts) = serve_media(plan, 8, tower(usize::MAX), |c| {
+        let pending = c.picture("[:]what", &image);
+        // The same loop can serve the text to completion while the encoder is still pending.
+        assert_eq!(c.ask(&plain, 4).text, "AAAA");
+        drop(pending);
+    })?;
+    assert_eq!(counts, (1, 1));
+    assert_eq!(on, off);
+    Ok(())
+}
+
+#[test]
+fn a_still_crosses_a_prefill_unit_cold_and_after_a_text_restore() -> Result<()> {
+    let [image, _] = ramps(640, 512)?;
+    assert_eq!(image.tokens, 320);
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        let prompt = |prefix: &str| format!("{prefix}[:]{}", text(36, 2));
+        let cold = c.picture(&prompt(&text(128, 1)), &image).reply();
+        assert_eq!((cold.hit, cold.prompt), (0, 486));
+        let prefix = text(128, 3);
+        c.ask(&prefix, 4);
+        let warm = c.picture(&prompt(&prefix), &image).reply();
+        assert_eq!((warm.hit, warm.prompt), (128, 486));
+    })?;
+    assert_eq!(counts, (2, 0));
+    // The image occupies [129, 449), so both calls split it across units.
+    assert_eq!(calls[0], [vec![(0, 256), (256, 230)], steps(486, 4)].concat());
+    assert_eq!(calls[2], [vec![(128, 256), (384, 102)], steps(486, 4)].concat());
+    Ok(())
+}
+
+#[test]
+fn a_turn_continues_after_a_still_only_if_the_image_matches() -> Result<()> {
+    let [first, other] = pictures()?;
+    let prompt = format!("{}[:]{}", text(300, 1), text(80, 2));
+    let turn = format!("{prompt}{}", text(150, 4));
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        assert_eq!(c.picture(&prompt, &first).reply().prompt, 388);
+        let same = c.picture(&turn, &first).reply();
+        assert_eq!((same.hit, same.prompt), (388, 538));
+        let changed = c.picture(&turn, &other).reply();
+        assert_eq!((changed.hit, changed.prompt), (0, 538));
+    })?;
+    assert_eq!(counts, (2, 0));
+    assert_eq!(calls[1], [vec![(388, 150)], steps(538, 4)].concat());
+    assert_eq!(calls[2], [vec![(0, 256), (256, 256), (512, 26)], steps(538, 4)].concat());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires official Ling-3.3 snapshot and FFmpeg COCO pan"]
+fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
+    use crate::families::ling33::media::{prepare_clip, StillProcessor};
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+    let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    ensure!(root.ends_with(revision));
+    let (still, _) = StillProcessor::load(&root, revision, 120, 4096)?;
+    let bytes = std::fs::read(std::env::var("CUTEAFD_LING_VIDEO")?)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let sample = still.decode_video(bytes.clone(), &still.video_limits(), deadline)?;
+    let clip = sample.clip()?;
+    let [frames, h, w] = clip.frames_hw;
+    if std::env::var_os("CUTEAFD_LING_VIDEO_PORTRAIT").is_some() { ensure!(h > w); }
+    ensure!(frames > 32 && frames % 2 == 1);
+    let (inside, pairs) = prepare_clip(&still.preparer(), bytes, deadline)?;
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&root)?;
+    let template = tokenizer.encode_ids("<|video_start|><|video_pad|><|video_end|>")?;
+    let (expected, positions) = still.expand_video(&template, clip.timestamps, [frames,h/16,w/16], 131072)?;
+    let text = format!("<|video_start|>{inside}<|video_end|>");
+    let ids = tokenizer.encode_ids(&text)?;
+    let request = || {
+        let (mut job, _) = native_request(&text, 4);
+        job.media = pairs.clone();
+        job
+    };
+    assert!(still.prepare(request(), ids.clone(), expected.len()-1).is_err());
+    let (prompt, media, jobs) = still.prepare(request(), ids, expected.len())?;
+    assert_eq!(prompt.tokens, expected);
+    assert_eq!(jobs.len(), frames.div_ceil(2));
+    let n = h*w*3;
+    for ((chunk, job), span) in clip.rgb.chunks(2*n).zip(&jobs).zip(media.spans()) {
+        job.validate()?;
+        let (grid, pixels) = job.image_input()?;
+        assert_eq!(grid, [2, (h/16) as u32, (w/16) as u32]);
+        assert_eq!(&pixels[..chunk.len()], chunk);
+        assert_eq!(&pixels[n..], &chunk[chunk.len()-n..]);
+        assert_eq!(round_frontier(span.start+1, media.spans()), span.start);
+        assert_ne!(prompt.keys.tokens()[span.start], expected[span.start]);
+    }
+    // Exercise both ways into active decode. The encoder inputs must survive
+    // a stale prefix, but never remain charged through the answer.
+    use cuteafd_engine::media::{EmbeddingCache, FakeEncoder, MediaPoll, MediaWaiter};
+    let pixels = pairs.iter().map(|p| Arc::downgrade(&p.rgb8)).collect::<Vec<_>>();
+    drop(pairs);
+    let mut queue = MediaAdmission::new(EmbeddingCache::new(512 << 20), FakeEncoder::default(), 1);
+    queue.set_encode_limits(16, usize::MAX);
+    queue.set_temporal_limit(256);
+    let resume = if h > w { expected.len() } else { 0 };
+    let waiter = MediaWaiter::new(prompt, media, jobs, resume)?;
+    queue.enqueue(waiter).map_err(|(_, error)| error)?;
+    let MediaPoll::Ready(ready) = queue.poll(|_| false) else { anyhow::bail!("clip not ready") };
+    assert_eq!(queue.encoder().submitted == 0, resume > 0);
+    let (prompt, media) = ready.reconcile(resume).ok().expect("prefix unchanged").into_parts();
+    assert!(pixels.iter().all(|weak| weak.upgrade().is_none()));
+    assert_eq!(still.positions(&expected, &prompt.job, &media)?.rows(0, expected.len())?,
+        positions.rows(0, expected.len())?);
     Ok(())
 }

@@ -71,7 +71,7 @@ impl VideoPolicy {
     pub fn video_limits(self) -> MediaLimits {
         let mut limits = MediaLimits::default();
         if self == VideoPolicy::Flash33 {
-            limits.decoded_bytes = self.max_frames() * 256 * 32 * 32 * 3;
+            limits.decoded_bytes = cuteafd_loader_io::media::LING33_VIDEO_RGB_BYTES;
         }
         limits
     }
@@ -128,6 +128,20 @@ impl SampledClip {
         deadline: Instant,
         rows: usize,
     ) -> Result<Self> {
+        let mut rgb = Vec::new();
+        let (sample, hw) = Self::frames(policy, bytes, limits, deadline, rows,
+            |_, _, _, frame| { rgb.try_reserve(frame.len())?; rgb.extend_from_slice(frame); Ok(()) })?;
+        Ok(Self { sample, policy, rgb: rgb.into(), hw })
+    }
+
+    pub(super) fn frames(
+        policy: VideoPolicy,
+        bytes: Vec<u8>,
+        limits: &MediaLimits,
+        deadline: Instant,
+        rows: usize,
+        mut consume: impl FnMut(usize, u32, u32, &[u8]) -> Result<()>,
+    ) -> Result<(VideoSampling, [usize; 2])> {
         // A larger sampled sequence does not allow larger individual input frames.
         let mut source = limits.clone();
         if policy == VideoPolicy::Flash33 {
@@ -135,7 +149,10 @@ impl SampledClip {
                 .decoded_bytes
                 .min(MediaLimits::default().decoded_bytes);
         }
-        let reader = VideoReader::open(bytes, &source, deadline)?;
+        let mut reader = VideoReader::open(bytes, &source, deadline)?;
+        if policy == VideoPolicy::Flash33 {
+            reader.orient_for_display()?;
+        }
         let sample = VideoSampling::sample(
             policy,
             reader.frames(),
@@ -143,27 +160,20 @@ impl SampledClip {
         )?;
         let frames = sample.indices().len();
         let [w, h] = admitted_canvas(policy, reader.dimensions(), frames, rows)?;
-        let extent = (w as usize)
+        let _extent = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(frames * 3))
             .filter(|&n| n <= limits.decoded_bytes)
             .context("Ling clip exceeds decode budget")?;
-        let rgb = reader.decode(sample.indices(), |next| {
-            let mut rgb = Vec::new();
-            rgb.try_reserve_exact(extent)?;
-            for _ in sample.indices() {
+        reader.decode(sample.indices(), |next| {
+            for i in 0..frames {
                 let frame = next()?;
-                rgb.extend_from_slice(&resize_video_cubic(&frame, w, h)?.data);
+                consume(i, w, h, &resize_video_cubic(&frame, w, h)?.data)?;
                 ensure!(Instant::now() < deadline, "video preparation timed out");
             }
-            Ok(rgb)
+            Ok(())
         })?;
-        Ok(Self {
-            sample,
-            policy,
-            rgb: rgb.into(),
-            hw: [h as usize, w as usize],
-        })
+        Ok((sample, [h as usize, w as usize]))
     }
 
     /// Submit via the planner-selected local or remote encoder.

@@ -360,7 +360,7 @@ fn a_spark_that_cannot_be_reached_ends_the_start_before_the_card_loads() -> Resu
         let admission = admitted(&mut planned, &fixture.args.peers, false)?;
         let error = mounted_with_sparks(Some(admission), &workers.peers, || { ran.set(true); Ok(()) }).err().context("started without a Spark")?;
         let error = format!("{error:#}");
-        assert!(!ran.get() && error.contains(&gone.to_string()) && error.contains("Nothing was loaded on the cards"), "{error}");
+        assert!(!ran.get() && error.contains(&gone.to_string()) && error.contains("The cards have not started loading the text model"), "{error}");
         assert!(error.contains("no Spark goes on loading for this start"), "{error}");
         // The Spark that was reached got no request, so it has nothing to load.
         if let Some(listener) = workers.listeners.first() { assert!(closed(&mut accept(listener)?), "the first Spark got a request"); }

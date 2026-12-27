@@ -241,6 +241,8 @@ pub const QWEN_MAX_IMAGE_TOKENS: usize = 1024;
 /// GLM-5.4's processor budget (`max_image_tokens`), all of it admitted by its tower.
 pub const GLM54_MAX_IMAGE_TOKENS: usize = 8000;
 pub const LING_STILL_MAX_IMAGE_TOKENS: usize = 4096;
+/// Aggregate resized video input held across Ling-3.3 requests, including odd tail padding.
+pub const LING33_VIDEO_RGB_BYTES: usize = 512 * 256 * 32 * 32 * 3;
 /// Mistral Large 4's processor `size.longest_edge` (= params.json `max_image_size`).
 pub const MISTRAL_LONGEST_EDGE: u64 = 1540;
 /// Mistral's LM span at the longest edge: 55 merged rows of 55 `[IMG]` plus a
