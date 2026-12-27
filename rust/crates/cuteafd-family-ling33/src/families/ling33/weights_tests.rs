@@ -10,7 +10,7 @@ use cuteafd_loader_io::formats::{
     fitq2::slots::code_kind,
     fitq2::fixture::{int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
 };
-use cuteafd_loader_ling33::families::ling33::{catalog::CORE_WIDTHS, testing::{fitq2_config, official_config, LOW_CODES}, Ling33Attention};
+use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::CORE_WIDTHS, testing::{fitq2_config, official_config, LOW_CODES}, Ling33Attention};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
     RoutedLayerStaging};
@@ -161,7 +161,7 @@ impl Package {
 }
 
 /// `DenseCore::resolve` for the small package, which `Catalog` refuses: KDA by heads over both cards, the sparse MLA whole on
-/// one after the other.
+/// one after the other, or as `owners` says.
 pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<DenseProjectionStaging>, gpu: usize, gpus: usize }
 
 impl Planned {
@@ -171,12 +171,14 @@ impl Planned {
     }
 }
 
-pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned {
+pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned { plan_over(package, gpu, gpus, MlaOwners::ByTurns) }
+
+pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaOwners) -> Planned {
     let cfg = &package.cfg;
     let sparse = cfg.layers_with(SparseMla);
     let owns = |name: &str| match name.strip_prefix("model.layers.").and_then(|rest| rest.split_once('.')) {
         Some((layer, rest)) if rest.starts_with("attention.") =>
-            sparse.iter().position(|l| l.to_string() == layer).is_none_or(|n| n % gpus == gpu),
+            sparse.iter().position(|l| l.to_string() == layer).is_none_or(|n| owners.card(n, gpus) == gpu),
         Some(_) => true,
         None => gpu == 0,
     };

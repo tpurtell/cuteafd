@@ -13,8 +13,10 @@
 //! | Retained prefix marks | mark slots | `marks * (kda_slot + owned_mla * 1,680 + bms_open_page)` |
 //!
 //! On TP2, KDA splits heads across both cards (`32` heads/card) while the 9 Sparse MLA layers
-//! are whole-owned alternately (`[7,23,39,55,71]` = 5 layers on GPU 0, `[15,31,47,63]` = 4 layers
-//! on GPU 1), with KV cache, CSA index cache, CSA open tails, and CSA replay only on the owner card.
+//! are whole-owned as [`MlaOwners`] says: alternately (`[7,23,39,55,71]` = 5 layers on GPU 0,
+//! `[15,31,47,63]` = 4 layers on GPU 1), or `[15,47]` on GPU 1 and the other seven on GPU 0 when a
+//! drafter takes GPU 1's memory and no Spark has experts. KV cache, CSA index cache, CSA open tails, and CSA replay
+//! are only on the owner card.
 use super::{Ling33Attention, Ling33Config};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
@@ -94,11 +96,38 @@ impl KdaState {
     }
 }
 
-/// Whole MLA owner card of `layer` on `ranks` coordinator GPUs (alternating by MLA bank ordinal:
-/// `[7, 23, 39, 55, 71]` on GPU 0 and `[15, 31, 47, 63]` on GPU 1).
-pub fn mla_owner(cfg: &Ling33Config, layer: usize, ranks: usize) -> Option<usize> {
-    let bank = mla_bank(cfg, layer)?;
-    Some(bank % ranks.max(1))
+/// Which card owns which whole MLA layer when two cards share the model. The KV pool ends where the
+/// fuller card is full, so the card with less room for records gets fewer of the layers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MlaOwners {
+    /// By turns: `[7, 23, 39, 55, 71]` on GPU 0 and `[15, 31, 47, 63]` on GPU 1.
+    #[default]
+    ByTurns,
+    /// Every fourth layer, `[15, 47]`, on GPU 1 and the other seven on GPU 0.
+    MostOnFirst,
+}
+
+impl MlaOwners {
+    /// The owners of a launch. A drafter is whole on the second of two cards ([`super::draft::DraftHome`])
+    /// and leaves that card less room. With Sparks the layers stay by turns: several prefill units are in
+    /// flight then, and two could wait for GPU 0's layers at once, which nobody has measured (#1483).
+    pub const fn of(cards: usize, sparks: usize, drafts: bool) -> Self {
+        if cards == 2 && sparks == 0 && drafts { Self::MostOnFirst } else { Self::ByTurns }
+    }
+
+    /// The card that owns global MLA bank `bank` (`0..9`) on `cards` cards.
+    pub const fn card(self, bank: usize, cards: usize) -> usize {
+        match (cards, self) {
+            (0 | 1, _) => 0,
+            (_, Self::ByTurns) => bank % cards,
+            (_, Self::MostOnFirst) => (bank % 4 == 1) as usize,
+        }
+    }
+}
+
+/// Whole MLA owner card of `layer` on `ranks` coordinator GPUs.
+pub fn mla_owner(cfg: &Ling33Config, layer: usize, ranks: usize, owners: MlaOwners) -> Option<usize> {
+    Some(owners.card(mla_bank(cfg, layer)?, ranks))
 }
 
 /// Global MLA bank ordinal (`0..9`) of `layer`, or `None` if `layer` is KDA.
@@ -128,10 +157,10 @@ pub fn kda_ordinal(cfg: &Ling33Config, layer: usize) -> Option<usize> {
 }
 
 /// Owned MLA layer numbers on card `gpu` of `gpus`, in rising layer order.
-pub fn owned_mla_layers(cfg: &Ling33Config, gpu: usize, gpus: usize) -> Vec<usize> {
+pub fn owned_mla_layers(cfg: &Ling33Config, gpu: usize, gpus: usize, owners: MlaOwners) -> Vec<usize> {
     cfg.mla_layers()
         .into_iter()
-        .filter(|&layer| mla_owner(cfg, layer, gpus) == Some(gpu))
+        .filter(|&layer| mla_owner(cfg, layer, gpus, owners) == Some(gpu))
         .collect()
 }
 
@@ -177,6 +206,7 @@ pub fn check_record(kv_cache: MlaKvLayout, decode_rows: usize) -> Result<()> {
 pub struct CacheLayout {
     pub gpu: usize,
     pub gpus: usize,
+    pub owners: MlaOwners,
     pub kv_cache: MlaKvLayout,
     /// MLA KV pool pages (64 tokens/page) on this card.
     pub history_pages: usize,
@@ -186,7 +216,7 @@ pub struct CacheLayout {
     pub page_bytes: usize,
     /// Bytes per CSA index page of one layer (`8,448`).
     pub index_page_bytes: usize,
-    /// Number of MLA layers owned by this card (`9` on 1 GPU; `5` on GPU 0 and `4` on GPU 1 on TP2).
+    /// Number of MLA layers owned by this card (`9` on 1 GPU; on TP2 `5` and `4`, or `7` and `2`: [`MlaOwners`]).
     pub banks: usize,
     /// Number of CSA index banks owned by this card (equals `banks`).
     pub index_banks: usize,
@@ -200,6 +230,7 @@ impl CacheLayout {
     pub fn new(
         cfg: &Ling33Config,
         gpus: usize,
+        owners: MlaOwners,
         gpu: usize,
         kv_cache: MlaKvLayout,
         history_pages: usize,
@@ -209,7 +240,7 @@ impl CacheLayout {
             matches!(gpus, 1 | 2) && gpu < gpus && history_pages > 0 && sequences > 0,
             "invalid Ling-3.3-flash cache geometry (gpus={gpus}, gpu={gpu}, history_pages={history_pages}, sequences={sequences})"
         );
-        let owned_layers = owned_mla_layers(cfg, gpu, gpus);
+        let owned_layers = owned_mla_layers(cfg, gpu, gpus, owners);
         let owned_banks: Vec<usize> = owned_layers
             .iter()
             .map(|&layer| mla_bank(cfg, layer).expect("MLA layer has bank ordinal"))
@@ -218,6 +249,7 @@ impl CacheLayout {
         Ok(Self {
             gpu,
             gpus,
+            owners,
             kv_cache,
             history_pages,
             index_history_pages: pool_index_pages(history_pages, sequences),
@@ -228,11 +260,6 @@ impl CacheLayout {
             owned_banks,
             owned_layers,
         })
-    }
-
-    /// Owning GPU of global MLA bank `bank` (`0..9`) on `gpus` cards.
-    pub const fn owner(bank: usize, gpus: usize) -> usize {
-        if gpus <= 1 { 0 } else { bank % gpus }
     }
 
     /// Local bank index (`0..self.banks`) for global MLA bank `global_bank`, if owned by this card.
@@ -279,8 +306,8 @@ impl CacheLayout {
     }
 
     /// Bytes on this card for one 256-token cache unit: 4 MLA KV record pages (`4u..=4u+3`)
-    /// plus 1 CSA index page (`u`) across every owned MLA layer (`881,920 B` on TP2 GPU 0,
-    /// `705,536 B` on TP2 GPU 1, `1,587,456 B` on 1 GPU with FP8 records).
+    /// plus 1 CSA index page (`u`) across every owned MLA layer (`176,384 B` each with
+    /// FP8 records, so `1,587,456 B` on 1 GPU).
     pub fn unit_bytes(&self) -> Result<usize> {
         self.page_stride()
             .checked_mul(INDEX_RATIO)
@@ -407,9 +434,10 @@ impl KdaLayout {
 pub struct StateLayout {
     pub gpu: usize,
     pub gpus: usize,
+    pub owners: MlaOwners,
     pub kda: KdaLayout,
     pub kv_cache: MlaKvLayout,
-    /// MLA / CSA index layers owned by this card (`9` on TP1; `5` on GPU 0, `4` on GPU 1 on TP2).
+    /// MLA / CSA index layers owned by this card (as [`CacheLayout::banks`]).
     pub mla_layers: usize,
     pub owned_mla_layers: Vec<usize>,
     /// Live sequence state slots (`CONCURRENCY`).
@@ -425,6 +453,7 @@ impl StateLayout {
     pub fn new(
         cfg: &Ling33Config,
         gpus: usize,
+        owners: MlaOwners,
         gpu: usize,
         kv_cache: MlaKvLayout,
         kda_state: KdaState,
@@ -438,11 +467,12 @@ impl StateLayout {
         );
         check_record(kv_cache, decode_rows)?;
         let kda = KdaLayout::new(cfg, gpus, kda_state)?;
-        let owned = owned_mla_layers(cfg, gpu, gpus);
+        let owned = owned_mla_layers(cfg, gpu, gpus, owners);
         let decode_capacity = if decode_rows > DECODE_ROWS { WIDE_DECODE_ROWS } else { DECODE_ROWS };
         Ok(Self {
             gpu,
             gpus,
+            owners,
             kda,
             kv_cache,
             mla_layers: owned.len(),
@@ -660,11 +690,12 @@ impl MarkLayout {
     pub fn new(
         cfg: &Ling33Config,
         gpus: usize,
+        owners: MlaOwners,
         gpu: usize,
         kv_cache: MlaKvLayout,
         kda_state: KdaState,
     ) -> Result<Self> {
-        StateLayout::new(cfg, gpus, gpu, kv_cache, kda_state, 1, 1, DECODE_ROWS)?.mark_layout()
+        StateLayout::new(cfg, gpus, owners, gpu, kv_cache, kda_state, 1, 1, DECODE_ROWS)?.mark_layout()
     }
 
     pub fn bytes(&self) -> Result<usize> {
@@ -750,14 +781,16 @@ pub fn host_cache_geometry(
     kda_state: KdaState,
     draft_mark: usize,
 ) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+    // A copy has the bytes of every layer, so its size is the same whichever card owns them.
+    let owners = MlaOwners::ByTurns;
     let mut unit_bytes = 0u64;
     let mut mark_bytes = draft_mark as u64;
     for gpu in 0..gpus {
-        let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, INDEX_RATIO, 1)?;
+        let cache = CacheLayout::new(cfg, gpus, owners, gpu, kv_cache, INDEX_RATIO, 1)?;
         unit_bytes = unit_bytes
             .checked_add(cache.unit_bytes()? as u64)
             .context("Ling-3.3-flash host prefix unit bytes overflow")?;
-        let mark = MarkLayout::new(cfg, gpus, gpu, kv_cache, kda_state)?.bytes()? as u64;
+        let mark = MarkLayout::new(cfg, gpus, owners, gpu, kv_cache, kda_state)?.bytes()? as u64;
         mark_bytes = mark_bytes
             .checked_add(mark)
             .context("Ling-3.3-flash host prefix mark bytes overflow")?;
@@ -771,7 +804,7 @@ pub fn host_cache_geometry(
     })
 }
 
-/// Total per-rank cache geometry reported by `FamilyModel::cache_geometry`.
+/// Total per-rank cache geometry reported by `FamilyModel::cache_geometry`: that of the target alone, without a drafter.
 pub fn rank_geometry(
     cfg: &Ling33Config,
     gpu: usize,
@@ -781,8 +814,8 @@ pub fn rank_geometry(
     decode_rows: usize,
 ) -> Result<RankCacheGeometry> {
     check_record(kv_cache, decode_rows)?;
-    let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, 1, 1)?;
-    let state = StateLayout::new(cfg, gpus, gpu, kv_cache, kda_state, 1, 1, decode_rows)?;
+    let cache = CacheLayout::new(cfg, gpus, MlaOwners::ByTurns, gpu, kv_cache, 1, 1)?;
+    let state = StateLayout::new(cfg, gpus, MlaOwners::ByTurns, gpu, kv_cache, kda_state, 1, 1, decode_rows)?;
     // 1 KV page (64 tokens) = 1/4 CSA index page = 16 pools * 132 B = 2,112 B per owned MLA layer.
     let index_per_kv_page = cache.index_banks * (PAGE_ROWS / INDEX_RATIO) * INDEX_RECORD_BYTES;
     Ok(RankCacheGeometry {

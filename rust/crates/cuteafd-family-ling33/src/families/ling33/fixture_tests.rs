@@ -14,14 +14,14 @@ use crate::families::ling33::{
     pools::UNIT_PAGES,
     prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, mounted, package_of, package_with_head, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mounted, package_of, package_with_head, plan_over as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
 use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
     LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::{
-    cache::{CacheLayout, KdaState, StateLayout, PAGE_ROWS},
+    cache::{CacheLayout, KdaState, MlaOwners, StateLayout, PAGE_ROWS},
     dense::{DenseCard, DensePrecision},
     programs::{StepPrograms, Twins},
     step::{StepLayout, StepShape},
@@ -111,7 +111,7 @@ pub(in crate::families::ling33) fn step_programs(cfg: &Ling33Config, rank: Rank,
         "capacity_rows": capacity, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": SCRATCH}});
     let mut out = BTreeMap::new();
     for route in [decode, Route::Prefill] {
-        for op in &Schedule::over(cfg, rank.gpus, &[], rank.kv).ops {
+        for op in &Schedule::over(cfg, rank.gpus, MlaOwners::ByTurns, &[], rank.kv).ops {
             let Op::Program { kernel, pointers, scalars: values } = op else { continue };
             let name = name(cfg, *kernel, route, rank);
             // Nor for BMS records. Those of FP8 stand in for them, with the pages and records of the layout.
@@ -197,10 +197,12 @@ pub(in crate::families::ling33) struct Extra {
     pub programs: Vec<Value>,
     /// Bytes of each card.
     pub memory: usize,
+    /// Who has which MLA layer. Where that differs from turns the small model has four of them, and not two.
+    pub owners: MlaOwners,
 }
 
 impl Default for Extra {
-    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30 } }
+    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30, owners: MlaOwners::ByTurns } }
 }
 
 /// As [`on_cards`], with what `extra` adds for a drafter. The caller loads and attaches it.
@@ -219,12 +221,19 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
     // rows go through the target's launch, as with any package whose head is encoded.
     let head = if extra.programs.is_empty() { [128, 1] } else { [128; 2] };
     let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 || head == [128; 2] { 384 } else { 256 }, ..config() };
+    let small = match extra.owners {
+        MlaOwners::ByTurns => small,
+        MlaOwners::MostOnFirst => {
+            let attention = [&small.attention[..], &small.attention[2..]].concat();
+            Ling33Config { layers: attention.len(), routed_limits: vec![0.0; attention.len()], shared_limits: vec![0.0; attention.len()], attention, ..small }
+        }
+    };
     let package = if gpus == 1 && !precision.decode.dense() { package_with_head(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head) }
         else { package_with_head(small, BPW2, |_| false, head) };
     let cfg = package.cfg.clone();
-    let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: extra.context, sequences: SLOTS })
+    let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, owners: extra.owners, decode_rows: DECODE, prefill_rows: UNIT, waves, context: extra.context, sequences: SLOTS })
         .collect::<Vec<_>>();
-    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, kv, KdaState::F32, SLOTS, marks, DECODE)).collect::<Result<Vec<_>>>()?;
+    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, extra.owners, gpu, kv, KdaState::F32, SLOTS, marks, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
     for entry in entries.iter_mut() {
@@ -249,7 +258,7 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
     fixture.accept_program_launches(&library)?;
     let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
-    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
+    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus, extra.owners)).collect::<Vec<_>>();
     let arenas = planned.iter().zip(&devices).map(|(planned, &device)| DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA))
         .collect::<Result<Vec<_>>>()?;
     let dense = planned.iter().zip(&shapes).map(|(planned, shape)| dense_card(&manifest, planned, shape, precision)).collect::<Result<Vec<_>>>()?;
@@ -259,7 +268,7 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
         let card = planned[gpu].card(&package);
         let weights = Weights::load(devices[gpu], &card, &arenas[gpu], mount_host_bytes(&card)?)?;
         parts.push(Part { device: devices[gpu], weights, card: &dense[gpu], step: alter(gpu, shapes[gpu].layout(&cfg)?),
-            cache: CacheLayout::new(&cfg, gpus, gpu, kv, PAGES, SLOTS)?, states });
+            cache: CacheLayout::new(&cfg, gpus, extra.owners, gpu, kv, PAGES, SLOTS)?, states });
     }
     let plan = Plan { precision, programs: &step_programs,
         kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: extra.context };
@@ -306,6 +315,9 @@ impl<'a, M: Media> Rig<'a, M> {
     pub fn fixture(&self) -> (&'a Fixture, &'a NativeLibrary) { (self.fixture, self.library) }
 
     fn gpus(&self) -> usize { self.backend.engine.gpus.len() }
+
+    /// The GPU that has the `n`-th MLA layer.
+    pub fn owner(&self, n: usize) -> usize { self.backend.engine.lead().cache.layout.owners.card(n, self.gpus()) }
 
     fn rank(&self, gpu: usize) -> Rank { rank_of(self.gpus(), gpu, self.backend.engine.lead().cache.layout.kv_cache) }
 

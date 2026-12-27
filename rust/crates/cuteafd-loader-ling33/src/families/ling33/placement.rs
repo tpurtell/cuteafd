@@ -4,7 +4,7 @@
 //! Zero `"other"` scope and zero arbitrary margins: every buffer comes directly from [`CacheLayout`],
 //! [`StateLayout`], [`StepLayout`], [`DenseCore`], [`Launch`], and [`Ling33Vision`].
 use super::{
-    cache::{mla_owner, CacheLayout, KdaState, StateLayout, PAGE_ROWS},
+    cache::{mla_owner, CacheLayout, KdaState, MlaOwners, StateLayout, PAGE_ROWS},
     catalog::{vision_arena_and_scratch, VISION_MAX_MERGED_ROWS},
     dense::DenseCore,
     draft::{DraftHome, Ling33Drafter},
@@ -480,9 +480,9 @@ pub fn spark_links(
     )?])
 }
 
-/// Per-layer execution modes: 1 GPU owns every layer whole; 2 GPUs split KDA heads and alternate
-/// whole Sparse MLA owners with split dense/shared FFNs.
-pub fn layer_modes(cfg: &Ling33Config, gpus: usize) -> Vec<LayerMode> {
+/// Per-layer execution modes: 1 GPU owns every layer whole; 2 GPUs split KDA heads, and each
+/// Sparse MLA layer is whole on the card that `owners` names, with split dense/shared FFNs.
+pub fn layer_modes(cfg: &Ling33Config, gpus: usize, owners: MlaOwners) -> Vec<LayerMode> {
     if gpus == 1 {
         return vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
     }
@@ -490,7 +490,7 @@ pub fn layer_modes(cfg: &Ling33Config, gpus: usize) -> Vec<LayerMode> {
         .map(|layer| match cfg.attention[layer] {
             Ling33Attention::Kda => LayerMode::HeadSplit,
             Ling33Attention::SparseMla => LayerMode::Whole {
-                gpu: mla_owner(cfg, layer, gpus).expect("MLA owner") as u8,
+                gpu: mla_owner(cfg, layer, gpus, owners).expect("MLA owner") as u8,
                 ffn: FfnMode::Split,
             },
         })
@@ -502,8 +502,8 @@ impl Ling33Inputs {
         self.shape.gpus
     }
 
-    /// Logical tokens per pool page (`64` on both 1 and 2 GPUs: TP2 alternates whole MLA layers
-    /// across cards with zero KV replication).
+    /// Logical tokens per pool page (`64` on both 1 and 2 GPUs: TP2 has whole MLA layers
+    /// on either card with zero KV replication).
     pub const fn page_rows(&self) -> u64 {
         PAGE_ROWS as u64
     }
@@ -523,7 +523,7 @@ impl Ling33Inputs {
 
     /// Cache layout of card `gpu` for `pages` pool pages.
     pub fn cache(&self, gpu: usize, pages: usize) -> anyhow::Result<CacheLayout> {
-        CacheLayout::new(&self.cfg, self.gpus(), gpu, self.kv_cache, pages, self.shape.sequences)
+        CacheLayout::new(&self.cfg, self.gpus(), self.shape.owners, gpu, self.kv_cache, pages, self.shape.sequences)
     }
 
     fn hop_spec(&self) -> HopSpec {
@@ -627,7 +627,7 @@ impl Ling33Inputs {
     }
 
     fn execution(&self, solved: &ResolvedPlan) -> Result<Placement, Refusal> {
-        let modes = layer_modes(&self.cfg, self.gpus());
+        let modes = layer_modes(&self.cfg, self.gpus(), self.shape.owners);
         if solved.decisions.attention != modes
             || solved.decisions.prefill != self.prefill()
             || solved.decisions.lanes != LANES
@@ -1110,6 +1110,12 @@ impl Ling33Inputs {
         if self.draft.as_ref().is_some_and(|draft| draft.drafter.home != DraftHome::of(gpus)) {
             return Err(invalid("the drafter is whole on the first card of one and on the second of two"));
         }
+        // The launch decided the owners before the drafter's facts were read.
+        if self.shape.owners != MlaOwners::of(gpus, self.sparks, self.draft.is_some())
+            || self.states.iter().any(|states| states.owners != self.shape.owners)
+        {
+            return Err(invalid("the MLA layers are not on the cards that this launch gives them"));
+        }
         Ok(())
     }
 }
@@ -1146,7 +1152,7 @@ impl Recipe for Ling33Inputs {
             .components(maximum)?,
         );
 
-        let modes = layer_modes(&self.cfg, self.gpus());
+        let modes = layer_modes(&self.cfg, self.gpus(), self.shape.owners);
         // Engine copies residual slices straight via peer `push_to` (no dedicated `ling33.hops.{gpu}` buffers).
 
         let mut variables: Vec<_> = modes

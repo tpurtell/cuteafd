@@ -794,7 +794,7 @@ mod tests {
         admission,
         cache::{
             host_cache_geometry, index_page_for_kv_page, index_pages, owned_mla_layers,
-            pool_index_pages, CacheLayout, KdaState, MarkLayout, StateLayout, CSA_REPLAY_ROW_BYTES,
+            pool_index_pages, CacheLayout, KdaState, MarkLayout, MlaOwners, StateLayout, CSA_REPLAY_ROW_BYTES,
             CSA_TAIL_BYTES, INDEX_PAGE_BYTES, INDEX_TOKENS_PER_PAGE,
         },
         catalog::{Catalog, Stored},
@@ -1103,6 +1103,7 @@ mod tests {
             let shape = StepShape {
                 gpus,
                 gpu: 0,
+                owners: MlaOwners::ByTurns,
                 decode_rows: 64,
                 prefill_rows: 4096,
                 waves: 2,
@@ -1245,6 +1246,7 @@ mod tests {
         let shape_fallback = StepShape {
             gpus: 1,
             gpu: 0,
+            owners: MlaOwners::ByTurns,
             decode_rows: 64,
             prefill_rows: 4096,
             waves: 1,
@@ -1318,7 +1320,7 @@ mod tests {
             programs
         };
         for gpus in [1usize, 2] {
-            let shape = StepShape { gpus, gpu: 0, decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8 };
+            let shape = StepShape { gpus, gpu: 0, owners: MlaOwners::ByTurns, decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8 };
             let core = DenseCore::resolve(&catalog, &view, &programs, &shape, int8).unwrap();
             let mut seen = BTreeSet::new();
             for matrix in core.cards.iter().flat_map(|card| &card.staging) {
@@ -1424,6 +1426,7 @@ mod tests {
         let shape = StepShape {
             gpus: 1,
             gpu: 0,
+            owners: MlaOwners::ByTurns,
             decode_rows: 64,
             prefill_rows: 4096,
             waves: 1,
@@ -1467,12 +1470,12 @@ mod tests {
         assert_eq!(index_page_for_kv_page(0), (0, 0));
         assert_eq!(index_page_for_kv_page(3), (0, 48));
         assert_eq!(index_page_for_kv_page(4), (1, 0));
-        assert_eq!(owned_mla_layers(&cfg, 0, 2), vec![7, 23, 39, 55, 71]);
-        assert_eq!(owned_mla_layers(&cfg, 1, 2), vec![15, 31, 47, 63]);
+        assert_eq!(owned_mla_layers(&cfg, 0, 2, MlaOwners::ByTurns), vec![7, 23, 39, 55, 71]);
+        assert_eq!(owned_mla_layers(&cfg, 1, 2, MlaOwners::ByTurns), vec![15, 31, 47, 63]);
 
-        let c_single = CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
-        let c0 = CacheLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
-        let c1 = CacheLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, 8, 16).unwrap();
+        let c_single = CacheLayout::new(&cfg, 1, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
+        let c0 = CacheLayout::new(&cfg, 2, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, 8, 16).unwrap();
+        let c1 = CacheLayout::new(&cfg, 2, MlaOwners::ByTurns, 1, MlaKvLayout::Fp8, 8, 16).unwrap();
         assert_eq!((c0.banks, c1.banks), (5, 4));
         assert_eq!(c0.index_history_pages, 2);
         assert_eq!(c0.index_bytes().unwrap(), 5 * (2 + 1) * 8_448);
@@ -1495,13 +1498,13 @@ mod tests {
         }
 
         // Exact KDA replay bytes match T2's measured receipts (9,453,568 B at m64, 18,907,136 B at m128).
-        let s64 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
-        let s128 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 128).unwrap();
+        let s64 = StateLayout::new(&cfg, 1, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s128 = StateLayout::new(&cfg, 1, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 128).unwrap();
         assert_eq!(s64.kda.replay_layer_bytes(64).unwrap(), 9_453_568);
         assert_eq!(s128.kda.replay_layer_bytes(128).unwrap(), 18_907_136);
         assert_eq!(s64.tails_bytes().unwrap(), 9 * 8 * 1_680);
         assert_eq!(s64.index_replay_bytes().unwrap(), 9 * 64 * 640);
-        let s_bf16 = StateLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, KdaState::Bf16, 8, 2, 64).unwrap();
+        let s_bf16 = StateLayout::new(&cfg, 1, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, KdaState::Bf16, 8, 2, 64).unwrap();
         assert_eq!(s64.kda_state_bytes().unwrap(), 2 * s_bf16.kda_state_bytes().unwrap());
 
         // Explicit mark byte ranges in fixed order: KDA states, convolution tails, CSA tails, BMS rows (#45909).
@@ -1535,18 +1538,18 @@ mod tests {
         };
         check_marks(&s64, 264_241_152, 9_289_728, 15_120, 0);
         check_marks(&s_bf16, 132_120_576, 9_289_728, 15_120, 0);
-        let s_tp2_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
-        let s_tp2_1 = StateLayout::new(&cfg, 2, 1, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s_tp2_0 = StateLayout::new(&cfg, 2, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
+        let s_tp2_1 = StateLayout::new(&cfg, 2, MlaOwners::ByTurns, 1, MlaKvLayout::Fp8, KdaState::F32, 8, 2, 64).unwrap();
         check_marks(&s_tp2_0, 132_120_576, 4_644_864, 8_400, 0);
         check_marks(&s_tp2_1, 132_120_576, 4_644_864, 6_720, 0);
         assert_eq!(s_tp2_0.mark_bytes().unwrap(), 136_773_840);
         assert_eq!(s_tp2_1.mark_bytes().unwrap(), 136_772_160);
         assert_eq!(s_tp2_0.mark_bytes().unwrap() + s_tp2_1.mark_bytes().unwrap(), 273_546_000);
         assert_eq!(
-            MarkLayout::new(&cfg, 2, 0, MlaKvLayout::Fp8, KdaState::F32).unwrap().parts().total,
+            MarkLayout::new(&cfg, 2, MlaOwners::ByTurns, 0, MlaKvLayout::Fp8, KdaState::F32).unwrap().parts().total,
             0..136_773_840
         );
-        let s_bms_0 = StateLayout::new(&cfg, 2, 0, MlaKvLayout::I4m, KdaState::F32, 8, 2, 64).unwrap();
+        let s_bms_0 = StateLayout::new(&cfg, 2, MlaOwners::ByTurns, 0, MlaKvLayout::I4m, KdaState::F32, 8, 2, 64).unwrap();
         check_marks(&s_bms_0, 132_120_576, 4_644_864, 8_400, 5 * 64 * cuteafd_core::KV_BMS_MLA_CHANNELS * 2);
 
         // StepLayout matches step-buffers.md names & widths on 1 and 2 GPUs (both card 0 and card 1),
@@ -1555,6 +1558,7 @@ mod tests {
             let layout = StepShape {
                 gpus,
                 gpu,
+                owners: MlaOwners::ByTurns,
                 decode_rows,
                 prefill_rows: 4096,
                 waves: 1,
@@ -1714,6 +1718,7 @@ mod tests {
                     programs: &programs_path,
                     sms: &[188, 188],
                     sparks: 4,
+                    drafts: false,
                     kv_cache: MlaKvLayout::Fp8,
                     kda_state: KdaState::F32,
                     decode_rows,
@@ -1762,6 +1767,7 @@ mod tests {
                 programs: &no_a8_prog,
                 sms: &[188],
                 sparks: 2,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -1784,6 +1790,7 @@ mod tests {
                 programs: &no_a8_prog,
                 sms: &[188],
                 sparks: 2,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -1899,6 +1906,7 @@ mod tests {
                 programs: &programs,
                 sms: &[188, 188],
                 sparks: 0,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -2183,6 +2191,7 @@ mod tests {
                 programs: &programs,
                 sms: &[188],
                 sparks: 2,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -2260,6 +2269,7 @@ mod tests {
                 programs: &programs,
                 sms: &[188, 188],
                 sparks: 4,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -2327,6 +2337,7 @@ mod tests {
                     programs: &programs,
                     sms: &[188, 188],
                     sparks: 6,
+                    drafts: false,
                     kv_cache: MlaKvLayout::Fp8,
                     kda_state: KdaState::F32,
                     decode_rows: 64,
@@ -2375,6 +2386,7 @@ mod tests {
                 programs: &programs,
                 sms: &[188, 188],
                 sparks: 4,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 64,
@@ -2535,6 +2547,7 @@ mod tests {
                 programs: &programs,
                 sms: &[188, 188],
                 sparks: 4,
+                drafts: false,
                 kv_cache: MlaKvLayout::Fp8,
                 kda_state: KdaState::F32,
                 decode_rows: 128,
@@ -2588,6 +2601,7 @@ mod tests {
             StepShape {
                 gpus: 2,
                 gpu: 0,
+                owners: MlaOwners::ByTurns,
                 decode_rows: 32,
                 prefill_rows: 4096,
                 waves: 1,

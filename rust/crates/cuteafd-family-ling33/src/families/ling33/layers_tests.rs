@@ -82,14 +82,22 @@ fn only_the_writers_of_state_know_of_rows_that_may_be_rejected() {
 }
 
 #[test]
-fn two_gpus_take_the_mla_layers_by_turns() {
-    let schedule = Schedule::new(&cfg(), 2, &[]);
+fn two_gpus_take_the_mla_layers_by_turns_or_as_the_plan_says() {
+    assert_eq!(Schedule::new(&cfg(), 2, &[]), Schedule::over(&cfg(), 2, MlaOwners::ByTurns, &[], MlaKvLayout::Fp8));
+    for (layout, wanted) in [(MlaOwners::ByTurns, [0, 1, 0, 1, 0, 1, 0, 1, 0]), (MlaOwners::MostOnFirst, [0, 1, 0, 0, 0, 1, 0, 0, 0])] {
+        take_the_mla_layers(layout, wanted);
+    }
+    assert!(Schedule::new(&cfg(), 1, &[]).ops.iter().all(|op| !matches!(op, Op::Join { .. } | Op::Hand { .. } | Op::Share | Op::ProjectHalf { .. })));
+}
+
+fn take_the_mla_layers(layout: MlaOwners, wanted: [usize; 9]) {
+    let schedule = Schedule::over(&cfg(), 2, layout, &[], MlaKvLayout::Fp8);
     let mut owners = Vec::new();
     for (at, op) in schedule.ops.iter().enumerate() {
         match op {
             Op::Program { kernel: Kernel::Attention, pointers, .. } => {
                 let n = pointers.iter().find_map(|&(_, buf)| match buf { Buf::Records(n) => Some(n), _ => None }).unwrap();
-                let owner = Schedule::owner(n, 2);
+                let owner = wanted[n];
                 assert!(schedule.runs_on(at, owner) && !schedule.runs_on(at, 1 - owner));
                 owners.push(owner);
             }
@@ -100,12 +108,11 @@ fn two_gpus_take_the_mla_layers_by_turns() {
             _ => {}
         }
     }
-    assert_eq!(owners, [0, 1, 0, 1, 0, 1, 0, 1, 0]);
+    assert_eq!(owners, wanted);
     let hands = schedule.ops.iter().filter_map(|op| match op { Op::Hand { owner } => Some(*owner), _ => None }).collect::<Vec<_>>();
     assert_eq!(hands, owners);
     // `o_proj`, a dense `down_proj`, and the experts with the shared one.
     assert_eq!(schedule.ops.iter().filter(|op| matches!(op, Op::Join { .. })).count(), 63 + 4 + 68);
-    assert!(Schedule::new(&cfg(), 1, &[]).ops.iter().all(|op| !matches!(op, Op::Join { .. } | Op::Hand { .. } | Op::Share | Op::ProjectHalf { .. })));
 }
 
 /// By GPU, how many sections have more than two launches, and how many launches lie outside those: the joins not counted.
@@ -199,14 +206,14 @@ fn every_buffer_of_the_list_has_a_name_or_an_owner() {
 #[test]
 fn bms_records_add_open_rows_and_seals() {
     let cfg = cfg();
-    for (gpus, layers) in [(1, [9, 9]), (2, [5, 4])] {
-        let (plain, bms) = (Schedule::new(&cfg, gpus, &[63]), Schedule::over(&cfg, gpus, &[63], MlaKvLayout::I4m));
+    for (gpus, owners, layers) in [(1, MlaOwners::ByTurns, [9, 9]), (2, MlaOwners::ByTurns, [5, 4]), (2, MlaOwners::MostOnFirst, [7, 2])] {
+        let (plain, bms) = (Schedule::over(&cfg, gpus, owners, &[63], MlaKvLayout::Fp8), Schedule::over(&cfg, gpus, owners, &[63], MlaKvLayout::I4m));
         assert!(!plain.bms() && bms.bms());
         let mut writers = 0;
         for (at, op) in bms.ops.iter().enumerate() {
             match op {
                 Op::Program { kernel: Kernel::RankPack, pointers, scalars, .. } => {
-                    let owner = Schedule::owner(writers, gpus);
+                    let owner = owners.card(writers, gpus);
                     assert_eq!(pointers[8..], [("kv_cache", Buf::Records(writers)), ("staging", Buf::OpenRows(writers)), ("staging_slots", Buf::OpenSlots), ("launch_rows", Buf::LaunchRows)]);
                     assert_eq!(*scalars, [Value::Rows, Value::OpenStride(layers[owner] * 64 * 512), Value::LaunchStride, Value::RopeScale]);
                     assert!(bms.runs_on(at, owner) && (gpus == 1 || !bms.runs_on(at, 1 - owner)));
@@ -216,7 +223,7 @@ fn bms_records_add_open_rows_and_seals() {
                     let n = writers - 1;
                     assert!(pointers.contains(&("kv_cache", Buf::Records(n))));
                     assert_eq!([&bms.ops[at - 1], &bms.ops[at + 1]], [&Op::Seal { n, after: false }, &Op::Seal { n, after: true }]);
-                    for at in [at - 1, at + 1] { assert!((0..gpus).all(|gpu| bms.runs_on(at, gpu) == (gpu == Schedule::owner(n, gpus)))); }
+                    for at in [at - 1, at + 1] { assert!((0..gpus).all(|gpu| bms.runs_on(at, gpu) == (gpu == owners.card(n, gpus)))); }
                 }
                 _ => {}
             }

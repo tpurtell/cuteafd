@@ -1,6 +1,6 @@
 use super::*;
 use crate::families::ling33::memory::{check, wanted};
-use cuteafd_loader_ling33::families::ling33::{step::StepShape, testing::official_config};
+use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, step::StepShape, testing::official_config};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::BTreeMap;
 
@@ -8,7 +8,7 @@ const EXTENT: Extent = Extent { decode_rows: 128, prefill_rows: 2752, logit_rows
 
 /// The loader's arenas of one GPU of the official model, with what the engine uses in each.
 fn planned_for(cfg: &Ling33Config, gpus: usize, gpu: usize, extent: &Extent) -> Vec<(WeightArenaLayout, BTreeMap<&'static str, usize>)> {
-    let shape = StepShape { gpus, gpu, decode_rows: extent.decode_rows, prefill_rows: extent.prefill_rows, waves: 3, context: extent.context,
+    let shape = StepShape { gpus, gpu, owners: MlaOwners::ByTurns, decode_rows: extent.decode_rows, prefill_rows: extent.prefill_rows, waves: 3, context: extent.context,
         sequences: extent.sequences };
     assert_eq!(shape.logit_rows(), extent.logit_rows);
     let layout = shape.layout(cfg).unwrap();
@@ -119,11 +119,11 @@ fn a_buffer_under_the_name_of_another_is_refused_by_name() {
 #[test]
 fn every_gpu_finds_the_states_of_its_own_layers() {
     let cfg = Ling33Config::from_hf(&official_config()).unwrap();
-    for gpus in [1, 2] {
-        let schedule = Schedule::new(&cfg, gpus, &[]);
+    for (gpus, owners) in [(1, MlaOwners::ByTurns), (2, MlaOwners::ByTurns), (2, MlaOwners::MostOnFirst)] {
+        let schedule = Schedule::over(&cfg, gpus, owners, &[], cuteafd_core::MlaKvLayout::Fp8);
         for gpu in 0..gpus {
-            let cache = CacheLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, 64, 4).unwrap();
-            let states = StateLayout::new(&cfg, gpus, gpu, cuteafd_core::MlaKvLayout::Fp8, KdaState::F32, 4, 0, 64).unwrap();
+            let cache = CacheLayout::new(&cfg, gpus, owners, gpu, cuteafd_core::MlaKvLayout::Fp8, 64, 4).unwrap();
+            let states = StateLayout::new(&cfg, gpus, owners, gpu, cuteafd_core::MlaKvLayout::Fp8, KdaState::F32, 4, 0, 64).unwrap();
             let mla = cfg.mla_layers();
             for buf in operands(&schedule, gpu, gpus) {
                 match buf {

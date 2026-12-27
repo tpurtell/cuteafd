@@ -11,7 +11,7 @@
 //! - Decoded BF16 matrices (`word_embeddings`, `lm_head` without `rot_out`, `kv_a_proj_with_mqa`):
 //!   `2 * rows * cols` on device, plus peak [`Bf16Rows::host_bytes`] tracked in `decoded_host_bytes`.
 use super::{
-    cache::mla_owner,
+    cache::{mla_owner, MlaOwners},
     catalog::{self, core_split, Catalog, Operand, Role, Tensor},
     programs::{lists, Twins},
     step::StepShape,
@@ -114,14 +114,13 @@ fn is_head(stem: &str) -> bool {
 }
 
 /// Whether `gpu` of `gpus` owns `role` under Ling-3.3's layout (TP2 splits KDA heads & FFNs,
-/// alternates whole Sparse MLA layers `[7,23,39,55,71]` on GPU 0 and `[15,31,47,63]` on GPU 1,
-/// and keeps `word_embeddings`, `model.norm`, and `lm_head` on GPU 0).
-fn card_owns_role(catalog: &Catalog, role: Role, gpu: usize, gpus: usize) -> bool {
+/// has each whole Sparse MLA layer on the card that `owners` names, and keeps `word_embeddings`, `model.norm`, and `lm_head` on GPU 0).
+fn card_owns_role(catalog: &Catalog, role: Role, gpu: usize, gpus: usize, owners: MlaOwners) -> bool {
     match role {
         Role::Embedding | Role::FinalNorm | Role::Head => gpu == 0,
         Role::Layer { layer, operand } => match catalog.cfg.attention[layer] {
             Ling33Attention::SparseMla if is_mla_attention_operand(operand) => {
-                mla_owner(&catalog.cfg, layer, gpus) == Some(gpu)
+                mla_owner(&catalog.cfg, layer, gpus, owners) == Some(gpu)
             }
             _ => true,
         },
@@ -152,8 +151,8 @@ const fn is_mla_attention_operand(op: Operand) -> bool {
 }
 
 /// Local shape held by `gpu` of `gpus` for an exact or decoded tensor, or `None` if `gpu` does not own it.
-fn exact_share(catalog: &Catalog, name: &str, tensor: &Tensor, gpu: usize, gpus: usize) -> Result<Option<Vec<usize>>> {
-    if !card_owns_role(catalog, tensor.role, gpu, gpus) {
+fn exact_share(catalog: &Catalog, name: &str, tensor: &Tensor, gpu: usize, gpus: usize, owners: MlaOwners) -> Result<Option<Vec<usize>>> {
+    if !card_owns_role(catalog, tensor.role, gpu, gpus, owners) {
         return Ok(None);
     }
     let mut shape = tensor.shape.clone();
@@ -597,7 +596,7 @@ impl DenseCore {
             // Keep only matrices owned by `gpu` (card 0 owns `lm_head`; MLA layers live only on their owner card).
             staging.retain(|matrix| {
                 let role = catalog.get(&matrix.record_name).map(|t| t.role).ok();
-                role.is_some_and(|r| card_owns_role(catalog, r, gpu, gpus))
+                role.is_some_and(|r| card_owns_role(catalog, r, gpu, gpus, shape.owners))
             });
 
             let CardStagingResolved {
@@ -648,7 +647,7 @@ impl DenseCore {
                 let Some(dtype) = tensor.stored.device_dtype() else {
                     continue;
                 };
-                let Some(share) = exact_share(catalog, name, tensor, gpu, gpus)? else {
+                let Some(share) = exact_share(catalog, name, tensor, gpu, gpus, shape.owners)? else {
                     continue;
                 };
                 let element = if dtype == DType::F32 { 4 } else { 2 };

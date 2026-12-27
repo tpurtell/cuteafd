@@ -110,7 +110,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let mut pool_facts = PoolFacts::new(context, request.pool_tokens.filter(|&t| t > 0), page_rows);
     pool_facts.target = request.target_pool_tokens;
     for gpu in 0..gpus {
-        let cache = CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, INDEX_RATIO, shape.sequences)?;
+        let cache = CacheLayout::new(cfg, gpus, shape.owners, gpu, launch.kv_cache, INDEX_RATIO, shape.sequences)?;
         let per_page = (cache.unit_bytes()? / INDEX_RATIO) as u64;
         pool_facts.memory.push(PoolMemory { available_bytes: capacities[gpu], bytes_per_unit: per_page });
     }

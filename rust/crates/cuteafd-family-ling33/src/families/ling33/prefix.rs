@@ -251,10 +251,15 @@ pub struct Kept<'a> {
 
 /// What a snapshot's bytes are. Another engine reads them back only with the same records, the same precision of the
 /// recurrent states, the same share of every GPU and the same rings of a drafter (`draft`), if its marks have some.
+/// An identity without a geometry means MLA layers by turns; any other layout is named by the owner of each layer.
 fn identity(cfg: &Ling33Config, states: &StateLayout, draft: Option<DraftRecords>) -> PrefixIdentity {
     let schema = match states.kda.state { KdaState::F32 => "ling33_csa_kda_f32_v1", KdaState::Bf16 => "ling33_csa_kda_bf16_v1" };
     let split = match states.gpus { 1 => KvSplit::Whole, ranks => KvSplit::Layers { ranks } };
-    PrefixIdentity::new(schema, KvRecords::Mla { layout: states.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim }).with_draft(draft).with_split(split)
+    let identity = PrefixIdentity::new(schema, KvRecords::Mla { layout: states.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim })
+        .with_draft(draft).with_split(split);
+    let owners = (0..cfg.mla_layers().len()).map(|n| states.owners.card(n, states.gpus) as u64).collect::<Vec<_>>();
+    // Written out, and not asked of the layout: this is what the identities that exist already stand for.
+    if (0..).zip(&owners).all(|(n, &owner)| owner == n % states.gpus as u64) { identity } else { identity.with_geometry(&owners) }
 }
 
 impl<'a> Kept<'a> {

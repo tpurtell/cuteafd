@@ -137,7 +137,7 @@ struct Full { _dir: tempfile::TempDir, launch: Launch, inputs: Ling33Inputs, adm
 
 fn launch(view: &CheckpointView, programs: &Path, gpus: usize, sparks: usize) -> Result<Launch> {
     Launch::open(view, Catalog::open(view)?.into(), &LaunchRequest { purpose: Purpose::Plan, programs, sms: &[188, 188][..gpus],
-        sparks, decode_rows: 64, prefill_rows: 2752, waves: 1, context: 1 << 17, sequences: 4, kv_cache: MlaKvLayout::Fp8,
+        sparks, drafts: false, decode_rows: 64, prefill_rows: 2752, waves: 1, context: 1 << 17, sequences: 4, kv_cache: MlaKvLayout::Fp8,
         kda_state: KdaState::F32, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })
 }
 

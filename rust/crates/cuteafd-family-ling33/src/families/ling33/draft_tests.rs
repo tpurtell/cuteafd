@@ -72,7 +72,7 @@ pub(in crate::families::ling33) fn drafting(gpus: usize, kv: MlaKvLayout, rings:
 /// As [`drafting`], with rings laid out for sequences of `context` rows.
 fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30 };
+    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, ..Extra::default() };
     on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, extra, |mut rig| {
         let (_, library) = rig.fixture();
         let dir = tempfile::tempdir()?;
@@ -411,7 +411,7 @@ fn a_push_of_the_drafter_is_priced_from_its_headers() -> Result<()> {
     use crate::shared::experts::rtx::dense::RankLayout;
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
     for gpus in [1, 2] {
-        let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?, memory: 32 << 30 };
+        let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?, memory: 32 << 30, ..Extra::default() };
         on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: MlaKvLayout::Fp8 }, extra, |rig| {
             let (_, library) = rig.fixture();
             let dir = tempfile::tempdir()?;
