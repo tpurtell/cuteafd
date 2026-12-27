@@ -224,15 +224,16 @@ default bootstrap working-set reserve). Use `--ffn-control DIR` with the matchin
 compare the first native W4A4 FFN's packed and single-row outputs bitwise and
 measure its difference from the checkpoint producer's CPU ModelOpt control.
 
-For private LFM3 verification, configure a standalone SM120 development build
-with `-DCUTEAFD_ENABLE_LFM3_AOT=ON -DCUTEAFD_LFM3_QUALIFY_M128=ON`. Run
+For LFM3 verification, use a standard SM120 coordinator build with
+`CUTEAFD_ENABLE_LFM3_AOT=ON`. The shared 4,096-row programs support a
+128-row LFM3 head even in a multi-family build. Run
 `lfm3-golden --prefix-check-at N --head-rows 128 --prefill-chunk 4096` with
 at least 128 continuation tokens. Widths 65–128 require eager execution and
 non-BMS KV. Each restored row is compared bitwise with a single-token forward.
 Add `--sweep-widths` with 128 head rows to check every width from 1 through 128
 for both single-request verification and mixed-context decode. Each mode checks
 8,256 full vocabulary rows against the same singleton continuation.
-Serving and normal builds retain their 64-row decode limit.
+LFM3 serving retains its 64-row decode limit.
 
 ERNIE 5.5 Flash AOT is included in complete release builds
 (`CUTEAFD_RELEASE_ERNIE55F_AOT=ON`); scoped builds derive it only when they

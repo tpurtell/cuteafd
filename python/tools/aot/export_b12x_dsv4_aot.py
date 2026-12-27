@@ -3906,9 +3906,10 @@ def build_worklist(args, props):
         if name == "lfm3":
             if (props.major, props.minor) != (12, 0):
                 raise ValueError("LFM3 requires the SM120 RTX coordinator")
-            from lfm3_programs import programs as lfm3_programs
-            manifest["families"][name] = {"decode_rows": args.decode_rows, "prefill_rows": args.prefill_rows}
-            work += [(name, *item) for item in lfm3_programs(args.decode_rows, args.prefill_rows)]
+            import lfm3_programs
+            capacities = lfm3_programs.manifest_capacities(args.decode_rows, args.prefill_rows)
+            manifest["families"][name] = capacities
+            work += [(name, *item) for item in lfm3_programs.programs(**capacities)]
             continue
         if name == "ernie55f":
             continue  # append target standalone ops after existing families
