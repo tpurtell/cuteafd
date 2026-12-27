@@ -145,9 +145,10 @@ fn check_grouped_experts(spec: &ProgramSpec) -> Result<()> {
     check_geometry(spec, &[("hidden", HIDDEN as f64), ("experts", EXPERTS as f64), ("top_k", TOP_K as f64),
         ("intermediate", INTERMEDIATE as f64), ("slice", INTERMEDIATE as f64), ("tp", 1.0), ("swiglu_limit", 0.0),
         ("max_rows", ROWS as f64)],
-        &[("route", "decode"), ("requested_route", "decode"), ("weights", "bf16"), ("activation", "silu_bf16_product"),
-            ("projection", "bf16")],
-        &[("wire", false), ("row_addresses", false)])?;
+        &[("route", "decode"), ("requested_route", "decode"), ("weights", "bf16"), ("activations", "a16"),
+            ("activation", "silu_bf16_product"), ("projection", "bf16")],
+        // `prefill` is not checked: it picks the form of the stream and prefill routes, which a decode program has not.
+        &[("wire", false), ("row_addresses", false), ("mxfp4_down_a8", false)])?;
     ensure!(spec.geometry.get("core_only").is_none(), "{}: a program without the routes' sum", spec.name);
     Ok(())
 }
@@ -714,6 +715,7 @@ mod tests {
             (9, "top_k", json!(8)), (9, "weights", json!("fp8")), (9, "activation", json!("silu_post_clamp_fp32_product")),
             (9, "projection", json!("fp32")), (9, "route", json!("stream")), (9, "requested_route", json!("auto")),
             (9, "wire", json!(true)), (9, "row_addresses", json!(true)), (9, "core_only", json!(true)),
+            (9, "activations", json!("a8")), (9, "mxfp4_down_a8", json!(true)),
             (9, "live_rows", json!(true)), (10, "swiglu_limit", json!(7.0)), (11, "markov_head_type", json!("rnn")),
             (11, "markov_rank", json!(512)), (11, "block_size", json!(8)), (12, "confidence_dim", json!(4096)),
             (12, "confidence_head_pre_norm", json!(false)), (12, "confidence_head_with_markov", json!(false)),
