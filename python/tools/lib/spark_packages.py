@@ -124,10 +124,10 @@ def width_keys(intermediate: int, unit: int, world: int, *, exl3: bool = False,
 
 
 def package_worlds(family: str, format: str) -> list[int]:
-    # Ling-3.3's two activation packages share all ten H128 blocks. Emit
-    # every TP alias while the checkpoint launch range is being integrated.
+    # Both activation packages use the same ten whole H128 blocks. These
+    # are geometrically valid exports, independent of runtime admission.
     if family in LING33_FP8_GEOMETRIES and format == 'fp8':
-        return list(range(1, 9))
+        return [n for n in range(1, 9) if width_keys(1280, 128, n)]
     entry = package_entry(family, format)
     if entry.get('deprecated'):
         return entry['worlds']

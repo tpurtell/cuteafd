@@ -289,7 +289,8 @@ impl Fp8MoeInfo {
             || (self.capacities.first() == Some(&1)
                 && self.capacities.contains(&FP8_MOE_DECODE_ROWS)
                 && self.capacities.last().is_some_and(|&m| m > FP8_MOE_DECODE_ROWS)),
-            "FP32-once FP8 requires an explicit qualified capacity (no nearest dispatch)");
+            "FP32-once FP8 requires an explicit qualified capacity unless the installed capacities \
+             start at m1, include m{FP8_MOE_DECODE_ROWS} and extend beyond decode, got {:?}", self.capacities);
         Ok(())
     }
 
@@ -1022,7 +1023,10 @@ mod metadata_tests {
         for capacities in [[1, 64, 4096], [16, 128, 4096], [1, 64, 128]] {
             w[9] = 3;
             w[10..13].copy_from_slice(&capacities);
-            assert!(Fp8MoeInfo::from_words(w).unwrap().validate_implicit_dispatch().is_err());
+            let info = Fp8MoeInfo::from_words(w).unwrap();
+            let message = info.validate_implicit_dispatch().unwrap_err().to_string();
+            assert!(message.contains("start at m1, include m128 and extend beyond decode"));
+            assert!(message.contains(&format!("{capacities:?}")));
         }
     }
 

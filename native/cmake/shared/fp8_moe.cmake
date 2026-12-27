@@ -26,6 +26,15 @@ set(CUTEAFD_FP8_MOE_BF16_FAMILIES "" CACHE STRING
   "FP8 expert families (mimo;glm;...) that also get a BF16-input Spark package")
 list(GET CUDAToolkit_INCLUDE_DIRS 0 CUTEAFD_FP8_MOE_CUDA_INCLUDE)
 set(CUTEAFD_FP8_MOE_TOOL "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/package_fp8_moe_aot.py")
+# The compiler, SM comparison and placement publisher read the same recipe.
+# Reconfigure on edits so the generated per-geometry stamps change too.
+if("ling33:fp8" IN_LIST CUTEAFD_EXPERT_FAMILIES OR "ling33_post10:fp8" IN_LIST CUTEAFD_EXPERT_FAMILIES)
+  set(fp8_registry "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/lib/spark_packages.py")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fp8_registry}")
+  execute_process(COMMAND "${Python3_EXECUTABLE}" -I -c
+    "import runpy, sys; print(runpy.run_path(sys.argv[1])['LING33_FP8_CAPACITIES'])" "${fp8_registry}"
+    OUTPUT_VARIABLE ling33_fp8_capacities OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+endif()
 set(CUTEAFD_FP8_MOE_MANIFESTS)
 set(CUTEAFD_FP8_MOE_ENTRIES)
 foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
@@ -140,7 +149,7 @@ or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts
   set(capacities "${CUTEAFD_FP8_MOE_CAPACITIES}")
   if(geometry MATCHES "^ling33(_post10)?$")
     # ABI7 holds eight capacities. Keep m64 and both prefill wave sizes.
-    set(capacities "1,16,64,128,256,1024,2752,4096")
+    set(capacities "${ling33_fp8_capacities}")
   endif()
   set(stamp "${CMAKE_CURRENT_BINARY_DIR}/fp8_moe_${geometry}.stamp")
   file(GENERATE OUTPUT "${stamp}" CONTENT "abi=7|build=${CUTEAFD_BUILD_KIND}|role=${CUTEAFD_FP8_MOE_ROLE}|capacities=${capacities}|${exact_slices}|${requested_layouts}\n")

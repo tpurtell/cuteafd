@@ -1855,6 +1855,10 @@ def test_ling33_fp8_dual_packages(tmp_path, monkeypatch, arch, count):
     assert requirement["experts"] == entries.split(";")
     assert requirement["spark_experts"] == (entries.split(";") if count else [])
     assert "fitq_slot_packages" not in requirement
+    registry = tmp_path / "python/tools/lib/spark_packages.py"
+    registry.parent.mkdir(parents=True)
+    registry.write_text((ROOT / "python/tools/lib/spark_packages.py").read_text())
+    (tmp_path / "native").mkdir()
     (tmp_path / "CMakeLists.txt").write_text(f"""
 cmake_minimum_required(VERSION 3.24)
 project(ling33_fp8 NONE)
@@ -1865,7 +1869,7 @@ set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
 set(Python3_EXECUTABLE "{sys.executable}")
 add_library(CUDA::cudart SHARED IMPORTED)
 set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION /unused/libcudart.so)
-set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / 'native'}")
+set(CMAKE_CURRENT_SOURCE_DIR "{tmp_path / 'native'}")
 include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
 """)
     build = tmp_path / "build"
@@ -1887,5 +1891,22 @@ include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
 
             base = SimpleNamespace(weights="fp8", intermediate=1280,
                                    with_tp=lambda tp: SimpleNamespace(slice=((10 + tp - 1) // tp) * 128))
-            assert {"tp6", "tp6-w128", "tp6-w256"} <= set(pkg.package_layouts(base, args))
+            layouts = set(pkg.package_layouts(base, args))
+            assert wip.spark_packages.geometry_worlds(geometry) == list(range(1, 9))
+            for tp in range(1, 9):
+                widths = pkg.exact_widths(base.intermediate, tp)
+                assert len(widths) == tp and sum(widths) == base.intermediate
+                assert all(w > 0 and w % 128 == 0 for w in widths)
+                assert f"tp{tp}" in layouts
+                if len(set(widths)) > 1:
+                    assert {f"tp{tp}-w{w}" for w in widths} <= layouts
             assert pkg.segmented_forms(base, True, True) == ("auto", "w8a16", "w8a8")
+    # A registry edit alone must regenerate the stamps and Ninja commands.
+    before = "1,16,64,128,256,1024,2752,4096"
+    after = "1,16,64,128,512,1024,2752,4096"
+    registry.write_text(registry.read_text().replace(before, after))
+    subprocess.run(["ninja", "-C", str(build), "build.ninja"], check=True)
+    commands = (build / "build.ninja").read_text().splitlines()
+    for geometry in ("ling33", "ling33_post10"):
+        assert f"capacities={after}|" in (build / f"fp8_moe_{geometry}.stamp").read_text()
+        assert any(f"--geometry {geometry} --capacities {after} " in line for line in commands)
