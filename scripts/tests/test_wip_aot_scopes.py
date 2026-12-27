@@ -641,7 +641,8 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
 
     # A core code whose dense programs the build was not asked for is refused by name.
     key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
-    for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash")):
+    for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash"),
+                          ("nemochonk", "NemoChonk")):
         for code in ("fq0p5", "fq1p5", "fq1p75", "fq4", "fq4p5", "fq5", "fq5p5"):
             snap = _write_fitq2_snapshot(tmp_path / f"core-{family}-{code}", family=family, routed_codes=("fq2",), core_code=code)
             card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
@@ -1503,12 +1504,23 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     assert scopes_f["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
     assert wip.config_quant_format(json.loads((fitq_snap / "config.json").read_text())) == "fitq"
 
+    import pytest
+    path = fitq_snap / "fitq_manifest.json"
+    manifest = json.loads(path.read_text())
+    next(iter(manifest["tensors"].values()))["code"] = "fq4p5"
+    path.write_text(json.dumps(manifest))
+    with monkeypatch.context() as env:
+        env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+        with pytest.raises(ValueError, match="Muse-Glimmer core linear .*fq4p5.*CUTEAFD_WIP_FITQ_DENSE_CODES"):
+            wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2"})
+        env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4p5")
+        assert wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2"}) == (fam_f, scopes_f)
+
     # Bad container version or unknown required_features in fitq_manifest.json fails closed.
     bad_snap = tmp_path / "glimmer-fitq-bad"
     bad_snap.mkdir()
     (bad_snap / "config.json").write_text((fitq_snap / "config.json").read_text())
     (bad_snap / "fitq_manifest.json").write_text(json.dumps({"format": "FITQ", "version": 1, "meta": {}}))
-    import pytest
     with pytest.raises(ValueError, match="unsupported FITQ manifest container"):
         wip.config_scopes({"MODEL_ID": str(bad_snap), "RTX_GPUS": "1"})
     (bad_snap / "fitq_manifest.json").write_text(

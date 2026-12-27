@@ -647,9 +647,7 @@ def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monke
     """Removes each INT8 decode program, each matrix and each stack of the build, one at a time (#1241)."""
     release = _load_module("fitq_a8_decode_release_codes", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_codes_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    if name not in dense.FITQ_EXTRA_FAMILIES:  # Has none of these codes today; the same rule would hold.
-        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "glm54", "ling33", "qwen4moe")
-        monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
+    assert name in dense.FITQ_EXTRA_FAMILIES
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
     needs = {name: {**release.fitq_dense_int8_decode(ROOT)[name], "codes": []}}  # None of them is one a release has to have.
     if name == "qwen4moe":
@@ -717,7 +715,7 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     assert program[2][program[2].index("--fitq-dense-codes") + 1] == ",".join(codes)
 
     key, switches = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", release.FITQ_DENSE_CODE_SWITCHES
-    assert {switch.removesuffix("_AOT").replace("_", "").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
+    assert {switch.removeprefix("MUSE_").removesuffix("_AOT").replace("_", "").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
     matrix = ROOT / release.DEFAULT_MATRIX
     derived = lambda scope, **environ: release.derive(ROOT, matrix, scope, {"HF_HUB_OFFLINE": "1", **environ})[0]
     assert derived("all")[key] == ";".join(codes)
@@ -733,7 +731,7 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
         assert derived("explicit", **{name: "ON", key: "fq5"})[key] == "fq5"
 
 
-@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe"])
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer"])
 def test_an_image_without_a_dense_code_of_the_release_is_refused(monkeypatch, name):
     release = _load_module("fitq_dense_codes_image", RELEASE_SCOPE)
     dense = _load_module("fitq_dense_codes_image_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")

@@ -535,7 +535,8 @@ def _live(monkeypatch, work, families):
     for family in families:
         registry = __import__(f"live_programs.{family}", fromlist=["append_live_work"])
         monkeypatch.setattr(registry, "_bootstrap_pinned_sparkinfer", lambda: None, raising=False)
-        registry.append_live_work(work, SimpleNamespace(geometries=("dense_trellis_k6",), dense_families=families))
+        registry.append_live_work(work, SimpleNamespace(geometries=("dense_trellis_k6",), dense_families=families,
+                                                      props=SimpleNamespace(major=12, minor=0)))
     return [entry[:4] for entry in work]
 
 
@@ -596,14 +597,36 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
         assert [e for e in after if e[3].get("bits") not in books or e[3].get("codebook") == "mul1"] == before
 
 
+def test_dense_fitq_union_covers_every_fq6_projection_once(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    # A Hy4-flash draft geometry also occurs in NemoChonk's attention.
+    families = ("hy4f", "nemochonk", "glimmer")
+    work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
+    header = {"row_policies": module["row_policies"](families)}
+    key = lambda row: (row["input_features"], row["output_features"], row["sharded_side"])
+    expected = {key(row) for family in families for row in module["row_policies"]((family,))
+                if row["codebook"] == "fitq_q4k6"}
+    module["add_fitq_extra_codes"](work, header, families, module["FITQ_EXTRA_CODES"])
+    names = {entry[1] for entry in _live(monkeypatch, work, ("glimmer",))}
+    assert len(names) == len(work)
+    for book, bits in module["FITQ_EXTRA_CODES"].values():
+        rows = [row for row in header["row_policies"] if row["codebook"] == book]
+        assert len(rows) == len(expected) and {key(row) for row in rows} == expected
+        for row in rows:
+            assert row["bits"] == bits
+            assert {row["native_input"], row["native_program"], row["output_program"]} <= names
+            if row["shape"].startswith("glimmer_"):
+                assert row["native_program"] + "_live" in names
+
+
 def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     for families, codes, message in (
         (("hy4f",), ("fq5p5", "fq6"),
          "no extra dense FITQ code fq6; takes fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
-        (("nemochonk",), ("fq5",), "need one of the dense families hy4f, glmf, glm54, ling33, qwen4moe"),
+        (("muse",), ("fq5",), "need one of the dense families"),
         (("qwen4moe",), ("fq5", "fq4", "fq0p5", "fq4"), "codes fq0p5, fq4 have no program in the dense families qwen4moe"),
-        (("qwen4moe", "nemochonk"), ("fq1",), "codes fq1 have no program in the dense families qwen4moe"),
+        (("qwen4moe", "muse"), ("fq1",), "codes fq1 have no program in the dense families qwen4moe"),
     ):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -632,7 +655,7 @@ def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_pat
     spec.loader.exec_module(exporter)
     props = SimpleNamespace(major=12, minor=0)
     for geometry, families, codes, message in (("glmf", "glmf", "fq0p25", "no extra dense FITQ code fq0p25"),
-                                               ("glmf", "nemochonk", "fq5", "need one of the dense families"),
+                                               ("glmf", "muse", "fq5", "need one of the dense families"),
                                                ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6"),
                                                ("glm54", "glm54", "fq1p5", "needs the geometry dense_trellis_k6")):
         args = exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry,
@@ -2561,9 +2584,12 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, family, famili
             strings = lambda rows: {str(key): value for key, value in rows.items()}
             assert of(strings(named(manifest, book)), book) == strings(named(before, "fitq_q4k6"))
             assert of(stacks(manifest, book), book) == stacks(before, "fitq_q4k6")
-    # Only the families that can have these codes decode them in INT8.
     if "nemochonk" in families:
-        assert build(("fq5",), ("nemochonk",))[0] == build((), ("nemochonk",))[0]
+        programs, manifest = build(("fq5",), ("nemochonk",))
+        assert any("fitq_q3k5" in name for name in programs)
+        assert all("a8_decode_program" in row for row in manifest["row_policies"]
+                   if row["codebook"] == "fitq_q3k5" and row["shape"].startswith("nemochonk_")
+                   and "lm_head" not in row["shape"])
 
 
 def test_nemochonk_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch):

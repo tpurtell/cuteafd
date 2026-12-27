@@ -371,7 +371,7 @@ NEMOCHONK_SHAPES = (
 # Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074): H=6656, I=19968,
 # Q/attn.gate=4096, KV=256 (52 dense layers; vocab=202048 stays native BF16
 # because 202048 % 128 == 64). Every TP1 and TP2 shape is H128-aligned;
-# FITQ fq6 only (srow_bytes=4), with F32 egress on TP2 input-sharded outputs.
+# FITQ fq6 by default (srow_bytes=4), with F32 egress on TP2 input-sharded outputs.
 GLIMMER_SHAPES = (
     ("glimmer_q", 6656, 4096, 1),
     ("glimmer_kv", 6656, 256, 1),
@@ -605,7 +605,7 @@ FITQ_EXTRA_CODES = {
     "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
     "fq5p5": ("fitq_q3k5p5", 10355),
 }
-FITQ_EXTRA_FAMILIES = ("hy4f", "glmf", "glm54", "ling33", "qwen4moe")
+FITQ_EXTRA_FAMILIES = ("hy4f", *FITQ_DENSE_FAMILIES)
 
 
 def fitq_extra_codes(family):
@@ -1134,10 +1134,14 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
         owners = tuple(family for family in active if code in fitq_extra_codes(family))
-        for item in shapes_for(owners):
-            if _bits(item) != 6 or not any(_is_fitq_codebook(b) for b in _codebooks(item[0])):
-                continue
-            name, k, n, side = item
+        # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
+        # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
+        shapes = {}
+        for family in owners:
+            for item in shapes_for((family,)):
+                if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
+                    shapes.setdefault(_key(item), item)
+        for name, k, n, side in shapes.values():
             stem, a8 = f"trellis_{name}_{book}", _runs_a8(name)
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                           rotation_count=1, max_rows=4096, input_dtype="bf16")
