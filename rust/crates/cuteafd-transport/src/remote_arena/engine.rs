@@ -3,6 +3,7 @@
 
 use crate::remote_arena::error::{BackendPostError, RemoteArenaError};
 use crate::remote_arena::lifecycle::NativeArenaContext;
+use crate::remote_arena::port_budget::PortBudget;
 use crate::remote_arena::window::{
     drain_marker_wr_id, pack_wr_id, CreditWindow, ErrorCqeOutcome, PostedWr, RetiredWr,
     TransferId, OP24_MAX,
@@ -332,6 +333,8 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     failed_transfers: HashSet<TransferId>,
     /// Optional per-`(device, port)` byte counter for shared-port foreign-traffic attribution.
     port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
+    /// The port's read budget, if this engine was joined to one (`attach_port_budget`).
+    port_budget: Option<Arc<PortBudget>>,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -364,6 +367,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             transfers: HashMap::new(),
             failed_transfers: HashSet::new(),
             port_traffic,
+            port_budget: None,
         })
     }
 
@@ -422,6 +426,17 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    /// Joins this engine to its port's read budget (`PortBudget::for_port`). Callers take a
+    /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
+    /// completion or a proven drain; a drain that proves nothing closes the port.
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) {
+        self.port_budget = Some(budget);
+    }
+
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.port_budget.as_ref()
     }
 
     pub fn in_flight_wrs(&self) -> usize {
@@ -937,6 +952,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
         // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
         let quiescent = drain_notes.is_empty();
+        if !quiescent {
+            if let Some(budget) = &self.port_budget {
+                budget.unproven();
+            }
+        }
         let full_reason = if quiescent {
             reason
         } else {

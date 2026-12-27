@@ -1567,6 +1567,54 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
+    fn an_attached_port_budget_closes_on_an_unproven_drain_and_gets_its_credits_back_on_a_proven_one() {
+        use crate::remote_arena::port_budget::{Class, Limits, PortBudget};
+
+        for proven in [true, false] {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            if !proven {
+                backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+            }
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+            assert!(engine.port_budget().is_none());
+            let budget = PortBudget::new(Limits::IDLE);
+            engine.attach_port_budget(Arc::clone(&budget));
+            let credit = engine
+                .port_budget()
+                .unwrap()
+                .try_read(Class::Pull, 0, 0, 256)
+                .unwrap();
+            engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(Box::new(credit)),
+                )
+                .unwrap();
+            let _ = engine.fail_and_drain("port budget drain test");
+            assert_eq!(budget.closed(), !proven);
+            assert_eq!(budget.drain(0), proven, "the read keeps its card");
+            budget.resume(0);
+            // The other card and a higher class get a read only when the drain was proven.
+            assert_eq!(budget.try_read(Class::Miss, 1, 1, 4096).is_some(), proven);
+        }
+    }
+
+    #[test]
     fn transfers_map_does_not_leak_across_barrier_dropped_ids_and_failed_transfers() {
         use crate::remote_arena::window::TransferId;
 
