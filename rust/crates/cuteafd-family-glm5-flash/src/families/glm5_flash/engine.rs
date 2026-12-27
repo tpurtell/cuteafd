@@ -2441,7 +2441,6 @@ impl<'a> GlmfEngine<'a> {
             let lanes = self.prefill_slots_of(rank, lanes)?;
             let w = if self.prefill_rows >= self.decode_rows { &lanes[0] }
                 else { decode.as_ref().context("TP2 priming decode workspace")? };
-            let rows = w.rows;
             let layer = tp2.layers[0];
             self.on(rank, || {
                 self.prime_lane(rank, layer, tp2.ranks[rank].borrow_mut().as_mut(), &tp2.combine, w)?;

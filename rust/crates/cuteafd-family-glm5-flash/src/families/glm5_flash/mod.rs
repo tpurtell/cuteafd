@@ -1820,7 +1820,7 @@ mod prefill_plan_tests {
     }
 
     #[test]
-    fn fitq2_public_startup_requires_two_cards_and_all_experts() -> Result<()> {
+    fn fitq2_public_startup_requires_all_experts_on_two_cards_or_sparks_beside_one() -> Result<()> {
         let dir = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint(dir.path())?;
         let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
