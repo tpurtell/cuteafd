@@ -13,6 +13,9 @@ use cuteafd_loader_plan::plan::{MediaMode, layout::LayoutOptions};
 use serde_json::json;
 use std::path::Path;
 
+/// The host of whole plans, so that they do not depend on what else runs on the machine.
+const HOST: (u64, u64) = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram;
+
 pub(super) fn checkpoint(dir: &Path) -> Result<()> {
     checkpoint_with_routed(dir, [43, 44])
 }
@@ -2138,7 +2141,7 @@ impl DecodeKit {
         use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, spec::DraftOwnership};
         Ok(self.input.plan(&PlanOptions {
             placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(layout.decode_rows), vision,
-            layout: Some(LayoutOptions {
+            layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![card; 2], head_split: true,
                 decode_graphs: true, workspace_manifest: Some(self.manifest()), ..layout
             }),
@@ -2164,7 +2167,7 @@ impl DecodeKit {
         let rows = u32::try_from(args.resolved_decode_rows())?;
         let report = self.input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(sparks), draft_ownership: Some(DraftOwnership::None), decode_rows: Some(rows),
-            layout: Some(LayoutOptions {
+            layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; self.cards], head_split: split, glmf_drafter_disabled: !drafter,
                 glmf_drafter_snapshot: args.draft.clone(), tp2_dflash: args.tp2_dflash,
                 decode_graphs: true, workspace_manifest: Some(self.manifest()), decode_rows: rows,
@@ -2233,7 +2236,7 @@ fn glmf_fitq2_plan_and_start_charge_the_same_drafter() -> Result<()> {
     kit.publish()?;
     let plan = |split: Option<bool>, snapshot: &Path| kit.input.plan(&PlanOptions {
         placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
-        layout: Some(LayoutOptions {
+        layout: Some(LayoutOptions { host_memory: Some(HOST),
             rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true,
             glmf_drafter_disabled: split.is_none(), tp2_dflash: split == Some(true),
             glmf_drafter_snapshot: split.map(|_| snapshot.into()),
@@ -2340,7 +2343,7 @@ fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
     let plan = |args: &super::super::EngineArgs, world: usize, drafter: Option<bool>| {
         kit.input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(world), draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
-            layout: Some(LayoutOptions {
+            layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![card.get(); gpus], head_split: gpus == 2, decode_graphs: true, force_gpu_embedding: true,
                 glmf_drafter_disabled: drafter.is_none(), tp2_dflash: drafter == Some(true),
                 glmf_drafter_snapshot: drafter.map(|_| kit.draft.path().into()),
@@ -2511,7 +2514,7 @@ fn one_push_group(kit: DecodeKit) -> Result<()> {
             }
         }
         let report = kit.input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(world),
-            draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64), layout: Some(LayoutOptions {
+            draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64), layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; gpus], head_split: gpus == 2, decode_graphs: true, glmf_drafter_disabled: true,
                 spark_bytes: capacity, workspace_manifest: Some(kit.manifest()), decode_rows: 64, onboard: "0".parse().ok(),
                 fitq_prefill: "exact".parse().unwrap(), ..Default::default() }), ..Default::default() })?;
@@ -2727,7 +2730,7 @@ fn glmf_two_cards_allocate_the_exchange_the_plan_charges() -> Result<()> {
         assert_eq!(crosses, split);
         let report = input.plan(&PlanOptions {
             placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None),
-            layout: Some(LayoutOptions {
+            layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: true,
                 workspace_manifest: Some(manifest), fitq_prefill: "exact".parse().map_err(anyhow::Error::msg)?, ..Default::default()
             }),
