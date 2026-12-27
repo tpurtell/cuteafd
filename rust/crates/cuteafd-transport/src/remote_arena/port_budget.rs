@@ -9,22 +9,33 @@
 //!   hold: it returns at the completion or after a proven drain.
 //! - Split a chain into reads of at most [`Limits::chunk_bytes`] before asking.
 //! - On `None` keep the work and ask again later, and keep taking in completions meanwhile.
-//! - Hold a [`Waiting`] guard only for work that could be posted right now, never for work
-//!   that waits for something else.
-//! - After a drain that proved nothing, call [`PortBudget::abandon`] for the class.
+//! - Hold a [`Waiting`] guard for work that is ready for a card, and drop it when the work is
+//!   posted or cancelled. It holds back lower classes, takes the port over from another card,
+//!   and its age gives a lower class its turn.
+//! - After a drain that proved nothing, call [`PortBudget::unproven`]: the port gives out no
+//!   more reads until those credits return, which the engine only does with proof.
 //!
 //! Writes (page saves) take a credit too, so that they have a class and stop for a drained
 //! device, but they do not count against the read limits: those were measured for what the
 //! port receives, and the engine paces its writes itself.
 //!
-//! A lower class is not shut out for good: after [`TURN_AFTER`] behind higher classes it gets one
-//! read, so a higher class waits for at most that one read more.
+//! Two cards share a port one at a time. While work of the same or a higher class waits for
+//! the other card, the card that has the port gets no new read, and the next one goes to the
+//! other card once the port is empty.
+//!
+//! A lower class is not shut out for good. Once its work has waited [`TURN_AFTER`], whatever
+//! held it back, its next request claims the port: nobody else gets a new read until that one
+//! read is granted, for at most [`TURN_HOLD`]. So a higher class waits for what is out plus
+//! that one read, once per [`TURN_AFTER`] at most.
 use super::pacer::{SharedPortPressure, SharedPortState};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How long a class is held back by higher ones before it gets one read through.
+/// How long work waits, since it was announced or its class last got a read, before it gets
+/// one read through.
 pub const TURN_AFTER: Duration = Duration::from_millis(100);
+/// How long such a turn keeps the others from starting reads while it waits for the port.
+pub const TURN_HOLD: Duration = Duration::from_millis(2);
 
 /// Who reads, in order of right of way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,17 +89,49 @@ impl Account {
     fn on(&self, device: i32) -> u32 { self.devices.iter().chain(&self.writes).filter(|entry| entry.0 == device).map(|entry| entry.1).sum() }
     fn busy(&self) -> bool { self.requests > 0 || self.writes.iter().any(|entry| entry.1 > 0) }
 }
+#[derive(Debug, Clone, Copy)]
+struct Waiter { id: u64, class: Class, device: i32, since: Instant }
+#[derive(Debug, Clone, Copy)]
+struct Claim { class: Class, device: i32, until: Instant }
 #[derive(Default)]
 struct Inner {
     out: [Account; CLASSES],
-    waiting: [usize; CLASSES],
-    /// Counts up when a class is abandoned: credits from before no longer count.
-    era: [u64; CLASSES],
-    abandoned: [bool; CLASSES],
-    /// Since when a class is held back only by higher classes.
-    held: [Option<Instant>; CLASSES],
+    waiters: Vec<Waiter>,
+    next_waiter: u64,
+    /// When each class last got a read.
+    granted: [Option<Instant>; CLASSES],
+    /// The device that got the last read.
+    last: Option<i32>,
+    claim: Option<Claim>,
+    unproven: bool,
     draining: Vec<i32>,
     pressure: Option<Arc<SharedPortPressure>>,
+}
+impl Inner {
+    fn reads(&self) -> usize { self.out.iter().map(|account| account.requests).sum() }
+    fn closed(&self) -> bool { self.unproven && self.reads() > 0 }
+    /// Waiters that count: a drained device's are passed over.
+    fn ready(&self) -> impl Iterator<Item = &Waiter> { self.waiters.iter().filter(|waiter| !self.draining.contains(&waiter.device)) }
+    /// Whether `device` may get the next read of `class`, as far as the other card goes.
+    fn device_turn(&self, class: Class, device: i32) -> bool {
+        if !self.ready().any(|waiter| waiter.class <= class && waiter.device != device) { return true; }
+        if self.reads() > 0 { return false; }
+        // The port is empty: the highest class first, then the card that did not have it, then the oldest.
+        let first = self.ready().filter(|waiter| waiter.class <= class).min_by_key(|waiter| (waiter.class, Some(waiter.device) == self.last, waiter.since));
+        first.is_some_and(|waiter| waiter.device == device)
+    }
+    /// Whether work of `class` for `device` has waited long enough for a turn.
+    fn due(&self, now: Instant, class: Class, device: i32) -> bool {
+        let me = class as usize;
+        self.out[me].requests == 0 && self.ready().any(|waiter| {
+            let from = self.granted[me].map_or(waiter.since, |granted| granted.max(waiter.since));
+            waiter.class == class && waiter.device == device && now.saturating_duration_since(from) >= TURN_AFTER
+        })
+    }
+    fn drop_claim_without_waiter(&mut self) {
+        let kept = self.claim.is_some_and(|claim| self.ready().any(|waiter| waiter.class == claim.class && waiter.device == claim.device));
+        if !kept { self.claim = None; }
+    }
 }
 
 pub struct PortBudget { base: Limits, inner: Mutex<Inner> }
@@ -98,14 +141,11 @@ impl std::fmt::Debug for PortBudget {
 
 /// A read's share of the budget; given back when dropped.
 #[derive(Debug)]
-pub struct Credit { budget: Arc<PortBudget>, class: Class, rank: u8, device: i32, bytes: u32, era: u64, write: bool }
+pub struct Credit { budget: Arc<PortBudget>, class: Class, rank: u8, device: i32, bytes: u32, write: bool }
 impl Drop for Credit {
     fn drop(&mut self) {
         let mut inner = self.budget.lock();
-        let class = self.class as usize;
-        // Its class was abandoned meanwhile: it was taken out of the count then.
-        if inner.era[class] != self.era { return; }
-        let account = &mut inner.out[class];
+        let account = &mut inner.out[self.class as usize];
         if self.write { *count(&mut account.writes, self.device) -= 1; return; }
         account.bytes -= self.bytes as usize;
         account.requests -= 1;
@@ -113,11 +153,15 @@ impl Drop for Credit {
         *count(&mut account.devices, self.device) -= 1;
     }
 }
-/// Announces work of a class that is ready to be posted; ends when dropped.
+/// Announces work of a class that is ready for a card; ends when dropped, posted or cancelled.
 #[derive(Debug)]
-pub struct Waiting { budget: Arc<PortBudget>, class: Class }
+pub struct Waiting { budget: Arc<PortBudget>, id: u64 }
 impl Drop for Waiting {
-    fn drop(&mut self) { self.budget.lock().waiting[self.class as usize] -= 1; }
+    fn drop(&mut self) {
+        let mut inner = self.budget.lock();
+        inner.waiters.retain(|waiter| waiter.id != self.id);
+        inner.drop_claim_without_waiter();
+    }
 }
 
 impl PortBudget {
@@ -141,46 +185,62 @@ impl PortBudget {
         base.under(inner.pressure.as_ref().map_or(SharedPortState::Dedicated, |pressure| pressure.state()))
     }
 
-    /// Work of `class` is ready to be posted. While the guard lives, no lower class gets a credit.
-    pub fn waiting(self: &Arc<Self>, class: Class) -> Waiting {
-        self.lock().waiting[class as usize] += 1;
-        Waiting { budget: Arc::clone(self), class }
+    /// Work of `class` is ready for `device`. While the guard lives, no lower class gets a
+    /// credit, and no class from this one down gets a new one for another device.
+    pub fn waiting(self: &Arc<Self>, class: Class, device: i32) -> Waiting { self.waiting_at(Instant::now(), class, device) }
+    fn waiting_at(self: &Arc<Self>, since: Instant, class: Class, device: i32) -> Waiting {
+        let mut inner = self.lock();
+        inner.next_waiter += 1;
+        let id = inner.next_waiter;
+        inner.waiters.push(Waiter { id, class, device, since });
+        Waiting { budget: Arc::clone(self), id }
     }
 
     /// A credit for one read of `bytes` from Spark `rank` into CUDA device `device`. `None` if a
-    /// limit would be passed, a higher class is waiting or has work out, another device still
-    /// has reads out on this port, `device` is being drained, or the class was abandoned.
-    /// A read larger than the limits is granted only when nothing else is out. A class held
-    /// back by higher ones for [`TURN_AFTER`] gets one read through, if the limits allow it.
+    /// limit would be passed, a higher class is waiting or has work out, another device has
+    /// reads out or is next, `device` is being drained, another's turn holds the port, or the
+    /// port is closed after an unproven drain. A read larger than the limits is granted only
+    /// when nothing else is out.
     pub fn try_read(self: &Arc<Self>, class: Class, rank: u8, device: i32, bytes: u32) -> Option<Credit> {
         self.try_read_at(Instant::now(), class, rank, device, bytes)
     }
     fn try_read_at(self: &Arc<Self>, now: Instant, class: Class, rank: u8, device: i32, bytes: u32) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
-        if rank as usize >= RANKS || inner.abandoned[me] || inner.draining.contains(&device) { return None; }
+        if rank as usize >= RANKS || inner.closed() || inner.draining.contains(&device) { return None; }
+        if let Some(claim) = inner.claim.filter(|claim| now >= claim.until) {
+            // The turn was not taken in time: the others go on, and it waits anew.
+            inner.granted[claim.class as usize] = Some(now);
+            inner.claim = None;
+        }
+        if inner.claim.is_none() && inner.due(now, class, device) { inner.claim = Some(Claim { class, device, until: now + TURN_HOLD }); }
+        let mine = match inner.claim {
+            Some(claim) if (claim.class, claim.device) != (class, device) => return None,
+            claim => claim.is_some(),
+        };
         if inner.out.iter().any(|account| account.devices.iter().any(|&(other, reads)| other != device && reads > 0)) { return None; }
         let limits = Self::limits_of(self.base, &inner);
-        let (bytes_out, requests) = inner.out.iter().fold((0, 0), |sum, account| (sum.0 + account.bytes, sum.1 + account.requests));
+        let (bytes_out, requests) = (inner.out.iter().map(|account| account.bytes).sum::<usize>(), inner.reads());
         let reading = |rank: usize| inner.out.iter().any(|account| account.ranks[rank] > 0);
         if requests > 0 {
             let ranks = (0..RANKS).filter(|&rank| reading(rank)).count() + usize::from(!reading(rank as usize));
             if requests >= limits.requests || ranks > limits.ranks || bytes as usize > limits.chunk_bytes
                 || bytes_out + bytes as usize > limits.read_bytes { return None; }
         }
-        if (0..me).any(|higher| inner.waiting[higher] > 0 || inner.out[higher].busy()) {
-            // Only the right of way stands against it: one read gets through after a while.
-            // The wait starts anew when that read has come back.
-            if inner.out[me].requests > 0 { return None; }
-            if now.saturating_duration_since(*inner.held[me].get_or_insert(now)) < TURN_AFTER { return None; }
+        // A turn passes the right of way of classes and cards, never a limit.
+        if !mine {
+            if !inner.device_turn(class, device) { return None; }
+            if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) { return None; }
         }
-        inner.held[me] = None;
+        inner.claim = None;
+        inner.granted[me] = Some(now);
+        inner.last = Some(device);
         let account = &mut inner.out[me];
         account.bytes += bytes as usize;
         account.requests += 1;
         account.ranks[rank as usize] += 1;
         *count(&mut account.devices, device) += 1;
-        Some(Credit { budget: Arc::clone(self), class, rank, device, bytes, era: inner.era[me], write: false })
+        Some(Credit { budget: Arc::clone(self), class, rank, device, bytes, write: false })
     }
 
     /// A credit for one write from CUDA device `device` (a page save). It gives the write its
@@ -188,33 +248,34 @@ impl PortBudget {
     pub fn try_write(self: &Arc<Self>, class: Class, device: i32) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
-        if inner.abandoned[me] || inner.draining.contains(&device) { return None; }
-        if (0..me).any(|higher| inner.waiting[higher] > 0 || inner.out[higher].busy()) { return None; }
+        if inner.draining.contains(&device) { return None; }
+        if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) { return None; }
         *count(&mut inner.out[me].writes, device) += 1;
-        Some(Credit { budget: Arc::clone(self), class, rank: 0, device, bytes: 0, era: inner.era[me], write: true })
+        Some(Credit { budget: Arc::clone(self), class, rank: 0, device, bytes: 0, write: true })
     }
 
-    /// No more credits for `device`. True once none is out for it.
+    /// No more credits for `device`, and its waiters and turn no longer count. True once no
+    /// credit is out for it.
     pub fn drain(&self, device: i32) -> bool {
         let mut inner = self.lock();
         if !inner.draining.contains(&device) { inner.draining.push(device); }
+        inner.drop_claim_without_waiter();
         inner.out.iter().all(|account| account.on(device) == 0)
     }
     pub fn resume(&self, device: i32) { self.lock().draining.retain(|&draining| draining != device); }
 
-    /// The class's connections were taken down without proof that its reads ended. Its credits
-    /// will never come back, so they stop counting, or they would starve the other classes for
-    /// good; the class gets no credit any more in this process.
-    pub fn abandon(&self, class: Class) {
+    /// Connections on this port were taken down without proof that their reads ended. Those
+    /// reads keep their credits and their card, so the port gives out no more reads until
+    /// every credit is back, which without proof is never: the server has to be restarted.
+    pub fn unproven(&self) {
         let mut inner = self.lock();
-        let me = class as usize;
-        let lost = std::mem::take(&mut inner.out[me]);
-        inner.era[me] += 1;
-        inner.abandoned[me] = true;
-        tracing::error!(?class, bytes = lost.bytes, requests = lost.requests,
-            "RDMA port budget: reads of this class may still be open after an unproven drain; the class reads no more, the others go on");
+        if !std::mem::replace(&mut inner.unproven, true) {
+            tracing::error!(reads = inner.reads(),
+                "RDMA port budget: reads may still be open after an unproven drain; this port reads no more, restart the server");
+        }
     }
-    pub fn abandoned(&self, class: Class) -> bool { self.lock().abandoned[class as usize] }
+    /// No read will be granted: an unproven drain left reads out.
+    pub fn closed(&self) -> bool { self.lock().closed() }
 }
 
 #[cfg(test)]
@@ -245,7 +306,7 @@ mod tests {
         let port = budget();
         let mut pulls: Vec<_> = (0..3).map(|rank| port.try_read(Class::Pull, rank, 0, PIECE).unwrap()).collect();
         // The miss is for a fourth Spark: it cannot start yet, but from now on no new piece does.
-        let waiting = port.waiting(Class::Miss);
+        let waiting = port.waiting(Class::Miss, 0);
         assert!(port.try_read(Class::Miss, 3, 0, 4096).is_none());
         pulls.pop();
         assert!(port.try_read(Class::Pull, 2, 0, PIECE).is_none(), "no piece is started past a waiting miss");
@@ -260,14 +321,14 @@ mod tests {
     #[test]
     fn waiting_holds_back_lower_classes_only() {
         let port = budget();
-        let prefix = port.waiting(Class::Prefix);
+        let prefix = port.waiting(Class::Prefix, 0);
         assert!(port.try_read(Class::Pull, 0, 0, PIECE).is_none());
         // A miss that the prefix work depends on is not held back by it.
         assert!(port.try_read(Class::Miss, 0, 0, PIECE).is_some());
         assert!(port.try_read(Class::Prefix, 0, 0, PIECE).is_some());
         drop(prefix);
         assert!(port.try_read(Class::Pull, 0, 0, PIECE).is_some());
-        let pull = port.waiting(Class::Pull);
+        let pull = port.waiting(Class::Pull, 0);
         assert!(port.try_read(Class::Prefix, 0, 0, PIECE).is_some() && port.try_read(Class::Miss, 0, 0, PIECE).is_some());
         drop(pull);
     }
@@ -325,7 +386,8 @@ mod tests {
     fn steady_misses_leave_a_lower_class_one_read_now_and_then() {
         let (port, start) = (budget(), Instant::now());
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let _misses = port.waiting(Class::Miss);
+        let _misses = port.waiting(Class::Miss, 0);
+        let _pulls = port.waiting_at(at(0), Class::Pull, 0);
         assert!(port.try_read_at(at(0), Class::Pull, 0, 0, PIECE).is_none());
         assert!(port.try_read_at(at(99), Class::Pull, 0, 0, PIECE).is_none());
         let turn = port.try_read_at(at(100), Class::Pull, 0, 0, PIECE).expect("held back for 100 ms: one piece");
@@ -333,9 +395,9 @@ mod tests {
         // A miss goes at once beside that piece: it never waits for more than the one.
         assert!(port.try_read_at(at(100), Class::Miss, 1, 0, 4096).is_some());
         drop(turn);
-        assert!(port.try_read_at(at(101), Class::Pull, 0, 0, PIECE).is_none(), "the wait starts again");
-        assert!(port.try_read_at(at(200), Class::Pull, 0, 0, PIECE).is_none());
-        assert!(port.try_read_at(at(201), Class::Pull, 0, 0, PIECE).is_some());
+        assert!(port.try_read_at(at(101), Class::Pull, 0, 0, PIECE).is_none(), "the wait starts again at the grant");
+        assert!(port.try_read_at(at(199), Class::Pull, 0, 0, PIECE).is_none());
+        assert!(port.try_read_at(at(200), Class::Pull, 0, 0, PIECE).is_some());
         // The turn does not lift a limit: a drained card stays closed.
         port.drain(0);
         assert!(port.try_read_at(at(900), Class::Pull, 0, 0, PIECE).is_none());
@@ -356,20 +418,164 @@ mod tests {
     }
 
     #[test]
-    fn credits_lost_in_an_unproven_drain_end_their_class_and_free_the_others() {
+    fn work_waiting_for_the_other_card_makes_the_port_change_over() {
         let port = budget();
-        let lost: Vec<_> = (0..3).map(|rank| port.try_read(Class::Pull, rank, 1, PIECE).unwrap()).collect();
+        let first = port.try_read(Class::Pull, 0, 0, PIECE).unwrap();
+        let other = port.waiting(Class::Pull, 1);
+        assert!(port.try_read(Class::Pull, 0, 1, PIECE).is_none(), "card 0 still has a read out");
+        // Steady work on card 0 asks for its next piece before the first is in.
+        assert!(port.try_read(Class::Pull, 1, 0, PIECE).is_none(), "nothing new for card 0 once card 1 waits");
+        // A higher class does not give way to a lower one that waits for the other card.
+        let miss = port.try_read(Class::Miss, 1, 0, 4096).expect("a miss on card 0 goes on");
+        drop((first, miss));
+        let turn = port.try_read(Class::Pull, 0, 1, PIECE).expect("card 1 gets the port");
+        drop(other);
+        // Now card 0 waits: card 1 gets no second piece, and the port goes back.
+        let back = port.waiting(Class::Pull, 0);
+        assert!(port.try_read(Class::Pull, 1, 1, PIECE).is_none());
+        drop(turn);
+        let again = port.try_read(Class::Pull, 0, 0, PIECE).expect("card 0 again");
+        drop(back);
+        // A waiting miss for the other card stops every class on this one.
+        let _miss = port.waiting(Class::Miss, 1);
+        assert!(port.try_read(Class::Prefix, 1, 0, PIECE).is_none() && port.try_read(Class::Miss, 1, 0, 4096).is_none());
+        drop(again);
+        assert!(port.try_read(Class::Miss, 0, 1, 4096).is_some());
+    }
+
+    #[test]
+    fn the_turn_of_a_lower_class_reaches_the_other_card() {
+        let (port, start) = (budget(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // Misses on card 0 without a break: one is always out and the next is ready.
+        let _misses = port.waiting(Class::Miss, 0);
+        let _pull = port.waiting_at(at(0), Class::Pull, 1);
+        let mut out = port.try_read_at(at(0), Class::Miss, 0, 0, 4096).unwrap();
+        for ms in 0..100 {
+            assert!(port.try_read_at(at(ms), Class::Pull, 0, 1, PIECE).is_none());
+            let next = port.try_read_at(at(ms), Class::Miss, 1, 0, 4096).expect("misses go on for 100 ms");
+            out = next;
+        }
+        // The turn is due: card 0 gets nothing new, its last read comes in, one piece goes to card 1.
+        assert!(port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).is_none(), "card 0 still has a read out");
+        assert!(port.try_read_at(at(100), Class::Miss, 0, 0, 4096).is_none(), "held for the one piece");
+        drop(out);
+        let piece = port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).expect("one piece for card 1");
+        assert!(port.try_read_at(at(100), Class::Pull, 1, 1, PIECE).is_none(), "only one");
+        drop(piece);
+        assert!(port.try_read_at(at(100), Class::Miss, 0, 0, 4096).is_some(), "the miss waited for one piece, no longer");
+    }
+
+    #[test]
+    fn constant_misses_on_one_card_let_a_miss_and_then_a_pull_reach_the_other() {
+        let (port, start) = (budget(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let _steady = port.waiting(Class::Miss, 0);
+        let first = port.try_read_at(at(0), Class::Miss, 0, 0, 4096).unwrap();
+        let pull = port.waiting_at(at(0), Class::Pull, 1);
+        let out = port.try_read_at(at(1), Class::Miss, 1, 0, 4096).expect("a waiting pull does not stop misses");
+        drop(first);
+        // A miss for card 1: card 0 gets no refill, and card 1 the next read.
+        let miss = port.waiting_at(at(2), Class::Miss, 1);
+        assert!(port.try_read_at(at(2), Class::Miss, 0, 0, 4096).is_none());
+        assert!(port.try_read_at(at(2), Class::Miss, 0, 1, 4096).is_none(), "card 0 still has a read out");
+        drop(out);
+        assert!(port.try_read_at(at(2), Class::Miss, 0, 0, 4096).is_none(), "the empty port is card 1's, though card 0 waited longer");
+        let other = port.try_read_at(at(2), Class::Miss, 0, 1, 4096).expect("card 1's miss");
+        drop(miss);
+        // Card 0 waits on, so the port goes back, and the pull's turn comes after 100 ms.
+        assert!(port.try_read_at(at(2), Class::Miss, 1, 1, 4096).is_none());
+        drop(other);
+        let out = port.try_read_at(at(3), Class::Miss, 0, 0, 4096).unwrap();
+        assert!(port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).is_none(), "turn claimed, card 0 has a read out");
+        drop(out);
+        assert!(port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).is_some());
+        drop(pull);
+    }
+
+    #[test]
+    fn a_cancelled_waiter_gives_up_its_place_and_its_turn() {
+        let (port, start) = (budget(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let out = port.try_read_at(at(0), Class::Miss, 0, 0, 4096).unwrap();
+        let other = port.waiting_at(at(0), Class::Miss, 1);
+        assert!(port.try_read_at(at(0), Class::Miss, 1, 0, 4096).is_none());
+        drop(other);
+        let more = port.try_read_at(at(0), Class::Miss, 1, 0, 4096).expect("card 0 goes on");
+        // A claimed turn ends with its waiter, and with a drain of its card.
+        let pull = port.waiting_at(at(0), Class::Pull, 1);
+        assert!(port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).is_none());
+        assert!(port.try_read_at(at(100), Class::Miss, 2, 0, 4096).is_none(), "held by the turn");
+        drop(pull);
+        let third = port.try_read_at(at(100), Class::Miss, 2, 0, 4096).expect("the turn was cancelled");
+        let _pull = port.waiting_at(at(0), Class::Pull, 1);
+        assert!(port.try_read_at(at(100), Class::Pull, 0, 1, PIECE).is_none());
+        assert!(port.drain(1));
+        drop(third);
+        assert!(port.try_read_at(at(100), Class::Miss, 2, 0, 4096).is_some(), "a drained card holds nothing");
+        // Nor does a drained card's waiter keep the other card from refilling.
+        let _miss = port.waiting_at(at(100), Class::Miss, 1);
+        assert!(port.try_read_at(at(100), Class::Miss, 2, 0, 4096).is_some());
+        drop((out, more));
+    }
+
+    #[test]
+    fn a_turn_comes_under_full_limits_too_and_is_given_up_after_its_hold() {
+        let (port, start) = (budget(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let _restore = port.waiting(Class::Prefix, 0);
+        let mut out: Vec<_> = (0..8).map(|_| port.try_read_at(at(0), Class::Prefix, 0, 0, PIECE).unwrap()).collect();
+        let _pull = port.waiting_at(at(0), Class::Pull, 0);
+        // The restore refills at once whenever a read comes in: 4 MiB are always out.
+        out.pop();
+        out.push(port.try_read_at(at(50), Class::Prefix, 0, 0, PIECE).unwrap());
+        assert!(port.try_read_at(at(100), Class::Pull, 1, 0, PIECE).is_none(), "the limit stands, but the turn is claimed");
+        out.pop();
+        assert!(port.try_read_at(at(100), Class::Prefix, 0, 0, PIECE).is_none(), "no refill past the turn");
+        let piece = port.try_read_at(at(100), Class::Pull, 1, 0, PIECE).expect("the pull's piece");
+        assert!(port.try_read_at(at(100), Class::Prefix, 0, 0, PIECE).is_none(), "now the piece is out, and 4 MiB with it");
+        drop(piece);
+        out.push(port.try_read_at(at(100), Class::Prefix, 0, 0, PIECE).unwrap());
+        // A claimed turn that is not taken within 2 ms lets the others go on.
+        assert!(port.try_read_at(at(200), Class::Pull, 1, 0, PIECE).is_none());
+        out.pop();
+        assert!(port.try_read_at(at(201), Class::Prefix, 0, 0, PIECE).is_none());
+        out.push(port.try_read_at(at(202), Class::Prefix, 0, 0, PIECE).expect("the hold is over"));
+        assert!(port.try_read_at(at(301), Class::Pull, 1, 0, PIECE).is_none(), "100 ms from when it was given up");
+        out.pop();
+        assert!(port.try_read_at(at(302), Class::Pull, 1, 0, PIECE).is_some());
+    }
+
+    #[test]
+    fn shrinking_limits_drain_before_the_other_card_gets_the_port() {
+        let (port, pressure) = (budget(), Arc::new(SharedPortPressure::new(SharedPortState::Dedicated)));
+        port.watch(Arc::clone(&pressure));
+        let mut out: Vec<_> = (0..3).map(|rank| port.try_read(Class::Prefix, rank, 0, PIECE).unwrap()).collect();
+        pressure.set(SharedPortState::SharedActive);
+        let _other = port.waiting(Class::Prefix, 1);
+        out.pop();
+        assert!(port.try_read(Class::Prefix, 0, 1, 128 << 10).is_none() && port.try_read(Class::Prefix, 0, 0, 128 << 10).is_none());
+        out.clear();
+        let first = port.try_read(Class::Prefix, 0, 1, 128 << 10).expect("card 1, at the narrow limits");
+        assert!(port.try_read(Class::Prefix, 1, 1, 128 << 10).is_none(), "one Spark");
+        drop(first);
+    }
+
+    #[test]
+    fn reads_left_by_an_unproven_drain_close_the_port() {
+        let port = budget();
         // The engine keeps the holds of an unproven drain for good.
-        let lost = std::mem::ManuallyDrop::new(lost);
-        assert!(port.try_read(Class::Miss, 3, 0, 4096).is_none(), "until then they count");
-        port.abandon(Class::Pull);
-        assert!(port.abandoned(Class::Pull) && !port.abandoned(Class::Miss));
-        assert!(port.try_read(Class::Pull, 0, 1, PIECE).is_none(), "pulling has ended");
-        let misses: Vec<_> = (3..6).map(|rank| port.try_read(Class::Miss, rank, 0, PIECE).expect("misses go on, at the full budget")).collect();
-        assert!(port.drain(1), "the lost reads no longer hold their card");
-        // If such a credit is dropped after all, it is not counted a second time.
+        let lost = std::mem::ManuallyDrop::new(port.try_read(Class::Pull, 0, 0, PIECE).unwrap());
+        assert!(!port.closed());
+        port.unproven();
+        assert!(port.closed());
+        assert!(port.try_read(Class::Miss, 1, 1, 4096).is_none(), "the read on card 0 may still run");
+        assert!(port.try_read(Class::Miss, 1, 0, 4096).is_none() && port.try_read(Class::Pull, 1, 0, PIECE).is_none());
+        assert!(!port.drain(0), "card 0 is not quiet");
+        port.resume(0);
+        // Only proof brings the credit back, and with it the port.
         drop(std::mem::ManuallyDrop::into_inner(lost));
-        drop(misses);
-        assert!(port.try_read(Class::Prefix, 0, 0, PIECE).is_some());
+        assert!(!port.closed() && port.drain(0));
+        assert!(port.try_read(Class::Miss, 1, 1, 4096).is_some());
     }
 }
