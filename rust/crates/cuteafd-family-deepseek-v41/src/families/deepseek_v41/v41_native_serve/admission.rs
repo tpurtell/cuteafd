@@ -746,6 +746,15 @@ pub(super) struct Admitted {
 }
 
 impl Admitted {
+    /// Report the final logical pool. Physical groups also cover private
+    /// request and snapshot tails, which count toward bytes but not capacity.
+    pub(super) fn publish_capacity(&self, host_bytes: u64) {
+        let tokens = self.placement.pool_tokens;
+        let pages = tokens.div_ceil(self.solved.pool_page_rows);
+        cuteafd_bench::context::set_kv(tokens, self.placement.max_pool_tokens_no_onboard, pages,
+            "FP4 compressed (CSA/HCA) + FP8 window", host_bytes);
+    }
+
     pub(super) fn spark_host_cache_active(&self) -> bool {
         self.host_cache_decision.resolved
             == cuteafd_core::remote_arena::ResolvedHostCachePlacement::Spark
@@ -1815,7 +1824,75 @@ pub(super) fn log_runtime_base(lib: &cuteafd_ffi::NativeLibrary, admitted: &Admi
 }
 
 pub(super) mod backing;
-use crate::shared::prefix::cuda_copy::StagedChunks;
+use crate::shared::prefix::cuda_copy::{StagedChunks, StagedCopyStreams};
+use crate::families::deepseek_v41::v41_backbone_cache::{SnapshotStreams, StagedSnapshots};
+
+#[derive(Default)]
+pub(super) struct StagedPrefix<'a> {
+    pub snapshots: Option<StagedSnapshots<'a>>,
+    pub copies: Option<StagedCopyStreams<'a>>,
+    pub slabs: Option<StagedChunks>,
+}
+
+impl<'a> StagedPrefix<'a> {
+    fn open(lib: &'a cuteafd_ffi::NativeLibrary, gpus: usize, remote: bool,
+        slabs: Option<StagedChunks>) -> Result<Self> {
+        let mut staged = Self { slabs, ..Self::default() };
+        if gpus == 2 && !remote {
+            staged.snapshots = Some(SnapshotStreams::stage(lib)?);
+            if staged.slabs.is_some() {
+                staged.copies = Some(StagedCopyStreams::new(lib, &[0, 1])?);
+            }
+        }
+        Ok(staged)
+    }
+
+    fn absorb_forecast(&self, allowances: &mut Vec<planner::Allowance>) {
+        if self.snapshots.is_some() {
+            use families::deepseek_v41::streams::LATE_STREAM_SLABS;
+            allowances.retain(|a| !a.source.starts_with(LATE_STREAM_SLABS));
+        }
+    }
+}
+
+#[test]
+fn staged_prefix_streams_cover_only_the_local_dual_rank_measurement() -> Result<()> {
+    use families::deepseek_v41::streams::{ServingStreams, Solved, LATE_STREAM_SLABS};
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let lib = std::sync::Arc::new(fixture.load()?);
+    for id in [0, 1] { fixture.configure_memory(&lib, id, 1 << 20)?; }
+    let recipe = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false,
+        draft_lanes: 2, draft_pair: true, vision: Some(0), host_cache: true, expert_usage: true };
+    let mut forecast: Vec<_> = recipe.allowances(Solved::new(40, 40, None))?.into_iter()
+        .map(|a| planner::Allowance { location: a.location, source: a.source, bytes: a.bytes,
+            lifetime: a.lifetime, assumed: false }).collect();
+    let cold = forecast.clone();
+    for unstaged in [StagedPrefix::default(), StagedPrefix::open(&lib, 1, false, None)?,
+        StagedPrefix::open(&lib, 2, true, None)?] {
+        unstaged.absorb_forecast(&mut forecast);
+        assert_eq!(forecast, cold);
+        assert!(unstaged.snapshots.is_none() && unstaged.copies.is_none());
+    }
+    lib.cuda_set_device(1)?;
+    let disabled = StagedPrefix::open(&lib, 2, false, None)?;
+    assert!(disabled.snapshots.is_some() && disabled.copies.is_none());
+    drop(disabled);
+    assert_eq!(lib.cuda_get_device()?, 1);
+    let slabs = StagedChunks::new(lib.clone(), &[0, 1])?;
+    let staged = StagedPrefix::open(&lib, 2, false, Some(slabs))?;
+    assert!(staged.snapshots.is_some() && staged.copies.is_some());
+    assert_eq!(forecast, cold);
+    staged.absorb_forecast(&mut forecast);
+    assert!(forecast.len() < cold.len());
+    assert!(!forecast.iter().any(|a| a.source.starts_with(LATE_STREAM_SLABS)));
+    assert!(forecast.iter().all(|a| cold.contains(a)));
+    drop(staged);
+    assert_eq!(lib.cuda_get_device()?, 1);
+    let events = fixture.events()?;
+    assert_eq!(events.matches('V').count(), events.matches('T').count());
+    assert_eq!(fixture.stream_events(&lib)?.len(), events.matches('V').count());
+    Ok(())
+}
 
 fn stage_prefix(lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>, args: &crate::cli::NativeServeArgs,
     admitted: &mut Admitted, draft: bool) -> Result<Option<StagedChunks>> {
@@ -1846,20 +1923,21 @@ fn stage_prefix(lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>, args: &crate::
 /// request, and any remaining device state. The measurement is charged as
 /// named occupancy and the pool is re-fitted to what the budgets still hold,
 /// so a budget-bound boot loses KV instead of discovering the bytes at Ready.
-pub(super) fn adopt_measured_pool(
-    lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>,
+pub(super) fn adopt_measured_pool<'a>(
+    lib: &'a std::sync::Arc<cuteafd_ffi::NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
     admitted: &mut Admitted,
     draft: bool,
-) -> Result<(u32, Option<StagedChunks>)> {
+) -> Result<(u32, StagedPrefix<'a>)> {
     use cuteafd_ffi::memory_ledger::{Space, snapshot};
     use families::deepseek_v41::admission::{adopt_measured, untracked_ready_owners, whole_gpu_reserve};
     // Explicit reserve overrides retain the sampled base but replace the
     // optional runtime-growth owners, so do not reintroduce them here.
-    if whole_gpu_reserve() { return Ok((admitted.served_context, None)); }
+    if whole_gpu_reserve() { return Ok((admitted.served_context, StagedPrefix::default())); }
     let slabs = stage_prefix(lib, args, admitted, draft)?;
     let dmabuf = admitted.spark_host_cache_active();
     let gpus = admitted.placement.items.len();
+    let staged = StagedPrefix::open(lib, gpus, dmabuf, slabs)?;
     let mut measured = Vec::with_capacity(gpus);
     for gpu in 0..gpus {
         let _scope = crate::shared::memory::device::Device { library: lib, id: gpu as i32 }.enter()?;
@@ -1889,6 +1967,10 @@ pub(super) fn adopt_measured_pool(
     let ranks = gpus;
     let slots = args.concurrency as u64;
     let retained = args.resolved_prefix_entries() as u64;
+    // Every local copy queue is now live in the same measurement as the
+    // other stream slabs. Keep the cold forecast until this point. Do not
+    // infer process ownership from cudaMemGetInfo differences.
+    staged.absorb_forecast(&mut admitted.solved.facts.allowances);
     let adopted = adopt_measured(&admitted.config, ranks, slots, retained,
         args.tp2_attention, admitted.maximum_pool_tokens, &mut admitted.solved, |groups|
             backing::price(&measured, slots as usize, groups, args.tp2_attention, dmabuf))
@@ -1924,7 +2006,7 @@ pub(super) fn adopt_measured_pool(
         pool_tokens = admitted.placement.pool_tokens, cache_bytes = ?admitted.cache_bytes,
         served_context = admitted.served_context,
         "V4.1 pool re-fitted to the measured pre-pool device state");
-    Ok((admitted.served_context, slabs))
+    Ok((admitted.served_context, staged))
 }
 
 /// Charge all occupancy arriving after the context/module inventory, including
@@ -2476,6 +2558,47 @@ mod admission_tests {
                 let untracked = families::deepseek_v41::admission::untracked_ready_owners(&overridden.solved.facts, gpu)?;
                 assert!(untracked >= occupied[gpu as usize] + expected.0 + expected.1,
                     "gpu{gpu} GPU_RESERVE={reserve}: untracked_ready_owners ({untracked}) must include sampled base + BLAS occupancy");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn published_pool_excludes_private_tails_on_single_and_dual_rtx() -> Result<()> {
+        use cuteafd_bench::context;
+        let dir = tempfile::tempdir()?;
+        for ranks in [1usize, 2] {
+            let mut args = args(dir.path());
+            args.rtx_gpus = ranks as u32;
+            args.rtx_expert_layers = LocalLayers::Count(10);
+            args.concurrency = 16;
+            args.prefix.prefix_cache_entries = 48;
+            let memory = vec![(80usize << 30, 96usize << 30); ranks];
+            for requested in [None, Some(2_220_031)] {
+                args.pool_tokens = requested;
+                let (pool, settings) = context::capture_resolved(|| -> Result<_> {
+                    let pool = resolve(&args, &memory, no_experts(), 0, &vec![0; ranks], usize::from(ranks == 2), None)?;
+                    pool.publish_capacity(pool.host.prefix_bytes);
+                    Ok(pool)
+                });
+                let pool = pool?;
+                let tokens = pool.placement.pool_tokens;
+                if requested.is_some() {
+                    // Round the explicit request once to 4336 pages, plus 112 physical tails.
+                    assert_eq!(tokens, 2_220_032);
+                    assert_eq!(pool.global_bytes, 2_026_864_640);
+                }
+                let pages = tokens / 512;
+                assert_eq!(pool.pages[0] as u64, pages + 112);
+                let mut status = context::ServerContext::default();
+                settings.apply(&mut status);
+                let value = |name: &str| status.settings.iter().find(|s| s.name == name).and_then(|s| s.value.clone());
+                assert_eq!(value("pool-tokens"), Some(tokens.to_string()));
+                assert_eq!(value("kv-pool-size"), Some(pool.global_bytes.to_string()));
+                let kv = context::kv().context("missing KV capacity")?;
+                assert_eq!((kv.tokens, kv.pages), (Some(tokens), Some(pages)));
+                assert_eq!(kv.host_bytes, Some(pool.host.prefix_bytes));
+                assert_eq!(kv.max_tokens, pool.placement.max_pool_tokens_no_onboard);
             }
         }
         Ok(())

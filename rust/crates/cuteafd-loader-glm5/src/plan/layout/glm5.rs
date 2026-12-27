@@ -1,6 +1,7 @@
 //! GLM coordinator operands after GlmLoader's packing and rank ownership.
 use crate::{families::glm5::GlmDsaConfig, families::glm5::GlmIndexer};
 use cuteafd_loader_placement::plan::Checkpoint;
+use crate::placement::families::glm5::local_physical::LocalStorage;
 use cuteafd_core::DType;
 use anyhow::Context;
 use std::collections::BTreeMap;
@@ -488,7 +489,7 @@ fn figure_recommendation(admitted: &crate::placement::families::glm5::admission:
 
 fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &GlmDsaConfig,
     context: u64, attention: cuteafd_loader_placement::placement::AttentionPlacement, gpus: usize, maximum_pages: u64,
-    decode_rows: u64)
+    decode_rows: u64, storage: LocalStorage)
     -> anyhow::Result<(crate::placement::families::glm5::admission::DraftFacts,
         Vec<cuteafd_loader_placement::placement::planner::Component>, u64)> {
     use cuteafd_loader_placement::placement::planner::*;
@@ -502,6 +503,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     let slots = serving_draft_context_slots(sequences, concurrency, options.draft_context_slots.map(|n| n as usize));
     let host_enabled = crate::families::glm5::host_prefix_enabled(gpus, attention,
         options.host_cache_bytes != Some(0), options.mimo_prefix_entries);
+    // The coordinator records both target and drafter in the target snapshot's push group.
     let mut draft_mark_bytes = 0;
     let draft = if options.glm5_drafter_disabled {
         anyhow::ensure!(!options.tp2_dflash, "TP2 DFlash requires an active DFlash2 drafter");
@@ -512,12 +514,12 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
             let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4_tp2(&layouts)?;
+            let facts = DraftFacts::ml4_tp2(&layouts, (storage == LocalStorage::Push).then_some(checkpoint))?;
             (facts, layouts[0].clone())
         } else {
             let layout = glm::ml4_draft_layout(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4(&layout)?;
+            let facts = DraftFacts::ml4(&layout, (storage == LocalStorage::Push).then_some(checkpoint))?;
             (facts, layout)
         };
         draft_mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
@@ -531,9 +533,9 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         if options.tp2_dflash {
             anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
-            DraftFacts::gqa_tp2(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache)?
+            DraftFacts::gqa_tp2(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
         } else {
-            DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache)?
+            DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
         }
     };
     // One mark: a window-ring drafter's windows and, on BMS pages, the open page's staging (#419).
@@ -649,14 +651,14 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     } else {
         vec![EmbeddingHome::Device(0)]
     };
-    let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core)?;
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
         max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize,
         storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
+    let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core, physical.storage)?;
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical, None)).transpose()?;
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpus, maximum_pages, decode_rows)?;
+        context, attention, gpus, maximum_pages, decode_rows, physical.storage)?;
     use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget, plan::encoder::EncoderKind};
     let towers = towers(report, checkpoint);
     let (weights, encoder_scratch) = match towers.vision {
@@ -697,7 +699,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         cuteafd_loader_placement::placement::reserve::gpu("glm5"), host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
     let request = production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
-    let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
+    let mut prepared = ProductionInput { storage: physical.storage, decode_graphs: options.decode_graphs,
         decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
         attention, gpus, decode_rows, prefill,
@@ -806,8 +808,9 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
         options.exlr8_prefill_activations == cuteafd_loader_placement::plan::exlr8::PrefillActivations::A8))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(&manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
-    let target = TargetFacts::native(&selection, cfg.layers, &dense, &vocabulary,
-        &shared, &native_scratch, &workspace, LocalStorage::for_snapshot(&checkpoint.snapshot)?)?;
+    let storage = LocalStorage::for_snapshot(&checkpoint.snapshot)?;
+    let target = TargetFacts::native(&selection, cfg.layers, &records, &dense, &vocabulary,
+        &shared, &native_scratch, &workspace, storage)?;
     let lanes = options.prefill_waves;
     let prefill = PrefillShape { rows, waves: lanes };
     let onboard = options.resolve_onboard(cfg.layers.saturating_sub(cfg.first_moe_layer)).unwrap_or_else(glm::default_onboard);
@@ -819,7 +822,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
                 gpu_count, rows, lanes, glm::local_exchange_f32()?, options.exlr8_prefill_activations, metadata, &manifest)?)
         };
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
-        max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize, storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
+        max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize, storage,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
     let source = local.as_ref().map(|local| {
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
@@ -849,7 +852,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts)?;
     let maximum_pages = pool.maximum_tokens().div_ceil(page_tokens);
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpu_count, maximum_pages, decode_rows)?;
+        context, attention, gpu_count, maximum_pages, decode_rows, physical.storage)?;
     additional.extend(retained_expert_metadata(&checkpoint.snapshot, &cfg, cfg.layers, gpu_count, metadata, maximum_pages)?);
     let geometry = cuteafd_core::ExpertGeometry { hidden: cfg.hidden as u32, experts: cfg.experts as u32,
         topk: cfg.topk as u32, intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32,
@@ -868,7 +871,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
     let operation = Operation::Serving;
     let request = production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
-    let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
+    let mut prepared = ProductionInput { storage: physical.storage, decode_graphs: options.decode_graphs,
         decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
         attention, gpus: gpu_count, decode_rows, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
@@ -1396,7 +1399,7 @@ mod tests {
         let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
         off.host_memory = Some(crate::plan::testing::SimulatedHost::raptor().host_ram);
         let mark_owner = |options: &LayoutOptions, attention, gpus| {
-            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768, 64).unwrap();
+            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768, 64, LocalStorage::Mount).unwrap();
             draft.owners().iter().filter(|owner| owner.id == "glm.draft.window_marks")
                 .map(|owner| owner.bytes).sum::<u64>()
         };
@@ -1437,7 +1440,7 @@ mod tests {
         let marks = |record| {
             let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap().with_kv_cache(record);
             let (_, owners, _) = production_serving(&options, &checkpoint, &cfg, 1 << 20,
-                cuteafd_loader_placement::placement::AttentionPlacement::Heads, 1, 32768, 64).unwrap();
+                cuteafd_loader_placement::placement::AttentionPlacement::Heads, 1, 32768, 64, LocalStorage::Mount).unwrap();
             owners.iter().filter_map(|owner| match &owner.kind {
                 cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
                     if template.id == "glm.prefix.bms_marks" => Some(template.bytes),

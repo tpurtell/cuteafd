@@ -18,6 +18,7 @@ use cuteafd_core::memory_layout::{Category, HostLayout, MemoryKind};
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::executor_modes::GLM54;
 use cuteafd_loader_placement::placement::planner::*;
+use serving::{allowance, arena, buffer, physical_allowance, pinned, when};
 use cuteafd_loader_placement::placement::{
     bms::BmsCharges, graph_reserve, plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExpertHome, ExpertRange,
     FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Onboard, Placement, PoolFacts, PoolLimits, PoolPolicy,
@@ -34,17 +35,39 @@ pub const LANES: u64 = 1;
 pub struct Draft {
     pub drafter: LoopDrafter,
     pub arena: WeightArenaLayout,
-    /// The weight file, which is read as a whole.
-    pub file_bytes: u64,
+    load: DraftLoad,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DraftLoad {
+    Mount { file_bytes: u64, upload: usize },
+    Push { staging: usize, upload: usize },
+}
+
+impl DraftLoad {
+    fn new(drafter: &LoopDrafter) -> anyhow::Result<Self> {
+        use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+        use cuteafd_loader_plan::draft_physical::GqaLoad;
+        // Startup calls load_alone on the drafter, independently of the target's transfer.
+        let snapshot = &drafter.snapshot;
+        let push = required_namespace(snapshot, namespace(snapshot))?.is_some();
+        let load = GqaLoad::new(snapshot, &drafter.config, drafter.representation, 0, 1, push)?;
+        Ok(if push {
+            Self::Push { staging: load.push_staging_bytes, upload: load.sync_upload_bytes }
+        } else {
+            let file_bytes = std::fs::metadata(snapshot.join("model.safetensors"))?.len();
+            Self::Mount { file_bytes, upload: load.sync_upload_bytes }
+        })
+    }
 }
 
 impl Draft {
     pub fn new(drafter: LoopDrafter) -> anyhow::Result<Self> {
         let home = usize::from(drafter.home == DraftHome::Gpu1);
         let arena = WeightArenaLayout::new(format!("glm54/draft/{home}"), drafter.weights.iter().cloned())?;
-        let file_bytes = std::fs::metadata(drafter.snapshot.join("model.safetensors"))
-            .with_context(|| format!("the weights of the drafter in {}", drafter.snapshot.display()))?.len();
-        let draft = Self { drafter, arena, file_bytes };
+        let load = DraftLoad::new(&drafter)
+            .with_context(|| format!("loading the drafter in {}", drafter.snapshot.display()))?;
+        let draft = Self { drafter, arena, load };
         let removed: u64 = draft.drafter.layout.owners().iter().filter(|owner| draft.in_arena(&owner.id)).map(|owner| owner.bytes).sum();
         anyhow::ensure!(removed == draft.arena.payload_bytes() as u64,
             "the drafter's weights take {removed} bytes, and its arena has {}", draft.arena.payload_bytes());
@@ -58,7 +81,7 @@ impl Draft {
         id == "markov_norms" || self.drafter.layout.weight_owners().any(|owner| owner.id == id)
     }
 
-    fn components(&self, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    fn components(&self, gpus: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let location = self.location();
         let mut out = weight_arena_components(&self.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::DrafterWeights)?;
         for owner in self.drafter.layout.allocations("", location) {
@@ -67,21 +90,43 @@ impl Draft {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             out.push(Component::allocation(Allocation { id: format!("glm54.draft.{id}"), ..owner }, bytes, false, maximum));
         }
-        // Matrices that run in FP8 are converted on the card, one after the other.
+        // The target is loaded before Drafter::start. Both routes retire their staging before readiness.
         let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
-        let members = self.drafter.layout.weight_owners().filter_map(|owner| {
-            let matrix = owner.id.strip_suffix(".values")?;
-            Some(Allocation::buffer(format!("glm54.draft.load.{matrix}"), location, (2 * owner.bytes).max(256), load,
-                Category::Staging, "BF16 source of an FP8 drafter matrix"))
-        }).collect::<Vec<_>>();
-        if !members.is_empty() {
-            let group = Sequential { id: "glm54.draft.load".into(), members };
-            out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
-                kind: ComponentKind::Sequential(group) });
-        }
-        // The file is read while the target loads.
-        out.extend(allowance(Location::HOST, self.file_bytes, Lifetime { first: Phase::Load, last: Phase::DraftLoad },
-            "the drafter's weight file".into(), false, maximum));
+        let upload = match self.load {
+            DraftLoad::Mount { file_bytes, upload } => {
+                out.extend(allowance(Location::HOST, file_bytes, load, "the drafter's weight file".into(), false, maximum));
+                // Each joined BF16 source retires once its conversion has drained.
+                let members = self.drafter.layout.weight_owners().filter_map(|owner| {
+                    let matrix = owner.id.strip_suffix(".values")?;
+                    Some(Allocation::buffer(format!("glm54.draft.load.{matrix}"), location, (2 * owner.bytes).max(256), load,
+                        Category::Staging, "BF16 source of an FP8 drafter matrix"))
+                }).collect::<Vec<_>>();
+                if !members.is_empty() {
+                    let group = Sequential { id: "glm54.draft.load".into(), members };
+                    out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
+                        kind: ComponentKind::Sequential(group) });
+                }
+                upload
+            }
+            DraftLoad::Push { staging, upload } => {
+                use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+                use cuteafd_loader_placement::shared::dense_read::{DEVICE_STAGING_OWNER, STEP_BYTES};
+                let ring = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES).map_err(refusal)?;
+                for rank in 0..gpus {
+                    out.extend(buffer(format!("glm54.draft.load.ring.{rank}"), Location::PINNED, ring as u64,
+                        load, Category::Staging, "drafter push receive ring", maximum));
+                }
+                if staging > 0 {
+                    out.extend(buffer("glm54.draft.load.steps", Location::PINNED, staging as u64, load,
+                        Category::Staging, "drafter push transform pool", maximum));
+                    out.extend(buffer("glm54.draft.load.scratch", location, STEP_BYTES as u64, load,
+                        Category::Staging, DEVICE_STAGING_OWNER, maximum));
+                }
+                upload
+            }
+        };
+        out.extend(buffer("glm54.draft.load.sync_h2d", Location::PINNED, upload as u64, load,
+            Category::Staging, "synchronous drafter uploads", maximum));
         for demand in &self.drafter.bridge {
             let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
             if demand.group == "DFlash bridge exchange" {
@@ -186,12 +231,6 @@ fn invalid(detail: impl std::fmt::Display) -> Refusal {
 
 fn refusal(error: anyhow::Error) -> Refusal { invalid(format!("{error:#}")) }
 
-fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category, group: &str,
-    maximum: u64) -> Option<Component> {
-    (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
-        ByteCurve::fixed(bytes, maximum), false, maximum))
-}
-
 /// What remains of CUDA's use once everything is loaded, after subtracting the sample before the weights, the tracked
 /// bytes and their rounding, the mapping of pinned memory, the stream slabs and, with the tower, its 64 MiB cuBLAS
 /// buffer. The slabs are not in this figure; they have their own charge below. It appears while the expert programs load.
@@ -202,36 +241,12 @@ fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifet
 ///   subtracting the graphs' memory (#1266, #1388). A run under nsys had 32 MiB; that is not charged.
 fn late_driver_bytes(gpus: usize) -> u64 { if gpus == 1 { 12 << 20 } else { 20 << 20 } }
 
-fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
-    buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
-}
-
-fn pinned(uploads: &WeightArenaLayout, group: &'static str, maximum: u64) -> Vec<Component> {
-    pinned_tables(uploads).into_iter().filter_map(|(id, _, part)|
-        buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)).collect()
-}
-
-fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64) -> Option<Component> {
-    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
-}
-
-fn physical_allowance(location: Location, bytes: u64, source: String, assumed: bool, maximum: u64) -> Option<Component> {
-    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
-        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT, source, assumed }) })
-}
-
-fn when(components: impl IntoIterator<Item = Component>, activation: &Activation) -> impl Iterator<Item = Component> {
-    let activation = activation.clone();
-    components.into_iter().map(move |component| Component { activation: activation.clone(), ..component })
-}
-
 /// The routes that `gpu` keeps for the check of one call of a layer's experts.
 pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
     serving::RouteCheckOwners::id("glm54", gpu, slot, layer, call)
 }
 
-pub fn spark_location(rank: usize) -> Location { Location { device: Device::Spark(rank as u8), domain: Domain::Managed } }
+pub use serving::spark_location;
 
 /// What the Sparks and card 0 exchange.
 pub fn spark_links(sparks: usize, shape: &StepShape, replies: SparkReplyFormats) -> Result<Vec<PreparedSparkLink>, Refusal> {
@@ -439,13 +454,13 @@ impl Glm54Inputs {
                 "queries, candidates and partials of the two cards");
             out.extend(arena(&context.staging, location, Category::Workspace, "a unit's history gathered from two cards", maximum));
             out.extend(arena(&context.workspace, location, Category::Workspace, "partials and copy tables of the two cards", maximum));
-            out.extend(pinned(&context.uploads, "uploaded copy tables", maximum));
+            out.extend(pinned(pinned_tables(&context.uploads), "uploaded copy tables", maximum));
         }
 
         let steps = &self.steps[gpu];
         out.extend(arena(&steps.step, location, Category::Workspace, "buffers of one layer", maximum));
         for (_, wave) in &steps.waves { out.extend(arena(wave, location, Category::Workspace, "buffers of a step or unit in flight", maximum)); }
-        for (_, wave) in &steps.uploads { out.extend(pinned(wave, "uploaded step tables", maximum)); }
+        for (_, wave) in &steps.uploads { out.extend(pinned(pinned_tables(wave), "uploaded step tables", maximum)); }
         out.extend(weight_arena_components(&card.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::Weights)?);
         out.extend(self.pool_owners(gpu, maximum)?);
 
@@ -545,7 +560,7 @@ impl Recipe for Glm54Inputs {
         let maximum = self.maximum_pages();
         let mut components = Vec::new();
         for gpu in 0..self.gpus() { components.extend(self.card(gpu, maximum)?); }
-        if let Some(draft) = &self.draft { components.extend(draft.components(maximum)?); }
+        if let Some(draft) = &self.draft { components.extend(draft.components(self.gpus(), maximum)?); }
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
@@ -622,23 +637,7 @@ impl Recipe for Glm54Inputs {
 
 /// The share of the host's memory, with `quota` for the prefix cache.
 pub fn host_ledger(solved: &ResolvedPlan, quota: u64) -> Result<HostLayout, Refusal> {
-    use cuteafd_core::memory_layout::{Basis, Item, ItemLifetime};
-    let budget = solved.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
-        .ok_or_else(|| invalid("no host budget"))?;
-    let available = budget.available()?;
-    let peak = solved.phases.iter().filter(|phase| phase.budget == budget.id)
-        .map(|phase| phase.owned + phase.opaque).max().unwrap_or(0);
-    let mut items = solved.items(Location::HOST)?;
-    items.extend(solved.items(Location::PINNED)?);
-    items.retain(|item| item.group != "host prefix cache");
-    let ready = items.iter().map(|item| item.bytes).sum::<u64>() + quota;
-    if peak > ready {
-        items.push(Item::new(Category::Staging, "load phase above retained host owners", "", peak - ready, Basis::Exact)
-            .with_lifetime(ItemLifetime::ReadyResident));
-    }
-    Ok(HostLayout { total_bytes: budget.physical_bytes, available_bytes: available, reserve_bytes: budget.headroom,
-        host_budget_bytes: quota, resident_bytes: peak.saturating_sub(quota), deferred_bytes: 0,
-        headroom_bytes: available.saturating_sub(peak), shortfall_bytes: peak.saturating_sub(available), items })
+    serving::host_ledger(solved, quota, "GLM-5.4")
 }
 
 #[cfg(test)]

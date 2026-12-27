@@ -237,15 +237,14 @@ impl InputSample {
         let rows = self.rows();
         anyhow::ensure!(self.x_bf16.len() == rows * self.hidden as usize * 2 && self.weights.len() == self.ids.len(),
             "input sample shapes disagree");
-        let mut metadata = serde_json::Map::new();
-        for (key, value) in [("layer", self.layer.to_string()), ("kind", kind_name(self.kind).to_string()),
+        let mut metadata = vec![
+            ("layer", self.layer.to_string()), ("kind", kind_name(self.kind).to_string()),
             ("wave_rows", self.wave_rows.to_string()), ("ordinal", self.ordinal.to_string()),
-            ("format", "cuteafd-expert-input-v1".to_string())] {
-            metadata.insert(key.into(), value.into());
-        }
+            ("format", "cuteafd-expert-input-v1".to_string()),
+        ];
         if let Some(step) = &self.step {
-            metadata.insert("step".into(), step.step.to_string().into());
-            metadata.insert("requests".into(), serde_json::to_string(&step.requests)?.into());
+            metadata.push(("step", step.step.to_string()));
+            metadata.push(("requests", serde_json::to_string(&step.requests)?));
         }
         let ids: Vec<u8> = self.ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         let weights: Vec<u8> = self.weights.iter().flat_map(|v| v.to_le_bytes()).collect();

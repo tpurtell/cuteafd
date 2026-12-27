@@ -17,7 +17,7 @@ cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }
 flate2 = "=1.1.10"
 libc.workspace = true
-nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
+nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "849f9868bcc9448943b1f9d54a9df535ca3fdaab" }
 rayon.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true

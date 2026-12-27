@@ -378,10 +378,12 @@ fn a_sparks_int8_decode_scratch_is_charged_once() -> Result<()> {
     let view = &installed().view;
     for (sparks, exact, int8) in [(1, [26_488_044, 133_145_892], [22_452_972, 121_639_388]),
         (2, [20_589_804, 90_924_324], [17_734_380, 82_563_548]), (4, [17_640_684, 70_165_796], [15_375_084, 63_377_884])] {
-        let less = exact.iter().sum::<u64>() - int8.iter().sum::<u64>();
+        let scratch = int8.iter().sum::<u64>();
+        let less = exact.iter().sum::<u64>() - scratch;
         let charges = |decode: &'static str| -> Result<Vec<Vec<(String, u64)>>> {
             let report = plan(view, [1, sparks], |_, options| {
                 options.fitq_decode = decode.parse().unwrap();
+                options.prefill_waves = 3;
                 options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
             })?;
             assert!(report.executable() && report.spark_expert_world() == sparks, "{:?}", report.hints);
@@ -391,12 +393,25 @@ fn a_sparks_int8_decode_scratch_is_charged_once() -> Result<()> {
         };
         let (int8, exact) = (charges("auto")?, charges("core:int8,rtx:exact")?);
         assert_eq!((int8.len(), exact.len()), (sparks, sparks));
-        for (int8, exact) in int8.iter().zip(&exact) {
+        let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+            rtx_layers: vec![1], spark_layers: (2..42).collect(), spark_ranks: sparks, prefill_lanes: place::LANES,
+        };
+        let endpoint = cuteafd_core::SparkEndpoint { capacity: 2752, ingress: cuteafd_core::SparkIngress::Fp8K32,
+            ring_depth: None, partial_reply_bytes: None };
+        let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks)?;
+        for (rank, (int8, exact)) in int8.iter().zip(&exact).enumerate() {
             let changed: Vec<_> = int8.iter().zip(exact).filter(|(int8, exact)| int8 != exact).collect();
             assert_eq!(changed.len(), 1, "{sparks} Sparks: {changed:?}");
             let ((name, int8), (_, exact)) = changed[0];
             assert!(name.contains("execution owners"), "{name}");
             assert_eq!(exact - int8, less, "{sparks} Sparks");
+            // Worker ledger: K32 inputs and 16 routes per row, plus pinned route staging.
+            // The scratch totals above already contain the BF16 output.
+            let workspace = scratch + (64 + 2752) * (1584 + 16 * 8) + 1_064_960;
+            let io = working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::HY4_FLASH, &[endpoint], rings)?;
+            assert_eq!(io.intake, 13_165_568);
+            assert_eq!(*int8, workspace + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging,
+                "{sparks} Sparks, rank {rank}");
         }
     }
     Ok(())

@@ -4648,6 +4648,116 @@ mod fitq2_service_tests {
         Ok(())
     }
 
+    /// Eight Qwen4 Sparks share one request. Each group of four has its own 128 experts, numbered
+    /// from zero in the program, but each worker answers under its rank among all eight (#1488).
+    #[test]
+    fn qwen4_fitq2_eight_sparks_route_to_their_mounted_experts() -> Result<()> {
+        use crate::shared::experts::{exl3::fitq2::fitq2_plan_global_experts,
+            rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs}};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2}, fitq2::slots::SlotClass};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec};
+        use cuteafd_transport::{expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+            ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
+
+        // The worker installs a process-wide geometry. Keep it out of other families' tests.
+        const CHILD: &str = "CUTEAFD_QWEN4_EIGHT_SPARKS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::experts::service::fitq2_service_tests::qwen4_fitq2_eight_sparks_route_to_their_mounted_experts", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+        const GEOMETRY: ExpertGeometry = ExpertGeometry::QWEN4_MOE;
+        const HALF: u32 = GEOMETRY.experts / 2;
+        const TOPK: u32 = GEOMETRY.topk;
+        const ROWS: u32 = GEOMETRY.experts / TOPK;
+        cuteafd_core::set_expert_geometry(GEOMETRY).map_err(|set| anyhow::anyhow!("geometry {set:?}"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+        library.cuda_set_device(0)?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            routed_codes: vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], ..Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25) })?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let world = crate::shared::spark_topology::world(8)?;
+        let model = ModelAdmission::for_clients(GEOMETRY,
+            SparkEndpoint { ring_depth: None, capacity: 64, ingress: SparkIngress::Bf16, partial_reply_bytes: None },
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,
+            cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?)?;
+        let identity = WorkerIdentity::from_view_programs(&view, GEOMETRY, world, None, None)?;
+        let programs = Policy::Exact.into();
+        let selection = WorkerSelection::new(identity, &[39])?.with_model(model.clone())?.with_fitq_programs(programs)?;
+        // Alternate halves within every row and visit each expert exactly once.
+        let expert = |route: u32| route / 2 + route % 2 * HALF;
+        for rank in 0..8 {
+            let mut config = test_service_config(dir.path().into(), dir.path().join("lib.so"), None, 8, rank)?;
+            let experts = Experts::open(&config, &view, "qwen4_moe")?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+            experts.admit_selection(&mut config, &selection)?;
+            let layout = source.package_directory(&config)?;
+            let local = ExpertGeometry { experts: HALF, ..GEOMETRY };
+            write_slot_programs(&layout, local, 4, SlotClass::L, ExpertTileOrder::InputMajor, programs, true, 64)?;
+            let directories = programs.capacities(Exl3RowPolicy::active(), 64)?.into_iter()
+                .map(|cap| layout.join(programs.export(cap))).collect::<Vec<_>>();
+            let handles = install_cpu_slot_modules(&directories, local, 4, SlotClass::L, 2)?;
+            let mut modules = modules::WarmModules::load_fitq2(&library, source, &config, None)?;
+            let prepared = modules.take_fitq2_plan()?;
+            let held = fitq2_plan_global_experts(&prepared.staged_layers[0].1)?;
+            let first = rank / 4 * HALF as usize;
+            assert!(held.iter().copied().eq(first..first + HALF as usize), "rank {rank}");
+            let (weights, budget) = backend::load_fitq2(&library, source, &config, prepared, None)?;
+            let executor = world.topology().executor_id(rank)?;
+            for extent in model.executions.owners() {
+                let mut execution = weights.execution(&library, &config, extent.compiled, extent, budget, &mut modules,
+                    experts.epilogue(), None)?;
+                let backend::Execution::Exl3(worker) = &mut execution else { anyhow::bail!("expected EXL3") };
+                let kind = match extent.owner {
+                    cuteafd_core::ExecutionOwner::Decode(_) => ExpertV2SourceKind::Decode,
+                    cuteafd_core::ExecutionOwner::Prefill => ExpertV2SourceKind::Prefill,
+                };
+                let mut request = ExpertProtocolV2Request::new(1, 1, 39, GEOMETRY.hidden, ExpertV2Dtype::Bf16,
+                    (0..ROWS).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: kind,
+                        source_request_id: 1, token_position: row.into(), route_offset: row * TOPK, route_count: TOPK }).collect(),
+                    (0..ROWS * TOPK).map(|route| ExpertProtocolV2RouteEntry { row_index: route / TOPK, expert_id: expert(route),
+                        gate_weight: 0.125 }).collect(), vec![0; (ROWS * GEOMETRY.row_bytes()) as usize])?;
+                request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                let frame = request.encode()?;
+                let mut exchange = HostExpertExchange::new(64)?;
+                worker.bind_layer(0)?;
+                let mut replies = Vec::new();
+                worker.execute_host_chunks(&BackboneRequest::parse(&frame, 64)?, executor, &mut exchange, &mut [0; 64],
+                    1 << 20, |reply| { replies.push((reply.header.executor_id, reply.header.row_count)); Ok(()) })?;
+                worker.synchronize()?;
+                assert_eq!(replies, [(executor, ROWS)], "rank {rank}, {kind:?}");
+                let mut launches = Vec::new();
+                for handle in &handles { launches.extend(Fixture::take_exl3_launches(handle)?.into_iter().filter(|l| l.kind == 'r')); }
+                assert_eq!(launches.len(), 1, "rank {rank}, {kind:?}");
+                assert_eq!(launches[0].rows, ROWS as usize);
+                // Read the worker's retained input after the drain. The program must have taken that very plane.
+                let (_, ids) = worker.census_views().into_iter().find(|(name, _)| name == "input.route_ids")
+                    .context("missing route ID plane")?;
+                assert_eq!(launches[0].ptrs[0], ids.ptr as usize);
+                let mut bytes = [0; (ROWS * TOPK) as usize * size_of::<i32>()];
+                library.copy_d2h_quiescent(&mut bytes, ids)?;
+                for (route, &raw) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    let id = i32::from_ne_bytes(raw);
+                    let global = expert(route as u32) as usize;
+                    let expected = held.contains(&global).then(|| global - first);
+                    let got = (0..HALF as i32).contains(&id).then_some(id as usize);
+                    assert_eq!(got, expected, "rank {rank}, {kind:?}, expert {global}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A class H package decodes fq5 on a Spark with class X's INT8 program, and is refused by name with class H's own.
     #[test]
     fn a_hy4_flash_spark_asks_its_int8_decode_program_for_the_codes() -> Result<()> {

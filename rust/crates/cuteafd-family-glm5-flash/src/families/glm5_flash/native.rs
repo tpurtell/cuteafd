@@ -274,7 +274,7 @@ mod tests {
     fn native_test_inputs(cfg: &GlmNextConfig, ranks: usize) -> cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfInputs<'_> {
         use cuteafd_loader_glm5_flash::placement::families::glm5_flash::GlmfInputs;
         use cuteafd_loader_placement::{placement::planner, placement::Onboard};
-        GlmfInputs { decode_graphs: true, target_pool_tokens: None, blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, cfg, layers: cfg.layers, attention: Default::default(), resident: vec![], gpus: vec![],
+        GlmfInputs { native_core: None, decode_graphs: true, target_pool_tokens: None, blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, cfg, layers: cfg.layers, attention: Default::default(), resident: vec![], gpus: vec![],
             context: planner::Context::pinned(262_144), resident_weight_limit: None,
             spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, pending_code: vec![0; ranks],
             local_tp2_exl3: false, headroom_bytes: 0, spark_ranks: 4, prefill_lanes: 2, prefill_rows: 4096,

@@ -228,8 +228,7 @@ fn record(backend: &Served<'_>, recording: &RefCell<Recording>, tokens: &[u32], 
 
 /// Writes a new safetensors file in recording order.
 fn write(path: &Path, dump: &Dump, facts: &[(&str, String)]) -> Result<()> {
-    let metadata = facts.iter().map(|(name, value)| (name.to_string(), Value::String(value.clone()))).collect();
-    let mut header = cuteafd_core::safetensors::Header::new(metadata);
+    let mut header = cuteafd_core::safetensors::Header::new(facts.iter().cloned());
     let mut data = Vec::<u8>::new();
     let mut add = |name: String, dtype: &str, columns: Option<usize>, values: &mut dyn Iterator<Item = [u8; 4]>| {
         let first = data.len();

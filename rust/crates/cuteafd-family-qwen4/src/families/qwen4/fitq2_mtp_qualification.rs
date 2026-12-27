@@ -62,7 +62,7 @@ fn fitq2_mtp_device() -> Result<()> {
         &args.engine,
         fitq,
         Some(&draft),
-        || Ok(Default::default()),
+        |_| Ok(Default::default()),
         None,
         |engine| {
             let mtp = engine

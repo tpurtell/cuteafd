@@ -29,7 +29,7 @@ pub(in crate::families::ling33) fn class(routed: Fitq2RoutedPrograms) -> SlotCla
 /// The programs of both activations for `cards` cards in `build`, with the buffers the exporter writes.
 fn bank(package: &Package, build: &std::path::Path, cards: usize, sparks: usize) -> Result<RoutedBank> {
     let routed = package.catalog.routed_programs(&package.view)?;
-    let programs = testing::write_routed_packages(build, routed, &[cards], &[2], true);
+    let programs = testing::write_routed_packages(build, routed, &[cards], &[sparks.max(2)], true);
     let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { programs: &programs, cards, sparks, rows: ROWS,
         decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
     write_exported_buffers(&bank)?;
@@ -58,7 +58,14 @@ pub(in crate::families::ling33) fn install_card_programs(bank: &RoutedBank) -> R
 /// The records of `programs` for one activation on one of `world` cards or Sparks, with the buffers the exporter writes.
 fn write_exported(directory: &std::path::Path, held: ActivationClass, world: usize, spark: bool, class: SlotClass,
     programs: RoutedPrograms, rows: usize) -> Result<()> {
-    write_slot_programs(directory, held.geometry(), world, class, Default::default(), programs, spark, rows)?;
+    write_programs(directory, held, held.geometry(), world, spark, class, programs, rows)
+}
+
+/// [`write_exported`] for the `geometry` of a rank that may hold only some of the experts.
+#[allow(clippy::too_many_arguments)]
+fn write_programs(directory: &std::path::Path, held: ActivationClass, geometry: cuteafd_core::ExpertGeometry, world: usize, spark: bool,
+    class: SlotClass, programs: RoutedPrograms, rows: usize) -> Result<()> {
+    write_slot_programs(directory, geometry, world, class, Default::default(), programs, spark, rows)?;
     // The fixture writes every gated activation as plain SiLU.
     if held == ActivationClass::Clamp10 {
         for capacity in programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), rows)? {
@@ -353,6 +360,115 @@ fn a_spark_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Two pairs of Sparks, each pair with half of the experts: every Spark answers under its own name among the four, and
+/// its programs get the numbers of its own half. Experts of the other half have to be out of their range: they skip those.
+/// Also a call that has no expert for one pair, and replies into a mapped slot, as the service asks for them.
+#[test]
+fn each_pair_of_four_sparks_runs_its_half_of_the_experts() -> Result<()> {
+    use crate::shared::experts::{execution::HostExpertExchange, exl3::{
+        execution::{Exl3Epilogue, Exl3Exports, Exl3InputFormat}, fitq2::{mount_fitq2_spark_layers, residency_for_fitq2_layer},
+        worker::Exl3Worker}};
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16}, ExpertProtocolV2Request,
+        ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
+    const SPARKS: usize = 4;
+    const HALF: u32 = GEOMETRY.experts / 2;
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
+    let Package { view, catalog, .. } = package();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    library.cuda_set_device(0)?;
+    let build = tempfile::tempdir_in(fixture.directory())?;
+    let bank = bank(package(), build.path(), 1, SPARKS)?;
+    let exports = Exl3Exports { prefill: bank.programs.prefill.into(), int8_decode: bank.programs.decode == Policy::Int8, ..Default::default() };
+    let capacities = exports.capacities(ROWS as u32)?;
+    const TOPK: u32 = GEOMETRY.topk;
+    // Rows whose routes go through all experts, so that both halves get some in every row; or through one half only.
+    let spread = |route: u32| (route * 67) % GEOMETRY.experts;
+    let first = |route: u32| (route * 67) % HALF;
+    let second = |route: u32| HALF + (route * 67) % HALF;
+    let request = |layer: usize, rows: u32, expert: &dyn Fn(u32) -> u32| -> Result<Vec<u8>> {
+        let mut request = ExpertProtocolV2Request::new(layer as u64, 1, layer as u32, GEOMETRY.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: ExpertV2SourceKind::Prefill,
+                source_request_id: layer as u64, token_position: row.into(), route_offset: row * TOPK, route_count: TOPK }).collect(),
+            (0..rows * TOPK).map(|route| ExpertProtocolV2RouteEntry { row_index: route / TOPK, expert_id: expert(route),
+                gate_weight: 0.125 }).collect(),
+            vec![0; rows as usize * GEOMETRY.hidden as usize * 33 / 32])?;
+        request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        Ok(request.encode()?)
+    };
+    let world = SparkWorld::canonical(SPARKS)?;
+    let mut served = vec![0; GEOMETRY.experts as usize];
+    for rank in 0..SPARKS {
+        let modules = ActivationClass::ALL.map(|held| {
+            let directory = bank.spark_dir(held, rank);
+            let half = ExpertGeometry { experts: HALF, ..held.geometry() };
+            write_programs(&directory, held, half, 2, true, class(bank.routed), bank.programs, bank.rows).unwrap();
+            let directories: Vec<_> = capacities.iter().map(|&capacity| exports.directory(&directory, capacity)).collect();
+            install_cpu_slot_modules(&directories, half, 2, class(bank.routed), 2).unwrap()
+        });
+        let packages = bank.spark_packages(&catalog.cfg, rank);
+        let workspace = Exl3Worker::plan_for_packages_with_geometry(&packages.iter().collect::<Vec<_>>(), GEOMETRY, ROWS as u32, exports,
+            Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32)?;
+        let plans = bank.spark_layers(view, rank, &[63, 64])?.into_iter()
+            .map(|(layer, plan)| Ok((residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?, plan)))
+            .map(|staged: Result<_>| staged.map(|(residency, plan)| (plan, residency))).collect::<Result<Vec<_>>>()?;
+        let weights = std::rc::Rc::new(mount_fitq2_spark_layers(Device { library: &library, id: 0 }, view, plans, workspace, usize::MAX)?);
+        let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: ROWS as u32, compiled: ROWS as u32,
+            staging_rows: ROWS as u32, buffered_units: 1 };
+        for extent in [None, Some(prefill)] {
+            let mut worker = Exl3Worker::with_packages_and_extent(&library, weights.clone(), &packages, ROWS as u32, usize::MAX, exports,
+                Exl3Epilogue::Sum, None, Exl3InputFormat::Fp8K32, extent)?.for_rank(world, rank)?;
+            let mut exchange = HostExpertExchange::new(ROWS as u32)?;
+            let mut indices = vec![0u32; ROWS];
+            let slot = crate::shared::memory::DeviceAllocation::new(&library, 4096 + 100 * GEOMETRY.hidden as usize * 2, crate::shared::memory::TEST)?;
+            let calls: [(&str, u32, &dyn Fn(u32) -> u32, bool); 8] = [("all", 64, &spread, false), ("all", 64, &spread, true),
+                ("first half", 1, &first, false), ("first half", 1, &first, true), ("second half", 1, &second, false), ("second half", 1, &second, true),
+                ("first half", 100, &first, true), ("second half", 100, &second, true)];
+            for ((resident, (layer, held)), (name, rows, expert, mapped)) in [(63usize, 0usize), (64, 1)].into_iter().enumerate()
+                .flat_map(|layer| calls.map(|call| (layer, call))) {
+                for module in modules.iter().flatten() { Fixture::take_exl3_launches(module)?; }
+                let frame = request(layer, rows, expert)?;
+                let request = BackboneRequest::parse(&frame, ROWS as u32)?;
+                let executor = world.topology().executor_id(rank)?;
+                worker.bind_layer(resident)?;
+                let case = format!("rank {rank}, layer {layer}, prefill owner {}, experts {name}, mapped {mapped}", extent.is_some());
+                if mapped {
+                    // SAFETY: the slot and the request live through `synchronize`.
+                    let reply = unsafe { worker.execute_mapped_request(&request, executor, &mut exchange, slot.buffer, None)? };
+                    assert!(reply.is_some(), "{case}: no reply in the slot");
+                } else {
+                    worker.execute_host_chunks(&request, executor, &mut exchange, &mut indices, 64 << 20, |_| Ok(()))?;
+                }
+                worker.synchronize()?;
+                let launches: Vec<_> = modules[held].iter().flat_map(|module| Fixture::take_exl3_launches(module).unwrap()).collect();
+                let routed: Vec<_> = launches.iter().filter(|launch| launch.kind == 'r').collect();
+                assert_eq!(routed.iter().map(|launch| launch.rows).sum::<usize>(), rows as usize, "{case}: {routed:?}");
+                // SAFETY: the stand-in's device memory is host memory; the worker keeps these numbers until its next request.
+                let ids = unsafe { std::slice::from_raw_parts(routed[0].ptrs[0] as *const i32, (rows * TOPK) as usize) };
+                for (route, &id) in ids.iter().enumerate() {
+                    let asked = expert(route as u32);
+                    let own = asked / HALF == rank as u32 / 2;
+                    assert_eq!((0..HALF as i32).contains(&id), own, "{case}: expert {asked} arrives as {id}");
+                    if own { assert_eq!(id as u32, asked % HALF, "{case}: expert {asked}"); served[asked as usize] += 1; }
+                }
+            }
+        }
+    }
+    // Two owners, two layers, the two Sparks of a pair and both kinds of reply: every route was run 16 times.
+    let mut asked = vec![0; GEOMETRY.experts as usize];
+    for route in 0..64 * TOPK { asked[spread(route) as usize] += 16; }
+    for route in 0..TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 16; } }
+    // The calls of 100 rows only asked for replies in the slot.
+    for route in 0..100 * TOPK { for expert in [first(route), second(route)] { asked[expert as usize] += 8; } }
+    assert_eq!(served, asked);
     Ok(())
 }
 

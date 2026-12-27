@@ -79,7 +79,7 @@ pub(super) fn layout(
         Err(error) => {
             report.refuse_placement(
                 format!("Hy4 attention placement refused: {error}"),
-                "Use ATTENTION_PLACEMENT=auto, context, layers, or heads.",
+                "Use ATTENTION_PLACEMENT=auto.",
             );
             return empty(notes);
         }

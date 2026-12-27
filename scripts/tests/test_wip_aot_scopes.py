@@ -525,6 +525,41 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in parsed
 
 
+def test_fitq2_qwen4_moe_dense_codes_are_checked_per_checkpoint(tmp_path, monkeypatch):
+    wip = _load_module("wip_aot_scopes_qwen4_dense", SCRIPT)
+    key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
+    for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+        snap = _write_fitq2_snapshot(tmp_path / code, family="qwen4_moe", routed_codes=("fq3p5",), core_code=code)
+        card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
+        # A union may request fq4 for a second family, but that cannot enable a Qwen4 fq4 matrix.
+        monkeypatch.setenv(key, "fq4;fq4p5;fq5;fq5p5")
+        if code == "fq4":
+            with pytest.raises(ValueError, match="unsupported Qwen4 MoE core linear code 'fq4'"):
+                wip.config_scopes(card)
+        else:
+            assert wip.config_scopes(card)[0] == "qwen4_moe"
+            monkeypatch.delenv(key)
+            with pytest.raises(ValueError, match=f"has code '{code}', which needs {key}"):
+                wip.config_scopes(card)
+
+
+def test_qwen4_release_dense_codes_for_mounted_target(tmp_path, monkeypatch):
+    release = _load_module("qwen4_dense_release", ROOT / "scripts/build/release-scope.py")
+    snap = _write_fitq2_snapshot(tmp_path / "snap", family="qwen4_moe", routed_codes=("fq3p5",), core_code="fq4p5")
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"entries": [{"name": "qwen", "family": "qwen4_moe",
+                       "set": {"MODEL_ID": str(snap), "RTX_GPUS": 1, "SPARK_COUNT": 0}}]}))
+    wip = "CUTEAFD_WIP_FITQ_DENSE_CODES"
+    key = "CUTEAFD_RELEASE_FITQ_DENSE_CODES"
+    monkeypatch.setenv(wip, "fq5")
+    assert release.derive(ROOT, matrix, "qwen", {})[0][key] == "fq4p5;fq5;fq5p5"
+    with pytest.raises(ValueError, match="codes fq4 have no program"):
+        release.derive(ROOT, matrix, "qwen", {key: "fq4"})
+    mixed = release.derive(ROOT, matrix, "qwen", {key: "fq4", "CUTEAFD_RELEASE_GLMF_AOT": "ON"})[0]
+    assert mixed[key] == ";".join(release.FITQ_DENSE_CODES)
+    assert os.environ[wip] == "fq5"
+
+
 def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_all12", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
@@ -730,10 +765,11 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     assert two["programs"] == ["dense_trellis_k6", "glm54", "glm54_tp2"] and two["context_split"]
 
     # Every matrix and stack that the family needs, as the release check reads them from the exporter's tables.
-    need = one["fitq_dense_int8_decode"]["glm54"]
+    need = release.fitq_dense_in_codes(one["fitq_dense_int8_decode"]["glm54"])
     row_policies = [
         {"shape": f"glm54_{n}", "input_features": k, "output_features": width, "sharded_side": side, "bits": bits,
          "codebook": book, "a8_decode_input": f"in_{k}_{book}", "a8_decode_program": f"trellis_glm54_{n}_a8_decode",
+         "native_program": f"core_{n}", "native_input": f"in16_{k}", "a8_program": f"core_{n}_a8",
          "output_program": f"out_{width}"} for n, (k, width, side, bits, book) in enumerate(need["matrices"])]
     stacks = [
         {"input_features": k, "output_widths": widths, "bits": bits, "codebook": book, "input_program": f"in_{k}_{book}",
@@ -744,7 +780,8 @@ def test_release_requires_the_glm54_programs(tmp_path: Path, monkeypatch) -> Non
     exact |= {stack[key] for stack in stacks for key in ("input_program", "core_program", "output_program")}
     exact |= {row["output_program"] for row in row_policies}
     decode = sorted(exact | {name + "_live" for name in exact})
-    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in decode]
+    others = {row[key] for row in row_policies for key in ("native_program", "native_input", "a8_program")}
+    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in (*decode, *sorted(others))]
     programs += [{"family": "glm54", "name": "glm54_norm", "op": "norm"},
                  {"family": "glm54", "name": "glm54_topk", "op": "scored_index_topk"},
                  {"family": "glm54_tp2", "name": "glm54_tp2_values", "op": "attention_stage"}]
@@ -798,6 +835,19 @@ def test_an_explicit_release_switch_reaches_the_native_build() -> None:
                                   check=True, env={"PATH": os.environ["PATH"], "role": role,
                                                    "CUTEAFD_RELEASE_DSV4_AOT": "OFF", **dict([seen.split("=")])}).stdout.splitlines()
             assert args == [f"-DCUTEAFD_ENABLE_GLM54_AOT={wanted}", f"-DCUTEAFD_CONTEXT_SPLIT_AOT={wanted}"]
+    # The dense FITQ codes, with their semicolons.
+    key, codes = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", ";".join(release.FITQ_DENSE_CODES)
+    line, = [line.strip().removesuffix("\\") for line in container.splitlines() if key in line]
+    flag, = [line.strip().removesuffix("\\") for line in (ROOT / "scripts/build/build-release-artifacts.sh").read_text().splitlines()
+             if "-DCUTEAFD_FITQ_DENSE_CODES=" in line]
+    for value in (codes, ""):
+        environ = {"PATH": os.environ["PATH"], key: value}
+        seen = subprocess.run(["bash", "-euc", f"set -- {line}; printf %s \"$2\""], text=True, capture_output=True, check=True, env=environ)
+        assert seen.stdout == f"{key}={value}"
+        for role, wanted in (("coordinator", value), ("expert", "")):
+            seen = subprocess.run(["bash", "-euo", "pipefail", "-c", f"printf '%s\n' {flag}"], text=True, capture_output=True,
+                                  check=True, env={**environ, "role": role})
+            assert seen.stdout == f"-DCUTEAFD_FITQ_DENSE_CODES={wanted}\n"
 
 
 def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) -> None:

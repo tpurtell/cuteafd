@@ -713,7 +713,7 @@ mod draft_cli_tests {
                         vec![EmbeddingHome::Device(0)]
                     };
                     let target = TargetFacts::checkpoint(
-                        checkpoint, cfg.layers, gpus, None, true, &embeddings, core_charges.as_ref(),
+                        checkpoint, cfg.layers, gpus, None, true, &embeddings, core_charges.as_ref(), glm::local_physical::LocalStorage::Mount,
                     ).unwrap();
                     let mut selected_manifest = manifest.clone();
                     let attn_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
@@ -760,6 +760,7 @@ mod draft_cli_tests {
                         serving::BlasHead::Native
                     } else { opts.bf16_target_head };
                     let admitted = ProductionInput {
+                        storage: glm::local_physical::LocalStorage::Mount,
                         decode_graphs: true,
                         decode_graph_buckets: mode.into(),
                         expert_usage: opts.expert_usage,
@@ -2049,7 +2050,7 @@ impl Opened {
         use glm::{admission::*, local_physical::*};
         let checkpoint = (!native).then(|| {
             let view = dense_catalog.selected_view().context("GLM dense catalog has no selected view")?;
-            cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5::FAMILIES, view, false, false)
+            cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5::FAMILIES, view, false, ml4_draft.is_some())
         }).transpose()?;
         // The EXLR8 checkpoint's own dense records, per coordinator rank.
         let mut native_plans = if native {
@@ -2097,19 +2098,25 @@ impl Opened {
             }
             Ok(scratch)
         };
+        let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?;
+        let storage = match push_policy { crate::shared::experts::rtx::push::PushPolicy::Mount => LocalStorage::Mount,
+            crate::shared::experts::rtx::push::PushPolicy::Required => LocalStorage::Push };
+        let ml4_push = if storage == LocalStorage::Push && ml4_draft.is_some() {
+            Some(checkpoint.as_ref().context("ML4 push needs target headers")?)
+        } else { None };
         let draft_facts = match (&ml4_draft, args.draft.as_deref(), &provisional_drafter) {
-            (Some(Ml4DraftLayout::Whole(layout)), _, _) => DraftFacts::ml4(layout)?,
-            (Some(Ml4DraftLayout::Tp2(layouts)), _, _) => DraftFacts::ml4_tp2(layouts)?,
+            (Some(Ml4DraftLayout::Whole(layout)), _, _) => DraftFacts::ml4(layout, ml4_push)?,
+            (Some(Ml4DraftLayout::Tp2(layouts)), _, _) => DraftFacts::ml4_tp2(layouts, ml4_push)?,
             (None, Some(snapshot), Some(draft)) => {
                 let representation = cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(args.draft_fp8);
                 let capacity = cuteafd_loader_plan::draft_representation::GlmDraftCapacity::new(
                     args.draft_context_slots.unwrap_or(20.max(args.draft_sequences)), args.draft_sequences, draft.block)?;
                 if args.tp2_dflash {
                     DraftFacts::gqa_tp2(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?, storage)?
                 } else {
                     DraftFacts::gqa(snapshot, representation, capacity,
-                        self.library.sm_count()? as usize, 0, args.dflash_kv()?)?
+                        self.library.sm_count()? as usize, 0, args.dflash_kv()?, storage)?
                 }
             }
             _ => DraftFacts::default(),
@@ -2190,15 +2197,12 @@ impl Opened {
         let maximum_pages = pool.maximum_tokens().div_ceil(page_tokens);
         let prefill = PrefillShape { rows: args.prefill_rows as u64, waves: prefill_lanes as u64 };
         let operation = Operation::Serving;
-        let push_policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?;
-        let storage = match push_policy { crate::shared::experts::rtx::push::PushPolicy::Mount => LocalStorage::Mount,
-            crate::shared::experts::rtx::push::PushPolicy::Required => LocalStorage::Push };
         let target = if let Some(checkpoint) = &checkpoint {
             let embedding_homes = if host_embedding { vec![EmbeddingHome::HostPinned] }
                 else if devices.len() == 2 { vec![EmbeddingHome::Device(0), EmbeddingHome::Device(1)] }
                 else { vec![EmbeddingHome::Device(0)] };
             TargetFacts::checkpoint(checkpoint, layers, devices.len(), owners.as_deref(), true,
-                &embedding_homes, core.as_ref())?
+                &embedding_homes, core.as_ref(), storage)?
         } else {
             let config = serde_json::from_slice(&std::fs::read(self.snapshot.join("config.json"))?)?;
             let selection = cuteafd_loader_placement::plan::exlr8::dense::DenseSelection::from_hf(&config)?;
@@ -2207,7 +2211,7 @@ impl Opened {
                 self.cfg.hidden, self.cfg.vocab_size).map(|plan| plan.dense_plan().clone())).collect::<Result<Vec<_>>>()?;
             let shared = native_plans.iter().map(|plan| plan.residency().to_vec()).collect::<Vec<_>>();
             let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
-            TargetFacts::native(&selection, layers, &native_dense_records.iter().map(|owned| owned.plan.clone()).collect::<Vec<_>>(),
+            TargetFacts::native(&selection, layers, native_records.as_deref().context("native records")?, &native_dense_records.iter().map(|owned| owned.plan.clone()).collect::<Vec<_>>(),
                 &vocabulary, &shared, &native_scratch, &workspace, storage)?
         };
         let mut selected_target = target.clone();
@@ -2297,7 +2301,7 @@ impl Opened {
         let request = production_request(*serving_context, requested_pool,
             if args.skip_routed_experts { cuteafd_loader_placement::placement::Onboard::Layers(0) } else { onboard },
             prefill, operation, crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
-        let admitted = ProductionInput { decode_graphs: args.decode_graphs,
+        let admitted = ProductionInput { storage, decode_graphs: args.decode_graphs,
             decode_graph_buckets: args.decode_graph_buckets.into(),
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill, decode_rows: decode_rows as u64,
@@ -2494,7 +2498,7 @@ impl Opened {
             let (dense_records, deferred) = sink.take();
             records.extend(dense_records);
             records.extend(media.clone());
-            let dense = push::plan_ranks(&self.snapshot, records.clone(), &dense_devices, sparks)?;
+            let dense = push::plan_ranks(&self.snapshot, records.clone(), &dense_devices, sparks, &admitted.solved.facts)?;
             Ok((embedding, model, drafter, records, deferred, dense))
         };
         let admission = if let Some(peers) = selected_peers {
@@ -2602,7 +2606,7 @@ impl Opened {
         let (embedding, ((model, mut shares), tp2)) = crate::shared::placement::load_while_admitting(admission, || {
             if let Some(records) = &native_records {
                 let loaded = self.load_native(args, native_load.as_ref().context("native loader admission absent")?, records, &native_dense_records, owners.as_deref(), layers, &programs, manifest, &loader, &devices, stream,
-                    peer_stream, native_push.take(), &media, &ml4_draft, &mut draft_file, &draft_home,
+                    peer_stream, native_push.take(), &admitted.solved.facts, &media, &ml4_draft, &mut draft_file, &draft_home,
                     std::mem::take(&mut native_plans), tp2_range.clone())?;
                 planned_drafter = loaded.3;
                 native_owners = loaded.4;
@@ -3164,6 +3168,7 @@ impl Opened {
         per_rank: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords], owners: Option<&[u8]>, layers: usize, programs: &'s cuteafd_ffi::programs::Programs<'s>, _manifest: &serde_json::Value,
         loader: &weights::GlmLoader<'s>, devices: &[i32], stream: *mut c_void, _peer_stream: Option<(i32, *mut c_void)>,
         push: Option<(crate::shared::experts::rtx::push::CoordinatorPush, usize)>,
+        facts: &cuteafd_loader_placement::placement::planner::Facts,
         media: &crate::shared::experts::rtx::dense::Records,
         ml4_draft: &Option<Ml4DraftLayout>,
         draft_file: &mut Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>, draft_home: &DraftHome<'s>,
@@ -3212,8 +3217,7 @@ impl Opened {
                 records.extend(media.clone());
                 let dense_devices: Vec<_> = devices.iter().map(|&id| crate::shared::memory::device::Device {
                     library: &self.library, id }).collect();
-                let planned = crate::shared::experts::rtx::dense::plan_records(&self.snapshot, records.clone(),
-                    &dense_devices, sparks);
+                let planned = push::plan_ranks(&self.snapshot, records.clone(), &dense_devices, sparks, facts);
                 let (pushed, ()) = push.receive_with(dense_devices, Some(&self.catalog), sparks, Some(planned), || ());
                 let pushed = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&self.snapshot)?
                     .committed(pushed).context("GLM native coordinator push delivery")?;

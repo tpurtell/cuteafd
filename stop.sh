@@ -22,9 +22,9 @@ Every configured host and every cleanup phase is attempted even if one host or
 phase fails; the script exits nonzero if anything could not be stopped.
 
 --config FILE selects an entire alternate configuration file. Its Spark host
-keys define the cleanup scope. Only syntax, known keys, value domains and host
-tokens are validated: a file that is incomplete or invalid for launching (for
-example six hosts without SPARK_COUNT) still stops every host it names.
+keys define the cleanup scope. Stop checks syntax, known keys, host tokens
+and value domains, but ignores MODEL_REVISION and launch topology. A file
+with six hosts and no SPARK_COUNT still stops every host it names.
 INSTANCE in that file selects the coordinator container to stop: with INSTANCE
 set it is cuteafd-coordinator-INSTANCE, otherwise the shared cuteafd-coordinator.
 EOF

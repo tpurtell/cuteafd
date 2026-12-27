@@ -807,8 +807,9 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                         source: cuteafd_loader_placement::placement::sampled_baseline::source("GLM Flash context and selected modules"),
                     }) });
             } else {
-                add_demand(&mut contract, &Demand::new(gpu as u8, Category::Runtime, "context+modules", occupied,
-                    Basis::Calibrated), &[], format!("glmf.runtime.{gpu}"), p::Activation::always())?;
+                let context = p::Allocation::buffer(format!("glmf.runtime.{gpu}"), p::Location::coordinator(gpu as u8),
+                    occupied, p::Lifetime::RESIDENT, Category::Runtime, "context+modules");
+                contract.components.push(p::Component::fixed_occupancy(context, maximum));
             }
         }
     }

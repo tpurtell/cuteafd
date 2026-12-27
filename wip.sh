@@ -81,6 +81,9 @@ export miss (30 GiB/worker + 32 GiB host reserve, fail-closed < 36 GiB host
 allocatable RAM or < 34 GiB effective container cap, default cap 2, explicit
 values clamped to safe host and container bounds) and acquires build,export-mem
 when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml defines export-mem.
+CUTEAFD_WIP_EXPORT_WAIT_S sets how long WIP build/export-mem/seed lease waits
+queue before giving up (default 14400 s = 4 h; raise when queueing behind a
+longer cold placement export).
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
@@ -89,7 +92,8 @@ graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,s
 and empty exports none.
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
 codes (fq0p5..fq1p75, fq2..fq5p5) to a Hy4-flash, GLM Flash, GLM-5.4 or Ling-3.3 coordinator,
-for a package that stores a core matrix in one of them; unset builds fq6 and plain8 alone.
+or fq4p5, fq5 and fq5p5 to Qwen4 MoE. Each code must apply to a selected family.
+Unset builds fq6 and plain8 alone.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
 

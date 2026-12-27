@@ -120,6 +120,21 @@
       }
     },
     {
+      "name": "glm54-fitq2-k3-export-min",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k3-min.config"
+    },
+    {
+      "name": "glm54-fitq2-k4-export-1rtx-4spark",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k4-1rtx-4spark.config"
+    },
+    {
+      "name": "glm54-fitq2-k4-export-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-k4-max.config"
+    },
+    {
       "name": "v41-flash-1214-export-min",
       "family": "deepseek_v41",
       "config": "examples/configs/v41-flash-1214-min.config"

@@ -1,5 +1,5 @@
 //! One admission identity for persistent backbone caches and mapped engram history.
-use crate::families::deepseek_v41::v41_backbone_cache::{BackboneCache, CacheBatch, CacheLease, CacheWork, CacheStage};
+use crate::families::deepseek_v41::v41_backbone_cache::{BackboneCache, CacheBatch, CacheLease, CacheWork, CacheStage, StagedSnapshots};
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;
 use crate::families::deepseek_v41::v41_engram::layer::EngramGate;
@@ -256,9 +256,9 @@ impl<'a> Requests<'a> {
         map: crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,
         budgets: [usize; 2],
     ) -> Result<Self> {
-        Self::new_distributed_with_dmabuf(library, pipeline, slots, pages, map, budgets, false)
+        Self::new_distributed_with_dmabuf(library, pipeline, slots, pages, map, budgets, false, None)
     }
-    pub fn new_distributed_with_dmabuf(
+    pub(super) fn new_distributed_with_dmabuf(
         library: &'a NativeLibrary,
         pipeline: EngramPipeline,
         slots: usize,
@@ -266,9 +266,10 @@ impl<'a> Requests<'a> {
         map: crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,
         budgets: [usize; 2],
         dmabuf: bool,
+        staged: Option<StagedSnapshots<'a>>,
     ) -> Result<Self> {
         Ok(Self {
-            cache: BackboneCache::new_distributed_with_dmabuf(library, map, slots, pages, budgets, dmabuf)?,
+            cache: BackboneCache::new_distributed_with_dmabuf(library, map, slots, pages, budgets, dmabuf, staged)?,
             prefix_leases: [None, None],
             pipeline,
             slots: (0..slots).map(|_| None).collect(),
@@ -285,11 +286,12 @@ impl<'a> Requests<'a> {
     #[cfg(test)]
     pub fn new_replicated(library:&'a NativeLibrary,pipeline:EngramPipeline,slots:usize,
         pages:[usize;4],map:crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,budgets:[usize;2])->Result<Self> {
-        Self::new_replicated_with_dmabuf(library, pipeline, slots, pages, map, budgets, false)
+        Self::new_replicated_with_dmabuf(library, pipeline, slots, pages, map, budgets, false, None)
     }
-    pub fn new_replicated_with_dmabuf(library:&'a NativeLibrary,pipeline:EngramPipeline,slots:usize,
-        pages:[usize;4],map:crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,budgets:[usize;2], dmabuf: bool)->Result<Self> {
-        Ok(Self { cache:BackboneCache::new_replicated_with_dmabuf(library,map,slots,pages,budgets,dmabuf)?,
+    pub(super) fn new_replicated_with_dmabuf(library:&'a NativeLibrary,pipeline:EngramPipeline,slots:usize,
+        pages:[usize;4],map:crate::families::deepseek_v41::v41_backbone_cache::CachePlacement,budgets:[usize;2], dmabuf: bool,
+        staged: Option<StagedSnapshots<'a>>)->Result<Self> {
+        Ok(Self { cache:BackboneCache::new_replicated_with_dmabuf(library,map,slots,pages,budgets,dmabuf,staged)?,
             prefix_leases:[None,None],pipeline,slots:(0..slots).map(|_|None).collect(),units:RequestUnits::new(slots),
             image_requests:0, prefetched: Default::default(),releases:0, reconciliation: Default::default() })
     }

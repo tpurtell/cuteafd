@@ -1,6 +1,6 @@
 //! LFM3 physical owners for the shared contract planner: one target
 //! allocation recipe for offline planning and RTX startup.
-use cuteafd_loader_placement::{placement, placement::planner as p, placement::FfnMode, placement::LayerMode, plan::Checkpoint, serving_capacity::PeerStorageLayout, shared::dense_read::MountLoad, shared::dense_read::ReadBatch, shared::dense_read::STEP_BYTES};
+use cuteafd_loader_placement::{placement, placement::planner as p, placement::FfnMode, placement::LayerMode, plan::Checkpoint, shared::dense_read::MountLoad, shared::dense_read::ReadBatch, shared::dense_read::STEP_BYTES};
 use crate::{families::lfm3::cache::KvFormats, families::lfm3::reduce_receive_sizes, families::lfm3::workspace, families::lfm3::Config, families::lfm3::ModelWeights};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Category, MemoryKind};
@@ -191,7 +191,7 @@ fn solve_inner(
             .allocations("lfm3.host-prefix", p::serving::ServingOwners::LIFETIME)?,
         );
     }
-    let mut arenas = Vec::new();
+    let mut components = Vec::new();
     let mut mount = MountLoad::default();
     for rank in 0..world {
         let gpu = p::Location::coordinator(rank as u8);
@@ -204,7 +204,7 @@ fn solve_inner(
                 STEP_BYTES,
             )?));
         }
-        arenas.extend(p::weight_arena_components(
+        components.extend(p::weight_arena_components(
             &native.arena,
             gpu,
             life,
@@ -281,24 +281,15 @@ fn solve_inner(
             );
         }
         if world == 2 {
-            // Every alternating receive slot is its own allocation of the widest extent.
-            let sizes = reduce_receive_sizes(s.rows);
-            let peer = PeerStorageLayout::new(sizes.len(), sizes[0], s.peer_diagnostics)?;
-            for (name, bytes) in [
-                ("recv", peer.receive_bytes * sizes.len()),
-                ("control", peer.control_bytes),
-                ("progress", peer.progress_bytes),
-                ("abort", 256),
-            ] {
-                add(
-                    &mut allocs,
-                    &format!("peer.{name}"),
-                    gpu,
-                    bytes,
-                    Category::Transport,
-                    "shared peer exchange",
-                );
-            }
+            components.extend(p::serving::abortable_peer_components(
+                &format!("lfm3.r{rank}.peer"),
+                "shared peer exchange",
+                gpu,
+                life,
+                &reduce_receive_sizes(s.rows),
+                s.peer_diagnostics,
+                maximum,
+            )?);
         }
         if rank == 0 {
             add(
@@ -371,7 +362,7 @@ fn solve_inner(
             allocation_granularity: vec![],
         },
     );
-    contract.components.extend(arenas);
+    contract.components.extend(components);
     let mode = if world == 2 {
         LayerMode::HeadSplit
     } else {

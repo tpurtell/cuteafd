@@ -85,11 +85,8 @@ pub fn peer_receive_slots(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, 
 /// Every device request of one card's exchange: its [`peer_receive_slots`] and the completion words. The driver rounds
 /// each of them by itself. The abort word is an owner of its own.
 pub fn peer_exchange_requests(lanes: u64, rows: u64, hidden: u64, value_bytes: u64, output_shard: bool) -> anyhow::Result<Vec<u64>> {
-    use cuteafd_loader_placement::serving_capacity::{PeerStorageLayout, peer_wait_diagnostics};
-    let slots = peer_receive_slots(lanes, rows, hidden, value_bytes, output_shard)?;
-    let peer = PeerStorageLayout::new(slots.len(), slots.first().copied().unwrap_or(0), peer_wait_diagnostics())?;
-    Ok(slots.iter().map(|_| peer.receive_bytes).chain([peer.control_bytes, peer.progress_bytes]).filter(|&bytes| bytes > 0)
-        .map(|bytes| bytes as u64).collect())
+    use cuteafd_loader_placement::serving_capacity::{peer_storage, peer_wait_diagnostics};
+    peer_storage::peer_exchange_requests(&peer_receive_slots(lanes, rows, hidden, value_bytes, output_shard)?, peer_wait_diagnostics())
 }
 
 #[cfg(test)]

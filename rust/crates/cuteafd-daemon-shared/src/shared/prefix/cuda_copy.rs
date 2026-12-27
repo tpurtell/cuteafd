@@ -93,6 +93,52 @@ struct HostMapping {
     owner: Option<MeasuredOwner>,
 }
 
+/// Live local queues staged before device admission. Registration consumes
+/// the queues only when their devices exactly cover the final snapshot owners.
+pub struct StagedCopyStreams<'a> {
+    library: &'a NativeLibrary,
+    queues: Vec<[StreamState<'a>; 2]>,
+}
+
+impl<'a> StagedCopyStreams<'a> {
+    /// Exercise the actual queues before sampling, including first submission.
+    pub fn new(library: &'a NativeLibrary, devices: &[i32]) -> Result<Self> {
+        let streams = Self::open(library, devices)?;
+        for stream in streams.queues.iter().flatten() {
+            stream.device.run(|| {
+                let event = crate::shared::memory::device::Event::new(stream.device)?;
+                // SAFETY: the staging owner holds this empty stream and the local event on the same device.
+                unsafe { library.cuda_event_record(event.raw, stream.raw)?; }
+                stream.synchronize()
+            })?;
+        }
+        Ok(streams)
+    }
+
+    fn open(library: &'a NativeLibrary, devices: &[i32]) -> Result<Self> {
+        ensure!(!devices.is_empty() && devices.windows(2).all(|w| w[0] < w[1]),
+            "staged copy streams need sorted unique devices");
+        let mut queues = Vec::with_capacity(devices.len());
+        for &id in devices {
+            let device = Device { library, id };
+            queues.push([StreamState::new(device)?, StreamState::new(device)?]);
+        }
+        Ok(Self { library, queues })
+    }
+
+    pub fn register(self, owners: Vec<Rc<Allocation<'a>>>) -> Result<CudaCopyEngine<'a>> {
+        ensure!(owners.iter().all(|owner| std::ptr::eq(owner.device.library, self.library)),
+            "snapshot allocations belong to a different native library");
+        let buffers: Vec<_> = owners.iter().map(|owner| owner.buffer).collect();
+        let regions = Regions::new(&buffers)?;
+        ensure!(self.queues.iter().map(|rank| rank[0].device.id).eq(regions.devices.iter().copied()),
+            "staged copy streams and snapshot devices differ");
+        let mut engine = CudaCopyEngine::from_streams(self, buffers[0], Some(regions));
+        engine.owners = owners;
+        Ok(engine)
+    }
+}
+
 pub struct CudaCopyEngine<'a> {
     library: &'a NativeLibrary,
     template: CuteafdDeviceBuffer,
@@ -178,20 +224,20 @@ impl<'a> CudaCopyEngine<'a> {
         Ok(engine)
     }
     fn create(library: &'a NativeLibrary, template: CuteafdDeviceBuffer, regions: Option<Regions>) -> Result<Self> {
-        let ids = regions.as_ref().map(|r| r.devices.clone()).unwrap_or_else(|| vec![template.device_id]);
-        let mut streams = Vec::with_capacity(ids.len());
-        for id in ids {
-            let device = Device { library, id };
-            streams.push([StreamState::new(device)?, StreamState::new(device)?]);
-        }
+        let single = [template.device_id];
+        let ids = regions.as_ref().map_or(single.as_slice(), |r| r.devices.as_slice());
+        Ok(Self::from_streams(StagedCopyStreams::open(library, ids)?, template, regions))
+    }
+    fn from_streams(queues: StagedCopyStreams<'a>, template: CuteafdDeviceBuffer, regions: Option<Regions>) -> Self {
+        let StagedCopyStreams { library, queues: streams } = queues;
         let runtime = CudaRuntime::load();
         let mechanism = if runtime.is_some() { CopyMechanism::MemcpyBatch } else { CopyMechanism::Merged1d };
         tracing::info!(target: "cuteafd::host_cache", mechanism = mechanism.name(), devices = streams.len(),
             runtime_version = runtime.as_ref().map(CudaRuntime::version).unwrap_or(0),
             "host snapshot cache copy mechanism");
-        Ok(Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, staged_device: None, next_event: 0,
+        Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, staged_device: None, next_event: 0,
             started: Instant::now(), runtime, submissions: 0, batch_dsts: Vec::new(),
-            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() })
+            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() }
     }
     /// Free bytes per registered GPU. A pinned backing that is mapped into these
     /// contexts reserves page-table bytes on each of them, which no allocation
@@ -563,6 +609,25 @@ mod cuda_tests {
         let weak = Rc::downgrade(&owner);
         let engine = CudaCopyEngine::registered_retained(&library, Vec::new(), vec![owner.clone()])?;
         drop(owner);
+        assert!(weak.upgrade().is_some());
+        drop(engine);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_copy_streams_transfer_handles_and_retain_registered_owners() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let streams = StagedCopyStreams::new(&library, &[0, 1])?;
+        let handles: Vec<_> = streams.queues.iter().flatten().map(|stream| stream.raw).collect();
+        let owners = [1, 0].into_iter().map(|id| Allocation::new(Device { library: &library, id },
+            256, crate::shared::memory::TEST).map(Rc::new)).collect::<Result<Vec<_>>>()?;
+        let weak = Rc::downgrade(&owners[0]);
+        assert!(StagedCopyStreams::new(&library, &[0])?.register(owners.clone()).is_err());
+        let engine = streams.register(owners)?;
+        assert!(engine.streams.iter().flatten().map(|stream| stream.raw).eq(handles));
         assert!(weak.upgrade().is_some());
         drop(engine);
         assert!(weak.upgrade().is_none());

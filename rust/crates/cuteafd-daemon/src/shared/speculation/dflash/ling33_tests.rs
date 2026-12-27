@@ -1,9 +1,10 @@
 //! Ling-3.3-flash's dSpark drafter on the CPU stand-in for the library: the programs it launches for a context update
 //! and for a draft round of 1 to 64 requests, their scalars, and which buffer and which weight each operand is. The
 //! stand-in's kernels compute nothing; allocations, copies and the staged tables are real.
-use crate::shared::memory::device::Device;
+use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::speculation::dflash::*;
 use crate::shared::speculation::weights;
+use crate::shared::token_io::TokenEmbedding;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_daemon_shared::shared::speculation::dflash::physical_tests::assert_arena_bindings;
@@ -413,13 +414,78 @@ fn ling33_starts_and_drafts_at_the_smallest_planned_contexts() -> Result<()> {
             assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [5]);
             // Behind one row of context a block ends at row 6: inside a context of 6, outside one of 5.
             drafter.update(&[ContextRow { tap_row: 0, slot: 0, position: 0 }])?;
-            let behind = draft(loaded, &[DraftSeq { position: 1, ..sequences[0] }], None);
-            assert_eq!(behind.is_ok(), context == 6, "context {context}");
-            if context == 6 { assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [6]); }
+            // There the request goes on without drafts, and nothing is launched for it (#1471).
+            let mut behind = Vec::new();
+            let round = loaded.launches(|| { behind = draft(loaded, &[DraftSeq { position: 1, ..sequences[0] }], None)?; Ok(()) })?;
+            assert_eq!(behind.len(), 1, "context {context}");
+            if context == 6 {
+                assert_eq!(behind[0].tokens.len(), 5);
+                assert_eq!(round.iter().map(|launch| (launch.index, launch.scalars.clone())).collect::<Vec<_>>(), expected_round(&[6]));
+                assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [6]);
+            } else {
+                assert!(behind[0].tokens.is_empty(), "a block past the end of the context drafted {:?}", behind[0].tokens);
+                assert!(round.is_empty(), "a request without drafts launched {} programs", round.len());
+            }
             Ok(())
         })?;
     }
     Ok(())
+}
+
+/// The rotary calls keep to whole blocks too, and a sequence that stays in the batch keeps its own shift (#1471).
+#[test]
+fn ling33_rotary_drafts_at_the_end_of_the_context() -> Result<()> {
+    let calls = |loaded: &Loaded<'_, '_>, verify: &dyn Fn(&str, &dyn Fn(&[DraftSeq], &[i64]) -> Result<Vec<Draft>>) -> Result<()>| {
+        let device = Device { library: loaded.library, id: loaded.library.cuda_get_device()? };
+        let table = Allocation::new(device, programs::VOCAB * HIDDEN_ROW, crate::shared::memory::TEST)?;
+        let embedding = TokenEmbedding::pushed_bf16(programs::VOCAB, programs::HIDDEN, table)?;
+        verify("draft_device_with_rotary", &|sequences, shifts| draft(loaded, sequences, Some(shifts)))?;
+        verify("draft_device_rotary", &|sequences, shifts| {
+            let head = |_: *const c_void, output: *mut f32, rows: usize, stream: *mut c_void| {
+                let bytes = rows * programs::VOCAB * 4;
+                // SAFETY: the head's rows lie in the admitted logits.
+                unsafe { loaded.library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+            };
+            loaded.drafter.draft_device_rotary(sequences, shifts, &embedding, TargetHead::Launch(Box::new(head)))
+        })
+    };
+    // Alone: behind one row a block ends at row 6 of a context of 5.
+    with_ling33_at(5, 1, 1, MlaKvLayout::Fp8, |loaded| {
+        loaded.drafter.reset_context(0, 0)?;
+        loaded.drafter.update(&[ContextRow { tap_row: 0, slot: 0, position: 0 }])?;
+        let end = [DraftSeq { slot: 0, anchor: loaded.drafter.cfg.mask_token, position: 1, valid_from: 0 }];
+        calls(loaded, &|call, draft| {
+            let mut drafts = Vec::new();
+            let round = loaded.launches(|| { drafts = draft(&end, &[7])?; Ok(()) })?;
+            assert_eq!(drafts.iter().map(|draft| draft.tokens.len()).collect::<Vec<_>>(), [0], "{call}");
+            assert!(round.is_empty(), "{call} launched {} programs for a request without drafts", round.len());
+            assert!(draft(&end, &[7, 7]).is_err(), "{call} took two shifts for one request");
+            Ok(())
+        })
+    })?;
+    // In a batch, in either order: slot 0 ends past the context of 16, slot 1 has room.
+    with_ling33_at(16, 2, 2, MlaKvLayout::Fp8, |loaded| {
+        let drafter = loaded.drafter;
+        let sequence = |slot, position| DraftSeq { slot, anchor: drafter.cfg.mask_token, position, valid_from: 0 };
+        let (end, room) = (sequence(0, 12), sequence(1, 3));
+        for seq in [end, room] {
+            drafter.reset_context(seq.slot, 0)?;
+            drafter.update(&(0..seq.position).map(|row| ContextRow { tap_row: row, slot: seq.slot, position: row }).collect::<Vec<_>>())?;
+        }
+        calls(loaded, &|call, draft| {
+            for (sequences, shifts, drafted, shift) in [([end, room], [7, 30], [0, 5], 30), ([room, end], [40, 9], [5, 0], 40)] {
+                let mut drafts = Vec::new();
+                let round = loaded.launches(|| { drafts = draft(&sequences, &shifts)?; Ok(()) })?;
+                assert_eq!(drafts.iter().map(|draft| draft.tokens.len()).collect::<Vec<_>>(), drafted, "{call}, shifts {shifts:?}");
+                assert_eq!(round.iter().map(|launch| (launch.index, launch.scalars.clone())).collect::<Vec<_>>(), expected_round(&[3 + 5]),
+                    "{call}, shifts {shifts:?}");
+                assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [3 + 5]);
+                assert_eq!(loaded.words("native_positions", 15, i64::from_le_bytes)?,
+                    (0..5).flat_map(|row| [3 + row + shift; 3]).collect::<Vec<i64>>(), "{call}, shifts {shifts:?}");
+            }
+            Ok(())
+        })
+    })
 }
 
 #[test]

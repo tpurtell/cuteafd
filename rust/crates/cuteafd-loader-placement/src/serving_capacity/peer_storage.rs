@@ -50,6 +50,17 @@ impl PeerStorageLayout {
     }
 }
 
+/// One rank of `PeerExchange::new_sized`, in allocation order. Receives can
+/// differ in size. Control and optional diagnostic storage follow the slots.
+/// The abort publisher, when present, owns a separate word.
+pub fn peer_exchange_requests(sizes: &[usize], diagnostics: bool) -> Result<Vec<u64>> {
+    ensure!(sizes.iter().all(|&bytes| bytes > 0 && bytes % 16 == 0), "peer slots require nonzero 16-byte rows");
+    let storage = PeerStorageLayout::new(sizes.len(), sizes.iter().copied().max().unwrap_or(0), diagnostics)?;
+    Ok(sizes.iter().map(|&bytes| bytes.max(256))
+        .chain([storage.control_bytes, storage.progress_bytes]).filter(|&bytes| bytes > 0)
+        .map(|bytes| bytes as u64).collect())
+}
+
 /// Shared packed-route ABI used by the actual pair allocation and its planner.
 #[derive(Debug, Clone, Copy)]
 pub struct PackedRoutes { pub section: usize, pub weights: usize, pub bytes: usize }
@@ -81,6 +92,17 @@ mod tests {
             cfg!(feature = "dev-fault-hooks")
         );
         assert_eq!(read.get(), cfg!(feature = "dev-fault-hooks"));
+    }
+
+    #[test]
+    fn peer_requests_keep_unequal_slots_and_optional_progress() {
+        let slots = [16, 512, 4096];
+        assert_eq!(peer_exchange_requests(&slots, false).unwrap(), [256, 512, 4096, 256]);
+        let progress = PeerStorageLayout::new(3, 4096, true).unwrap().progress_bytes as u64;
+        assert_eq!(peer_exchange_requests(&slots, true).unwrap(), [256, 512, 4096, 256, progress]);
+        assert!(peer_exchange_requests(&[], true).is_err());
+        assert!(peer_exchange_requests(&[16, 0], false).is_err());
+        assert!(peer_exchange_requests(&[17], false).is_err());
     }
 
     #[test]

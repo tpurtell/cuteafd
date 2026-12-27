@@ -442,6 +442,17 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
     }
 }
 
+fn check_manifest_identity(manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<()> {
+    ensure!(manifest["config"] == config, "dataset config identity differs");
+    if repo == REPOSITORY {
+        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
+            ensure!(manifest["root_checkpoint"]["id"] == p.root,
+                "pinned publication logit root differs from highest official root {}", p.root);
+        }
+    }
+    Ok(())
+}
+
 /// Offline-only loader for an already-cached sealed dataset publication.
 /// Returns `Ok(None)` if the manifest is not present in `cache`; never performs network I/O.
 fn cached_manifest(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(PathBuf, String, Value)>> {
@@ -459,13 +470,7 @@ fn cached_manifest(cache: &Path, repo: &str, commit: &str, config: &str) -> Resu
         ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
-    ensure!(manifest["config"] == config, "dataset config identity differs");
-    if repo == REPOSITORY {
-        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
-            ensure!(manifest["root_checkpoint"]["id"] == p.root,
-                "pinned publication logit root differs from highest official root {}", p.root);
-        }
-    }
+    check_manifest_identity(&manifest, repo, commit, config)?;
     Ok(Some((base, digest(&bytes), manifest)))
 }
 
@@ -518,11 +523,26 @@ pub fn load_cached_checked(
     if let Some(expected) = expected_digest {
         ensure!(digest == expected, "reference sha256 ({digest}) differs from full runs ({expected})");
     }
-    let reference = load(&base, &manifest)?;
-    let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
-        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
-    let dataset = dataset_identity(&qualification, &manifest, repo, commit, config)?;
+    let (reference, dataset) = load_with_identity(&base, &manifest, repo, commit, config)?;
     Ok(Some((reference, digest, dataset)))
+}
+
+/// Golden runners mount a single config directory, without the cache hierarchy.
+/// Bind their reports to the same publication identity as the fidelity CLI.
+pub fn load_pinned_config(base: &Path, commit: &str, config: &str) -> Result<(Reference, Value)> {
+    ensure_valid_publication(REPOSITORY, commit, config)?;
+    let hash = pinned_manifest_sha256(REPOSITORY, commit, config).context("unrecognized fidelity publication")?;
+    let manifest: Value = serde_json::from_slice(&checked(base, "manifest.json", hash)?)?;
+    check_manifest_identity(&manifest, REPOSITORY, commit, config)?;
+    load_with_identity(base, &manifest, REPOSITORY, commit, config)
+}
+
+fn load_with_identity(base: &Path, manifest: &Value, repo: &str, commit: &str, config: &str) -> Result<(Reference, Value)> {
+    let reference = load(base, manifest)?;
+    let qualification: Value = serde_json::from_slice(&checked(base, "qualification.json",
+        manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
+    let dataset = dataset_identity(&qualification, manifest, repo, commit, config)?;
+    Ok((reference, dataset))
 }
 
 
@@ -664,13 +684,7 @@ pub fn download(agent: &ureq::Agent, cache: &Path, repo: &str, commit: &str, con
         ensure!(digest(&bytes) == expected, "pinned manifest checksum differs");
     }
     let manifest: Value = serde_json::from_slice(&bytes)?;
-    ensure!(manifest["config"] == config, "dataset config identity differs");
-    if repo == REPOSITORY {
-        if let Some(p) = crate::fidelity_match::PUBLICATIONS.iter().find(|p| p.revision == commit && p.config == config) {
-            ensure!(manifest["root_checkpoint"]["id"] == p.root,
-                "pinned publication logit root differs from highest official root {}", p.root);
-        }
-    }
+    check_manifest_identity(&manifest, repo, commit, config)?;
     let base = root.join(config);
     for (path, hash) in [("windows.json", "windows_sha256"), ("qualification.json", "qualification_sha256")] {
         fetch(agent, &root, repo, commit, &format!("{config}/{path}"), Some(manifest[hash].as_str().context("dataset checksum")?))?;
@@ -4758,6 +4772,12 @@ mod tests {
         let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
         let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
         assert_eq!(pinned_manifest_sha256(REPOSITORY, ERGO_REVISION, ERGO_CONFIG), Some(ERGO_MANIFEST_SHA256));
+        check_manifest_identity(&manifest, REPOSITORY, ERGO_REVISION, ERGO_CONFIG).unwrap();
+        // The official MXFP4 sibling can be served but cannot supply this panel's logits.
+        let mut sibling = manifest.clone();
+        sibling["root_checkpoint"]["id"] = json!("Amazon-FMR/Ergo");
+        let err = check_manifest_identity(&sibling, REPOSITORY, ERGO_REVISION, ERGO_CONFIG).unwrap_err();
+        assert!(err.to_string().contains(ERGO_ROOT), "{err}");
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
         let reference = load(&root, &manifest).unwrap();
         assert_eq!(reference.windows.len(), 64);

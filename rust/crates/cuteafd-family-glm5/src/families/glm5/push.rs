@@ -5,9 +5,17 @@ use anyhow::Result;
 /// Each GPU's dense plan and destination, ranks `sparks..`.
 #[allow(clippy::type_complexity)]
 pub fn plan_ranks<'a>(snapshot: &std::path::Path, records: coordinator_dense::Records,
-    devices: &[Device<'a>], sparks: usize)
+    devices: &[Device<'a>], sparks: usize, facts: &cuteafd_loader_placement::placement::planner::Facts)
     -> Result<(Vec<crate::shared::experts::rtx::push::DensePlan>, Vec<coordinator_dense::DenseArena<'a>>)> {
-    coordinator_dense::plan_records(snapshot, records, devices, sparks)
+    let group = coordinator_dense::plan_records(snapshot, records, devices, sparks)?;
+    for (rank, plan) in group.0.iter().enumerate() {
+        let id = format!("glm.load.push.dense.{rank}");
+        let admitted = facts.allocations.iter().find(|a| a.id == id).map_or(0, |a| a.bytes);
+        let recorded = plan.host_staging.bytes()? as u64;
+        anyhow::ensure!(admitted == recorded,
+            "GLM dense push rank {rank} staging differs from admission: {recorded} != {admitted}");
+    }
+    Ok(group)
 }
 
 #[cfg(test)]
