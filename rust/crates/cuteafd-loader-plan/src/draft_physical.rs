@@ -380,6 +380,13 @@ pub struct GqaLoad {
 impl GqaLoad {
     pub fn new(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
         rank: usize, ranks: usize, pushed: bool) -> Result<Self> {
+        Ok(Self::with_windows(snapshot, cfg, representation, rank, ranks, pushed)?.0)
+    }
+
+    /// Combined target/draft receivers need the underlying steps, not a sum of pool limits.
+    pub fn with_windows(snapshot: &Path, cfg: &GlmDflashConfig, representation: GlmDraftRepresentation,
+        rank: usize, ranks: usize, pushed: bool)
+        -> Result<(Self, cuteafd_loader_placement::shared::dense_read::PushWindows)> {
         use cuteafd_loader_placement::shared::dense_read::PushWindows;
         let path = snapshot.join("model.safetensors");
         let offsets = if pushed && representation == GlmDraftRepresentation::Fp8Only {
@@ -432,11 +439,11 @@ impl GqaLoad {
             }
             Ok(())
         })?;
-        Ok(Self {
+        Ok((Self {
             sync_upload_bytes: peak.get().max(windows.largest_step()).min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES),
             push_staging_bytes: windows.staging_bytes()?,
             mount_column_bytes: columns,
-        })
+        }, windows))
     }
 }
 

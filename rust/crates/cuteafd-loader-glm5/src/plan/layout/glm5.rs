@@ -514,12 +514,12 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
             let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4_tp2(&layouts, storage)?;
+            let facts = DraftFacts::ml4_tp2(&layouts, (storage == LocalStorage::Push).then_some(checkpoint))?;
             (facts, layouts[0].clone())
         } else {
             let layout = glm::ml4_draft_layout(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
-            let facts = DraftFacts::ml4(&layout, storage)?;
+            let facts = DraftFacts::ml4(&layout, (storage == LocalStorage::Push).then_some(checkpoint))?;
             (facts, layout)
         };
         draft_mark_bytes = glm::draft_window_mark_bytes(&mark_layout)? as u64;
@@ -651,11 +651,11 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     } else {
         vec![EmbeddingHome::Device(0)]
     };
-    let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core)?;
     let physical = LocalPhysicalInput { layers: (cfg.first_moe_layer..cfg.layers).collect(),
         max_rows: rows.max(decode_rows) as usize, lanes: lanes as usize,
         storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
+    let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core, physical.storage)?;
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical, None)).transpose()?;
     let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
         context, attention, gpus, maximum_pages, decode_rows, physical.storage)?;
@@ -809,7 +809,7 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
         .collect::<anyhow::Result<Vec<_>>>()?;
     let workspace = cuteafd_loader_placement::plan::exlr8::shared_execution_workspace(&manifest, cuteafd_ffi::exlr8::KernelFamily::Glm)?;
     let storage = LocalStorage::for_snapshot(&checkpoint.snapshot)?;
-    let target = TargetFacts::native(&selection, cfg.layers, &dense, &vocabulary,
+    let target = TargetFacts::native(&selection, cfg.layers, &records, &dense, &vocabulary,
         &shared, &native_scratch, &workspace, storage)?;
     let lanes = options.prefill_waves;
     let prefill = PrefillShape { rows, waves: lanes };
