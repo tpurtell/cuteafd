@@ -14,7 +14,8 @@ use crate::shared::{
     prefill_pipeline::{FfnRoute, Unit},
     prefix::{HostCopyEngine, PrefixArgs},
     memory_report::ready,
-    qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
+    probe::{ProbeRef, ScoreLogits, ScoringRows},
+    qwen::scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified},
     spark_waves,
     token_io::{DeviceLogits, TokenSelector},
 };
@@ -43,22 +44,38 @@ pub trait Media {
     fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()>;
 }
 
-/// A server without a tower.
-pub struct TextOnly {
+impl RowPositions for super::media::Positions {
+    fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>> { self.rows(start, rows) }
+}
+
+/// The still processor is present only for an admitted encoder.
+pub struct RequestProcessor {
+    pub still: Option<super::media::StillProcessor>,
     pub vocab: u32,
     pub hidden: usize,
 }
 
-impl Media for TextOnly {
+impl Media for RequestProcessor {
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
-        ensure!(job.media.is_empty(), "this Ling-3.3 server has no vision tower");
+        if let Some(still) = &self.still {
+            return still.prepare(job, tokens, context);
+        }
+        ensure!(job.media.is_empty() && job.images.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
+            "this Ling-3.3 server has no vision tower");
         ensure!(tokens.len() <= context, "a prompt of {} tokens in a context of {context}", tokens.len());
         let keys = cuteafd_engine::media::MediaKeys::new(&tokens, self.vocab, &[])?;
         let media = RequestMedia::new(Vec::new(), self.hidden, tokens.len())?;
         Ok((Prompt { job, tokens, keys }, media, Vec::new()))
     }
-    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> { Ok(None) }
-    fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+    fn positions(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+        if media.spans().is_empty() { return Ok(None); }
+        let processor = self.still.as_ref().context("Ling-3.3 image spans without a tower")?;
+        Ok(Some(Rc::new(processor.positions(tokens, job, media)?)))
+    }
+    fn probe_features(&self, prompt: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> {
+        ensure!(prompt.job.probe.as_ref().is_none_or(|p| !p.spec.feature_scoring()), "Ling-3.3 has no external media feature scorer");
+        Ok(())
+    }
 }
 
 /// A request's place in the caches.
@@ -412,7 +429,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     type Draft = DraftState;
     type History = ();
     type Coordinates = Option<Rc<dyn RowPositions>>;
-    type Encoder = Encoder;
+    type Encoder = super::media::ClipEncoder;
     type Meta = ();
     type Prefix = X::Family;
 
@@ -428,6 +445,12 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::LING_USER) }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+    /// With a request's `verify_s` beside it: the part of its decode steps that the cards wait for the host.
+    fn log_table_stats(&self, phase: &str) {
+        if phase != "decode" { return; }
+        let (steps, issue_s) = self.engine.take_issued();
+        if steps > 0 { tracing::info!(steps, issue_s, issue_us_per_step = 1e6 * issue_s / steps as f64, "Ling-3.3 decode steps queued"); }
+    }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
         self.open_cache(&self.sizes, args, lanes)
@@ -468,6 +491,15 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         if tokens.is_empty() { return Ok(None); }
         self.prefill(&mut [(placement, tokens)], logit_rows, Vec::new(), pool)?;
         (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
+    }
+    fn streamed_prefill_scoring(&self) -> bool { true }
+    fn prefill_scoring(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, position: usize, probe: &ProbeRef,
+        pool: &RefPagePool) -> Result<Option<ScoreLogits>> {
+        if logit_rows <= 1 { return Ok(self.prefill_device(placement, tokens, logit_rows, pool)?.map(ScoreLogits::Device)); }
+        let from = tokens.len().checked_sub(logit_rows).context("more scored rows than tokens")?;
+        self.prefill_device(placement, &tokens[..from], 0, pool)?;
+        self.prefill_scored(placement, &tokens[from..], pool, |first, logits| ScoringRows { consumer: probe, position }.record(self.library(), first, &logits))?;
+        Ok(Some(ScoreLogits::Recorded))
     }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
     fn packed_limits(&self) -> Option<Limits> {

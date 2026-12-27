@@ -75,7 +75,7 @@ fn probe(
     deadline: Instant,
     decoded_bytes: usize,
     matroska: bool,
-) -> Result<(u32, u32, usize, Option<f64>)> {
+) -> Result<(u32, u32, usize, Option<f64>, i64)> {
     let mut count = matroska;
     let metadata = loop {
         file.rewind()?;
@@ -88,7 +88,7 @@ fn probe(
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,nb_frames,nb_read_frames,avg_frame_rate",
+                "stream=width,height,nb_frames,nb_read_frames,avg_frame_rate:stream_side_data=rotation",
                 "-of",
                 "json",
                 "/proc/self/fd/0",
@@ -123,7 +123,33 @@ fn probe(
         .and_then(|v| v.split_once('/'))
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .filter(|fps| fps.is_finite() && *fps > 0.);
-    Ok((dimension("width")?, dimension("height")?, frames, fps))
+    let rotation = stream["side_data_list"].as_array()
+        .and_then(|entries| entries.iter().find_map(|entry| entry["rotation"].as_i64()))
+        .unwrap_or_default();
+    Ok((dimension("width")?, dimension("height")?, frames, fps, rotation))
+}
+
+// Balance the filter tree so FFmpeg evaluates even 2048 terms at logarithmic depth.
+fn selection(indices: &[usize], total: usize, limit: usize) -> Result<(String, bool)> {
+    ensure!(
+        (1..=limit).contains(&indices.len())
+            && indices.windows(2).all(|p| p[0] < p[1])
+            && indices[indices.len() - 1] < total,
+        "invalid sampled video indices"
+    );
+    fn sum(terms: &[String]) -> String {
+        if terms.len() == 1 {
+            return terms[0].clone();
+        }
+        let (left, right) = terms.split_at(terms.len() / 2);
+        format!("({}+{})", sum(left), sum(right))
+    }
+    // Include the declared last frame and any surplus for the length check.
+    let last = total - 1;
+    let mut terms = indices.iter().take_while(|&&i| i < last)
+        .map(|i| format!("eq(n,{i})")).collect::<Vec<_>>();
+    terms.push(format!("gte(n,{last})"));
+    Ok((sum(&terms), indices.last() == Some(&last)))
 }
 
 pub struct VideoReader {
@@ -135,6 +161,8 @@ pub struct VideoReader {
     dimensions: [u32; 2],
     frames: usize,
     fps: Option<f64>,
+    rotation: i64,
+    autorotate: bool,
 }
 
 impl VideoReader {
@@ -147,7 +175,7 @@ impl VideoReader {
         let mut file = tempfile::tempfile()?;
         file.write_all(&bytes)?;
         drop(bytes);
-        let (width, height, total, fps) =
+        let (width, height, total, fps, rotation) =
             probe(&mut file, deadline, limits.decoded_bytes, matroska)?;
         let frame_bytes = (width as usize)
             .checked_mul(height as usize)
@@ -164,11 +192,27 @@ impl VideoReader {
             dimensions: [width, height],
             frames: total,
             fps,
+            rotation,
+            autorotate: false,
         })
+    }
+
+    /// Apply the container display matrix before choosing a resize canvas.
+    /// Quarter turns preserve the probed frame byte count.
+    pub fn orient_for_display(&mut self) -> Result<()> {
+        ensure!(self.rotation % 90 == 0, "unsupported video rotation");
+        if !self.autorotate && self.rotation % 180 != 0 {
+            self.dimensions.swap(0, 1);
+        }
+        self.autorotate = true;
+        Ok(())
     }
 
     pub fn dimensions(&self) -> [u32; 2] {
         self.dimensions
+    }
+    pub(super) fn decoded_budget(&self) -> usize {
+        self.decoded_bytes
     }
     pub fn frames(&self) -> usize {
         self.frames
@@ -186,6 +230,15 @@ impl VideoReader {
         indices: &[usize],
         consume: impl FnOnce(&mut dyn FnMut() -> Result<RgbImage>) -> Result<T>,
     ) -> Result<T> {
+        self.decode_bounded(indices, 600, consume)
+    }
+
+    pub(super) fn decode_bounded<T>(
+        self,
+        indices: &[usize],
+        limit: usize,
+        consume: impl FnOnce(&mut dyn FnMut() -> Result<RgbImage>) -> Result<T>,
+    ) -> Result<T> {
         let Self {
             mut file,
             deadline,
@@ -194,30 +247,17 @@ impl VideoReader {
             frame_bytes,
             dimensions: [width, height],
             frames: total,
+            autorotate,
             ..
         } = self;
-        ensure!(
-            (1..=600).contains(&indices.len())
-                && indices.windows(2).all(|p| p[0] < p[1])
-                && indices[indices.len() - 1] < total,
-            "invalid sampled video indices"
-        );
-        // Always emit the declared last frame and any surplus. For a
-        // first-frame-only sample drain the last frame as a length check.
-        let last = total - 1;
-        let sampled_last = indices.last() == Some(&last);
-        let mut select = indices
-            .iter()
-            .take_while(|&&i| i < last)
-            .map(|i| format!("eq(n,{i})"))
-            .collect::<Vec<_>>();
-        select.push(format!("gte(n,{last})"));
-        let select = select.join("+");
+        let (select, sampled_last) = selection(indices, total, limit)?;
         file.rewind()?;
-        let mut child = decoder("ffmpeg", &file, deadline, decoded_bytes, matroska)?
-            .args([
+        let mut cmd = decoder("ffmpeg", &file, deadline, decoded_bytes, matroska)?;
+        if !autorotate {
+            cmd.arg("-noautorotate");
+        }
+        let mut child = cmd.args([
                 "-nostdin",
-                "-noautorotate",
                 "-i",
                 "/proc/self/fd/0",
                 "-map",
@@ -285,6 +325,32 @@ impl VideoReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glm_video_selection_bound_and_depth() -> Result<()> {
+        use cuteafd_loader_io::media::glm_video::{Clip, MAX_SAMPLES};
+        let clip = Clip::plan([28, 28], 4096, 4.)?;
+        assert_eq!(clip.indices().len(), MAX_SAMPLES);
+        let (filter, last) = selection(clip.indices(), 4096, MAX_SAMPLES)?;
+        assert!(!last && filter.contains("gte(n,4095)"));
+        let indices = (900_000..902_049).collect::<Vec<_>>();
+        assert!(selection(&indices, 1_000_000, MAX_SAMPLES).is_err());
+        assert!(selection(&indices[..601], 1_000_000, 600).is_err());
+        assert!(selection(&indices[..600], 1_000_000, 600).is_ok());
+        let (filter, _) = selection(&indices[..MAX_SAMPLES], 1_000_000, MAX_SAMPLES)?;
+        assert!(filter.len() < 32768);
+        let mut depth = 0;
+        for byte in filter.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            assert!((0..=13).contains(&depth));
+        }
+        assert_eq!(depth, 0);
+        Ok(())
+    }
+
     #[test]
     fn unavailable_video_tools_are_server_errors() -> Result<()> {
         use crate::openai::Rejection;

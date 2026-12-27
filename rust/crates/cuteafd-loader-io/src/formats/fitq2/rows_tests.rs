@@ -1,4 +1,4 @@
-use super::super::fixture::{generate_every_form, int8row_record, linear_matrix, linear_outputs, linear_record, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
+use super::super::fixture::{generate_every_form, int8row_record, linear_matrix, linear_outputs, linear_record, low_outputs, payload_scale, payload_word, open_package, signs_record, write_package, PartSpec, EVERY_FORM};
 use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -409,6 +409,37 @@ fn decoded_matrices_match_fitqs_reader() {
     }
     assert_eq!(cases, [("kv_a_proj_with_mqa", 8, 128, 64), ("qkv", 1046, 128, 1), ("linear_fc1", 1046, 128, 1),
         ("linear_fc2", 1046, 16, 1)]);
+}
+
+/// The decoder below 2 bits that the card tests take their expected rows from, against FITQ's own
+/// (`fixtures/fitq2_low_dense/make_cases.py`).
+#[test]
+fn outputs_below_two_bits_match_fitqs_reader() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fitq2_low_dense");
+    let manifest = open_package(&dir, EVERY_FORM).unwrap();
+    let reference = std::fs::read(dir.join("decoded.safetensors")).unwrap();
+    let start = 8 + u64::from_le_bytes(reference[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&reference[8..start]).unwrap();
+    let floats = |name: String| -> Vec<f32> {
+        let [from, to] = [0, 1].map(|i| start + header[&name]["data_offsets"][i].as_u64().unwrap() as usize);
+        reference[from..to].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    };
+    let mut codes = Vec::new();
+    for (name, record) in &manifest.records {
+        let Kind::Linear { marker, sign_in } = &record.kind else { continue };
+        let code = slots::code_kind(*marker as usize).unwrap();
+        let [streams, s_row, outputs] = ["streams", "s_row", "out_signs"].map(|field| stored(&dir, record, field));
+        let inputs = stored(&dir, &manifest.records[sign_in], "bits");
+        let found = low_outputs(code, [record.shape[0], record.shape[1]], [&streams, &s_row, &inputs, &outputs], &floats(format!("{name}.x"))).unwrap();
+        let wanted = floats(format!("{name}.y"));
+        assert_eq!(found.len(), wanted.len());
+        let (error, norm) = found.iter().zip(&wanted).fold((0.0, 0.0), |(error, norm), (&a, &b)|
+            (error + (f64::from(a) - f64::from(b)).powi(2), norm + f64::from(b).powi(2)));
+        assert!((error / norm).sqrt() < 1e-5, "{name} in {code}: {}", (error / norm).sqrt());
+        codes.push(code);
+    }
+    codes.sort_unstable();
+    assert_eq!(codes, ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75"]);
 }
 
 /// Every pair of block sizes, against `diag(s_out) H_out W~ H_in diag(s_in)` summed up term by term.

@@ -203,7 +203,7 @@ impl Proposer for Host {
 
 fn cases() -> Cases {
     let prompt = |seed: u32| (0..1400u32).map(|i| (i * 2_654_435 + seed * 977) % 157_184).collect::<Vec<_>>();
-    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, one_route_rows: None, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
+    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, one_route_rows: None, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64, every_bucket: false,
         resume_at: vec![1000, 1024], tiers: vec![Tier::Device, Tier::Host] }
 }
 
@@ -324,6 +324,24 @@ fn a_wide_launch_checks_its_128_row_steps() -> Result<()> {
     for name in ["decode at 8 rows per step equals one row per step", "decode at 128 rows per step equals one row per step",
         "eager decode at 128 rows per step equals graph decode"] {
         assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    Ok(())
+}
+
+/// A family that asks for it compares every bucket, with graphs and without.
+#[test]
+fn every_bucket_is_compared_on_request() -> Result<()> {
+    let wide = Cases { decode: 128, decode_rows: 128, every_bucket: true, ..cases() };
+    wide.validate(true)?;
+    let (mut host, mut report) = (Host::new(Fault::None), Report::default());
+    host.limit = 128;
+    shapes(&mut host, &wide, &mut report)?;
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+    for bucket in [4, 8, 16, 32, 48, 64, 96, 128] {
+        for name in [format!("decode at {bucket} rows per step equals one row per step"), format!("eager decode at {bucket} rows per step equals graph decode")] {
+            assert!(names.contains(&name.as_str()), "{name} missing from {names:?}");
+        }
     }
     Ok(())
 }

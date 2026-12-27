@@ -2,6 +2,7 @@
 //! warms a whole step on all ranks. Graphs remain adaptive, including the
 //! shared sections whose key ignores the stride.
 use super::tables::{Layout, StepTables};
+use crate::shared::decode_graph::sections::warm_with_retry;
 use anyhow::{ensure, Result};
 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
 use serde::Deserialize;
@@ -64,20 +65,9 @@ fn select(layout: &Layout, ranks: usize, entries: Vec<Entry>) -> Vec<(usize, usi
     }).collect()
 }
 
-/// A cold graph can exceed the projected capacity before the cache
-/// measures its first allocations. Retry incomplete shapes once, with the
-/// same admission policy. Graphs::warm skips sections already resident.
+/// Warms `plan` with one retry of what was deferred ([`warm_with_retry`]).
 pub(super) fn record(plan: Vec<(usize, usize)>, mut warm: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
-    let mut deferred = Vec::new();
-    for (rows, columns) in plan {
-        if !warm(rows, columns)? { deferred.push((rows, columns)); }
-    }
-    for (rows, columns) in deferred {
-        if !warm(rows, columns)? {
-            tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry");
-        }
-    }
-    Ok(())
+    warm_with_retry(plan, |(rows, columns)| warm(rows, columns), |(rows, columns)| tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry"))
 }
 
 #[cfg(test)]

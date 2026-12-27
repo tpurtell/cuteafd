@@ -7,8 +7,10 @@ use super::{
     Ling33Config,
 };
 use cuteafd_core::{Exl3RowPolicy, MlaKvLayout};
+use cuteafd_loader_io::formats::exl3_storage::{core_width, Exl3Codebook};
 use cuteafd_loader_io::formats::fitq2::{
     fixture::{linear_extents, signs_record, write_package, PartSpec},
+    slots::FITQ2_CODE_LADDER,
     MANIFEST,
 };
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
@@ -58,7 +60,7 @@ pub fn expert_code_2bpw(expert: usize) -> &'static str {
     if expert % 2 == 0 { "fq2" } else { "fq1p5" }
 }
 
-/// Representative dense code ladder exercising ALL 10 FITQ 2.0 dense codes (`fq2..fq6 + plain8`).
+/// A dense code per layer, all 16 of FITQ 2.0 in turn (`fq0p5` to `fq6` and `plain8`).
 pub fn full_dense_ladder_code(name: &str) -> &'static str {
     // Shared experts and q_a_proj are protected as `plain8` in stock fitq v2.0.1.
     if name.contains(".shared_experts.") || name.ends_with(".q_a_proj.weight") {
@@ -69,10 +71,22 @@ pub fn full_dense_ladder_code(name: &str) -> &'static str {
         .and_then(|r| r.split_once('.'))
         .and_then(|(l, _)| l.parse::<usize>().ok())
         .unwrap_or(0);
-    const LADDER: [&str; 10] = [
+    const LADDER: [&str; 16] = [
         "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8",
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
     ];
     LADDER[layer % LADDER.len()]
+}
+
+/// The dense codes below 2 bits.
+pub const LOW_CODES: [&str; 6] = ["fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75"];
+
+/// Every dense matrix in one of [`LOW_CODES`]: each of them in dense layers, KDA layers and sparse MLA layers.
+pub fn low_dense_code(name: &str) -> &'static str {
+    let layer = name.strip_prefix(catalog::LAYERS).and_then(|rest| rest.split_once('.'))
+        .map_or(0, |(layer, _)| layer.parse::<usize>().unwrap());
+    // One layer in eight has the sparse MLA. Without the correction it would get only every second code.
+    LOW_CODES[(layer - layer / 8) % LOW_CODES.len()]
 }
 
 /// Stock `fitq v2.0.1` 4bpw dense code assignment (`fq4..fq6 + plain8`).
@@ -258,21 +272,7 @@ fn official_tensors_are_those_of_the_published_headers() {
     assert_eq!(shape("model.layers.0.attention.f_proj.weight_scale_inv"), ("F32", vec![64, 32]));
 }
 
-/// All 10 dense FITQ 2.0 codes in `(codebook_name, core_width_bits, suffix)` form.
-const DENSE_CODE_SPECS: [(&str, usize, &str); 10] = [
-    ("fitq_fq2", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2, "_fq2"),
-    ("fitq_q3k2p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5, "_fq2p5"),
-    ("fitq_fq3", cuteafd_loader_io::formats::exl3_storage::FITQ_FQ3, "_fq3"),
-    ("fitq_q2k3p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5, "_fq3p5"),
-    ("fitq_t4", 4, "_fq4"),
-    ("fitq_q3k4p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5, "_fq4p5"),
-    ("fitq_q3k5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5, "_fq5"),
-    ("fitq_q3k5p5", cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5, "_fq5p5"),
-    ("fitq_q4k6", 6, ""),
-    ("fitq_plain8", 8, "_k8"),
-];
-
-/// Generate `PROGRAMS.json` covering every Ling-3.3 dense FITQ (`fq2..fq6 + plain8`, 64-row max INT8 decode,
+/// Generate `PROGRAMS.json` covering every Ling-3.3 dense FITQ (`fq0p5` to `fq6` and `plain8`, 64-row max INT8 decode,
 /// `q+k+v` & `gate+up` stacks) and BF16 GEMM shape on 1 and 2 cards.
 pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
     use cuteafd_ffi::dense_trellis::{
@@ -373,7 +373,13 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
 
     let dense = |name: &str| format!("dense_trellis_k6_{name}");
     let (mut policies, mut stack_records) = (Vec::new(), Vec::new());
-    for (book, bits, suffix) in DENSE_CODE_SPECS {
+    for (code, marker) in FITQ2_CODE_LADDER.into_iter().chain([("plain8", 8)]) {
+        let (book, bits) = (Exl3Codebook::FitqF32.native_name(marker), core_width(marker));
+        let suffix = match code {
+            "fq6" => String::new(),
+            "plain8" => "_k8".into(),
+            code => format!("_{code}"),
+        };
         let int8 = |k: usize, n: usize, rows: usize| {
             json!({
                 "input_features": k,
@@ -799,7 +805,7 @@ mod tests {
         step::StepShape,
     };
     use cuteafd_core::{DType, MlaKvLayout};
-    use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Bf16Rows};
+    use cuteafd_loader_io::formats::fitq2::Bf16Rows;
     use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
     use cuteafd_loader_placement::plan::fitq_decode;
     use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy};
@@ -1077,7 +1083,7 @@ mod tests {
             expected_vision_host
         );
 
-        // Confirm ALL 10 FITQ 2.0 dense codes (fq2..fq6 + plain8) are present in the core catalog.
+        // Every FITQ 2.0 dense code is in the core catalog.
         let dense_codes_seen: BTreeSet<usize> = catalog
             .tensors
             .values()
@@ -1087,7 +1093,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(dense_codes_seen.len(), 10, "expected all 10 fq2..fq6+plain8 dense codes, saw {dense_codes_seen:?}");
+        assert_eq!(dense_codes_seen, FITQ2_CODE_LADDER.iter().map(|(_, code)| *code).chain([8]).collect());
 
         // Verify DenseCore arena layout on TP1 and TP2 (f_proj/g_proj output-sharded BF16,
         // conv_w FP32 [3W, 4], indexer.w_ikw BF16 [288, 4096], w_kc_t/w_vc_t, inv_freq, stacks).
@@ -1144,7 +1150,7 @@ mod tests {
             }
 
             // Pin exact per-card byte totals for one KDA layer (L0, fq2) and alternating whole MLA layers
-            // (L7 fq5p5 on card 0, L15 fq4p5 on card 1), so a matrix left unsplit on TP2 fails immediately (#4984).
+            // (L7 fq5p5 on card 0, L15 fq1p75 on card 1), so a matrix left unsplit on TP2 fails immediately (#4984).
             let layer_bytes = |gpu: usize, prefix: &str| -> usize {
                 core.cards[gpu]
                     .arena
@@ -1163,12 +1169,15 @@ mod tests {
                 assert_eq!(layer_bytes(1, "model.layers.0.mlp."), 15_841_280);
                 assert_eq!(layer_bytes(0, "model.layers.0."), 100_350_336);
                 assert_eq!(layer_bytes(1, "model.layers.0."), 100_350_336);
+                // L10 is a KDA layer in fq0p5: the four matrices of L0 with 16 bytes a tile instead of 64.
+                assert_eq!(layer_bytes(0, "model.layers.10.attention."), 84_492_672 - 4 * 65_536 * 48);
+                assert_eq!(layer_bytes(1, "model.layers.10.attention."), 84_492_672 - 4 * 65_536 * 48);
                 // L7 MLA attention (fq5p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 0 (0 on card 1);
-                // L15 MLA attention (fq4p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 1 (0 on card 0).
+                // L15 MLA attention (fq1p75 + plain8 q_a + decoded kv_a + exact) lives whole on card 1 (0 on card 0).
                 assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
                 assert_eq!(layer_bytes(1, "model.layers.7.attention."), 0);
                 assert_eq!(layer_bytes(0, "model.layers.15.attention."), 0);
-                assert_eq!(layer_bytes(1, "model.layers.15.attention."), 72_885_760);
+                assert_eq!(layer_bytes(1, "model.layers.15.attention."), 54_863_360);
                 // Shared FFN (plain8, split) + router (BF16+F32, replicated) = 12,110,592/card.
                 assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 12_110_592);
                 assert_eq!(layer_bytes(1, "model.layers.7.mlp."), 12_110_592);
@@ -1177,15 +1186,16 @@ mod tests {
                 assert_eq!(layer_bytes(0, "model.layers.7."), 79_439_360 + 12_110_592 + 16_384);
                 assert_eq!(layer_bytes(1, "model.layers.7."), 12_110_592 + 16_384);
                 assert_eq!(layer_bytes(0, "model.layers.15."), 12_110_592 + 16_384);
-                assert_eq!(layer_bytes(1, "model.layers.15."), 72_885_760 + 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(1, "model.layers.15."), 54_863_360 + 12_110_592 + 16_384);
             } else {
                 // Single card owns full unsplit L0, L7, and L15 bytes.
                 assert_eq!(layer_bytes(0, "model.layers.0.attention."), 168_935_936);
                 assert_eq!(layer_bytes(0, "model.layers.0.mlp."), 31_641_600);
                 assert_eq!(layer_bytes(0, "model.layers.0."), 200_593_920);
+                assert_eq!(layer_bytes(0, "model.layers.10.attention."), 168_935_936 - 4 * 131_072 * 48);
                 assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
                 assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 19_983_872);
-                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 72_885_760);
+                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 54_863_360);
                 assert_eq!(layer_bytes(0, "model.layers.15.mlp."), 19_983_872);
             }
         }
@@ -1251,6 +1261,67 @@ mod tests {
                 .any(|n| n.contains("dense stack fallback") && n.contains("gate_proj+up_proj")),
             "expected PlanReport::notes to mention dense stack fallback"
         );
+    }
+
+    /// A core that is below 2 bits everywhere: its bytes and programs on one and two cards, and what a build says that
+    /// lacks a code or its INT8 decode.
+    #[test]
+    fn a_core_below_two_bits_plans_on_one_and_two_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_package(dir.path(), low_dense_code, expert_code_2bpw, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        let programs = dense_programs_of(&catalog.cfg, true);
+        let int8 = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        let exact = DensePrecision { prefill: Policy::Exact, decode: Policy::Exact };
+        // The list without the programs of one code whose name contains `part`.
+        let without = |book: &str, part: &str| {
+            let gone = |name: &Value| name.as_str().is_some_and(|name| name.contains(&format!("_{book}_")) && name.contains(part));
+            let mut programs = programs.clone();
+            let family = &mut programs["families"]["dense_trellis_k6"];
+            if part.is_empty() {
+                family["row_policies"].as_array_mut().unwrap().retain(|row| row["codebook"] != book);
+            }
+            for row in family["row_policies"].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().retain(|_, name| !gone(name));
+            }
+            family["a8_decode_stacks"].as_array_mut().unwrap().retain(|row| row["codebook"] != book);
+            programs["programs"].as_array_mut().unwrap().retain(|program| !gone(&program["name"]));
+            programs
+        };
+        for gpus in [1usize, 2] {
+            let shape = StepShape { gpus, gpu: 0, decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8 };
+            let core = DenseCore::resolve(&catalog, &view, &programs, &shape, int8).unwrap();
+            let mut seen = BTreeSet::new();
+            for matrix in core.cards.iter().flat_map(|card| &card.staging) {
+                if catalog.get(&matrix.record_name).unwrap().role == Role::Head { continue; }
+                let code = low_dense_code(&matrix.record_name);
+                let tile = [16, 24, 32, 40, 48, 56][LOW_CODES.iter().position(|low| *low == code).unwrap()];
+                let [n, k] = matrix.local_shape;
+                assert_eq!((matrix.tile_bytes, matrix.tiles_bytes), (tile, n * k / 256 * tile), "{}", matrix.record_name);
+                seen.insert((code, matrix.stem.rsplit('.').next().unwrap()));
+            }
+            for code in LOW_CODES {
+                for name in ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "dense", "gate_proj", "up_proj", "down_proj"] {
+                    assert!(seen.contains(&(code, name)), "{gpus} card(s): no {name} in {code}");
+                }
+                let book = format!("fitq_{code}");
+                assert!(core.cards.iter().all(|card| card.unstacked_pairs.is_empty() && card.stacks.values().any(|stack| stack.codebook() == book)));
+                for end in ["", "_a8", "_a8_decode", "_a8_decode_live"] {
+                    assert!(core.programs.iter().any(|name| name.ends_with(&format!("_{book}_{code}{end}"))), "{gpus} card(s): no {book}{end}");
+                }
+            }
+            let plain = DenseCore::resolve(&catalog, &view, &programs, &shape, exact).unwrap();
+            assert!(plain.cards.iter().all(|card| card.stacks.is_empty()) && !plain.programs.iter().any(|name| name.contains("_a8")));
+
+            let error = DenseCore::resolve(&catalog, &view, &without("fitq_fq1p5", ""), &shape, int8).unwrap_err().to_string();
+            assert!(error.contains("cannot run Ling-3.3-flash's dense weights: model.layers.") && error.contains("(fitq_fq1p5 K")
+                && error.contains("CUTEAFD_FITQ_DENSE_CODES=\"fq0p5;fq0p75;fq1;fq1p25;fq1p5;fq1p75\""), "{error}");
+            let no_decode = without("fitq_fq1p5", "_a8_decode");
+            let error = DenseCore::resolve(&catalog, &view, &no_decode, &shape, int8).unwrap_err();
+            assert!(error.is::<fitq_decode::NoInt8>() && error.to_string().contains("no INT8 dense decode program for fitq_fq1p5 K"), "{error:#}");
+            DenseCore::resolve(&catalog, &view, &no_decode, &shape, DensePrecision { decode: Policy::Exact, ..int8 }).unwrap();
+        }
     }
 
     #[test]

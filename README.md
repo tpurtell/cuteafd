@@ -369,6 +369,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [DeepSeek V4 Flash/Pro](docs/models/deepseek_v4.md),
 [GLM 5.3](docs/models/glm5.md), [GLM 5.3 Flash](docs/models/glm5_flash.md),
 [GLM-5.4](docs/models/glm54.md),
+[Ling-3.3-flash](docs/models/ling33.md) (first answers on two cards, no published package yet),
 [MiMo V2 Flash / V2.6 Pro](docs/models/mimo_v2.md),
 [Qwen 3.8 Flash Next](docs/models/qwen4.md),
 [Qwen4-35B-A3B](docs/models/qwen4_moe.md), [dense Qwen](docs/models/qwen3_5.md),
@@ -397,7 +398,7 @@ spark` on each Spark); every step has `--dry-run`.
 
 | Step | Command | What it does |
 |---|---|---|
-| Host | `scripts/host/tune.sh install` | Performance governor, shallow CPU idle only, swap off, no proactive compaction. Applies now and at every boot; `uninstall` removes the boot unit. |
+| Host | `scripts/host/tune.sh install` | Performance governor, shallow CPU idle only (coordinator), swap off, no proactive compaction. Applies now and at every boot; `uninstall` removes the boot unit. |
 | Tools | `scripts/host/tune.sh fabric-lossless tools` | Adds NVIDIA's signed DOCA apt repo, pinned so only `mlnx-tools` (`mlnx_qos`) installs from it. |
 | NICs | `scripts/host/tune.sh fabric-lossless apply` | ConnectX: DSCP trust, DSCP 26 (RoCE) → priority 3 with PFC and its own buffer, CNP DSCP 48 → priority 6, global pause off. Saves the original state first. |
 | Switch | `/import` [`mikrotik-crs8xx-roce-lossless.rsc`](scripts/fabric/mikrotik-crs8xx-roce-lossless.rsc) | MikroTik CRS8xx: lossless RoCE class 3, strict CNP class 6, DSCP trust on the fabric ports; everything else stays lossy. Edit the port list for your cabling. |

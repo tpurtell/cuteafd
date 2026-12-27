@@ -250,7 +250,7 @@ fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Counts the routes of a call that GPU 0 sends. No graph holds a send, so `rows` has no padding.
+/// Counts the routes of a call of GPU 0. No graph holds it, so `rows` has no padding.
 fn count_routes(usage: &ExpertUsage<'_>, call: &ExpertCall, phase: UsagePhase, stream: *mut c_void) -> Result<()> {
     let routes = usage.routes(call.route_ids.device_id, call.layer, phase)?;
     // SAFETY: the routes of the call's rows were written on this stream, and it is drained before the counters go.
@@ -277,6 +277,14 @@ pub struct Call<'c, 'a> {
     pub job: &'c mut Job,
 }
 
+impl Call<'_, '_> {
+    /// Counts the routes of a request's call, which GPU 0 makes.
+    fn count(&self, call: &ExpertCall, stream: *mut c_void) -> Result<()> {
+        let Some(usage) = self.host.usage.as_ref().filter(|_| !self.job.warm_up) else { return Ok(()) };
+        count_routes(usage, call, self.job.phase(), stream)
+    }
+}
+
 impl StepHost for Call<'_, '_> {
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> {
         let (engine, job) = (self.engine, &*self.job);
@@ -291,9 +299,9 @@ impl StepHost for Call<'_, '_> {
 
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         // The Sparks work for GPU 0; GPU 1 has the same rows and routes.
-        if call.gpu > 0 { return Ok(()); }
-        if let Some(usage) = self.host.usage.as_ref().filter(|_| !self.job.warm_up) { count_routes(usage, &call, self.job.phase(), stream)?; }
-        if self.host.on_card(call.layer) { return Ok(()); }
+        // Experts on the cards are not sent anywhere: a graph runs past this point, and the landing counts their routes.
+        if call.gpu > 0 || self.host.on_card(call.layer) { return Ok(()); }
+        self.count(&call, stream)?;
         let (cfg, job) = (self.engine.cfg.clone(), &mut *self.job);
         ensure!(job.sent.is_none(), "Ling-3.3's step already waits for experts");
         let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
@@ -325,6 +333,7 @@ impl StepHost for Call<'_, '_> {
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let (rows, hidden) = (call.rows, self.engine.cfg.hidden);
         if self.host.on_card(call.layer) {
+            if call.gpu == 0 { self.count(&call, stream)?; }
             let (input, routes) = (ExpertInput::Fp8K32(call.input.ptr), Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr });
             let (phase, decode) = (self.job.phase(), self.job.decode);
             // SAFETY: the rows and routes were written on this stream, and nothing else uses the experts' output. The

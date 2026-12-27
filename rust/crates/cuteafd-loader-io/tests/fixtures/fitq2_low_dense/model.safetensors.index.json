@@ -1,0 +1,34 @@
+{
+  "metadata": {
+    "format": "fitq",
+    "tile_order": "input_major",
+    "total_size": 32544,
+    "version": "2.0"
+  },
+  "weight_map": {
+    "L0.in.attention.o_proj.signs": "model.safetensors",
+    "L0.in.attention.q_proj.signs": "model.safetensors",
+    "L0.in.mlp.down_proj.signs": "model.safetensors",
+    "L0.in.mlp.gate_proj.signs": "model.safetensors",
+    "L1.in.attention.k_proj.signs": "model.safetensors",
+    "L1.in.attention.o_proj.signs": "model.safetensors",
+    "model.layers.0.attention.o_proj.weight.out_signs": "model.safetensors",
+    "model.layers.0.attention.o_proj.weight.s_row": "model.safetensors",
+    "model.layers.0.attention.o_proj.weight.streams": "model.safetensors",
+    "model.layers.0.attention.q_proj.weight.out_signs": "model.safetensors",
+    "model.layers.0.attention.q_proj.weight.s_row": "model.safetensors",
+    "model.layers.0.attention.q_proj.weight.streams": "model.safetensors",
+    "model.layers.0.mlp.down_proj.weight.out_signs": "model.safetensors",
+    "model.layers.0.mlp.down_proj.weight.s_row": "model.safetensors",
+    "model.layers.0.mlp.down_proj.weight.streams": "model.safetensors",
+    "model.layers.0.mlp.gate_proj.weight.out_signs": "model.safetensors",
+    "model.layers.0.mlp.gate_proj.weight.s_row": "model.safetensors",
+    "model.layers.0.mlp.gate_proj.weight.streams": "model.safetensors",
+    "model.layers.1.attention.k_proj.weight.out_signs": "model.safetensors",
+    "model.layers.1.attention.k_proj.weight.s_row": "model.safetensors",
+    "model.layers.1.attention.k_proj.weight.streams": "model.safetensors",
+    "model.layers.1.attention.o_proj.weight.out_signs": "model.safetensors",
+    "model.layers.1.attention.o_proj.weight.s_row": "model.safetensors",
+    "model.layers.1.attention.o_proj.weight.streams": "model.safetensors"
+  }
+}

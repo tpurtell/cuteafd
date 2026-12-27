@@ -176,6 +176,7 @@ pub struct ModelProfile {
     pub probe_media_preparer: Option<Arc<media::MediaPreparer>>,
     pub grouped_images: bool,
     glimmer_video: bool,
+    ling_video: Option<media::LingVideo>,
     pub audio_preparer: Option<Arc<media::audio::AudioPreparer>>,
     pub audio_health: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Loaded encoder capabilities, not checkpoint metadata or requested placement.
@@ -228,7 +229,7 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false, vision_refusal: None };
-        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, ling_video: None, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None, sidecars: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
@@ -262,9 +263,20 @@ impl ModelProfile {
     /// alone must never be advertised as a vision deployment.
     pub fn with_loaded_vision(mut self, preparer: Arc<media::MediaPreparer>) -> Self {
         self.glimmer_video = false;
+        self.ling_video = None;
         self.media_preparer = Some(preparer);
         self.capabilities.vision = true;
         self
+    }
+
+    /// The Ling-3.3 backend installs its temporal pair decoder after tower admission.
+    pub fn with_ling_video(mut self, decode: media::LingVideo) -> anyhow::Result<Self> {
+        anyhow::ensure!(self.capabilities.vision && !self.grouped_images
+            && matches!(&self.encoding, ModelEncoding::Ling3(_))
+            && self.media_preparer.as_ref().is_some_and(|p| p.config().family == cuteafd_loader_io::media::ImageFamily::LingStill),
+            "Ling video requires a loaded Ling vision encoder");
+        self.ling_video = Some(decode);
+        Ok(self)
     }
 
     /// Opt in only after loading a tower that accepts temporal pairs.
@@ -1081,6 +1093,9 @@ impl Rejection {
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
     fn visual_media(error: anyhow::Error) -> Self {
+        if error.is::<media::VideoRgbBusy>() {
+            return Self::unavailable(error).retry();
+        }
         match error.downcast_ref::<media::video::DecoderUnavailable>() {
             Some(reason) => Self::unavailable(reason),
             None => Self::bad(error),
@@ -1193,7 +1208,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
     }
-    images::guard_media(profile.glimmer_video, &mut body, profile.capabilities).map_err(Rejection::bad)?;
+    images::guard_media(profile.glimmer_video || profile.ling_video.is_some(), &mut body, profile.capabilities).map_err(Rejection::bad)?;
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());
@@ -1286,7 +1301,7 @@ fn build_shielded(
         return Err(Rejection::unavailable("audio encoder unavailable"));
     }
     let (media_sources, videos) = match &profile.media_preparer {
-        Some(preparer) => media::extract_sources(&body, preparer.limits.images, profile.glimmer_video).map_err(Rejection::bad)?,
+        Some(preparer) => media::extract_sources(&body, preparer.limits.images, profile.glimmer_video || profile.ling_video.is_some()).map_err(Rejection::bad)?,
         None => (Vec::new(), Vec::new()),
     };
     if (!media_sources.is_empty() || probe.as_ref().is_some_and(|p| !p.spec.media.is_empty()))
@@ -1398,6 +1413,9 @@ fn build_shielded(
         Some((Err(message), _)) => return Err(Rejection::bad(message)),
     };
     if !videos.is_empty() {
+        if profile.ling_video.is_some() && (media_sources.len() != 1 || probe.is_some()) {
+            return Err(Rejection::bad("Ling video accepts one clip without images or probes"));
+        }
         // The native template retained the original parts. The text adapter only validates the envelope.
         media::glimmer::strip_adapter_video(&mut body);
     }
@@ -1944,6 +1962,7 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
             Err(e) => return Err(Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, e)),
         }
     };
+    let ling_video = profile.ling_video.filter(|_| !videos.is_empty());
     let grouped=profile.grouped_images && probe.is_none_or(|p|p.spec.media.is_empty());
     let (media,image_groups,video_prompts) = if media_sources.is_empty() { (Vec::new(),Vec::new(),Vec::new()) } else {
         let preparer = profile.media_preparer.as_ref().or_else(|| probe.filter(|p| p.spec.feature_scoring())
@@ -1954,6 +1973,10 @@ async fn prepare_media(profile: &ModelProfile, decoder: &images::ImageDecoder, w
             .map(|span| span.fixture.as_ref().map(|f| f.sha256.clone())).collect::<Vec<_>>()).unwrap_or_default();
         match tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            if let Some(decode) = ling_video {
+                let (prompt, pairs) = preparer.prepare_ling_video(&media_sources[0].url, decode)?;
+                return Ok((pairs, Vec::new(), vec![prompt]));
+            }
             if grouped {
                 let groups=preparer.prepare_groups(&media_sources)?;
                 let images=groups.iter().flat_map(|g|g.images.iter().cloned()).collect();
@@ -2082,7 +2105,8 @@ impl Submitter {
         if let Some(reason) = self.recorded_health.reason() {
             return Err(Rejection::terminal_unavailable(reason));
         }
-        let (prompt, literal_spans) = media::glimmer::expand(prompt, literal_spans, &prepared.video_prompts)
+        let (prompt, literal_spans) = media::glimmer::expand_marker(prompt, literal_spans, &prepared.video_prompts,
+            if profile.ling_video.is_some() { "<|video_pad|>" } else { "<|video|>" })
             .map_err(Rejection::bad)?;
         let (image_tokens, audio_tokens) = (prepared.image_tokens(), prepared.audio_tokens());
         // Unbounded on purpose: inference threads send without ever blocking, so a
