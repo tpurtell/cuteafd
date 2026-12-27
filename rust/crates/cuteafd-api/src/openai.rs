@@ -1195,6 +1195,18 @@ const HEAD_TOOLS: &str = "cuteafd_head_tools";
 fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value,
     head_tools: Option<Value>, late: bool, receipt: Option<Receipt>) -> Result<Built, Rejection> {
     if let Some(fields) = body.as_object_mut() {
+        // No family emits token probabilities. Strip inactive client defaults
+        // before family conversion and reject requests before claiming a probe.
+        for (param, disabled) in [("logprobs", Value::Bool(false)), ("top_logprobs", Value::from(0))] {
+            if fields.remove(param).is_some_and(|value| !value.is_null() && value != disabled) {
+                let message = format!("{param} is not supported by Chat Completions");
+                let error = crate::error::invalid_request(&message, Some(param));
+                return Err(Rejection {
+                    response: Some(error.into_response()),
+                    ..Rejection::bad(message)
+                });
+            }
+        }
         fields.remove(HEAD_TOOLS);
         fields.extend(head_tools.map(|tools| (HEAD_TOOLS.to_owned(), tools)));
     }
@@ -2739,6 +2751,37 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+    #[tokio::test]
+    async fn chat_logprobs_rejected_before_submission() {
+        let profile = ModelProfile::new("step5-test", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding())));
+        let request = json!({"model": "step5-test", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8});
+        let build_request = |options: Value| {
+            let mut body = request.clone();
+            body.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            build(&profile, NativeLimits::default(), &Default::default(), body)
+        };
+        for options in [
+            json!({}), json!({"logprobs": null, "top_logprobs": null}),
+            json!({"logprobs": false, "top_logprobs": 0}),
+        ] {
+            build_request(options).unwrap();
+        }
+        for (options, param) in [
+            (json!({"logprobs": true}), "logprobs"),
+            (json!({"logprobs": true, "top_logprobs": 5, "stream": true}), "logprobs"),
+            (json!({"top_logprobs": 1}), "top_logprobs"),
+            (json!({"logprobs": false, "top_logprobs": 2}), "top_logprobs"),
+        ] {
+            let response = build_request(options).err().expect("unsupported option accepted").into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            assert_eq!(body["error"]["param"], param);
+            assert!(body["error"]["message"].as_str().unwrap().contains(param));
+        }
+    }
+
     #[tokio::test]
     async fn step5_rejects_unsupported_thinking_off_before_admission() {
         let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
