@@ -413,9 +413,18 @@ fn ling33_starts_and_drafts_at_the_smallest_planned_contexts() -> Result<()> {
             assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [5]);
             // Behind one row of context a block ends at row 6: inside a context of 6, outside one of 5.
             drafter.update(&[ContextRow { tap_row: 0, slot: 0, position: 0 }])?;
-            let behind = draft(loaded, &[DraftSeq { position: 1, ..sequences[0] }], None);
-            assert_eq!(behind.is_ok(), context == 6, "context {context}");
-            if context == 6 { assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [6]); }
+            // There the request goes on without drafts, and nothing is launched for it (#1471).
+            let mut behind = Vec::new();
+            let round = loaded.launches(|| { behind = draft(loaded, &[DraftSeq { position: 1, ..sequences[0] }], None)?; Ok(()) })?;
+            assert_eq!(behind.len(), 1, "context {context}");
+            if context == 6 {
+                assert_eq!(behind[0].tokens.len(), 5);
+                assert_eq!(round.iter().map(|launch| (launch.index, launch.scalars.clone())).collect::<Vec<_>>(), expected_round(&[6]));
+                assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [6]);
+            } else {
+                assert!(behind[0].tokens.is_empty(), "a block past the end of the context drafted {:?}", behind[0].tokens);
+                assert!(round.is_empty(), "a request without drafts launched {} programs", round.len());
+            }
             Ok(())
         })?;
     }
