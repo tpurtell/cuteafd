@@ -1881,12 +1881,21 @@ mod tests {
         let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
         let spec = DeploymentSpec::from_report(&report, &launch)?;
         assert!(spec.executable && spec.spark_roles.is_empty());
+        let drafter_cards = |spec: &DeploymentSpec<'_>| spec.memory_layout.devices.iter().map(|card| card.items.iter()
+            .any(|item| item.category == cuteafd_core::memory_layout::Category::Drafter && item.bytes > 0)).collect::<Vec<_>>();
+        assert_eq!((spec.speculator, spec.report.tp2_dflash, drafter_cards(&spec)), ("off", Some(false), vec![false; 2]));
         assert_eq!(report.onboard_layers, Some(report.spec.as_ref().unwrap().moe_layers()));
         let pool = report.memory_layout.context("no layout")?.pool_tokens;
         let layout = options.layout.as_mut().unwrap();
         (layout.glmf_drafter_disabled, layout.tp2_dflash) = (false, true);
+        // What `cuteafd plan` passes for SPECULATOR=dflash2: an external drafter, so the package's own is not selected.
+        options.draft_ownership = Some(DraftOwnership::selected("glm5_flash", "dflash2"));
         let report = input.plan_spark_count(&options, 0, Some(0))?;
         assert!(report.executable(), "{:?}", report.hints);
+        let launch = DeploymentOptions { rtx_gpus: 2, speculator: "dflash2".into(), ..Default::default() };
+        let spec = DeploymentSpec::from_report(&report, &launch)?;
+        assert!(spec.executable && spec.spark_roles.is_empty());
+        assert_eq!((spec.speculator, spec.report.tp2_dflash, drafter_cards(&spec)), ("dflash2", Some(true), vec![true; 2]));
         let drafting = report.memory_layout.context("no layout with the drafter")?.pool_tokens;
         eprintln!("KV pool: {pool} tokens, {drafting} with the drafter");
         assert!(drafting < pool);
