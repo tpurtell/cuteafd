@@ -100,6 +100,8 @@ dense or shared gate and up) rotate them once in the K6 chain. The fused K8 prog
 and do not share.
 For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2`, `SPARK_COUNT=0` and `SPECULATOR=off`.
 The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
+The plan charges the vision tower on its card. A package with an incomplete tower is refused by name; `VISION=off` starts it
+text-only.
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
