@@ -62,12 +62,6 @@ pub fn bootstrap_bytes(gpus: usize, sparks: bool, rank: usize) -> u64 {
 
 pub use cuteafd_loader_placement::{serving_capacity::decode_graph_key::GraphGeometry, serving_capacity::decode_graph_key::MIN_PAGE_STRIDE, serving_capacity::decode_graph_key::decode_page_stride, serving_capacity::decode_graph_key::decode_strides};
 
-/// Every exchange slot owns its payload, completion word and native control storage.
-pub fn peer_exchange_bytes(lanes: u64, rows: u64, hidden: u64, partial_bytes: u64, output_shard: bool) -> u64 {
-    let slots = lanes * if output_shard { 6 } else { 4 };
-    slots * (rows.max(64) * hidden * partial_bytes).max(256) + ((slots + 1) * 16).max(256)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
