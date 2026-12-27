@@ -204,8 +204,8 @@ def export_jobs(ernie55f_target=False):
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
         "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
-        # The codes besides fq6 and plain8 that the core matrices of the FITQ 2.0 checkpoints are stored in.
-        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5",
+        # The codes besides fq6 and plain8 that a release has.
+        "--fitq-dense-codes", ",".join(scope.FITQ_DENSE_CODES),
         "--exlr8-family", "glm,glmf", "--exlr8-role", "coordinator"])]
     for expert in sorted(experts):
         family, kind = expert.split(":")

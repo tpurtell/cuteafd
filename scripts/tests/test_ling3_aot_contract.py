@@ -679,7 +679,8 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     monkeypatch.setattr(release, "FITQ_DENSE_A8_DECODE_LIVE_ONLY", ())
     programs = [{"family": "dense_trellis_k6", "name": name} for name in listed]
     # The matrices and the stacks, and every family that shares a size with Ling-3.3 keeps all of its own.
-    needs = dense.fitq_a8_decode_needs(tuple(option(jobs["programs"], "--fitq-a8-decode-families").split(",")))
+    families = option(jobs["programs"], "--fitq-a8-decode-families").split(",")
+    needs = {family: need for family, need in release.fitq_dense_int8_decode(ROOT).items() if family in families}
     assert "ling33" in needs
     release.check_fitq_dense_int8_decode(needs, table, programs, list(needs))
 

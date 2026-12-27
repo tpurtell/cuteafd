@@ -2290,7 +2290,8 @@ Top-1, `0.003223` KL) remains the 16-bit oracle/fallback.
 A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
 programs of `fq6` and `plain8`. Additional dense codes are a build option for Hy4-flash, GLM 5.3 Flash, GLM-5.4 and
 Ling-3.3: `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
-`"fq5;fq5p5"` or `"fq1p5"`. The default is empty. Builds with matching SparkInfer kernels export dense programs for
+`"fq5;fq5p5"` or `"fq1p5"`. The default is empty. A release image that has one of these families has the programs of
+all codes below for it, and its inventory check refuses an image without one of them. Builds with matching SparkInfer kernels export dense programs for
 `fq0p5`, `fq0p75`, `fq1`, `fq1p25`, `fq1p5`, `fq1p75`, `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5` and
 `fq5p5`. `fq0p5` through `fq1p75` are CPU-tested and offline-AOT-verified in CuteAFD so far (not yet GPU-qualified in
 the engine; SparkInfer verified their SM120/SM121 kernels independently). `fq0p5` through `fq3p5` remain unsupported by
