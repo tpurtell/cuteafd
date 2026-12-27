@@ -1039,6 +1039,70 @@
         "coverage_unit_columns": 32,
         "legacy_unit_columns": 32
       }
+    },
+    "ling33:fp8": {
+      "intermediate": 1280,
+      "minimum": 5,
+      "maximum": 8,
+      "basis": "lower_bound",
+      "worlds": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "serving_world_maximum": 8,
+      "checkpoints": [
+        {
+          "model": "inclusionAI/Ling-3.3-flash",
+          "revision": "dc830a57e4d00d675978946b7a48f33115a6af6c",
+          "routed_expert_bytes": 547742023680
+        }
+      ],
+      "provenance_note": "Published safetensors headers at dc830a57e4d00d675978946b7a48f33115a6af6c: 68 routed layers x 512 experts x three 1280x4096 F8_E4M3 projections with FP32 128x128 block scales (547,742,023,680 bytes). minimum counts every routed layer on Sparks alone, at spark_budget_bytes each: layers held by the cards lower it (2 RTX PRO 6000 + 4 Sparks). No export or admission reads it; worlds decides both. This package runs layers 4 to 63 (SiLU, no clamp).",
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
+    },
+    "ling33_post10:fp8": {
+      "intermediate": 1280,
+      "minimum": 5,
+      "maximum": 8,
+      "basis": "companion",
+      "worlds": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "serving_world_maximum": 8,
+      "checkpoints": [
+        {
+          "model": "inclusionAI/Ling-3.3-flash",
+          "revision": "dc830a57e4d00d675978946b7a48f33115a6af6c",
+          "routed_expert_bytes": 547742023680
+        }
+      ],
+      "provenance_note": "Layers 64 to 71 of the same checkpoint (product clamped to 10); ownership and widths of ling33:fp8.",
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
     }
   },
   "provenance_notes": {

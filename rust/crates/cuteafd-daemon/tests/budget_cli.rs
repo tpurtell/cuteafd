@@ -704,6 +704,49 @@ fn installed_example_programs_plan_glm54() {
         std::path::Path::new(&std::env::var_os("HOME").expect("HOME"))));
 }
 
+/// Ling-3.3-flash in both packages on layouts that hold them and on some that don't, and in every KV record with decode
+/// graphs, with the programs of a real build.
+fn assert_ling33_plans(programs: &std::path::Path) {
+    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I4m, I4mRopeI8, I8, I8RopeI8};
+    use cuteafd_loader::plan::testing::{ling33_dense_code_4bpw, ling33_expert_code_4bpw, ling33_full_dense_ladder_code,
+        write_ling33_planner_inputs};
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, PlanOptions};
+    let (small, large) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The 2-bit package's experts have codes from 0.75 to 3 bits, up to four in a layer: slot class M, as builds have it.
+    write_ling33_planner_inputs(small.path(), ling33_full_dense_ladder_code, |expert| ["fq0p75", "fq1p5", "fq2", "fq3"][expert % 4]);
+    write_ling33_planner_inputs(large.path(), ling33_dense_code_4bpw, ling33_expert_code_4bpw);
+    let cells = [(1, 0, false), (1, 1, true), (2, 0, true), (2, 4, true)].map(|cell| ("2 bits", &small, cell, Fp8, false)).into_iter()
+        .chain([(1, 1, false), (1, 2, true), (2, 0, false), (2, 2, true)].map(|cell| ("4 bits", &large, cell, Fp8, false)))
+        .chain([Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, true)))
+        // BMS pages have no graphs.
+        .chain([I4m, I4mRopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, false))).collect::<Vec<_>>();
+    run_bounded_parallel(budget_cli_workers(), &cells, |&(label, dir, (gpus, ranks, fits), kv, graphs)| {
+        let layout = format!("{label} GPUs={gpus} Sparks={ranks} {kv} graphs={graphs}");
+        let report = cuteafd_loader::plan::open(dir.path()).unwrap().plan(&PlanOptions {
+            placement: ExpertPlacement::from_spark_ranks(ranks),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                host_memory: Some(SimulatedHost::raptor().host_ram), workspace_manifest: Some(programs.to_owned()),
+                mla_kv: kv, decode_graphs: graphs, expert_usage: true, ..Default::default() }),
+            ..Default::default() }).unwrap_or_else(|error| panic!("{layout}: {error:#}"));
+        assert_eq!(report.fits, fits, "{layout}: {:?}", report.hints);
+        if !fits {
+            // For want of memory, not of a program.
+            assert!(report.hints.iter().any(|hint| hint.what.contains(" lacks ")), "{layout}: {:?}", report.hints);
+            return;
+        }
+        let pool = report.solver_placement.as_ref().unwrap().pool_tokens;
+        eprintln!("{layout}: {pool} tokens");
+        assert!(report.decode_rows == 64 && pool >= 262_144, "{layout}, {pool} tokens");
+    });
+}
+
+#[test]
+fn installed_example_programs_plan_ling33() {
+    assert_ling33_plans(&installed_example_programs(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
+        std::path::Path::new(&std::env::var_os("HOME").expect("HOME"))));
+}
+
 #[test]
 fn installed_example_programs_fail_on_missing_override_or_published_default() {
     let home = tempfile::tempdir().unwrap();

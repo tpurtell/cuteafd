@@ -21,10 +21,12 @@ use super::{
     startup::with_runtime,
 };
 use crate::shared::{
+    bms_mla::open_pages::page_parts,
+    bms_seal::append_pieces,
     golden_identity::{hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
         Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
     prefix::{view, HostCopyEngine, PrefixArgs},
-    qwen::scheduler::{Backend as _, PrefillSeq, Verified},
+    qwen::scheduler::{seal_appends, Backend as _, PrefillSeq, Verified},
     token_io::DeviceLogits,
 };
 use anyhow::{ensure, Context, Result};
@@ -65,7 +67,8 @@ pub struct GoldenArgs {
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
 /// difference began: of a KDA layer the recurrent state and the convolution tail of the slot on each GPU, and of an MLA
 /// layer the open block of the slot, the records of the committed rows and the index keys of their complete blocks, with
-/// the keys' scales, on the GPU that has the layer. `read` copies a buffer of a GPU once the steps queued there have run.
+/// the keys' scales, on the GPU that has the layer. With BMS records also each page's headers, and the BF16 rows of the open
+/// page, from which its last row makes the page's records. `read` copies a buffer of a GPU once the steps queued there have run.
 pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(usize, Buffer, &mut [u8]) -> Result<()>) -> Result<Vec<Part>> {
     let (cfg, slot) = (&engine.cfg, s.slot);
     let (mut parts, mut bytes) = (Vec::new(), Vec::new());
@@ -93,14 +96,19 @@ pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(u
                 part(format!("layer {layer} CSA tail, GPU {n}"), n, engine.buffer(n, 0, Buf::Tails(bank))?, &[states.tail(local, slot)],
                     states.tail(local, 0).start)?;
                 // A page is its rows' records one after the other; the rows behind the last committed one are nobody's.
-                ensure!(!cache.kv_cache.is_bms(), "the records of {} pages are not read row by row", cache.kv_cache);
-                let (page, row) = (cache.page_bytes, cache.page_bytes / PAGE_ROWS);
+                let (page, bms) = (cache.page_bytes, cache.kv_cache.bms_page(cfg.qk_rope_dim, PAGE_ROWS));
                 ensure!(pools::units(s.len) <= s.pages.len(), "a sequence of {} rows on {} units", s.len, s.pages.len());
-                let records = (0..s.len.div_ceil(PAGE_ROWS)).map(|at| {
-                    let start = pools::record_page(&s.pages, at) as usize * page;
-                    start..start + row * PAGE_ROWS.min(s.len - at * PAGE_ROWS)
+                let records = (0..s.len.div_ceil(PAGE_ROWS)).flat_map(|at| {
+                    let (start, rows) = (pools::record_page(&s.pages, at) as usize * page, PAGE_ROWS.min(s.len - at * PAGE_ROWS));
+                    let parts = bms.map_or_else(|| vec![(0, rows * page / PAGE_ROWS)], |page| page_parts(page, rows).into());
+                    parts.into_iter().map(move |(at, bytes)| start + at..start + at + bytes)
                 }).collect::<Vec<_>>();
                 part(format!("layer {layer} records, GPU {n}"), n, engine.buffer(n, 0, Buf::Records(bank))?, &records, 0)?;
+                if let Some(open) = gpu.cache.open.as_ref().filter(|_| s.len % PAGE_ROWS > 0) {
+                    let row = cuteafd_core::KV_BMS_MLA_CHANNELS * 2;
+                    let first = local * PAGE_ROWS * row;
+                    part(format!("layer {layer} open page, GPU {n}"), n, open.slot(slot)?, &[first..first + s.len % PAGE_ROWS * row], 0)?;
+                }
                 // A key of a block that is not complete may be a rejected row's; the row that completes the block writes it.
                 let blocks = pools::blocks(s.len);
                 let keys = (0..pools::pages(s.len)).flat_map(|at| {
@@ -130,11 +138,33 @@ fn sizes_give_the_same_bits(launch: &Launch) -> bool {
     launch.activations().iter().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
 }
 
+/// Whether a prompt in two calls must give the bits of one call. With BMS records it cannot, wherever the cut is: the attention
+/// reads the last page of a call from its open rows, also where the call ends with a page and a unit, and that page is sealed
+/// behind it. A call that goes on seals the same page before the attention of the same unit, which then reads the i4 records
+/// (`bms::tests`, `a_call_that_ends_with_a_unit_reads_its_last_page_open`).
+fn cuts_give_the_same_bits(same_bits: bool, kv: cuteafd_core::MlaKvLayout) -> bool { same_bits && !kv.is_bms() }
+
 /// Up to how many rows of a unit the 16-bit routes do: the projections' programs attest one arithmetic route up to their
 /// `exact_row_cap` and pick their tiles by the rows of a launch above it, the rule that Ling 3 holds its prefill programs to
 /// (`decode_graph::require_exact_prefill_rows`). `None` if they attest a whole unit of `unit` rows.
 fn one_route_rows(backend: &Served<'_>, unit: usize) -> Option<usize> {
     backend.engine().gpus.iter().filter_map(|gpu| gpu.projections.exact_prefill_rows()).min().filter(|&rows| rows < unit)
+}
+
+/// What a run says of the cases that it only reports. With BMS records those are the prompts in two calls on every route
+/// ([`cuts_give_the_same_bits`]); a pack follows the rules of the prefill programs with every record.
+fn gate_notes(same_bits: bool, one_route: Option<usize>, kv: cuteafd_core::MlaKvLayout) -> Vec<String> {
+    let mut notes = Vec::new();
+    let (cases, are, them) = if kv.is_bms() { ("a pack", "is", "it") } else { ("a prompt in two calls and a pack", "are", "them") };
+    if kv.is_bms() {
+        notes.push(format!("with {} records the attention reads the last page of a call open, so a prompt in two calls is reported, not gated, on every route", kv.label()));
+    }
+    if !same_bits { notes.push(format!("prefill runs INT8, so {cases} {are} reported, not gated; EXL3_PREFILL=exact gates {them}")); }
+    if let Some(rows) = one_route {
+        notes.push(format!("the 16-bit projections keep one route up to {rows} rows of a unit (exact_row_cap) and pick their tiles by its rows above that; \
+            {cases} {are} gated in units of up to {rows} rows and reported in longer ones"));
+    }
+    notes
 }
 
 /// `same_bits`: [`sizes_give_the_same_bits`]. `one_route`: [`one_route_rows`], for which a longer prompt in two calls is
@@ -151,7 +181,8 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool, 
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, one_route_rows: one_route, prompts, prefill, decode,
+        let cuts_must_match = cuts_give_the_same_bits(same_bits, args.engine.mla_kv_cache);
+        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match, one_route_rows: one_route, prompts, prefill, decode,
             waves, decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
         Ok(cases)
@@ -249,6 +280,25 @@ impl<'r, 'a> Mounted<'r, 'a> {
         }).collect::<Vec<_>>();
         self.backend.accept(&mut verified, proposed)
     }
+
+    /// What the scheduler does after a commit: seals the pages that the last rows of each sequence have completed.
+    fn seal<'p>(&self, s: impl IntoIterator<Item = (&'p Placement, usize)>) -> Result<()> {
+        seal_appends(self.backend, UNIT_ROWS, s.into_iter().map(|(placement, rows)| (placement, placement.len - rows..placement.len)))
+    }
+
+    fn one_step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
+        let (backend, pool) = (self.backend, self.pool()?);
+        let logits = match route {
+            Route::Eager => eagerly(backend, || backend.score_device(s, pool))?,
+            Route::Served => {
+                let logits = backend.verify_device(s, false, pool)?;
+                self.accept(&mut s.iter_mut().map(|(placement, rows)| (&mut **placement, *rows, rows.len())).collect::<Vec<_>>(), false)?;
+                logits
+            }
+        }.context("a decode step without logits")?;
+        self.seal(s.iter().map(|(placement, rows)| (&**placement, rows.len())))?;
+        rows_of(backend, logits)
+    }
 }
 
 impl Runner for Mounted<'_, '_> {
@@ -277,17 +327,14 @@ impl Runner for Mounted<'_, '_> {
         Ok(out.split_off(out.len() - rows))
     }
 
+    /// With BMS records no step crosses the end of a page. The scheduler ends it there, so one sequence takes several.
     fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
-        let (backend, pool) = (self.backend, self.pool()?);
-        let logits = match route {
-            Route::Eager => eagerly(backend, || backend.score_device(s, pool))?,
-            Route::Served => {
-                let logits = backend.verify_device(s, false, pool)?;
-                self.accept(&mut s.iter_mut().map(|(placement, rows)| (&mut **placement, *rows, rows.len())).collect::<Vec<_>>(), false)?;
-                logits
-            }
-        }.context("a decode step without logits")?;
-        rows_of(backend, logits)
+        let [(placement, tokens)] = s else { return self.one_step(s, route) };
+        let (start, mut out) = (placement.len, Rows::new());
+        for rows in append_pieces(start..start + tokens.len(), self.backend.bms_pages()) {
+            out.extend(self.one_step(&mut [(&mut **placement, &tokens[rows.start - start..rows.end - start])], route)?);
+        }
+        Ok(out)
     }
 
     /// How many graphs ran again.
@@ -343,6 +390,12 @@ impl Packed for Mounted<'_, '_> {
         outcomes.into_iter().collect::<Result<()>>()?;
         Ok(out)
     }
+
+    /// With BMS records one call, as in a pack: the attention reads the last page of each call from its open rows, and
+    /// [`Runner::prefill`] ends a call before the scored rows and at the next end of a page.
+    fn prefill_solo(&mut self, s: &mut Placement, tokens: &[u32]) -> Result<Rows> {
+        if self.backend.bms_pages() { self.prefill_packed(&mut [(s, tokens)]) } else { self.prefill(s, tokens, 1, 1) }
+    }
 }
 
 impl Proposer for Mounted<'_, '_> {
@@ -355,7 +408,12 @@ impl Proposer for Mounted<'_, '_> {
         let logits = rows_of(backend, logits)?;
         self.accept(s, true)?;
         backend.host().taps = None;
+        self.seal(s.iter().map(|(placement, _, keep)| (&**placement, *keep)))?;
         Ok(logits)
+    }
+
+    fn proposal_room(&self, s: &Placement) -> usize {
+        if self.backend.bms_pages() { PAGE_ROWS - s.len % PAGE_ROWS } else { usize::MAX }
     }
 }
 
@@ -456,12 +514,8 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         let (backend, sizes) = (&runtime.backend, runtime.planned.sizes()?);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);
-        if !same_bits { println!("ling33-golden: prefill runs INT8, so a prompt in two calls and a pack are reported, not gated; EXL3_PREFILL=exact gates them"); }
         let one_route = one_route_rows(backend, sizes.prefill.rows).filter(|_| same_bits);
-        if let Some(rows) = one_route {
-            println!("ling33-golden: the 16-bit projections keep one route up to {rows} rows of a unit (exact_row_cap) and pick their tiles by its rows above that; \
-                a prompt in two calls and a pack are gated in units of up to {rows} rows and reported in longer ones");
-        }
+        for note in gate_notes(same_bits, one_route, args.engine.mla_kv_cache) { println!("ling33-golden: {note}"); }
         let runs = plan_runs(&args, &tokens, &sizes, same_bits, one_route)?;
         check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, same_bits, one_route, baseline.as_ref(), &mut report)
     });
@@ -506,10 +560,26 @@ mod tests {
         // With INT8 prefill a cut only reports.
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
         assert!(plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, false, None)?.iter().all(|cases| !cases.cuts_must_match));
+        // And with BMS records, on the 16-bit routes too.
+        assert!(planned(&["--mla-kv-cache", "i4m"], 1 << 16, SIZES)?.iter().all(|cases| !cases.cuts_must_match));
         // Programs that keep one route up to 129 rows: every run knows it.
         let capped = plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, true, Some(129))?;
         assert!(capped.iter().all(|cases| cases.cuts_must_match && cases.one_route_rows == Some(129)) && long.one_route_rows.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_run_says_what_it_only_reports() {
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m};
+        let both = "a prompt in two calls and a pack are";
+        assert_eq!(gate_notes(false, None, Fp8), [format!("prefill runs INT8, so {both} reported, not gated; EXL3_PREFILL=exact gates them")]);
+        assert_eq!(gate_notes(true, Some(129), Fp8), [format!("the 16-bit projections keep one route up to 129 rows of a unit (exact_row_cap) and pick their \
+            tiles by its rows above that; {both} gated in units of up to 129 rows and reported in longer ones")]);
+        assert!(gate_notes(true, None, Fp8).is_empty());
+        for (same_bits, one_route, pack) in [(false, None, "a pack is reported, not gated; EXL3_PREFILL=exact gates it"), (true, Some(129), "a pack is gated in units of up to 129 rows")] {
+            let notes = gate_notes(same_bits, one_route, I4m);
+            assert!(notes.len() == 2 && notes[0].ends_with("a prompt in two calls is reported, not gated, on every route") && notes[1].contains(pack), "{notes:?}");
+        }
     }
 
     #[test]
@@ -677,13 +747,162 @@ mod tests {
         })
     }
 
+    /// The cases of [`check`] in its order. The stand-in lists what two GPUs send each other, and all the cases together would
+    /// fill the list, so it is emptied in between.
+    fn check_in_parts(rig: &super::super::scheduler::fixture::Rig<'_>, args: &PrefixArgs, runs: &[Cases], report: &mut Report) -> Result<()> {
+        let (sizes, (fixture, library)) = (rig.backend.sizes(), rig.fixture());
+        let mut mounted = Mounted::new(&rig.backend, args)?;
+        let forget = |mounted: &mut Mounted<'_, '_>| -> Result<()> {
+            mounted.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
+            rig.backend.engine().drain()?;
+            fixture.forget_peer_operations(library)
+        };
+        forget(&mut mounted)?;
+        reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
+        for cases in runs {
+            shapes(&mut mounted, cases, report)?;
+            forget(&mut mounted)?;
+        }
+        packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, true, report)?;
+        for cases in runs { proposals(&mut mounted, cases, report)?; }
+        for at in RESUME_AT {
+            forget(&mut mounted)?;
+            restored(&mut mounted, &runs[0], &[at], report)?;
+        }
+        Ok(())
+    }
+
+    /// With BMS records every case runs too: steps end with the page, proposed rows as well, and restores go on inside a page
+    /// from the cards and from main memory. Of the cases that are gated with FP8 records all are gated here but one, the cut
+    /// at the end of a page.
+    #[test]
+    fn every_case_runs_with_bms_records() -> Result<()> {
+        use crate::{families::ling33::prefix::tests::{served, with, HOST}, shared::prefix::budget::HostBudget};
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
+        let mut fp8 = Vec::new();
+        for (gpus, kv) in [(1, Fp8), (1, I4m), (2, I4mRopeI8), (2, I4m)] {
+            let mut gates = Vec::new();
+            on_cards(with(gpus, kv), |rig| {
+                let rig = rig.with_host(HOST);
+                let sizes = rig.backend.sizes();
+                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: cuts_give_the_same_bits(true, kv),
+                    one_route_rows: None, prompts: prompts(700), prefill, decode: 64, waves: 1, decode_rows: sizes.decode_rows, every_bucket: true,
+                    resume_at: Vec::new(), tiers: vec![Tier::Device] };
+                let mut report = Report::new("ling33-golden");
+                let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+                check_in_parts(&rig, &args, &[cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)], &mut report)?;
+                assert!(report.failed().is_empty(), "{kv} on {gpus} GPUs: {:?}", report.failed());
+                // The names of restores begin with the record, unless it is FP8.
+                let record = if kv == Fp8 { String::new() } else { format!("{} ", kv.label()) };
+                let names = report.checks.iter().map(|check| check.name.clone()).collect::<Vec<_>>();
+                for name in ["decode at 64 rows per step equals one row per step".to_owned(), "rows after a partial keep equal never having proposed the rejected ones".to_owned(),
+                    format!("{record}restore at row 100 from the device tier"), format!("{record}restore at row 257 from the host tier, then 100 prefilled and 16 decoded rows")] {
+                    assert!(names.contains(&name), "{name} missing from {names:?}");
+                }
+                let of = |gated: bool| report.checks.iter().filter(|check| check.gated == gated && !check.skipped)
+                    .map(|check| if record.is_empty() { check.name.clone() } else { check.name.replace(&record, "") }).collect::<Vec<_>>();
+                gates = of(true);
+                let cuts = ["prefill in two calls, cut at row 256", "prefill in two calls, cut at row 383", "across an index page: prefill in two calls, cut at row 127"];
+                assert_eq!(of(false), cuts[usize::from(!kv.is_bms())..], "what {kv} on {gpus} GPUs reports only");
+                Ok(())
+            })?;
+            if kv == Fp8 { fp8 = gates; continue; }
+            fp8.retain(|name| name != "prefill in two calls, cut at row 256");
+            assert_eq!(gates, fp8, "what {kv} on {gpus} GPUs gates");
+            assert_eq!(gates.len(), 111);
+        }
+        Ok(())
+    }
+
+    /// With BMS records a prompt alone is one call, as each prompt of a pack: its full page is sealed before the attention of each
+    /// MLA layer in both, and nothing behind it. In calls that end where the scored rows begin and at the page's end, the
+    /// attention reads that page open. With FP8 records the prompt alone runs in those calls as before.
+    #[test]
+    fn a_prompt_alone_seals_its_pages_where_a_pack_does() -> Result<()> {
+        use crate::families::ling33::prefix::tests::with;
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
+        for (gpus, kv) in [(1, Fp8), (1, I4m), (2, I4m), (1, I4mRopeI8)] {
+            on_cards(with(gpus, kv), |rig| {
+                let mut mounted = Mounted::new(&rig.backend, &on_the_cards(8))?;
+                // What GPU 0 launches for its MLA layers: rows, or pages that are sealed.
+                let mut launched = |run: &mut dyn FnMut(&mut Mounted<'_, '_>, &mut [Placement]) -> Result<Rows>| -> Result<Vec<(&'static str, u64)>> {
+                    let mut s = [72, 89].into_iter().enumerate().map(|(slot, rows)| mounted.open(slot, rows)).collect::<Result<Vec<_>>>()?;
+                    rig.record()?;
+                    run(&mut mounted, &mut s)?;
+                    let found = rig.all_launched()?.into_iter().filter(|launch| launch.gpu == 0).filter_map(|launch|
+                        [("bms_seal_from", 1), ("bms_seal", 2), ("sparse_mla", 0)].into_iter().find(|(part, _)| launch.name.contains(part)).map(|(part, at)| (part, launch.scalars[at])))
+                        .collect();
+                    s.into_iter().try_for_each(|s| mounted.close(s))?;
+                    Ok(found)
+                };
+                let tokens = prompts(89);
+                let packed = launched(&mut |mounted, s| {
+                    let [first, second] = s else { unreachable!() };
+                    mounted.prefill_packed(&mut [(first, &tokens[0][..72]), (second, &tokens[1])])
+                })?;
+                let alone = launched(&mut |mounted, s| mounted.prefill_solo(&mut s[0], &tokens[0][..72]))?;
+                let in_calls = launched(&mut |mounted, s| mounted.prefill(&mut s[0], &tokens[0][..72], 1, 1))?;
+                let layers = 2 / gpus;
+                if kv == Fp8 {
+                    assert_eq!((packed, &alone), ([("sparse_mla", 161)].repeat(layers), &in_calls));
+                    assert_eq!(alone, [("sparse_mla", 32), ("sparse_mla", 32), ("sparse_mla", 40), ("sparse_mla", 40)]);
+                    return Ok(());
+                }
+                assert_eq!(packed, [("bms_seal_from", 2), ("sparse_mla", 161)].repeat(layers), "a pack with {kv} on {gpus} GPUs");
+                assert_eq!(alone, [("bms_seal_from", 1), ("sparse_mla", 72)].repeat(layers), "alone with {kv} on {gpus} GPUs");
+                let calls = [vec![("sparse_mla", 32)].repeat(layers), vec![("sparse_mla", 32), ("bms_seal", 1)].repeat(layers), vec![("sparse_mla", 8)].repeat(layers)].concat();
+                assert_eq!(in_calls, calls, "in calls with {kv} on {gpus} GPUs");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// BMS records: the state has the rows' records, the headers of their pages and the open page's rows, and nothing else.
+    #[test]
+    fn the_state_has_the_headers_and_the_open_rows_of_bms_records() -> Result<()> {
+        use crate::families::ling33::prefix::tests::{setups, with};
+        for (gpus, kv) in setups().filter(|(_, kv)| kv.is_bms()) {
+            on_cards(with(gpus, kv), |rig| {
+                let engine = rig.backend.engine();
+                let state = |s: &Placement| sequence_state(engine, s, |gpu, buffer, out| rig.backend.read(gpu, buffer, out));
+                // 70 rows: the pages 20 and 21 in unit 5, and six open rows in slot 1.
+                let sequence = Placement { slot: 1, pages: vec![5, 2, 9], len: 70, ..Default::default() };
+                let gpu = super::super::layers::Schedule::owner(1, gpus);
+                let (layer, cache) = (engine.cfg.mla_layers()[1], &engine.gpus[gpu].cache);
+                let (page, record) = (cache.layout.page_bytes, kv.record_bytes_for(512, 64));
+                let (records, open) = (engine.buffer(gpu, 0, Buf::Records(1))?, engine.buffer(gpu, 0, Buf::OpenRows(1))?);
+                let slot = cache.open.as_ref().context("open pages")?.segment().bytes();
+                let mut before = state(&sequence)?;
+                for (buffer, what, at, own) in [(records, "records", 20 * page, true), (records, "records", 21 * page - 1, true),
+                    (records, "records", 21 * page + 6 * record - 1, true), (records, "records", 21 * page + 6 * record, false),
+                    (records, "records", 21 * page + 64 * record - 1, false), (records, "records", 21 * page + 64 * record, true), (records, "records", 22 * page - 1, true),
+                    (records, "records", 22 * page, false), (open, "open page", slot, true), (open, "open page", slot + 6 * 1024 - 1, true),
+                    (open, "open page", slot + 6 * 1024, false), (open, "open page", 0, false), (open, "open page", 2 * slot, false)] {
+                    let byte = view(buffer, at, 1)?;
+                    let mut old = [0];
+                    rig.backend.read(gpu, byte, &mut old)?;
+                    rig.backend.library().copy_h2d(byte, &[!old[0]])?;
+                    let after = state(&sequence)?;
+                    let changed = before.iter().zip(&after).filter(|(was, is)| was != is).map(|(_, is)| is.name.clone()).collect::<Vec<_>>();
+                    assert_eq!(changed, if own { vec![format!("layer {layer} {what}, GPU {gpu}")] } else { Vec::new() }, "{kv}: byte {at} of the {what}");
+                    before = after;
+                }
+                // At the end of a page nothing is open.
+                assert!(state(&Placement { len: 128, ..sequence })?.iter().all(|part| !part.name.contains("open page")));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// With graphs the same cases run, in the order of [`check`]: the served decode replays graphs at every bucket, the eager
     /// one replays none, and rows that may be rejected get their graphs at their first step.
     #[test]
     fn every_case_runs_with_graphs() -> Result<()> {
         let _one = crate::shared::decode_graph::sections::testing::GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 }, |rig| {
                 let rig = rig.with_graphs()?;
                 let sizes = rig.backend.sizes();
                 let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
@@ -691,28 +910,9 @@ mod tests {
                     prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
                     decode_rows: sizes.decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
                 let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
-                let (mut report, (fixture, library)) = (Report::new("ling33-golden"), rig.fixture());
+                let mut report = Report::new("ling33-golden");
                 let held = rig.backend.engine().graphs.as_ref().context("no graphs")?.held();
-                let args = crate::families::ling33::prefix::tests::on_the_cards(8);
-                let mut mounted = Mounted::new(&rig.backend, &args)?;
-                // The stand-in lists what two GPUs send each other, and all the cases together would fill the list.
-                let forget = |mounted: &mut Mounted<'_, '_>| -> Result<()> {
-                    mounted.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
-                    rig.backend.engine().drain()?;
-                    fixture.forget_peer_operations(library)
-                };
-                forget(&mut mounted)?;
-                reuse(&mut mounted, &runs[0], sizes.slots - 1, &mut report)?;
-                for cases in &runs {
-                    shapes(&mut mounted, cases, &mut report)?;
-                    forget(&mut mounted)?;
-                }
-                packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, true, &mut report)?;
-                for cases in &runs { proposals(&mut mounted, cases, &mut report)?; }
-                for at in RESUME_AT {
-                    forget(&mut mounted)?;
-                    restored(&mut mounted, &runs[0], &[at], &mut report)?;
-                }
+                check_in_parts(&rig, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, &mut report)?;
                 assert!(report.failed().is_empty(), "{gpus} GPUs: {:?}", report.failed());
                 let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
                 for name in ["the reference decode replays captured graphs", "a batch of 4 replays captured graphs", "eager decode equals graph decode",
@@ -767,7 +967,7 @@ mod tests {
     #[test]
     fn a_launch_that_keeps_no_snapshots_runs_every_other_case() -> Result<()> {
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: 0, sparks: &[] }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: 0, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 }, |rig| {
                 let sizes = rig.backend.sizes();
                 assert_eq!((sizes.marks, sizes.host_bytes), (0, 0));
                 let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
@@ -795,7 +995,7 @@ mod tests {
     #[test]
     fn requests_go_on_from_snapshots_on_the_cards_and_in_main_memory() -> Result<()> {
         for gpus in [1, 2] {
-            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, |rig| {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 }, |rig| {
                 let rig = rig.with_host(HOST);
                 let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
                 let mut mounted = Mounted::new(&rig.backend, &args)?;

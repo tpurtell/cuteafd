@@ -86,7 +86,19 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                     &snapshot, &cuteafd_loader_nemochonk::plan::families::nemochonk::tests::nano_params_json()),
                 ("nemochonk_flash", "mxfp4") => cuteafd_loader_nemochonk::plan::families::nemochonk::tests::write_consolidated_snapshot(
                     &snapshot, &cuteafd_loader_nemochonk::plan::families::nemochonk::tests::flash_params_json()),
+                ("ling33" | "ling33_post10", "fp8") => testing::write_ling33_official_snapshot(&snapshot),
                 _ => anyhow::bail!("missing full launch fixture for covered {key}"),
+            }
+            if matches!(family, "ling33" | "ling33_post10") {
+                // The packages exist before the loader takes the official checkpoint: it refuses it by name. When it
+                // serves, replace this witness with the launch chain below.
+                let refused = cuteafd_loader::read_expert_catalog(&snapshot).err().map(|error| format!("{error:#}"));
+                ensure!(refused.as_deref().is_some_and(|error| error.contains("official FP8 serving lands in Phase 2")),
+                    "{key}: qualify the real launch chain: {refused:?}");
+                let recipe = cuteafd_loader_placement::plan::experts_core::spark_serving_recipe(key, 1280, 8)?;
+                assert_eq!(recipe.widths, [256, 256, 128, 128, 128, 128, 128, 128], "{key}");
+                tested.lock().unwrap().push(key.clone());
+                return Ok(());
             }
             if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f" | "ergo" | "nemochonk_nano" | "nemochonk_flash") {
                 expand_eight_rank_fixture(&snapshot)?;

@@ -1,8 +1,9 @@
 //! Prefill: cuts a call into units, and runs them through the shared executor with the parts of the launch list.
 use super::{schedule::Schedule, tables::Span, window::WindowPool};
+pub use crate::shared::bms_seal::scored_calls;
+use crate::shared::bms_seal::units_behind_open_page;
 use crate::shared::prefill_pipeline::{retained_logits_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use std::ops::Range;
 
 /// Fewest rows of a unit, as for GLM-5.3.
@@ -39,10 +40,9 @@ pub struct Limits {
 /// with it at the latest.
 pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usize, seals: bool) -> Result<Vec<Unit>> {
     if let [span] = spans {
-        let open = span.start % PAGE_ROWS;
-        let lead = if seals && open > 0 && open + span.rows > PAGE_ROWS { PAGE_ROWS - open } else { 0 };
-        let rest = retained_logits_units(span.rows - lead, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows)?;
-        return Ok((lead > 0).then_some(0..lead).into_iter().chain(rest.into_iter().map(|rows| lead + rows.start..lead + rows.end))
+        let rows = units_behind_open_page(seals, span.start, span.rows, |rows|
+            retained_logits_units(rows, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows))?;
+        return Ok(rows.into_iter()
             .enumerate().map(|(index, rows)| Unit { index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers,
                 slot: index % limits.waves, barrier: false }).collect());
     }
@@ -55,19 +55,6 @@ pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usi
         UnitSegment { sequence, rows, tokens: span.start..span.start + span.rows, prompt_end: false, snapshot: false, head: true }
     }).collect();
     Ok(vec![Unit { segments, ..Unit::single(0..rows, layers) }])
-}
-
-/// The calls that give the logits of all `rows` rows from `start` on: a call keeps those of its last unit, up to `logit_rows`.
-/// With BMS records (`seals`) one that begins inside a page ends with it at the latest, as its first unit does.
-pub fn scored_calls(start: usize, rows: usize, logit_rows: usize, seals: bool) -> impl Iterator<Item = Range<usize>> {
-    let mut at = 0;
-    std::iter::from_fn(move || (at < rows).then(|| {
-        let open = (start + at) % PAGE_ROWS;
-        let most = if seals && open > 0 { logit_rows.min(PAGE_ROWS - open) } else { logit_rows };
-        let call = at..rows.min(at + most);
-        at = call.end;
-        call
-    }))
 }
 
 struct Hooks<'r, 'p, R: Runner> {

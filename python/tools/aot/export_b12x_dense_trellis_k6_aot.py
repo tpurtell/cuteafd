@@ -1157,6 +1157,12 @@ A8_DECODE_COUNTER_ORDER = (("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f"),
 FITQ_A8_DECODE_LIVE_CONSUMERS = ("glimmer", "glm54", "ling33")
 
 
+# GLM Flash and Ling-3.3 split KDA heads alike. Ling's decay and output gate are BF16, so V runs alone.
+KDA_QK_STACKS = (
+    ("kda_qk_stack", 4096, (8192, 8192), False),
+    ("kda_qk_stack_tp2", 4096, (4096, 4096), False),
+)
+
 # Core matrices of one layer that read the same rows and signs: INT8 decode runs them in one launch (#1119, #1148).
 # family -> (stack, K, output widths in the engine's row order, whether it takes the routes with arrival counters, which
 # need an input step of its own width; the narrow stack doesn't and shares the input step of its K).
@@ -1168,8 +1174,7 @@ A8_DECODE_STACKS = {
     "glmf": (
         # KDA and FFN read the same H-wide rows. MLA q_a -> kv_a uses
         # the shared input step instead, including in the NextN layer.
-        ("kda_qk_stack", 4096, (8192, 8192), False),
-        ("kda_qk_stack_tp2", 4096, (4096, 4096), False),
+        *KDA_QK_STACKS,
         ("dense_gate_up_stack", 4096, (12288, 12288), True),
         ("dense_gate_up_stack_tp2", 4096, (6144, 6144), True),
         ("shared_gate_up_stack", 4096, (2048, 2048), False),
@@ -1183,7 +1188,7 @@ A8_DECODE_STACKS = {
         ("shared_gate_up_stack_tp2", 3072, (768, 768), False),
     ),
     "ling33": (
-        # The native stack ABI takes two or four matrices. KDA runs Q, K and V individually.
+        *KDA_QK_STACKS,
         ("dense_gate_up_stack", 4096, (10240,) * 2, True),
         ("dense_gate_up_stack_tp2", 4096, (5120,) * 2, True),
         ("shared_gate_up_stack", 4096, (1280,) * 2, False),
@@ -1214,6 +1219,19 @@ def _a8_decode_input(k, book):
 
 def _a8_decode_stack_core(family, stem, book, bits):
     return f"trellis_{family}_{stem}_{book}{'_k8' if bits == 8 else ''}_a8_decode"
+
+
+def _a8_decode_stacks(families, live=None):
+    """The first family owns the only record for a geometry. A live consumer needs twins under that same name,
+    even when the owner (such as GLM Flash for Ling's Q+K) does not use them itself."""
+    owners, needed = {}, set()
+    for family in families:
+        for stack in A8_DECODE_STACKS.get(family, ()):
+            _, k, widths, _ = stack
+            owners.setdefault((k, widths), (family, stack))
+            if live is None or family in live:
+                needed.add((k, widths))
+    return (entry for shape, entry in owners.items() if shape in needed)
 
 
 def _a8_decode_keys(families, extra):
@@ -1259,7 +1277,7 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
     rows = FITQ_A8_DECODE_MAX_ROWS
     have = {(item[1], item[2], item[3], _bits(item), book) for item, book in cores}
     stacks = family_manifest["a8_decode_stacks"] = []
-    for family, (stem, k, widths, counters) in ((f, stack) for f in families for stack in A8_DECODE_STACKS.get(f, ())):
+    for family, (stem, k, widths, counters) in _a8_decode_stacks(families):
         n, output = sum(widths), f"trellis_output_{family}_{stem}"
         books = [(book, bits) for ck, cn, side, bits, book in sorted(have) if (ck, cn, side) == (k, widths[0], 1)
                  and all((k, w, 1, bits, book) in have for w in widths)]
@@ -1286,8 +1304,8 @@ def add_fitq_a8_decode_stacks(work, family_manifest, cores, owners, families):
                      compile_qwen4moe_shared_act_joined_aot))
 
 
-def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
-    """Append ``*_live`` twins for every stack of ``A8_DECODE_STACKS`` in ``families`` (#1147)."""
+def _add_fitq_a8_decode_stacks_live(work, cores, families, live, existing):
+    """Append ``*_live`` twins for the stacks of the live consumers in this build (#1147)."""
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_input_a8_decode_aot,
         compile_trellis_linear_a8_decode_stacked_aot,
@@ -1297,7 +1315,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
     rows = FITQ_A8_DECODE_MAX_ROWS
     have = {(item[1], item[2], item[3], _bits(item), book) for item, book in cores}
     joined_needed = False
-    for family, (stem, k, widths, counters) in ((f, stack) for f in families for stack in A8_DECODE_STACKS.get(f, ())):
+    for family, (stem, k, widths, counters) in _a8_decode_stacks(families, live):
         n, output = sum(widths), f"trellis_output_{family}_{stem}_live"
         books = [(book, bits) for ck, cn, side, bits, book in sorted(have) if (ck, cn, side) == (k, widths[0], 1)
                  and all((k, w, 1, bits, book) in have for w in widths)]
@@ -1421,7 +1439,7 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
                               counter_owner=owners[(k, book)] == n, live_rows=True)
                 work.append(("dense_trellis_k6", stem, "trellis_linear_fitq_a8_decode_prequant", params,
                              partial(compile_trellis_linear_a8_decode_prequant_aot, **params)))
-        _add_fitq_a8_decode_stacks_live(work, cores, live_active, existing)
+        _add_fitq_a8_decode_stacks_live(work, cores, active, live_active, existing)
 
 
 def bind_fitq_abi(work, family_manifest):

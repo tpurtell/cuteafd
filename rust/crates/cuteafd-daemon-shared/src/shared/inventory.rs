@@ -220,7 +220,7 @@ mod phase_tests {
     fn emitted_inventory_and_pending_code_logs_round_trip_through_card_memory_parser() {
         use cuteafd_loader_placement::placement::RuntimeSample;
         use cuteafd_loader_plan::plan::card_memory::{
-            CardMemorySampleError, CardMemorySamples, SUPPORTED_FAMILIES, resolve_for_family,
+            CardMemorySampleError, CardMemorySamples, SUPPORTED_FAMILIES, logs_pending_code, resolve_for_family,
         };
         use std::sync::{Arc, Mutex};
 
@@ -259,7 +259,7 @@ mod phase_tests {
             for &family in SUPPORTED_FAMILIES {
                 let text = capture(ansi, &|| {
                     super::log_runtime_inventory(Some(family), InventoryPhase::PreWeight, &pre);
-                    if family == "glm54" {
+                    if logs_pending_code(family) {
                         super::log_pending_code(0, family, "fitq2", 117_440_512, TOTAL - FREE,
                             cuteafd_core::memory_layout::Basis::Formula, PENDING);
                     }
@@ -272,7 +272,7 @@ mod phase_tests {
                 assert_eq!(
                     (resolved[0].device, resolved[0].physical_bytes, resolved[0].logical_bytes,
                      resolved[0].free_bytes, resolved[0].pending_code_bytes, resolved[0].sms),
-                    (0, TOTAL, TOTAL, FREE, (family == "glm54").then_some(PENDING), Some(188)),
+                    (0, TOTAL, TOTAL, FREE, logs_pending_code(family).then_some(PENDING), Some(188)),
                     "ansi={ansi} family={family}"
                 );
                 let other = if family == "glm54" { "ergo" } else { "glm54" };

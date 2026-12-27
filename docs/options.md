@@ -20,7 +20,8 @@ Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
 layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the
 planner try smaller Spark counts when the full inventory cannot serve the model.
 `MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
-`i8:i8`, `i4`, and `i4:i8`. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
+`i8:i8`, `i4`, `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`, which have not yet run on
+hardware. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
 `PREFILL_WAVES` (1–3) and `PREFILL_PACKING` (`exact` or `unrestricted`).
 `DECODE_GRAPH_BUCKETS=on` opts into buckets. `PREFIX_PARTIAL=off` is required.
 FITQ 2.0 uses the planner's `EXL3_PREFILL=auto` and `EXL3_DECODE=auto` policies
@@ -1090,13 +1091,13 @@ until it has one.
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
 | `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact` only the core |
 | `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact,rtx:int8` only the core |
-| `--mla-kv-cache` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` are refused |
+| `--mla-kv-cache` (`MLA_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` with up to 64 decode rows, one prefill wave and no decode graphs (not yet run on hardware) |
 | `--kda-state` | `f32` | `f32`, `bf16` |
 | `--max-sequences` | 16 | see [Concurrency and serving](#concurrency-and-serving) |
 | `--decode-rows` | `auto` | see [Concurrency and serving](#concurrency-and-serving) |
 | `--prefill-waves` | set by the plan | 1 to 4 |
 | `--decode-graphs` (`DECODE_GRAPHS`) | `false` (`off`) | `false`, `true`, `auto` (`off`, `on`, `auto`): see below |
-| `--expert-usage` | `true` | `true`, `false` |
+| `--expert-usage` (`EXPERT_USAGE`) | `true` (`on`) | `true`, `false` (`on`, `off`) |
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--prefix-cache-entries` (`PREFIX_CACHE_ENTRIES`) | `auto` | `auto`, a number; `0` keeps no snapshots and plans no marks and no main memory for them |
@@ -1125,7 +1126,7 @@ of the launches between two points at which the experts, the Sparks or the other
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
 without. They are made at the start for every row bucket (`GRAPH_PREWARM=off` makes each at its first step), and none
 depends on how long a request is, so no request waits for one. `auto` is `true` wherever the KV records have programs
-for row buckets, which is every format the server takes. The plan charges a graph reserve (`GPU_GRAPH_RESERVE`) and
+for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is `false`, and `true` is refused. The plan charges a graph reserve (`GPU_GRAPH_RESERVE`) and
 20 MiB a card for the driver; both are estimates from Ling-3.2 and GLM-5.4 until Ling-3.3 has run with graphs. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
@@ -1456,7 +1457,7 @@ whole-host anonymous growth cannot be attributed to this process from these logs
 | `--embedding-placement host\|gpu` | Same as `EMBEDDING=host\|gpu`. |
 | `--wip SLOT` | Serve a `./wip.sh` slot's artifacts. |
 | `--restart [--all]` | Replace running containers; `--all` also stops other instances. |
-| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
+| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory (and pending code where logged) from an earlier start's server log instead of offline planning tables (supported: `glm54`, `ergo`, `lfm3`, `ling3`, `ling33`, `nemochonk`, `inkling2`, `inkling2_mini`, `minimax_m3`; fails closed otherwise). |
 | `--rotate-console-secret` | Re-provision the console unlock secret. |
 
 `./stop.sh [--config FILE] [--all]` stops the containers for that config
@@ -2473,7 +2474,7 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `ELASTIC_VMM_MIN_DWELL_MS` | `5000` | `500`–`300000` | Minimum residency dwell time in milliseconds before idle/LRU eviction can reclaim a resident sidecar (`--elastic-vmm-min-dwell-ms`); urgent primary KV demand always overrides dwell. |
 | `ELASTIC_VMM_IDLE_EVICT_MS` | `60000` | `0` or `>= 1000` | Idle timeout in milliseconds after a sidecar's last completed request before proactively returning its borrowed slabs to the primary KV pool (`--elastic-vmm-idle-evict-ms`; `0` holds slabs until primary KV pressure). |
 | `USAGE` | `on` | `on`, `off` | Usage history tier. |
-| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, GLM-5.4, Hy4-flash, Hy4 and MiniMax by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
+| `EXPERT_USAGE` | `on` | `on`, `off` | Device-side executed expert routes, separate prefill/decode tallies and 5 s / 60 s / total windows at `/v1/stats`. Active for V4.1, V4, MiMo, Kimi K3, GLM 5.3 / ML4, GLM-5.4, Hy4-flash, Hy4, MiniMax and Ling-3.3 by default; `off` disables counting and telemetry owners. Families without an adapter remain effectively off and show the `/experts` placeholder. V4/GLM 5.3/ML4 `--skip-routed-experts` and MiMo `--skip-experts` disable telemetry before admission, even with `on`. Direct engine/plan CLI uses `--expert-usage=false` to opt out. Shared adapters extend coverage. Each canonical producer GPU owns counters; one worker merges their aggregate snapshots into one bounded engine history. `/experts` uses the console's admin cookie. Rejected speculative verification rows count; GLM 5.3/ML4 startup warm-up and graph-capture replays are excluded; graph padding and TP2 replicas do not. Window and benchmark phase boundaries are approximate asynchronous samples; short phases can share a sample. A 5 s snapshot-completion timeout logs an error and leaves history stale without stopping serving. Totals saturate at u64 limits; merged-counter overflow stops sampling with an error. No disk persistence. |
 | `CONSOLE_ASSETS` | `off` | `on`, `off` | Serve console pages from a checkout; `on` needs `--wip`. The `/memory` dashboard uses the same admin console cookie as `/experts`; its read-only `/console/memory` snapshot combines all accepted Growth owner forms (including deferred owners), reconciled worker workspace and future-ring owners, background allocation inventory and published KV/prefix/graph counters. Named-owner bars use exact capacity scales; the domain selector expands non-weight/non-KV owners on a subtotal scale. It polls each second and retains five minutes only while open. Allocation inventory refreshes every 10 s; reconciliation remains stage-sampled, with Spark launch-relative figures diagnostic only. Missing fields are unavailable, never zero. |
 | `CONSOLE_TEXT` | `on` | `on`, `off` | Live console token text for unlocked viewers. |
 | `HOST_WAIT` | `block` | `spin`, `block` | Serving host-thread wait mode. |
@@ -2707,7 +2708,7 @@ requires its embedding on the GPU entry owner. The launch-key table records
 whether a key is accepted at all, not whether all its values are supported.
 
 `EXPERT_USAGE` has a live adapter only for V4.1, V4, GLM 5.3 / ML4, GLM-5.4, MiMo,
-Kimi, Hy4-flash, Hy4 and MiniMax. Other families reject an explicit key instead of accepting a no-op;
+Kimi, Hy4-flash, Hy4, MiniMax and Ling-3.3. Other families reject an explicit key instead of accepting a no-op;
 the `/experts` placeholder remains available without telemetry.
 
 Speculator (`SPECULATOR`):
@@ -2761,7 +2762,7 @@ has):
 
 | Key | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling | Ling-3.3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in), `i4m` (opt-in BMS pages) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) |
+| `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | `fp8` (default), `bf16`, `i8`, `i4` (NoPE; opt-in), `i4m` (opt-in BMS pages) | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in) | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (with `SWA_KV_CACHE`), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (integer: opt-in), `i4m`, `i4m:i8` (opt-in BMS pages; two RTX: ContextSplit only) | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in) | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` (opt-in), `i4m`, `i4m:i8` (opt-in BMS pages) |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages), `i8:i4mr` (opt-in V-only rotated BMS) | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages); Qwen4 MoE: `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m`, `i4mr` (opt-in rotated BMS; 1–2× RTX, 0–8 Sparks) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS; 1× RTX Qwen3.8-27B and Qwen3.5-9B only) | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8` (opt-in), `i8:i4`, `i4` (opt-in), `i4m`, `i8:i4m` (opt-in BMS pages) | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4` | `i8` (default), `bf16`, `fp8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages), `i4mr` (opt-in rotated BMS) | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8`, `i8:i4`, `i4`, `i4m`, `i8:i4m` (opt-in BMS pages) | ✗ | ✗ |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | `fp8` (default), `bf16`, `i8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` (distinct GQA/SWA opt-in) | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` | `i8` (default), `bf16`, `fp8` (MLA SWA-512 record; RoPE follows `MLA_KV_CACHE`) | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | `fp8` (default), `bf16`, `i8` | ✗ | ✗ |
 | `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16` | `i8` (default), `bf16`, `fp8` | ✗; Qwen4 MoE: `fp8` (default), `bf16`, `i8` | `i8` (default for external dSpark), `bf16` (MTP default), `fp8` | `fp8` (default), `bf16`, `i8` (MLA DFlash2 only; opt-in) | ✗ | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | `fp8` (default), `bf16`, `i8` (opt-in) | ✗ | ✗ | `bf16` (default), `fp8` | `fp8` (fixed) | `fp8` (default), `bf16`, `i8` | ✗ | ✗ | ✗ |
@@ -2802,7 +2803,9 @@ cache may decline captures under pressure. `DECODE_GRAPH_BUCKETS=auto`
 keeps exact rows pending hardware qualification. To inspect graph usage,
 run `scripts/dev/graph-prewarm-from-trace.py --family ling3 --ranks 1 --trace
 trace.json --output census.json` on a settled `GRAPH_TRACE` snapshot.
-The reported physical charge is specific to that run.
+The reported physical charge is specific to that run. `--family ling33` does
+the same for Ling-3.3 by row bucket, with the replays that requests made and
+the capture bytes of each; its engine warms every bucket and has no list.
 
 Ling-3.2-flash EXL3 K4 uses measured graph reserves on one RTX PRO 6000
 with four Sparks hosting all routed layers, exact rows, 16 sequences,
@@ -2828,7 +2831,7 @@ the rotated domain): the bytes per token are unchanged, the prefix identity is t
 (`gqa_rows-i4mr-v1`), and rotated and plain halves never mix. MLA has no rotated value. They
 parse, and the defaults are unchanged. Every family refuses them until its BMS rollout, except
 Muse, Inkling Mini, Step-5 and LFM3 (`GQA_KV_CACHE=i4m`, `i8:i4m`; see family constraints), MiMo (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus V-only rotated `i8:i4mr`; `i4mr` stays refused for 192-dim keys), MiniMax (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr`; `i8:i4mr` stays refused), Qwen4 / Qwen4-MoE (`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1–2× RTX, 0–8 Sparks Qwen4-MoE; below) and dense Qwen
-(`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below), GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`), GLM-5.4 (the same two, on one RTX; see [GLM-5.4 Serving](#glm-54-serving)) and GLM Flash (`i4m`; its NoPE records have no
+(`GQA_KV_CACHE=i4m`, `i8:i4m`, plus rotated `i4mr` on 1× RTX Qwen3.8-27B and Qwen3.5-9B only; below), GLM 5.3 / ML4 (`MLA_KV_CACHE=i4m`, `i4m:i8`), GLM-5.4 (the same two, on one RTX; see [GLM-5.4 Serving](#glm-54-serving)), Ling-3.3-flash (the same two, on one RTX or two; see [Ling-3.3-flash Serving](#ling-33-flash-serving)) and GLM Flash (`i4m`; its NoPE records have no
 RoPE key), whose launches resolve them and which the key table above lists once the BMS kernels
 are exported: until the image's
 `PROGRAMS.json` has the record's `_kvi4m`/`_kvi4m_i8` writers, readers and gathers and, per
@@ -2919,7 +2922,7 @@ position `p` (no verify window crosses a page end), seals each page once when it
 fills, charges its open-page staging as `kv bms open pages`, and its prefix identity
 is its own (`i4m:bf16`, `gqa_rows-i4m-v1`), so BMS and K1 snapshots never cross-restore.
 
-The experimental Ling daemon rejects `MLA_KV_CACHE=i4m` and `i4m:i8` even at
+The experimental Ling-3.2 daemon rejects `MLA_KV_CACHE=i4m` and `i4m:i8` even at
 64 decode rows because its serving path lacks the BMS page writers.
 
 LFM3 `GQA_KV_CACHE=i4m` and `i8:i4m` (opt-in; default `fp8` unchanged; rotated `i4mr`/`i8:i4mr`
@@ -3212,7 +3215,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `ELASTIC_VMM_MIN_DWELL_MS` | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) |
 | `ELASTIC_VMM_IDLE_EVICT_MS` | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) | ✓ (off only) |
 | `USAGE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `EXPERT_USAGE` | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXPERT_USAGE` | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | `CONSOLE_ASSETS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `CONSOLE_TEXT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `HOST_WAIT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

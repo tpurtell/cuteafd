@@ -1023,7 +1023,7 @@ mod readiness_tests {
         // Teacher-forced rows, then decode-shaped cold prompt replay, both in page pieces.
         assert_eq!(calls, ["placement,chunk,", "&mutp.placement,chunk,"]);
         assert!(source.contains("streamed_scoring, engine.bms_pages(), &mut placement"));
-        let eager = source.split_once("\nfn score_appended").unwrap().1.split_once("\n}").unwrap().0;
+        let eager = source.split_once("\npub fn score_appended").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(source.matches("engine.score_device(").count(), 1);
         assert!(eager.contains("append_pieces(start..start + chunk.len(), engine.bms_pages())"));
         assert!(eager.find("engine.score_device(").unwrap() < eager.find("seal_appends(").unwrap());
@@ -2709,10 +2709,10 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     }
 }
 
-/// An eager append (teacher-forced decode scoring, a decode-shaped cold replay) in its
+/// An eager append (teacher-forced decode scoring, a decode-shaped cold replay, a golden dump) in its
 /// [`append_pieces`]: each piece commits every row and seals the page it completed before the
 /// next piece stages into the request's one open page. The logits are the last piece's.
-fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
+pub fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
     pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
     let start = placement.len();
     let mut logits = None;

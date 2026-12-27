@@ -12,17 +12,24 @@ pub(in crate::families::ling33) fn served() -> PrefixArgs {
     <Line as clap::Parser>::try_parse_from(["ling33"]).unwrap().prefix
 }
 
-fn cards(gpus: usize) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[] } }
+fn cards(gpus: usize) -> Setup { with(gpus, MlaKvLayout::Fp8) }
+
+pub(in crate::families::ling33) fn with(gpus: usize, kv: MlaKvLayout) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv } }
+
+/// One GPU and two, with records of one row each and with both kinds of BMS pages.
+pub(in crate::families::ling33) fn setups() -> impl Iterator<Item = (usize, MlaKvLayout)> {
+    [1, 2].into_iter().flat_map(|gpus| [MlaKvLayout::Fp8, MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8].map(|kv| (gpus, kv)))
+}
 
 /// Test 1 of the plan: a unit and a mark have the bytes the plan charges, the marks in arenas under the plan's names, no two
 /// of them overlap, and a capture writes every byte of a mark. Planted mistake: a mark without the open blocks.
 #[test]
 fn units_and_marks_are_what_the_plan_charges_and_none_overlap() -> Result<()> {
-    for gpus in [1, 2] {
-        on_cards(cards(gpus), |rig| {
+    for (gpus, kv) in setups() {
+        on_cards(with(gpus, kv), |rig| {
             let engine = rig.backend.engine();
             let kept = Cards::new(engine, MARKS)?;
-            let planned = host_cache_geometry(&engine.cfg, gpus, MlaKvLayout::Fp8, KdaState::F32)?;
+            let planned = host_cache_geometry(&engine.cfg, gpus, kv, KdaState::F32)?;
             assert_eq!((kept.marks(), kept.mark_bytes()? as u64, kept.unit_bytes()? as u64), (MARKS, planned.mark_bytes, planned.page_bytes));
             let owners = kept.owners();
             for (gpu, owner) in owners.iter().enumerate() {
@@ -42,7 +49,10 @@ fn units_and_marks_are_what_the_plan_charges_and_none_overlap() -> Result<()> {
                         assert_eq!((saved.ptr as u64, saved.bytes), (at, live.bytes), "mark {mark} on GPU {gpu}");
                         at += saved.bytes as u64;
                     }
-                    assert_eq!(at, end, "mark {mark} on GPU {gpu} has bytes that no capture writes");
+                    // Behind that is the open page of BMS records, in BF16.
+                    let open = engine.gpus[gpu].cache.open.as_ref().map_or(0, |open| open.segment().bytes());
+                    assert_eq!(open, if kv.is_bms() { engine.gpus[gpu].cache.layout.banks * 64 * 1024 } else { 0 });
+                    assert_eq!(at + open as u64, end, "mark {mark} on GPU {gpu} has bytes that no capture writes");
                     taken.push(segment.addr..end);
                 }
             }
@@ -64,7 +74,7 @@ fn units_and_marks_are_what_the_plan_charges_and_none_overlap() -> Result<()> {
             taken.sort_by_key(|range| range.start);
             assert!(taken.windows(2).all(|pair| pair[0].end <= pair[1].start), "{taken:?}");
             let outside = MarkSlot(MARKS as u32);
-            assert!(kept.mark_segments(outside).is_err() && kept.capture(outside, 0).is_err() && kept.restore(MarkSlot(0), SLOTS).is_err());
+            assert!(kept.mark_segments(outside).is_err() && kept.capture(outside, 0, 1).is_err() && kept.restore(MarkSlot(0), SLOTS, 1).is_err());
             assert!(Cards::new(engine, MARKS + 1).is_err() && Cards::new(engine, 0).is_err());
             Ok(())
         })?;
@@ -129,16 +139,16 @@ fn a_mark_carries_a_sequence_into_another_slot() -> Result<()> {
                 }
             };
             let mut expected = first.clone();
-            kept.capture(MarkSlot(1), 0)?;
+            kept.capture(MarkSlot(1), 0, 100)?;
             assert!(found()? == expected, "a capture changes no slot");
-            kept.restore(MarkSlot(1), 2)?;
+            kept.restore(MarkSlot(1), 2, 100)?;
             carry(&mut expected, 0, 2);
             assert!(found()? == expected, "slot 2 goes on from slot 0's states, and no other slot changes");
 
             // A mark is a copy: slot 0 takes slot 3's states through another mark, and mark 1 still has what slot 0 had.
-            kept.capture(MarkSlot(0), 3)?;
-            kept.restore(MarkSlot(0), 0)?;
-            kept.restore(MarkSlot(1), 1)?;
+            kept.capture(MarkSlot(0), 3, 100)?;
+            kept.restore(MarkSlot(0), 0, 100)?;
+            kept.restore(MarkSlot(1), 1, 100)?;
             carry(&mut expected, 3, 0);
             carry(&mut expected, 0, 1);
             assert!(found()? == expected, "two marks");
@@ -159,11 +169,12 @@ fn a_mark_carries_a_sequence_into_another_slot() -> Result<()> {
 
 /// Test 3 of the plan: the copy of a tail unit takes the rows that count and their complete blocks, in every MLA layer of
 /// every GPU, and leaves the rest of the new unit and every other unit as they were. Planted mistakes: blocks rounded up;
-/// the scales left out; only the first record page.
+/// the scales left out; only the first record page. With BMS records the headers lie behind the records of each page, and
+/// go with every page of which a row counts.
 #[test]
 fn a_tail_unit_is_copied_up_to_its_last_row_and_last_complete_block() -> Result<()> {
-    for gpus in [1, 2] {
-        on_cards(cards(gpus), |rig| {
+    for (gpus, kv) in setups() {
+        on_cards(with(gpus, kv), |rig| {
             let engine = rig.backend.engine();
             let kept = Cards::new(engine, MARKS)?;
             let from = 5;
@@ -185,13 +196,19 @@ fn a_tail_unit_is_copied_up_to_its_last_row_and_last_complete_block() -> Result<
                 let mut copied = 0;
                 for (gpu, card) in engine.gpus.iter().enumerate() {
                     let layout = &card.cache.layout;
-                    let (record, blocks) = (layout.page_bytes / 64, rows / 4);
+                    let (record, blocks) = (kv.record_bytes_for(512, 64), rows / 4);
+                    let headers = layout.page_bytes - 64 * record;
+                    assert_eq!(headers, if kv.is_bms() { 4 * 272 } else { 0 });
                     for bank in 0..layout.banks {
                         let records = |unit: u32| layout.bank(bank).start + unit as usize * 4 * layout.page_bytes;
                         let page = |unit: u32| layout.index_bank(bank).start + unit as usize * 8448;
                         // Keys of 128 bytes from the start of the index page, scales of 4 bytes behind the 64 keys.
-                        for (which, source, target, bytes) in [(0, records(from), records(to), rows * record), (1, page(from), page(to), blocks * 128),
-                            (1, page(from) + 64 * 128, page(to) + 64 * 128, blocks * 4)] {
+                        let mut parts = vec![(1, page(from), page(to), blocks * 128), (1, page(from) + 64 * 128, page(to) + 64 * 128, blocks * 4)];
+                        for at in 0..rows.div_ceil(64) {
+                            let [source, target] = [from, to].map(|unit| records(unit) + at * layout.page_bytes);
+                            parts.extend([(0, source, target, (rows - at * 64).min(64) * record), (0, source + 64 * record, target + 64 * record, headers)]);
+                        }
+                        for (which, source, target, bytes) in parts {
                             expected[2 * gpu + which][target..target + bytes].copy_from_slice(&first[2 * gpu + which][source..source + bytes]);
                             copied += bytes;
                         }
@@ -202,7 +219,7 @@ fn a_tail_unit_is_copied_up_to_its_last_row_and_last_complete_block() -> Result<
                 }
                 // As the plan counts a tail unit: 232 rows and 58 blocks at 1,000 tokens.
                 let layers = engine.cfg.mla_layers().len();
-                assert_eq!(copied, layers * (rows * engine.gpus[0].cache.layout.page_bytes / 64 + rows / 4 * 132), "{len} tokens");
+                assert_eq!(copied, layers * (rows * kv.record_bytes_for(512, 64) + if kv.is_bms() { rows.div_ceil(64) * 4 * 272 } else { 0 } + rows / 4 * 132), "{len} tokens");
                 if len == 1000 { assert_eq!((rows, rows / 4), (232, 58)); }
             }
             assert!(expected != first);

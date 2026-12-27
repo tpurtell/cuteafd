@@ -5,8 +5,10 @@
 //! On two GPUs both run the same list, each on its own stream. A KDA layer and every MLP are split: each GPU has half of
 //! the heads with their state and half of the MLP, and only halves of outputs are exchanged. An MLA layer is whole on
 //! the GPU that owns its records, by turns ([`Schedule::owner`]); the other one skips its launches and gets the output.
+use crate::shared::bms_kernels::WRITER_POINTERS;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_ling33::families::ling33::{Ling33Attention, Ling33Config};
+use cuteafd_core::{MlaKvLayout, KV_BMS_MLA_CHANNELS};
+use cuteafd_loader_ling33::families::ling33::{cache::PAGE_ROWS, Ling33Attention, Ling33Config};
 use std::{collections::BTreeSet, ops::Range};
 
 /// A weight matrix that a row plane is multiplied with, in whatever form the package stores it.
@@ -146,6 +148,11 @@ pub enum Buf {
     /// Records and index keys of the `n`-th MLA layer.
     Records(usize),
     IndexKeys(usize),
+    /// BMS records: the BF16 rows of every request's open page for the `n`-th MLA layer, the slot in there of each row of a
+    /// step, and the rows of a prefill unit, from which its full pages are sealed. All layers share the last two.
+    OpenRows(usize),
+    OpenSlots,
+    LaunchRows,
     Weight(Weight),
     /// Two GPUs: this GPU's half of an output, before both are added.
     Half,
@@ -199,6 +206,9 @@ pub enum Value {
     PageStride,
     PoolWidth,
     PoolStride,
+    /// Numbers between the open rows of two request slots, and between two launch rows, which only prefill writes.
+    OpenStride(i64),
+    LaunchStride,
     /// Blocks of the launch that quantizes the experts' input.
     QuantizeBlocks,
     Fixed(i32),
@@ -231,6 +241,10 @@ pub enum Op {
     Tap { boundary: usize },
     /// Vocabulary logits of the requested rows of `Input`.
     Head,
+    /// Only with BMS records: turns the pages that a prefill unit completes in the `n`-th MLA layer into their final form.
+    /// Before the attention those that are full; `after` it the page with which the call ends. A decode step seals nothing
+    /// here, because its rows may still be rejected.
+    Seal { n: usize, after: bool },
     // Two GPUs.
     /// `Hidden` of GPU 0 on GPU 1.
     Share,
@@ -352,6 +366,7 @@ fn program(kernel: Kernel, pointers: &[(&'static str, Buf)], scalars: &[Value]) 
 struct Builder<'c> {
     cfg: &'c Ling33Config,
     gpus: usize,
+    kv: MlaKvLayout,
     ops: Vec<Op>,
     only: Vec<Option<usize>>,
     /// The GPU that alone runs what is pushed now.
@@ -383,8 +398,10 @@ impl Builder<'_> {
     /// `n` counts the KDA layers.
     fn kda(&mut self, layer: usize, n: usize) {
         let weight = |w: fn(usize) -> Weight| Buf::Weight(w(layer));
-        self.push(Op::ProjectStack { layer, matrices: vec![Matrix::Q, Matrix::K, Matrix::V], input: Buf::Input,
-            outputs: vec![Buf::KdaQ, Buf::KdaK, Buf::KdaV] });
+        // The INT8 kernels take two or four matrices. Decay and OutGate are BF16, leaving V on its own.
+        self.push(Op::ProjectStack { layer, matrices: vec![Matrix::Q, Matrix::K], input: Buf::Input,
+            outputs: vec![Buf::KdaQ, Buf::KdaK] });
+        self.project(layer, Matrix::V, Buf::Input, Buf::KdaV);
         self.project(layer, Matrix::Decay, Buf::Input, Buf::KdaDecay);
         self.project(layer, Matrix::OutGate, Buf::Input, Buf::KdaGate);
         self.project(layer, Matrix::Beta, Buf::Input, Buf::KdaBeta);
@@ -404,9 +421,16 @@ impl Builder<'_> {
         self.on = owner;
         self.project(layer, Matrix::QA, Buf::Input, Buf::QA);
         self.project(layer, Matrix::KvA, Buf::Input, Buf::KvA);
-        self.push(program(Kernel::RankPack, &[("q_a", Buf::QA), ("kv_a", Buf::KvA), ("q_norm", weight(Weight::QNorm)),
+        let mut writer = program(Kernel::RankPack, &[("q_a", Buf::QA), ("kv_a", Buf::KvA), ("q_norm", weight(Weight::QNorm)),
             ("kv_norm", weight(Weight::KvNorm)), ("slots", Buf::KvSlots), rope[0], rope[1], ("q_resid", Buf::QueryResidual),
-            ("kv_cache", Buf::Records(n))], &[Value::Rows, Value::RopeScale]));
+            ("kv_cache", Buf::Records(n))], &[Value::Rows, Value::RopeScale]);
+        if let (true, Op::Program { pointers, scalars, .. }) = (self.kv.is_bms(), &mut writer) {
+            pointers.extend(WRITER_POINTERS.iter().copied().zip([Buf::OpenRows(n), Buf::OpenSlots, Buf::LaunchRows]));
+            // A request slot has the open pages of all MLA layers of this GPU.
+            let layers = (0..self.cfg.mla_layers().len()).filter(|other| other % self.gpus == n % self.gpus).count();
+            scalars.splice(1..1, [Value::OpenStride((layers * PAGE_ROWS * KV_BMS_MLA_CHANNELS) as i64), Value::LaunchStride]);
+        }
+        self.push(writer);
         self.project(layer, Matrix::QB, Buf::QueryResidual, Buf::QueryRaw);
         self.push(program(Kernel::Absorb, &[("q_raw", Buf::QueryRaw), ("w_kc_t", weight(Weight::KeyUp)), rope[0], rope[1],
             ("query", Buf::Query)], &[Value::Rows, Value::RopeScale]));
@@ -423,8 +447,10 @@ impl Builder<'_> {
         self.push(program(Kernel::IndexExpand, &[("positions", Buf::SeqPositions), ("pools", Buf::Pools),
             ("pool_logical", Buf::PoolLogical), ("page_table", Buf::PageTable), ("indices", Buf::Indices),
             ("lengths", Buf::Lengths)], &[Value::Rows, Value::PageStride]));
+        if self.kv.is_bms() { self.push(Op::Seal { n, after: false }); }
         self.push(program(Kernel::Attention, &[("q", Buf::Query), ("kv_cache", Buf::Records(n)), ("indices", Buf::Indices),
             ("lengths", Buf::Lengths), ("out", Buf::Attention), ("scratch", Buf::Scratch)], &[Value::Rows, Value::PlanRows]));
+        if self.kv.is_bms() { self.push(Op::Seal { n, after: true }); }
         self.project(layer, Matrix::HeadGate, Buf::Input, Buf::GateLogits);
         self.push(program(Kernel::GateValues, &[("attn", Buf::Attention), ("w_vc_t", weight(Weight::ValueUp)),
             ("g_logits", Buf::GateLogits), ("out", Buf::Values)], &[Value::Rows]));
@@ -447,10 +473,13 @@ impl Builder<'_> {
 
 impl Schedule {
     /// The list that each of `gpus` GPUs runs. `taps`: the boundaries whose hidden states a drafter reads, as numbers
-    /// of layers.
-    pub fn new(cfg: &Ling33Config, gpus: usize, taps: &[usize]) -> Self {
+    /// of layers. Without BMS records.
+    pub fn new(cfg: &Ling33Config, gpus: usize, taps: &[usize]) -> Self { Self::over(cfg, gpus, taps, MlaKvLayout::Fp8) }
+
+    /// As [`Self::new`], for the records `kv`: with BMS pages the list also writes the rows of open pages, and seals.
+    pub fn over(cfg: &Ling33Config, gpus: usize, taps: &[usize], kv: MlaKvLayout) -> Self {
         assert!(matches!(gpus, 1 | 2), "Ling-3.3 runs on one or two GPUs");
-        let mut b = Builder { cfg, gpus, ops: Vec::new(), only: Vec::new(), on: None };
+        let mut b = Builder { cfg, gpus, kv, ops: Vec::new(), only: Vec::new(), on: None };
         b.push(Op::Embed);
         if gpus == 2 { b.push(Op::Share); }
         let entry = 0..b.ops.len();
@@ -498,6 +527,9 @@ impl Schedule {
         let exit = exit..b.ops.len();
         Self { ops: b.ops, only: b.only, layers, entry, exit }
     }
+
+    /// Whether units seal the pages of BMS records.
+    pub fn bms(&self) -> bool { self.ops.iter().any(|op| matches!(op, Op::Seal { .. })) }
 
     /// Whether GPU `gpu` runs launch `at`.
     pub fn runs_on(&self, at: usize, gpu: usize) -> bool { self.only[at].is_none_or(|only| only == gpu) }
