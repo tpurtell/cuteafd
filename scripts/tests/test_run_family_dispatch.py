@@ -5348,13 +5348,13 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
     """#1389: a server started without the launcher must not turn it on for a family that has not run it on hardware."""
     import re
 
-    on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
+    on = {path.parts[path.parts.index("families") + 1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/**/*.rs")
           if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
-    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2", "muse_glimmer", "nemochonk", "qwen4"}
+    assert on == {"ernie55_flash", "glm5", "glm54", "glm5_flash", "hy4_flash", "mimo_v2", "muse_glimmer", "nemochonk", "qwen3_5", "qwen4"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
                              str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on - {"qwen4"}), "qwen4_moe"], capture_output=True, text=True, check=True)
     # Dense Qwen asks for one more point, which includes this one. Of the two in qwen4's server only the MoE has it.
-    assert points.stdout.split() == [*["auto"] * 7, "1", "auto"]
+    assert points.stdout.split() == [*["auto"] * 8, "1", "auto"]
     more = {path.parent.name: found[1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
             if (found := re.search(r"fn boundaries_by_default\(&self\) -> usize \{ (\d+) \}", path.read_text()))}
     assert more == {"glm54": "1"}, "GLM-5.4's server adds one message boundary by itself"
@@ -5386,6 +5386,9 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
         path, json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text()), "meta-models/Muse-Glimmer-1.5-30B",
         "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra), id="muse_glimmer"),
     pytest.param(lambda path, extra: _nemochonk_launch(path, extra), id="nemochonk"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text()), "test/ernie",
+        "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=off\nADDR=127.0.0.1:8000\n" + extra), id="ernie55_flash"),
 ])
 def test_the_shared_start_snapshot_is_on_unless_turned_off(tmp_path: Path, launch) -> None:
     """#1389: unset leaves it to the server, whose default is on."""
@@ -5410,9 +5413,6 @@ def test_the_shared_start_snapshot_is_on_unless_turned_off(tmp_path: Path, launc
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}}, "thinkingmachines/Inkling-2-Mini",
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2_mini"),
-    pytest.param(lambda path, extra: _family_launch_result(
-        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text()), "test/ernie",
-        "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=off\nADDR=127.0.0.1:8000\n" + extra), id="ernie55_flash"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "minimax_m3_vl", "text_config": {"num_hidden_layers": 2, "moe_layer_freq": [0, 1]}}, "MiniMaxAI/MiniMax-M3.1-Flash",
         "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\n" + extra), id="minimax_m3"),
