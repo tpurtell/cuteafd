@@ -5,7 +5,7 @@
 use crate::families::kimi_k3::core::{FP8_DRAFT_HEAD_GROUP, K6_DRAFT_HEAD_GROUP};
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::placement::{
-    hop_buffer_bytes, plan_hops, residual_homes, AttentionClass, AttentionPlacement, Bytes2,
+    plan_hops, residual_homes, AttentionClass, AttentionPlacement, Bytes2,
     Demand, ExpertHome, ExpertRange, HopSpec, LayerAssignment, LayerMode, ModeBytes, MovableId,
     Placement, PoolLimits, ResidentWeights, Tp2Range,
 };
@@ -881,31 +881,19 @@ impl Recipe for KimiRecipe {
                 Component::allocation(owner, ByteCurve::fixed(fixed.bytes, self.maximum_pages), false, self.maximum_pages)
             });
         }
-        if self.hop_spec.row_bytes > 0 {
+        if self.gpus == 2 && self.hop_spec.row_bytes > 0 && self.hop_spec.rows > 0
+            && self.hop_spec.lanes > 0 && self.hop_spec.storage == cuteafd_loader_placement::placement::HopStorage::ReceiveSlots {
             for (option, modes) in profiles.iter().enumerate() {
                 let hops = plan_hops(modes, &self.hop_spec).map_err(|error| invalid(&error.to_string()))?;
-                let buffers = hop_buffer_bytes(&hops, &self.hop_spec, self.gpus)
-                    .ok_or(Refusal::Overflow("Kimi residual hop buffers"))?;
-                if self.gpus == 2 && self.hop_spec.rows > 0 && self.hop_spec.lanes > 0
-                    && self.hop_spec.storage == cuteafd_loader_placement::placement::HopStorage::ReceiveSlots {
-                    let layout = cuteafd_loader_placement::placement::HopLinkLayout::new(&hops, &self.hop_spec)
-                        .ok_or(Refusal::Overflow("Kimi hop control"))?;
-                    for mut component in layout.control_components(&format!("kimi.hops.{option}"),
-                        Lifetime::RESIDENT, self.maximum_pages) {
-                        if profiled { component.activation = Activation::choice(0, option); }
-                        contract.components.push(component);
-                    }
+                let layout = cuteafd_loader_placement::placement::HopLinkLayout::new(&hops, &self.hop_spec)
+                    .ok_or(Refusal::Overflow("Kimi hop layout"))?;
+                let prefix = format!("kimi.hops.{option}");
+                let mut components = layout.control_components(&prefix, Lifetime::RESIDENT, self.maximum_pages);
+                components.extend(layout.receive_components(&prefix, Lifetime::RESIDENT, self.maximum_pages));
+                if profiled {
+                    for component in &mut components { component.activation = Activation::choice(0, option); }
                 }
-                for (rank, &bytes) in buffers.iter().enumerate() {
-                    if bytes == 0 { continue; }
-                    let owner = Allocation::buffer(format!("residual hops.{option}.{rank}"),
-                        Location::coordinator(rank as u8), bytes, Lifetime::RESIDENT,
-                        Category::Transport, "residual hops");
-                    let mut component = Component::allocation(owner,
-                        ByteCurve::fixed(bytes, self.maximum_pages), false, self.maximum_pages);
-                    if profiled { component.activation = Activation::choice(0, option); }
-                    contract.components.push(component);
-                }
+                contract.components.extend(components);
             }
         }
         for arena in &self.arenas {
@@ -1054,9 +1042,14 @@ impl Recipe for KimiRecipe {
                         ResidentWeight::from_allocation(&allocation, ResidentWeights(owner.weights_at_first)),
                         ByteCurve::linear(owner.weights_at_first, owner.weights_per_page, self.maximum_pages)));
                 }
-                contract.components.push(Component::allocation(allocation,
-                    ByteCurve::linear(owner.bytes_at_first, owner.bytes_per_page, self.maximum_pages),
-                    false, self.maximum_pages));
+                // TP2 draft buffers can grow out of the shared small-request pool.
+                // Search their physical curves, then restore exact payloads in refine_shaped.
+                let granularity = if self.gpus == 2 && owner.bytes_per_page != 0 {
+                    SM120_ALLOCATION_GRANULARITY_BYTES
+                } else { 1 };
+                let curve = ByteCurve::linear_rounded(owner.bytes_at_first, owner.bytes_per_page,
+                    self.maximum_pages, granularity);
+                contract.components.push(Component::allocation(allocation, curve, false, self.maximum_pages));
             }
             // Both mount and push FP8 packing reuse one bounded device staging
             // owner outside the packed weight arena during DraftLoad only.
@@ -1084,6 +1077,9 @@ impl Recipe for KimiRecipe {
             &[allocation::GRAPH_RESERVE, allocation::CODE_OWNER,
                 allocation::CONTEXT_ESTIMATE, allocation::CONTEXT_MEASURED])?;
         contract.components.extend(self.shaped_components(request)?);
+        // Resolve the TP2 small-request pool at the selected page count. This includes
+        // per-request lane and context curves without enumerating placement combinations.
+        if self.gpus == 2 { contract.add_small_request_pool(); }
         Ok(contract)
     }
 }
@@ -1655,6 +1651,53 @@ mod tests {
     }
 
     #[test]
+    fn peer_exchange_rounds_one_receive_and_pools_the_words_on_each_gpu() -> anyhow::Result<()> {
+        use crate::families::kimi_k3::core::{CoreInventory, CoreSplit};
+        use cuteafd_loader_placement::formats::native_attention::NativeProjection;
+        let mut recipe = recipe();
+        recipe.gpus = 2;
+        recipe.owners.clear();
+        recipe.attention.fill(LayerMode::HeadSplit);
+        recipe.records_per_page = vec![0; 2];
+        recipe.records_by_layer.fill([0; 2]);
+        recipe.experts = None;
+        recipe.arenas.clear();
+        let mut native = CoreInventory::default();
+        native.native.insert("language_model.model.layers.0.self_attn.o_proj".into(),
+            NativeProjection { shape: [7168, 12288], split: CoreSplit::Input, fp8: false });
+        let shared = CoreInventory { shared_pmul_k2: true, ..Default::default() };
+        for (core, width) in [(CoreInventory::default(), 2), (native, 4), (shared, 4)] {
+            for (rows, diagnostics) in [(64, false), (640, true), (2752, false), (4096, true)] {
+                let demands = allocation::exchange_demands(&core, rows, diagnostics)?;
+                recipe.fixed = demands.iter().map(FixedOwner::ready).collect();
+                let contract = recipe.prepare(&single())?;
+                let facts = contract.facts(&vec![0; contract.variables.len()], 1)?;
+                let receive = (rows * 7168 * width) as u64;
+                let block = 2_u64 << 20;
+                let peak = if receive <= 1 << 20 { block } else { receive.next_multiple_of(block) + block };
+                let mut limits = budgets(&[(peak, peak); 2], 0, &[0; 2], &[])?;
+                let usage = evaluate(&facts, &limits)?;
+                assert!(usage.iter().all(|row| row.owned + row.opaque == peak));
+                for rank in 0..2 {
+                    let mut sizes = facts.allocations.iter().filter(|a| a.location == Location::coordinator(rank))
+                        .map(|a| a.bytes).collect::<Vec<_>>();
+                    sizes.sort_unstable();
+                    let mut expected = vec![256, 256, receive];
+                    if diagnostics {
+                        expected.push((2 * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>() as u64).max(256));
+                        expected.sort_unstable();
+                    }
+                    assert_eq!(sizes, expected);
+                    limits[rank as usize].logical_bytes -= 1;
+                    assert!(matches!(evaluate(&facts, &limits), Err(Refusal::Capacity { .. })));
+                    limits[rank as usize].logical_bytes += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn intake_tail_tracks_rank_planes_instead_of_the_lane_total() {
         let rings = cuteafd_core::SparkRings { max_frame_bytes: 64 << 20, depth: 8,
             slot_bytes: 8 << 20, alignment: 4096 };
@@ -1879,7 +1922,7 @@ mod tests {
             storage: recipe.hop_spec.storage, row_bytes: recipe.hop_spec.row_bytes,
         }]);
         assert!(!hops[0].charged());
-        assert_eq!(hop_buffer_bytes(&hops, &recipe.hop_spec, 2).unwrap(), [0, 0]);
+        assert_eq!(cuteafd_loader_placement::placement::hop_buffer_bytes(&hops, &recipe.hop_spec, 2).unwrap(), [0, 0]);
         let layout = cuteafd_loader_placement::placement::HopLinkLayout::new(&hops, &recipe.hop_spec).unwrap();
         assert!(layout.receive.iter().all(Vec::is_empty));
         let contract = recipe.prepare(&single()).unwrap();
@@ -1898,6 +1941,38 @@ mod tests {
             assert_eq!(controls[0].location, Location::coordinator(rank));
             assert_eq!(controls[0].lifetime, Lifetime::RESIDENT);
         }
+    }
+
+    #[test]
+    fn residual_hops_round_each_receive_for_the_selected_attention_profile() -> anyhow::Result<()> {
+        let mut recipe = recipe();
+        recipe.gpus = 2;
+        recipe.placement = AttentionPlacement::Layers;
+        recipe.attention.fill(LayerMode::Whole { gpu: 0, ffn: FfnMode::Split });
+        recipe.records_per_page = vec![64; 2];
+        recipe.experts = None;
+        recipe.arenas.clear();
+        recipe.hop_spec = HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
+            row_bytes: 7168 * 2, rows: 640, lanes: 1, entry_gpu: 0, head_gpu: 1,
+            terminal: cuteafd_loader_placement::placement::TerminalHome::Replicated };
+        toy_weight_owners(&mut recipe);
+        let contract = recipe.prepare(&single())?;
+        for (option, counts) in [[2, 0], [1, 1], [0, 2]].into_iter().enumerate() {
+            let mut choices = vec![0; contract.variables.len()];
+            choices[0] = option;
+            let facts = contract.facts(&choices, 1)?;
+            for (rank, count) in counts.into_iter().enumerate() {
+                let location = Location::coordinator(rank as u8);
+                let tails = facts.allocation_granularity.iter().filter(|owner|
+                    owner.location == location && owner.id.starts_with("kimi.hops.")).collect::<Vec<_>>();
+                assert_eq!(tails.len(), count);
+                for tail in tails {
+                    assert_eq!(tail.requests(), [640 * 7168 * 2]);
+                    assert_eq!(tail.bytes()?, 1280 << 10);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1933,12 +2008,31 @@ mod tests {
             assert_eq!(owners.len(), 1);
             assert_eq!(owners[0].bytes, 128);
         }
+        // The first legal page pair fits the small pool. At four pages each
+        // buffer is a separate 2 MiB backing with a 1.25 MiB runtime request.
+        for owner in &mut recipe.draft.as_mut().unwrap().owners {
+            owner.bytes_at_first = 320 << 10;
+            owner.bytes_per_page = 320 << 10;
+        }
+        let full = recipe.admit(single(), budget.clone()).unwrap();
+        for rank in 0..2 {
+            let location = Location::coordinator(rank);
+            assert_pooled_small_rounding(&full.solved, location);
+            let tail = full.solved.facts.allocation_granularity.iter().find(|o|
+                o.id == format!("draft.{rank}.tail")).unwrap();
+            assert_eq!(tail.requests(), [1280 << 10]);
+            assert_eq!(tail.bytes().unwrap(), 768 << 10);
+        }
         let request = |pool| Request { context: (128).into(), ..request_with(Some(pool)) };
         recipe.context = 128;
         recipe.pool = cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(128, Some(192), 64)).unwrap();
         assert!(recipe.admit(request(192), budget.clone()).is_err());
         recipe.pool = cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(128, Some(128), 64)).unwrap();
-        assert_eq!(recipe.admit(request(128), budget).unwrap().solved.pool_tokens, 128);
+        let pair = recipe.admit(request(128), budget).unwrap();
+        assert_eq!(pair.solved.pool_tokens, 128);
+        for rank in 0..2 {
+            assert!(assert_pooled_small_rounding(&pair.solved, Location::coordinator(rank)) >= 640 << 10);
+        }
     }
 
     #[test]

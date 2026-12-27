@@ -195,6 +195,34 @@ impl KimiRecipe {
                 solved.facts.allocations.push(root);
             }
         }
+        if self.gpus == 2 {
+            if let Some(base) = &self.draft {
+                let draft = if base.homes.is_empty() { base } else {
+                    base.homes.iter().find(|(home, _)| Some(home.gpu) == solved.decisions.draft_home)
+                        .map(|(_, draft)| draft.as_ref()).ok_or_else(|| invalid("selected draft home missing"))?
+                };
+                let pages = solved.pool_tokens / solved.pool_page_rows;
+                for (index, owner) in draft.owners.iter().enumerate() {
+                    if owner.bytes_per_page == 0 { continue; }
+                    let bytes = ByteCurve::linear(owner.bytes_at_first, owner.bytes_per_page, self.maximum_pages).at(pages)?;
+                    let id = format!("draft.{index}");
+                    let root = solved.facts.allocations.iter_mut().find(|a| a.id == id)
+                        .ok_or_else(|| invalid("draft buffer missing from selected receipt"))?;
+                    if root.location != Location::coordinator(owner.gpu) || root.bytes != sm120_request_backing(bytes)? {
+                        return Err(invalid("draft backing differs from search"));
+                    }
+                    root.shape = vec![bytes];
+                    if root.bytes != bytes {
+                        root.bytes = bytes;
+                        solved.facts.allocation_granularity.push(AllocationGranularity {
+                            id: format!("{id}.tail"), location: root.location, lifetime: root.lifetime,
+                            backings: vec![GranularityBacking { backing: id, requests: vec![bytes] }],
+                            evidence: GranularityEvidence::IndependentLarge,
+                        });
+                    }
+                }
+            }
+        }
         let after = evaluate(&solved.facts, &solved.budgets)?;
         if before.len() != after.len() || before.iter().zip(&after).any(|(a, b)|
             a.budget != b.budget || a.phase != b.phase || a.available != b.available

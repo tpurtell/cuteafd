@@ -546,7 +546,7 @@ mod tests {
                     "--prefix-cache-mark-mib", "768", "--max-context-tokens", "32768", "--host-cache-bytes", host,
                     "--pool-tokens", "2097152", "--rtx-expert-layers", "auto", "--core-view", "k8-compact"]);
                 let args = args(&extra)?;
-                let caps = vec![96 << 30; gpus];
+                let caps = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus];
                 let remote_caps = vec![115 << 30; sparks];
                 // The CPU request publishes the resolved prefix entry count.
                 // The other serving facts are deliberately withheld until
@@ -559,7 +559,7 @@ mod tests {
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
-                layout.weight_budget_bytes = cuteafd_loader_placement::placement::ResidentWeights::DEFAULT_LIMIT.0;
+                layout.weight_budget_bytes = layout.rtx_bytes[0];
                 layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
                 layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
@@ -694,14 +694,14 @@ mod tests {
             // Pure geometry seam only; actual capability is tested against the
             // sealed native artifact below, not simulated by this test.
             let formats = KvFormats { draft: DsparkRingKvLayout::Bf16, ..KvFormats::DEFAULT };
-            let caps = vec![96 << 30; gpus];
+            let caps = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus];
             let remote = vec![115 << 30; sparks];
             let (served, prefill) = a.request_with_formats(&cfg, CoreView::K8Compact, caps.clone(),
                 remote.clone(), Default::default(), formats)?;
             let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
             let layout = options.layout.as_mut().unwrap();
             layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote;
-            layout.weight_budget_bytes = cuteafd_loader_placement::placement::ResidentWeights::DEFAULT_LIMIT.0;
+            layout.weight_budget_bytes = layout.rtx_bytes[0];
             layout.ernie_mla_kv = formats.mla;
             layout.ernie_draft_kv = formats.draft;
             layout.native_mtp_layers = cfg.dspark_stages();

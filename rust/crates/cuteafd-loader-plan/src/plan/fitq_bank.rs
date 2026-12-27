@@ -295,15 +295,7 @@ impl RoutedLayout {
             self.geometry.swiglu_limit(),
             self.geometry.key()
         );
-        let expected_activation = match self.geometry.activation() {
-            cuteafd_core::FfnActivation::SiluBf16Product { .. }
-            | cuteafd_core::FfnActivation::SiluFp32Once => "silu",
-            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
-            cuteafd_core::FfnActivation::Situ { .. } => "situ",
-            cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
-            cuteafd_core::FfnActivation::Relu2 => "relu2",
-            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-        };
+        let expected_activation = self.geometry.activation().exl3_manifest_name();
         if let Some(activation) = manifest.get("activation") {
             ensure!(
                 activation == expected_activation,
