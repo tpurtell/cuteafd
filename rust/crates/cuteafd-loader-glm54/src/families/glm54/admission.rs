@@ -4,46 +4,22 @@ use super::{
     catalog::VISION,
     draft::{DraftRequest, LoopDrafter},
     launch::Launch,
-    placement::{spark_links, spark_location, Admitted, Draft, Glm54Inputs, Shortfall},
+    placement::{spark_links, Admitted, Draft, Glm54Inputs, Shortfall},
     LayerPlan, MarkLayout,
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::{
     graph_reserve::{self, WorkingSet},
-    inventory::loaded_code_allowance,
-    planner::{serving::HostPrefixOwners, Baseline, Budget, Context, Location, Phase, Refusal},
-    reserve, ArchContext, Onboard, PoolFacts, PoolMemory, ResidentWeights,
+    fitq2_admission::{budgets_and_code, lacks_memory},
+    planner::{serving::HostPrefixOwners, Context, Refusal},
+    Onboard, PoolFacts, PoolMemory, ResidentWeights,
 };
 use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_placement::shared::dense_read::MountLoad;
 use cuteafd_loader_plan::{plan::MediaMode, placement::still_encoder::StillEncoder};
 
-#[derive(Debug, Clone)]
-pub enum Cards {
-    /// Bytes of each planned card.
-    Planned(Vec<u64>),
-    Measured(Vec<MeasuredCard>),
-}
-
-/// One card before any weight is on it.
-#[derive(Debug, Clone, Copy)]
-pub struct MeasuredCard {
-    pub physical: u64,
-    pub limit: u64,
-    pub free: u64,
-    /// Program code that is not loaded yet.
-    pub pending_code: u64,
-}
-
-impl Cards {
-    fn capacities(&self) -> Vec<u64> {
-        match self {
-            Self::Planned(cards) => cards.clone(),
-            Self::Measured(cards) => cards.iter().map(|card| card.physical.min(card.limit)).collect(),
-        }
-    }
-}
+pub use cuteafd_loader_placement::placement::fitq2_admission::{Cards, MeasuredCard};
 
 /// Everything about a launch that its programs don't fix.
 pub struct FactsRequest<'a> {
@@ -83,14 +59,6 @@ pub fn graph_working_set(plan: &LayerPlan, gpus: usize, gpu: usize, decode_rows:
     WorkingSet { w1: scaled(first), step_growth: scaled(step), capture_growth: 4 * MIB }
 }
 
-fn budget(id: String, locations: Vec<Location>, physical: u64, limit: u64, headroom: u64, baseline: Baseline) -> Budget {
-    Budget { id, locations, physical_bytes: physical, logical_bytes: limit, headroom, baseline }
-}
-
-fn forecast(occupied: u64, source: &str, assumed: bool) -> Baseline {
-    Baseline::Forecast { occupied, source: source.into(), assumed }
-}
-
 pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let launch = request.launch;
     let (cfg, shape, gpus) = (&launch.catalog.cfg, launch.shape, launch.shape.gpus);
@@ -116,7 +84,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     // The host keeps the pages and snapshots of both cards.
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows, page_bytes: page * gpus as u64,
         mark_bytes: mark * gpus as u64, draft_bytes: 0, draft_page_bytes: 0 };
-    let (host_total, host_available) = request.host;
+    let host_total = request.host.0;
     let quota = if !host_cache { 0 } else {
         geometry.resolve(request.host_cache_bytes, context.maximum, shape.sequences as u64, host_total, geometry.chunk_bytes())
             .context("the host prefix cache of GLM-5.4 does not fit its quota")?
@@ -127,31 +95,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
             entries, mark, request.prefix_mark_budget, quota > 0)),
     };
 
-    let programs = launch.program_set();
-    let (mut budgets, mut code) = (Vec::new(), Vec::new());
-    for gpu in 0..gpus {
-        let location = vec![Location::coordinator(gpu as u8)];
-        let headroom = reserve::gpu("glm54");
-        match &request.cards {
-            Cards::Planned(cards) => {
-                let arch = ArchContext::for_device("sm_120", cards[gpu]);
-                code.push(loaded_code_allowance("glm54", "fitq2", gpus == 2, gpu as u8, arch, Some(&programs)).bytes);
-                budgets.push(budget(format!("rtx{gpu}"), location, cards[gpu], cards[gpu], headroom,
-                    forecast(arch.context_bytes, "CUDA context of the card", true)));
-            }
-            Cards::Measured(cards) => {
-                let card = cards[gpu];
-                code.push(card.pending_code);
-                budgets.push(budget(format!("rtx{gpu}"), location, card.physical, card.limit, headroom,
-                    Baseline::Sampled { free: card.free, phase: Phase::Load, source: "GLM-5.4 sample before weights".into() }));
-            }
-        }
-    }
-    budgets.extend(request.sparks.iter().enumerate().map(|(rank, &bytes)| budget(format!("spark{rank}"), vec![spark_location(rank)],
-        bytes, bytes, reserve::spark(), forecast(0, "Spark worker owned by the serving process", false))));
-    budgets.push(budget("host".into(), vec![Location::HOST, Location::PINNED], host_total, host_total,
-        reserve::host(host_total, reserve::DEFAULT_HOST_FLOOR),
-        forecast(host_total.saturating_sub(host_available), "host memory in use outside CuteAFD", false)));
+    let (budgets, code) = budgets_and_code("glm54", "GLM-5.4", &request.cards,
+        &request.sparks, request.host, &launch.program_set());
 
     let graph_reserve = (0..gpus).map(|gpu| Ok(if !request.decode_graphs { graph_reserve::disabled(gpu) } else {
         graph_reserve::current_working_set(gpu, graph_working_set(&launch.plan, gpus, gpu, shape.decode_rows))?
@@ -210,12 +155,6 @@ impl std::fmt::Display for TooSmall {
 }
 
 impl std::error::Error for TooSmall {}
-
-/// Whether more memory could change the answer.
-fn lacks_memory(refusal: &Refusal) -> bool {
-    matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
-        | Refusal::ResidentWeightLimit { .. })
-}
 
 fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
     let layout = match (gpus, sparks) {
