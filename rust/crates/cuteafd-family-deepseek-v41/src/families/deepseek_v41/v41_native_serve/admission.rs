@@ -3,7 +3,7 @@ pub use crate::shared::memory::budget::LocalLayers;
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_deepseek::placement::families;
-pub(super) use families::deepseek_v41::admission::spark_expert_layers;
+pub(super) use families::deepseek_v41::admission::{SparkBootstrap, spark_expert_layers};
 use crate::families::deepseek_v41::v41_core_matrix;
 
 #[cfg(test)]
@@ -1928,6 +1928,7 @@ pub(super) fn adopt_measured_pool<'a>(
     args: &crate::cli::NativeServeArgs,
     admitted: &mut Admitted,
     draft: bool,
+    bootstrap: SparkBootstrap,
 ) -> Result<(u32, StagedPrefix<'a>)> {
     use cuteafd_ffi::memory_ledger::{Space, snapshot};
     use families::deepseek_v41::admission::{adopt_measured, untracked_ready_owners, whole_gpu_reserve};
@@ -1952,7 +1953,7 @@ pub(super) fn adopt_measured_pool<'a>(
         let facts = &admitted.solved.facts;
         let arenas = families::deepseek_v41::admission::pre_pool_tails(facts, gpu as u8)?;
         let backing = backing::additional(rounding, arenas, &[])?;
-        let named = untracked_ready_owners(facts, gpu as u8)?;
+        let named = untracked_ready_owners(facts, gpu as u8, bootstrap)?;
         let unattributed = used
             .saturating_sub(tracked)
             .saturating_sub(named)
@@ -2555,7 +2556,8 @@ mod admission_tests {
                 let actual = blas_for(&overridden.solved.facts, gpu);
                 assert_eq!(actual, expected,
                     "gpu{gpu} GPU_RESERVE={reserve}: SM120 blas_occupancy must persist");
-                let untracked = families::deepseek_v41::admission::untracked_ready_owners(&overridden.solved.facts, gpu)?;
+                let untracked = families::deepseek_v41::admission::untracked_ready_owners(
+                    &overridden.solved.facts, gpu, SparkBootstrap::Complete)?;
                 assert!(untracked >= occupied[gpu as usize] + expected.0 + expected.1,
                     "gpu{gpu} GPU_RESERVE={reserve}: untracked_ready_owners ({untracked}) must include sampled base + BLAS occupancy");
             }

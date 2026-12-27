@@ -1015,7 +1015,8 @@ fn worker(
             "local RTX experts ready");
     }
     admission::startup_phase(&lib, "v41/local-experts", device_total)?;
-    let (context, staged_prefix) = admission::adopt_measured_pool(&lib, &args, &mut pool, draft.is_some())?;
+    let (context, staged_prefix) = admission::adopt_measured_pool(
+        &lib, &args, &mut pool, draft.is_some(), admission::SparkBootstrap::Pending)?;
     args.max_context_tokens = context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
