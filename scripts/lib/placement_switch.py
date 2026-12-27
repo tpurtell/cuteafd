@@ -87,8 +87,10 @@ def state(root):
 
 def release(root, token):
     doc = read(directory(root, "placement-sets/releases") / hexdigest(token), token)
-    # Releases sealed before #1478 also carry "pmul"; keep them readable so
-    # historical records trigger an ordinary fingerprint mismatch instead of a ValueError.
+    # Releases sealed before #1478 also carry "pmul". Keep them parseable (shape-checked
+    # only; PMUL artifacts are retired and not verified here) so callers such as
+    # placement_publications.grouped() and --resume-promotion can read historical records
+    # and reject them via ordinary `fingerprints` mismatch instead of crashing with ValueError.
     if (set(doc) - {"pmul"} != {"schema", "head", "set", "receipt", "selection", "toolchain", "plan", "discovery", "fingerprints"}
             or type(doc["schema"]) is not int or doc["schema"] != 1
             or set(doc["fingerprints"]) != {"all", "v4"}):
@@ -197,6 +199,8 @@ def install(root, token, stage=None, *, deep=False):
     """Install groups first, then the set, then its release. Conflicts never replace a winner."""
     source = stage or root
     doc = release(source, token)
+    # Never stage a new release containing retired "pmul" metadata; non-staged install()
+    # still reads historical ACTIVE releases so grouped() can compare doc["fingerprints"].
     if stage and "pmul" in doc:
         raise ValueError("legacy pmul placement release cannot be staged")
     name = "placement-sets/sets/" + doc["set"]
