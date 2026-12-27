@@ -8,15 +8,14 @@ impl<'a> MimoEngine<'a> {
         let layers = ranks[0].layers().to_vec();
         ensure!(layers == ranks[1].layers() && !layers.is_empty(), "MiMo TP2 halves disagree");
         let rows = self.prefill_rows.max(self.decode_rows());
-        let route_bytes = (rows * self.cfg.topk * 4).next_multiple_of(16) * 2;
-        let route_sizes = [vec![(self.decode_rows() * self.cfg.topk * 4).next_multiple_of(16) * 2; 2],
-            vec![route_bytes; 2 * self.prefill_waves()]].concat();
+        let route_sizes = cuteafd_loader_mimo_v2::placement::families::mimo_v2::admission::route_slot_bytes(
+            rows as u64, self.cfg.topk as u64, self.prefill_waves() as u64, self.decode_rows() as u64)?;
         let routes = {
             let _owner = cuteafd_ffi::memory_ledger::owner("mimo/transport/tp2-routes");
             let routes = PeerExchange::new_abortable_sized(self.library,
             [RankDevice { device: self.device, stream: self.stream },
              RankDevice { device: self.peer.as_ref().context("MiMo peer")?.device, stream: self.stream_of(1) }],
-            &route_sizes, (self.decode_rows() * self.cfg.topk * 4).next_multiple_of(16) * 2)?;
+            &route_sizes, route_sizes[0])?;
             let planned = cuteafd_loader_mimo_v2::placement::families::mimo_v2::route_exchange_bytes(
                 rows as u64, self.cfg.topk as u64, self.prefill_waves() as u64, self.decode_rows() as u64)?;
             let diagnostics = if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {

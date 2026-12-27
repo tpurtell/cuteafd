@@ -5219,11 +5219,7 @@ fn glmf_tp2_dflash_preserves_selected_prefill_options() {
         "dflash_config":{"target_layer_ids":[0,8,16,24,32], "conv_group_size":16,
             "conv_kernel_size":2, "mask_token_id":0, "selector_rank":256,
             "selector_top_k":16, "block_size":8}});
-    std::fs::write(draft.path().join("config.json"), config.to_string()).unwrap();
-    let geometry = cuteafd_loader_plan::draft_physical::GlmDflashConfig::read(draft.path()).unwrap();
-    let tensors = geometry.tensor_shapes().into_iter().map(|(name, shape)| t(name, "BF16", &shape))
-        .collect::<Vec<_>>();
-    write_safetensors(&draft.path().join("model.safetensors"), &tensors);
+    cuteafd_loader_glm5_flash::plan::testing::write_drafter(draft.path(), &config);
     for ranks in [0, 4] {
         let mut options = PlanOptions { attention_placement: Some(AttentionPlacement::Heads),
             layout: Some(layout::LayoutOptions {
@@ -5287,7 +5283,7 @@ fn glm5_flash_layout_uses_physical_candidate_scratch_without_double_counting_ove
         "dflash_config":{"target_layer_ids":[0,8,16,24,32], "conv_group_size":16,
             "conv_kernel_size":2, "mask_token_id":0, "selector_rank":256,
             "selector_top_k":16, "block_size":8}});
-    std::fs::write(draft.path().join("config.json"), config.to_string()).unwrap();
+    cuteafd_loader_glm5_flash::plan::testing::write_drafter(draft.path(), &config);
     for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
         let mut options = layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![32 << 30, 96 << 30], concurrency:8,

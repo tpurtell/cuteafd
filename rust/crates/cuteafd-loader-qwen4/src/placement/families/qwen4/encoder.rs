@@ -8,6 +8,24 @@ use cuteafd_core::memory_layout::Category;
 
 pub use cuteafd_loader_placement::{placement::shared_helpers::qwen_vision_scratch_bytes, placement::shared_helpers::qwen_vision_weight_bytes, placement::shared_helpers::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH, placement::shared_helpers::QWEN4_MOE_VISION_OUTPUT_WIDTH};
 
+/// Only workers participating in the expert launch can host a Spark tower.
+pub fn validate_tower_home(encoder: &EncoderPlacement, rtx: usize, sparks: usize) -> Result<()> {
+    match encoder.kind {
+        EncoderKind::Rtx { gpu } => ensure!(gpu < rtx && encoder.replicas.is_empty(),
+            "Qwen4 MoE serving vision rank {gpu} outside {rtx}-RTX coordinator topology or has Spark replicas"),
+        EncoderKind::Spark { .. } => {
+            ensure!(sparks > 0, "Qwen4 MoE Spark vision placement requires Spark expert peers (--peers)");
+            let ranks = encoder.spark_ranks();
+            let unique: std::collections::BTreeSet<_> = ranks.iter().copied().collect();
+            ensure!(unique.len() == ranks.len() && ranks.iter().all(|&rank| rank < sparks),
+                "Qwen4 MoE Spark vision ranks {ranks:?} must be unique indices in 0..{sparks}");
+        }
+        EncoderKind::SparkIdle { .. } => anyhow::bail!("Qwen4 MoE serving vision does not support SparkIdle placement"),
+        EncoderKind::Off => {}
+    }
+    Ok(())
+}
+
 /// Exact `RESIDENT` Spark media owners derived directly from [`QwenEncoders::extend`] for one
 /// selected physical Spark rank (weights arena + scratch arena + SM121 cuBLAS handle/first-use).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +87,8 @@ pub fn rtx_planned_vision(placement: &EncoderPlacement, gpu: usize, gpus: usize)
     planned_owners(placement, gpus, Location::coordinator(u8::try_from(gpu)?), Phase::Ready)
 }
 
-/// Derive exact `Phase::Load`-live Spark vision owner bytes for `rank` from the shared
-/// [`QwenEncoders::extend`] contract (never a parallel formula).
-pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result<SparkPlannedVision> {
+/// Keep the individual buffer names and SM121 handle and first-use charges for memory reports.
+pub(crate) fn spark_vision_owners(placement: &EncoderPlacement, rank: usize) -> Result<(Vec<Allocation>, Vec<Allowance>)> {
     ensure!(
         placement.spark_ranks().contains(&rank),
         "Spark rank {rank} is not selected by encoder placement {:?}",
@@ -79,7 +96,13 @@ pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result
     );
     let spark_rank = u8::try_from(rank).context("Spark encoder rank exceeds u8")?;
     let target = Location { device: Device::Spark(spark_rank), domain: Domain::Managed };
-    let (buffers, blas) = planned_owners(placement, 0, target, Phase::Load)?;
+    planned_owners(placement, 0, target, Phase::Load)
+}
+
+/// Derive exact `Phase::Load`-live Spark vision owner bytes for `rank` from the shared
+/// [`QwenEncoders::extend`] contract (never a parallel formula).
+pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result<SparkPlannedVision> {
+    let (buffers, blas) = spark_vision_owners(placement, rank)?;
     let bytes = |category| buffers.iter().filter(|owner| owner.category == category).map(|owner| owner.bytes).sum::<u64>();
     let (weights_bytes, scratch_bytes) = (bytes(Category::Weights), bytes(Category::Workspace));
     let blas_bytes = blas.iter().map(|owner| owner.bytes).sum::<u64>();

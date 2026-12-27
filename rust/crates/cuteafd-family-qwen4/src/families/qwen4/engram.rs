@@ -166,63 +166,13 @@ pub(super) fn probe_spark_leftovers(
     peers: &[SocketAddr],
     serving_encoder: Option<&cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    use crate::shared::placement::preweight::{MediaOwner, PostMedia};
-    use cuteafd_loader_qwen4::placement::families::qwen4::encoder;
-
     let peer_strings: Vec<String> = peers.iter().map(SocketAddr::to_string).collect();
     let preweight = SparkPreweight::probe(&peer_strings, Duration::from_secs(30))?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-    let spark_reserve = cuteafd_loader_placement::placement::reserve::spark();
-    let media_owners: Vec<(usize, encoder::SparkPlannedVision, Box<dyn Fn(PostMedia) -> Result<u64>>)> =
-        if let Some(enc) = serving_encoder.filter(|enc| !enc.spark_ranks().is_empty()) {
-            let mut owners = Vec::new();
-            for rank in enc.spark_ranks() {
-                let planned = encoder::spark_planned_vision(enc, rank)?;
-                let placement = enc.clone();
-                owners.push((
-                    rank,
-                    planned,
-                    Box::new(move |sample: PostMedia| {
-                        Ok(encoder::reconcile_spark_post_media_preweight_free(
-                            &placement,
-                            rank,
-                            sample.physical_bytes,
-                            sample.pre_media_free,
-                            sample.post_media_free,
-                            sample.media_reserved_bytes,
-                        )?
-                        .reconciled_pre_media_free)
-                    }) as Box<dyn Fn(PostMedia) -> Result<u64>>,
-                ));
-            }
-            owners
-        } else {
-            Vec::new()
-        };
-    let media_refs: Vec<MediaOwner<'_>> = media_owners
-        .iter()
-        .map(|(rank, planned, reconcile)| MediaOwner {
-            rank: *rank,
-            planned_vision_bytes: Some(planned.total_resident_bytes()),
-            planned_native_ledger_bytes: Some(planned.native_ledger_bytes()),
-            planned_blas_bytes: Some(planned.blas_bytes),
-            reconcile: reconcile.as_ref(),
-        })
-        .collect();
-    let (budgets, _) = preweight.budgets_with_witness(
-        peers.len(),
-        &media_refs,
-        policy.spark_cap,
-        spark_reserve,
-    )?;
-    let mut leftovers = Vec::with_capacity(budgets.len());
-    for (rank, budget) in budgets.iter().enumerate() {
-        let mut avail = budget.available()?;
-        if let Some((_, planned, _)) = media_owners.iter().find(|(r, _, _)| *r == rank) {
-            avail = avail.saturating_sub(planned.total_resident_bytes());
-        }
-        leftovers.push(avail);
-    }
+    let (budgets, witnesses) = super::media::spark_budgets(&preweight, peers.len(), serving_encoder, policy.spark_cap)?;
+    let leftovers = budgets.iter().zip(&witnesses)
+        .map(|(budget, witness)| super::media::expert_budget(budget, witness))
+        .collect::<Result<Vec<_>>>()?;
     Ok((leftovers, preweight.sessions()))
 }
 

@@ -212,9 +212,10 @@ pub fn owned_mla(cfg: &GlmNextConfig, layers: usize, ranks: usize, whole: bool) 
 }
 
 pub fn receive_suffix_bytes(rows: usize, hidden: usize, waves: usize, output_shard: bool) -> Result<usize> {
-    (if output_shard { 6usize } else { 4 }).checked_mul(waves)
+    use crate::serving_capacity::glmf_graphs::{CORE_PARTIAL_BYTES, peer_slots};
+    usize::try_from(peer_slots(1, output_shard) * CORE_PARTIAL_BYTES)?.checked_mul(waves)
         .and_then(|n| n.checked_mul(rows)).and_then(|n| n.checked_mul(hidden))
-        .and_then(|n| n.checked_mul(2)).context("Flash K6 receive overflow")
+        .context("Flash K6 receive overflow")
 }
 impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +482,9 @@ impl CoreCharges {
                 Category::Workspace, group, bytes, Basis::Exact).with_requests(layout.allocations.clone()))
         }).collect()
     }
+
+    /// Whether a core matrix is split at its input, so that the exchange between the cards carries its partials too.
+    pub fn split_input(&self) -> bool { self.ranks.iter().any(|rank| rank.receive_suffix > 0) }
 
     pub fn bytes(&self, hidden: usize) -> Result<Vec<u64>> { self.ranks.iter().map(|r| r.bytes(hidden)).collect() }
 

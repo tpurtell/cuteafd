@@ -38,6 +38,13 @@ fn native_attention(layer: &GlmfLayer<'_>) -> bool {
         w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
         || layer.attention_share.split() && layer.attention_native.contains_key("self_attn.o_proj")
 }
+/// Whether a core matrix of `layers` is split at its input, so that its partials cross between the cards.
+pub(super) fn split_input<'l, 'a: 'l>(layers: impl IntoIterator<Item = &'l GlmfLayer<'a>>) -> bool {
+    layers.into_iter().any(|layer|
+        layer.core.values().any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
+            || layer.attention_native.values().any(|w| w.layout.ranks > 1
+                && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input))
+}
 fn rank_order<T>(rank: usize, local: T, peer: T) -> (T, T) {
     if rank == 0 { (local, peer) } else { (peer, local) }
 }
@@ -348,16 +355,9 @@ impl<'a> GlmfEngine<'a> {
             ensure!(layout.retained_rows == if layout.stages.is_none() { 0 } else {
                 self.decode_rows + self.prefill_rows * self.prefill_waves }, "Flash K6 retained slots differ from admission");
             if self.ranks() == 2 {
-                let prefix = self.prefill_rows.max(self.decode_rows) * self.cfg.hidden * self.partial_bytes();
-                let suffix = self.exchange()?.slot_bytes().checked_sub(prefix).context("Flash K6 exchange prefix")?;
+                let suffix = self.exchange()?.slot_bytes().checked_sub(self.core_receive_offset()?).context("Flash K6 exchange prefix")?;
                 let rows = self.prefill_rows.max(self.decode_rows);
-                let expected_suffix = if admitted.ranks.iter().flat_map(|r| &r.body)
-                    .any(|w| w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input)
-                    || self.weights.layers.iter().chain(self.peer.iter().flat_map(|p| p.layers.iter()))
-                        .any(|l| l.attention_native.values().any(|w| w.layout.ranks > 1 && w.layout.split == cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input)) {
-                    rows * self.cfg.hidden * 2
-                } else { 0 };
-                ensure!(suffix == expected_suffix, "Flash K6 exchange slot suffix differs from admission");
+                ensure!((suffix > 0) == admitted.split_input(), "Flash K6 exchange slot suffix differs from admission");
                 let allocated = if suffix == 0 { 0 } else {
                     cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::receive_suffix_bytes(
                         rows, self.cfg.hidden, self.prefill_waves, self.kda_output_shard)?
@@ -401,8 +401,8 @@ impl<'a> GlmfEngine<'a> {
     fn core_buffer(ptr: *mut c_void, bytes: usize, device: i32) -> Buffer { Buffer { ptr, bytes, device_id: device, flags: 0 } }
     fn core_received(&self, rank: usize, slot: usize, rows: usize) -> Result<Buffer> {
         let exchange = self.exchange()?;
-        let prefix = self.prefill_rows.max(self.decode_rows) * self.cfg.hidden * self.partial_bytes();
-        let bytes = rows * self.cfg.hidden * 2;
+        let prefix = self.core_receive_offset()?;
+        let bytes = usize::try_from(glmf_graphs::peer_slot_bytes(rows as u64, self.cfg.hidden as u64, glmf_graphs::CORE_PARTIAL_BYTES))?;
         ensure!(prefix + bytes <= exchange.slot_bytes(), "Flash K6 receive suffix not admitted");
         Ok(Self::core_buffer(exchange.recv(rank, slot)?.wrapping_byte_add(prefix), bytes, exchange.device(rank)))
     }

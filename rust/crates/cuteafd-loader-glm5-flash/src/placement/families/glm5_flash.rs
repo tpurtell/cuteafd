@@ -554,18 +554,11 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
                     + g.glmf_pool_mark_backing_unit_bytes(i.pool_marks)) * cuteafd_loader_placement::serving_capacity::GLMF_POOL_MARK_RESERVED_UNITS, Basis::Formula));
         }
         if ranks == 2 {
-            let slots = prefill_lanes as usize * if i.representation.output_shard { 6 } else { 4 };
-            let slot = rows.checked_mul(i.cfg.hidden)
-                .and_then(|n| n.checked_mul(i.partial_bytes as usize + if suffix > 0 { 2 } else { 0 }))
-                .ok_or(PlacementError::Overflow("GLM Flash peer slot"))?;
-            let layout = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(slots, slot, false)
-                .map_err(|_| PlacementError::Inventory("GLM Flash peer storage"))?;
-            let mut requests = vec![layout.receive_bytes as u64; slots];
-            requests.push(layout.control_bytes as u64);
-            let bytes = requests.iter().try_fold(0u64, |sum, &n| sum.checked_add(n))
-                .ok_or(PlacementError::Overflow("GLM Flash peer exchange"))?;
-            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport,
-                "peer exchange", bytes, Basis::Exact).with_requests(requests));
+            let requests = glmf_graphs::peer_exchange_requests(prefill_lanes, rows as u64, i.cfg.hidden as u64,
+                glmf_graphs::peer_value_bytes(i.partial_bytes == 4, suffix > 0), i.representation.output_shard)
+                .map_err(|_| PlacementError::Overflow("GLM Flash peer exchange"))?;
+            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport, "peer exchange",
+                requests.iter().sum(), Basis::Exact).with_requests(requests));
             // new_abortable owns a separate 256-byte word on each exchange end.
             // CUDA publisher streams/function loading are driver costs, not payload storage.
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Transport,
@@ -1118,6 +1111,29 @@ pub mod tests {
     /// Every coordinator device charges the launch's whole graph reserve as
     /// one fixed opaque owner, before KV sizing, with the launch's own
     /// lag-8 working set plus its reserve margin behind it.
+    /// The driver rounds each request above 1 MiB up to 2 MiB. With 2752 rows of 4 bytes per value a slot has 43 MiB.
+    #[test]
+    fn the_exchange_between_two_cards_charges_the_rounding_of_every_slot() {
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(4)).unwrap();
+        for (rows, output_shard, tail) in [(4096u64, false, 0u64), (4096, true, 0), (2752, false, 12 << 20), (2752, true, 18 << 20)] {
+            let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+            (input.prefill_rows, input.prefill_lanes, input.partial_bytes) = (rows, 3, 4);
+            input.representation.output_shard = output_shard;
+            let requests = glmf_graphs::peer_exchange_requests(3, rows, 4096, 4, output_shard).unwrap();
+            assert_eq!(requests.len(), if output_shard { 18 } else { 12 } + 1);
+            let physical: u64 = requests.iter().map(|&n| if n > 1 << 20 { n.next_multiple_of(2 << 20) } else { n }).sum();
+            let facts = contract(&input).unwrap().solved.facts;
+            for rank in 0..2 {
+                let owner = facts.allocations.iter().find(|a| a.group == "peer exchange"
+                    && a.location == planner::Location::coordinator(rank)).unwrap();
+                let rounding: u64 = facts.allocation_granularity.iter().filter(|t| t.backings.iter().any(|b| b.backing == owner.id))
+                    .map(|t| t.bytes().unwrap()).sum();
+                assert_eq!((owner.bytes, rounding, owner.bytes + rounding), (requests.iter().sum(), tail, physical),
+                    "card {rank}, {rows} rows, output shard {output_shard}");
+            }
+        }
+    }
+
     #[test]
     fn contract_graph_reserve_is_one_fixed_opaque_owner_per_device() {
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();

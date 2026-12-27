@@ -1468,7 +1468,9 @@ fn tp2_peer_charges_each_wave_and_decode_slot_and_one_abort_word() {
         assert!(owner(&plan, &format!("{id}.progress")) >= 256);
         let tail = plan.facts.allocation_granularity.iter().find(|o| o.id == format!("{id}.recv.tail")).unwrap();
         assert_eq!(tail.requests(), vec![slot; 8]);
-        assert_eq!(tail.bytes().unwrap(), 8 * ((4 << 20) - slot));
+        let gpu = p::Location::coordinator(rank);
+        p::assert_pooled_small_rounding(&plan, gpu);
+        assert_eq!(p::assert_tails_bind(&plan, &[&tail.id], gpu), 8 * ((4 << 20) - slot));
     }
 }
 
