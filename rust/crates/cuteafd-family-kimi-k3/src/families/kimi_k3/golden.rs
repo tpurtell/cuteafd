@@ -1857,6 +1857,33 @@ mod tests {
     }
 
     #[test]
+    fn bms_requires_full_routed_context_prefill() -> Result<()> {
+        use clap::Parser;
+        let base = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
+            "--golden", "/reference", "--save-logits", "/output", "--split-device", "1",
+            "--peers", "127.0.0.1:9000", "--bms-prefill"];
+        for format in ["i4m", "i4m:i8"] {
+            let argv = base.into_iter().chain([format, "--attention-placement", "context", "--decode-rows", "64"]);
+            let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from(argv.clone())?.command
+                else { panic!("Kimi command"); };
+            assert!(!args.startup_graphs()?);
+            assert_eq!(args.provenance()["kv_cache"], format);
+            assert_eq!(args.provenance()["graphs"], "off");
+            for extra in [&["--window", "a20"][..], &["--decode"], &["--verify-rows", "8"],
+                &["--mla-kv-cache", "fp8"], &["--skip-routed-experts"]] {
+                assert!(crate::cli::Cli::try_parse_from(argv.clone().chain(extra.iter().copied())).is_err(), "{extra:?}");
+            }
+            for (placement, rows) in [("heads", "64"), ("layers", "64"), ("context", "128")] {
+                let crate::cli::Commands::KimiGolden(args) = crate::cli::Cli::try_parse_from(base.into_iter()
+                    .chain([format, "--attention-placement", placement, "--decode-rows", rows]))?.command
+                    else { panic!("Kimi command"); };
+                assert!(args.startup_graphs().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn context_golden_requires_graphs_even_without_verify_scoring() -> Result<()> {
         use clap::Parser;
         let argv = ["cuteafd", "kimi-golden", "--snapshot", "/checkpoint", "--nll",
