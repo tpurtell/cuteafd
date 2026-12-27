@@ -22,6 +22,7 @@ pub(crate) mod load_watch;
 pub mod ling_hw;
 pub mod local;
 pub mod paired_load;
+pub mod pull;
 pub mod pull_ring;
 pub mod rtx;
 pub mod service;
