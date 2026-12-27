@@ -1,6 +1,7 @@
 //! TP2 backbone delivery uses exactly the mounted dense ranks and their solved MLA placement.
 use super::*;
 pub(super) mod group;
+pub use group::register_push_pricer;
 use crate::shared::memory::push_fitq2_dense::{
     self, DenseContract, DenseHostDemand, Initializer, Selection, Slice,
 };

@@ -9,7 +9,7 @@ use crate::shared::{
     memory::push_fitq2::{RoutedPush, RtxSet},
 };
 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
-    PushPricing, RoutedReceiver,
+    self as admission, PushPricing, RoutedReceiver,
 };
 use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::planner as p};
 
@@ -79,6 +79,11 @@ impl<'v> Price<'v> {
         }
         Ok(owners)
     }
+}
+
+/// Installs [`Price`] for `cuteafd plan`, once per process.
+pub fn register_push_pricer() {
+    admission::register_push_pricer(|view, encoders| Ok(Box::new(Price::new(view, encoders)?)));
 }
 
 impl PushPricing for Price<'_> {
@@ -156,10 +161,8 @@ pub(crate) fn prepare<'v>(
     let plans: &[DenseRank<'_>; 2] = plans.try_into()?;
     let (workspace, specs) = routed::prepare(admitted, &ordinals, package)?;
     ensure!(
-        specs.len() == 2
-            && admitted.working.spark_layers.is_empty()
-            && admitted.solved.decisions.draft_home.is_none(),
-        "GLM Flash FITQ push loading takes two cards, without Sparks or a drafter"
+        specs.len() == 2 && admitted.working.spark_layers.is_empty(),
+        "GLM Flash FITQ push loading takes two cards, without Sparks"
     );
     let price = Price::new(view, admitted.encoder.as_slice())?;
     let dense = planned(view, attention, plans, |_, d| Ok(d))?;

@@ -3007,9 +3007,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
             "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, &view)?;
-        use crate::shared::experts::rtx::push::PushPolicy;
-        ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
-            "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
     }
     let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
