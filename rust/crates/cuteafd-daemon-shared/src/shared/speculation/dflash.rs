@@ -3036,15 +3036,19 @@ impl<'a> DflashDrafter<'a> {
             *self.workspace.borrow_mut() = Some(self.workspace(self.max_sequences)?);
         }
         self.prime_metadata()?;
-        // A window's worth of context and one block behind it, or what a shorter compiled context holds.
+        // A window's worth of context and one block behind it, or what a shorter compiled context holds. A context of
+        // exactly one block holds no row before it: one row is written and dropped again, and the block starts at 0.
         let primed = match &self.context {
-            DraftContext::Mla(context) => TAP_ROWS.min(context.layout.program().context.saturating_sub(self.cfg.block)),
+            DraftContext::Mla(context) => {
+                let compiled = context.layout.program().context;
+                ensure!(compiled >= self.cfg.block, "the drafter's context of {compiled} rows holds no block of {}", self.cfg.block);
+                TAP_ROWS.min(compiled - self.cfg.block)
+            }
             DraftContext::Gqa(_) => TAP_ROWS,
         };
-        ensure!(primed > 0, "the drafter's context holds no row before a block");
         if matches!(self.context, DraftContext::Mla(_)) { self.reset_context(0, 0)?; }
         self.library.cuda_zero_bytes(self.taps.buffer, self.taps.buffer.bytes)?;
-        let context_rows = (0..primed).map(|tap_row| ContextRow { tap_row, slot: 0,
+        let context_rows = (0..primed.max(1)).map(|tap_row| ContextRow { tap_row, slot: 0,
             position: tap_row }).collect::<Vec<_>>();
         if paired { self.update(&context_rows)?; }
         else { self.update_with(&context_rows, || Ok(()))?; }

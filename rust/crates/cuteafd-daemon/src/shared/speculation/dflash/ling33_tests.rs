@@ -398,6 +398,30 @@ fn ling33_drafts_with_a_short_compiled_context() -> Result<()> {
     })
 }
 
+/// The smallest context the plan accepts is one block, with no row before it; one more row is the smallest that holds
+/// a row of context. The start primes both, and a request drafts its first block with no context at all.
+#[test]
+fn ling33_starts_and_drafts_at_the_smallest_planned_contexts() -> Result<()> {
+    for context in [5usize, 6] {
+        with_ling33_at(context, 1, 1, MlaKvLayout::Fp8, |loaded| {
+            let drafter = loaded.drafter;
+            drafter.reset_context(0, 0)?;
+            let sequences = [DraftSeq { slot: 0, anchor: drafter.cfg.mask_token, position: 0, valid_from: 0 }];
+            let round = loaded.launches(|| draft(loaded, &sequences, None).map(|_| ()))?;
+            assert_eq!(round.iter().map(|launch| (launch.index, launch.scalars.clone())).collect::<Vec<_>>(), expected_round(&[5]),
+                "context {context}");
+            assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [5]);
+            // Behind one row of context a block ends at row 6: inside a context of 6, outside one of 5.
+            drafter.update(&[ContextRow { tap_row: 0, slot: 0, position: 0 }])?;
+            let behind = draft(loaded, &[DraftSeq { position: 1, ..sequences[0] }], None);
+            assert_eq!(behind.is_ok(), context == 6, "context {context}");
+            if context == 6 { assert_eq!(loaded.words("lengths", 1, i32::from_le_bytes)?, [6]); }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn ling33_refuses_what_its_programs_do_not_take() -> Result<()> {
     with_ling33(2, 2, MlaKvLayout::I8, |loaded| {
