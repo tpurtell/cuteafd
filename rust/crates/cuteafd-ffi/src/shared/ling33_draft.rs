@@ -4,7 +4,7 @@
 //! vanilla Markov and confidence.
 //!
 //! The routed experts are not a program of the drafter's own kernels: `ling33_dspark_moe_grouped_*` is `fp8_moe`'s
-//! decode program for BF16 experts (geometry `ling33_dspark`), which reads each expert a launch uses once.
+//! decode program for BF16 experts (`LING33_DSPARK_EXPERTS`), which reads each expert a launch uses once.
 //!
 //! One launch of the block programs takes at most 64 rows of whole blocks; fuse and context records also come for
 //! 4,096 rows (a prefill's tapped rows). The `_live` twins are not bound: the draft pass runs as single launches.
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(producer_scratch(64), 270_336 + 1_572_864);
         assert_eq!(attention_scratch(64), 67_108_864 + 262_144);
         assert_eq!((output_scratch(64), router_scratch(64)), (1_048_576, 32_768));
-        // `fp8_moe_scratch_bytes(GEOMETRIES["ling33_dspark"], "decode", 64, wire=False)`.
+        // `fp8_moe_scratch_bytes(LING33_DSPARK_EXPERTS, "decode", 64, wire=False)`.
         assert_eq!(moe_scratch(64), 2_048 + 2 * 1_024 + 2_097_152 + 1_310_720 + 655_360);
         assert_eq!(shared_ffn_scratch(64), 327_680 + 163_840);
         assert_eq!(markov_scratch(64), 2 * 78_848);
