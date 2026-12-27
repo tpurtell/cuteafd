@@ -578,8 +578,8 @@ family_prefix_points() {
     # Qwen templates can remove old thinking; retain the exact frontier before
     # the generation message, not an approximate reconstruction of that state.
     qwen3_5|qwen4) echo 1 ;;
-    hy4_flash|glm5_flash|mimo_v2|glm5|glm54|qwen4_moe|muse_glimmer) echo auto ;;
-    kimi_k3|muse_spark|nemochonk|step5|inkling2|inkling2_mini|ernie55_flash|minimax_m3|lfm3|hy4|deepseek_v4|ergo|ling33) echo 0 ;;
+    hy4_flash|glm5_flash|mimo_v2|glm5|glm54|qwen4_moe|muse_glimmer|nemochonk) echo auto ;;
+    kimi_k3|muse_spark|step5|inkling2|inkling2_mini|ernie55_flash|minimax_m3|lfm3|hy4|deepseek_v4|ergo|ling33) echo 0 ;;
   esac
 }
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
