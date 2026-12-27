@@ -236,6 +236,7 @@ struct Nobody;
 impl StepHost for Nobody {
     fn embed(&mut self, _: Buffer, _: usize, _: usize, _: *mut c_void) -> Result<()> { bail!("not here") }
     fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { bail!("not here") }
+    fn on_card(&self, _: usize) -> bool { true }
     fn land(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { bail!("not here") }
     fn tap(&mut self, _: usize, _: Buffer, _: Option<Buffer>, _: usize, _: *mut c_void) -> Result<()> { bail!("not here") }
     fn head(&mut self, _: Buffer, _: usize, _: *mut c_void) -> Result<()> { bail!("not here") }

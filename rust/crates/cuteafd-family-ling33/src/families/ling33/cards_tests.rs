@@ -63,11 +63,16 @@ fn each_gpu_runs_its_part_of_the_list_on_its_own_memory() -> Result<()> {
 /// What one GPU sends the other, in the order of the list: the embedded rows from GPU 0, the output of an MLA layer from the
 /// GPU that has it, and for a matrix shared by its inputs each one's half.
 #[test]
-fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> { on_cards(TWO, |rig| check_exchange(rig, false)) }
+fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> {
+    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, false)))
+}
 
-/// The halves of FP8 matrices go over in FP32, from where the launch has left them. The experts' sums stay in BF16.
+/// The halves of FP8 matrices go over in FP32, from where the launch has left them. The experts' parts stay in BF16, and for a layer on
+/// the Sparks GPU 1 sends its shared expert as it is.
 #[test]
-fn halves_of_fp8_matrices_go_over_in_fp32() -> Result<()> { on_official_cards(TWO, |rig| check_exchange(rig, true)) }
+fn halves_of_fp8_matrices_go_over_in_fp32() -> Result<()> {
+    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_official_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, true)))
+}
 
 fn check_exchange(mut rig: Rig<'_>, fp8: bool) -> Result<()> {
     let (fixture, library) = rig.fixture();
@@ -95,6 +100,8 @@ fn check_exchange(mut rig: Rig<'_>, fp8: bool) -> Result<()> {
                     expected.push((rig.address_on(owner, 1, Buf::Delta)?, Some(rig.address_on(1 - owner, 1, Buf::Delta)?), bytes)),
                 // A half goes into the exchange's own memory on the other GPU.
                 Op::Join { join: Join::Matrix { .. }, .. } if fp8 => expected.push((sum(gpu), None, 2 * bytes)),
+                Op::Join { join: Join::Experts { layer }, .. } if gpu == 1 && !rig.backend.host().on_card(layer) =>
+                    expected.push((rig.address_on(gpu, 1, Buf::Shared)?, None, bytes)),
                 Op::Join { .. } => expected.push((rig.address_on(gpu, 1, Buf::Half)?, None, bytes)),
                 _ => {}
             }

@@ -37,7 +37,7 @@ pub struct Fp8Call {
     pub scratch: Buffer,
     /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
     pub shared: Buffer,
-    /// Routed experts plus `shared`. On two GPUs the halves are added up afterwards.
+    /// Routed experts plus `shared`. Unused on GPU 1 when the Sparks answer GPU 0.
     pub out: Buffer,
 }
 

@@ -20,6 +20,7 @@ struct Nobody;
 impl StepHost for Nobody {
     fn embed(&mut self, _: Buffer, _: usize, _: usize, _: *mut c_void) -> Result<()> { Ok(()) }
     fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
+    fn on_card(&self, _: usize) -> bool { true }
     fn land(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
     fn tap(&mut self, _: usize, _: Buffer, _: usize, _: *mut c_void) -> Result<()> { Ok(()) }
     fn head(&mut self, _: Buffer, _: usize, _: *mut c_void) -> Result<()> { Ok(()) }

@@ -13,7 +13,7 @@ use crate::shared::{
         host::{self as expert_host, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
-    memory::{device::{copy_device_ordered, Stream}, Tag},
+    memory::{device::Stream, Tag},
     peer_split::RankDevice,
     prefill_pipeline::ReplyOrigins,
     prefix::view,
@@ -299,6 +299,8 @@ impl Call<'_, '_> {
 }
 
 impl StepHost for Call<'_, '_> {
+    fn on_card(&self, layer: usize) -> bool { self.host.on_card(layer) }
+
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> {
         let (engine, job) = (self.engine, &*self.job);
         let lead = engine.lead();
@@ -313,7 +315,7 @@ impl StepHost for Call<'_, '_> {
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         // The Sparks work for GPU 0; GPU 1 has the same rows and routes.
         // Experts on the cards are not sent anywhere: a graph runs past this point, and the landing counts their routes.
-        if call.gpu > 0 || self.host.on_card(call.layer) { return Ok(()); }
+        if call.gpu > 0 || self.on_card(call.layer) { return Ok(()); }
         self.count(&call, stream)?;
         let (cfg, job) = (&self.engine.cfg, &mut *self.job);
         ensure!(job.sent.is_none(), "Ling-3.3's step already waits for experts");
@@ -346,18 +348,15 @@ impl StepHost for Call<'_, '_> {
 
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let (rows, hidden) = (call.rows, self.engine.cfg.hidden);
-        if self.host.on_card(call.layer) {
+        if self.on_card(call.layer) {
             if call.gpu == 0 { self.count(&call, stream)?; }
             let cards = self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
             // SAFETY: inputs and routes are ready on the rank stream, scratch and output are free,
             // and the backend stops and drains both GPUs on error.
             return unsafe { cards.enqueue(&call, self.job.phase(), hidden, stream) };
         }
-        if call.gpu > 0 {
-            // GPU 0 adds the Sparks' reply to its part of the shared expert.
-            // SAFETY: two buffers of this GPU with `rows` rows, ordered on its stream.
-            return unsafe { copy_device_ordered(self.engine.gpus[call.gpu].stream.device.library, call.out, call.shared, rows * hidden * 2, stream) };
-        }
+        // GPU 1 contributes its shared rows directly at the join.
+        if call.gpu > 0 { return Ok(()); }
         let sent = self.job.sent.take().context("no Ling-3.3 experts were sent")?;
         ensure!(sent.rows() == rows, "experts of {} rows land in a step of {rows}", sent.rows());
         let ticket = match sent {
