@@ -92,6 +92,15 @@ pub fn check_spark_decode_layers(view: &CheckpointView, refusal: Option<&str>, l
     fitq_bank::check_spark_decode_layers(refusal, layers, "glmf", &package)
 }
 
+/// Why every expert layer goes on the cards of a launch with Sparks, for the reason [`spark_decode_refusal`] gave.
+pub fn cards_only(view: &CheckpointView, why: &str) -> Result<String> {
+    let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    Ok(format!("every expert layer has to go on the cards, because this build has only some of the INT8 decode programs for \
+        the Sparks: {why}. For layers on the Sparks, rebuild their package {} with glmf in CUTEAFD_FITQ_A8_DECODE, or decode \
+        the experts at 16 bits with {}=core:int8,rtx:exact",
+        cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("glmf", routed.bits()), fitq_decode::KEY))
+}
+
 /// What the executions of one of `world` Sparks allocate, from the exporter's recipe: a server build without the Sparks'
 /// programs has no files to read.
 pub fn spark_workspace(routed: Fitq2RoutedPrograms, world: usize, executions: &cuteafd_core::SparkExecutions,

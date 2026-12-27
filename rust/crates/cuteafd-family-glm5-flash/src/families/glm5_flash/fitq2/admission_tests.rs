@@ -1603,7 +1603,8 @@ fn glmf_fitq2_slot_spark_worker_mount() -> Result<()> {
 
 /// #1378: the experts on 1, 2 and 4 Sparks decode in INT8 beside those on the cards, fq5 with class X's program. Plan and
 /// selection take the same programs, and the exporter's recipe has the bytes of the installed files. A build whose Sparks
-/// lack a program or a code runs on the cards alone and refuses layers on the Sparks by name.
+/// lack a program or a code runs on the cards alone, down to the smallest cards that hold every layer, and refuses layers
+/// on the Sparks by name.
 #[test]
 fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
     use crate::shared::{experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode},
@@ -1626,12 +1627,12 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
             write_slot_a8_decode(rank, geometry, world, [H, X], INPUT_MAJOR, true)?;
         }
         let packages: Vec<_> = ranks.iter().map(|rank| rank.as_path()).collect();
-        let admit = |onboard, bank: SparkBank<'_>, prefill, decode| {
-            let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+        let admit_on = |gpu, waves, onboard, bank: SparkBank<'_>, prefill, decode| {
+            let mut input = inputs(&cfg, 2, gpu);
             input.spark_ranks = world;
             input.onboard = onboard;
             input.prefill_rows = 256;
-            input.prefill_lanes = 1;
+            input.prefill_lanes = waves;
             input.expert_workspace = 0;
             input.tp2_workspace = [0; 2];
             input.drafter_bytes = 0;
@@ -1642,7 +1643,19 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
             solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, policy, process, local)
                 .map(|(admitted, _, workers)| (admitted.working, workers))
         };
+        let admit = |onboard, bank: SparkBank<'_>, prefill, decode| admit_on(inventory::PRO_TOTAL_BYTES, 1, onboard, bank, prefill, decode);
         let installed = || SparkBank::Installed(&packages);
+        let int8 = |gpu, waves| admit_on(gpu, waves, Onboard::Auto, installed(), Policy::Int8, Policy::Int8);
+        // The smallest cards that hold every layer, to 1 MiB.
+        let all = |gpu| admit_on(gpu, 1, Onboard::Layers(4), installed(), Policy::Int8, Policy::Int8);
+        let (mut small, mut fits) = (1u64 << 30, inventory::PRO_TOTAL_BYTES);
+        assert!(all(small).is_err() && all(fits)?.1.is_none());
+        while fits - small > 1 << 20 {
+            let middle = small + (fits - small) / 2;
+            if all(middle).is_ok() { fits = middle } else { small = middle }
+        }
+        // With every program, the solver fills the KV pool first there and gives the Sparks layers.
+        assert!(!int8(fits, 1)?.0.spark_layers.is_empty(), "{world} Sparks");
         for (prefill, decode) in [(Policy::Int8, Policy::Int8), (Policy::Exact, Policy::Int8), (Policy::Int8, Policy::Exact)] {
             for local in [0, 1] {
                 let at = format!("{world} Sparks, {local} layers on the cards, {prefill} prefill, {decode} decode");
@@ -1671,8 +1684,16 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
                     "RTX_EXPERT_LAYERS=all", "EXL3_DECODE=core:int8,rtx:exact"] { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
                 admit(Onboard::Layers(local), installed(), Policy::Int8, Policy::Exact)?;
             }
-            let (working, workers) = admit(Onboard::Auto, installed(), Policy::Int8, Policy::Int8)?;
-            assert!(working.rtx_layers == [41, 42, 43, 44] && workers.is_none(), "{world} Sparks: {working:?}");
+            for gpu in [inventory::PRO_TOTAL_BYTES, fits] {
+                let (working, workers) = int8(gpu, 1)?;
+                assert!(working.rtx_layers == [41, 42, 43, 44] && workers.is_none(), "{world} Sparks: {working:?}");
+            }
+            for (gpu, waves, why) in [(small, 1, ""), (inventory::PRO_TOTAL_BYTES, 2, "PREFILL_WAVES=1")] {
+                let error = format!("{:#}", int8(gpu, waves).err().context("started")?);
+                for part in ["every expert layer has to go on the cards", named, last.to_str().unwrap(), why] {
+                    assert!(error.contains(part), "{error:?} lacks {part:?}");
+                }
+            }
         }
     }
     Ok(())

@@ -19,7 +19,7 @@ use crate::shared::{
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
-    DenseRank, HEAD, check_spark_decode_layers, layer_leaf, routed_programs, spark_decode_refusal, spark_workspace,
+    DenseRank, HEAD, cards_only, check_spark_decode_layers, layer_leaf, routed_programs, spark_decode_refusal, spark_workspace,
 };
 pub use routed::load_routed;
 use std::collections::BTreeMap;
@@ -204,7 +204,7 @@ enum SparkBank<'a> {
 
 fn solve_split<'a>(
     view: &'a CheckpointView,
-    input: GlmfInputs<'_>,
+    mut input: GlmfInputs<'_>,
     sms: usize,
     devices: &[i32],
     rtx_package: Option<&std::path::Path>,
@@ -219,10 +219,36 @@ fn solve_split<'a>(
 )> {
     use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_workers;
+    use cuteafd_loader_placement::placement::Onboard;
     use cuteafd_loader_plan::plan::spark_executions::{SparkBackend, admit_family};
     use cuteafd_transport::worker_selection::ModelAdmission;
     if let SparkBank::Installed(packages) = bank {
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
+    }
+    let programs = policy.for_sparks();
+    let refusal = match bank {
+        SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
+        SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
+    };
+    let layers = input.cfg.dense.iter().take(input.layers).filter(|&&dense| !dense).count();
+    if let Onboard::Layers(count) = input.onboard {
+        check_spark_decode_layers(view, refusal.as_deref(), layers.saturating_sub(count))?;
+    }
+    // Decided before the solver: it fills the KV pool first and gives the Sparks layers that the cards could hold, and with
+    // several prefill waves it has no candidate without Spark layers.
+    if refusal.is_some() || input.onboard == Onboard::Layers(layers) {
+        input.spark_ranks = 0;
+        let admitted = admit_local(view, input, sms, devices, rtx_package.context("missing RTX package")?, policy, process);
+        let (admitted, plans) = match refusal {
+            Some(why) => {
+                let why = cards_only(view, &why)?;
+                let admitted = admitted.with_context(|| why.clone())?;
+                tracing::warn!("{why}");
+                admitted
+            }
+            None => admitted?,
+        };
+        return Ok((admitted, plans, None));
     }
     let (requests, int8_codes) = if !needs_rtx {
         ensure!(
@@ -242,11 +268,7 @@ fn solve_split<'a>(
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let (backend, programs) = (SparkBackend::Exl3(ladder), policy.for_sparks());
-    let refusal = match bank {
-        SparkBank::Installed(packages) => spark_decode_refusal(view, packages, programs)?,
-        SparkBank::Remote => None, // Each Spark checks its own programs when it loads.
-    };
+    let backend = SparkBackend::Exl3(ladder);
     let executions = admit_family(
         "glm5_flash",
         &programs.capacities(ladder, 4096)?,
@@ -259,11 +281,10 @@ fn solve_split<'a>(
     };
     // A coordinator-only build has no SM121 manifests. Price the same
     // exporter recipe for each TP rank and check the worker's actual owners
-    // against that bound in the shared handshake. An installed bank without the
-    // INT8 decode programs is priced the same way: the cards may take every layer.
+    // against that bound in the shared handshake.
     let recipe = match bank {
-        SparkBank::Installed(_) if refusal.is_none() => None,
-        _ => {
+        SparkBank::Installed(_) => None,
+        SparkBank::Remote => {
             let routed = routed_programs(view)?.context("missing FITQ routed programs")?;
             Some(spark_workspace(routed, input.spark_ranks, &executions, programs)?)
         }
@@ -300,7 +321,6 @@ fn solve_split<'a>(
                 .collect()
         },
         |working, link, ranks, caps| {
-            check_spark_decode_layers(view, refusal.as_deref(), working.spark_layers.len())?;
             let model = model(link)?;
             let admission = match bank {
                 SparkBank::Installed(spark_packages) => {
