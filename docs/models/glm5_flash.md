@@ -100,6 +100,8 @@ dense or shared gate and up) rotate them once in the K6 chain. The fused K8 prog
 and do not share.
 For FITQ 2.0, set `RTX_GPUS=2` and `SPARK_COUNT=0`. A package in SparkNest is pushed to the cards, any other is mounted.
 The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
+The plan charges the vision tower on its card. A package with an incomplete tower is refused by name; `VISION=off` starts it
+text-only.
 The DFlash2 drafter runs by default, split over both cards, as with the other GLM Flash checkpoints;
 `TP2_DFLASH=off` keeps it whole on the first card and `SPECULATOR=off` starts without one. It does not change which
 parts decode in INT8. In the plan for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests it lowers the KV pool from
