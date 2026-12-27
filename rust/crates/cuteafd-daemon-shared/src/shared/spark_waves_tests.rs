@@ -3512,3 +3512,110 @@ fn gpu_adds_the_replies_of_glm54_sparks() -> Result<()> {
     ensure!(wrong.is_empty(), "wrong: {}", wrong.join("; "));
     Ok(())
 }
+
+/// The wave-pull probe (#1490) against the real worker: waves take 400 us, gaps 300 us.
+mod wave_pulls {
+    use super::*;
+    use crate::shared::wave_pull_probe::{chunk_index, now_ns, Cell, Pulls, Reader, Stamps};
+
+    struct Timed { world: Arc<World>, stamps: Arc<Stamps> }
+    impl Backend for Timed {
+        type Wave = Instant;
+        fn counter(&self, counter: Counter) -> u32 { self.world.load(counter) }
+        fn post(&mut self, _job: Job) -> Result<Instant> { Ok(Instant::now()) }
+        fn poll(&mut self, wave: &mut Instant, _info: &WaveInfo) -> Result<bool> { Ok(wave.elapsed() >= Duration::from_micros(400)) }
+        fn stats(&self) -> &exchange_stats::ExchangeStats { &self.world.stats }
+        fn pull_stamps(&self) -> Option<&Stamps> { Some(&self.stamps) }
+        fn publish(&mut self, sequence: u32) { self.world.store(Counter::Landed, sequence); }
+    }
+    struct Link { open: [Option<u64>; 3], ns: u64, reads: Vec<(usize, u64)> }
+    impl Reader for Link {
+        fn ranks(&self) -> usize { 3 }
+        fn read(&mut self, rank: usize, n: u64, _bytes: usize) -> Result<()> {
+            assert!(self.open[rank].replace(now_ns()).is_none(), "two reads open on rank {rank}");
+            self.reads.push((rank, n));
+            Ok(())
+        }
+        fn done(&mut self, rank: usize) -> Result<bool> {
+            let done = self.open[rank].is_some_and(|since| now_ns() - since >= self.ns);
+            if done { self.open[rank] = None; }
+            Ok(done)
+        }
+    }
+    const WAVES: u32 = 300;
+    fn cell(arm: u8, readers: usize, quota: u64) -> Cell { Cell { id: 1, arm, chunk: 512 << 10, stagger_ns: 0, readers, quota } }
+    fn play(cell: Cell, chunk_ns: u64) -> (Pulls, Link) {
+        let (world, stamps, stop) = (World::new(1), Arc::new(Stamps::default()), AtomicBool::new(false));
+        let (jobs, inbox) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut backend = Timed { world: world.clone(), stamps: stamps.clone() };
+            let worker = scope.spawn(move || run_worker(&mut backend, &inbox, HANG, false));
+            let probe = scope.spawn(|| {
+                let mut pulls = Pulls::new(cell, stamps.view(), vec![0; 3]);
+                let mut link = Link { open: [None; 3], ns: chunk_ns, reads: Vec::new() };
+                loop {
+                    let stopping = stop.load(Ordering::Acquire);
+                    pulls.step(&stamps, &mut link, stopping).unwrap();
+                    if stopping && pulls.idle() { return (pulls, link); }
+                }
+            });
+            for sequence in 1..=WAVES {
+                world.store(Counter::Staged(0), sequence);
+                jobs.send(Command::Wave(job(sequence, 0, 0))).unwrap();
+                wait(&world, Counter::Landed, sequence).unwrap();
+                let landed = Instant::now();
+                while landed.elapsed() < Duration::from_micros(300) { std::hint::spin_loop(); }
+            }
+            stop.store(true, Ordering::Release);
+            drop(jobs);
+            worker.join().unwrap().0.unwrap();
+            probe.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn each_arm_reads_only_where_its_rule_allows() {
+        let (off, link) = play(cell(1, 3, 0), 50_000);
+        assert_eq!((off.bytes, link.reads.len()), (0, 0));
+        let (gap, link) = play(cell(2, 3, 0), 50_000);
+        assert!(gap.in_gap > u64::from(WAVES), "the gap holds more than one chunk: {}", gap.in_gap);
+        assert_eq!(gap.in_wave, 0, "arm 2 never issues after the post");
+        assert_eq!(gap.bytes, link.reads.len() as u64 * (512 << 10));
+        for rank in 0..3 {
+            let own: Vec<_> = link.reads.iter().filter(|read| read.0 == rank).map(|read| read.1).collect();
+            assert_eq!(own, (0..own.len() as u64).collect::<Vec<_>>());
+        }
+        // 12 MiB a wave do not fit into 300 us: arm 3 goes on after the post, up to its quota.
+        let (spill, _) = play(cell(3, 3, 12 << 20), 50_000);
+        assert!(spill.in_gap > 0 && spill.in_wave > 0);
+        assert!(spill.bytes <= u64::from(WAVES) * (12 << 20));
+        let (wave, _) = play(cell(4, 3, 0), 50_000);
+        assert!(wave.in_wave > 0);
+        assert_eq!((wave.in_gap, wave.late), (0, 0), "arm 4 never issues in the gap");
+    }
+
+    #[test]
+    fn a_gap_read_open_at_the_next_post_is_counted_and_one_reader_takes_the_sparks_in_turn() {
+        // The first estimate (55 us) is far too short for a 500 us chunk; the measured one stops it.
+        let (late, link) = play(cell(2, 1, 0), 500_000);
+        assert!(late.late > 0);
+        assert!(link.reads.len() < WAVES as usize / 2, "{} reads", link.reads.len());
+        let (one, link) = play(cell(2, 1, 0), 50_000);
+        assert!(one.in_gap > 0);
+        assert!((0..3).all(|rank| link.reads.iter().any(|read| read.0 == rank)));
+    }
+
+    #[test]
+    fn reads_cover_the_arena_in_a_new_order_each_pass() {
+        let pass = |rank, pass: u64| (0..2048).map(|n| chunk_index(rank, pass * 2048 + n, 2048)).collect::<Vec<_>>();
+        for (rank, number) in [(0, 0), (1, 0), (2, 7)] {
+            let mut order = pass(rank, number);
+            assert_ne!(order, pass(rank, number + 1));
+            order.sort_unstable();
+            assert_eq!(order, (0..2048).collect::<Vec<_>>());
+        }
+        assert_eq!(Cell::parse("7 2 512 5 3 0").unwrap(),
+            Cell { id: 7, arm: 2, chunk: 512 << 10, stagger_ns: 5000, readers: 3, quota: 0 });
+        assert!(Cell::parse("7 5 512 5 3 0").is_err() && Cell::parse("7 2 500 5 3 0").is_err() && Cell::parse("").is_err());
+    }
+}

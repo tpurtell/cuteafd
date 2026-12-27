@@ -1153,6 +1153,8 @@ fn worker(
     admission::log_runtime_base(&lib, &pool)?;
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");
+    // Private probe 0-B (#1490): before the first request, only with its variable set.
+    let _wave_pulls = crate::shared::wave_pull_probe::start(&lib, &args.peers, inventory.gpus[0].device)?;
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(),
         &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, || {

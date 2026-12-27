@@ -73,6 +73,7 @@ pub mod spark_intake;
 pub mod spark_start;
 pub mod spark_topology;
 pub mod spark_waves;
+pub mod wave_pull_probe;
 pub mod wave_geometry;
 pub mod target_head;
 pub mod thermal;

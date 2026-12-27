@@ -904,6 +904,8 @@ pub trait Backend {
     }
     /// Where this backend's landed waves are counted.
     fn stats(&self) -> &exchange_stats::ExchangeStats { &exchange_stats::GLOBAL }
+    /// Where the private wave-pull probe (#1490) sees posts and landings; `None` when it is off.
+    fn pull_stamps(&self) -> Option<&super::wave_pull_probe::Stamps> { super::wave_pull_probe::active() }
     /// Stores `landed = sequence`.
     fn publish(&mut self, sequence: u32);
     /// Returns retained reply frames whose wave's reduce was consumed; true
@@ -1045,6 +1047,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     let mut times = WaveTimes { staged: job.sent.elapsed().as_secs_f64(), ..Default::default() };
                     Pace::add(&mut pace.staging, job.sent.max(last_landed).elapsed().as_secs_f64());
                     let started = Instant::now();
+                    if let Some(stamps) = backend.pull_stamps() { stamps.posting(info.rows); }
                     let wave = backend.post(job)?;
                     info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
                     times.posted = started.elapsed().as_secs_f64();
@@ -1060,6 +1063,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     Pace::add(&mut pace.round_trip, done.times.received);
                     last_landed = Instant::now();
                     backend.publish(done.info.sequence);
+                    if let Some(stamps) = backend.pull_stamps() { stamps.landed(done.info.rows); }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,
