@@ -784,14 +784,15 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
         assert {count for count in counts if count.startswith("glm:fitq=")} == {"glm:fitq=2", "glm:fitq=4"}
 
 
-def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path):
+@pytest.fixture(scope="module")
+def shipping_requirements():
     release = _load_module("fitq_a8_decode_release_requirements", RELEASE_SCOPE)
-    entries = release.requirements(ROOT, ROOT / release.DEFAULT_MATRIX, "all")
+    return release, release.requirements(ROOT, ROOT / release.DEFAULT_MATRIX, "all")
+
+
+def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp_path, shipping_requirements):
+    release, entries = shipping_requirements
     record, = [entry for entry in entries if entry["family"] == "fitq_dense_int8_decode"]
-    # build.sh hands them to the Spark check as one escaped argument, and Linux takes at most 128 KiB in one.
-    escaped = subprocess.run(["bash", "-c", 'printf %q "$(cat)"'], input=json.dumps(entries, separators=(",", ":")),
-                             capture_output=True, text=True, check=True).stdout
-    assert len(escaped) < 120 * 1024
     assert record["fitq_dense_int8_decode"] == release.fitq_dense_int8_decode(ROOT)
     assert json.loads(json.dumps(record)) == record
     # A narrower scope wants its own entries only.
@@ -800,3 +801,61 @@ def test_release_requirements_carry_the_int8_decode_programs_of_every_family(tmp
     # A Spark image has no dense programs, and an older revision no table.
     release.check_inventory(tmp_path, "expert", [record], symbols=set())
     assert release.fitq_dense_int8_decode(tmp_path) is None
+
+
+@pytest.mark.parametrize("caller,host", [("build.sh", "seed"), ("push-containers.sh", "publisher")])
+@pytest.mark.parametrize("failure", ["none", "coordinator", "expert", "truncated"])
+def test_image_checks_stream_large_release_requirements(tmp_path, shipping_requirements, caller, host, failure):
+    _, entries = shipping_requirements
+    expanded = entries * (1 + (128 * 1024) // len(json.dumps(entries, separators=(",", ":"))))
+    expanded[-1] = dict(expanded[-1], name="quotes ' \" `exit 9` $(exit 7) \\ \n\u2603")
+    payload = json.dumps(expanded, separators=(",", ":"))
+    assert len(payload) > 128 * 1024
+
+    # Exercise both real CLI invocations. Replace Docker access at the point
+    # where check_image receives the parsed inventory.
+    checker = tmp_path / "scripts/build/release-scope.py"
+    checker.parent.mkdir(parents=True)
+    signature = "def check_image(image, role, wanted, parent):"
+    source = RELEASE_SCOPE.read_text()
+    assert signature in source
+    checker.write_text(source.replace(signature,
+        """def check_image(image, role, wanted, parent):
+    (Path(os.environ["RECORDS"]) / image).write_text(json.dumps([role, wanted]))
+    if role == os.environ["FAIL_ROLE"]:
+        raise SystemExit(37)
+    return"""))
+    script = r"""
+set -euo pipefail
+source "$1/scripts/lib/release-common.sh"
+repo_root=$PWD
+COORDINATOR_DOCKER_INFERENCE=local SPARK_EXPERT_DOCKER_INFERENCE=remote
+seed_host=seed spark_host=publisher
+export FAIL_ROLE=$2 RECORDS=$PWD
+expected_host=$3
+release_scope_requirements="$(cat)"
+ssh() {
+  while [[ $1 == -o || $1 == -F ]]; do shift 2; done
+  [[ $1 == "$expected_host" ]] || return 42
+  shift
+  # OpenSSH joins its arguments into one command for the remote shell.
+  cd "$repo_root/empty"
+  if [[ $FAIL_ROLE == truncated ]]; then
+    head -c -2 | bash -c "$*"
+  else
+    bash -c "$*"
+  fi
+}
+"""
+    (tmp_path / "empty").mkdir()
+    invocation, = re.findall(r"^release_check_image_inventories .+$", (ROOT / caller).read_text(), re.M)
+    result = subprocess.run(["bash", "-c", script + invocation + "\nexit 0", caller, str(ROOT), failure, host],
+                            input=payload, cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == {"none": 0, "truncated": 2}.get(failure, 37), result.stderr
+    if failure == "truncated":
+        assert "Release scope:" in result.stderr
+    assert json.loads((tmp_path / "local").read_text()) == ["coordinator", expanded]
+    if failure in ("coordinator", "truncated"):
+        assert not (tmp_path / "remote").exists()
+    else:
+        assert json.loads((tmp_path / "remote").read_text()) == ["expert", expanded]

@@ -1328,7 +1328,7 @@ def main():
     parser.add_argument('--role', choices=('coordinator', 'expert'))
     parser.add_argument('--image')
     parser.add_argument('--root', type=Path)
-    parser.add_argument('--requirements')
+    parser.add_argument('--requirements', help='inventory requirements as JSON, or - to read JSON from stdin')
     parser.add_argument('--scratch', type=Path,
                         help="check-image: parent of the copied image inventory (the host's builds/release-inventory)")
     args = parser.parse_args()
@@ -1355,7 +1355,12 @@ def main():
             wanted = revision_requirements(args.repo, args.revision) if args.revision else requirements(args.repo, matrix, args.scope)
             print(json.dumps(wanted, separators=(',', ':')))
         else:
-            wanted = json.loads(args.requirements) if args.requirements else requirements(args.repo, matrix, args.scope)
+            if args.requirements == '-':
+                wanted = json.load(sys.stdin)
+            elif args.requirements:
+                wanted = json.loads(args.requirements)
+            else:
+                wanted = requirements(args.repo, matrix, args.scope)
             require(args.role is not None, '--role is required')
             if args.action == 'check-image':
                 require(args.scratch is not None, '--scratch is required')

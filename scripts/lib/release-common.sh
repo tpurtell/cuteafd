@@ -539,6 +539,24 @@ release_ssh() {
   ssh ${release_ssh_opts[@]+"${release_ssh_opts[@]}"} "$@"
 }
 
+# Build and publication check the same frozen requirements on both hosts.
+# Keep them out of argv, including the command string assembled by ssh. The
+# Spark may have no checkout, so send the checker first, separated from its
+# JSON input by a NUL (never valid Python source). Both callers set pipefail.
+release_check_image_inventories() {
+  local host="$1" checker="$repo_root/scripts/build/release-scope.py"
+  python3 "$checker" check-image --role coordinator \
+    --image "$COORDINATOR_DOCKER_INFERENCE" --requirements - \
+    --scratch "$(cuteafd_cache_root)/builds/release-inventory" <<<"$release_scope_requirements" || return
+  { cat "$checker" && printf '\0%s\n' "$release_scope_requirements"; } |
+    release_ssh "$host" python3 -c "'import io, sys
+source, payload = sys.stdin.buffer.read().split(bytes(1), 1)
+sys.stdin = io.StringIO(payload.decode())
+exec(source)'" check-image --role expert \
+      --image "$SPARK_EXPERT_DOCKER_INFERENCE" --requirements - \
+      --scratch "$(release_remote_cache_root)/builds/release-inventory"
+}
+
 # One boot-keyed idle sample per configured rank. Dry-run is an offline plan.
 release_spark_memory_samples() {
   local host sample rows='[]'
