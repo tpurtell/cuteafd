@@ -24,9 +24,10 @@ use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
+use cuteafd_transport::remote_arena::port_budget::{Class, Credit, Limits, PortBudget, Waiting};
 use cuteafd_transport::remote_arena::{
     NativeArenaContext, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
-    SharedPortMonitor, SharedPortPressure, SharedPortState, TransferId, TransferOp,
+    SharedPortMonitor, SharedPortPressure, SharedPortState, TransferHold, TransferId, TransferOp,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -325,6 +326,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     port_pressure: Option<Arc<SharedPortPressure>>,
     /// Optional RAII background sysfs monitor updating `port_pressure`; stopped on drop.
     port_monitor: Option<SharedPortMonitor>,
+    /// The port's budget over all engines (#1518). `None`: this engine paces only itself.
+    port_budget: Option<Arc<PortBudget>>,
+    /// While reads are queued: their place in the budget's line, with the device they wait for.
+    port_waiting: Option<(i32, Waiting)>,
     /// Paced RDMA_READ queues indexed `[dev_slot][rank_idx]` so multi-GPU restores drain one
     /// destination GPU at a time without cross-root-complex P2P write contention.
     queued_read_ops: Vec<Vec<VecDeque<QueuedReadOp>>>,
@@ -567,6 +572,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             read_pacing: DEFAULT_READ_PACING,
             port_pressure: None,
             port_monitor: None,
+            port_budget: None,
+            port_waiting: None,
             queued_read_ops: (0..num_dev_slots)
                 .map(|_| (0..num_ranks).map(|_| VecDeque::new()).collect())
                 .collect(),
@@ -636,6 +643,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     pub fn set_port_pressure(&mut self, pressure: Arc<SharedPortPressure>) {
         self.port_monitor = None;
         self.port_pressure = Some(pressure);
+        self.publish_port_limits();
     }
 
     /// Attaches an RAII [`SharedPortMonitor`] whose background thread updates live read pacing
@@ -643,6 +651,76 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     pub fn attach_port_monitor(&mut self, monitor: SharedPortMonitor) {
         self.port_pressure = Some(monitor.pressure());
         self.port_monitor = Some(monitor);
+        self.publish_port_limits();
+    }
+
+    /// Joins this engine and its rank engines to the port's budget (#1518). From then on every
+    /// read goes through the paced refill and takes a `Prefix` credit per op, a save takes one
+    /// `Prefix` write credit per Spark rank, and a drain that proves nothing closes the port.
+    /// The budget takes this engine's pacing as the port's limits, so a restore is paced as
+    /// without it. Without this call nothing changes.
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) {
+        for rank in &mut self.ranks {
+            rank.engine.attach_port_budget(Arc::clone(&budget));
+        }
+        self.port_budget = Some(budget);
+        self.publish_port_limits();
+    }
+
+    /// Hands the budget this engine's idle pacing and its view of the port's pressure.
+    fn publish_port_limits(&self) {
+        let Some(budget) = &self.port_budget else {
+            return;
+        };
+        budget.set_limits(Limits {
+            read_bytes: self.read_pacing.max_inflight_read_bytes,
+            ranks: self.read_pacing.max_concurrent_read_ranks,
+            requests: usize::MAX,
+            chunk_bytes: self.read_pacing.max_read_chunk_bytes,
+        });
+        if let Some(pressure) = &self.port_pressure {
+            budget.watch(Arc::clone(pressure));
+        }
+    }
+
+    /// Keeps the budget's waiter in step with the queued reads: one for the device that is
+    /// being read into, or else the first with reads queued.
+    fn announce_queued_reads(&mut self) {
+        let Some(budget) = &self.port_budget else {
+            return;
+        };
+        let queued = |d: &usize| self.queued_read_ops[*d].iter().any(|q| !q.is_empty());
+        let device = self
+            .active_read_dev_slot
+            .filter(queued)
+            .or_else(|| (0..self.read_device_ids.len()).find(queued))
+            .map(|d| self.read_device_ids[d]);
+        if self.port_waiting.as_ref().map(|waiting| waiting.0) != device {
+            self.port_waiting = device.map(|device| (device, budget.waiting(Class::Prefix, device)));
+        }
+    }
+
+    /// One write credit of class `Prefix`, taking in completions while a higher class has the
+    /// port. Fails after the barrier timeout.
+    fn write_credit(&mut self, budget: &Arc<PortBudget>, device: i32) -> Result<Credit> {
+        if let Some(credit) = budget.try_write(Class::Prefix, device) {
+            return Ok(credit);
+        }
+        let _waiting = budget.waiting_write(Class::Prefix, device);
+        let deadline = Instant::now() + self.barrier_timeout;
+        loop {
+            if let Some(credit) = budget.try_write(Class::Prefix, device) {
+                return Ok(credit);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "RemoteArena Write got no credit on the RDMA port within {:?}",
+                self.barrier_timeout
+            );
+            if !self.poll_all_ranks()? {
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// Total RDMA_READ bytes currently outstanding across all Spark ranks (posted in SQs or
@@ -681,6 +759,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             "ReadPacingConfig bounds must all be positive: {config:?}"
         );
         self.read_pacing = config;
+        self.publish_port_limits();
         Ok(())
     }
 
@@ -864,14 +943,20 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         let stream_i = stream_index(stream);
 
         if d2h {
+            let budget = self.port_budget.clone();
+            let write_device = self.routed.first().map_or(self.read_device_ids[0], |r| r.2.device_id);
             for rank_idx in 0..num_ranks {
                 if self.per_rank_ops[rank_idx].is_empty() {
                     continue;
                 }
+                let hold = match &budget {
+                    Some(budget) => Some(Box::new(self.write_credit(budget, write_device)?) as TransferHold),
+                    None => None,
+                };
                 let ops = std::mem::take(&mut self.per_rank_ops[rank_idx]);
                 match self.ranks[rank_idx]
                     .engine
-                    .submit(RemoteArenaOpcode::Write, ops, None)
+                    .submit(RemoteArenaOpcode::Write, ops, hold)
                 {
                     Ok(transfer_id) => {
                         self.stream_transfers[stream_i].push_back(PendingTransfer {
@@ -906,7 +991,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
 
             let effective_pacing = self.effective_read_pacing();
+            // With a port budget every read takes its credit in the paced refill.
             let direct_dev_slot = if !multi_dev
+                && self.port_budget.is_none()
                 && self.queued_read_count[0] == 0
                 && self.queued_read_count[1] == 0
             {
@@ -1014,8 +1101,10 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             if self.outstanding_read_bytes() == 0 {
                 self.active_read_dev_slot = None;
             }
+            self.port_waiting = None;
             return Ok(0);
         }
+        self.announce_queued_reads();
         let effective_pacing = self.effective_read_pacing();
         let max_bytes = effective_pacing.max_inflight_read_bytes.max(1);
         let max_ranks = effective_pacing
@@ -1153,6 +1242,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
 
             let mut batch = Vec::with_capacity(REMOTE_ARENA_MAX_CHAIN);
             let mut batch_bytes = 0usize;
+            let mut credits = Vec::new();
+            let spark_rank = self.ranks[rank_idx].rank as u8;
+            let device = self.read_device_ids[cur_dev_slot];
             while batch.len() < REMOTE_ARENA_MAX_CHAIN {
                 let Some(next) = self.queued_read_ops[cur_dev_slot][rank_idx].front() else {
                     break;
@@ -1163,6 +1255,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 let op_bytes = next.op.bytes as usize;
                 if !batch.is_empty() && batch_bytes.saturating_add(op_bytes) > turn_budget {
                     break;
+                }
+                if let Some(budget) = &self.port_budget {
+                    // No credit: the op stays queued and is tried again at the next refill.
+                    match budget.try_read(Class::Prefix, spark_rank, device, op_bytes as u32) {
+                        Some(credit) => credits.push(credit),
+                        None => break,
+                    }
                 }
                 let popped = self.queued_read_ops[cur_dev_slot][rank_idx]
                     .pop_front()
@@ -1177,10 +1276,14 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
 
             let batch_len = batch.len();
-            debug_assert!(batch_len > 0);
+            if batch_len == 0 {
+                // The port's budget gave nothing: completions bring the next refill.
+                break;
+            }
+            let hold = self.port_budget.is_some().then(|| Box::new(credits) as TransferHold);
             match self.ranks[rank_idx]
                 .engine
-                .submit(RemoteArenaOpcode::Read, batch, None)
+                .submit(RemoteArenaOpcode::Read, batch, hold)
             {
                 Ok(transfer_id) => {
                     self.stream_transfers[target_stream_i].push_back(PendingTransfer {
@@ -1204,6 +1307,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
         }
 
+        self.announce_queued_reads();
         Ok(total_posted_ops)
     }
 
@@ -1291,6 +1395,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         }
         self.queued_read_count = [0; 2];
         self.active_read_dev_slot = None;
+        self.port_waiting = None;
         let mut all_quiescent = true;
         for rank in &mut self.ranks {
             let _ = rank.engine.fail_and_drain(reason.clone());
@@ -2654,6 +2759,116 @@ pub mod tests {
         }
         assert!(copy.completed(conc_store_ev)?);
         assert!(copy.completed(conc_restore_ev)?);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_port_budget_gives_every_read_and_save_its_credit_and_right_of_way() -> Result<()> {
+        let gpu_base = 0x7000_0000u64;
+        let cluster_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, cluster_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        let budget = PortBudget::new(Limits::IDLE);
+        copy.attach_port_budget(Arc::clone(&budget));
+        let chunk = copy.allocate_chunk(cluster_len)?;
+        let pattern: Vec<u8> = (0..cluster_len)
+            .map(|i| (i.wrapping_mul(13) ^ 0x3c) as u8)
+            .collect();
+        shared.write(0, 0, &pattern);
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        fn complete(copy: &mut RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>) {
+            for r in 0..6 {
+                for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                }
+            }
+        }
+        let device = DeviceRange { addr: gpu_base, bytes: cluster_len };
+        let host = HostRange { chunk: chunk.id, offset: 0, bytes: cluster_len };
+
+        // 1. A save takes a `Prefix` write credit per Spark: pulls and a drain of the card wait
+        //    for it, and the credits come back with the completions.
+        copy.d2h(Stream::Store, device, host)?;
+        let store_ev = copy.record(Stream::Store)?;
+        assert!(budget.try_read(Class::Pull, 0, 0, 4096).is_none(), "pulls wait behind a save");
+        assert!(!budget.drain(0), "the save is out for the card");
+        budget.resume(0);
+        complete(&mut copy);
+        assert!(copy.completed(store_ev)?);
+        assert!(budget.try_read(Class::Pull, 0, 0, 4096).is_some());
+
+        // 2. A read that fits the limits no longer bypasses the refill, but is posted at once
+        //    all the same, on credits.
+        let small_len = 3 << 20;
+        shared.write(0, 0, &vec![0u8; small_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange { bytes: small_len, ..host },
+            DeviceRange { bytes: small_len, ..device },
+        )?;
+        let small_ev = copy.record(Stream::Restore)?;
+        assert_eq!((copy.queued_read_ops_len(), copy.outstanding_read_bytes()), (0, small_len));
+        assert!(budget.try_read(Class::Pull, 2, 0, 4096).is_none(), "the restore's reads are out");
+        assert!(budget.try_read(Class::Prefix, 5, 0, 1 << 20).is_none(), "3 of the port's 4 MiB are taken");
+        complete(&mut copy);
+        assert!(copy.completed(small_ev)?);
+        assert_eq!(shared.read(0, 0, small_len), pattern[..small_len]);
+
+        // 3. A large restore stays inside the port's limits, stops refilling while a miss
+        //    waits, and goes on afterwards.
+        copy.h2d(Stream::Restore, host, device)?;
+        let restore_ev = copy.record(Stream::Restore)?;
+        assert!(copy.outstanding_read_bytes() > 0 && copy.outstanding_read_bytes() <= 4 << 20);
+        assert!(copy.active_read_ranks() <= 3);
+        let queued = copy.queued_read_ops_len();
+        assert!(queued > 0);
+        let miss = budget.waiting(Class::Miss, 0);
+        complete(&mut copy);
+        assert!(!copy.completed(restore_ev)?);
+        assert_eq!((copy.queued_read_ops_len(), copy.outstanding_read_bytes()), (queued, 0), "no refill past a waiting miss");
+        let read = budget.try_read(Class::Miss, 0, 0, 4096).expect("the miss goes at once");
+        drop((miss, read));
+        for _ in 0..64 {
+            if copy.completed(restore_ev)? {
+                break;
+            }
+            complete(&mut copy);
+        }
+        assert!(copy.completed(restore_ev)?);
+        assert_eq!(shared.read(0, 0, cluster_len), pattern);
+        assert!(budget.drain(0), "every credit is back");
+        budget.resume(0);
+
+        // 4. Pacing derived from faster links carries over: the restore reads from all six
+        //    Sparks and 8 MiB at a time, as it would without the budget.
+        let wide = ReadPacingConfig {
+            max_inflight_read_bytes: 8 << 20,
+            max_concurrent_read_ranks: 6,
+            max_read_chunk_bytes: 512 << 10,
+        };
+        copy.set_read_pacing(wide)?;
+        assert_eq!((budget.limits().ranks, budget.limits().read_bytes), (6, 8 << 20));
+        shared.write(0, 0, &vec![0u8; cluster_len]);
+        copy.h2d(Stream::Restore, host, device)?;
+        let wide_ev = copy.record(Stream::Restore)?;
+        assert_eq!((copy.active_read_ranks(), copy.outstanding_read_bytes()), (6, 8 << 20));
+        for _ in 0..64 {
+            if copy.completed(wide_ev)? {
+                break;
+            }
+            complete(&mut copy);
+        }
+        assert!(copy.completed(wide_ev)?);
+        assert_eq!(shared.read(0, 0, cluster_len), pattern);
         assert!(failures.lock().unwrap().is_empty());
         Ok(())
     }

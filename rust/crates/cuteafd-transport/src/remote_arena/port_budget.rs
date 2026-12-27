@@ -64,8 +64,10 @@ pub struct Limits {
     pub chunk_bytes: usize,
 }
 impl Limits {
-    /// The idle port, as measured in #835: 4 MiB out, 3 Sparks, 512 KiB reads.
-    pub const IDLE: Self = Self { read_bytes: 4 << 20, ranks: 3, requests: 16, chunk_bytes: 512 << 10 };
+    /// The prefix engine's default pacing on an idle port (#835): 4 MiB out, 3 Sparks,
+    /// 512 KiB reads. An engine that derives its pacing from the link rates sets its own
+    /// ([`PortBudget::set_limits`]).
+    pub const IDLE: Self = Self { read_bytes: 4 << 20, ranks: 3, requests: usize::MAX, chunk_bytes: 512 << 10 };
     const SHARED_CHUNK: usize = 128 << 10;
     /// The limits while the port monitor reports `state` (the prefix engine's rule, #852).
     pub fn under(self, state: SharedPortState) -> Self {
@@ -96,8 +98,8 @@ impl Account {
 struct Waiter { id: u64, class: Class, device: i32, since: Instant, write: bool }
 #[derive(Debug, Clone, Copy)]
 struct Claim { class: Class, device: i32, until: Instant }
-#[derive(Default)]
 struct Inner {
+    base: Limits,
     out: [Account; CLASSES],
     waiters: Vec<Waiter>,
     next_waiter: u64,
@@ -145,9 +147,9 @@ impl Inner {
     }
 }
 
-pub struct PortBudget { base: Limits, inner: Mutex<Inner> }
+pub struct PortBudget { inner: Mutex<Inner> }
 impl std::fmt::Debug for PortBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PortBudget").field("base", &self.base).finish() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PortBudget").field("limits", &self.limits()).finish() }
 }
 
 /// A read's share of the budget; given back when dropped.
@@ -178,7 +180,13 @@ impl Drop for Waiting {
 }
 
 impl PortBudget {
-    pub fn new(base: Limits) -> Arc<Self> { Arc::new(Self { base, inner: Mutex::new(Inner::default()) }) }
+    pub fn new(base: Limits) -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
+            written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, draining: Vec::new(), pressure: None }) })
+    }
+    /// The port's limits on an idle port, for all engines together: what the prefix engine
+    /// derived from the link rates. What is out stays out; only new reads see the change.
+    pub fn set_limits(&self, base: Limits) { self.lock().base = base; }
     /// The process's budget for one RDMA device and port, with the idle limits.
     pub fn for_port(device: &str, port: u32) -> Arc<Self> {
         static PORTS: OnceLock<Mutex<Vec<(String, u32, Arc<PortBudget>)>>> = OnceLock::new();
@@ -193,9 +201,9 @@ impl PortBudget {
     /// The port monitor whose state narrows the limits for every engine.
     pub fn watch(&self, pressure: Arc<SharedPortPressure>) { self.lock().pressure = Some(pressure); }
     /// The limits in force now. A limit that shrank only stops new reads: what is out completes.
-    pub fn limits(&self) -> Limits { Self::limits_of(self.base, &self.lock()) }
-    fn limits_of(base: Limits, inner: &Inner) -> Limits {
-        base.under(inner.pressure.as_ref().map_or(SharedPortState::Dedicated, |pressure| pressure.state()))
+    pub fn limits(&self) -> Limits { Self::limits_of(&self.lock()) }
+    fn limits_of(inner: &Inner) -> Limits {
+        inner.base.under(inner.pressure.as_ref().map_or(SharedPortState::Dedicated, |pressure| pressure.state()))
     }
 
     /// Work of `class` is ready for `device`. While the guard lives, no lower class gets a
@@ -237,7 +245,7 @@ impl PortBudget {
             claim => claim.is_some(),
         };
         if inner.out.iter().any(|account| account.devices.iter().any(|&(other, reads)| other != device && reads > 0)) { return None; }
-        let limits = Self::limits_of(self.base, &inner);
+        let limits = Self::limits_of(&inner);
         let (bytes_out, requests) = (inner.out.iter().map(|account| account.bytes).sum::<usize>(), inner.reads());
         let reading = |rank: usize| inner.out.iter().any(|account| account.ranks[rank] > 0);
         if requests > 0 {
@@ -318,7 +326,7 @@ mod tests {
 
     #[test]
     fn bytes_ranks_and_requests_count_over_all_classes_until_the_credit_returns() {
-        let port = budget();
+        let port = PortBudget::new(Limits { requests: 16, ..Limits::IDLE });
         let pulls: Vec<_> = (0..3).map(|rank| port.try_read(Class::Pull, rank, 0, PIECE).unwrap()).collect();
         assert!(port.try_read(Class::Pull, 3, 0, PIECE).is_none(), "a fourth Spark");
         let more: Vec<_> = (0..5).map(|_| port.try_read(Class::Pull, 0, 0, PIECE).unwrap()).collect();
@@ -385,7 +393,7 @@ mod tests {
         port.watch(Arc::clone(&pressure));
         let out: Vec<_> = (0..3).map(|rank| port.try_read(Class::Prefix, rank, 0, PIECE).unwrap()).collect();
         pressure.set(SharedPortState::SharedActive);
-        assert_eq!(port.limits(), Limits { read_bytes: 256 << 10, ranks: 1, requests: 16, chunk_bytes: 128 << 10 });
+        assert_eq!(port.limits(), Limits { read_bytes: 256 << 10, ranks: 1, requests: usize::MAX, chunk_bytes: 128 << 10 });
         // Nothing is cancelled: the three reads stay out, and no class adds to them.
         assert!(port.try_read(Class::Prefix, 0, 0, 128 << 10).is_none() && port.try_read(Class::Miss, 0, 0, 4096).is_none());
         drop(out);
@@ -395,7 +403,7 @@ mod tests {
         assert!(port.try_read(Class::Pull, 0, 0, 4096).is_none(), "256 KiB in all");
         drop((first, second));
         pressure.set(SharedPortState::Congested);
-        assert_eq!(port.limits(), Limits { read_bytes: 128 << 10, ranks: 1, requests: 16, chunk_bytes: 128 << 10 });
+        assert_eq!(port.limits(), Limits { read_bytes: 128 << 10, ranks: 1, requests: usize::MAX, chunk_bytes: 128 << 10 });
         pressure.set(SharedPortState::Dedicated);
         assert_eq!(port.limits(), Limits::IDLE);
     }
