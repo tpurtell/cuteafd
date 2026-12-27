@@ -10,7 +10,8 @@ use cuteafd_core::memory_layout::Category;
 
 /// Item category for one profile reservation or pool owner.
 pub fn reservation_category(name: &str) -> Category {
-    if name.starts_with("mimo.") && name.ends_with(".tail") { Category::Runtime }
+    // Driver slack is not itself a device request in the shared small pool.
+    if name.ends_with(".tail") { Category::Runtime }
     else if name.contains("embed_tokens") { Category::Embedding }
     else if name == "draft.fp8_scratch" { Category::Workspace }
     else if name.starts_with("draft.") { Category::Drafter }
@@ -150,6 +151,8 @@ mod tests {
 
     #[test]
     fn route_exchange_matches_native_slot_alignment_and_rejects_overflow() {
+        assert_eq!(admission::route_slot_bytes(3, 3, 1, 64).unwrap(), [1536, 1536, 96, 96]);
+        assert_eq!(route_exchange_bytes(3, 3, 1, 64).unwrap(), 2 * 1536 + 4 * 256);
         for decode in [64u64, 128] {
             for rows in [1, 3, 64, 4096] {
                 for lanes in [1, 2, 3] {
@@ -237,6 +240,80 @@ mod tests {
                 &[0; 2][..ranks], vec![cuteafd_loader_placement::placement::planner::Baseline::Forecast {
                     occupied: 0, source: "unit test".into(), assumed: false }; ranks],
                 cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram, 108 << 30, 6).unwrap(),
+        }
+    }
+
+    #[test]
+    fn tp2_peer_slots_cover_draft_loading_and_routes_follow_onboarding() {
+        use crate::families::mimo_v2::admission::{transport_reservations, MimoDecodeCapacity};
+        use cuteafd_loader_placement::placement::planner as p;
+        let (cfg, spark, no_spark) = fixture(2, 4096);
+        for decode in [MimoDecodeCapacity::M64, MimoDecodeCapacity::M128] {
+            let mut facts = input(&cfg, &spark, &no_spark, 2, 4096);
+            facts.prefill.rows = 2752;
+            facts.host.decode = decode;
+            let raw = transport_reservations(&cfg, 2, 0, 2752, 3, 0,
+                cuteafd_core::SparkReplyFormat::Bf16, decode).unwrap();
+            let decode_bytes = (decode.rows() * 6144 * 2) as u64;
+            let prefill_bytes = 2752 * 6144 * 2;
+            let peer_bytes = 4 * decode_bytes + 12 * prefill_bytes + 17 * 16 + 256;
+            assert_eq!(raw.iter().map(|r| r.bytes).sum::<u64>(), peer_bytes);
+            for rank in 0..2 {
+                facts.post_kv_additional[rank] = raw.clone();
+                facts.spark.steady.devices[rank].reservations.extend(raw.clone());
+                facts.no_spark.steady.devices[rank].reservations.extend(raw.clone());
+            }
+            let prepared = facts.prepare().unwrap();
+            for count in [0, 1, 3] {
+                let request = admission::production_request(4096, Some(4096), Onboard::Layers(count),
+                    prepared.recipe.prefill, p::Operation::Serving, ResidentWeights(u64::MAX), Default::default());
+                let admitted = prepared.admit(request).unwrap();
+                let plan = &admitted.solved;
+                let capacity = admission::resolved_capacity(&admitted, 1, 1).unwrap();
+                let route = route_exchange_bytes(2752, 8, 3, decode.rows() as u64).unwrap();
+                assert_eq!(admitted.route(), [if count == 0 { 0 } else { route }; 2]);
+                for rank in 0..2 {
+                    let gpu = p::Location::coordinator(rank);
+                    let prefix = format!("rtx{rank}.transport.");
+                    let owners = plan.facts.allocations.iter().filter(|o| o.id.starts_with(&prefix)).collect::<Vec<_>>();
+                    assert!(owners.iter().all(|o| o.location == gpu));
+                    let mut expected = 0;
+                    for (name, slots, bytes, life) in [
+                        ("peer", [vec![decode_bytes; 4], vec![prefill_bytes; 12]].concat(), peer_bytes, p::Lifetime::TARGET),
+                        ("tp2_routes", [vec![decode.rows() as u64 * 64; 2], vec![2752 * 64; 6]].concat(), route,
+                            p::Lifetime { first: p::Phase::Warmup, last: p::Phase::Growth }),
+                    ] {
+                        let id = format!("{prefix}{name}");
+                        let tail = plan.facts.allocation_granularity.iter().find(|o| o.id == format!("{id}.recv.tail"));
+                        let selected = owners.iter().filter(|o| o.id.starts_with(&id)).collect::<Vec<_>>();
+                        if name == "tp2_routes" && count == 0 {
+                            assert!(tail.is_none() && selected.is_empty());
+                            continue;
+                        }
+                        let tail = tail.unwrap();
+                        assert_eq!(tail.requests(), slots);
+                        assert_eq!(tail.lifetime, life);
+                        assert!(selected.iter().all(|o| o.lifetime == life));
+                        let diagnostics = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
+                        let progress = if diagnostics {
+                            ((slots.len() + 1) * std::mem::size_of::<cuteafd_ffi::peer_exchange::PeerProgress>()).max(256) as u64
+                        } else { 0 };
+                        assert_eq!(selected.len(), 3 + usize::from(diagnostics));
+                        assert_eq!(selected.iter().map(|o| o.bytes).sum::<u64>(), bytes + progress);
+                        if name == "peer" {
+                            // Twelve 32.25 MiB requests plus four 0.75 or 1.5 MiB requests.
+                            let slack = (21 + if decode_bytes > 1 << 20 { 2 } else { 0 }) << 20;
+                            assert_eq!(p::assert_tails_bind(plan, &[&tail.id], gpu), slack);
+                        } else {
+                            assert_eq!(tail.bytes().unwrap(), 0, "all eight route slots share the small pool");
+                        }
+                        expected += bytes + progress + tail.bytes().unwrap();
+                    }
+                    p::assert_pooled_small_rounding(plan, gpu);
+                    let receipts = &capacity.devices[rank as usize].reservations;
+                    assert_eq!(receipts.iter().filter(|r| r.name.starts_with("transport.")).map(|r| r.bytes).sum::<u64>(), expected);
+                }
+            }
         }
     }
 
@@ -579,9 +656,11 @@ mod tests {
                                 && owner.lifetime.contains(phase, solved.facts.phase_order));
                         // The CUDA compute stream exists from the first load
                         // copy, so its driver stream slab is resident in every
-                        // phase. It is the only allowance charged before Ready;
-                        // the old opaque post-Ready growth charge is gone.
-                        let pre_ready = allowances(Phase::DraftLoad).collect::<Vec<_>>();
+                        // phase. Small device requests can already share a block
+                        // before Ready, independently of the stream slab.
+                        let pre_ready = allowances(Phase::DraftLoad).filter(|owner|
+                            !owner.source.starts_with(cuteafd_loader_placement::placement::planner::SUB_MIB_POOL_GROUP))
+                            .collect::<Vec<_>>();
                         assert_eq!(pre_ready.len(), 1);
                         assert!(pre_ready[0].source.starts_with("mimo/driver-stream-slabs"), "{:?}", pre_ready[0].source);
                         assert_eq!(pre_ready[0].bytes, cuteafd_loader_placement::placement::planner::cuda_stream_slab_bytes(

@@ -967,11 +967,31 @@ mod tests {
                 let bytes = |group: &str| devices[rank].items.iter().filter(|item| item.group == group).map(|item| item.bytes).sum::<u64>();
                 assert_eq!(bytes("weight arena"), profiles.resident_weights[rank].0);
                 let tail = profiles.weight_arenas[rank].iter().map(|arena| allocation_granularity_forecast(&[arena.layout.bytes() as u64]).unwrap()).sum::<u64>();
-                assert_eq!(bytes(cuteafd_loader_placement::placement::planner::ALLOCATION_GRANULARITY_GROUP), tail);
+                use cuteafd_loader_placement::placement::planner as p;
+                let sizes = peer_slot_bytes(2752, 3, cfg.hidden, MimoDecodeCapacity::M64)?;
+                let peer_tail = p::independent_backing_slack(sizes.iter().map(|&bytes| bytes as u64))?;
+                assert_eq!(bytes(p::ALLOCATION_GRANULARITY_GROUP), tail + peer_tail);
+                assert_eq!(peer_tail, 6 << 20, "twelve 21.5 MiB prefill slots on Flash");
+                let progress = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(sizes.len(), sizes[0],
+                    cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())?.progress_bytes as u64;
+                let peer_raw = profiles.steady.devices[rank].reservations.iter()
+                    .filter(|row| row.name.starts_with("transport.peer_")).map(|row| row.bytes).sum::<u64>();
+                assert_eq!(bytes("MiMo peer exchange"), peer_raw + progress);
+                // The raw profile excludes per-layer KV rounding and the
+                // planner's device allowances and portable host mappings.
+                let pages = 32768 / profiles.steady.pool_unit_rows;
+                let full = cfg.attention.iter().filter(|&&a| a == MimoAttention::Full).count() as u64;
+                let share = cfg.head_split(2)?;
+                let page = options.mimo_full_kv.page_bytes(share.full_kv_heads, share.head_dim, share.v_head_dim, 64) as u64;
+                let kv_tail = full * (p::sm120_request_backing(pages * page)? - pages * page);
+                assert_eq!(bytes("records"), full * pages * page + kv_tail);
+                let shared = devices[rank].items.iter().filter(|item| item.group.starts_with(p::SUB_MIB_POOL_GROUP))
+                    .map(|item| item.bytes).sum::<u64>();
+                let blas = if rank == 0 { (64 + 2) << 20 } else { 0 };
                 let total = profiles.steady.devices[rank].reservations.iter().map(|row| row.bytes).sum::<u64>()
-                    + (32768 / profiles.steady.pool_unit_rows) * profiles.steady.devices[rank].pool_unit_bytes
-                    + cuteafd_loader_placement::placement::planner::cuda_stream_slab_bytes(
-                        crate::placement::families::mimo_v2::admission::startup_peak_live_streams()).unwrap();
+                    + peer_tail + shared + progress + blas + bytes(cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
+                    + pages * profiles.steady.devices[rank].pool_unit_bytes + kv_tail
+                    + p::cuda_stream_slab_bytes(crate::placement::families::mimo_v2::admission::startup_peak_live_streams())?;
                 assert_eq!(devices[rank].used_bytes(), total, "one physical charge per arena");
                 eprintln!("native={native} rank={rank} arena B={} tail={tail}", profiles.resident_weights[rank].0);
             }
