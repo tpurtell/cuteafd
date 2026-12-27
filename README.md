@@ -416,8 +416,8 @@ restores the saved originals. Details: [Host tuning](docs/host-tuning.md).
    workspaces and Spark ranks. `--gpu-memory-cap 31.8GiB` sets the total
    per-GPU ceiling for plan, serve and golden (default: the full device); the
    reserve and KV target/min/max keys are in [docs/options.md](docs/options.md).
-   Plan's separate `--coordinator-weight-budget-gib` caps only weights
-   (default 80 GiB).
+   `--coordinator-weight-budget-gib` caps only resident weights. It defaults
+   to the coordinator capacity, including any `--gpu-memory-cap` limit.
    V4 Flash/Pro workspace formulas use the
    matching image manifest (`--workspace-manifest PROGRAMS.json`). The
    image also supplies EXL3 allocation manifests; when exporting metadata,
