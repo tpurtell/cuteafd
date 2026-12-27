@@ -143,8 +143,10 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   `[1, 4, 8, 16, 32, 48, 64]` — plus `[96, 128]` for wide decode — with
   measured SM120 working-set reserves **114 MiB** on 1× RTX BF16 [`W1=14 MiB`,
   soft 110 MiB] and **158 MiB** on 1× RTX FITQ2-K6 [`W1=46 MiB`, soft 142 MiB],
-  scaling to 128 / 204 MiB at D128, and provisional TP2 reserves 104 MiB BF16 /
-  158 MiB FITQ2 floor; `off` keeps the single fixed-width body graph with 4 MiB
+  scaling to 128 / 204 MiB at D128. At D64 with explicit bucketing, TP2 reserves
+  192 MiB per rank for BF16 (184 MiB soft cap plus 8 MiB headroom), with a
+  104 MiB minimum for explicit overrides. The TP2 FITQ2 floor at D64 remains
+  provisional at 158 MiB. `off` keeps the single fixed-width body graph with 4 MiB
   BF16 / 16 MiB FITQ2 on 1× RTX and 16 MiB/rank on TP2; the vocabulary head
   `lm_head` + softcap always runs outside capture at exact `live_rows`), one
   prefill wave of up to `4,096` rows (`PREFILL_ROWS`, sliding attention appends
