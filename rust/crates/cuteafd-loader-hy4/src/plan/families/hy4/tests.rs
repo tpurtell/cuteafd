@@ -457,6 +457,12 @@ fn hy4_cache_geometry_sizes_pages_from_every_mla_record() {
             coordinator_ranks: ranks, attention_placement, mla_kv: format, ..Default::default() }).unwrap().unwrap();
         assert_eq!(geometry(1, None).ranks[0].persistent_unit_bytes,
             78 * 64 * format.record_bytes() as u64 + 21 * INDEX_PAGE_BYTES as u64, "{format}");
+        assert!(model.cache_geometry(cuteafd_loader_placement::serving_capacity::CacheOptions {
+            coordinator_ranks: 2,
+            attention_placement: Some(AttentionPlacement::Layers),
+            mla_kv: format,
+            ..Default::default()
+        }).is_err(), "{format} must not publish an unexecutable layer partition");
         let context = geometry(2, Some(AttentionPlacement::Context));
         let expected = CacheLayout::new(format, 78, 21).unwrap().persistent_unit_bytes().unwrap();
         assert_eq!((context.ranks[0].persistent_unit_bytes, context.ranks[1].persistent_unit_bytes), (expected, expected), "{format}");
@@ -947,9 +953,9 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
             // Refusal 1: 2x RTX ATTENTION_PLACEMENT=heads + integer KV
             (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, false, false, is_int.then_some("ATTENTION_PLACEMENT=heads")),
             (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, true, true, is_int.then_some("ATTENTION_PLACEMENT=heads")),
-            // Refusal 2: 2x RTX ATTENTION_PLACEMENT=layers + integer KV
-            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, false, false, is_int.then_some("ATTENTION_PLACEMENT=layers")),
-            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, true, true, is_int.then_some("ATTENTION_PLACEMENT=layers")),
+            // Refusal 2: the two-rank engine cannot execute whole-layer ownership in any format.
+            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, false, false, Some("ATTENTION_PLACEMENT=layers")),
+            (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, true, true, Some("ATTENTION_PLACEMENT=layers")),
             // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + integer KV
             (2, None, AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
             (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
@@ -991,7 +997,12 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
                     let err = direct.expect_err(&format!("expected refusal for {fmt} {gpus}GPU {resolved_att:?} dfly2={dfly2} tp2={tp2_dflash}"));
                     assert!(err.what.contains(setting) && err.what.contains(&format!("MLA_KV_CACHE={fmt}")), "direct: {}", err.what);
                     assert!(!report.placement_supported, "plan should refuse {fmt} {setting}: {hints}");
-                    assert!(hints.contains(setting) && hints.contains(&format!("MLA_KV_CACHE={fmt}")), "plan hints: {hints}");
+                    if resolved_att == AttentionPlacement::Layers {
+                        // Shared executor validation runs before the family sees a record format.
+                        assert!(hints.contains("attention placement layers") && hints.contains("--attention-placement auto"), "{hints}");
+                    } else {
+                        assert!(hints.contains(setting) && hints.contains(&format!("MLA_KV_CACHE={fmt}")), "plan hints: {hints}");
+                    }
                 }
                 None => {
                     direct.unwrap_or_else(|e| panic!("unexpected direct refusal for {fmt} {gpus}GPU {resolved_att:?} dfly2={dfly2} tp2={tp2_dflash}: {e}"));

@@ -3712,6 +3712,15 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
                                  deployment_overrides=overrides, **kwargs)
 
 
+@pytest.mark.parametrize("record", ["i8", "fp8"])
+def test_hy4_layers_requires_an_executor_regardless_of_kv_format(tmp_path, record):
+    result = _kv_lane_launch(tmp_path, "hy4", f"ATTENTION_PLACEMENT=layers\nMLA_KV_CACHE={record}\n")
+    assert result.returncode == 2, result.stderr
+    assert "ATTENTION_PLACEMENT=layers" in result.stderr and "ATTENTION_PLACEMENT=auto" in result.stderr
+    assert "or MLA_KV_CACHE=fp8" not in result.stderr
+    assert not any("docker run" in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
+
+
 _KIMI_CARDS = {
     "kimi-k31-mc-min": (
         {"model_type": "kimi_k31", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
