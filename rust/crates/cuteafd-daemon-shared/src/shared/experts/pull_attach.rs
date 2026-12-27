@@ -153,12 +153,14 @@ fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar
 fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>, tables: bool) -> Result<(Vec<Catalog>, Vec<Table>)> {
     let deadline = Instant::now() + if tables { ATTACH_WITH_TABLES } else { ATTACH };
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64 | 1;
-    for rank in 0..link.ranks() { transfer(link, rank, Op::Write { index: ring::EPOCH, words: [epoch, 0, 0], count: 1 }, deadline)?; }
+    // With `tables` the write runs on over `ACKNOWLEDGED` (0 at a start) to `CHECK`.
+    let start = Op::Write { index: ring::EPOCH, words: [epoch, 0, 1], count: if tables { 3 } else { 1 } };
+    for rank in 0..link.ranks() { transfer(link, rank, start, deadline)?; }
     let (mut catalogs, mut sums) = (Vec::with_capacity(link.ranks()), Vec::new());
     for rank in 0..link.ranks() {
         loop {
             transfer(link, rank, Op::Head, deadline)?;
-            if link.head(rank, ring::TAKEN_EPOCH) == epoch { break; }
+            if link.head(rank, ring::TAKEN_EPOCH) == epoch && (!tables || link.head(rank, check::TABLE_WORDS) != 0) { break; }
             ensure!(Instant::now() < deadline, "Spark rank {rank} did not open its ring (its log says why)");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -169,7 +171,7 @@ fn open(link: &mut NativeLink, registrar: &Arc<NativeArenaRegistrar>, tables: bo
         catalogs.push(Catalog::parse(&catalog).with_context(|| format!("Spark rank {rank}"))?);
         if tables {
             let words = link.head(rank, check::TABLE_WORDS) as usize;
-            ensure!(words > 0 && words <= check::CAPACITY, "Spark rank {rank}: a checksum table of {words} words (its worker needs {} set)", super::pull_diag::ENV);
+            ensure!(words <= check::CAPACITY, "Spark rank {rank}: a checksum table of {words} words");
             let table: Vec<u64> = read(link, rank, registrar, check::TABLE, words * 8, deadline)?.chunks_exact(8)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes"))).collect();
             let table = Table::parse(&table).with_context(|| format!("Spark rank {rank}"))?;

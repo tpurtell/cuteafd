@@ -1,8 +1,8 @@
 //! Expert pull (#1518), for the hardware test only: a driver that asks for experts in turn and
 //! checks every delivered share against the Sparks' checksum tables (`pull_check`).
 //!
-//! Runs when `CUTEAFD_DIAG_EXPERT_PULL` names a directory (and `EXPERT_PULL=on`; the Spark
-//! workers need `CUTEAFD_DIAG_EXPERT_PULL=1` to build their tables). The file `control` in
+//! Runs when `CUTEAFD_DIAG_EXPERT_PULL` names a directory, whatever `EXPERT_PULL` says; its
+//! attach asks the Spark workers for their tables. The file `control` in
 //! that directory holds `run`, `cancel` (as `run`, and every fourth ticket is cancelled once
 //! its first piece has landed) or anything else to pause. `status.json` is rewritten every
 //! second; a wrong share is appended to `wrong.txt`; an error ends the driver with `failed`.
@@ -36,7 +36,6 @@ pub fn spawn(library: &Arc<NativeLibrary>, peers: &[std::net::SocketAddr], gpus:
         if pull_attach::enabled()? { tracing::info!("EXPERT_PULL=on: nothing requests experts yet (#1520), so nothing is attached"); }
         return Ok(None);
     };
-    ensure!(pull_attach::enabled()?, "{ENV} needs EXPERT_PULL=on");
     let (stop, library, peers, gpus) = (Arc::new(AtomicBool::new(false)), Arc::clone(library), peers.to_vec(), gpus.to_vec());
     let stopping = Arc::clone(&stop);
     let thread = std::thread::Builder::new().name("expert-pull-test".into()).spawn(move || {

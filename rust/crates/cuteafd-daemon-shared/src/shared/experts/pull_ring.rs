@@ -35,6 +35,8 @@ pub const BATCH: usize = 3;
 pub const SUBMITTED: usize = 0;
 pub const EPOCH: usize = 1;
 pub const ACKNOWLEDGED: usize = 2;
+/// Not 0: the card asks for the hardware test's checksum table (`pull_check`).
+pub const CHECK: usize = 3;
 pub const ENTRIES: usize = 8;
 pub const ENTRY_WORDS: usize = 4;
 pub const CANCELLED: usize = 32;
@@ -148,6 +150,8 @@ impl<C: Copier> Producer<C> {
         unsafe { &*self.base.add(page + index * 8).cast::<AtomicU64>() }
     }
     fn orders(&self, index: usize) -> u64 { self.word(ORDERS, index).load(Acquire) }
+    /// Whether an epoch is taken over and its card asked for the checksum table.
+    pub fn check_wanted(&self) -> bool { self.epoch != 0 && self.orders(CHECK) != 0 }
     fn status(&self, index: usize) -> &AtomicU64 { self.word(STATUS, index) }
 
     /// Whether an order or a copy is open: the worker then keeps stepping instead of parking.

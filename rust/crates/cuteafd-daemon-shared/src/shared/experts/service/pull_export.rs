@@ -95,7 +95,7 @@ fn give_up(drain: impl FnOnce() -> Result<()>, unregister: impl FnOnce() -> Resu
     }
 }
 
-struct Ring<'a> { producer: Producer<CudaCopier<'a>>, registration: RegisteredHostMapping<'a> }
+struct Ring<'a> { producer: Producer<CudaCopier<'a>>, registration: RegisteredHostMapping<'a>, base: *mut u8, table: bool }
 impl Ring<'_> {
     /// Drains the stream, gives the CUDA registration up and lets the host unmap.
     fn close(self, host: &Host) -> bool {
@@ -135,7 +135,22 @@ impl<'a> Export<'a> {
         }
         let Some(ring) = &mut self.ring else { return };
         let ahead = replied || (!staged && last_activity.elapsed() >= IDLE_AFTER);
-        if let Err(error) = ring.producer.step(if ahead { ring::BATCH } else { 0 }) {
+        let mut result = ring.producer.step(if ahead { ring::BATCH } else { 0 });
+        if result.is_ok() && !ring.table && ring.producer.check_wanted() {
+            ring.table = true;
+            let (stream, base) = (ring.producer.copier.stream, ring.base);
+            result = self.sums(stream).and_then(|sums| {
+                ensure!(sums.len() <= check::CAPACITY, "a checksum table of {} words", sums.len());
+                // SAFETY: in the arena behind the catalog, word aligned; the card reads it
+                // only after the length is stored.
+                unsafe {
+                    for (index, word) in sums.iter().enumerate() { base.add(check::TABLE + index * 8).cast::<u64>().write(word.to_le()); }
+                    (*base.add(ring::STATUS + check::TABLE_WORDS * 8).cast::<AtomicU64>()).store(sums.len() as u64, Release);
+                }
+                Ok(())
+            });
+        }
+        if let Err(error) = result {
             tracing::error!(error = %format!("{error:#}"), "expert pull: the ring's copies failed, this Spark exports no more");
             self.close();
         }
@@ -200,14 +215,6 @@ impl<'a> Export<'a> {
             };
             ensure!(registered == &plain[..], "a CUDA copy into the cudaHostRegister'ed expert-export arena did not arrive as it does in ordinary memory");
             registered.fill(0);
-            let sums = if std::env::var_os(crate::shared::experts::pull_diag::ENV).is_some() { self.sums(copier.stream)? } else { Vec::new() };
-            ensure!(sums.len() <= check::CAPACITY, "a checksum table of {} words", sums.len());
-            // SAFETY: in the arena behind the catalog, word aligned; nothing reads it before
-            // the length below is stored.
-            unsafe {
-                for (index, word) in sums.iter().enumerate() { base.add(check::TABLE + index * 8).cast::<u64>().write(word.to_le()); }
-                (*base.add(ring::STATUS + check::TABLE_WORDS * 8).cast::<AtomicU64>()).store(sums.len() as u64, Release);
-            }
             // SAFETY: page-aligned, `ARENA` bytes, mapped while this lives; only the producer
             // writes the status page, the catalog and the slots in this process.
             unsafe { Producer::new(base, copier, catalog) }
@@ -215,7 +222,7 @@ impl<'a> Export<'a> {
         match opened {
             Ok(producer) => {
                 tracing::info!(layers = self.layers.len(), bytes, "expert pull: this Spark exports its experts");
-                Ok(Some(Ring { producer, registration }))
+                Ok(Some(Ring { producer, registration, base, table: false }))
             }
             Err(error) => {
                 // SAFETY: created above or null; the synchronize ends what was queued before the
