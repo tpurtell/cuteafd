@@ -38,7 +38,7 @@ pub fn row_bytes(cfg: &Ling33Config, buf: Buf, gpus: usize) -> Option<usize> {
         Buf::RouterLogits => cfg.experts * 4,
         Buf::PageTable | Buf::PoolTable | Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
             | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
-            | Buf::Weight(_) => return None,
+            | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Weight(_) => return None,
     })
 }
 
@@ -88,7 +88,7 @@ pub fn field(buf: Buf) -> Option<&'static str> {
         Buf::Half => "half",
         Buf::PoolLogical | Buf::WireScales | Buf::Scratch | Buf::TopkScratch | Buf::KdaState(_)
             | Buf::KdaConv(_) | Buf::KdaReplay(_) | Buf::Tails(_) | Buf::IndexReplay(_) | Buf::Records(_) | Buf::IndexKeys(_)
-            | Buf::Weight(_) => return None,
+            | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Weight(_) => return None,
     })
 }
 
@@ -105,8 +105,8 @@ pub enum Arena {
 pub const UPLOADED: [Buf; 9] = [Buf::Positions3d, Buf::SeqPositions, Buf::KvSlots, Buf::PoolSlots, Buf::KdaSlots, Buf::SeqFirst,
     Buf::PageTable, Buf::PoolTable, Buf::PoolLengths];
 
-/// The arena of a buffer and its name in there. None for weights, states, records, index keys and scratch, which are found by
-/// layer or program.
+/// The arena of a buffer and its name in there. None for weights, states, records, index keys, open pages and scratch, which are
+/// found by layer or program.
 pub fn place(buf: Buf) -> Option<(Arena, &'static str)> {
     // The exponents lie in the rows of the values.
     let name = field(if buf == Buf::WireScales { Buf::Wire } else { buf })?;
@@ -177,25 +177,16 @@ pub fn wanted(cfg: &Ling33Config, bufs: &BTreeSet<Buf>, gpus: usize, gpu: usize,
     Ok(out)
 }
 
-/// What the plan has and the engine leaves alone (#1394): each goes from here when the loader drops it.
-pub fn spare(name: &str, gpus: usize, gpu: usize, space: Space) -> bool {
-    match name {
-        "step_header" => space == Space::Unit,
-        "ids" | "select" => gpu > 0,
-        _ => false,
-    }
-}
-
 /// Refuses a planned arena that is not exactly what the engine uses: a buffer of another size under the right name would
 /// be bound without a word, and so would one whose name means something else to the plan.
-pub fn check(planned: &WeightArenaLayout, wanted: &BTreeMap<&'static str, usize>, spare: impl Fn(&str) -> bool) -> Result<()> {
+pub fn check(planned: &WeightArenaLayout, wanted: &BTreeMap<&'static str, usize>) -> Result<()> {
     let id = planned.id();
     for (name, &bytes) in wanted {
         let found = planned.view(name).with_context(|| format!("{id} has no buffer {name}"))?.bytes();
         ensure!(found == bytes, "{id}: {name} has {found} bytes in the plan, Ling-3.3's rows take {bytes}");
     }
     for (name, _) in planned.views() {
-        ensure!(wanted.contains_key(name.as_str()) || spare(name), "{id}: nothing of Ling-3.3 uses the planned {name}");
+        ensure!(wanted.contains_key(name.as_str()), "{id}: nothing of Ling-3.3 uses the planned {name}");
     }
     Ok(())
 }

@@ -74,6 +74,62 @@ impl Deployment {
         Self::replying(gpus, vision, exact, options, SparkReplyFormats::default())
     }
 
+    /// Stock `#37900` `fitq v2.0.1` small deployment (`--head fq6 --vision fq6 --protect auto` BF16
+    /// `shared_experts.{gate,up,down}_proj`, `q_a`, `kv_a`, `kv_b`, plus BF16 dense `mlp.down_proj` and `o_proj`).
+    /// When `drop_input_split_bf16_live` is true, strips `draft_bf16_k1024_n6144_live` and
+    /// `draft_bf16_k8192_n6144_live` to simulate a standalone `glm54`-only AOT build.
+    pub(super) fn stock_fitq2(
+        gpus: usize,
+        vision: MediaMode,
+        options: &[&str],
+        drop_input_split_bf16_live: bool,
+    ) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
+        for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
+        let mut line = ["--native-lib", "none", "--rtx-expert-layers", "all", "--max-context-tokens", "8192", "--pool-tokens", "16384",
+            "--max-sequences", "4", "--decode-rows", "64", "--prefill-rows", "256", "--prefill-waves", "1"].map(String::from).to_vec();
+        line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
+        line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "auto" }.into()]);
+        if gpus == 2 { line.extend(["--split-device".into(), "1".into()]); }
+        let mut args = self::options(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
+        if let Some(draft) = &mut args.draft {
+            *draft = dir.path().join(&*draft);
+            std::fs::create_dir(&*draft)?;
+            testing::write_small_drafter(draft);
+        }
+        let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
+        let protect_auto = |name: &str| {
+            !name.contains(".layers.78.")
+                && (name.ends_with(".self_attn.q_a_proj.weight")
+                    || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")
+                    || name.ends_with(".self_attn.kv_b_proj.weight")
+                    || name.contains(".mlp.shared_experts.")
+                    || name.ends_with(".layers.0.mlp.down_proj.weight")
+                    || name.ends_with(".layers.1.self_attn.o_proj.weight"))
+        };
+        testing::write_stock_fitq2(&cfg, &model, protect_auto, |_| "fq6", testing::expert_code, false, |_| {});
+        let view = CheckpointView::select(&model, CoreView::Original)?;
+        let catalog = testing::open(cfg.clone(), &view)?;
+        let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if drop_input_split_bf16_live {
+            manifest["programs"].as_array_mut().context("programs")?.retain(|entry| {
+                !matches!(entry["name"].as_str(), Some("draft_bf16_k1024_n6144_live" | "draft_bf16_k8192_n6144_live"))
+            });
+        }
+        for entry in manifest["programs"].as_array_mut().context("programs")? {
+            for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
+        }
+        for gpus in [1, 2] { for phase in [Phase::Decode, Phase::Prefill] { operands(&cfg, &mut manifest, gpus, phase)?; } }
+        std::fs::write(&path, manifest.to_string())?;
+        let sms = &[1, 1][..gpus];
+        let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, sms)?;
+        let planned = Planned::solve(&args, launch, prefill, sms, Machine { cards: Cards::Planned(vec![95 * GIB; gpus]),
+            sparks: vec![115 * GIB; args.peers.len()], host: (256 * GIB, 240 * GIB) }, SparkReplyFormats::default())?;
+        Ok(Self { _dir: dir, args, planned, manifest })
+    }
+
     fn replying(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str], replies: SparkReplyFormats) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
@@ -270,17 +326,14 @@ fn load_fixture_drafter<'a>(
     programs: &'a Programs<'a>,
     engine: &Engine<'a>,
     admitted: &cuteafd_loader_glm54::families::glm54::draft::LoopDrafter,
-) -> Result<Drafter<'a>> {
+) -> Result<(Drafter<'a>, dense::Records)> {
     let target = Target {
         embedding: engine.lead().weights.embedding()?,
         bf16_head: matches!(engine.lead().weights.head()?, super::weights::Loaded::Bf16(_)),
         gpu0: engine.lead().rank_device(),
         gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()),
     };
-    let (drafter, _) = dense::recording(|| {
-        Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax)
-    })?;
-    Ok(drafter)
+    dense::recording(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax))
 }
 
 fn prime_fixture_drafter(
@@ -485,7 +538,7 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
                 let expected_arena = format!("glm54/draft/{}", ids[usize::from(gpus == 2)]);
                 ensure!(error.contains(&expected_arena) && error.contains("glm54.draft.workspace.h"), "{error}");
 
-                let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+                let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
                 host.drafter = Some(drafter);
                 // Before workspace allocation + prime_metadata, missing draft workspaces/uploads must fail readiness.
                 let unprimed = host.draft_receipts(&ids)?;
@@ -637,7 +690,7 @@ fn backend_check_memory_reconciles_remote_drafter() -> Result<()> {
         with_programs_extent(&deployment, true, &[], true, |fixture, library, programs, engine, mut host| {
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
-            let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+            let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
             prime_fixture_drafter(library, ids[0], &drafter, planned_draft.drafter.capacity.max_batch_sequences)?;
             host.drafter = Some(drafter);
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: ids.clone() };
@@ -658,7 +711,7 @@ fn backend_check_memory_reconciles_remote_drafter() -> Result<()> {
             with_programs_extent(&deployment, true, &[], true, |fixture, library, programs, engine, mut host| {
                 let sizes = planned.sizes()?;
                 let window = engine.window_pool(sizes.slots)?;
-                let drafter = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
+                let (drafter, _) = load_fixture_drafter(library, programs, &engine, &planned_draft.drafter)?;
                 prime_fixture_drafter(library, ids[0], &drafter, planned_draft.drafter.capacity.max_batch_sequences)?;
                 host.drafter = Some(drafter);
                 host.usage = None;
@@ -705,15 +758,24 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
         let (args, planned) = (&deployment.args, &deployment.planned);
         let reserves = &planned.inputs.graph_reserve;
         ensure!(reserves.len() == 2 && reserves.iter().all(|reserve| (reserve.bytes > 0) == graphs), "graphs {graphs}: {reserves:?}");
-        on_fixture(&deployment, true, |fixture, library, mut engine, host| {
+        on_fixture(&deployment, true, |fixture, library, engine, host| {
             fixture.trace_program_launches(library)?;
             fixture.configure_capture_nodes(library, 3)?;
-            if args.decode_graphs { engine.record_graphs(reserves, None)?; }
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
             let counted = counter_buffer(&host)?;
             let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
-            let backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            let mut backend = Backend::new(engine, host, window, super::media_tests::images(), sizes, memory, args.prefill_packing);
+            if args.decode_graphs {
+                // A first step runs without graphs before any is made: no program's first launch falls into their measured growth.
+                // Only recorded launches are events.
+                fixture.record_program_launches(library)?;
+                let before = fixture.events()?.len();
+                backend.record_graphs(reserves, None)?;
+                let events = fixture.events()?;
+                ensure!(events[before..].split('[').next().is_some_and(|first| first.contains('k')) && fixture.graph_launches(library)?.is_empty(),
+                    "no step ran before the graphs were made, or one ran them");
+            }
             let error = format!("{:#}", backend.check_memory().err().context("nobody misses the prefix cache")?);
             ensure!(error.contains("glm54.cache.0.marks") && !error.contains("routes"), "{error}");
             let _cache = backend.prefix_cache(&planned.prefix(&args.prefix), 1)?;
@@ -954,18 +1016,18 @@ fn filling_the_memory_keeps_what_is_written_once() -> Result<()> {
     })
 }
 
-/// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the
-/// launch is refused before anything is planned.
+/// One card and two cards both run an `o_proj` in BF16 beside encoded matrices: two cards split its inputs along
+/// columns (`CoreSplit::Input`) and reduce the partial outputs across cards.
 #[test]
-fn an_output_projection_in_bf16_runs_on_one_card() -> Result<()> {
+fn an_output_projection_in_bf16_runs_on_one_and_two_cards() -> Result<()> {
     let exact: fn(&str) -> bool = |name| name.ends_with("self_attn.o_proj.weight");
-    on_fixture(&Deployment::with(1, MediaMode::Off, exact, &[])?, true, |_, _, engine, mut host| {
-        let window = RefCell::new(engine.window_pool(4)?);
-        step(&engine, &mut host, &window, 0, 65, false)?;
-        step(&engine, &mut host, &window, 65, 3, true)
-    })?;
-    let error = format!("{:#}", Deployment::with(2, MediaMode::Off, exact, &[]).err().context("two cards take it")?);
-    ensure!(error.contains("o_proj.weight") && error.contains("two cards in BF16"), "{error}");
+    for gpus in [1, 2] {
+        on_fixture(&Deployment::with(gpus, MediaMode::Off, exact, &[])?, true, |_, _, engine, mut host| {
+            let window = RefCell::new(engine.window_pool(4)?);
+            step(&engine, &mut host, &window, 0, 65, false)?;
+            step(&engine, &mut host, &window, 65, 3, true)
+        })?;
+    }
     Ok(())
 }
 
@@ -1093,6 +1155,66 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn draft_load_peak_follows_the_draft_snapshot() -> Result<()> {
+    use crate::shared::experts::rtx::push;
+    use cuteafd_loader_glm54::families::glm54::placement::Draft;
+    use cuteafd_loader_placement::placement::planner::{Lifetime, Phase, ResolvedPlan};
+    use rustix::fs::{setxattr, XattrFlags};
+    let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
+    for (gpus, fp8) in [(1, true), (2, true), (2, false)] {
+        let options = if fp8 { &DRAFT[..] } else { &["--draft", "drafter", "--draft-fp8", "false"][..] };
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, options)?;
+        let planned = &deployment.planned;
+        let mounted = &planned.admitted.solved;
+        let draft = &planned.inputs.draft.as_ref().unwrap().drafter;
+        let file = std::fs::metadata(draft.snapshot.join("model.safetensors"))?.len();
+        let files = |plan: &ResolvedPlan| plan.facts.allowances.iter()
+            .filter(|a| a.source == "the drafter's weight file").map(|a| (a.location, a.bytes, a.lifetime)).collect::<Vec<_>>();
+        assert_eq!(files(mounted), [(Location::HOST, file, load)]);
+        let sources = |plan: &ResolvedPlan| plan.facts.sequential.iter()
+            .filter(|g| g.id == "glm54.draft.load").map(|g| g.peak()).collect::<Vec<_>>();
+        assert_eq!(sources(mounted), if fp8 { vec![2 * 5 * 6144 * 6144] } else { vec![] });
+        let staging = |plan: &ResolvedPlan| plan.facts.allocations.iter().filter_map(|a| {
+            let name = a.id.strip_prefix("glm54.draft.load.")?;
+            assert_eq!(a.lifetime, load);
+            Some((name.to_owned(), (a.location, a.bytes)))
+        }).collect::<BTreeMap<_, _>>();
+        assert_eq!(staging(mounted), BTreeMap::from([("sync_h2d".into(), (Location::PINNED, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES as u64))]));
+
+        // Only the drafter enters the push namespace. The target stays mounted.
+        setxattr(&draft.snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        let mut inputs = planned.inputs.clone();
+        inputs.draft = Some(Draft::new(draft.clone())?);
+        let (onboard, _) = deployment.args.onboard(inputs.routed.len());
+        let pushed = inputs.admit(inputs.request(onboard, SparkReplyFormats::default()))?.solved;
+        assert!(files(&pushed).is_empty() && sources(&pushed).is_empty());
+        for budget in &mounted.budgets {
+            for phase in [Phase::Load, Phase::PostTargetKv, Phase::Warmup, Phase::Ready, Phase::Growth] {
+                assert_eq!(mounted.remaining(&budget.id, phase), pushed.remaining(&budget.id, phase));
+            }
+        }
+        with_programs_extent(&deployment, true, &[], true, |_, library, programs, engine, _| {
+            let (_drafter, records) = load_fixture_drafter(library, programs, &engine, draft)?;
+            let home = (gpus - 1) as u8;
+            let rank = dense::RankLayout::new(records.operands, records.steps, home.into())?;
+            let mut expected = BTreeMap::new();
+            for gpu in 0..gpus {
+                expected.insert(format!("ring.{gpu}"), (Location::PINNED, push::ring_bytes()? as u64));
+            }
+            assert_eq!(!rank.steps.is_empty(), fp8);
+            if fp8 {
+                expected.insert("steps".into(), (Location::PINNED, rank.host_staging.bytes()? as u64));
+                expected.insert("sync_h2d".into(), (Location::PINNED, rank.host_staging.largest_step as u64));
+                expected.insert("scratch".into(), (Location::coordinator(home), dense::STEP_BYTES as u64));
+            }
+            assert_eq!(staging(&pushed), expected);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// How the weights of the drafter get on the card.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Weights { Mounted, Pushed }
@@ -1139,6 +1261,7 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
             let ids = deployment.args.devices();
             let named = |allocation: &Allocated| (allocation.id.clone(), (allocation.location, allocation.bytes));
             let of_drafter = |allocation: &&Allocated| allocation.view.is_none() && allocation.location != Location::HOST
+                && allocation.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, deployment.planned.admitted.solved.facts.phase_order)
                 && (allocation.id.starts_with("glm54/draft/") || allocation.id.starts_with("glm54.draft."));
             let receipts = drafter.allocation_receipts(CoordinatorDevices::new(&ids)?)?;
             let found = receipts.iter().map(|receipt| &receipt.allocation).filter(of_drafter).map(named).collect::<BTreeMap<_, _>>();
@@ -1163,6 +1286,58 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
             ensure!((prepared > 0) == (gpus == 2), "{what}: {prepared} buffers for an unbound drafter");
             Ok(())
         }).context(what)?;
+    }
+    Ok(())
+}
+
+/// The programs that a context update and a draft launch: their order, their scalars and which of their operands are the
+/// same buffer, on one GPU and behind the bridge. Work on the shared drafter for another model must not change them, and
+/// would show here. After a wanted change the test leaves what it found in the temporary folder, to replace the pin.
+#[test]
+fn the_drafters_launches_are_pinned() -> Result<()> {
+    let mut found = String::new();
+    for gpus in [1, 2] {
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
+        let admitted = &deployment.planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
+        with_programs(&deployment, true, &[], |fixture, library, programs, engine, host| {
+            fixture.accept_fp8_linear(library)?;
+            let (engine, host) = (&engine, &host);
+            let drafter = Drafter::start(library, programs, admitted, engine, host, |load| load())?;
+            ensure!(drafter.common.is_remote() == (gpus == 2));
+            // One row and one draft; then an update over two launches with a row of a second request, and both draft.
+            let cases: [(&str, Vec<ContextRow>, Vec<DraftSeq>); 2] = [
+                ("one row, one draft", vec![ContextRow { tap_row: 0, slot: 0, position: 0 }],
+                    vec![DraftSeq { slot: 0, anchor: 9, position: 1, valid_from: 0 }]),
+                ("69 rows and one of another request, two drafts",
+                    (0..69).map(|row| ContextRow { tap_row: row, slot: 0, position: 1 + row })
+                        .chain([ContextRow { tap_row: 69, slot: 1, position: 0 }]).collect(),
+                    vec![DraftSeq { slot: 0, anchor: 9, position: 70, valid_from: 0 }, DraftSeq { slot: 1, anchor: 9, position: 1, valid_from: 0 }]),
+            ];
+            for (case, rows, sequences) in cases {
+                fixture.record_program_launches(library)?;
+                drafter.common.update(&rows)?;
+                let drafts = drafter.common.draft_device(&sequences, engine.lead().weights.embedding()?, host.target_head(engine))?;
+                ensure!(drafts.len() == sequences.len());
+                let launches = fixture.program_launches(library)?;
+                ensure!(!launches.is_empty(), "{gpus} GPUs, {case}: nothing was launched");
+                // Addresses differ from run to run; which operands share one does not.
+                let mut seen = Vec::new();
+                for launch in launches {
+                    let operands = launch.ptrs.iter().map(|&address| match seen.iter().position(|&known| known == address) {
+                        Some(at) => at,
+                        None => { seen.push(address); seen.len() - 1 }
+                    }).collect::<Vec<_>>();
+                    found += &format!("{gpus} GPUs, {case}: program {} on GPU {}, scalars {:?}, operands {operands:?}\n",
+                        launch.index, launch.device, launch.scalars);
+                }
+            }
+            Ok(())
+        }).with_context(|| format!("{gpus} GPUs"))?;
+    }
+    if found != include_str!("draft_launches.txt") {
+        let path = std::env::temp_dir().join("glm54-draft-launches.txt");
+        std::fs::write(&path, &found)?;
+        bail!("the drafter launches something else than the pin says; what it launches is in {}", path.display());
     }
     Ok(())
 }
@@ -1243,4 +1418,59 @@ fn graphs_can_be_made_in_advance() -> Result<()> {
         ensure!(!fixture.graph_launches(library)?.is_empty(), "no graph ran");
         Ok(())
     })
+}
+
+#[path = "spark_tests.rs"]
+mod spark_tests;
+
+/// End-to-end engine load, decode + prefill + CUDA graph capture/replay, and exact `owners::check`
+/// (`memory_report::reconcile`) for stock `#37900` `fitq v2.0.1` (`--head fq6 --vision fq6 --protect auto`
+/// BF16 `shared_experts.{gate,up,down}_proj`, dense `mlp.down_proj`, and `o_proj`) on BOTH TP1 & TP2,
+/// under BOTH union and standalone `glm54` `PROGRAMS.json` builds!
+#[test]
+fn stock_fitq2_tp1_and_tp2_reconcile_owners_and_run_bf16_down_and_o_proj() -> Result<()> {
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    for gpus in [1usize, 2] {
+        for drop_live in [false, true] {
+            let deployment = Deployment::stock_fitq2(gpus, MediaMode::Rtx(None), &[], drop_live)?;
+            let solved = &deployment.planned.admitted.solved;
+            on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
+                fixture.trace_program_launches(library)?;
+                fixture.configure_capture_nodes(library, 3)?;
+                let window = Rc::new(RefCell::new(engine.window_pool(4)?));
+                let prefix = Prefix::new(
+                    &engine.cfg,
+                    engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
+                    window.clone(),
+                    deployment.planned.inputs.mark_slots,
+                )?;
+                // Warm-up 1-row decode (leaves *live_rows_ptr = 1 <= smallest graph bucket for CPU-fixture prewarm),
+                // then exact owner reconciliation, prefill, and prewarmed graph-captured decode across buckets 1 and 8.
+                step_mode(&engine, &mut host, &window, 0, 1, true, true)?;
+                let ids = deployment.args.devices();
+                let mut all = [engine.owners()?, host.owners(&ids)?, prefix.planned_owners()].concat();
+                let on_cards = deployment.planned.on_cards().len();
+                let _experts = if gpus == 1 && on_cards > 0 {
+                    let experts = Stub::new(Device { library, id: ids[0] }, 0, &deployment.planned.inputs)?;
+                    all.extend(owners::experts(&ids, on_cards, |inv| experts.allocation_receipts(inv, "rank.0"))?);
+                    Some(experts)
+                } else {
+                    None
+                };
+                owners::check(all, Vec::new(), solved, &ids)
+                    .with_context(|| format!("TP{gpus} drop_live={drop_live} owner reconciliation"))?;
+
+                // Verify prefill and graph-captured decode execute cleanly on BF16 input-split matrices
+                // (`Projections::launch` for shared_experts.down_proj and `Projections::half`+`join` for dense down & o_proj).
+                step(&engine, &mut host, &window, 1, 16, false)?;
+                let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
+                engine.record_graphs(&reserves, None)?;
+                step(&engine, &mut host, &window, 17, 1, true)?;
+                step(&engine, &mut host, &window, 18, 7, true)?;
+                ensure!(!fixture.graph_launches(library)?.is_empty(), "TP{gpus} drop_live={drop_live}: no graph ran");
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }

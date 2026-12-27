@@ -2562,3 +2562,26 @@ def test_glm54_table_keys_and_placement_requirements():
         MODULE.glm54_identity("Key { first: 17, rows: 8 }")
     with pytest.raises(ValueError, match="one trace per rank"):
         MODULE.generate_glm54([], 2, 0, 0)
+
+
+def test_glm54_single_request_capture_is_not_a_replay_or_a_cold_startup_key():
+    # #38980, device 0. Project keys 1031, 1500 and 1538 and keep the
+    # cumulative site totals, which also cover keys outside this sample.
+    requests = dict(hits=747029, misses=133, captures=133, evictions=0, donor_rekeys=0, eager_runs=0)
+    cache = dict(device=0, pending_capture=0, charged=253755392, level=253755392, reserve=358612992,
+                 hard_stopped=False, update_sites={"glm54.decode": {"decode": requests}})
+    common = dict(site="glm54.decode", device=0, spans_devices=False, captures=1)
+    graphs = [
+        dict(common, shape="Key { first: 1, rows: 48, columns: 64 }", hits=0, capture_bytes=162885,
+             count=1, cycles=dict(decode=0, verify=0, other=1)),
+        dict(common, shape="Key { first: 1, rows: 4, columns: 256 }", hits=4, capture_bytes=0,
+             count=5, cycles=dict(decode=5, verify=0, other=0)),
+        dict(common, shape="Key { first: 1, rows: 16, columns: 256 }", hits=0, capture_bytes=110376,
+             count=1, cycles=dict(decode=1, verify=0, other=0)),
+    ]
+    proposal = MODULE.generate_glm54([dict(schema_version=2, cache=cache, graphs=graphs)], 1, 4, 0)
+    assert proposal["entries"] == [
+        dict(rows=4, columns=256, replay_hits=4),
+        dict(rows=16, columns=256, replay_hits=0, unreplayed_captures=1),
+    ]
+    assert proposal["arenas"][0]["selected_capture_bytes"] == 110376

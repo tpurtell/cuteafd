@@ -3083,6 +3083,312 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
     Ok(())
 }
 
+#[test]
+fn mock_exchange_rejects_intake_overflow_before_staging() -> Result<()> {
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    for (rows, reply_bytes) in [(usize::MAX, 1), (1, usize::MAX)] {
+        let error = test_support::MockExchange::new(&library, 0, 2, rows, reply_bytes, 1, 64, false, None)
+            .err().context("accepted an overflowing intake range")?;
+        assert!(error.to_string().contains("mock Spark intake byte extent overflow"));
+    }
+    Ok(())
+}
+
+/// Shared [`PrefillRequestPlanes`] + [`WaveSend`] helper:
+/// - Constructs per-slot `RequestPlane`s from `DeviceArena`s (`from_arenas`) and rejects
+///   missing fields, overlapping slots, cross-device slots, and host-page overhang.
+/// - Dispatches prefill waves >= `IN_PLACE_MIN_BYTES` via `Waves::send_from` (zero host wire
+///   copy, exact `DevicePayload`), while keeping decode waves strictly host-staged (`Waves::send`)
+///   even when `wire_bytes >= IN_PLACE_MIN_BYTES` and `sends_device == true`.
+/// - Produces byte-identical headers, packed `ReplyOrigins`, `combined_reply` eligibility,
+///   routes, and effective wire payloads across `send_from` (`sends_device = true`) and
+///   `send` (`sends_device = false`), and stays format-agnostic (tested for both FP8 K32 and BF16).
+#[test]
+fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_matches_origins_and_formats() -> Result<()> {
+    use crate::shared::{
+        memory::{device::Device, weight_arena::DeviceArena, DeviceAllocation},
+        prefill_pipeline::{Unit, UnitSegment},
+    };
+    use cuteafd_core::memory_layout::ArenaTag;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+    use cuteafd_transport::{
+        expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2RowDescriptor,
+        ExpertV2Dtype, ExpertV2SourceKind,
+    };
+
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.configure_memory(&library, 1, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+
+    let device0 = Device { library: &library, id: 0 };
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) { let _ = unsafe { self.0.cuda_stream_destroy(self.1) }; }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    // Format-agnostic: exercise both FP8 K32 (hidden=4096 -> 4224 B/row) and BF16 (hidden=2048 -> 4096 B/row).
+    for (label, hidden, wire_row, dtype) in [
+        ("fp8_k32", 4096usize, 4096 + 4096 / 32, ExpertV2Dtype::Fp8E4m3Ue8m0K32),
+        ("bf16", 2048usize, 2048 * 2, ExpertV2Dtype::Bf16),
+    ] {
+        let (slots, unit_rows, topk) = (3usize, 260usize, 8usize);
+        let wire_bytes = unit_rows * wire_row;
+        assert!(wire_bytes >= IN_PLACE_MIN_BYTES, "{label}: {wire_bytes}");
+        let reply_row = hidden * 2;
+
+        // Build per-slot wave arenas with `"wire"` between `"input"` and `"delta"` (host-page contained).
+        let make_arena = |device_id: i32, id: String| -> Result<DeviceArena<'_, cuteafd_core::memory_layout::arena_class::ReadWrite>> {
+            let layout = WeightArenaLayout::new(
+                id,
+                [
+                    ("input".into(), unit_rows * hidden * 2),
+                    ("wire".into(), wire_bytes),
+                    ("delta".into(), unit_rows * hidden * 2),
+                    ("route_ids".into(), unit_rows * topk * 4),
+                    ("route_weights".into(), unit_rows * topk * 4),
+                ],
+            )?;
+            DeviceArena::new(Device { library: &library, id: device_id }, layout, ArenaTag::workspace("test/wave"))
+        };
+        let arenas: Vec<_> = (0..slots)
+            .map(|slot| make_arena(0, format!("test.wave.{label}.{slot}")))
+            .collect::<Result<_>>()?;
+        let decode_arena = make_arena(0, format!("test.wave.{label}.decode"))?;
+
+        let view_of = |arena: &DeviceArena<'_, cuteafd_core::memory_layout::arena_class::ReadWrite>, name: &str| -> Result<CuteafdDeviceBuffer> {
+            let v = arena.layout().view(name).context("view")?;
+            crate::shared::prefix::view(arena.allocation().buffer, v.offset(), v.bytes())
+        };
+
+        // Stamp distinct sentinel bytes into each slot's wire and routes, plus decode's wire.
+        let mut slot_wire_sentinels = Vec::new();
+        for (slot, arena) in arenas.iter().enumerate() {
+            let wire = view_of(arena, "wire")?;
+            let bytes = vec![0x41 + slot as u8; wire.bytes];
+            library.copy_h2d(wire, &bytes)?;
+            slot_wire_sentinels.push(bytes);
+            let ids: Vec<u8> = (0..(unit_rows * topk) as u32)
+                .map(|i| (slot as u32 * 13 + i) % 64)
+                .flat_map(u32::to_ne_bytes)
+                .collect();
+            let weights: Vec<u8> = (0..unit_rows * topk)
+                .map(|i| ((slot + 1) as f32) * 0.125 + (i % 8) as f32 * 0.01)
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            library.copy_h2d(view_of(arena, "route_ids")?, &ids)?;
+            library.copy_h2d(view_of(arena, "route_weights")?, &weights)?;
+        }
+        let decode_wire_bytes = vec![0x7au8; wire_bytes];
+        library.copy_h2d(view_of(&decode_arena, "wire")?, &decode_wire_bytes)?;
+        library.copy_h2d(view_of(&decode_arena, "route_ids")?, &vec![0u8; unit_rows * topk * 4])?;
+        library.copy_h2d(view_of(&decode_arena, "route_weights")?, &vec![0u8; unit_rows * topk * 4])?;
+
+        // Fail-closed constructor checks.
+        assert!(unsafe { PrefillRequestPlanes::from_arenas(&arenas, "missing") }.is_err());
+        let dup_buf = view_of(&arenas[0], "wire")?;
+        let dup_alloc = arenas[0].allocation().raw_buffer();
+        assert!(unsafe { PrefillRequestPlanes::new([(dup_buf, dup_alloc), (dup_buf, dup_alloc)]) }.is_err(),
+            "overlapping slots must fail closed");
+        let gpu1_arena = make_arena(1, format!("test.wave.{label}.gpu1"))?;
+        let gpu1_buf = view_of(&gpu1_arena, "wire")?;
+        let gpu1_alloc = gpu1_arena.allocation().raw_buffer();
+        assert!(unsafe { PrefillRequestPlanes::new([(dup_buf, dup_alloc), (gpu1_buf, gpu1_alloc)]) }.is_err(),
+            "cross-device slots must fail closed");
+        // A 256-byte wire in a 256-byte allocation always spills outside its allocation
+        // when rounded to 4 KiB host pages, regardless of allocator base alignment.
+        let bad_wire_arena = DeviceArena::new(
+            device0,
+            WeightArenaLayout::new(format!("test.wave.{label}.bad"), [("wire".into(), 256)])?,
+            ArenaTag::workspace("test/bad"),
+        )?;
+        assert!(unsafe { PrefillRequestPlanes::from_arenas(&[bad_wire_arena], "wire") }.is_err());
+
+        // Valid per-slot registration.
+        let planes = unsafe { PrefillRequestPlanes::from_arenas(&arenas, "wire") }?;
+        assert_eq!(planes.len(), slots);
+        assert!(!planes.is_empty());
+
+        // Fail-closed selection checks.
+        assert!(planes.select(true, 1, view_of(&decode_arena, "wire")?).is_err(), "decode slot != 0");
+        assert!(planes.select(false, slots, view_of(&arenas[0], "wire")?).is_err(), "slot out of range");
+        assert!(planes.select(false, 0, view_of(&arenas[1], "wire")?).is_err(), "wrong slot wire ptr");
+        let short = CuteafdDeviceBuffer { bytes: wire_bytes - wire_row, ..view_of(&arenas[0], "wire")? };
+        assert!(planes.select(false, 0, short).is_err(), "mismatched wire extent");
+        assert!(planes.select(true, 0, view_of(&decode_arena, "wire")?)?.is_none(), "decode always staged");
+
+        // Packed unit with two prompt segments (total = unit_rows >= 1 MiB).
+        let packed_unit = Unit {
+            index: 0,
+            sequence: 0,
+            segments: vec![
+                UnitSegment { sequence: 0, rows: 0..110, tokens: 0..110, prompt_end: false, snapshot: false, head: true },
+                UnitSegment { sequence: 1, rows: 110..unit_rows, tokens: 50..(50 + unit_rows - 110), prompt_end: false, snapshot: false, head: true },
+            ],
+            rows: 0..unit_rows,
+            layers: 0..1,
+            slot: 2,
+            barrier: false,
+        };
+        let packed_origins = Arc::new(packed_unit.reply_origins()?.context("packed origins")?);
+
+        let run_mode = |sends_device: bool| -> Result<Vec<test_support::CapturedWave>> {
+            let mut mock = test_support::MockExchange::new(
+                &library, 0, slots, unit_rows, reply_row, topk, wire_row, sends_device, None,
+            )?;
+            mock.zero_staging();
+            let make_build = |id: u64, layer: usize, rows: usize, decode: bool| -> BuildRequest {
+                let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
+                Box::new(move |routes, wire| {
+                    let descriptors = (0..rows as u32)
+                        .map(|r| ExpertProtocolV2RowDescriptor {
+                            row_id: u64::from(r),
+                            source_kind: kind,
+                            source_request_id: 1,
+                            token_position: u64::from(r),
+                            route_offset: r * topk as u32,
+                            route_count: topk as u32,
+                        })
+                        .collect();
+                    let mut req = ExpertProtocolV2Request::new_bytes(
+                        id, 1, layer as u32, hidden as u32, dtype, descriptors, routes, wire,
+                    )?;
+                    req.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                    Ok(req)
+                })
+            };
+
+            // 1) Concurrent multi-slot prefill: slot 0 singleton (>=1 MiB), slot 1 sub-threshold (32 rows),
+            //    slot 2 packed with `ReplyOrigins` (>=1 MiB).
+            let mut tickets = VecDeque::new();
+            for (seq, (slot, rows, origins)) in [
+                (1u64, (0usize, unit_rows, None)),
+                (2u64, (1usize, 32usize, None)),
+                (3u64, (2usize, unit_rows, Some(Arc::clone(&packed_origins)))),
+            ] {
+                let arena = &arenas[slot];
+                let send = WaveSend {
+                    decode: false,
+                    slot,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [view_of(arena, "route_ids")?, view_of(arena, "route_weights")?, view_of(arena, "wire")?],
+                    origins,
+                };
+                let ticket = unsafe {
+                    planes.send(&mut mock.waves, send, stream, make_build(seq, slot, rows, false))?
+                };
+                if sends_device && rows * wire_row >= IN_PLACE_MIN_BYTES {
+                    assert!(planes.slot(slot).unwrap().out.load(Ordering::Relaxed));
+                    // Duplicate in-place send on the same slot before `land` must fail closed.
+                    let dup = WaveSend {
+                        decode: false,
+                        slot,
+                        rows,
+                        topk,
+                        wire_row_bytes: wire_row,
+                        sources: [view_of(arena, "route_ids")?, view_of(arena, "route_weights")?, view_of(arena, "wire")?],
+                        origins: None,
+                    };
+                    assert!(unsafe { planes.send(&mut mock.waves, dup, stream, make_build(99, slot, rows, false)) }.is_err());
+                } else {
+                    assert!(!planes.slot(slot).unwrap().out.load(Ordering::Relaxed));
+                }
+                tickets.push_back((slot, rows, ticket));
+            }
+            for (slot, rows, ticket) in tickets {
+                mock.wait_landed(&ticket)?;
+                if sends_device && rows * wire_row >= IN_PLACE_MIN_BYTES {
+                    let layout = RouteStaging::new(rows, topk, wire_row)?;
+                    let host_wire = mock.staging_bytes(ticket.slot(), 2 * layout.route_bytes, 32)?;
+                    assert!(host_wire.iter().all(|&b| b == 0), "{label} slot {slot}: in-place wave staged wire bytes to host");
+                }
+                let rslot = ticket.slot();
+                mock.waves.land(ticket, stream)?;
+                mock.waves.consumed(rslot, stream)?;
+                assert!(!planes.slot(slot).unwrap().out.load(Ordering::Relaxed));
+            }
+
+            // 2) Decode wave with `unit_rows` (>= 1 MiB!) MUST STILL stay host-staged (`device_payload == None`).
+            let decode_send = WaveSend {
+                decode: true,
+                slot: 0,
+                rows: unit_rows,
+                topk,
+                wire_row_bytes: wire_row,
+                sources: [
+                    view_of(&decode_arena, "route_ids")?,
+                    view_of(&decode_arena, "route_weights")?,
+                    view_of(&decode_arena, "wire")?,
+                ],
+                origins: None,
+            };
+            let dec_ticket = unsafe {
+                planes.send(&mut mock.waves, decode_send, stream, make_build(4, 7, unit_rows, true))?
+            };
+            mock.wait_landed(&dec_ticket)?;
+            let dec_slot = dec_ticket.slot();
+            mock.waves.land(dec_ticket, stream)?;
+            mock.waves.consumed(dec_slot, stream)?;
+
+            Ok(mock.take_captured())
+        };
+
+        let in_place = run_mode(true)?;
+        let staged = run_mode(false)?;
+        assert_eq!(in_place.len(), 4);
+        assert_eq!(staged.len(), 4);
+
+        // Compare `send_from` vs `send` wave-by-wave: headers, packed origins, routes, and wire bytes match.
+        for (idx, (ip, st)) in in_place.iter().zip(&staged).enumerate() {
+            assert_eq!(ip.header, st.header, "{label} wave {idx} header");
+            assert_eq!(ip.rows, st.rows, "{label} wave {idx} rows/origins");
+            assert_eq!(ip.routes, st.routes, "{label} wave {idx} routes");
+            assert_eq!(st.device_payload, None, "{label} staged wave {idx} must have no device_payload");
+        }
+        // Wave 0 (slot 0, >=1 MiB prefill): in-place DevicePayload targeting slot 0's `wire`.
+        let p0 = in_place[0].device_payload.context("wave 0 in-place payload")?;
+        let w0 = view_of(&arenas[0], "wire")?;
+        assert_eq!((p0.plane(), p0.plane_bytes(), p0.offset(), p0.bytes()), (w0.ptr as u64, w0.bytes, 0, wire_bytes));
+        assert_eq!(staged[0].hidden_payload, slot_wire_sentinels[0]);
+
+        // Wave 1 (slot 1, 32 rows < 1 MiB prefill): staged fallback from slot 1's `wire`.
+        assert_eq!(in_place[1].device_payload, None);
+        assert_eq!(in_place[1].hidden_payload, slot_wire_sentinels[1][..32 * wire_row]);
+        assert_eq!(staged[1].hidden_payload, slot_wire_sentinels[1][..32 * wire_row]);
+
+        // Wave 2 (slot 2, >=1 MiB packed prefill with ReplyOrigins): in-place targeting slot 2's `wire`,
+        // with packed `source_request_id` (1 then 2) and `token_position` preserved identically.
+        let p2 = in_place[2].device_payload.context("wave 2 packed in-place payload")?;
+        let w2 = view_of(&arenas[2], "wire")?;
+        assert_eq!((p2.plane(), p2.plane_bytes(), p2.offset(), p2.bytes()), (w2.ptr as u64, w2.bytes, 0, wire_bytes));
+        assert_eq!(in_place[2].rows[0].source_request_id, 1);
+        assert_eq!(in_place[2].rows[109].token_position, 109);
+        assert_eq!(in_place[2].rows[110].source_request_id, 2);
+        assert_eq!(in_place[2].rows[110].token_position, 50);
+        assert_eq!(staged[2].hidden_payload, slot_wire_sentinels[2]);
+
+        // Wave 3 (decode, even >= 1 MiB!): ALWAYS host-staged (`device_payload == None`).
+        assert_eq!(in_place[3].device_payload, None, "{label}: decode wave must never use send_from");
+        assert_eq!(in_place[3].hidden_payload, decode_wire_bytes);
+        assert_eq!(staged[3].hidden_payload, decode_wire_bytes);
+    }
+
+    // Smoke-check zero-slot PrefillRequestPlanes fails closed on prefill but allows decode.
+    let empty = unsafe { PrefillRequestPlanes::new(std::iter::empty()) }?;
+    assert!(empty.is_empty());
+    let dummy = DeviceAllocation::new(&library, 4096, crate::shared::memory::TEST)?;
+    assert!(empty.select(true, 0, dummy.buffer)?.is_none());
+    assert!(empty.select(false, 0, dummy.buffer).is_err());
+    Ok(())
+}
+
 /// The card reads a block of zeros as zeros, and tiny blocks as their values: the bytes and values are written out by hand.
 #[test]
 #[ignore = "requires a CUDA GPU and CUTEAFD_PLANE_UPLOAD_LIBRARY of a build with expert_reply_reduce"]

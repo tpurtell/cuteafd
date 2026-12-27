@@ -21,6 +21,7 @@ pub mod bms;
 pub mod engram;
 pub mod executor_modes;
 pub mod expert_usage;
+pub mod fitq2_admission;
 pub mod rtx_onboard;
 pub mod inventory;
 pub mod graph_nodes;

@@ -20,10 +20,10 @@ pub(crate) fn read_bf16_into(checkpoint: &Checkpoint, name: &str, dst: &mut [u8]
     let tensor = lookup(checkpoint, name)?;
     ensure!(tensor.meta.dtype == cuteafd_core::DType::Bf16,
         "tensor {name:?} has dtype {:?}, expected BF16", tensor.meta.dtype);
-    read_into(checkpoint, tensor, &checkpoint.snapshot.join(&tensor.shard), dst)
+    read_into(tensor, &checkpoint.snapshot.join(&tensor.shard), dst)
 }
 
-fn read_into(checkpoint: &Checkpoint, tensor: &CheckpointTensor, path: &Path, dst: &mut [u8]) -> Result<()> {
+fn read_into(tensor: &CheckpointTensor, path: &Path, dst: &mut [u8]) -> Result<()> {
     let name = tensor.meta.name.as_str();
     ensure!(tensor.meta.byte_length == dst.len() as u64,
         "tensor {name:?} has {} bytes, expected {}", tensor.meta.byte_length, dst.len());
@@ -41,7 +41,7 @@ pub fn read_tensor(checkpoint: &Checkpoint, name: &str) -> Result<LoadedTensor> 
     cuteafd_ffi::memory_ledger::tensor(name);
     let mut bytes = vec![0; bytes];
     let started = std::time::Instant::now();
-    read_into(checkpoint, tensor, &source_path, &mut bytes)?;
+    read_into(tensor, &source_path, &mut bytes)?;
     Ok(LoadedTensor { info: cuteafd_core::TensorInfo { name: name.into(), file: tensor.shard.clone(),
         dtype: metadata.dtype.clone(), shape: metadata.shape.clone(), byte_offset: metadata.byte_offset,
         byte_length: metadata.byte_length, role: cuteafd_core::TensorRole::Other, layer_id: None,

@@ -743,35 +743,32 @@ mod tests {
         // every active step lets a waiting back-to-back sidecar take TWO bursts per
         // primary round (halving primary rounds to ~BURSTS/2).
         const DOUBLE_BURSTS: usize = 20;
-        let done_double = Arc::new(AtomicBool::new(false));
         let media_runs_double = Arc::new(AtomicUsize::new(0));
         let double_sidecar = {
             let turn = Arc::clone(&turn);
-            let done_double = Arc::clone(&done_double);
             let media_runs_double = Arc::clone(&media_runs_double);
             thread::spawn(move || {
                 for _ in 0..DOUBLE_BURSTS {
                     let _guard = turn.media();
                     media_runs_double.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(8));
                 }
-                done_double.store(true, Ordering::Release);
             })
         };
-        until_waiting(&turn);
-        let mut double_offer_rounds = 0usize;
-        while !done_double.load(Ordering::Acquire) {
-            primary.offer().unwrap();
-            primary.offer().unwrap();
-            double_offer_rounds += 1;
-            thread::sleep(Duration::from_millis(1));
+        // An offer with no queued waiter is a no-op. The scheduler can regain
+        // the turn before the sidecar requeues, even between offers in a round.
+        for round in 0..DOUBLE_BURSTS / 2 {
+            for offer in 1..=2 {
+                until_waiting(&turn);
+                primary.offer().unwrap();
+                assert_eq!(
+                    media_runs_double.load(Ordering::Relaxed),
+                    round * 2 + offer,
+                    "each offer must run exactly one waiting burst"
+                );
+            }
         }
         double_sidecar.join().unwrap();
         assert_eq!(media_runs_double.load(Ordering::Relaxed), DOUBLE_BURSTS);
-        assert!(
-            double_offer_rounds <= DOUBLE_BURSTS / 2 + 2,
-            "unconditional double-offer should hand two bursts per round (got {double_offer_rounds} rounds for {DOUBLE_BURSTS} bursts)"
-        );
 
         // When active=false (e.g. stalled/media-pending), the top-of-loop offer
         // alone still yields cleanly to a waiting sidecar.

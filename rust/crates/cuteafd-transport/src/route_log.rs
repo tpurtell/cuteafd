@@ -237,15 +237,14 @@ impl InputSample {
         let rows = self.rows();
         anyhow::ensure!(self.x_bf16.len() == rows * self.hidden as usize * 2 && self.weights.len() == self.ids.len(),
             "input sample shapes disagree");
-        let mut metadata = serde_json::Map::new();
-        for (key, value) in [("layer", self.layer.to_string()), ("kind", kind_name(self.kind).to_string()),
+        let mut metadata = vec![
+            ("layer", self.layer.to_string()), ("kind", kind_name(self.kind).to_string()),
             ("wave_rows", self.wave_rows.to_string()), ("ordinal", self.ordinal.to_string()),
-            ("format", "cuteafd-expert-input-v1".to_string())] {
-            metadata.insert(key.into(), value.into());
-        }
+            ("format", "cuteafd-expert-input-v1".to_string()),
+        ];
         if let Some(step) = &self.step {
-            metadata.insert("step".into(), step.step.to_string().into());
-            metadata.insert("requests".into(), serde_json::to_string(&step.requests)?.into());
+            metadata.push(("step", step.step.to_string()));
+            metadata.push(("requests", serde_json::to_string(&step.requests)?));
         }
         let ids: Vec<u8> = self.ids.iter().flat_map(|v| v.to_le_bytes()).collect();
         let weights: Vec<u8> = self.weights.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -254,19 +253,12 @@ impl InputSample {
             ("topk_ids", "I32", vec![rows, self.topk as usize], &ids),
             ("topk_weights", "F32", vec![rows, self.topk as usize], &weights),
         ];
-        let mut header = serde_json::Map::new();
-        header.insert("__metadata__".into(), metadata.into());
-        let mut offset = 0usize;
+        let mut header = cuteafd_core::safetensors::Header::new(metadata);
         for (name, dtype, shape, data) in &tensors {
-            header.insert((*name).into(), serde_json::json!({"dtype": dtype, "shape": shape,
-                "data_offsets": [offset, offset + data.len()]}));
-            offset += data.len();
+            header.add((*name).into(), dtype, shape, data.len());
         }
-        let mut text = serde_json::to_vec(&serde_json::Value::Object(header))?;
-        text.resize(text.len().next_multiple_of(8), b' ');
-        let mut out = Vec::with_capacity(8 + text.len() + offset);
-        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
-        out.extend_from_slice(&text);
+        let mut out = header.prefix()?;
+        out.reserve(tensors.iter().map(|(_, _, _, data)| data.len()).sum());
         for (_, _, _, data) in &tensors {
             out.extend_from_slice(data);
         }
@@ -560,6 +552,9 @@ mod tests {
         assert_eq!(header["topk_ids"]["dtype"], "I32");
         let data = &bytes[8 + header_len..];
         assert_eq!(data.len(), 16 + 16 + 16);
+        assert_eq!(header["x"]["data_offsets"], serde_json::json!([0, 16]));
+        assert_eq!(header["topk_ids"]["data_offsets"], serde_json::json!([16, 32]));
+        assert_eq!(header["topk_weights"]["data_offsets"], serde_json::json!([32, 48]));
         let ids = header["topk_ids"]["data_offsets"].as_array().unwrap();
         let start = ids[0].as_u64().unwrap() as usize;
         assert_eq!(i32::from_le_bytes(data[start + 12..start + 16].try_into().unwrap()), 4);

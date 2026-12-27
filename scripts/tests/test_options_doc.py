@@ -724,7 +724,7 @@ def test_embedding_value_support_and_expert_usage_adapters():
         "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiMo", "Qwen4", "Qwen dense", "Ergo"}
     assert cells[COLUMNS.index("ERNIE")] == "✗"
     assert {family for family in COLUMNS if MATRIX["EXPERT_USAGE"][family]} == {
-        "V4.1", "V4", "GLM 5.3 / ML4", "MiMo", "Kimi K3", "Hy4-flash", "Hy4", "MiniMax"}
+        "V4.1", "V4", "GLM 5.3 / ML4", "MiMo", "Kimi K3", "Hy4-flash", "Hy4", "MiniMax", "Ling-3.3"}
 
 
 def test_qwen_pool_first_onboarding_documents_whole_and_hybrid_tp2():

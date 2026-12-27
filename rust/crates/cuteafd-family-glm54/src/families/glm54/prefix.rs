@@ -2,7 +2,7 @@
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
 use super::{engine::Cache, owners::Owner, window::WindowPool};
-use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle}};
+use crate::shared::{bms_kernels::copy_open_page, bms_mla::open_pages::page_parts, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{BmsPageLayout, KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy}};
@@ -76,7 +76,7 @@ fn page_places(layout: &CacheLayout, page: usize) -> impl Iterator<Item = (Regio
 /// one fills.
 fn row_parts(layout: &CacheLayout, region: Region, rows: usize, bms: Option<BmsPageLayout>) -> Vec<(usize, usize)> {
     match (region, bms) {
-        (Region::Records, Some(page)) => vec![(0, rows * page.record), (page.header_offset(0), page.stride() - page.header_offset(0))],
+        (Region::Records, Some(page)) => page_parts(page, rows).into(),
         (Region::Records, None) => vec![(0, rows * layout.page_bytes / PAGE_ROWS)],
         (Region::Keys, _) => {
             let scales = PAGE_ROWS * 4;

@@ -283,6 +283,45 @@ mod tests {
     }
 
     #[test]
+    fn gpu_reserve_keeps_pending_code_and_graphs_in_their_phases() {
+        use cuteafd_loader_placement::placement::planner::{Baseline, Location, Operation, Phase};
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        let (cfg, spark, no_spark) = fixture(2, 4096);
+        let graphs = crate::families::mimo_v2::decode_graph::graph_layout(&cfg, 2, true, true).unwrap();
+        for reserve in [0, 200 << 20] {
+            MemoryPolicy { gpu_reserve: Some(reserve), ..Default::default() }.scoped(|| {
+                let mut facts = input(&cfg, &spark, &no_spark, 2, 4096);
+                let pending = MemoryReservation { name: "runtime.loaded_code".into(), bytes: 32 << 20 };
+                for rank in 0..2 {
+                    let budget = &mut facts.budgets[rank];
+                    budget.baseline = Baseline::Sampled { free: budget.physical_bytes - 686_424_064,
+                        phase: Phase::Load, source: "preweight sample".into() };
+                    facts.spark.loading[rank].reservations.push(pending.clone());
+                    facts.post_kv_additional[rank].push(pending.clone());
+                    let steady = &mut facts.spark.steady.devices[rank].reservations;
+                    steady.push(pending.clone());
+                    steady.extend(graphs.reservations(rank).unwrap());
+                }
+                let prepared = facts.prepare().unwrap();
+                let request = admission::production_request(4096, Some(4096), Onboard::Layers(0),
+                    prepared.recipe.prefill, Operation::Serving, ResidentWeights(u64::MAX), Default::default());
+                let solved = prepared.admit(request).unwrap().solved;
+                for rank in 0..2 {
+                    assert_eq!(solved.budgets[rank].headroom, reserve);
+                    assert!(graphs.reserves[rank] > 0);
+                    for phase in [Phase::Load, Phase::PostTargetKv, Phase::DraftLoad, Phase::Warmup, Phase::Ready, Phase::Growth] {
+                        let items = solved.items_at(Location::coordinator(rank as u8), phase).unwrap();
+                        let bytes = |name: &str| items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>();
+                        assert_eq!(bytes(&pending.name), pending.bytes, "rank {rank} {phase:?}");
+                        let warm = matches!(phase, Phase::Warmup | Phase::Ready | Phase::Growth);
+                        assert_eq!(bytes("graph reserve"), if warm { graphs.reserves[rank] } else { 0 });
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn sampled_context_survives_zero_gpu_reserve() {
         cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }.scoped(|| {
             for ranks in [1, 2] {

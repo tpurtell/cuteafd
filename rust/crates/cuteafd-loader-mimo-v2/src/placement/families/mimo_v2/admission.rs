@@ -39,6 +39,18 @@ pub fn startup_peak_live_streams() -> u64 {
     1 + 1 + 4 + 1
 }
 
+/// Loading and steady profiles both report program code as runtime memory.
+/// Keep it and the bounded graph arena charged during their declared phases.
+fn reservation_component(owner: Allocation, maximum: u64) -> Component {
+    match owner.group.as_str() {
+        "runtime.loaded_code" | "graph reserve" => Component::fixed_occupancy(owner, maximum),
+        _ => {
+            let bytes = ByteCurve::fixed(owner.bytes, maximum);
+            Component::allocation(owner, bytes, false, maximum)
+        }
+    }
+}
+
 fn invalid(detail: impl std::fmt::Display) -> Refusal {
     Refusal::InvalidFact(format!("MiMo component contract: {detail}"))
 }
@@ -791,7 +803,7 @@ impl Recipe for MimoRecipe<'_> {
                         let owner = Allocation::buffer(format!("rtx{rank}.{phase:?}.{}", reservation.name),
                             Location::coordinator(rank as u8), reservation.bytes, Lifetime { first: phase, last: phase },
                             super::reservation_category(&reservation.name), super::reservation_group(&reservation.name));
-                        let mut component = Component::allocation(owner, ByteCurve::fixed(reservation.bytes, maximum), false, maximum);
+                        let mut component = reservation_component(owner, maximum);
                         component.activation = activation.clone();
                         contract.components.push(component);
                     }
@@ -833,8 +845,7 @@ impl Recipe for MimoRecipe<'_> {
                             } else { Phase::Warmup }, last: Phase::Growth },
                         super::reservation_category(&reservation.name),
                         super::reservation_group(&reservation.name));
-                    let mut component = Component::allocation(owner,
-                        ByteCurve::fixed(reservation.bytes, maximum), false, maximum);
+                    let mut component = reservation_component(owner, maximum);
                     component.activation = activation.clone();
                     contract.components.push(component);
                 }

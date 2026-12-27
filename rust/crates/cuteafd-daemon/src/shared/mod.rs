@@ -63,6 +63,7 @@ pub(crate) mod speculation {
     pub(crate) mod dflash {
         pub(crate) use cuteafd_daemon_shared::shared::speculation::dflash::*;
         mod physical_tests;
+        mod ling33_tests;
     }
     mod recurrent_oracle;
 }

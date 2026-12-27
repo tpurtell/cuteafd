@@ -213,7 +213,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
     let charged = pushed.inputs.weight_load.iter().filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
         .map(|a| a.bytes).sum::<u64>();
-    assert_eq!(charged, engine.max(tower_host_bytes(2, actual)?));
+    assert_eq!(charged, engine.max(alone_host_bytes(2, actual)?));
     Ok(())
 }
 

@@ -480,7 +480,7 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
         (Coordinator::Planned { .. }, Some(manifest)) => (0..gpus).map(|rank| {
             let selected = weights.compact_programs(manifest, rank, body_rows, decode_rows as usize)?;
             let mut set = cuteafd_loader_placement::placement::ProgramSet::from_manifest(manifest,
-                &["inkling2", "exlr8", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
+                &["inkling2", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
             let recurrent = weights.drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
                 (draft.kv_cache, cfg.transformer.kv_heads / gpus));
             let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {

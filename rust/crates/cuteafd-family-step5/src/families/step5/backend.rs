@@ -548,6 +548,7 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
     }
     fn message_starts(&self) -> &[&str] { &["<|im_start|>"] }
     fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::CHATML_USER) }
+    fn shared_start_by_default(&self) -> bool { true }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize)

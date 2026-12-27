@@ -512,8 +512,8 @@ fn check_hy4_flash_record(
     Ok(())
 }
 
-/// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no single-GPU
-/// `context`/`layers`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
+/// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no `layers`
+/// or single-GPU `context`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
 /// `TP2_DFLASH=off`), decode width within compiled capacity, bundled DFly2 config when active
 /// (never checked when `SPECULATOR=off`), and all of its target + active DFly2 record programs
 /// in `PROGRAMS.json`. `run-family.sh` checks this (`--resolve-settings-only`) before stopping
@@ -533,7 +533,10 @@ fn check_hy4_record(
         .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
     let attention = cuteafd_loader_hy4::placement::families::hy4::HY4
         .check_attention(requested, gpus, gpus == 2)
-        .map_err(|error| anyhow::anyhow!("Hy4 attention placement refused: {error}"))?;
+        .map_err(|error| anyhow::anyhow!(
+            "Hy4 ATTENTION_PLACEMENT={} refused for MLA_KV_CACHE={record}: {error}. Use ATTENTION_PLACEMENT=auto.",
+            args.attention_placement
+        ))?;
     let dfly2 = args.speculator == "dfly2";
     if dfly2 {
         anyhow::ensure!(
@@ -685,7 +688,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             resolved.insert("swa_kv_cache".into(), setting(defaults::selected(Some(swa.label()), None, "", "")));
         }
     }
-    if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+    if matches!(family, "hy4" | "ling33") && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     if family == "ergo" && args.draft_fp8.is_none() {
@@ -815,6 +818,8 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
         "device_capacity_source": if args.memory.policy().gpu_cap.is_some() { "explicit: --gpu-memory-cap" } else { "simulated: RTX PRO 6000 CUDA total" },
         "measured_owners": "planner estimates; no live CUDA/context or fabric probe",
         "runtime_owner_items": owner_items,
+        "typical_card_baseline_beyond_tables_bytes": cuteafd_loader_placement::placement::reserve::untabled_baseline(
+            report.get("family").and_then(serde_json::Value::as_str).unwrap_or("")),
         "physical_sms": args.physical_sms,
     });
     value
@@ -1219,8 +1224,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
             "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
-            // The same records, and the server's own refusal of BMS pages.
-            "ling33" => kv.mla = crate::families::ling33::options::mla_kv_cache(set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?).map_err(anyhow::Error::msg)?,
+            // The same records, and BMS pages.
+            "ling33" => kv.mla = set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -1464,7 +1469,8 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if matches!(family, "glm54" | "ling33") && !args.explicit_settings.contains("decode_graphs") && get("DECODE_GRAPHS").is_none() { args.decode_graphs = "off".into(); }
     if args.decode_graphs == "auto" {
         anyhow::ensure!(family == "ling33", "DECODE_GRAPHS must be on or off");
-        args.decode_graphs = "on".into(); // As the launcher plans it: the server records graphs where it can.
+        // As the launcher plans it: the server records graphs where it can, and the programs of BMS pages have none.
+        args.decode_graphs = if args.kv.mla.is_bms() { "off" } else { "on" }.into();
     }
     if family == "nemochonk"
         && !args.explicit_settings.contains("host_cache_bytes")
@@ -1614,31 +1620,6 @@ fn validate_glmf_precision(args: &PlanArgs, family: &str) -> Result<(), PlanErro
     Ok(())
 }
 
-fn reject_retired_exlr8_checkpoint(snapshot: &std::path::Path) -> Result<()> {
-    for (dir, prefix, suffix) in [
-        ("experts", "exlr8-layer-", ".index.safetensors"),
-        ("manifests", "exlr8-manifest-", ".json"),
-    ] {
-        let path = snapshot.join(dir);
-        if !path.is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&path)
-            .with_context(|| format!("reading {}", path.display()))?
-        {
-            let name = entry?.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(prefix) && name.ends_with(suffix) {
-                anyhow::bail!(
-                    "EXLR8 checkpoints are no longer supported (#1478): found {dir}/{name} in {}",
-                    snapshot.display()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) fn run_plan(mut args: PlanArgs) -> Result<()> {
     args.test_host_memory = Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
@@ -1701,7 +1682,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             .snapshot_path
             .with_context(|| format!("no snapshot of {} under {}", args.model, hf_home.display()))?
     };
-    reject_retired_exlr8_checkpoint(&snapshot)?;
     // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
     // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
     let cfg = launch_config(args.config.as_deref())?;
@@ -2082,6 +2062,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
 /// text (`serve::auto_vision`), so no encoder is placed for a checkpoint whose own chat template
 /// cannot mark images; the note goes to stderr once. Chat files a plan cannot read leave the policy
 /// as given: a plan needs only the checkpoint's config and tensor headers.
+#[cfg(test)]
 fn glm_flash_vision(args: &PlanArgs, family: &str, snapshot: &std::path::Path) -> cuteafd_loader_plan::plan::MediaMode {
     args.attention.select(snapshot).map(|view| glm_flash_vision_view(args, family, &view)).unwrap_or(args.vision)
 }
@@ -3926,6 +3907,7 @@ mod tests {
         }
         // Only Ling-3.3's server and launcher take auto.
         assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto")]).unwrap(), "on");
+        for record in ["i4m", "i4m:i8"] { assert_eq!(planned("ling33", &[("DECODE_GRAPHS", "auto"), ("MLA_KV_CACHE", record)]).unwrap(), "off"); }
         for (family, asked) in [("glm54", "auto"), ("glm5", "auto"), ("ling33", "true")] {
             let error = planned(family, &[("DECODE_GRAPHS", asked)]).unwrap_err().to_string();
             assert_eq!(error, "DECODE_GRAPHS must be on or off", "{family} {asked}");
@@ -3982,13 +3964,12 @@ mod tests {
         assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
         for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
-        // Ling-3.3 sizes what its server takes, and refuses BMS pages in the server's words.
-        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
-        for value in ["i4m", "i4m:i8"] {
-            let refused = format!("{:#}", resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap_err());
-            assert!(refused.ends_with(&crate::families::ling33::options::mla_kv_cache(Mla::parse_with_bms(value).unwrap()).unwrap_err()), "{refused}");
-            assert!(refused.contains(&format!("MLA_KV_CACHE={value} is refused")) && refused.contains("#1399"), "{refused}");
-        }
+        // Ling-3.3 sizes what its launcher offers, which is the same.
+        let offered = launcher.lines().find(|line| line.trim_start().starts_with("ling33) echo")).unwrap().split('\'').nth(1).unwrap()
+            .strip_prefix("MLA_KV_CACHE ").unwrap().split(' ').collect::<Vec<_>>();
+        assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
+        for value in offered { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).
@@ -4546,17 +4527,19 @@ mod tests {
         }
     }
 
-    /// Hy4 plans also name their non-FP8 record so the launcher can assert plan == serve.
+    /// Hy4 and Ling-3.3 plans also name their non-FP8 record so the launcher can assert plan == serve.
     #[test]
-    fn a_hy4_plan_names_its_record_unless_it_is_fp8() {
-        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
-        for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
-            let mut request = args(std::path::Path::new("/model"), 0, false);
-            request.kv.mla = record;
-            let named = resolve_settings(&mut request, "hy4", &Default::default()).unwrap()
-                .remove("mla_kv_cache").map(|setting| setting.value);
-            assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{record}");
-            assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+    fn hy4_and_ling33_plans_name_their_record_unless_it_is_fp8() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I4m, I4mRopeI8, I8, I8RopeI8};
+        for family in ["hy4", "ling33"] {
+            for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8, I4m, I4mRopeI8] {
+                let mut request = args(std::path::Path::new("/model"), 0, false);
+                request.kv.mla = record;
+                let named = resolve_settings(&mut request, family, &Default::default()).unwrap()
+                    .remove("mla_kv_cache").map(|setting| setting.value);
+                assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{family} {record}");
+                assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+            }
         }
     }
 
@@ -5073,12 +5056,13 @@ mod tests {
             check_hy4_record(&request, &cfg, ckpt).map_err(|e| format!("{e:#}"))
         };
 
-        // BF16/FP8 never touch the manifest and allow heads/layers/TP2_DFLASH=off identically to dev.
+        // BF16/FP8 never touch the manifest. Whole-layer ownership has no executor in any format.
         for fmt in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
+            let error = run_check(fmt, 2, "layers", "off", None, None, &with_dfly).unwrap_err();
+            assert!(error.contains("ATTENTION_PLACEMENT=layers") && error.contains("executor not implemented"), "{error}");
             for (rtx, att, spec, tp2) in [
                 (1, "auto", "dfly2", None),
                 (2, "heads", "dfly2", Some("on")),
-                (2, "layers", "off", None),
                 (2, "context", "dfly2", Some("off")),
             ] {
                 assert_eq!(run_check(fmt, rtx, att, spec, tp2, None, &with_dfly), Ok(()), "{fmt} {rtx} {att} {spec} {tp2:?}");
@@ -9890,28 +9874,5 @@ mod tests {
         post_args.card_memory_sample_label = Some("/host/post.log".into());
         let err = options(&post_args).unwrap_err().to_string();
         assert!(err.contains("PostLoad") && err.contains("/host/post.log"), "{err}");
-    }
-
-    #[test]
-    fn retired_exlr8_checkpoints_fail_closed_in_settings_only_and_full_plan() {
-        for (dir, file) in [
-            ("experts", "exlr8-layer-003.index.safetensors"),
-            ("manifests", "exlr8-manifest-k4.json"),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::write(tmp.path().join("config.json"), b"{\"model_type\":\"glm_moe_dsa\"}").unwrap();
-            let sub = tmp.path().join(dir);
-            std::fs::create_dir_all(&sub).unwrap();
-            std::fs::write(sub.join(file), b"{}").unwrap();
-            for settings_only in [true, false] {
-                let mut req = args(tmp.path(), 0, false);
-                req.resolve_settings_only = settings_only;
-                let err = run_plan(req).unwrap_err().to_string();
-                assert!(
-                    err.contains("EXLR8 checkpoints are no longer supported (#1478)"),
-                    "{dir}/{file} settings_only={settings_only}: {err}"
-                );
-            }
-        }
     }
 }

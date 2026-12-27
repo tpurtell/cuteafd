@@ -754,7 +754,7 @@ def test_export_environment_covers_every_source_read(monkeypatch, tmp_path):
                         # The comparison context uses this fixed two-name loop.
                         assert (path.name == "compare-sm-exports.py"
                                 and ast.unparse(node.slice) == "key"), (path, node.lineno)
-    assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES"}
+    assert admission == {"PEERSWARM_PLACEMENT_ADMISSION", "CUDA_VISIBLE_DEVICES", "CUTEAFD_PLACEMENT_PROGRAM_WORKERS"}
     assert names <= records.EXPORT_ENVIRONMENT_NAMES
     assert names <= records.export_environment().keys()
     for name in names - records.PROVENANCE_ENVIRONMENT_NAMES - {"CUTEAFD_SOURCE_ROOT", "CUTEAFD_SPARKINFER_SOURCE_DIR",

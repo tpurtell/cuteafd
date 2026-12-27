@@ -30,6 +30,7 @@ fn select(
                 part,
                 stride,
                 rows,
+                columns,
             } => {
                 let selected = selections.entry(region).or_insert_with(|| Selection {
                     sources: vec![],
@@ -47,7 +48,7 @@ fn select(
                     part,
                     stride,
                     rows,
-                    columns: 0..stride,
+                    columns,
                 });
             }
             Fill::KvB {

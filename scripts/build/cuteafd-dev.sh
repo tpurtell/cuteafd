@@ -50,6 +50,10 @@ if [[ "$placement_export" == 1 ]]; then
     --placement-cap "$placement_requested" --placement-policy-workers "${CUTEAFD_PLACEMENT_POLICY_WORKERS:-1}")" || exit 2
   IFS='|' read -r placement_cap placement_workers placement_receipt <<< "$placement_plan"
   [[ "$placement_cap" =~ ^[1-9][0-9]*$ && "$placement_workers" =~ ^[12]$ && -n "$placement_receipt" ]] || exit 2
+  if [[ -n "${CUTEAFD_PLACEMENT_PROGRAM_WORKERS:-}" && ! "${CUTEAFD_PLACEMENT_PROGRAM_WORKERS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'CUTEAFD_PLACEMENT_PROGRAM_WORKERS must be a positive integer' >&2
+    exit 2
+  fi
 elif [[ "$placement_export" != 0 ]]; then
   echo 'CUTEAFD_PLACEMENT_EXPORT must be 0 or 1' >&2
   exit 2
@@ -177,6 +181,9 @@ if [[ "$placement_export" == 1 ]]; then
   docker_args+=(
     -e "PEERSWARM_PLACEMENT_ADMISSION=$placement_receipt"
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void)
+  if [[ -n "${CUTEAFD_PLACEMENT_PROGRAM_WORKERS:-}" ]]; then
+    docker_args+=(-e "CUTEAFD_PLACEMENT_PROGRAM_WORKERS=$CUTEAFD_PLACEMENT_PROGRAM_WORKERS")
+  fi
 elif [[ -n "${PEERSWARM_JOB_GEN:-}" ]]; then
   dev_memory_cap="$(peerswarm_ephemeral_memory_cap "$repo_root" "${CUTEAFD_DEV_MEMORY:-}")" || exit 2
 else

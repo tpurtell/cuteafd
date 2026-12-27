@@ -527,7 +527,7 @@ _LING33_VISION_DECODED_RE = re.compile(
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
-                              'ling33': 'Ling-3.3-flash'}
+                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -835,6 +835,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     draft_prefix = None
     if family == 'glm5_flash' and backbone_layers and text.get('num_nextn_predict_layers') == 1:
         draft_prefix = f'model.language_model.layers.{backbone_layers}.mlp.experts.'
+    registry = _load_fitq_aot_registry()
     dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
     draft_codes: dict[str, set[str]] = {}
     layer_codes: dict[str, set[str]] = {}
@@ -922,6 +923,8 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
+                    if family == 'qwen4_moe' and code != 'fq6' and code not in registry.QWEN4_MOE_EXTRA_DENSE_CODES:
+                        raise ValueError(f'unsupported Qwen4 MoE core linear code {code!r} for {name} in {manifest_path}')
                     if code not in _FITQ2_ROUTED_MARKERS:
                         raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
                     if code not in dense_codes:
@@ -936,7 +939,6 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
         bank = draft_codes if draft else layer_codes
         bank.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
-    registry = _load_fitq_aot_registry()
     target = _fitq2_bank_scope(family, manifest_path, layer_codes, registry)
     draft_scope = _fitq2_bank_scope(family, manifest_path, draft_codes, registry) if draft_codes else None
     return target, draft_scope
@@ -1065,8 +1067,6 @@ def family_scopes(cards, config_reader):
         family = card.get('family')
         require_mapping(family)
         values = card['resolved_values'] if 'resolved_values' in card else {**config_reader(card['config']), **card.get('set', {})}
-        if str(values.get('EXLR8_MANIFEST') or '').strip():
-            raise ValueError('EXLR8 was retired (#1478); remove EXLR8_MANIFEST from config/card')
         count = int(values.get('SPARK_COUNT', len(card.get('sparks', []))))
         card_config = _local_checkpoint_config(values)
         card_model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()

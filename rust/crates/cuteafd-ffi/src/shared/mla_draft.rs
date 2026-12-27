@@ -34,6 +34,9 @@ pub enum MlaDraftError {
 }
 type Result<T> = std::result::Result<T, MlaDraftError>;
 
+/// Ling-3.3's drafter never builds an [`MlaDraft`]: its programs have their own file and are launched by its steps.
+const LING33_HAS_ITS_OWN: MlaDraftError = MlaDraftError::Invalid("kind: Ling-3.3's drafter launches its own programs");
+
 /// ML4's five-tap context FC always uses canonical K16 TMA arithmetic.
 /// cuBLAS default-algorithm GEMMs are not invariant to restore chunk sizes.
 pub struct Ml4ContextProjection<'a> { program: Program<'a> }
@@ -400,6 +403,7 @@ impl<'a> MlaDraft<'a> {
                     b.cache.ptr, b.query.ptr, b.producer_scratch.ptr],
                     &[Scalar::I32(b.rows as i32)], stream)?;
             },
+            MlaDraftKind::Ling33Dspark => return Err(LING33_HAS_ITS_OWN),
         }
         Ok(())
     }
@@ -594,12 +598,14 @@ fn validate_producer_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBat
             validate_buffers(&producer_requirements(w, b, l, cache_format, kind.heads())?, b.x.device_id),
         MlaDraftKind::Ml4Dspark | MlaDraftKind::Ml4DsparkTp2 =>
             validate_buffers(&ml4_producer_requirements(kind, w, b, l, cache_format)?, b.x.device_id),
+        MlaDraftKind::Ling33Dspark => Err(LING33_HAS_ITS_OWN),
     }
 }
 
 fn validate_batch_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
     cache_format: MlaKvLayout) -> Result<()> {
     if kind.is_dflash() { return validate_dflash_batch(w, b, l, cache_format, kind.heads()); }
+    if !kind.is_ml4() { return Err(LING33_HAS_ITS_OWN); }
     if b.requests == 0 || b.requests > b.rows || b.page_table_width == 0
         || b.page_table_width > l.context.div_ceil(PAGE) + 1
         || b.active_splits != l.splits || !b.attention_scale.is_finite() || b.attention_scale <= 0.0 {

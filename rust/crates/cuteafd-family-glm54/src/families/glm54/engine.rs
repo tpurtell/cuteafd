@@ -280,7 +280,7 @@ impl<'a> Engine<'a> {
                 Ok(Owner { id, card: None, address: copy.ptr as u64, bytes: copy.bytes as u64 })
             };
             for (id, table) in &gpu.uploaded { out.push(pinned(id.clone(), *table)?); }
-            if let Some(bms) = &gpu.bms { out.extend(bms.owners(n, pinned)?); }
+            if let Some(bms) = &gpu.bms { out.extend(bms.pages.owners(n, pinned)?); }
         }
         if let Some(Exchange { attention, halves }) = &self.exchange {
             out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), buffer)));
@@ -403,7 +403,7 @@ impl<'a> Engine<'a> {
         if let Some(bms) = &self.lead().bms {
             for span in spans { ensure!(span.start % PAGE_ROWS + span.rows <= PAGE_ROWS, "GLM-5.4 decodes {} rows from {} on, past the end of a page", span.rows, span.start); }
             let slots = spans.iter().flat_map(|span| std::iter::repeat_n(span.slot as i32, span.rows)).collect::<Vec<_>>();
-            self.lead().upload(bms.slots(true)?, bytes(&slots))?;
+            self.lead().upload(bms.pages.slots(true)?, bytes(&slots))?;
         }
         self.begin(Frame { wave: 0, route: self.decode_route, tables, gathered: None, seals: None })
     }
@@ -417,7 +417,7 @@ impl<'a> Engine<'a> {
                 let parts = spans.iter().zip(ends).map(|(span, &end)| bms::Part { slot: span.slot, pages: span.pages, rows: span.start..span.start + span.rows, end })
                     .collect::<Vec<_>>();
                 let (slots, seals) = bms::unit(&parts, window)?;
-                self.lead().upload(bms.slots(false)?, bytes(&slots))?;
+                self.lead().upload(bms.pages.slots(false)?, bytes(&slots))?;
                 Ok::<_, anyhow::Error>(seals)
             }).transpose()?;
             return self.begin(Frame { wave, route, tables: vec![StepTables::prefill(&self.layout, window, spans)?], gathered: None, seals });
@@ -692,7 +692,7 @@ impl<'a> Engine<'a> {
             let staging = gpu.half.iter().map(|half| &half.staging);
             let arenas = std::iter::once(&gpu.step).chain(&gpu.waves).chain(staging).map(|arena| arena.allocation().buffer);
             for buffer in arenas.chain([gpu.scratch.buffer, gpu.cache.records(), gpu.cache.keys()]) { poison(gpu.stream.device, buffer, value)?; }
-            for buffer in gpu.bms.iter().flat_map(Bms::buffers) { poison(gpu.stream.device, buffer, value)?; }
+            for buffer in gpu.bms.iter().flat_map(|bms| bms.pages.buffers()) { poison(gpu.stream.device, buffer, value)?; }
             gpu.projections.poison(gpu.stream.device, value)?;
             for (buffer, data) in kept { gpu.stream.device.run(|| gpu.stream.device.library.copy_h2d(buffer, &data))?; }
         }
@@ -783,7 +783,7 @@ impl<'a> Gpu<'a> {
         if cfg.kv_cache.is_bms() {
             let cache = &mut out.cache;
             let bms = Bms::new(device, out.stream.raw, programs, cfg, &cache.layout, |bank| cache.bank(bank), plan.sequences, plan.decode_rows, plan.prefill_rows)?;
-            cache.open = Some(bms.open.clone());
+            cache.open = Some(bms.pages.open.clone());
             out.bms = Some(bms);
         }
         // Pinned memory for every table, before one GPU can wait for the other.
@@ -815,6 +815,9 @@ impl<'a> Gpu<'a> {
 
     pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
 
+    /// Prefill wave arenas on this GPU, in flight-slot order (`0..engine.waves()`).
+    pub fn prefill_waves(&self) -> &[DeviceArena<'a, arena_class::ReadWrite>] { &self.waves[1..] }
+
     fn bms(&self) -> Result<&Bms<'a>> { self.bms.as_ref().context("GLM-5.4 has no BMS records") }
 
     fn half(&self) -> Result<&Half<'a>> { self.half.as_ref().context("GLM-5.4 on one GPU has no such buffers") }
@@ -835,9 +838,9 @@ impl<'a> Gpu<'a> {
         match buf {
             Buf::Records(bank) => self.cache.bank(bank),
             Buf::IndexKeys(bank) => self.cache.index_bank(bank),
-            Buf::OpenRows(bank) => self.bms()?.open.bank(bank),
-            Buf::OpenSlots => self.bms()?.slots(wave == 0),
-            Buf::LaunchRows => Ok(self.bms()?.launch_rows.buffer),
+            Buf::OpenRows(bank) => self.bms()?.pages.open.bank(bank),
+            Buf::OpenSlots => self.bms()?.pages.slots(wave == 0),
+            Buf::LaunchRows => Ok(self.bms()?.pages.launch_rows.buffer),
             Buf::Weight(weight) => self.weights.weight(weight),
             Buf::CosSin => self.weights.buffer("cos_sin"),
             Buf::Scratch | Buf::TopkScratch => Ok(self.scratch.buffer),

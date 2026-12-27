@@ -71,8 +71,9 @@ family_kv_caches() {
     inkling2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m i8:i4mr' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
-    # BMS pages (i4m, i4m:i8) wait for their first hardware run with the engine (#506).
-    ling3|ling33) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
+    # Ling-3.2's engine has no BMS pages (#506).
+    ling3) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
+    ling33) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' ;;
     lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
   esac
@@ -302,7 +303,7 @@ EOF
     _spark_slot_keys HOST LANE_A
     return
   fi
-  if [[ "$1" == deepseek_v4 || "$1" == mimo_v2 || "$1" == glm5 || "$1" == kimi_k3 || "$1" == minimax_m3 || "$1" == hy4_flash || "$1" == hy4 || "$1" == glm54 ]]; then
+  if [[ "$1" == deepseek_v4 || "$1" == mimo_v2 || "$1" == glm5 || "$1" == kimi_k3 || "$1" == minimax_m3 || "$1" == hy4_flash || "$1" == hy4 || "$1" == glm54 || "$1" == ling33 ]]; then
     printf '%s\n' EXPERT_USAGE
   fi
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
@@ -575,8 +576,8 @@ family_prefix_points() {
     # Qwen templates can remove old thinking; retain the exact frontier before
     # the generation message, not an approximate reconstruction of that state.
     qwen3_5|qwen4) echo 1 ;;
-    hy4_flash|glm5_flash|mimo_v2|glm5|glm54) echo auto ;;
-    kimi_k3|qwen4_moe|muse_spark|muse_glimmer|nemochonk|step5|inkling2|inkling2_mini|ernie55_flash|minimax_m3|lfm3|hy4|deepseek_v4|ergo|ling33) echo 0 ;;
+    hy4_flash|glm5_flash|mimo_v2|glm5|glm54|qwen4_moe|muse_glimmer|nemochonk|ernie55_flash|step5) echo auto ;;
+    kimi_k3|muse_spark|inkling2|inkling2_mini|minimax_m3|lfm3|hy4|deepseek_v4|ergo|ling33) echo 0 ;;
   esac
 }
 # Each shared-executor port opts in here after its serve CLI accepts the shape.

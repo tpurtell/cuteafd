@@ -174,6 +174,42 @@ impl CacheAttention<'_> {
     }
 }
 
+/// Hold the real queues across admission. Until the bank takes ownership,
+/// DeviceOwner restores RTX0 for teardown, including on a failed pool fit.
+pub(super) struct SnapshotStreams<'a> {
+    copies: [crate::shared::memory::SnapshotCopies<'a, CacheLease>; 2],
+    stream: crate::shared::memory::LoadStream<'a>,
+    queued: prefix::PrefixEvent<'a>,
+}
+
+pub(super) type StagedSnapshots<'a> = DeviceOwner<'a, SnapshotStreams<'a>>;
+
+impl<'a> SnapshotStreams<'a> {
+    fn new(library: &'a NativeLibrary) -> Result<Self> {
+        Ok(Self {
+            copies: [crate::shared::memory::SnapshotCopies::new(library)?,
+                crate::shared::memory::SnapshotCopies::new(library)?],
+            stream: crate::shared::memory::LoadStream { library, raw: library.cuda_stream_create()? },
+            queued: prefix::PrefixEvent::new(library)?,
+        })
+    }
+
+    pub(super) fn stage(library: &'a NativeLibrary) -> Result<StagedSnapshots<'a>> {
+        Device { library, id: 0 }.own(|| {
+            let streams = Self::new(library)?;
+            // Exercise the first submission before admission. No data is in flight.
+            for stream in streams.copies.iter().map(|copy| &copy.stream).chain([&streams.stream]) {
+                // SAFETY: the live event and streams share the current GPU. Each record completes before reuse.
+                unsafe {
+                    library.cuda_event_record(streams.queued.0, stream.raw)?;
+                    library.cuda_stream_synchronize(stream.raw)?;
+                }
+            }
+            Ok(streams)
+        })
+    }
+}
+
 pub struct BackboneCache<'a> {
     /// Per capture lane: a stream for queued snapshot copies and the lease it captures.
     prefix_copies: [crate::shared::memory::SnapshotCopies<'a, CacheLease>; 2],
@@ -219,13 +255,13 @@ impl<'a> BackboneCache<'a> {
     #[cfg(test)]
     pub fn new_replicated(library:&'a NativeLibrary,placement:CachePlacement,slots:usize,
         source_pages:[usize;4],budgets:[usize;2])->Result<Self> {
-        Self::new_replicated_with_dmabuf(library, placement, slots, source_pages, budgets, false)
+        Self::new_replicated_with_dmabuf(library, placement, slots, source_pages, budgets, false, None)
     }
-    pub fn new_replicated_with_dmabuf(library:&'a NativeLibrary,placement:CachePlacement,slots:usize,
-        source_pages:[usize;4],budgets:[usize;2], dmabuf: bool)->Result<Self> {
+    pub(super) fn new_replicated_with_dmabuf(library:&'a NativeLibrary,placement:CachePlacement,slots:usize,
+        source_pages:[usize;4],budgets:[usize;2], dmabuf: bool, staged: Option<StagedSnapshots<'a>>)->Result<Self> {
         let needed=Self::replicated_device_bytes_for(placement,slots,source_pages,dmabuf)?;
         ensure!(needed.into_iter().zip(budgets).all(|(n,b)|n<=b),"replicated cache exceeds a device budget");
-        let mut bank=Self::new_distributed_with_dmabuf(library,placement,slots,source_pages,budgets,dmabuf)?;
+        let mut bank=Self::new_distributed_with_dmabuf(library,placement,slots,source_pages,budgets,dmabuf,staged)?;
         for state in &mut bank.windows {
             let device=state.device;
             device.run(||state.enable_replica(Device { library,id:1-device.id }).map(|_|()))?;
@@ -311,10 +347,10 @@ impl<'a> BackboneCache<'a> {
     #[cfg(test)]
     pub fn new_distributed(library: &'a NativeLibrary, placement: CachePlacement,
         slots: usize, source_pages: [usize;4], budgets: [usize;2]) -> Result<Self> {
-        Self::new_distributed_with_dmabuf(library, placement, slots, source_pages, budgets, false)
+        Self::new_distributed_with_dmabuf(library, placement, slots, source_pages, budgets, false, None)
     }
-    pub fn new_distributed_with_dmabuf(library: &'a NativeLibrary, placement: CachePlacement,
-        slots: usize, source_pages: [usize;4], budgets: [usize;2], dmabuf: bool) -> Result<Self> {
+    pub(super) fn new_distributed_with_dmabuf(library: &'a NativeLibrary, placement: CachePlacement,
+        slots: usize, source_pages: [usize;4], budgets: [usize;2], dmabuf: bool, staged: Option<StagedSnapshots<'a>>) -> Result<Self> {
         let bytes = Self::distributed_device_bytes_for(placement,slots,source_pages,dmabuf)?;
         ensure!(bytes.into_iter().zip(budgets).all(|(need,budget)| need <= budget),
             "distributed backbone cache exceeds a device budget");
@@ -324,7 +360,7 @@ impl<'a> BackboneCache<'a> {
         }
         // Prefix-copy coordination remains on GPU0; per-source retained pages
         // stay owned by their source GPU. Snapshot pool placement is separate.
-        Device { library, id: 0 }.run(|| Self::new_inner(library,slots,source_pages,Some(placement),dmabuf))
+        Device { library, id: 0 }.run(|| Self::new_inner(library,slots,source_pages,Some(placement),dmabuf,staged))
     }
     pub fn attention_device(&self, layer: usize) -> Result<Device<'a>> {
         self.windows.get(layer).map(|window| window.device).context("invalid cache attention layer")
@@ -383,10 +419,10 @@ impl<'a> BackboneCache<'a> {
             Self::device_bytes_for(slots, source_pages, dmabuf)? <= budget,
             "backbone cache exceeds budget"
         );
-        Self::new_inner(library, slots, source_pages, None, dmabuf)
+        Self::new_inner(library, slots, source_pages, None, dmabuf, None)
     }
     fn new_inner(library: &'a NativeLibrary, slots: usize, source_pages: [usize;4],
-        placement: Option<CachePlacement>, dmabuf: bool) -> Result<Self> {
+        placement: Option<CachePlacement>, dmabuf: bool, staged: Option<StagedSnapshots<'a>>) -> Result<Self> {
         let original_device = library.cuda_get_device()?;
         let windows = (0..40)
             .map(|layer| {
@@ -417,11 +453,18 @@ impl<'a> BackboneCache<'a> {
         let owner = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("backbone cache IDs exhausted"))?;
+        let streams = match staged {
+            Some(owner) => {
+                ensure!(owner.device.id == original_device && std::ptr::eq(owner.device.library, library),
+                    "staged snapshot streams belong to a different device or library");
+                owner.into_inner()
+            }
+            None => SnapshotStreams::new(library)?,
+        };
         Ok(Self {
-            prefix_copies: [crate::shared::memory::SnapshotCopies::new(library)?,
-                crate::shared::memory::SnapshotCopies::new(library)?],
-            prefix_stream: crate::shared::memory::LoadStream { library, raw: library.cuda_stream_create()? },
-            prefix_queued: prefix::PrefixEvent::new(library)?,
+            prefix_copies: streams.copies,
+            prefix_stream: streams.stream,
+            prefix_queued: streams.queued,
             #[cfg(test)]
             test_queued: [None, None],
             windows,

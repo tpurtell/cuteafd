@@ -430,7 +430,7 @@ pub fn admit_rtx_push<'a>(
         && input.drafter_requests.is_none() && input.drafter_bridge.is_none()
         && process.draft_push.is_none() && process.draft_arenas.is_empty() && process.draft_tp2.is_empty()
         && input.cfg.dense.iter().any(|&dense| !dense),
-        "GLM Flash push requires a local TP2 target with routed experts and no draft");
+        "GLM Flash FITQ push loading requires a local TP2 target with routed experts and no drafter");
     admit_target(view, input, sms, rtx, process, Rc::default(), Some(price))
 }
 

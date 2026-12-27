@@ -2,7 +2,7 @@
 //! one option of a `Variable::Encoder`, so the shared solve admits the tower
 //! beside the pool it chooses instead of a pre-solve guess at the KV target.
 use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
-use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::Budget, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Refusal, placement::planner::Requires, placement::planner::ResidentWeight, placement::planner::Variable, placement::planner::serving::BlasHead};
+use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::Allowance, placement::planner::Budget, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Refusal, placement::planner::Requires, placement::planner::ResidentWeight, placement::planner::Variable, placement::planner::serving::BlasHead};
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::Category;
 
@@ -41,6 +41,34 @@ pub struct SparkPostMediaReconcile {
     pub remaining_after_vision: u64,
 }
 
+/// What the tower owns at `target` in `phase`, from the shared [`QwenEncoders::extend`] contract: its buffers (one
+/// request each) and its BLAS allowances.
+fn planned_owners(placement: &EncoderPlacement, gpus: usize, target: Location, phase: Phase)
+    -> Result<(Vec<Allocation>, Vec<Allowance>)> {
+    let encoders = QwenEncoders { candidates: vec![placement.clone()], ..Default::default() };
+    let mut components = Vec::new();
+    encoders.extend(&mut Vec::new(), &mut components, gpus, BlasHead::Native, false, 1)
+        .map_err(|e| anyhow::anyhow!("QwenEncoders::extend failed for {:?}: {e}", placement.kind))?;
+    let (mut buffers, mut blas) = (Vec::new(), Vec::new());
+    for component in components {
+        match component.kind {
+            ComponentKind::Allocation { template, .. }
+                if template.location == target && template.lifetime.contains(phase, PhaseOrder::TARGET_THEN_DRAFT) =>
+                    buffers.push(template),
+            ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance)
+                if allowance.location == target && allowance.lifetime.contains(phase, PhaseOrder::TARGET_THEN_DRAFT) =>
+                    blas.push(allowance),
+            _ => {}
+        }
+    }
+    Ok((buffers, blas))
+}
+
+/// What an RTX tower owns on its card `gpu` of `gpus` while serving.
+pub fn rtx_planned_vision(placement: &EncoderPlacement, gpu: usize, gpus: usize) -> Result<(Vec<Allocation>, Vec<Allowance>)> {
+    planned_owners(placement, gpus, Location::coordinator(u8::try_from(gpu)?), Phase::Ready)
+}
+
 /// Derive exact `Phase::Load`-live Spark vision owner bytes for `rank` from the shared
 /// [`QwenEncoders::extend`] contract (never a parallel formula).
 pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result<SparkPlannedVision> {
@@ -51,54 +79,10 @@ pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result
     );
     let spark_rank = u8::try_from(rank).context("Spark encoder rank exceeds u8")?;
     let target = Location { device: Device::Spark(spark_rank), domain: Domain::Managed };
-    let encoders = QwenEncoders {
-        candidates: vec![placement.clone()],
-        media_cache: 0,
-        spark_budgets: Vec::new(),
-    };
-    let mut variables = Vec::new();
-    let mut components = Vec::new();
-    encoders
-        .extend(&mut variables, &mut components, 0, BlasHead::Native, false, 1)
-        .map_err(|e| anyhow::anyhow!("QwenEncoders::extend failed for Spark rank {rank}: {e}"))?;
-    let mut weights_bytes = 0u64;
-    let mut scratch_bytes = 0u64;
-    let mut blas_bytes = 0u64;
-    for component in &components {
-        match &component.kind {
-            ComponentKind::Allocation { template, .. }
-                if template.location == target
-                    && template.lifetime.contains(Phase::Load, PhaseOrder::TARGET_THEN_DRAFT) =>
-            {
-                let bytes = component
-                    .bytes
-                    .at(1)
-                    .map_err(|e| anyhow::anyhow!("Spark rank {rank} encoder allocation curve: {e}"))?;
-                match template.category {
-                    Category::Weights => {
-                        weights_bytes = weights_bytes
-                            .checked_add(bytes)
-                            .context("Spark vision weight byte overflow")?;
-                    }
-                    Category::Workspace => {
-                        scratch_bytes = scratch_bytes
-                            .checked_add(bytes)
-                            .context("Spark vision scratch byte overflow")?;
-                    }
-                    _ => {}
-                }
-            }
-            ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance)
-                if allowance.location == target
-                    && allowance.lifetime.contains(Phase::Load, PhaseOrder::TARGET_THEN_DRAFT) =>
-            {
-                blas_bytes = blas_bytes
-                    .checked_add(allowance.bytes)
-                    .context("Spark vision SM121 BLAS byte overflow")?;
-            }
-            _ => {}
-        }
-    }
+    let (buffers, blas) = planned_owners(placement, 0, target, Phase::Load)?;
+    let bytes = |category| buffers.iter().filter(|owner| owner.category == category).map(|owner| owner.bytes).sum::<u64>();
+    let (weights_bytes, scratch_bytes) = (bytes(Category::Weights), bytes(Category::Workspace));
+    let blas_bytes = blas.iter().map(|owner| owner.bytes).sum::<u64>();
     ensure!(
         weights_bytes > 0 && scratch_bytes > 0 && blas_bytes > 0,
         "Spark rank {rank} selected encoder must price nonzero weights ({weights_bytes}), scratch ({scratch_bytes}), and SM121 BLAS ({blas_bytes})"

@@ -1445,16 +1445,50 @@ mod tests {
     #[test]
     fn reply_export_admission_requires_installed_export_when_requested() {
         let missing = "expert_reply_native_h4096_1";
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/glm_stage_programs_sm120.json"
+        )).unwrap();
+        let base_entries = manifest["programs"].as_array().unwrap();
+        let mock_missing = RecordMock::new(base_entries);
+        let library = mock_missing.library();
+        let loaded = library.programs().unwrap().with_manifest(&mock_missing.manifest).unwrap();
+        assert!(!loaded.contains(missing));
         assert!(admit_reply_export(Default::default(), cuteafd_core::SparkReplyFormat::Fp8,
-            missing, false).is_ok());
+            missing, loaded.contains(missing)).is_ok());
         for formats in [
             cuteafd_core::spark_reply::SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::Fp8), decode: None },
             cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: Some(cuteafd_core::SparkReplyFormat::Fp8) },
         ] {
             let error = admit_reply_export(formats, cuteafd_core::SparkReplyFormat::Fp8,
-                missing, false).unwrap_err();
+                missing, loaded.contains(missing)).unwrap_err();
             assert_eq!(error.export, missing);
             assert!(error.to_string().contains("release builds include"));
+        }
+
+        let mut with_reply = base_entries.clone();
+        with_reply.push(serde_json::json!({
+            "name": missing,
+            "op": "expert_reply",
+            "capacity_rows": 64,
+            "geometry": {"hidden": 4096, "reply_format": 1},
+            "pointers": [
+                {"name": "input", "dtype": "bfloat16", "shape": "[M, 4096]", "role": "in"},
+                {"name": "output", "dtype": "uint8", "shape": "[M, 4096]", "role": "out"}
+            ],
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {}
+        }));
+        let mock_present = RecordMock::new(&with_reply);
+        let library = mock_present.library();
+        let loaded = library.programs().unwrap().with_manifest(&mock_present.manifest).unwrap();
+        assert!(loaded.contains(missing));
+        for formats in [
+            Default::default(),
+            cuteafd_core::spark_reply::SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::Fp8), decode: None },
+            cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: Some(cuteafd_core::SparkReplyFormat::Fp8) },
+        ] {
+            assert!(admit_reply_export(formats, cuteafd_core::SparkReplyFormat::Fp8,
+                missing, loaded.contains(missing)).is_ok());
         }
     }
 

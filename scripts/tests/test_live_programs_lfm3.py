@@ -175,9 +175,12 @@ def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
     assert not wip_aot_scopes.lfm3_manifest_ok(manifest(exact[1:] + twins))
 
 
-def test_m128_golden_role_is_standalone_and_development_only(tmp_path):
+def test_lfm3_head_capacity_is_local_to_the_family(tmp_path, monkeypatch):
     """Configure the native export recipe without loading CUDA."""
     import subprocess
+
+    monkeypatch.syspath_prepend(str(AOT))
+    from lfm3_programs import manifest_capacities
 
     module = ROOT / "native/cmake/shared/dsv4_programs.cmake"
     (tmp_path / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
@@ -199,17 +202,16 @@ endif()
     build = tmp_path / "build"
     for kind in ("development", "release"):
         for mixed in ("ON", "OFF"):
-            for wide in ("ON", "OFF"):
-                result = subprocess.run([
-                    "cmake", "-S", str(tmp_path), "-B", str(build),
-                    f"-DCUTEAFD_BUILD_KIND={kind}", f"-DCUTEAFD_ENABLE_DSV4_AOT={mixed}",
-                    f"-DCUTEAFD_LFM3_QUALIFY_M128={wide}",
-                ], capture_output=True, text=True, timeout=60)
-                if wide == "ON" and (mixed == "ON" or kind == "release"):
-                    assert result.returncode and "standalone SM120" in result.stderr
-                    continue
-                assert result.returncode == 0, result.stdout + result.stderr
-                args = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
-                assert args[args.index("--decode-rows") + 1] == ("128" if wide == "ON" else "64")
-                assert args[args.index("--prefill-rows") + 1] == "4096"
-                assert args[args.index("--live-rows") + 1] == "lfm3"
+            result = subprocess.run([
+                "cmake", "-S", str(tmp_path), "-B", str(build),
+                f"-DCUTEAFD_BUILD_KIND={kind}", f"-DCUTEAFD_ENABLE_DSV4_AOT={mixed}",
+            ], capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, result.stdout + result.stderr
+            args = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+            decode = int(args[args.index("--decode-rows") + 1])
+            prefill = int(args[args.index("--prefill-rows") + 1])
+            assert (decode, prefill) == (64, 4096)
+            assert args[args.index("--live-rows") + 1] == "lfm3"
+            assert manifest_capacities(decode, prefill) == {"decode_rows": 128, "prefill_rows": 4096}
+    for decode, prefill in ((64, 64), (32, 4096), (128, 4096)):
+        assert manifest_capacities(decode, prefill) == {"decode_rows": decode, "prefill_rows": prefill}

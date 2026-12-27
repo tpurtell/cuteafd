@@ -1459,9 +1459,9 @@ def check_exl3_prefill(request):
         print(f"Error: EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas, got {request!r}: {refused}", file=sys.stderr)
         sys.exit(2)
 def check_exl3_decode(request):
-    # fitq_decode::Request::check_checkpoint: Qwen4 MoE FITQ 2.0 (core and routed),
-    # GLM 5.3 Flash / NemoChonk FITQ 2.0 (routed-only via rtx:int8 / core:exact,rtx:int8),
-    # and Muse-Glimmer FITQ 2.0 (core-only via int8 / core:int8 / core:int8,rtx:exact).
+    # fitq_decode::Request::check_checkpoint: Qwen4 MoE, GLM 5.3 Flash, Hy4-flash,
+    # NemoChonk, GLM-5.4 and Ling-3.3 FITQ 2.0 (core and/or routed), and
+    # Muse-Glimmer FITQ 2.0 (core-only via int8 / core:int8 / core:int8,rtx:exact).
     if request in (None, "", "auto", "exact"):
         return
     if request not in ("int8",):
@@ -1490,20 +1490,13 @@ def check_exl3_decode(request):
         model_type = "nemochonk"
     qcfg = checkpoint.get("quantization_config") or {}
     codebook = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
-    if model_type == "qwen4_moe" and codebook == "fitq":
-        return
     if model_type == "muse_glimmer" and codebook == "fitq":
         if not core_i8:
             print(f"Error: test/model: EXL3_DECODE={request} asks for routed int8 decode, and muse_glimmer is a dense model", file=sys.stderr)
             sys.exit(2)
         return
-    if model_type == "nemochonk" and codebook == "fitq":
-        return
-    if model_type in ("glm5_next", "glm5_flash") and codebook == "fitq":
-        if core_i8:
-            print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs for the dense core", file=sys.stderr)
-            sys.exit(2)
-        if "--sparks" in args:
+    if model_type in ("qwen4_moe", "nemochonk", "glm5_next", "glm5_flash", "hy_v4_flash", "glm_loop", "ling33") and codebook == "fitq":
+        if model_type in ("glm5_next", "glm5_flash") and "--sparks" in args:
             sparks = args[args.index("--sparks") + 1]
             if sparks not in ("0", ""):
                 print(f"Error: EXL3_DECODE={request} refused: experts on Sparks have no int8 decode path yet", file=sys.stderr)
@@ -2037,6 +2030,70 @@ if "--sidecar-tts" in args:
         ),
     )
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
+if os.environ.get("STUB_PLAN_FITQ_DECODE_BY_BUCKETS") == "1":
+    # Mirrors Rust planner decode resolution from `--decode-graph-buckets` and `--exl3-decode`:
+    # - glm5_flash (`fitq2::resolve_decode`): buckets=on disables dense-core INT8 (auto -> core:exact,rtx:int8,
+    #   explicit core int8 refused by name).
+    # - hy4_flash (`fitq2::Launch::open`): buckets=on disables core and routed INT8 (auto -> exact,
+    #   explicit core or routed int8 refused by name).
+    # - qwen4_moe (`fitq2_plan`): buckets=on refused outright on FITQ 2.0 trellis core.
+    _qcfg = config.get("quantization_config") or {}
+    _codebook = "fitq" if _qcfg.get("quant_method") == "fitq" else _qcfg.get("codebook")
+    _buckets = value("--decode-graph-buckets", "auto")
+    _req = value("--exl3-decode", "auto")
+    if _req in ("auto", "int8", "exact"):
+        _core_m = _routed_m = _req
+    else:
+        _parts = dict(item.split(":", 1) for item in _req.split(","))
+        _core_m = _parts.get("core", "exact")
+        _routed_m = _parts.get("rtx", _parts.get("sparks", "exact"))
+    if _codebook == "fitq" and family == "glm5_flash":
+        if _buckets == "on":
+            _why = "DECODE_GRAPH_BUCKETS=on needs live-row programs, which the dense core has at 16 bits only"
+            if _core_m == "int8":
+                deployment["executable"] = deployment["wip_launchable"] = False
+                deployment["report"].setdefault("hints", []).append(
+                    f"GLM Flash pool-first placement: EXL3_DECODE asks for int8 decode, but {_why}; set EXL3_DECODE=exact to decode at 16 bits"
+                )
+            else:
+                _routed_p = "exact" if _routed_m == "exact" else "int8"
+                _val = "exact" if _routed_p == "exact" else "core:exact,rtx:int8"
+                if _core_m == "auto":
+                    _part = "16 bits for the dense core" if _routed_p == "int8" else "16 bits"
+                    _prov = f"auto: {_part}, because {_why}"
+                elif _routed_m == "auto":
+                    _prov = "auto: int8, which this launch and its programs can run"
+                else:
+                    _prov = "explicit"
+                deployment["resolved_settings"]["exl3_decode"] = {"value": _val, "provenance": _prov}
+        else:
+            _core_p = "exact" if _core_m == "exact" else "int8"
+            _routed_p = "exact" if _routed_m == "exact" else "int8"
+            _val = _core_p if _core_p == _routed_p else f"core:{_core_p},rtx:{_routed_p}"
+            _prov = "auto: int8, which this launch and its programs can run" if "auto" in (_core_m, _routed_m) else "explicit"
+            deployment["resolved_settings"]["exl3_decode"] = {"value": _val, "provenance": _prov}
+    elif _codebook == "fitq" and family == "hy4_flash":
+        if _buckets == "on":
+            _why = "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only"
+            if _core_m == "int8" or _routed_m == "int8":
+                deployment["executable"] = deployment["wip_launchable"] = False
+                deployment["report"].setdefault("hints", []).append(
+                    f"Hy4-flash FITQ 2.0 package refused: EXL3_DECODE asks for int8 decode, but {_why}; set EXL3_DECODE=exact to decode at 16 bits"
+                )
+            else:
+                _prov = f"auto: 16 bits, because {_why}" if "auto" in (_core_m, _routed_m) else "explicit"
+                deployment["resolved_settings"]["exl3_decode"] = {"value": "exact", "provenance": _prov}
+        else:
+            _core_p = "exact" if _core_m == "exact" else "int8"
+            _routed_p = "exact" if _routed_m == "exact" else "int8"
+            _val = _core_p if _core_p == _routed_p else f"core:{_core_p},rtx:{_routed_p}"
+            _prov = "auto: int8, which this launch and its programs can run" if "auto" in (_core_m, _routed_m) else "explicit"
+            deployment["resolved_settings"]["exl3_decode"] = {"value": _val, "provenance": _prov}
+    elif _codebook == "fitq" and family == "qwen4_moe" and _buckets == "on":
+        deployment["executable"] = deployment["wip_launchable"] = False
+        deployment["report"].setdefault("hints", []).append(
+            "Qwen4 MoE native FITQ 2.0 trellis core requires exact-row decode graphs"
+        )
 if os.environ.get("STUB_PLAN_EXL3_DECODE"):
     # A plan of a checkpoint with INT8 decode reports what EXL3_DECODE resolved to.
     decoded, why = os.environ["STUB_PLAN_EXL3_DECODE"].split("|")
@@ -3209,13 +3266,233 @@ def test_routed_only_int8_decode_reaches_glmf_and_nemochonk_coordinators(tmp_pat
     assert f"CUTEAFD_EXL3_DECODE={value}" in nemo_serve.replace("\\", ""), nemo_serve
 
 
-@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("asked", ["", "EXL3_DECODE=auto\n", "EXL3_DECODE=core:auto,rtx:int8\n"])
+def test_glmf_fitq2_buckets_on_reaches_plan_and_auto_falls_back_core_to_exact(tmp_path, asked):
+    # #1473: run.sh must pass DECODE_GRAPH_BUCKETS=on to `cuteafd plan` so GLM Flash FITQ 2.0
+    # settles EXL3_DECODE=auto to core:exact,rtx:int8 (16-bit core, INT8 experts) instead of
+    # settling to int8 and colliding with the server's bucketed-graph refusal.
+    glmf_keys = (
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+        "VISION=off\nAUDIO=off\nDECODE_GRAPH_BUCKETS=on\n" + asked
+    )
+    result = _family_launch_result(
+        tmp_path, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys,
+        physical_gpus=(0, 1), root_launcher=True,
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
+    assert _kv_flag(serve, "--decode-graph-buckets") == "on", serve
+    assert "CUTEAFD_EXL3_DECODE=core:exact,rtx:int8" in serve.replace("\\", ""), serve
+    assert "CUTEAFD_EXL3_DECODE_WHY=DECODE_GRAPH_BUCKETS=on needs live-row programs, which the dense core has at 16 bits only" in serve.replace("\\", ""), serve
+    assert "-> core:exact,rtx:int8 (auto: 16 bits for the dense core, because DECODE_GRAPH_BUCKETS=on needs live-row programs" in result.stderr
+
+
 @pytest.mark.parametrize("value", ["int8", "core:int8"])
-def test_dense_core_int8_decode_is_refused_for_glmf(tmp_path, value, restart):
-    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_DECODE={value}\n",
-                                   restart=restart)
-    assert result.returncode != 0 and f"EXL3_DECODE={value} needs int8 decode programs" in result.stderr, result.stderr
-    assert "rm -f" not in result.stderr and "cuteafd serve-glmf" not in result.stderr, result.stderr
+def test_glmf_fitq2_buckets_on_refuses_explicit_core_int8_by_name(tmp_path, value):
+    # #1473: explicit EXL3_DECODE=int8 / core:int8 with DECODE_GRAPH_BUCKETS=on reaches the plan
+    # alongside --decode-graph-buckets on and stays refused by name before serve-glmf starts.
+    glmf_keys = (
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+        f"VISION=off\nAUDIO=off\nDECODE_GRAPH_BUCKETS=on\nEXL3_DECODE={value}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys,
+        physical_gpus=(0, 1), root_launcher=True,
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode != 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    assert all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    assert "DECODE_GRAPH_BUCKETS=on needs live-row programs, which the dense core has at 16 bits only" in result.stderr
+    assert "serve-glmf --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["rtx:int8", "core:exact,rtx:int8", "exact"])
+def test_glmf_fitq2_buckets_on_allows_explicit_exact_core_modes(tmp_path, value):
+    glmf_keys = (
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+        f"VISION=off\nAUDIO=off\nDECODE_GRAPH_BUCKETS=on\nEXL3_DECODE={value}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys,
+        physical_gpus=(0, 1), root_launcher=True,
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    assert all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
+    assert _kv_flag(serve, "--decode-graph-buckets") == "on", serve
+    assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
+
+
+@pytest.mark.parametrize("value", ["int8", "core:int8"])
+def test_glmf_fitq2_explicit_core_int8_reaches_plan_and_server_without_buckets_on(tmp_path, value):
+    # #1378: GLM Flash FITQ 2.0 supports dense-core INT8 decode when DECODE_GRAPH_BUCKETS != on.
+    glmf_keys = (
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+        f"VISION=off\nAUDIO=off\nEXL3_DECODE={value}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, GLMF_FITQ_CONFIG, "test/glmf-fitq2", glmf_keys,
+        physical_gpus=(0, 1), root_launcher=True,
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all("--decode-graph-buckets" not in plan for plan in plans), plans
+    assert all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-glmf --snapshot" in line)
+    assert f"CUTEAFD_EXL3_DECODE={value}" in serve.replace("\\", ""), serve
+
+
+@pytest.mark.parametrize("asked", ["", "EXL3_DECODE=auto\n"])
+def test_hy4_flash_fitq2_buckets_on_reaches_plan_and_auto_falls_back_to_exact(tmp_path, asked):
+    # #1473: Hy4-flash FITQ 2.0 shared the same launcher gap as GLM Flash — passing
+    # DECODE_GRAPH_BUCKETS=on to `cuteafd plan` lets EXL3_DECODE=auto resolve to exact
+    # (16-bit core and experts) instead of settling on int8 and failing at server start.
+    keys = HY4F_KEYS + "DECODE_GRAPH_BUCKETS=on\n" + asked
+    result = _family_launch_result(
+        tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq2", keys,
+        physical_gpus=(0,), root_launcher=True, addendum={"engram_fp8": {"format": "fp8"}},
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line)
+    assert _kv_flag(serve, "--decode-graph-buckets") == "on", serve
+    assert "CUTEAFD_EXL3_DECODE=exact" in serve.replace("\\", ""), serve
+    assert "CUTEAFD_EXL3_DECODE_WHY=DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only" in serve.replace("\\", ""), serve
+    assert "EXL3_DECODE=auto -> exact (auto: 16 bits, because DECODE_GRAPH_BUCKETS=on needs live-row decode programs" in result.stderr
+
+
+@pytest.mark.parametrize("value", ["int8", "core:int8", "rtx:int8"])
+def test_hy4_flash_fitq2_buckets_on_refuses_explicit_int8_by_name(tmp_path, value):
+    # #1473: explicit INT8 decode on Hy4-flash FITQ 2.0 with DECODE_GRAPH_BUCKETS=on reaches
+    # the plan alongside --decode-graph-buckets on and stays refused by name before launch.
+    keys = HY4F_KEYS + f"DECODE_GRAPH_BUCKETS=on\nEXL3_DECODE={value}\n"
+    result = _family_launch_result(
+        tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq2", keys,
+        physical_gpus=(0,), root_launcher=True, addendum={"engram_fp8": {"format": "fp8"}},
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode != 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    assert all(plan[plan.index("--exl3-decode") + 1] == value for plan in plans), plans
+    assert "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only" in result.stderr
+    assert "serve-hy4f --snapshot" not in result.stderr and not _coordinator_launches(result.stderr)
+
+
+def test_hy4_flash_fitq2_buckets_on_allows_explicit_exact(tmp_path):
+    keys = HY4F_KEYS + "DECODE_GRAPH_BUCKETS=on\nEXL3_DECODE=exact\n"
+    result = _family_launch_result(
+        tmp_path, HY4F_FITQ_CONFIG, "test/hy4f-fitq2", keys,
+        physical_gpus=(0,), root_launcher=True, addendum={"engram_fp8": {"format": "fp8"}},
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in plans), plans
+    assert all(plan[plan.index("--exl3-decode") + 1] == "exact" for plan in plans), plans
+    serve = next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line)
+    assert _kv_flag(serve, "--decode-graph-buckets") == "on", serve
+    assert "CUTEAFD_EXL3_DECODE=exact" in serve.replace("\\", ""), serve
+
+
+@pytest.mark.parametrize("buckets", [None, "auto", "on", "off"])
+def test_v41_decode_graph_buckets_reaches_plan_and_coordinator(tmp_path, buckets):
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    keys = "SPARK_COUNT=2\nVISION=off\n" + (f"DECODE_GRAPH_BUCKETS={buckets}\n" if buckets else "")
+    result = _family_launch_result(
+        tmp_path, {"model_type": "deepseek_v41"}, "test/v41-buckets", keys,
+        extra_args=("--wip", "v41-buckets-test"),
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41-buckets"},
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert _kv_flag(plan, "--decode-graph-buckets") == buckets, plan
+    assert _kv_flag(serve, "--decode-graph-buckets") == buckets, serve
+
+
+def test_other_fitq2_families_decode_graph_buckets_plan_forwarding_audit(tmp_path, muse_glimmer_config):
+    # #1473 audit across the remaining 4 FITQ 2.0 families:
+    # 1. Qwen4 MoE FITQ 2.0: launcher forwards --decode-graph-buckets on to the plan, where
+    #    the FITQ 2.0 trellis core refuses it before launch.
+    qwen_dir = tmp_path / "qwen4_moe"
+    qwen_dir.mkdir()
+    qwen_cfg = _qwen4_moe_config()
+    qwen_cfg["quantization_config"] = {"quant_method": "exl3", "bits": 3, "codebook": "fitq"}
+    qwen_res = _family_launch_result(
+        qwen_dir, qwen_cfg, "test/qwen4-fitq2",
+        QWEN_MOE_1RTX_LOCAL + "VISION=off\nSPECULATOR=off\nDECODE_GRAPH_BUCKETS=on\n",
+        physical_gpus=(0,), root_launcher=True,
+        extra_env={"STUB_PLAN_FITQ_DECODE_BY_BUCKETS": "1"},
+    )
+    assert qwen_res.returncode != 0, qwen_res.stderr
+    qwen_plans = _deployment_plans(qwen_res)
+    assert qwen_plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in qwen_plans), qwen_plans
+    assert "trellis core requires exact-row decode graphs" in qwen_res.stderr
+    assert "serve-qwen4 --snapshot" not in qwen_res.stderr
+
+    # 2. NemoChonk FITQ 2.0: DECODE_GRAPH_BUCKETS=on is refused by the launcher before planning.
+    nemo_dir = tmp_path / "nemochonk"
+    nemo_dir.mkdir()
+    nemo_cfg = {**_nemochonk_config(with_mtp=True), "quantization_config": {"quant_method": "fitq"}}
+    nemo_res = _family_launch_result(
+        nemo_dir, nemo_cfg, "test/nemochonk-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nDECODE_GRAPH_BUCKETS=on\n",
+        physical_gpus=(0,), root_launcher=True,
+    )
+    assert nemo_res.returncode == 2 and "DECODE_GRAPH_BUCKETS=on is not yet qualified for nemochonk" in nemo_res.stderr
+    assert not _deployment_plans(nemo_res) and "serve-nemochonk --snapshot" not in nemo_res.stderr
+
+    # 3. Muse-Glimmer FITQ 2.0: launcher forwards --decode-graph-buckets on to both plan and serve
+    #    (Glimmer ships #1147 dense INT8 *_a8_decode_live twins).
+    glimmer_dir = tmp_path / "glimmer"
+    glimmer_dir.mkdir()
+    glimmer_cfg = json.loads(json.dumps(muse_glimmer_config))
+    glimmer_cfg["quantization_config"] = {
+        "quant_method": "fitq", "version": "2.0", "tile_order": "input_major", "manifest": "fitq_manifest.json",
+    }
+    glimmer_res = _family_launch_result(
+        glimmer_dir, glimmer_cfg, "meta-models/Muse-Glimmer-1.5-30B",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nVISION=off\nDECODE_GRAPH_BUCKETS=on\n",
+        extra_args=("--wip", "glimmer-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0,
+                      "encoder_plan_hash": "ab" * 32, "encoder": None},
+        extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8, which this launch and its programs can run"},
+    )
+    assert glimmer_res.returncode == 0, glimmer_res.stderr
+    glimmer_plans = _deployment_plans(glimmer_res)
+    assert glimmer_plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in glimmer_plans), glimmer_plans
+    glimmer_serve = next(line for line in glimmer_res.stderr.splitlines() if "serve-muse-glimmer --snapshot" in line)
+    assert _kv_flag(glimmer_serve, "--decode-graph-buckets") == "on", glimmer_serve
+    assert "CUTEAFD_EXL3_DECODE=int8" in glimmer_serve.replace("\\", ""), glimmer_serve
+
+    # 4. Ling-3.3 FITQ 2.0: bucket-only family; launcher forwards --decode-graph-buckets on to plan
+    #    when DECODE_GRAPHS=on (serve-ling33 has no switch and always records bucketed live-row graphs).
+    ling_dir = tmp_path / "ling33"
+    ling_dir.mkdir()
+    ling_res = _ling33_launch(
+        ling_dir,
+        "RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE=i8\n"
+        "DECODE_GRAPHS=on\nDECODE_GRAPH_BUCKETS=on\n",
+        extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8, which this launch and its programs can run"},
+    )
+    assert ling_res.returncode == 0, ling_res.stderr
+    ling_plans = _deployment_plans(ling_res)
+    assert ling_plans and all(plan[plan.index("--decode-graph-buckets") + 1] == "on" for plan in ling_plans), ling_plans
+    ling_serve = next(line for line in ling_res.stderr.splitlines() if "serve-ling33 --snapshot" in line)
+    assert "--decode-graph-buckets" not in ling_serve
+    assert "CUTEAFD_EXL3_DECODE=int8" in ling_serve.replace("\\", ""), ling_serve
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -3352,6 +3629,15 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
     return _family_launch_result(tmp_path, config, model, base + keys, physical_gpus=(0, 1),
                                  extra_args=("--wip", "kv"), encoder_plan=planned,
                                  deployment_overrides=overrides, **kwargs)
+
+
+@pytest.mark.parametrize("record", ["i8", "fp8"])
+def test_hy4_layers_requires_an_executor_regardless_of_kv_format(tmp_path, record):
+    result = _kv_lane_launch(tmp_path, "hy4", f"ATTENTION_PLACEMENT=layers\nMLA_KV_CACHE={record}\n")
+    assert result.returncode == 2, result.stderr
+    assert "ATTENTION_PLACEMENT=layers" in result.stderr and "ATTENTION_PLACEMENT=auto" in result.stderr
+    assert "or MLA_KV_CACHE=fp8" not in result.stderr
+    assert not any("docker run" in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
 
 
 _KIMI_CARDS = {
@@ -4204,6 +4490,34 @@ def test_ling33_launch(tmp_path, rtx, sparks, spec):
         assert "--drafter-snapshot" not in plan and "--draft " not in serve
 
 
+@pytest.mark.parametrize("key,flag", [("", "--expert-usage"), ("EXPERT_USAGE=on\n", "--expert-usage"),
+                                      ("EXPERT_USAGE=off\n", "--expert-usage=false")])
+def test_ling33_expert_usage_reaches_the_plan_and_the_server(tmp_path, key, flag):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert all(flag in line.split() for line in (plan, serve))
+
+
+@pytest.mark.parametrize("record,planned", [("fp8", None), ("i4:i8", "i4:i8"), ("i8", None), ("i8", "bf16"), ("fp8", "i8"),
+                                           ("i4m", "i4m"), ("i4m:i8", "i4m:i8"), ("i4m", "i4"), ("i4m:i8", "i4m")])
+def test_ling33_starts_only_with_the_kv_record_that_the_plan_sized(tmp_path, record, planned):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"}}
+    if planned:
+        settings["mla_kv_cache"] = {"value": planned, "provenance": "explicit"}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE={record}\n",
+                            deployment_overrides={"resolved_settings": settings})
+    serve = next((line for line in result.stderr.splitlines() if "serve-ling33 --snapshot" in line), None)
+    if (planned or "fp8") == record:
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(serve, "--mla-kv-cache") == record
+    else:
+        assert result.returncode == 2 and serve is None, result.stderr
+        assert f"the deployment plan sizes {planned or 'fp8'} MLA KV records, not MLA_KV_CACHE={record}" in result.stderr
+
+
 def _ling33_launch(tmp_path, keys, **kwargs):
     return _family_launch_result(
         tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash", keys,
@@ -4292,7 +4606,22 @@ def test_ling33_advanced_launch(tmp_path, sparks):
     assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
 
 
-# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format Ling-3.3 takes.
+# The programs of BMS pages take no row buckets, so auto is off with them.
+@pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
+def test_ling33_auto_graphs_are_off_with_bms_pages(tmp_path, record):
+    settings = {"coordinator_weight_budget_gib": {"value": 96, "provenance": "auto"},
+                "mla_kv_cache": {"value": record, "provenance": "explicit"}}
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nMLA_KV_CACHE={record}\nDECODE_GRAPHS=auto\n",
+                            deployment_overrides={"resolved_settings": settings})
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == ("auto", "off")
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+
+
+# The bucket key follows the graph mode that takes effect: unset is off, and auto is on with every KV format but BMS pages.
 @pytest.mark.parametrize("graphs,buckets,serve_value,refusal", [
     ("", "on", None, "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("", "off", "false", None),
@@ -4326,7 +4655,7 @@ def test_ling33_graph_buckets_follow_the_effective_graph_mode(tmp_path, graphs, 
     ("ATTENTION_PLACEMENT=context", "context is not implemented"),
     ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers", "ATTENTION_PLACEMENT=layers requires two RTX"),
     ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
-    ("MLA_KV_CACHE=i4m", "is not a ling33 KV cache format"),
+    ("MLA_KV_CACHE=i4mr", "is not a ling33 KV cache format"),
     ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
     ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
     ("DECODE_LANES=2", "Ling supports one decode lane"),
@@ -4947,13 +5276,13 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
     """#1389: a server started without the launcher must not turn it on for a family that has not run it on hardware."""
     import re
 
-    on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
+    on = {path.parts[path.parts.index("families") + 1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/**/*.rs")
           if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
-    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2"}
+    assert on == {"ernie55_flash", "glm5", "glm54", "glm5_flash", "hy4_flash", "mimo_v2", "muse_glimmer", "nemochonk", "qwen3_5", "qwen4", "step5"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
-                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
-    # Dense Qwen asks for one more point, which includes this one.
-    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "auto", "1"]
+                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on - {"qwen4"}), "qwen4_moe"], capture_output=True, text=True, check=True)
+    # Dense Qwen asks for one more point, which includes this one. Of the two in qwen4's server only the MoE has it.
+    assert points.stdout.split() == [*["auto"] * 8, "1", "auto", "auto"]
     more = {path.parent.name: found[1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
             if (found := re.search(r"fn boundaries_by_default\(&self\) -> usize \{ (\d+) \}", path.read_text()))}
     assert more == {"glm54": "1"}, "GLM-5.4's server adds one message boundary by itself"
@@ -4978,30 +5307,40 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
 
 
 @pytest.mark.parametrize("launch", [
-    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
         QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + extra, physical_gpus=(0,)), id="qwen4_moe"),
-    pytest.param(lambda path, extra: _family_launch_result(
-        path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
-        "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text()), "meta-models/Muse-Glimmer-1.5-30B",
         "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra), id="muse_glimmer"),
     pytest.param(lambda path, extra: _nemochonk_launch(path, extra), id="nemochonk"),
     pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text()), "test/ernie",
+        "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=off\nADDR=127.0.0.1:8000\n" + extra), id="ernie55_flash"),
+    pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "step5_vl", "text_config": {
             "model_type": "step5", "num_hidden_layers": 92, "moe_layer_list": list(range(3, 91))}}, "test/step5",
         "RTX_GPUS=1\nSPECULATOR=off\n" + extra), id="step5"),
+])
+def test_the_shared_start_snapshot_is_on_unless_turned_off(tmp_path: Path, launch) -> None:
+    """#1389: unset leaves it to the server, whose default is on."""
+    for name, key, passed in (("unset", "", None), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0")):
+        result = launch(tmp_path / name, key)
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
+@pytest.mark.parametrize("launch", [
+    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
+        "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/inkling2/fixtures/config.json").read_text()), "test/inkling2",
         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}}, "thinkingmachines/Inkling-2-Mini",
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2_mini"),
-    pytest.param(lambda path, extra: _family_launch_result(
-        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text()), "test/ernie",
-        "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=off\nADDR=127.0.0.1:8000\n" + extra), id="ernie55_flash"),
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "minimax_m3_vl", "text_config": {"num_hidden_layers": 2, "moe_layer_freq": [0, 1]}}, "MiniMaxAI/MiniMax-M3.1-Flash",
         "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\n" + extra), id="minimax_m3"),
@@ -5850,7 +6189,8 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     config = _qwen4_moe_config()
     config["vision_config"] = {"model_type": "qwen4_vision"}
     plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024,
-            "encoder_plan_hash": "ab" * 32, "encoder": {"kind": {"kind": "off"}, "replicas": []}}
+            "encoder_plan_hash": "ab" * 32,
+            "encoder": {"kind": {"kind": "off"}, "replicas": [], "reason": "no room for the tower"}}
     keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
             "DECODE_GRAPHS=on\nVISION=auto\nPREFILL_PACKING=exact\n")
     result = _family_launch_result(tmp_path / "auto", config, "Qwen/Qwen4-35B-A3B-FP8",
@@ -5863,6 +6203,7 @@ def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path, bucket
     assert _kv_flag(serve, "--decode-graph-buckets") == bucket_mode
     assert _kv_flag(serve, "--vision") == "off"
     assert _kv_flag(serve, "--requested-vision") == "auto"
+    assert "vision auto disabled: no room for the tower" in result.stderr.splitlines()
     refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
                                     keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
     assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
@@ -5996,7 +6337,7 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
     assert _kv_flag(plan, "--gqa-kv-cache") == setting
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
-    assert _kv_flag(serve, "--prefix-point-boundaries") == ("0" if family == "qwen4_moe" else "1")
+    assert _kv_flag(serve, "--prefix-point-boundaries") == (None if family == "qwen4_moe" else "1")
 
 
 def test_qwen_chat_boundary_can_be_disabled(tmp_path):

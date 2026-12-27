@@ -3,7 +3,11 @@
 
 Run through CUTEAFD_PLACEMENT_EXPORT=1 scripts/build/cuteafd-dev.sh cpu
 under an admitted build,export-mem durable job, with --output and --staging
-on NVMe. Publication never switches current, and refuses an output or staging
+on NVMe and an outer --max-run large enough for a full cold export (for
+example --max-run 14400 with CUTEAFD_PLACEMENT_POLICY_WORKERS=2, or 18000
+with 1; waiting wip.sh slots give up on export-mem after
+CUTEAFD_WIP_EXPORT_WAIT_S, default 14400 s). Publication never switches
+current, and refuses an output or staging
 path that is or resolves through a store's current link: validate the candidate
 with CUTEAFD_DEPLOYMENT_TEST_PROGRAMS=<output>/share/PROGRAMS.json, and let the
 coordinator's scripts/dev/land-pr merge and promote it on every host.
@@ -233,8 +237,8 @@ def export_jobs(ernie55f_target=False):
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
         "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
-        # The codes besides fq6 and plain8 that the core matrices of the FITQ 2.0 checkpoints are stored in.
-        "--fitq-dense-codes", "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5"])]
+        # The codes besides fq6 and plain8 that a release has.
+        "--fitq-dense-codes", ",".join(scope.FITQ_DENSE_CODES)])]
     for expert in sorted(experts):
         family, kind = expert.split(":")
         if kind.startswith("exl3-k"):
@@ -355,13 +359,65 @@ GIB = 1024**3
 PLACEMENT_WORKER_BYTES = 32 * GIB
 PLACEMENT_HOST_RESERVE = 32 * GIB
 PLACEMENT_OVERHEAD = 4 * GIB
+# Sharded programs workers (<= PROGRAM_BATCH_MAX_GROUPS = 160 groups per
+# subprocess) measured ~1.83 GiB RSS/worker live on Wave 154 #38957
+# (3.66 GiB across 2 active workers inside the 68 GiB container) and
+# 1.07–1.10 GiB maxrss in isolated 32-program SM170 probes (4.38 GiB cgroup
+# peak across 8 workers). Budget 6 GiB/worker (>3x headroom), capped at 8
+# workers, strictly inside the unchanged container cap and never overlapping
+# expanded shard workers with heavy package jobs.
+PROGRAM_SHARD_WORKER_BYTES = 6 * GIB
+PROGRAM_SHARD_MAX_WORKERS = 8
 ADMISSION_ENV = "PEERSWARM_PLACEMENT_ADMISSION"
+PROGRAM_WORKERS_ENV = "CUTEAFD_PLACEMENT_PROGRAM_WORKERS"
+_LAST_ADMITTED_BUDGET = None
 
 
 def positive(value, name):
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return value
+
+
+def _parse_positive_env_int(raw, name):
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]*", raw, re.ASCII):
+        raise ValueError(f"{name} must be a positive integer")
+    return int(raw)
+
+
+def placement_cpu_limit(membership=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """Return usable CPU count bounded by affinity and finite cgroup v2 cpu.max."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    cpus = max(1, cpus)
+    try:
+        members = [line.split(":", 2)[2] for line in membership.read_text().splitlines()
+                   if line.startswith("0::")]
+    except OSError:
+        return cpus
+    if len(members) != 1 or not members[0].startswith("/"):
+        return cpus
+    relative = Path(members[0].lstrip("/"))
+    if ".." in relative.parts:
+        return cpus
+    member = root / relative
+    for path in (member, *member.parents):
+        if path != root and root not in path.parents:
+            break
+        try:
+            raw = (path / "cpu.max").read_text().strip()
+        except OSError:
+            continue
+        parts = raw.split()
+        if (len(parts) == 2 and parts[0] != "max"
+                and re.fullmatch(r"[1-9][0-9]*", parts[0], re.ASCII)
+                and re.fullmatch(r"[1-9][0-9]*", parts[1], re.ASCII)):
+            cpus = min(cpus, max(1, int(parts[0]) // int(parts[1])))
+    return max(1, cpus)
 
 
 def placement_host_plan(host_available, requested_cap, policy_workers, admitted_workers):
@@ -418,8 +474,7 @@ def placement_container_limits(membership=Path("/proc/self/cgroup"), root=Path("
     return min(limits)
 
 
-def placement_container_plan(receipt, actual_limit, headroom, requested, admitted_workers):
-    """Pure second-stage admission. The compiler process count can only shrink."""
+def _validate_container_admission(receipt, actual_limit, headroom):
     if not isinstance(receipt, dict) or set(receipt) != {
             "schema", "host_available", "cap_bytes", "workers", "policy_workers"} or receipt["schema"] != 1:
         raise ValueError("invalid placement host-admission receipt")
@@ -429,21 +484,49 @@ def placement_container_plan(receipt, actual_limit, headroom, requested, admitte
     if planned != receipt:
         raise ValueError("inconsistent placement host-admission receipt")
     positive(actual_limit, "actual container memory limit")
-    positive(admitted_workers, "admitted worker count")
     if actual_limit > receipt["cap_bytes"]:
         raise ValueError("actual placement container memory cap exceeds host admission")
     if type(headroom) is not int or headroom < 0:
         raise ValueError("invalid placement cgroup headroom")
+    return max(0, min(actual_limit - PLACEMENT_OVERHEAD, headroom))
+
+
+def placement_container_plan(receipt, actual_limit, headroom, requested, admitted_workers):
+    """Pure second-stage admission. The compiler process count can only shrink."""
+    usable = _validate_container_admission(receipt, actual_limit, headroom)
+    positive(admitted_workers, "admitted worker count")
     requested = receipt["workers"] if requested is None else positive(requested, "--workers")
-    container_workers = max(0, min(actual_limit - PLACEMENT_OVERHEAD, headroom)) // PLACEMENT_WORKER_BYTES
+    container_workers = usable // PLACEMENT_WORKER_BYTES
     workers = min(requested, receipt["workers"], admitted_workers, container_workers)
     if workers < 1:
         raise ValueError("not enough container RAM for one admitted placement worker")
     return workers
 
 
+def placement_program_container_plan(receipt, actual_limit, headroom, requested_program,
+                                     available_workers, *, requested_heavy=None):
+    """Pure container admission for lightweight sharded programs workers only.
+
+    Never alters the container cap or heavy-job admission. Clamps explicit
+    requests strictly to the verified container RAM, CPU/host cap, and
+    PROGRAM_SHARD_MAX_WORKERS.
+    """
+    usable = _validate_container_admission(receipt, actual_limit, headroom)
+    positive(available_workers, "available program worker count")
+    container_workers = usable // PROGRAM_SHARD_WORKER_BYTES
+    if container_workers < 1:
+        raise ValueError("not enough container RAM for one admitted program shard worker")
+    admitted = min(PROGRAM_SHARD_MAX_WORKERS, available_workers, container_workers)
+    if requested_program is None:
+        if requested_heavy == 1:
+            return 1
+        return admitted
+    return min(positive(requested_program, "--program-workers"), admitted)
+
+
 def admitted_placement_workers(requested):
     """Cold publications must come through the owned CPU compiler launcher."""
+    global _LAST_ADMITTED_BUDGET
     raw = os.environ.get("PEERSWARM_PLACEMENT_ADMISSION")
     if not raw:
         raise ValueError("placement export requires the admitted CPU dev wrapper (CUTEAFD_PLACEMENT_EXPORT=1)")
@@ -453,17 +536,65 @@ def admitted_placement_workers(requested):
         raise ValueError("invalid placement host-admission receipt") from error
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         raise ValueError("placement compiler must be CPU-only")
+    env_program_workers = _parse_positive_env_int(
+        os.environ.get("CUTEAFD_PLACEMENT_PROGRAM_WORKERS"), PROGRAM_WORKERS_ENV)
     sys.path.insert(0, str(ROOT / "python/tools/lib"))
+    from _export_jobs import host_worker_cap
     from allocatable_memory import host_allocatable_memory
     actual_limit = placement_container_limits()
     headroom = host_allocatable_memory()
     workers = placement_container_plan(receipt, actual_limit, headroom, requested, default_workers())
+    available_program_workers = max(1, min(host_worker_cap(), placement_cpu_limit()))
     # All worker children, including host-wide/per-build export_slot checks,
     # retain the same or tighter admitted count. No changes to cache switches.
     os.environ["CUTEAFD_EXPORT_JOBS"] = str(workers)
+    _LAST_ADMITTED_BUDGET = {
+        "receipt": receipt,
+        "actual_limit": actual_limit,
+        "headroom": headroom,
+        "heavy_workers": workers,
+        "env_program_workers": env_program_workers,
+        "available_program_workers": available_program_workers,
+    }
     print(f"Placement admission: requested={requested}, effective={workers}, "
           f"policy={receipt['policy_workers']}, cap={actual_limit}, headroom={headroom}", flush=True)
     return workers
+
+
+def admitted_placement_budgets(requested, requested_program_workers=None):
+    """Resolve (heavy_workers, program_workers) from verified container admission."""
+    global _LAST_ADMITTED_BUDGET
+    if requested_program_workers is not None:
+        positive(requested_program_workers, "--program-workers")
+    _LAST_ADMITTED_BUDGET = None
+    heavy_workers = admitted_placement_workers(requested)
+    budget = _LAST_ADMITTED_BUDGET
+    if budget is None:
+        # Only reachable when unit tests stub admitted_placement_workers()
+        # without container admission; stay within the stubbed worker count
+        # unless --program-workers was explicitly supplied.
+        program_workers = heavy_workers if requested_program_workers is None else min(
+            requested_program_workers, PROGRAM_SHARD_MAX_WORKERS)
+        return heavy_workers, program_workers
+    if budget["env_program_workers"] is not None and requested_program_workers is not None:
+        effective_requested_program = min(budget["env_program_workers"], requested_program_workers)
+    elif requested_program_workers is not None:
+        effective_requested_program = requested_program_workers
+    else:
+        effective_requested_program = budget["env_program_workers"]
+    program_workers = placement_program_container_plan(
+        budget["receipt"],
+        budget["actual_limit"],
+        budget["headroom"],
+        effective_requested_program,
+        budget["available_program_workers"],
+        requested_heavy=requested,
+    )
+    print(f"Placement program-shard admission: requested={effective_requested_program}, "
+          f"effective={program_workers}, max={PROGRAM_SHARD_MAX_WORKERS}, "
+          f"per_worker={PROGRAM_SHARD_WORKER_BYTES}, available={budget['available_program_workers']}",
+          flush=True)
+    return heavy_workers, program_workers
 
 
 class WorkerRuns:
@@ -724,17 +855,21 @@ def merge_program_shards(catalog, directories, output, expected_shards=None):
     return context
 
 
-def pinned_worker_env():
+def pinned_worker_env(export_jobs=None):
     """Keep serial, sharded and SM170 workers on the same resolved checkout."""
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(ROOT),
                CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / "third_party/sparkinfer"),
                CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / "third_party/sparkinfer.lock.json"))
     env.pop(ADMISSION_ENV, None)  # parent-only scheduling receipt, never a compiler argument
+    env.pop(PROGRAM_WORKERS_ENV, None)  # parent-only shard concurrency override
+    if export_jobs is not None:
+        env["CUTEAFD_EXPORT_JOBS"] = str(positive(export_jobs, "export jobs"))
     return env
 
 
 def compile_program_shards(job, staging, previous, lock, timeout, backend_cache, verify_skips,
-                           pool, runs, start_packages, skipped=False, verify=None):
+                           pool, runs, start_packages, skipped=False, verify=None,
+                           program_workers=None):
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True, exist_ok=True)
@@ -745,7 +880,7 @@ def compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
     payload = dict(sms=188, exporter=exporter, args=extra, program_records=True)
     if backend_cache:
         payload["backend_cache"] = str(backend_cache)
-    env = pinned_worker_env()
+    env = pinned_worker_env(export_jobs=program_workers)
     started = time.monotonic()
     with (catalog_dir / "export.log").open("w") as log:
         run_worker({**payload, "output": str(catalog_dir), "catalog_only": True}, staging, timeout, env, log, runs)
@@ -1041,11 +1176,13 @@ def check_job_sm170(job, staging, previous, timeout, env, verify_all=False, runs
 
 
 def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verify_skips=False,
-                program_pool=None, workers=1, replay=True, runs=None, start_packages=lambda: None):
+                program_pool=None, workers=1, replay=True, runs=None, start_packages=lambda: None,
+                program_workers=None):
     if runs is None:
         with WorkerRuns() as local:
             return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips,
-                               program_pool, workers, replay, local, start_packages)
+                               program_pool, workers, replay, local, start_packages,
+                               program_workers=program_workers)
     name, exporter, extra = job
     output = staging / name
     output.mkdir(parents=True)
@@ -1081,7 +1218,8 @@ def compile_job(job, staging, previous, lock, timeout, backend_cache=None, verif
         verify = (lambda: verify_job_metadata(prior_directory, output, lock, name, prior_records)) if skipped else None
         return compile_program_shards(job, staging, previous, lock, timeout, backend_cache,
                                       verify_skips, program_pool, runs, start_packages,
-                                      skipped=skipped, verify=verify)
+                                      skipped=skipped, verify=verify,
+                                      program_workers=program_workers)
     env = pinned_worker_env()
     print(f"Placement export {name}: {extra}", flush=True)
     with (output / "export.log").open("w") as log:
@@ -1180,9 +1318,9 @@ def verified_generic(directory, job, summary, records, pin, previous):
 
 
 def publish(destination, staging, timeout, workers, previous=None, expect=None,
-            backend_cache=None, verify_skips=False):
+            backend_cache=None, verify_skips=False, program_workers=None):
     refuse_current(destination, staging)
-    workers = admitted_placement_workers(workers)
+    heavy_workers, program_workers = admitted_placement_budgets(workers, program_workers)
     filesystem = compare.load_file("placement_filesystem", ROOT / "scripts/build/assert-build-filesystem.py")
     if backend_cache:
         filesystem.check_path(str(backend_cache))
@@ -1205,19 +1343,62 @@ def publish(destination, staging, timeout, workers, previous=None, expect=None,
         def compile_one(job):
             return compile_job(job, staging, previous, lock, timeout, backend_cache, verify_skips, runs=runs)
 
-        if workers == 1:
+        sharded_programs = bool(jobs) and jobs[0][0] == "programs" and "--geometry" in jobs[0][2]
+        if heavy_workers == 1 and (not sharded_programs or program_workers == 1):
             summaries = [runs.call(compile_one, job) for job in jobs]
+        elif sharded_programs and program_workers != heavy_workers:
+            # Strict two-phase separation whenever sharded programs and heavy
+            # package jobs have different worker budgets: Phase 1 drains all
+            # primary SM188 and secondary SM170 shards before Phase 2 starts
+            # any heavy package, so active_heavy * 32 GiB and
+            # active_program * 6 GiB never overlap inside the container cap.
+            if program_workers == 1:
+                programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
+                                       verify_skips, program_pool=None, workers=1,
+                                       runs=runs, program_workers=1)
+            else:
+                program_pool = ThreadPoolExecutor(max_workers=program_workers)
+                try:
+                    programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
+                                           verify_skips, program_pool=program_pool, workers=program_workers,
+                                           runs=runs, program_workers=program_workers)
+                except BaseException as error:
+                    runs.cancel(error)
+                    if runs.failure is not None and runs.failure is not error:
+                        raise runs.failure from error
+                    raise
+                finally:
+                    program_pool.shutdown(wait=True, cancel_futures=True)
+            runs.check()
+            if not jobs[1:]:
+                package_summaries = []
+            elif heavy_workers == 1:
+                package_summaries = [runs.call(compile_one, job) for job in jobs[1:]]
+            else:
+                heavy_pool = ThreadPoolExecutor(max_workers=heavy_workers)
+                try:
+                    pending = [heavy_pool.submit(runs.call, compile_one, job) for job in jobs[1:]]
+                    package_summaries = [future.result() for future in pending]
+                except BaseException as error:
+                    runs.cancel(error)
+                    if runs.failure is not None and runs.failure is not error:
+                        raise runs.failure from error
+                    raise
+                finally:
+                    heavy_pool.shutdown(wait=True, cancel_futures=True)
+            summaries = [programs, *package_summaries]
         else:
-            pool = ThreadPoolExecutor(max_workers=workers)
+            pool = ThreadPoolExecutor(max_workers=heavy_workers)
             try:
-                if jobs[0][0] == "programs" and "--geometry" in jobs[0][2]:
+                if sharded_programs:
                     pending = []
                     def start_packages():
                         if not pending:
                             pending.extend(pool.submit(runs.call, compile_one, job) for job in jobs[1:])
                     programs = compile_job(jobs[0], staging, previous, lock, timeout, backend_cache,
-                                           verify_skips, program_pool=pool, workers=workers,
-                                           runs=runs, start_packages=start_packages)
+                                           verify_skips, program_pool=pool, workers=heavy_workers,
+                                           runs=runs, start_packages=start_packages,
+                                           program_workers=program_workers)
                     start_packages()  # replay can skip catalog/shards
                     summaries = [programs, *[future.result() for future in pending]]
                 else:
@@ -1558,10 +1739,18 @@ def main():
                              "requires --staging, never writes a publishable INPUTS.json")
     parser.add_argument("--timeout", type=int, default=7200,
                         help="seconds per compile worker invocation (catalog, program batch, SM170 batch, "
-                             "or package job); outer durable-job timeout must cover aggregate runtime")
+                             "or package job); outer durable-job --max-run must cover aggregate cold runtime "
+                             "(e.g. 14400 s at W2 or 18000 s at W1; wip.sh waits CUTEAFD_WIP_EXPORT_WAIT_S, "
+                             "default 14400 s, on export-mem)")
     parser.add_argument("--workers", type=int, default=None,
-                        help="CPU export worker upper limit (full publications use admitted 1–2 worker cap; "
-                        "V4 and ERNIE target-only retain 30 GiB per-worker admission)")
+                        help="CPU export worker upper limit for heavy jobs (full publications use admitted "
+                        "1–2 worker cap at 32 GiB/worker; V4 and ERNIE target-only retain 30 GiB/worker "
+                        "admission; explicit --workers 1 without --program-workers also serializes program shards)")
+    parser.add_argument("--program-workers", type=int, default=None,
+                        help="CPU export worker upper limit for the sharded programs phase only "
+                        "(primary SM188 and secondary SM170 batches; budgeted at 6 GiB/worker, capped at 8, "
+                        "and strictly clamped by the unchanged container memory cap; also accepts "
+                        "CUTEAFD_PLACEMENT_PROGRAM_WORKERS)")
     parser.add_argument("--previous", type=Path, help="previous publication to compare; writes CHANGES.json and CHANGES.md")
     parser.add_argument("--expect", type=Path, help="JSON list of export job groups expected to change")
     parser.add_argument("--backend-cache", type=Path, help="content-addressed lowered-MLIR cache on NVMe")
@@ -1591,7 +1780,7 @@ def main():
         return
     if args.ernie55f_target:
         if (args.staging is None or args.output or args.reattest_from or args.v4 or args.previous
-                or args.expect or args.backend_cache or args.verify_skips):
+                or args.expect or args.backend_cache or args.verify_skips or args.program_workers is not None):
             parser.error("--ernie55f-target requires --staging only, not publication/replay options")
         if (args.workers is not None and args.workers < 1) or args.timeout < 1:
             parser.error("--workers and --timeout must be positive")
@@ -1617,6 +1806,8 @@ def main():
         parser.error("--expect requires --previous")
     if (args.workers is not None and args.workers < 1) or args.timeout < 1:
         parser.error("--workers and --timeout must be positive")
+    if args.program_workers is not None and args.program_workers < 1:
+        parser.error("--program-workers must be positive")
     try:
         refuse_current(args.output.expanduser().absolute(), args.staging.expanduser().absolute())
     except ValueError as error:
@@ -1626,7 +1817,8 @@ def main():
             args.previous.expanduser().resolve() if args.previous else None,
             args.expect.expanduser().resolve() if args.expect else None,
             args.backend_cache.expanduser().resolve() if args.backend_cache else None,
-            args.verify_skips)
+            args.verify_skips,
+            program_workers=args.program_workers)
 
 
 if __name__ == "__main__":

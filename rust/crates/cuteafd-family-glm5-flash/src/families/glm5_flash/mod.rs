@@ -1766,15 +1766,18 @@ mod prefill_plan_tests {
         args.peers = Some("127.0.0.1:1".into());
         assert!(refusal(&args).contains("full local TP2 target"));
         args.peers = None;
-        args.draft = Some(dir.path().to_owned());
-        assert!(refusal(&args).contains("TP2 target"));
-        args.draft = None;
-        assert!(refusal(&EngineArgs { tp2_dflash: true, ..args.clone() }).contains("full local TP2 target"));
-        assert!(refusal(&EngineArgs { skip_experts: true, ..args.clone() }).contains("TP2 target"));
-        assert!(refusal(&EngineArgs { decode_graphs: false, ..args.clone() }).contains("decode graphs"));
-        let mut host = args.clone();
-        host.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Host;
-        assert!(refusal(&host).contains("GPU embedding"));
+        // The same with a drafter, on both cards or on the first.
+        let draft = tempfile::tempdir()?;
+        cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), 8192);
+        for (drafter, tp2_dflash) in [(None, false), (Some(draft.path().to_owned()), true), (Some(draft.path().to_owned()), false)] {
+            let args = EngineArgs { draft: drafter, tp2_dflash, ..args.clone() };
+            assert!(refusal(&EngineArgs { skip_experts: true, ..args.clone() }).contains("TP2 target"));
+            assert!(refusal(&EngineArgs { decode_graphs: false, ..args.clone() }).contains("decode graphs"));
+            assert!(refusal(&EngineArgs { split_device: None, ..args.clone() }).contains("TP2 target"));
+            let mut host = args;
+            host.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Host;
+            assert!(refusal(&host).contains("GPU embedding"));
+        }
         args.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(128);
         for block in [64.into(), serde_json::Value::Null] {
             cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block(dir.path(), Some(block))?;
@@ -2042,7 +2045,7 @@ mod prefill_plan_tests {
         args.index_cache = engine::IndexCache::Compact;
         args.kda_fp8 = fp8::KdaFp8::Off;
         let inputs = build_glmf_admission_inputs(
-            &args, &cfg, cfg.layers, spark_ranks == 0,
+            &args, &cfg, None, cfg.layers, spark_ranks == 0,
             placement::planner::Context::resolve(131_072, None), attention,
             engine::IndexCache::Compact, 16,
             vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
@@ -2649,6 +2652,7 @@ fn exl3_tp2_workspace(args: &EngineArgs, catalog: &cuteafd_loader_placement::Off
 pub(crate) fn build_glmf_admission_inputs<'a>(
     args: &EngineArgs,
     cfg: &'a GlmNextConfig,
+    native_core: Option<&'a cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>,
     layers: usize,
     local_tp2_exl3: bool,
     context: cuteafd_loader_placement::placement::planner::Context,
@@ -2679,6 +2683,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
     let onboard = runtime_onboard(args, routed, experts.len());
     Ok(admission::GlmfInputs {
+        native_core,
         decode_graphs: args.decode_graphs,
         target_pool_tokens: None,
         resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
@@ -2927,7 +2932,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     let fitq2 = view.fitq2().is_some();
     if fitq2 {
         ensure!(allow_fitq2, "GLM Flash FITQ requires a full local TP2 target without Spark workers");
-        ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
+        ensure!(args.split_device.is_some() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
@@ -2951,7 +2956,8 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         precision::check_projection_inputs(&checkpoint, &cfg, args.layers.unwrap_or(cfg.layers))?;
     }
     if let Some(snapshot) = &args.draft {
-        if core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head") {
+        // A FITQ package's own mount checks its head, which it may store encoded and load as BF16.
+        if !fitq2 && (core.get_weight("lm_head").is_none() && !core.native.contains_key("lm_head")) {
             let head = checkpoint.tensors.iter().find(|t| t.meta.name == "lm_head.weight")
                 .context("DFlash target has no supported vocabulary head")?;
             crate::shared::speculation::dflash::check_target_head_source(&head.meta, cfg.hidden, cfg.vocab_size)?;
@@ -3238,7 +3244,7 @@ impl Opened {
                 && !core.native.contains_key("lm_head") && representation.head == head::GlmfHeadFormat::Bf16)
         };
         let mut inputs = build_glmf_admission_inputs(
-            args, &self.cfg, layers, local_tp2_exl3 && core_charge.is_none(),
+            args, &self.cfg, core_charge.as_ref(), layers, local_tp2_exl3 && core_charge.is_none(),
             context, attention, index, marks,
             inventory.gpus.iter().map(|gpu| (gpu.total_bytes, placement::Baseline::Measured {
                 free_bytes: gpu.free_bytes })).collect(),
@@ -3256,7 +3262,7 @@ impl Opened {
                 engine::GlmfAttention { first_owner: attention.first_owner ^ 1, ..attention })?);
         }
         let geometry = if fitq2 {
-            ensure!(split && core_charge.is_some() && args.draft.is_none(),
+            ensure!(split && core_charge.is_some(),
                 "GLM Flash FITQ startup requires two local ranks and a selected core");
             inputs.representation.head = head::GlmfHeadFormat::Auto;
             let routed = self.cfg.dense[..layers].iter().filter(|&&dense| !dense).count();

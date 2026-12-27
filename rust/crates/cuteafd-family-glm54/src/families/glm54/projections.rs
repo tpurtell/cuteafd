@@ -4,7 +4,7 @@ use crate::shared::{dense_trellis::projections::{self as shared, Plan}, memory::
 use anyhow::Result;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader_glm54::families::glm54::{dense::{DenseCard, DensePrecision}, GlmLoopConfig};
-use std::ops::Deref;
+use std::{collections::BTreeSet, ops::Deref};
 
 pub use shared::Live;
 
@@ -21,20 +21,34 @@ impl<'a> Projections<'a> {
     /// loaded on `device`.
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, cfg: &GlmLoopConfig, schedule: &Schedule, weights: &Weights<'a>,
         gpus: usize, card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
-        let used = schedule.ops.iter().flat_map(|op| match *op {
+        let used: Vec<_> = schedule.ops.iter().flat_map(|op| match *op {
             Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. } => vec![(layer, matrix)],
             Op::ProjectPair { layer, matrices, .. } => matrices.map(|matrix| (layer, matrix)).into(),
             _ => Vec::new(),
-        });
+        }).collect();
         // INT8 decode of `gate` and `up` in one launch.
         let stacks = schedule.ops.iter().filter_map(|op| {
             let Op::ProjectPair { layer, matrices: [Matrix::Gate, Matrix::Up], .. } = *op else { return None };
             Some(((layer, Matrix::Gate), card.stacks.get(matrix(cfg, layer, Matrix::Gate).trim_end_matches(".weight"))?.clone()))
         }).collect();
+        // TP2 input-split BF16 matrices (`down_proj`, `o_proj`): union builds export their `_live`
+        // twins, while standalone `glm54` builds ship the exact-row ordered-K16 base program.
+        let optional_bf16_live: BTreeSet<(usize, usize)> = if gpus == 2 {
+            used.iter()
+                .filter(|(_, m)| matches!(m, Matrix::Down | Matrix::O))
+                .map(|&(layer, m)| {
+                    let [k, n] = matrix_shape(cfg, layer, m, gpus);
+                    (k, n)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Self(shared::Projections::load(device, programs, weights, Plan {
             family: "GLM-5.4", stacked: "gate and up", scratch_tag: Tag::workspace("glm54/dense"), joined_tag: Tag::workspace("glm54/joined"),
-            matrices: used.map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
+            matrices: used.into_iter().map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
             scratch: card.scratch.as_ref(), joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
+            optional_bf16_live,
         })?))
     }
 

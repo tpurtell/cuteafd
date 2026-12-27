@@ -242,10 +242,11 @@ fn a_lookup_of_something_absent_is_an_error() {
     assert!(catalog.layer(3, Operand::IndexK).is_err()); // takes the selection of layer 2
 }
 
-/// `o_proj` and `down_proj` in BF16 run on one card only, whichever of the two is encoded, in the dense layers and with the
-/// shared expert. The drafter doesn't count.
+/// Both one and two cards accept BF16 `o_proj` and `down_proj` (column-split along K on two cards)
+/// alongside BF16 output-split matrices (`q_b_proj`, `gate_proj`, `up_proj`); invalid card counts
+/// remain refused.
 #[test]
-fn two_cards_need_encoded_matrices_where_they_split_the_inputs() {
+fn two_cards_accept_bf16_input_split_matrices_and_refuse_invalid_card_counts() {
     for (layer, leaf) in [(1, Operand::Down), (40, Operand::Down), (40, Operand::Up), (78, Operand::Down), (1, Operand::O), (40, Operand::O),
         (40, Operand::QB), (78, Operand::O)] {
         let name = catalog::layer_tensor(&cfg(), layer, leaf);
@@ -254,15 +255,9 @@ fn two_cards_need_encoded_matrices_where_they_split_the_inputs() {
         *record = Record { shape: record.shape.clone(), ..package_record(catalog::FINAL_NORM) };
         let catalog = Catalog::from_manifest(cfg(), &package).unwrap();
         catalog.check_cards(1).unwrap();
-        let refused = catalog.check_cards(2).err().map(|error| error.to_string());
-        assert_eq!(refused.is_some(), matches!(leaf, Operand::Down | Operand::O) && layer < 78, "{name}");
-        let Some(refused) = refused else { continue };
-        assert!(refused.starts_with(&name) && refused.contains("two cards in BF16"), "{refused}");
-        for ranks_error in [catalog.dense_slices(self::package(), 2, AttentionPlacement::Heads).err(),
-            catalog.dense_staging(self::package(), 0, 2, AttentionPlacement::Heads).err()] {
-            assert_eq!(ranks_error.unwrap().to_string(), refused);
-        }
+        catalog.check_cards(2).unwrap();
     }
+    assert!(Catalog::open(package()).unwrap().check_cards(0).is_err());
     assert!(Catalog::open(package()).unwrap().check_cards(3).is_err());
 }
 
@@ -447,4 +442,138 @@ fn a_package_opens_as_glm54_and_the_official_checkpoint_does_not() {
     let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let error = input.family().unwrap().open(input.checkpoint()).err().unwrap().to_string();
     assert!(error.contains("BF16") && error.contains("FITQ 2.0 package only"), "{error}");
+}
+
+/// Complete `#37900`-faithful stock `fitq v2.0.1` manifests (`--protect auto --head fq6 --vision fq6 --mtp fq6 --allow-lowbit`)
+/// for BOTH `3.25 bpw` and `2.00 bpw` open cleanly, pass `dense_slices`/`dense_staging` on TP1 & TP2, and classify all
+/// 59,936 tensors byte-exact; malformed head/vision records fail closed.
+#[test]
+fn stock_fitq2_325bpw_and_200bpw_packages_open_slice_and_fail_closed() {
+    use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+    use cuteafd_loader_plan::plan::{family::Family, spec::Component as C, Status};
+    let full = cfg();
+    let protect_auto = |name: &str, recon_guard_2bpw: bool| -> bool {
+        if name.contains(".layers.78.") {
+            return false;
+        }
+        if name.ends_with(".self_attn.q_a_proj.weight")
+            || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+        {
+            return true;
+        }
+        // Mixed exact + fq6 vision (`recon_guard` fallback on one block proj).
+        if name == "model.visual.blocks.0.attn.proj.weight" {
+            return true;
+        }
+        recon_guard_2bpw
+            && (name.ends_with(".layers.0.self_attn.q_b_proj.weight")
+                || name.ends_with(".layers.2.self_attn.q_b_proj.weight"))
+    };
+    let expert_325 = |expert: usize| match expert % 3 { 0 => "fq3", 1 => "fq3p5", _ => "fq4" };
+    let expert_200 = |expert: usize| match expert % 4 { 0 => "fq1p5", 1 => "fq1p75", 2 => "fq2", _ => "fq2p5" };
+    let core_325 = |name: &str| {
+        if name.ends_with("o_proj.weight") { "fq4" } else { "fq6" }
+    };
+    let core_200 = |name: &str| match name {
+        n if n.ends_with("layers.1.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.3.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.5.self_attn.q_b_proj.weight")
+            || n.ends_with("layers.2.self_attn.o_proj.weight")
+            || n.ends_with("layers.0.mlp.gate_proj.weight")
+            || n.ends_with("layers.0.mlp.up_proj.weight") => "fq1p5",
+        n if n.ends_with("layers.4.self_attn.q_b_proj.weight") => "fq0p75",
+        n if n.ends_with("layers.6.self_attn.q_b_proj.weight") => "fq1",
+        n if n.ends_with("layers.7.self_attn.q_b_proj.weight") => "fq1p25",
+        n if n.ends_with("layers.8.self_attn.q_b_proj.weight") => "fq1p75",
+        _ => "fq2p5",
+    };
+
+    for (label, is_2bpw, core_fn, expert_fn) in [
+        ("3.25bpw", false, core_325 as fn(&str) -> &'static str, expert_325 as fn(usize) -> &'static str),
+        ("2.00bpw", true, core_200 as fn(&str) -> &'static str, expert_200 as fn(usize) -> &'static str),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_fitq2(&full, dir.path(), |n| protect_auto(n, is_2bpw), core_fn, expert_fn, false, |_| {});
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Catalog::open(&view).unwrap();
+        assert_eq!(catalog.tensors.len(), 59_936, "{label}");
+        assert_eq!(catalog.get(catalog::EMBEDDING).unwrap().stored, Stored::Int8Row);
+        assert_eq!(
+            catalog.get(catalog::HEAD).unwrap().stored,
+            Stored::Decoded { code: 1046, rot_in: 128, rot_out: 1 },
+            "{label}"
+        );
+        // Layer 78 (`--mtp fq6`): all linears encoded, including kv_a (rot_out=64), eh_proj, kv_b, indexer.{wq_b, wk}.
+        assert_eq!(
+            catalog.layer(78, Operand::KvA).unwrap().stored,
+            Stored::Decoded { code: 1046, rot_in: 128, rot_out: 64 },
+            "{label}"
+        );
+        for op in [Operand::DraftInput, Operand::KvB, Operand::IndexQ, Operand::IndexK, Operand::Down] {
+            assert_eq!(catalog.layer(78, op).unwrap().stored, Stored::Fitq { code: 1046 }, "{label} L78 {op:?}");
+        }
+        // `--protect auto`: all 75 MoE shared_experts.{gate,up,down}_proj + q_a + kv_a + kv_b are exact BF16.
+        for layer in 3..78 {
+            for op in [Operand::QA, Operand::KvA, Operand::KvB, Operand::Gate, Operand::Up, Operand::Down] {
+                assert_eq!(catalog.layer(layer, op).unwrap().stored, Stored::Exact(DType::Bf16), "{label} L{layer} {op:?}");
+            }
+        }
+        // Vision: 123 fq6 decoded + 1 recon_guard exact BF16 + 223 exact (1D/conv) = 347.
+        let decoded_vision = catalog.vision().filter(|(_, t)| t.stored.is_decoded()).count();
+        assert_eq!(decoded_vision, 123, "{label}");
+        assert_eq!(
+            catalog.get("model.visual.blocks.0.attn.proj.weight").unwrap().stored,
+            Stored::Exact(DType::Bf16)
+        );
+        // Host decode peak for lm_head and vision matches Bf16Rows::host_bytes.
+        let head_host = catalog.decoded_host_bytes(&view, [catalog::HEAD]).unwrap();
+        assert_eq!(
+            head_host,
+            Bf16Rows::host_bytes(&view.fitq2().unwrap().records[catalog::HEAD].kind, [154_880, 6144]).unwrap()
+        );
+        let vision_host = catalog.decoded_host_bytes(&view, catalog.vision().map(|(n, _)| n)).unwrap();
+        let merger_kind = &view.fitq2().unwrap().records["model.visual.merger.gate_proj.weight"].kind;
+        assert_eq!(
+            vision_host,
+            Bf16Rows::host_bytes(merger_kind, [10_240, 6144]).unwrap()
+                .max(Bf16Rows::host_bytes(merger_kind, [6144, 10_240]).unwrap())
+        );
+        // TP1 & TP2 slicing and staging succeed cleanly without lm_head or BF16 shared_experts.
+        for ranks in [1, 2] {
+            let slices = catalog.dense_slices(&view, ranks, AttentionPlacement::Context).unwrap();
+            assert!(!slices.contains_key("lm_head"), "{label} TP{ranks}");
+            assert!(!slices.keys().any(|stem| stem.contains("shared_experts")), "{label} TP{ranks}");
+            for rank in 0..ranks {
+                let staged = catalog.dense_staging(&view, rank, ranks, AttentionPlacement::Context).unwrap();
+                assert_eq!(staged.len(), slices.len(), "{label} TP{ranks} rank {rank}");
+            }
+        }
+        // Component census accounts for every manifest byte cleanly.
+        let parts = crate::plan::GLM54.fitq2_components(&view).unwrap();
+        let manifest = view.fitq2().unwrap();
+        let total: u64 = manifest.records.values().flat_map(|r| r.parts.values()).map(|p| p.byte_length).sum();
+        assert_eq!(parts.iter().map(|p| p.bytes).sum::<u64>(), total, "{label}");
+        let part = |c| parts.iter().find(|p| p.component == c).unwrap();
+        assert_eq!(part(C::LmHead).formats, BTreeMap::from([("FITQ fq6".into(), 1)]));
+        assert_eq!(part(C::Vision).formats, BTreeMap::from([("BF16".into(), 224), ("FITQ fq6".into(), 123)]));
+        assert_eq!(part(C::Speculator).status, Status::Unused);
+        assert_eq!(part(C::SpeculatorExpert).status, Status::Unused);
+    }
+
+    // Negative controls: bad head marker, decoded conv vision weight, and decoded trunk kv_b fail closed.
+    let dir = tempfile::tempdir().unwrap();
+    write_stock_fitq2(&full, dir.path(), |n| protect_auto(n, false), core_325, expert_325, false, |_| {});
+    let base = CheckpointView::select(dir.path(), CoreView::Original).unwrap().fitq2().unwrap().clone();
+    for (name, kind) in [
+        (catalog::HEAD, Kind::InputRotated { marker: 99999, sign_in: "HEAD.in.lm_head".into() }),
+        ("model.visual.patch_embed.proj.weight", Kind::Decoded { marker: 1046, rot_in: 128, rot_out: 1, sign_in: "HEAD.in.lm_head".into() }),
+        ("model.language_model.layers.0.self_attn.kv_b_proj.weight", Kind::Decoded { marker: 1046, rot_in: 128, rot_out: 64, sign_in: "HEAD.in.lm_head".into() }),
+    ] {
+        let mut bad = base.clone();
+        bad.records.get_mut(name).unwrap().kind = kind;
+        let err = Catalog::from_manifest(full.clone(), &bad).unwrap_err().to_string();
+        assert!(err.contains(name), "{name}: {err}");
+    }
 }

@@ -13,11 +13,15 @@ layer every fourth, a PLE n-gram memory table, and fused expert tensors.
 
 - `Qwen/Qwen3.8-Flash-Next` official release — FP8 128x128-block routed
   experts (`qwen4:fp8`).
-- EXL3 K4.25 PLE publications of the same checkpoint (`qwen4:exl3-k45`).
+- EXL3 K4.25 publications of the same checkpoint (`qwen4:exl3-k45`): active
+  `wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1` (BF16 host-mapped PLE
+  tables; replaces the deleted `PLE-FP8-v1` hybrid checkpoint, `#1484`).
 - NVIDIA ModelOpt NVFP4 — routed experts run native W4A4 (`qwen4:nvfp4`).
 
-**Starting configs** (v2.0.0 release cards, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): EXL3 K4.25 [min](../../examples/configs/qwen38-exl3-min.config); NVFP4 [min](../../examples/configs/qwen38-nvfp4-min.config).
+**Starting configs** (replace the placeholder Spark hosts and addresses):
+EXL3 K4.25 [min](../../examples/configs/qwen38-exl3-min.config)
+(`wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-v1`); NVFP4
+[min](../../examples/configs/qwen38-nvfp4-min.config).
 
 ## Engineering summary
 

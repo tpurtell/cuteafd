@@ -1171,10 +1171,12 @@ pub fn compare_paired(a: &Run, b: &Run, top1_margin: f64, kl_margin: f64, bootst
         cross_checkpoint: cross, checkpoints, layout_ab, kernel_ab })
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use super::*;
-    fn run(windows: usize, rows: usize) -> Run {
+
+    /// Shared scored-row generator for verdict and report tests.
+    pub fn run(windows: usize, rows: usize) -> Run {
         let records = (0..windows).flat_map(|w| (0..rows).map(move |p| Position {
             window: w.to_string(), block: "A".into(), bucket: "0-2K".into(), role: "gen".into(), position: p,
             agree: true, confident: true, top3_contained: true, agree_text: true, finite: true,
@@ -1187,6 +1189,13 @@ mod tests {
             score: Fidelity::from_records(records), floor_top1: 0.9, floor_kl: 0.06,
             precision: Some(crate::fidelity_precision::Precision::new(2.0, "exl3", false, "test").unwrap()), tripwire_expect: None }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_support::run;
+
     fn tier_run(bpw: f64, root: bool, top1: f64, kl: f64) -> Run {
         let mut r = run(1, 10000);
         r.precision = Some(crate::fidelity_precision::Precision::new(bpw, "test", root, "test").unwrap());

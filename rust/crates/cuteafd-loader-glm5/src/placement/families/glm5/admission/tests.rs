@@ -52,13 +52,14 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
             baseline: Baseline::Forecast { occupied: 0, source: "test physical witness".into(), assumed: false },
             headroom: 0 });
     }
-    ProductionInput { decode_graphs: true,
+    ProductionInput { storage: LocalStorage::Mount, decode_graphs: true,
         decode_graph_buckets: cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
         expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: cuteafd_loader_placement::placement::prepare_pool(pool_facts(
         cfg, &vec![96 << 30; gpus], 4096, Some(4096), if gpus == 2 { 128 } else { 64 })).unwrap(),
         attention: if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads },
         gpus, decode_rows: super::super::DECODE_ROWS, prefill, blas_head: serving::BlasHead::TensorLt, blas: vec![],
         target: TargetFacts {
+            push: Default::default(),
             weights: vec![(EmbeddingHome::Device(0), WeightInventory { ranks: gpus, owners: vec![],
                 core_loading: Default::default(), dense_mount: Default::default() })],
             hooks: (0..gpus).map(|rank| HookBuffers { device: rank as u8, maximum_pages: 1,
@@ -172,7 +173,7 @@ fn target_checkpoint_facts_use_exact_inventory_and_preserve_embedding_alternativ
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let cfg = GlmDsaConfig::from_hf(&config).unwrap();
     let homes = [EmbeddingHome::Device(0), EmbeddingHome::HostPinned];
-    let target = TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false, &homes, None).unwrap();
+    let target = TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false, &homes, None, LocalStorage::Mount).unwrap();
     assert_eq!(target.weights.len(), homes.len());
     for ((home, actual), expected_home) in target.weights.iter().zip(homes) {
         assert_eq!(*home, expected_home);
@@ -188,7 +189,7 @@ fn target_checkpoint_facts_use_exact_inventory_and_preserve_embedding_alternativ
         cuteafd_loader_placement::shared::dense_read::ReadBatch::new(cfg.vocab_size, cfg.hidden * 2, cfg.hidden * 2,
             cuteafd_loader_placement::shared::dense_read::STEP_BYTES).unwrap().pinned_bytes());
     for homes in [vec![], vec![EmbeddingHome::Device(0); 2]] {
-        assert!(TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false, &homes, None).is_err());
+        assert!(TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false, &homes, None, LocalStorage::Mount).is_err());
     }
 }
 
@@ -214,7 +215,7 @@ fn packed_draft_is_charged_once_during_push_target_load() {
         let layout = GlmDflashPhysicalLayout::new(&draft, representation,
             GlmDraftCapacity::new(20, 16, draft.block).unwrap(), 188, 0,
             cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
-        let mut facts = DraftFacts::from_gqa(&layout).unwrap();
+        let mut facts = DraftFacts::from_gqa(&layout, LocalStorage::Push).unwrap();
         let old = facts.weights.iter().map(|owner| owner.weights.0).sum::<u64>();
         facts.pack_arena(gqa_arena_requests(&draft, representation, 0, 1).unwrap()).unwrap();
         let arena = facts.arena.as_ref().unwrap();
@@ -253,7 +254,7 @@ fn draft_facts_preserve_owner_ids_resources_and_serial_fp8_sources() {
     use cuteafd_loader_plan::{draft_representation::GlmDraftRepresentation::Bf16Only, draft_representation::GlmDraftRepresentation::Fp8Only};
     for representation in [Bf16Only, Fp8Only] {
         let layout = gqa_layout(representation);
-        let facts = DraftFacts::from_gqa(&layout).unwrap();
+        let facts = DraftFacts::from_gqa(&layout, LocalStorage::Mount).unwrap();
         assert_eq!(facts.owners, layout.allocations("glm.draft", Location::coordinator(0)));
         let ids = facts.owners.iter().map(|owner| owner.id.as_str()).collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), facts.owners.len());
@@ -296,7 +297,7 @@ fn draft_facts_preserve_owner_ids_resources_and_serial_fp8_sources() {
 fn draft_home_is_one_solve_choice_that_balances_and_charges_its_bridge() {
     use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::Fp8Only;
     let cfg = cfg();
-    let facts = DraftFacts::from_gqa(&gqa_layout(Fp8Only)).unwrap();
+    let facts = DraftFacts::from_gqa(&gqa_layout(Fp8Only), LocalStorage::Mount).unwrap();
     assert!(facts.bridge().is_empty() && facts.homes(2) == [0], "GPU1 needs the bridge inventory");
     let mut facts = facts;
     facts.bridge = DraftFacts::bridge_demands(256, 64, 2, 64).unwrap();
@@ -340,6 +341,16 @@ fn draft_home_is_one_solve_choice_that_balances_and_charges_its_bridge() {
     assert!(bridge.iter().any(|(location, _)| *location == Location::coordinator(1)), "controls charged on both GPUs");
 }
 
+fn ml4_push_checkpoint(layout: &cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout) -> Checkpoint {
+    use crate::plan::testing::{t, write_snapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = layout.weight_destinations().iter()
+        .filter(|w| w.packing == cuteafd_loader_plan::formats::dflash::MlaDraftPacking::Uk)
+        .map(|w| t(&w.sources[0].0, "BF16", &w.sources[0].1)).collect::<Vec<_>>();
+    write_snapshot(dir.path(), &serde_json::json!({}), &tensors, None);
+    Checkpoint::open(dir.path()).unwrap()
+}
+
 #[test]
 fn ml4_draft_facts_preserve_native_owners_and_share_the_library_upload_bank() {
     use cuteafd_loader_io::formats::mla::MlaGeometry;
@@ -353,7 +364,16 @@ fn ml4_draft_facts_preserve_native_owners_and_share_the_library_upload_bank() {
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
     let layout = cfg.runtime_layout(Bf16Only, GlmDraftCapacity::new(20, 16, 3).unwrap(),
         1 << 20, 1 << 21, 188, 0, cuteafd_core::MlaKvLayout::Fp8).unwrap();
-    let facts = DraftFacts::ml4(&layout).unwrap();
+    let facts = DraftFacts::ml4(&layout, None).unwrap();
+    assert_eq!(facts.sync_upload_bytes, 32 << 20);
+    let checkpoint = ml4_push_checkpoint(&layout);
+    let pushed = DraftFacts::ml4(&layout, Some(&checkpoint)).unwrap();
+    assert_eq!(pushed.push[0].staging_bytes().unwrap(), 3 * 64 * 192 * 512 * 2);
+    assert_eq!(pushed.sync_upload_bytes, 32 << 20, "a million positions fill the shared bank even on push");
+    assert!(!pushed.owners.iter().any(|o| o.id.starts_with("glm.draft.load.mount")));
+    let short = cfg.runtime_layout(Bf16Only, layout.capacity(), 16384, 1 << 21, 188, 0, cuteafd_core::MlaKvLayout::Fp8).unwrap();
+    assert_eq!(DraftFacts::ml4(&short, Some(&checkpoint)).unwrap().sync_upload_bytes, 16384 * 64 * 4);
+    assert_eq!(DraftFacts::ml4(&short, None).unwrap().sync_upload_bytes, 32 << 20);
     let retained = layout.owners().iter().filter(|owner| !layout.is_immutable_buffer(&owner.id)
         && !owner.on_use && owner.shared_key.as_deref() != Some("library/sync-h2d")).collect::<Vec<_>>();
     assert_eq!(facts.owners.len(), retained.len() + 1);
@@ -398,10 +418,18 @@ fn ml4_tp2_draft_facts_split_arenas_charge_standalone_tails_and_omit_bridge() {
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2, markov_rank: 512 };
     let cap = GlmDraftCapacity::new(20, 16, 3).unwrap();
     let layouts = [
-        cfg.ml4_tp2_runtime_layout(0, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
-        cfg.ml4_tp2_runtime_layout(1, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(0, cap, 16384, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(1, cap, 16384, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
     ];
-    let facts = DraftFacts::ml4_tp2(&layouts).unwrap().with_window_marks(16 * 1024 * 1024);
+    let checkpoint = ml4_push_checkpoint(&layouts[0]);
+    let pushed = DraftFacts::ml4_tp2(&layouts, Some(&checkpoint)).unwrap();
+    for rank in &pushed.push { assert_eq!(rank.staging_bytes().unwrap(), 3 * 32 * 192 * 512 * 2); }
+    assert_eq!(pushed.sync_upload_bytes, 16384 * 64 * 4);
+    assert!(!pushed.owners.iter().any(|o| o.id.starts_with("glm.draft.load.mount")));
+    let mounted = DraftFacts::ml4_tp2(&layouts, None).unwrap();
+    assert_eq!(mounted.sync_upload_bytes, 32 << 20);
+    assert!(mounted.owners.iter().any(|o| o.id == "glm.draft.load.mount.row_cache" && o.bytes == 64 << 20));
+    let facts = mounted.with_window_marks(16 * 1024 * 1024);
     assert!(facts.is_tp2());
     assert!(facts.homes(2).is_empty());
     assert!(facts.bridge().is_empty());
@@ -427,6 +455,66 @@ fn ml4_tp2_draft_facts_split_arenas_charge_standalone_tails_and_omit_bridge() {
     assert!(components.iter().any(|c| matches!(&c.kind,
         ComponentKind::Allocation { template, .. } if template.id == "glm.draft.peer.reduced"
             && template.location == Location::coordinator(1))));
+}
+
+// Each group joins one receiver per target rank, including when a whole drafter
+// moves to GPU 1. K6 and W8A16 steps run in the same arena and reuse its scratch.
+fn check_load_route(cfg: &GlmDsaConfig, draft: &DraftFacts, fp8: bool, storage: LocalStorage) {
+    use super::super::weights::WeightOwner;
+    use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+    let ring = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES).unwrap() as u64;
+    for k6 in [false, true] {
+        let mut input = production_input(cfg, 2, 2, PrefillShape { rows: 128, waves: 3 });
+        input.storage = storage;
+        input.draft = draft.clone();
+        // A short rotary table must not hide the drafter's actual upload peak.
+        let context = 512;
+        input.context = context;
+        input.pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts(
+            cfg, &[96 << 30; 2], context, Some(4096), 128)).unwrap();
+        let request = Request { context: context.into(), ..request() };
+        let rotary = context * cfg.qk_rope_head_dim as u64 * 4;
+        let pushed = storage == LocalStorage::Push;
+        assert!(rotary < 256 * 512 * 2);
+        let expected = if pushed && !fp8 { rotary } else { 256 * 512 * 2 };
+        if k6 {
+            input.target.weights[0].1.owners.push(WeightOwner {
+                allocation: Allocation::buffer("glm.weights.gpu.0.q_a.payload", Location::coordinator(0),
+                    256, Lifetime::RESIDENT, Category::Weights, "GLM target weights"),
+                group: "attention".into(), format: "exl3-k6".into(),
+            });
+        }
+        let prepared = input.prepare().unwrap();
+        let contract = prepared.recipe.prepare(&request).unwrap();
+        let movable = contract.variables.iter().position(|v| matches!(v, Variable::DraftHome(_)));
+        assert_eq!(movable.is_none(), draft.is_tp2());
+        for home in 0..if movable.is_some() { 2 } else { 1 } {
+            let mut choices = vec![0; contract.variables.len()];
+            if let Some(index) = movable { choices[index] = home; }
+            let facts = contract.facts(&choices, 1).unwrap();
+            let scratch = (0..2u8).filter(|&rank| k6 && rank == 0 ||
+                pushed && fp8 && (draft.is_tp2() || rank as usize == home)).collect::<Vec<_>>();
+            cuteafd_loader_placement::shared::dense_read::assert_trellis_device_staging(&facts, &scratch);
+            let rings = facts.allocations.iter().filter(|a| a.id.starts_with("glm.load.push.ring.")).collect::<Vec<_>>();
+            assert_eq!(rings.len(), if pushed { 2 } else { 0 });
+            for rank in 0..2 {
+                let actual = facts.allocations.iter().find(|a| a.id == format!("glm.load.push.dense.{rank}"));
+                let expected = if pushed && fp8 && (draft.is_tp2() || rank == home) {
+                    Some(draft.push[if draft.is_tp2() { rank } else { 0 }].staging_bytes().unwrap() as u64)
+                } else { None };
+                assert_eq!(actual.map(|a| a.bytes), expected);
+            }
+            let sync = facts.allocations.iter().filter(|a| a.id == "glm.load.sync_h2d")
+                .map(|owner| owner.bytes).collect::<Vec<_>>();
+            assert_eq!(sync, [expected], "{storage:?}, fp8={fp8}, K6={k6}, home={home}");
+            assert!(rings.iter().all(|a| a.location == Location::PINNED && a.bytes == ring
+                && a.lifetime == Lifetime { first: Phase::Load, last: Phase::Load }));
+        }
+        let solved = prepared.admit(request).unwrap().solved;
+        let sync = solved.facts.allocations.iter().find(|o| o.id == "glm.load.sync_h2d").unwrap();
+        assert_eq!(sync.bytes, expected);
+        assert_eq!(solved.facts.sequential.iter().any(|g| g.id.starts_with("glm.draft.load.")), fp8 && !pushed);
+    }
 }
 
 #[test]
@@ -459,8 +547,26 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
     let cfg = GlmDsaConfig::from_hf(&target_config).unwrap();
     let capacity = GlmDraftCapacity::new(20, 16, draft_cfg.block).unwrap();
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
-        let facts = DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0,
-            cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
+        let kv = cuteafd_core::GqaPlaneKvLayout::Fp8;
+        let facts = DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Mount).unwrap();
+        for (mount, push) in [
+            (facts.clone(), DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Push).unwrap()),
+            (DraftFacts::gqa(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Mount).unwrap(),
+             DraftFacts::gqa(draft_dir.path(), representation, capacity, 188, 0, kv, LocalStorage::Push).unwrap()),
+        ] {
+            assert_eq!(mount.sync_upload_bytes, 256 * 512 * 2, "one BF16 source, even for fused FP8 gate/up");
+            assert!(mount.prefetch.is_some());
+            assert_eq!(mount.loading.is_empty(), representation == GlmDraftRepresentation::Bf16Only);
+            let fp8 = representation == GlmDraftRepresentation::Fp8Only;
+            assert_eq!(push.sync_upload_bytes, if fp8 { 256 * 512 * 2 } else { 0 });
+            assert!(push.prefetch.is_none() && push.loading.is_empty());
+            let column = mount.owners.iter().find(|a| a.id == "glm.draft.load.column");
+            assert_eq!(column.map(|o| o.bytes), mount.is_tp2().then_some(256 * 256 * 2));
+            assert!(!push.owners.iter().any(|o| o.id == "glm.draft.load.column"));
+            check_load_route(&cfg, &mount, fp8, LocalStorage::Mount);
+            check_load_route(&cfg, &push, fp8, LocalStorage::Push);
+            assert_eq!(push.owners, mount.owners.into_iter().filter(|o| o.id != "glm.draft.load.column").collect::<Vec<_>>());
+        }
         assert!(facts.is_tp2());
         assert!(facts.homes(2).is_empty());
         assert!(facts.weights.is_empty());
@@ -469,7 +575,7 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
             cuteafd_core::GqaPlaneKvLayout::Fp8, rank, 2).unwrap());
         let mut input = production_input(&cfg, 2, 2, PrefillShape { rows: 128, waves: 3 });
         input.target = TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false,
-            &[EmbeddingHome::Device(0), EmbeddingHome::Device(1)], None).unwrap();
+            &[EmbeddingHome::Device(0), EmbeddingHome::Device(1)], None, LocalStorage::Mount).unwrap();
         input.draft = facts.clone();
         let admitted = input.prepare().unwrap().admit(request()).unwrap();
         let solved = &admitted.solved;
@@ -513,14 +619,18 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
 fn production_sync_bank_is_one_maximum_not_one_copy_per_rank_or_layer() {
     let cfg = cfg();
     let prefill = PrefillShape { rows: 128, waves: 3 };
-    let mut input = production_input(&cfg, 2, 4, prefill);
-    input.sync_upload_bytes = 4096;
-    let prepared = input.prepare().unwrap();
-    let solved = prepared.admit(request()).unwrap().solved;
-    let banks = solved.facts.allocations.iter().filter(|owner| owner.id == "glm.load.sync_h2d")
-        .collect::<Vec<_>>();
-    assert_eq!(banks.len(), 1);
-    assert_eq!(banks[0].bytes, 4096.max(4096 * cfg.qk_rope_head_dim as u64 * 4));
+    for (target, draft, expected) in [(4096, 0, 4096.max(4096 * cfg.qk_rope_head_dim as u64 * 4)),
+        (4096, 4 << 20, 4 << 20), (16 << 20, 4 << 20, 16 << 20), (256 << 20, 4 << 20, 32 << 20)] {
+        let mut input = production_input(&cfg, 2, 4, prefill);
+        input.sync_upload_bytes = target;
+        input.draft.sync_upload_bytes = draft;
+        let solved = input.prepare().unwrap().admit(request()).unwrap().solved;
+        let banks = solved.facts.allocations.iter().filter(|owner| owner.id == "glm.load.sync_h2d")
+            .collect::<Vec<_>>();
+        assert_eq!(banks.len(), 1);
+        assert_eq!(banks[0].bytes, expected);
+        assert_eq!(banks[0].lifetime, Lifetime { first: Phase::Load, last: Phase::PostTargetKv });
+    }
 }
 
 #[test]
@@ -2315,7 +2425,7 @@ fn bf16_target_receipt_matches_selected_physical_representation() {
     testing::write_snapshot(dir.path(), &config, &tensors, None);
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     let target = TargetFacts::checkpoint(&checkpoint, 2, 2, None, true,
-        &[EmbeddingHome::Device(0), EmbeddingHome::HostPinned], None).unwrap();
+        &[EmbeddingHome::Device(0), EmbeddingHome::HostPinned], None, LocalStorage::Mount).unwrap();
     let device = target.device_weight_bytes(EmbeddingHome::Device(0)).unwrap();
     let host = target.device_weight_bytes(EmbeddingHome::HostPinned).unwrap();
     assert_eq!(device[0] - host[0], 64 * 256 * 2);
@@ -2705,4 +2815,66 @@ fn production_input_charges_mode_dependent_graph_reserves_and_fails_closed_on_in
             }
         }
     });
+}
+
+#[test]
+fn dense_push_tracks_kv_grid_and_single_indexer_reader_per_rank() {
+    use crate::plan::testing::{glm5_compact_weights, write_snapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let (config, tensors) = glm5_compact_weights();
+    write_snapshot(dir.path(), &config, &tensors, None);
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+    let indexer = 128 * 256 + 2 * 4;
+    let heads = 192 * 128;
+    let grid = 3 * 4;
+    for (owners, expected) in [
+        (None, [2 * (heads + grid) + indexer, 2 * (heads + grid)]),
+        (Some([1, 0]), [2 * heads + grid, 2 * heads + grid + indexer]),
+    ] {
+        let target = TargetFacts::checkpoint(&checkpoint, 2, 2, owners.as_ref().map(|o| o.as_slice()),
+            false, &[EmbeddingHome::Device(0)], None, LocalStorage::Push).unwrap();
+        assert_eq!(target.push.map(|p| p.windows.staging_bytes().unwrap()), expected);
+    }
+}
+
+#[test]
+fn dense_push_uses_one_combined_frontier_and_no_mount_readers() {
+    use crate::plan::testing::{glm5_tensors, fp8, glm5_config, write_snapshot};
+    use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = glm5_tensors(|name, n, k| fp8(name, n, k, None));
+    write_snapshot(dir.path(), &glm5_config(), &tensors, None);
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+    let cfg = cfg();
+    let mut input = production_input(&cfg, 2, 2, PrefillShape { rows: 128, waves: 3 });
+    input.storage = LocalStorage::Push;
+    input.target = TargetFacts::checkpoint(&checkpoint, 2, 2, None, false,
+        &[EmbeddingHome::Device(0)], None, LocalStorage::Push).unwrap();
+    // A long stream of disjoint draft steps shares a ring with the target.
+    // The larger target window sets the bound on the chosen receiver.
+    input.draft = DraftFacts::from_gqa(&gqa_layout(cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::Fp8Only),
+        LocalStorage::Push).unwrap();
+    input.draft.bridge = DraftFacts::bridge_demands(256, 64, 2, 64).unwrap();
+    let step = DEFAULT_SLOT_BYTES;
+    for i in 0..4096u64 {
+        input.draft.push[0].add(Some((std::path::Path::new("draft"), i * step as u64..(i + 1) * step as u64)), step).unwrap();
+    }
+    let peak = 32 * 448 * 512 + 224 * 4 * 4;
+    let selected = DEFAULT_SLOTS * (DEFAULT_SLOT_BYTES + 2 * peak) + peak + step;
+    let prepared = input.prepare().unwrap();
+    let contract = prepared.recipe.prepare(&request()).unwrap();
+    let variable = contract.variables.iter().position(|v| matches!(v, Variable::DraftHome(_))).unwrap();
+    for home in 0..2 {
+        let mut choices = vec![0; contract.variables.len()];
+        choices[variable] = home;
+        let facts = contract.facts(&choices, 1).unwrap();
+        assert!(!facts.allocations.iter().any(|a| a.id.starts_with("glm.load.dense_mount") || a.id == "glm.load.embedding.read"));
+        for rank in 0..2 {
+            let owner = facts.allocations.iter().find(|a| a.id == format!("glm.load.push.dense.{rank}")).unwrap();
+            let target = 2 * peak + if rank == 0 { 128 * 6144 + 48 * 4 } else { 0 };
+            assert_eq!(owner.bytes as usize, if rank == home { selected } else { target });
+            assert_eq!(owner.location, Location::PINNED);
+            assert_eq!(owner.lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+        }
+    }
 }

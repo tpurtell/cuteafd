@@ -668,7 +668,26 @@ pub fn fitq2_forms(config: &Value) -> Forms {
         Some(HeaderFamily::Hy4Flash) => {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
         }
-        Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
+        // Stock fitq v2.0.1 (--head fq6 --vision fq6 --mtp fq6): input-rotated head (rot_out=1),
+        // kv_a (rot_out=64, including layer 78 MTP), and all 124 2D vision matrices (rot_out=1);
+        // Bf16Rows / push_fitq2_dense / Job::FitqVision decode them to BF16 at load (#1414).
+        Some(HeaderFamily::Glm54) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            decoded: &[
+                "model.language_model.layers.*.self_attn.kv_a_proj_with_mqa.weight",
+                "model.visual.blocks.*.attn.qkv.weight",
+                "model.visual.blocks.*.attn.proj.weight",
+                "model.visual.blocks.*.mlp.gate_proj.weight",
+                "model.visual.blocks.*.mlp.up_proj.weight",
+                "model.visual.blocks.*.mlp.down_proj.weight",
+                "model.visual.merger.proj.weight",
+                "model.visual.merger.gate_proj.weight",
+                "model.visual.merger.up_proj.weight",
+                "model.visual.merger.down_proj.weight",
+            ],
+            ..Forms::default()
+        },
         Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
         // Stock fitq v2.0.1 encodes kv_a (plain8 rot_in=128 rot_out=64) and the 111 vision matrices (fq6 rot_out=1);
         // Bf16Rows decodes them to BF16 at load (#1404, Ask #425; vision patterns shared with T9 #1401).
@@ -801,6 +820,48 @@ mod tests {
             "model.layers.4.mlp.experts.0.gate_proj.weight",
             "linear_proj.1.weight",
             "model.visual.patch_embed.proj.weight",
+        ] {
+            assert!(!matches(unlisted), "{unlisted} must not be Forms::decoded");
+        }
+    }
+
+    #[test]
+    fn glm54_fitq2_forms_cover_head_kva_and_124_vision_matrices_only() {
+        let glm54 = json!({
+            "architectures": ["GlmLoopForConditionalGeneration"],
+            "model_type": "glm_loop",
+        });
+        let forms = fitq2_forms(&glm54);
+        assert!(forms.int8row_embedding && forms.input_rotated_head && forms.unused.is_none());
+        let matches = |name: &str| {
+            forms.decoded.iter().any(|pattern| {
+                pattern.split('.').count() == name.split('.').count()
+                    && pattern.split('.').zip(name.split('.')).all(|(want, part)| {
+                        want == part || want == "*" && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        };
+        for layer in [0usize, 2, 3, 77, 78] {
+            assert!(matches(&format!("model.language_model.layers.{layer}.self_attn.kv_a_proj_with_mqa.weight")));
+        }
+        let mut vision_matches = 0usize;
+        for (leaf, shape) in cuteafd_loader_io::media::vision_contracts::glm::GLM54.tensors() {
+            let full = format!("model.visual.{leaf}");
+            let want = shape.len() == 2 && leaf.ends_with(".weight");
+            assert_eq!(matches(&full), want, "{full}");
+            if want {
+                vision_matches += 1;
+            }
+        }
+        assert_eq!(vision_matches, 124);
+        for unlisted in [
+            "lm_head.weight",
+            "model.language_model.layers.0.self_attn.q_a_proj.weight",
+            "model.language_model.layers.3.mlp.shared_experts.down_proj.weight",
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight",
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.downsample.weight",
+            "model.visual.blocks.0.attn.qkv.bias",
         ] {
             assert!(!matches(unlisted), "{unlisted} must not be Forms::decoded");
         }

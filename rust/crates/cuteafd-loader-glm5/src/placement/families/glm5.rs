@@ -5,10 +5,10 @@
 //! layer), or explicit `layers` (whole attention and owner-local KV, with
 //! split FFNs). `context` remains the default where its programs exist
 //! ([`GlmContext`]); owned attention follows the shared prefill wave policy.
-use crate::{families::glm5::names::Operand, families::glm5::GlmDsaConfig, families::glm5::GlmIndexer};
+use crate::{families::glm5::names::Operand, families::glm5::GlmDsaConfig};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
-use cuteafd_core::memory_layout::{Basis, Category};
+use cuteafd_core::memory_layout::Category;
 
 pub mod admission;
 pub mod buffers;
@@ -927,6 +927,7 @@ pub fn default_onboard() -> Onboard { Onboard::Auto }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::glm5::GlmIndexer;
 
     fn config() -> GlmDsaConfig {
         let mut indexers = vec![GlmIndexer::Full; 3];

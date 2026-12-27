@@ -562,7 +562,8 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         context_buffers.query_row_bytes.saturating_add(context_buffers.partial_row_bytes)
     } else { 0 };
     let page_rows = if modes.iter().any(|mode| *mode == LayerMode::ContextSplit) { PAGE * 2 } else { PAGE };
-    let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(context, (opts.context_tokens > 0).then_some(opts.context_tokens)),
+    let serving_context = cuteafd_loader_placement::placement::planner::Context::resolve(context, (opts.context_tokens > 0).then_some(opts.context_tokens));
+    let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(serving_context,
         requested_pool, PAGE);
     // Whole-layer placements may give all MLA to either owner. Sum memory
     // against the checkpoint's total record slope to bound every legal cut.
@@ -657,16 +658,21 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     }
     let sparks = opts.spark_capacities(ranks);
     let host_quota = (|| -> anyhow::Result<u64> {
-        if opts.host_cache_bytes == Some(0) || opts.mimo_prefix_entries == 0 { return Ok(0); }
-        let cache = cuteafd_loader_plan::plan::FamilyModel::cache_geometry(model, cuteafd_loader_placement::serving_capacity::CacheOptions {
-            coordinator_ranks: gpus, attention_placement: Some(attention), mla_kv: opts.mla_kv, ..Default::default()
-        })?.context("Kimi host cache geometry")?;
-        let page_bytes = cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
-        let mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
-        let geometry = kimi::host_prefix_geometry(page_bytes, mark_bytes, draft_layout.as_ref())?;
-        anyhow::ensure!(geometry.unit_rows == PAGE as u64, "Kimi host prefix unit rows");
-        geometry.resolve(opts.host_cache_bytes, context, opts.resolved_concurrency("kimi_k3"),
-            host_total, geometry.chunk_bytes()).context("Kimi retained host prefix quota")
+        let geometry = kimi::host_prefix_geometry_for_modes(
+            cfg,
+            &recipe.resolved_attention(),
+            gpus,
+            opts.mla_kv,
+            context_split,
+            draft_layout.as_ref(),
+        )?;
+        Ok(kimi::resolve_host_prefix(geometry, kimi::HostPrefixRequest {
+            explicit: opts.host_cache_bytes,
+            prefix_entries: opts.prefix_entries("kimi_k3"),
+            context: serving_context,
+            concurrency: opts.resolved_concurrency("kimi_k3"),
+            host_total,
+        })?.quota_bytes)
     })();
     let host_quota = match host_quota {
         Ok(bytes) => bytes,
@@ -724,7 +730,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     }
     report.host_ledger = cuteafd_core::memory_layout::HostLayout::new(host_total, host_available,
         cuteafd_loader_placement::placement::reserve::host(host_total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR), host_quota, host_items);
-    let resolved = recipe.admit(kimi::request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (opts.context_tokens > 0).then_some(opts.context_tokens)), requested_pool, onboard, prefill,
+    let resolved = recipe.admit(kimi::request(serving_context, requested_pool, onboard, prefill,
         cuteafd_loader_placement::placement::planner::Operation::Serving, ResidentWeights(opts.weight_budget_bytes), opts.spark_reply_formats), budgets);
     let mut vision_items = vec![Vec::new(); ranks];
     let onboarded = match resolved {

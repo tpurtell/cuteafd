@@ -1,6 +1,5 @@
 //! Shared test fixtures for `cuteafd-daemon` unit tests.
 use crate::shared::prefill_share::{Chunk, PrefillQueue, StepPrompt};
-use anyhow::Result;
 use cuteafd_api::openai::{probe::{Probe, ProbeSpec}, NativeRequest};
 use cuteafd_engine::prefix::{plan_points, PointPlan, PointPolicy};
 use cuteafd_engine::reserve::{KvReserve, Lease, ReserveConfig};

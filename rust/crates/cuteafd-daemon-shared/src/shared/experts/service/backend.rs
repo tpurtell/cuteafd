@@ -282,7 +282,8 @@ impl<'a> Weights<'a> {
                         modules.take_fitq2_modules()?,
                         Exl3Worker::input_format(config.model_admission.as_ref())?,
                         Some(extent),
-                    )?;
+                    )?
+                    .for_rank(config.spark_world()?, config.rank)?;
                     return Ok(Execution::Exl3(execution));
                 }
                 let directory = modules.exl3_directory(config, plan);
@@ -297,7 +298,8 @@ impl<'a> Weights<'a> {
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
                     Some(extent),
-                )?;
+                )?
+                .for_rank(config.spark_world()?, config.rank)?;
                 Execution::Exl3(execution)
             }
             Self::ErgoMxfp4(weights) => Execution::ErgoMxfp4(super::ergo_mxfp4::Worker::new(
@@ -795,7 +797,7 @@ pub(super) fn load_fp8<'a>(
         totals.add(resident, 1, group.scratch)?;
         budgets.push(resident);
     }
-    let workspace = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
+    let workspace = spark_execution_workspace(config, |_, _, staging_rows, extent| {
         let (mut scratch, mut io) = (0, 0usize);
         for group in &groups {
             let (group_scratch, group_io) = group.modules.as_ref()

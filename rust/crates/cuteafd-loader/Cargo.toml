@@ -91,6 +91,6 @@ cuteafd-loader-minimax-m3 = { path = "../cuteafd-loader-minimax-m3", features = 
 cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5", features = ["test-support"] }
 cuteafd-loader-hy4 = { path = "../cuteafd-loader-hy4", features = ["test-support"] }
 cuteafd-loader-ernie55-flash = { path = "../cuteafd-loader-ernie55-flash", features = ["test-support"] }
-nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
+nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "849f9868bcc9448943b1f9d54a9df535ca3fdaab" }
 tempfile.workspace = true
 tokenizers.workspace = true

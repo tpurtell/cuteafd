@@ -335,7 +335,8 @@ def test_glm_serving_admits_and_precreates_all_reachable_workspaces():
     assert "if self.startup_primed.get() { return Ok(()); }" in prime
     assert "self.prime_metadata()?" in prime
     assert "self.reset_context(0, 0)?" in prime
-    assert "self.reset_context(slot, TAP_ROWS)?" in prime
+    assert "DraftContext::Gqa(_) => TAP_ROWS," in prime
+    assert "self.reset_context(slot, primed)?" in prime
     assert "self.discard_context(slot)?" in prime
     assert prime.index("self.prime_metadata()?") < prime.index("self.update(") < prime.index("self.draft_from_rank(")
     assert prime.index("self.prime_rank(false)?") < prime.index("split.peer.prime_remote()")

@@ -123,6 +123,27 @@ pub fn call_units(bms: bool, start: usize, span: usize, unit_rows: usize, waves:
             slot: index % waves, barrier: false }).collect())
 }
 
+/// The units of a call of `rows` rows from position `start` on, as `cut` cuts them. With BMS pages (`bms`) a call that begins
+/// inside a page and goes on behind it has the rows up to the page's end as a unit of their own, and `cut` gets the others.
+pub fn units_behind_open_page(bms: bool, start: usize, rows: usize, cut: impl FnOnce(usize) -> Result<Vec<Range<usize>>>) -> Result<Vec<Range<usize>>> {
+    let open = start % KV_BMS_SEAL_ROWS;
+    let lead = if bms && open > 0 && open + rows > KV_BMS_SEAL_ROWS { KV_BMS_SEAL_ROWS - open } else { 0 };
+    Ok((lead > 0).then_some(0..lead).into_iter().chain(cut(rows - lead)?.into_iter().map(|rows| lead + rows.start..lead + rows.end)).collect())
+}
+
+/// The calls that give the logits of all `rows` rows from `start` on: a call keeps those of its last unit, up to `logit_rows`.
+/// With BMS pages (`bms`) one that begins inside a page ends with it at the latest, as its first unit does.
+pub fn scored_calls(start: usize, rows: usize, logit_rows: usize, bms: bool) -> impl Iterator<Item = Range<usize>> {
+    let mut at = 0;
+    std::iter::from_fn(move || (at < rows).then(|| {
+        let open = (start + at) % KV_BMS_SEAL_ROWS;
+        let most = if bms && open > 0 { logit_rows.min(KV_BMS_SEAL_ROWS - open) } else { logit_rows };
+        let call = at..rows.min(at + most);
+        at = call.end;
+        call
+    }))
+}
+
 /// One prefill launch's seals: each member's unit of its call, merged for one launch per
 /// layer and side of attention. A family's BMS prefill builds one per launch and calls it in
 /// every BMS layer.

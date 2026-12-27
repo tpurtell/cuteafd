@@ -26,7 +26,54 @@ pub const GLM54: GlmTower = GlmTower {
 /// FP32 rotary inverse frequencies behind the packed tensors.
 pub const ROTARY_BYTES: usize = 16 * 4;
 
+/// The 2D vision-tower linear weight matrices eligible for stock FITQ v2.0.1 `rot_out=1`
+/// decoding (`--vision fq6`). Excludes 1D norms/biases and 4D/5D convolution kernels
+/// (`patch_embed.proj.weight`, `downsample.weight`).
+pub const DECODED_VISION_PATTERNS: &[&str] = &[
+    "model.visual.blocks.*.attn.qkv.weight",
+    "model.visual.blocks.*.attn.proj.weight",
+    "model.visual.blocks.*.mlp.gate_proj.weight",
+    "model.visual.blocks.*.mlp.up_proj.weight",
+    "model.visual.blocks.*.mlp.down_proj.weight",
+    "model.visual.merger.proj.weight",
+    "model.visual.merger.gate_proj.weight",
+    "model.visual.merger.up_proj.weight",
+    "model.visual.merger.down_proj.weight",
+];
+
 impl GlmTower {
+    /// Whether `name` (with `model.visual.` prefix) is one of the 124 2D linear matrices
+    /// eligible for stock FITQ v2.0.1 `rot_out=1` decoding (`--vision fq6`).
+    pub fn is_decoded_matrix(&self, name: &str) -> bool {
+        let Some(tail) = name.strip_prefix("model.visual.") else {
+            return false;
+        };
+        if matches!(
+            tail,
+            "merger.proj.weight"
+                | "merger.gate_proj.weight"
+                | "merger.up_proj.weight"
+                | "merger.down_proj.weight"
+        ) {
+            return true;
+        }
+        let Some(rest) = tail.strip_prefix("blocks.") else {
+            return false;
+        };
+        let Some((block, leaf)) = rest.split_once('.') else {
+            return false;
+        };
+        block.parse::<usize>().is_ok_and(|idx| idx < 24)
+            && matches!(
+                leaf,
+                "attn.qkv.weight"
+                    | "attn.proj.weight"
+                    | "mlp.gate_proj.weight"
+                    | "mlp.up_proj.weight"
+                    | "mlp.down_proj.weight"
+            )
+    }
+
     /// The native tower serves exactly this geometry.
     pub fn validate(&self, config: &Value) -> Result<()> {
         let v = &config["vision_config"];
@@ -127,5 +174,25 @@ mod tests {
             assert_eq!(glm54_scratch_bytes(tokens).unwrap(), bytes, "{tokens}");
         }
         assert!(glm54_scratch_bytes(0).is_err() && glm54_scratch_bytes(8001).is_err());
+    }
+
+    #[test]
+    fn decoded_vision_matrices_match_all_124_2d_weights_only() {
+        let tensors = GLM54.tensors();
+        assert_eq!(tensors.len(), 347);
+        let mut decoded = 0usize;
+        for (leaf, shape) in &tensors {
+            let full = format!("model.visual.{leaf}");
+            let is_2d_weight = shape.len() == 2 && leaf.ends_with(".weight");
+            assert_eq!(GLM54.is_decoded_matrix(&full), is_2d_weight, "{full}");
+            if is_2d_weight {
+                decoded += 1;
+            }
+        }
+        assert_eq!(decoded, 124);
+        assert!(!GLM54.is_decoded_matrix("model.visual.blocks.24.attn.qkv.weight"));
+        assert!(!GLM54.is_decoded_matrix("model.visual.patch_embed.proj.weight"));
+        assert!(!GLM54.is_decoded_matrix("model.visual.downsample.weight"));
+        assert!(!GLM54.is_decoded_matrix("model.visual.blocks.0.attn.qkv.bias"));
     }
 }

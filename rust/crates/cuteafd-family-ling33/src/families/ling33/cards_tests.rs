@@ -5,7 +5,7 @@ use crate::families::ling33::layers::Join;
 use crate::shared::peer_split::order::{self, Step, MAIN_STREAM};
 use std::collections::VecDeque;
 
-const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[] };
+const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 };
 
 /// The GPU whose memory holds `address`.
 fn home(rig: &Rig<'_>, address: usize) -> Result<Option<usize>> {

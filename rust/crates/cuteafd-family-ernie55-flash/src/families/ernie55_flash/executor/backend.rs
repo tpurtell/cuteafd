@@ -286,6 +286,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
     fn message_starts(&self) -> &[&str] { &["<|ernie:im_start|>"] }
     fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::ERNIE_USER) }
+    fn shared_start_by_default(&self) -> bool { true }
     fn library(&self) -> &'a NativeLibrary {
         self.library
     }

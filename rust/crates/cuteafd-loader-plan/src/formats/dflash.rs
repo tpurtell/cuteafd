@@ -7,6 +7,9 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, DsparkConfigError>;
 
+#[path = "dflash_ling33.rs"]
+mod ling33;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("DFlash2 top-k vocabulary {vocab} outside native int32 range 16..=2147483647")]
 pub struct DflashTopkVocabError { pub vocab: u64 }
@@ -162,7 +165,8 @@ impl MlaDraftBuffer {
             | "head_workspace" | "h" | "n" | "delta" | "reduced" | "gate_up" | "act" | "logits" | "markov_workspace"
             | "anchors" | "ids" | "tokens" | "positions" | "candidates" | "conv" | "dynamic" | "features"
             | "fp8_scratch" | "projected" | "q_residual" | "topk_workspace" | "unary" | "page_table"
-            | "intervals" | "partial" | "scratch" | "producer_cache" | "producer_slots" | "sink" => DrafterWorkspace,
+            | "intervals" | "partial" | "scratch" | "producer_cache" | "producer_slots" | "sink"
+            | "gate_logits" | "routed" | "topk_ids" | "topk_weights" | "confidence" | "confidence_raw" => DrafterWorkspace,
             _ => return None,
         })
     }
@@ -204,7 +208,16 @@ pub struct MlaDraftView {
     pub bytes: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MlaDraftPacking { Direct, Uk, Uv, GateUp, UnitScale }
+pub enum MlaDraftPacking { Direct, Uk, Uv, GateUp, UnitScale,
+    /// All sources one after the other, in their order.
+    Concat,
+    /// One F32 source as it is; every other packing reads and writes BF16.
+    F32 }
+
+impl MlaDraftPacking {
+    /// Bytes of one element of the sources and of the destination.
+    pub fn element_bytes(&self) -> usize { if *self == Self::F32 { 4 } else { 2 } }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MlaDraftShardAxis { Rows, Columns }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,20 +236,21 @@ pub struct MlaDraftWeight {
 }
 
 impl MlaDraftWeight {
-    fn slice_source(bytes: Vec<u8>, shape: &[usize], shard: Option<MlaDraftShard>) -> anyhow::Result<Vec<u8>> {
+    /// `element` bytes an element of the source: 2 for BF16, 4 for F32.
+    fn slice_source(bytes: Vec<u8>, shape: &[usize], shard: Option<MlaDraftShard>, element: usize) -> anyhow::Result<Vec<u8>> {
         let Some(MlaDraftShard { axis, rank, ranks }) = shard else { return Ok(bytes); };
         anyhow::ensure!(ranks > 0 && rank < ranks && shape.len() == 2, "invalid MLA draft shard {shard:?} for {shape:?}");
         let (rows, cols) = (shape[0], shape[1]);
         match axis {
             MlaDraftShardAxis::Rows => {
                 anyhow::ensure!(rows % ranks == 0, "MLA draft row shard {rows} not divisible by {ranks}");
-                let part = (rows / ranks) * cols * 2;
+                let part = (rows / ranks) * cols * element;
                 Ok(bytes[rank * part..(rank + 1) * part].to_vec())
             }
             MlaDraftShardAxis::Columns => {
                 anyhow::ensure!(cols % ranks == 0, "MLA draft column shard {cols} not divisible by {ranks}");
-                let row_bytes = cols * 2;
-                let part = (cols / ranks) * 2;
+                let row_bytes = cols * element;
+                let part = (cols / ranks) * element;
                 let mut out = Vec::with_capacity(rows * part);
                 for row in bytes.chunks_exact(row_bytes) {
                     out.extend_from_slice(&row[rank * part..(rank + 1) * part]);
@@ -252,13 +266,18 @@ impl MlaDraftWeight {
         let source = |index: usize, read: &mut dyn FnMut(&str, &[usize]) -> anyhow::Result<Vec<u8>>| {
             let (name, shape) = &self.sources[index];
             let bytes = read(name, shape)?;
-            let expected = shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d))
+            let expected = shape.iter().try_fold(self.packing.element_bytes(), |n, &d| n.checked_mul(d))
                 .ok_or_else(|| anyhow::anyhow!("draft source extent overflow"))?;
             anyhow::ensure!(bytes.len() == expected, "draft source {name} byte extent differs from header");
-            Self::slice_source(bytes, shape, self.shard)
+            Self::slice_source(bytes, shape, self.shard, self.packing.element_bytes())
         };
         let bytes = match self.packing {
-            MlaDraftPacking::Direct => source(0, read)?,
+            MlaDraftPacking::Direct | MlaDraftPacking::F32 => source(0, read)?,
+            MlaDraftPacking::Concat => {
+                let mut bytes = Vec::new();
+                for index in 0..self.sources.len() { bytes.extend(source(index, read)?); }
+                bytes
+            }
             MlaDraftPacking::GateUp => {
                 let mut bytes = source(0, read)?;
                 bytes.extend(source(1, read)?);
@@ -300,15 +319,55 @@ impl MlaDraftWeight {
                 bytes
             }
         };
-        anyhow::ensure!(bytes.len() == self.shape.iter().product::<usize>() * 2,
+        anyhow::ensure!(bytes.len() == self.shape.iter().product::<usize>() * self.packing.element_bytes(),
             "draft packed destination {} has wrong extent", self.owner);
         Ok(bytes)
+    }
+}
+
+/// What the draft pass of a layout has. The constructor of a kind writes it down once; the views below and the
+/// drafter's workspace read it, so that a new kind states what it has instead of joining a kind check at each use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlaDraftParts {
+    /// The body convolves its rows: `conv` and `dynamic` exist, and a block's attention reads `conv`, not `n`.
+    pub convolved: bool,
+    /// Candidates a row for the native selector, with its buffers; 0 means the head leaves tokens only.
+    pub selector_top_k: usize,
+    /// The producer leaves the low-rank query rows in `q_residual`.
+    pub q_residual: bool,
+    /// The anchor's row drafts a token too: a block of `n` rows gives `n` tokens, not `n - 1`.
+    pub anchor_drafts: bool,
+    /// The row norms of the Markov output are computed once after the load and never change.
+    pub markov_norms: bool,
+    /// The weights are loaded apart from the buffer list and bring their own arena requests.
+    pub separate_weights: bool,
+    /// The results land in the `host.landing` owner, at the views of `result_views`.
+    pub host_landing: bool,
+}
+
+impl MlaDraftParts {
+    /// DFlash2 and its causal form: convolved body, selector, q-LoRA.
+    pub fn dflash(selector_top_k: usize) -> Self {
+        Self { convolved: true, selector_top_k, q_residual: true, anchor_drafts: false, markov_norms: false,
+            separate_weights: true, host_landing: false }
+    }
+    /// Mistral Large 4's mtp_dspark: plain body, recurrent Markov head.
+    pub fn ml4() -> Self {
+        Self { convolved: false, selector_top_k: 0, q_residual: false, anchor_drafts: true, markov_norms: true,
+            separate_weights: false, host_landing: true }
+    }
+    /// Ling-3.3-flash's dSpark: plain body with a q-LoRA residual, every row drafts, vanilla Markov head without
+    /// row norms, tokens and scores land on the host.
+    pub fn ling33() -> Self {
+        Self { convolved: false, selector_top_k: 0, q_residual: true, anchor_drafts: true, markov_norms: false,
+            separate_weights: false, host_landing: true }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MlaDraftRuntimeLayout {
     kind: cuteafd_core::coordinator_programs::MlaDraftKind,
+    parts: MlaDraftParts,
     tp2_rank: Option<usize>,
     hidden_stream: crate::draft_representation::DraftHiddenStream,
     complete_fp8_body: bool,
@@ -348,25 +407,22 @@ impl MlaDraftContextLayout {
     }
 }
 
-/// Only DFlash2 uses the native top-16 selector; RNN-Markov has no selector owner.
-pub fn draft_selector_workspace_bytes(kind: cuteafd_core::coordinator_programs::MlaDraftKind,
-    drafted: usize) -> Result<usize> {
-    use cuteafd_core::coordinator_programs::MlaDraftKind;
-    match kind {
-        MlaDraftKind::Dflash2 | MlaDraftKind::CausalDflash2 => drafted.checked_mul(64 * kind.selector_top_k() * 8)
-            .map(|bytes| bytes.max(256)).ok_or_else(|| unsupported("draft selector workspace overflow")),
-        MlaDraftKind::Ml4Dspark | MlaDraftKind::Ml4DsparkTp2 => Ok(0),
-    }
+/// The native selector's workspace for `top_k` candidates a row; a head without a selector (`top_k` 0) has none.
+pub fn draft_selector_workspace_bytes(top_k: usize, drafted: usize) -> Result<usize> {
+    if top_k == 0 { return Ok(0); }
+    top_k.checked_mul(64 * 8).and_then(|row| row.checked_mul(drafted)).map(|bytes| bytes.max(256))
+        .ok_or_else(|| unsupported("draft selector workspace overflow"))
 }
 
 impl MlaDraftRuntimeLayout {
     pub const TAP_ROWS: usize = 2048;
 
     pub fn kind(&self) -> cuteafd_core::coordinator_programs::MlaDraftKind { self.kind }
+    pub fn parts(&self) -> MlaDraftParts { self.parts }
     pub fn tp2_rank(&self) -> Option<usize> { self.tp2_rank }
     pub fn has_head(&self) -> bool { self.tp2_rank != Some(1) }
     pub fn selector_workspace_bytes(&self) -> Result<usize> {
-        draft_selector_workspace_bytes(self.kind, self.capacity.block_rows - self.capacity.max_batch_sequences)
+        draft_selector_workspace_bytes(self.parts.selector_top_k, self.capacity.block_rows - self.capacity.max_batch_sequences)
     }
     pub fn complete_fp8_body(&self) -> bool { self.complete_fp8_body }
     pub fn hidden_stream(&self) -> crate::draft_representation::DraftHiddenStream { self.hidden_stream }
@@ -379,7 +435,7 @@ impl MlaDraftRuntimeLayout {
     pub fn weight_destinations(&self) -> &[MlaDraftWeight] { &self.weight_destinations }
     pub fn is_immutable_buffer(&self, name: &str) -> bool {
         self.weight_destinations.iter().any(|weight| weight.owner == name)
-            || (self.kind.is_ml4() && self.has_head() && name == "markov_norms")
+            || (self.parts.markov_norms && self.has_head() && name == "markov_norms")
     }
     /// The exact immutable subset handed to the serving weight allocator.
     pub fn immutable_arena_requests(&self) -> Vec<(String, usize)> {
@@ -388,7 +444,7 @@ impl MlaDraftRuntimeLayout {
     }
     /// All immutable destinations, including DFlash2's separately loaded MLA weights.
     pub fn weight_arena_requests(&self) -> Vec<(String, usize)> {
-        if self.kind.is_dflash() {
+        if self.parts.separate_weights {
             self.weight_arena_requests.clone()
         } else {
             self.immutable_arena_requests()
@@ -426,7 +482,7 @@ impl MlaDraftRuntimeLayout {
         let offset = first_sequence.checked_mul(block).and_then(|n| n.checked_mul(row))
             .ok_or_else(|| unsupported("draft block offset overflow"))?;
         let bytes = rows.checked_mul(row).ok_or_else(|| unsupported("draft block extent overflow"))?;
-        let input = if self.kind.is_ml4() { "n" } else { "conv" };
+        let input = if self.parts.convolved { "conv" } else { "n" };
         Ok([self.view("block.input", input, offset, bytes)?, self.view("block.output", "delta", offset, bytes)?])
     }
     pub fn mask_view(&self, sequence: usize) -> Result<MlaDraftView> {
@@ -447,7 +503,7 @@ impl MlaDraftRuntimeLayout {
             return Err(unsupported("draft result count outside capacity"));
         }
         let block = self.capacity.block_rows / self.capacity.max_batch_sequences;
-        let drafts = if self.kind.is_ml4() { block } else { block - 1 };
+        let drafts = if self.parts.anchor_drafts { block } else { block - 1 };
         let bytes = sequences * drafts * 4;
         Ok([self.view("result.tokens", "tokens", 0, bytes)?, self.view("result.landing", "host.landing", 0, bytes)?])
     }
@@ -558,6 +614,88 @@ impl MlaDraftRuntimeLayout {
     pub fn window_mark_bytes(&self) -> Result<usize> {
         usize::try_from(self.paged_cache.window_bytes / self.capacity.context_slots as u64)
             .map_err(|_| unsupported("draft window mark overflow"))
+    }
+
+    /// The most bytes one step of a mounted load reads into pinned staging and uploads: a window of at most
+    /// [`STEP_BYTES`](cuteafd_loader_placement::shared::dense_read::STEP_BYTES) of each source, or whole heads of an
+    /// absorbed `kv_b`. The library keeps a synchronous upload bank of this size.
+    pub fn mount_step_bytes(&self) -> anyhow::Result<usize> {
+        Ok(self.mount_windows()?.0)
+    }
+
+    /// Largest packed upload and full-row cache. Only column shards need the latter.
+    fn mount_windows(&self) -> anyhow::Result<(usize, usize)> {
+        use anyhow::{ensure, Context};
+        use cuteafd_loader_placement::shared::dense_read::{ReadBatch, STEP_BYTES};
+        let (mut step, mut cached) = (0, 0);
+        for weight in &self.weight_destinations {
+            let element = weight.packing.element_bytes();
+            if matches!(weight.packing, MlaDraftPacking::UnitScale | MlaDraftPacking::Uv) { continue; }
+            if weight.packing == MlaDraftPacking::Uk {
+                let heads = weight.shape[0];
+                let shape = &weight.sources.first().context("draft Uk source")?.1;
+                let total = heads.checked_mul(weight.shard.map_or(1, |s| s.ranks)).context("draft head count overflow")?;
+                ensure!(total > 0 && shape.len() == 2 && shape[0] % total == 0, "draft absorption source geometry");
+                let head = (shape[0] / total).checked_mul(shape[1]).and_then(|n| n.checked_mul(element))
+                    .context("draft absorption head overflow")?;
+                let per = STEP_BYTES.checked_div(head).context("empty draft absorption head")?;
+                ensure!(per > 0, "draft absorption head exceeds the mount's bank");
+                step = step.max(per.min(heads) * head);
+            } else {
+                for (_, shape) in &weight.sources {
+                    let (rows, columns) = if shape.len() >= 2 { (shape[0], &shape[1..]) } else { (1, &shape[..]) };
+                    let row = columns.iter().try_fold(element, |bytes, &n| bytes.checked_mul(n))
+                        .context("draft read row overflow")?;
+                    let (rows, width) = if let Some(MlaDraftShard { axis, rank, ranks }) = weight.shard {
+                        ensure!(ranks > 0 && rank < ranks && shape.len() == 2, "invalid draft matrix shard");
+                        match axis {
+                            MlaDraftShardAxis::Rows => {
+                                ensure!(rows % ranks == 0, "draft shard cuts a row group");
+                                (rows / ranks, row)
+                            }
+                            MlaDraftShardAxis::Columns => {
+                                ensure!(shape[1] % ranks == 0, "draft shard cuts a column group");
+                                (rows, row / ranks)
+                            }
+                        }
+                    } else { (rows, row) };
+                    let batch = ReadBatch::new(rows, row, width, STEP_BYTES)?;
+                    step = step.max(batch.packed_bytes);
+                    cached = cached.max(batch.cached_bytes);
+                }
+            }
+        }
+        Ok((step, cached))
+    }
+
+    /// ML4 generates per-layer BF16 unit scales and the FP32 rotary table on either
+    /// route. Only a mount also uploads the checkpoint through the library bank.
+    pub fn ml4_upload_bytes(&self, pushed: bool) -> anyhow::Result<usize> {
+        use anyhow::Context;
+        let rotary = self.owners.iter().find(|owner| owner.id == "inverse_frequencies")
+            .context("ML4 draft rotary table missing")?.shape.iter().try_fold(4usize, |n, &dim| n.checked_mul(dim))
+            .context("ML4 draft rotary table overflow")?;
+        let mut scales = 0;
+        for weight in self.weight_destinations.iter().filter(|w| w.packing == MlaDraftPacking::UnitScale) {
+            let bytes = weight.shape.iter().try_fold(2usize, |n, &dim| n.checked_mul(dim))
+                .context("ML4 draft unit scale overflow")?;
+            scales = scales.max(bytes);
+        }
+        let checkpoint = if pushed { 0 } else { self.mount_step_bytes()? };
+        Ok(rotary.max(scales).max(checkpoint).min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES))
+    }
+
+    /// The reader reuses pinned staging and a full-row cache across destinations.
+    pub fn mount_staging(&self) -> anyhow::Result<cuteafd_loader_placement::shared::dense_read::MountLoad> {
+        use cuteafd_loader_placement::shared::dense_read::{MountLoad, PINNED_FLOOR_BYTES};
+        let (step, cached) = self.mount_windows()?;
+        let pinned = if step == 0 { 0 } else { step.max(PINNED_FLOOR_BYTES) };
+        Ok(MountLoad { pinned_source: pinned as u64, full_row_cache: cached as u64, ..Default::default() })
+    }
+
+    /// The pinned staging one mount keeps while it reads every weight destination, one after the other.
+    pub fn mount_bank_bytes(&self) -> anyhow::Result<usize> {
+        Ok(self.mount_staging()?.pinned_source as usize)
     }
 
     pub fn buffer_bytes(&self) -> Result<u64> {
@@ -1314,8 +1452,8 @@ impl MlaDflashConfig {
     }
 
     /// Drafted tokens per proposal: DFlash2's block holds the anchor (block - 1);
-    /// mtp_dspark predicts from the anchor too (block).
-    pub fn drafts(&self) -> usize { if self.is_ml4() { self.block } else { self.block - 1 } }
+    /// mtp_dspark and Ling-3.3's dSpark predict from the anchor too (block).
+    pub fn drafts(&self) -> usize { if self.kind.anchor_drafts() { self.block } else { self.block - 1 } }
 
     pub fn attention_scale(&self) -> f32 {
         ((self.mla.nope + self.mla.rope) as f64).sqrt().recip() as f32 * self.rotary.softmax_factor
@@ -1334,7 +1472,10 @@ impl MlaDflashConfig {
 
     /// Exact BF16 source shapes. Embedding and vocabulary head are borrowed
     /// from the target, matching the checkpoint's reference execution.
+    /// None for Ling-3.3's dSpark: its tensors are not all BF16 and are listed with their dtypes by
+    /// `Ling33DsparkConfig::checkpoint_tensors`.
     pub fn tensor_shapes(&self) -> Vec<(String, Vec<usize>)> {
+        if self.kind == cuteafd_core::coordinator_programs::MlaDraftKind::Ling33Dspark { return Vec::new(); }
         if self.is_ml4() {
             // The drafter ships in the target checkpoint under mtp_dspark.* (BF16),
             // always with full (unsharded) checkpoint headers.
@@ -1480,6 +1621,9 @@ impl MlaDflashConfig {
         if self.is_ml4() {
             return self.ml4_runtime_layout(capacity, compiled_context, target_pool_tokens, sm_count, cache_format);
         }
+        if !self.kind.is_dflash() {
+            return Err(unsupported("Ling-3.3's dSpark layout is built from its own config (MlaDraftRuntimeLayout::ling33)"));
+        }
         if capacity != GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, self.block)
             .map_err(|_| invalid())? || capacity.max_batch_sequences > 32
             || !(1..=4096).contains(&sm_count) || fp8_mode > 2
@@ -1538,7 +1682,7 @@ impl MlaDflashConfig {
             ("projected", vec![rows, self.selector_rank, 2]), ("anchors", vec![seq, 4]),
             ("ids", vec![rows, 4]), ("tokens", vec![drafted, 4]),
             ("features", vec![drafted, 16]), ("positions", vec![rows, 8]),
-            ("topk_workspace", vec![draft_selector_workspace_bytes(self.kind, drafted)?]),
+            ("topk_workspace", vec![draft_selector_workspace_bytes(self.kind.selector_top_k(), drafted)?]),
         ] { add(name.into(), &dims)?; }
         let fp8_scratch = if fp8 {
             let shapes = vec![
@@ -1561,7 +1705,7 @@ impl MlaDflashConfig {
         } else { None };
         let weight_arena_requests = crate::draft_physical::mla_arena_requests(self, mode)
             .map_err(|error| unsupported(&error.to_string()))?;
-        let layout = MlaDraftRuntimeLayout { kind: self.kind, tp2_rank: None, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
+        let layout = MlaDraftRuntimeLayout { kind: self.kind, parts: MlaDraftParts::dflash(self.kind.selector_top_k()), tp2_rank: None, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
             target_taps: self.taps.clone(), capacity, weights, cache, paged_cache, program,
             fp8_scratch, sm_count, fp8_mode, buffers, owners: Vec::new(), weight_destinations: Vec::new(),
             weight_arena_requests, context_split: false };
@@ -1731,18 +1875,16 @@ impl MlaDflashConfig {
                 bytes: seq * self.drafts() * 4, alignment: 1, dtype: U32, shape: vec![seq, self.drafts()],
                 lifetime: MlaDraftLifetime::Runtime, shared_key: None, staging_for: None, on_use: false });
         }
-        let largest_upload = owners.iter().filter(|o| o.domain == MlaDraftDomain::Device
-            && (o.id.starts_with("weight.") || o.id == "inverse_frequencies"))
-            .map(|o| o.bytes).max().unwrap_or(0);
-        owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
+        let mut layout = MlaDraftRuntimeLayout { kind: self.kind, parts: MlaDraftParts::ml4(), tp2_rank, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
+            target_taps: self.taps.clone(), capacity, weights, cache, paged_cache, program,
+            fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
+            weight_arena_requests: Vec::new(), context_split: false };
+        let largest_upload = layout.ml4_upload_bytes(false).map_err(|_| unsupported("ML4 draft mounted load geometry"))?;
+        layout.owners.push(MlaDraftOwner { id: "host.sync_h2d".into(), domain: MlaDraftDomain::HostPinned,
             resident_weights: cuteafd_loader_placement::placement::ResidentWeights::default(),
             bytes: largest_upload, alignment: 1, dtype: Bytes, shape: vec![largest_upload],
             lifetime: MlaDraftLifetime::Library, shared_key: Some("library/sync-h2d".into()),
             staging_for: None, on_use: false });
-        let layout = MlaDraftRuntimeLayout { kind: self.kind, tp2_rank, hidden_stream: self.hidden_stream, complete_fp8_body: false, cache_format, target_hidden: h, target_vocab: self.vocab,
-            target_taps: self.taps.clone(), capacity, weights, cache, paged_cache, program,
-            fp8_scratch: None, sm_count, fp8_mode: 0, buffers, owners, weight_destinations,
-            weight_arena_requests: Vec::new(), context_split: false };
         layout.resident_bytes()?;
         Ok(layout)
     }
@@ -2239,6 +2381,62 @@ mod tests {
         assert!(shorter.program_layout(1048576).is_err());
     }
 
+    /// The parts of a layout say what the kind checks said before them: per kind, the views, the immutable
+    /// buffers and the selector's bytes are the ones written here by hand.
+    #[test]
+    fn the_parts_of_each_kind_keep_its_views_and_bytes() -> anyhow::Result<()> {
+        use crate::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation::*};
+        use cuteafd_core::coordinator_programs::MlaDraftKind;
+        let dflash = MlaDflashConfig::from_json(&config())?;
+        let causal = MlaDflashConfig::from_json(&causal_config())?;
+        let ml4 = MlaDflashConfig { hidden_stream: Default::default(), mla: MlaGeometry { hidden: 6144, heads: 64, q_rank: 0,
+            kv_rank: 512, nope: 64, rope: 64, value: 128 }, intermediate: 24576, eps: 1e-5,
+            block: 3, group: 0, selector_rank: 512, selector_top_k: 0, taps: vec![1,18,36,54,71],
+            vocab: 204800, mask_token: 0, max_context: 1 << 20, windows: vec![Some(2048); 3],
+            rotary: DsparkRotaryPlan { inv_freq: vec![1.;32], attention_factor: 1., softmax_factor: 1. },
+            kind: MlaDraftKind::Ml4Dspark, markov_rank: 512 };
+        let mut ml4_pair = ml4.clone();
+        ml4_pair.kind = MlaDraftKind::Ml4DsparkTp2;
+        ml4_pair.mla.heads = 32;
+        // (layout, block, input of a block, tokens a block, top-k, immutable Markov norms, own weight requests)
+        let cases = [
+            (dflash.runtime_layout(Bf16Only, GlmDraftCapacity::new(8, 8, dflash.block)?, 8192, 4096, 188, 0, MlaKvLayout::Bf16)?,
+                dflash.block, "conv", dflash.block - 1, 16, false, true),
+            (dflash.runtime_layout(Fp8Only, GlmDraftCapacity::new(8, 8, dflash.block)?, 8192, 4096, 188, 0, MlaKvLayout::Fp8)?,
+                dflash.block, "conv", dflash.block - 1, 16, false, true),
+            (causal.serving_runtime_layout(Fp8Only, GlmDraftCapacity::new(16, 8, 8)?, 8192, 16 * 8192, 188, 0, MlaKvLayout::Fp8)?,
+                8, "conv", 7, 32, false, true),
+            (ml4.runtime_layout(Bf16Only, GlmDraftCapacity::new(5, 1, 3)?, 1 << 20, 1 << 21, 188, 0, MlaKvLayout::Fp8)?,
+                3, "n", 3, 0, true, false),
+            (ml4_pair.ml4_tp2_runtime_layout(0, GlmDraftCapacity::new(5, 1, 3)?, 1 << 20, 1 << 21, 188, MlaKvLayout::Fp8)?,
+                3, "n", 3, 0, true, false),
+            (ml4_pair.ml4_tp2_runtime_layout(1, GlmDraftCapacity::new(5, 1, 3)?, 1 << 20, 1 << 21, 188, MlaKvLayout::Fp8)?,
+                3, "n", 3, 0, false, false),
+        ];
+        for (layout, block, input, drafts, top_k, norms, own_requests) in cases {
+            if layout.tp2_rank() == Some(0) { check_ml4_load_geometry(&layout); }
+            let label = format!("{:?} rank {:?}", layout.kind(), layout.tp2_rank());
+            let sequences = layout.capacity().max_batch_sequences;
+            assert_eq!(layout.block_views(0, block)?[0].backing, input, "{label}");
+            let has = |name: &str| layout.buffers().iter().any(|buffer| buffer.name == name);
+            assert_eq!((has("conv"), has("dynamic")), (input == "conv", input == "conv"), "{label}");
+            assert_eq!(has("q_residual"), layout.parts().q_residual, "{label}");
+            for name in ["unary", "candidates", "projected", "features", "topk_workspace"] {
+                assert_eq!(has(name), top_k > 0, "{label}: {name}");
+            }
+            assert_eq!(layout.selector_workspace_bytes()?, if top_k == 0 { 0 } else { sequences * drafts * 64 * top_k * 8 }, "{label}");
+            assert_eq!(layout.is_immutable_buffer("markov_norms"), norms, "{label}");
+            assert_eq!(layout.weight_arena_requests() != layout.immutable_arena_requests(), own_requests, "{label}");
+            if layout.has_head() && layout.parts().host_landing {
+                let [tokens, landing] = layout.result_views(sequences)?;
+                assert_eq!((tokens.bytes, landing.backing.as_str()), (sequences * drafts * 4, "host.landing"), "{label}");
+            } else if layout.has_head() {
+                assert!(layout.host_owner("host.landing").is_err(), "{label}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn selector_workspace_is_head_aware_and_preserves_glm53_dflash2_bytes() {
         use cuteafd_core::coordinator_programs::MlaDraftKind::*;
@@ -2247,11 +2445,38 @@ mod tests {
             let ml4 = GlmDraftCapacity::new(40, sequences, 3).unwrap();
             let glm53 = GlmDraftCapacity::new(40, sequences, 16).unwrap();
             let drafted = |c: GlmDraftCapacity| c.block_rows - c.max_batch_sequences;
-            assert_eq!(draft_selector_workspace_bytes(Ml4Dspark, drafted(ml4)).unwrap(), 0);
-            assert_eq!(draft_selector_workspace_bytes(Dflash2, drafted(glm53)).unwrap(),
+            assert_eq!(draft_selector_workspace_bytes(Ml4Dspark.selector_top_k(), drafted(ml4)).unwrap(), 0);
+            assert_eq!(draft_selector_workspace_bytes(Dflash2.selector_top_k(), drafted(glm53)).unwrap(),
                 sequences * 15 * 8192);
         }
-        assert!(draft_selector_workspace_bytes(Dflash2, usize::MAX).is_err());
+        assert!(draft_selector_workspace_bytes(Dflash2.selector_top_k(), usize::MAX).is_err());
+        // Every factor is checked: a width that overflows alone, and one that overflows with the rows.
+        assert!(draft_selector_workspace_bytes(usize::MAX / 256, 1).is_err());
+        assert!(draft_selector_workspace_bytes(usize::MAX / 1024, 3).is_err());
+        assert_eq!(draft_selector_workspace_bytes(usize::MAX / 512, 0).unwrap(), 256);
+    }
+
+    fn check_ml4_load_geometry(pair: &MlaDraftRuntimeLayout) {
+        for axis in [MlaDraftShardAxis::Rows, MlaDraftShardAxis::Columns] {
+            for ranks in [0, 2] {
+                let mut bad = pair.clone();
+                let weight = bad.weight_destinations.iter_mut().find(|w| w.packing == MlaDraftPacking::Direct
+                    && w.shard.is_some_and(|s| s.axis == axis)).unwrap();
+                weight.shard.as_mut().unwrap().ranks = ranks;
+                weight.sources[0].1[usize::from(axis == MlaDraftShardAxis::Columns)] += 1;
+                assert!(bad.mount_windows().is_err(), "{axis:?}, ranks={ranks}");
+            }
+        }
+        for scales in [false, true] {
+            let mut bad = pair.clone();
+            let shape = if scales {
+                &mut bad.weight_destinations.iter_mut().find(|w| w.packing == MlaDraftPacking::UnitScale).unwrap().shape
+            } else {
+                &mut bad.owners.iter_mut().find(|o| o.id == "inverse_frequencies").unwrap().shape
+            };
+            shape[0] = usize::MAX;
+            assert!(bad.ml4_upload_bytes(true).is_err());
+        }
     }
 
     #[test]
@@ -2344,7 +2569,7 @@ mod tests {
             let lazy: usize = ordered.iter().filter(|o| o.on_use).map(|o| o.bytes).sum();
             assert_eq!(mandatory, 32768 + (sequences*3*8).max(256) + 4*256 + 2*512 + 3*(slots*34*4).max(256));
             assert_eq!(lazy, 2048*5*6144*2 + sequences*3*6144*2);
-            assert_eq!(layout.host_owner("host.sync_h2d")?.bytes, 603_979_776);
+            assert_eq!(layout.host_owner("host.sync_h2d")?.bytes, cuteafd_ffi::SYNC_H2D_CHUNK_BYTES);
             eprintln!("{label}: ordered={mandatory} lazy={lazy} landing={} shared_sync={} device_owners={} device_bytes={}",
                 layout.host_owner("host.landing")?.bytes, layout.host_owner("host.sync_h2d")?.bytes,
                 allocated.len(), allocated.values().sum::<usize>());

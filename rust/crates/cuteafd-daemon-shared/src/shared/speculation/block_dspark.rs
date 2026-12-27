@@ -1,7 +1,7 @@
 //! Shared Qwen3-backbone block dSpark runtime; target lifecycles stay in bindings.
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, HeadLaunch, ReplayDrafter, ReplayMode, TargetHead,
     TAP_ROWS};
-use crate::shared::speculation::dflash::DraftHead;
+use crate::shared::speculation::dflash::{draft_whole_blocks, values_at, DraftHead};
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use crate::shared::fp8_linear;
 use crate::shared::speculation::weights::{Load, Source, Weight, WeightAllocator};
@@ -1818,7 +1818,18 @@ impl<'a> DsparkDrafter<'a> {
 
     fn draft_from(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadRef<'_>, serving: bool)
         -> Result<Vec<Draft>> {
-        self.checked(||self.on_device(|| self.draft_on_device(sequences, input, head, serving)))
+        // Only the native backbone's rotary table has an end.
+        let end = self.native.as_ref().map(|native| native.positions);
+        let count = sequences.len();
+        self.checked(|| draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
+            // The replay gives all its sequences one position, so today they stay or go together.
+            let rows;
+            let input = match input {
+                DraftInput::Rows(all) => { rows = values_at(all, count, places)?; DraftInput::Rows(&rows) }
+                shared => shared,
+            };
+            self.on_device(|| self.draft_on_device(sequences, input, head, serving))
+        }))
     }
 
     fn draft_on_device(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: HeadRef<'_>, serving: bool)
@@ -2518,26 +2529,13 @@ mod tests {
         Ok(())
     }
 
-    /// Review #1482 I2/I3: Ergo's policy (`SPECULATOR_FP8` body, BF16 fc) loads fc as one
-    /// BF16 matrix and every body projection as FP8 from exactly the loader's arena
-    /// requests, with FP8 scratch for the body; the head-rank preload links the fc
-    /// program alone, and the load links nothing the preload did not.
-    #[test]
-    fn bf16_fc_policy_loads_fc_bf16_and_body_fp8_from_preloaded_programs() -> Result<()> {
-        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
-        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    /// Writes a small sliding-window drafter and returns the entries of its BF16 projection programs.
+    fn small_draft(snapshot: &Path, block: usize) -> Result<Vec<serde_json::Value>> {
+        use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors};
         use std::os::unix::fs::FileExt;
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.configure_memory(&library, 1, 1 << 30)?;
-        fixture.immediate_copies(&library)?;
-        fixture.quiet_events(&library, true)?;
-        let device = Device { library: &library, id: 1 };
-        let root = tempfile::tempdir_in(fixture.directory())?;
-        let snapshot = root.path().join("draft");
-        std::fs::create_dir_all(&snapshot)?;
+        std::fs::create_dir_all(snapshot)?;
         let config = serde_json::json!({"architectures":["DSparkDraftModel"], "speculators_model_type":"dspark",
-            "aux_hidden_state_layer_ids":[1], "block_size":2, "confidence_head_with_markov":true,
+            "aux_hidden_state_layer_ids":[1], "block_size":block, "confidence_head_with_markov":true,
             "draft_vocab_size":16, "enable_confidence_head":true, "markov_head_type":"vanilla", "markov_rank":256,
             "mask_token_id":0, "sample_from_anchor":true, "sliding_window_non_causal":true,
             "transformer_layer_config":{"attention_bias":false, "head_dim":128, "hidden_act":"silu",
@@ -2547,7 +2545,7 @@ mod tests {
                 "sliding_window":8, "vocab_size":16}});
         std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&config)?)?;
         let shapes = RefCell::new(Vec::new());
-        weight_recipe(&snapshot, |name, shape| { shapes.borrow_mut().push(t(name,"BF16",shape)); Ok(()) },
+        weight_recipe(snapshot, |name, shape| { shapes.borrow_mut().push(t(name,"BF16",shape)); Ok(()) },
             |parts,cols| { for (name,rows) in parts { shapes.borrow_mut().push(t(*name,"BF16",&[*rows,cols])); } Ok(()) })?;
         let path = snapshot.join("model.safetensors");
         write_safetensors(&path, &shapes.into_inner());
@@ -2559,13 +2557,125 @@ mod tests {
             }).collect::<Vec<_>>();
             file.write_all_at(&bytes, tensor.byte_offset)?;
         }
-        let cfg = DsparkConfig::read(&snapshot)?;
-        let entries = cfg.projection_shapes().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter()
+        let cfg = DsparkConfig::read(snapshot)?;
+        Ok(cfg.projection_shapes().into_iter().collect::<std::collections::BTreeSet<_>>().into_iter()
             .map(|(k,n)| serde_json::json!({"name":format!("draft_bf16_k{k}_n{n}"),
                 "pointers":[{"name":"x"},{"name":"w"},{"name":"out"}], "scalars":[{"type":"int32"}],
                 "capacity_rows":TAP_ROWS, "scratch_bytes_at_capacity":{}, "geometry":{"width":k,"outputs":n,
                     "output_dtype":"torch.bfloat16", "reduction":"ordered_k16", "tiles_by_rows":[[16,1,4,16,64,6]]}}))
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>())
+    }
+
+    /// The native backbone (MiniMax M3) has rotary values for its context only. A sequence with less than a block's rows
+    /// left before the end goes on without drafts; the batch holds the others (#1471). The Qwen3 backbone has no end.
+    #[test]
+    fn a_native_backbone_drafts_only_blocks_inside_its_rotary_table() -> Result<()> {
+        use crate::shared::memory::{device::{Allocation, Device}, TEST};
+        use cuteafd_ffi::minimax_m3::{forward, producers};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 8 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path().join("draft");
+        let mut entries = small_draft(&snapshot, 4)?;
+        for (manifest, names) in [
+            (include_str!("../../../../cuteafd-ffi/tests/fixtures/minimax_forward_programs.json"), &["minimax_residual_norm"][..]),
+            (include_str!("../../../../cuteafd-ffi/tests/fixtures/minimax_producer_programs.json"),
+                &["minimax_norm_rope_h64", "minimax_norm_rope_h4", "minimax_oai_split_i12288"]),
+        ] {
+            let manifest: serde_json::Value = serde_json::from_str(manifest)?;
+            entries.extend(manifest["programs"].as_array().context("programs")?.iter()
+                .filter(|entry| names.iter().any(|name| entry["name"] == **name)).cloned());
+        }
+        fixture.register_programs(&library, &entries)?;
+        let manifest = snapshot.join("programs.json");
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let positions = 64;
+        device.run(|| {
+            let tensors = prefetch(&snapshot).join().map_err(|_| anyhow::anyhow!("prefetch panic"))??;
+            let mut drafter = DsparkDrafter::load_with(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native,
+                &snapshot, tensors, std::ptr::null_mut(), 2, 2, vec![0; 512], GlmDraftRepresentation::Bf16Only,
+                fp8_linear::Fp8Scales::Pow2, fp8_linear::Fp8Rows::W8a16, GqaPlaneKvLayout::Bf16,
+                |id, _, bytes| Allocation::new(Device { library: &library, id }, bytes, TEST))?;
+            let block = drafter.cfg.block;
+            let sequence = |slot, anchor, position| DraftSeq { slot, anchor, position, valid_from: 0 };
+            // What a batch holds is the ids of its input; the fixture has none of the kernels behind that.
+            let batch = |drafter: &DsparkDrafter<'_>, sequences: &[DraftSeq]| -> Result<(Vec<u32>, Result<Vec<Draft>>)> {
+                let ids = RefCell::new(Vec::new());
+                let input = |tokens: &[u32], _: CuteafdDeviceBuffer, _: *mut c_void| {
+                    ids.borrow_mut().extend_from_slice(tokens);
+                    anyhow::bail!("the test ends here")
+                };
+                let head = TargetHead::Launch(Box::new(|_, _, _, _| anyhow::bail!("no head")));
+                let drafts = drafter.draft_device_with(sequences, &input, head);
+                Ok((ids.into_inner(), drafts))
+            };
+            for left in [5, 4, 3, 1] {
+                let both = [sequence(0, 7, positions - left), sequence(1, 9, 5)];
+                assert_eq!(batch(&drafter, &both)?.0, [7, 0, 0, 0, 9, 0, 0, 0], "a Qwen3 backbone keeps both, {left} rows left");
+            }
+            let shapes = [(256, 256)];
+            let alloc = |bytes| DeviceAllocation::new(&library, bytes, TEST);
+            drafter.native = Some(NativeBackbone {
+                norm: forward::ForwardProducer::bind(&programs, forward::Kind::ResidualNorm)?,
+                query: producers::Producer::bind(&programs, producers::Kind::NormRope { heads: 64 })?,
+                key: producers::Producer::bind(&programs, producers::Kind::NormRope { heads: 4 })?,
+                activation: producers::Producer::bind(&programs, producers::Kind::Oai { width: 12288 })?,
+                add: library.bf16_add()?, wide: alloc(256)?, norm_scratch: alloc(256)?, gate: alloc(256)?, up: alloc(256)?,
+                rope: CuteafdDeviceBuffer::default(), positions,
+                projections: Rc::new(super::super::weights::NativeProjectionWorkspace::new(&library, &shapes, 4)?),
+            });
+            for left in [5, 4, 3, 1] {
+                let (end, far) = (sequence(0, 7, positions - left), sequence(1, 9, 5));
+                if left >= block {
+                    assert_eq!(batch(&drafter, &[end, far])?.0, [7, 0, 0, 0, 9, 0, 0, 0], "{left} rows are a block");
+                    continue;
+                }
+                let (ids, drafts) = batch(&drafter, &[end])?;
+                assert!(ids.is_empty() && drafts?.iter().map(|draft| draft.tokens.len()).eq([0]), "alone, {left} rows left");
+                assert_eq!(batch(&drafter, &[end, far])?.0, [9, 0, 0, 0], "first of two, {left} rows left");
+                assert_eq!(batch(&drafter, &[far, end])?.0, [9, 0, 0, 0], "second of two, {left} rows left");
+            }
+            // The host's anchor rows, one for each sequence of the request: the batch starts with that of the one that fits.
+            // The step ends at the backbone's first norm, whose scratch is too small here, with the input rows in place.
+            let width = drafter.cfg.hidden * 2;
+            let anchor_rows = [vec![0x11u8; width], vec![0x22; width]].concat();
+            let request = |sequence: DraftSeq| (sequence.slot, sequence.anchor, sequence.position);
+            let (end, far) = (request(sequence(0, 7, positions - 3)), request(sequence(1, 9, 5)));
+            for (sequences, kept) in [([end, far], 0x22), ([far, end], 0x11)] {
+                let error = ReplayDrafter::draft_tokens(&drafter, &sequences, &anchor_rows, std::ptr::dangling()).unwrap_err();
+                assert!(format!("{error:#}").contains("cuda_zero_bytes_async"), "{error:#}");
+                let mut input = vec![0xffu8; block * width];
+                library.copy_d2h_quiescent(&mut input, CuteafdDeviceBuffer { bytes: block * width,
+                    ..drafter.workspace.borrow().as_ref().context("no draft step ran")?.h.buffer })?;
+                assert!(input[..width].iter().all(|&byte| byte == kept), "the row of the sequence that fits");
+                assert!(input[width..].iter().all(|&byte| byte == 0), "mask rows");
+            }
+            Ok(())
+        })
+    }
+
+    /// Review #1482 I2/I3: Ergo's policy (`SPECULATOR_FP8` body, BF16 fc) loads fc as one
+    /// BF16 matrix and every body projection as FP8 from exactly the loader's arena
+    /// requests, with FP8 scratch for the body; the head-rank preload links the fc
+    /// program alone, and the load links nothing the preload did not.
+    #[test]
+    fn bf16_fc_policy_loads_fc_bf16_and_body_fp8_from_preloaded_programs() -> Result<()> {
+        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let snapshot = root.path().join("draft");
+        let entries = small_draft(&snapshot, 2)?;
         fixture.register_programs(&library, &entries)?;
         let manifest = snapshot.join("programs.json");
         std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;

@@ -5,7 +5,9 @@ use cuteafd_ffi::vision::{VisionBlock, VisionSpec, NO_VISION_OFFSET};
 use cuteafd_loader_io::media::vision_contracts::glm::{GlmTower, GLM54, GLM_FLASH};
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// `geometry_reserved` bit 0 of native tower 3: SwiGLU without a clamp.
@@ -46,16 +48,39 @@ impl TowerSpec {
         let config = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
         validate(tower, &config, max_tokens)?;
         let width = tower.width;
-        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, &format!("{} vision", tower.label),
-            |name| name.starts_with("model.visual."))
-            .map_err(|error| VisionError::Unsupported(error.to_string()))?;
-        let tensors = cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_headers(&checkpoint)
-            .map_err(VisionError::Unsupported)?;
+        let (fitq_sources, tensors): (Option<Arc<super::ling_fitq::Sources>>, BTreeMap<String, (PathBuf, cuteafd_loader_io::SafetensorsTensorMetadata)>) =
+            if tower.model_type == GLM54.model_type {
+                if let Some(manifest) = view.fitq2() {
+                    let (sources, catalog) = super::ling_fitq::Sources::open_from_manifest(
+                        view.snapshot(),
+                        manifest,
+                        10_240,
+                        |name| name.starts_with("model.visual."),
+                        |name| GLM54.is_decoded_matrix(name),
+                    )
+                    .map_err(|error| VisionError::Unsupported(format!("{error:#}")))?;
+                    ((!sources.is_empty()).then(|| Arc::new(sources)), catalog)
+                } else {
+                    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, &format!("{} vision", tower.label),
+                        |name| name.starts_with("model.visual."))
+                        .map_err(|error| VisionError::Unsupported(error.to_string()))?;
+                    let headers = cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_headers(&checkpoint)
+                        .map_err(VisionError::Unsupported)?;
+                    (None, headers.into_iter().map(|(k, (shard, meta))| (k.to_owned(), (view.snapshot().join(shard), meta.clone()))).collect())
+                }
+            } else {
+                let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, &format!("{} vision", tower.label),
+                    |name| name.starts_with("model.visual."))
+                    .map_err(|error| VisionError::Unsupported(error.to_string()))?;
+                let headers = cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_headers(&checkpoint)
+                    .map_err(VisionError::Unsupported)?;
+                (None, headers.into_iter().map(|(k, (shard, meta))| (k.to_owned(), (view.snapshot().join(shard), meta.clone()))).collect())
+            };
         let mut reads = Vec::new();
         let mut cursor = 0usize;
         let mut put = |name: &str, shape: &[usize], vector: bool, align: bool| -> Result<u64> {
             let full = format!("model.visual.{name}");
-            let &(shard, metadata) = tensors
+            let (path, metadata) = tensors
                 .get(full.as_str())
                 .ok_or_else(|| VisionError::Unsupported(format!("missing {full}")))?;
             if metadata.dtype != DType::Bf16
@@ -73,7 +98,7 @@ impl TowerSpec {
             let destination = cursor;
             cursor += metadata.byte_length as usize * if vector { 2 } else { 1 };
             reads.push(TensorRead {
-                path: view.snapshot().join(shard),
+                path: path.clone(),
                 metadata: metadata.clone(),
                 destination,
                 transform: if vector {ReadTransform::Bf16ToF32}else{ReadTransform::Direct},
@@ -160,7 +185,9 @@ impl TowerSpec {
         let constant=ConstantRegion::fp32("rotary.inv_freq",native.inv_freq,
             (0..16).map(|i| axial_frequency(i,16)),
             "f32 reciprocal pow(theta=10000,index/16)","GLM5.3Flash vision rotary inverse frequencies (theta=10000)");
-        Self::from_parts_with_constants(native,reads,vec![constant])
+        let mut spec = Self::from_parts_with_constants(native,reads,vec![constant])?;
+        spec.ling_fitq = fitq_sources;
+        Ok(spec)
     }
 }
 
@@ -412,5 +439,155 @@ mod tests {
         assert_eq!(worker.native.weight_bytes, compact.native.weight_bytes);
         assert_eq!(worker.encoder_id("selected", 121), compact.encoder_id("selected", 121));
 
+    }
+
+    #[test]
+    fn glm54_fq6_vision_loads_on_rtx_and_spark_and_matches_mount_vs_push() -> anyhow::Result<()> {
+        use crate::shared::experts::rtx::dense::{Job, RankLayout, Rect};
+        use crate::shared::vision::push::Contribution;
+        use cuteafd_loader_glm54::families::glm54::{testing, GlmLoopConfig};
+        use cuteafd_loader_io::formats::fitq2::{
+            fixture::{linear_record, signs_record, write_package, PartSpec},
+            Bf16Rows, Forms, Manifest, INDEX, MANIFEST,
+        };
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+        use std::os::unix::fs::FileExt;
+
+        // 1. Full 347-tensor stock `#37900` GLM-5.4 package (`--vision fq6` + 1 recon_guard exact matrix).
+        let dir = tempfile::tempdir()?;
+        let full = GlmLoopConfig::from_hf(&testing::config())?;
+        testing::write_stock_fitq2(
+            &full,
+            dir.path(),
+            |name| name == "model.visual.blocks.0.attn.proj.weight",
+            |_| "fq6",
+            testing::expert_code,
+            false,
+            |_| {},
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let from_view = TowerSpec::from_view(&view, 8000)?;
+        let from_snap = TowerSpec::from_snapshot(dir.path(), 8000)?;
+        assert_eq!(from_view.encoder_id("rev-37900", 121), from_snap.encoder_id("rev-37900", 121));
+        assert_eq!((from_view.reads.len(), from_view.native.weight_bytes), (347, 1_312_600_128));
+        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
+        let inventory = StillTowerInventory::from_checkpoint(&checkpoint, 8000)?;
+        assert_eq!((inventory.arena.bytes() as u64, inventory.scratch), (1_312_600_128, 955_753_216));
+        assert!(inventory.decoded_host_bytes > 0);
+        assert_eq!(from_view.decoded_host_bytes(false) as u64, inventory.decoded_host_bytes);
+        assert!(from_view.decoded_host_bytes(true) > 0);
+        let push_staging = from_view.push_host_staging()?;
+        assert!(push_staging.table_bytes >= from_view.decoded_host_bytes(true));
+        let contrib = Contribution::prepare(0, Some((&from_view, 4096)), None, None, None)?;
+        let records = contrib.records();
+        // 123 decoded fq6 matrices produce FitqVision steps; exact 2D/4D/5D produce direct operands.
+        assert!(records.steps.iter().any(|s| matches!(s.jobs.first(), Some(Job::FitqVision { .. }))));
+        assert_eq!(RankLayout::new(records.operands, records.steps, 0)?.host_staging, push_staging);
+
+        // Negative control: wrong rot_out or missing sign on a vision matrix fails closed.
+        let bad_dir = tempfile::tempdir()?;
+        testing::write_stock_fitq2(&full, bad_dir.path(), |_| false, |_| "fq6", testing::expert_code, false, |m| {
+            m["tensors"]["model.visual.merger.down_proj.weight"]["rot_out"] = serde_json::json!(64);
+        });
+        assert!(CheckpointView::select(bad_dir.path(), CoreView::Original).is_err()
+            || TowerSpec::from_snapshot(bad_dir.path(), 8000).is_err());
+
+        // 2. Real byte-for-byte mount (`stream_weights`) vs push (`Contribution::prepare` + `Step::decode_vision`)
+        //    vs `Bf16Rows` parity on GLM-5.4's widest 10240-wide merger dimensions (multi-window `rot_in=128, rot_out=1`).
+        let mini = tempfile::tempdir()?;
+        const DOWN_NAME: &str = "model.visual.merger.down_proj.weight";
+        let down_name = DOWN_NAME;
+        let exact_name = "model.visual.blocks.0.attn.proj.weight";
+        let (rows, cols) = (256usize, 10_240usize); // wide 10240-col merger width; exceeds Ling's 4608 bound
+        let sign_name = "VISION.in.model.visual.merger.down_proj";
+        let exact_bytes: Vec<u8> = (0..128 * 128u16)
+            .flat_map(|i| (0x3f00u16.wrapping_add(i % 127)).to_le_bytes())
+            .collect();
+        let (mut down_rec, down_parts) = linear_record("fq6", [rows, cols], [128, 1], sign_name, 42);
+        down_rec["role"] = serde_json::json!("vision");
+        write_package(
+            mini.path(),
+            config54(),
+            vec![
+                (sign_name, -1, signs_record(cols, 128, 7)),
+                (down_name, -1, (down_rec, down_parts)),
+                (
+                    exact_name,
+                    -1,
+                    (
+                        serde_json::json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[128, 128]}),
+                        vec![PartSpec("data", "BF16", vec![128, 128], exact_bytes.clone())],
+                    ),
+                ),
+            ],
+            |_| {},
+        );
+        let forms = Forms {
+            decoded: &[DOWN_NAME],
+            ..Default::default()
+        };
+        let manifest = Manifest::read(
+            mini.path(),
+            forms,
+            &std::fs::read(mini.path().join(MANIFEST))?,
+            &std::fs::read(mini.path().join(INDEX))?,
+            None,
+        )?;
+        let (source, catalog) = super::super::ling_fitq::Sources::open_from_manifest(
+            mini.path(),
+            &manifest,
+            10_240,
+            |n| n.starts_with("model.visual."),
+            |n| GLM54.is_decoded_matrix(n),
+        )?;
+        let mut expected = Vec::new();
+        let mut reads = Vec::new();
+        for (name, (path, metadata)) in catalog {
+            let bytes = if name == exact_name {
+                exact_bytes.clone()
+            } else {
+                let reader = Bf16Rows::open(mini.path(), &manifest, &name)?;
+                let mut out = vec![0u8; rows * cols * 2];
+                reader.read_into(0..rows, &mut out)?;
+                out
+            };
+            reads.push(TensorRead { path, metadata, destination: expected.len(), transform: ReadTransform::Direct });
+            expected.extend(bytes);
+        }
+        let mut spec = TowerSpec::from_parts(VisionSpec { weight_bytes: expected.len() as u64, ..Default::default() }, reads)?;
+        spec.ling_fitq = Some(Arc::new(source));
+        // Mount / Spark `stream_weights` path:
+        let mut mounted = vec![0xaa; expected.len()];
+        spec.stream_weights(1 << 20, |offset, bytes| {
+            let start = offset as usize;
+            mounted[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })?;
+        anyhow::ensure!(mounted == expected, "mounted GLM-5.4 fq6 vision differs from Bf16Rows");
+        // RTX SparkNest push path:
+        let address = 4096usize;
+        let records = Contribution::prepare(0, Some((&spec, address)), None, None, None)?.records();
+        let mut pushed = vec![0x55; expected.len()];
+        let read_rect = |rect: &Rect| -> anyhow::Result<Vec<u8>> {
+            let f = std::fs::File::open(&rect.path)?;
+            let mut bytes = vec![0; rect.bytes()];
+            for (r, dst) in rect.rows.clone().zip(bytes.chunks_exact_mut(rect.cols.len())) {
+                f.read_exact_at(dst, rect.base + (r * rect.row_bytes + rect.cols.start) as u64)?;
+            }
+            Ok(bytes)
+        };
+        for op in &records.operands {
+            let start = op.buffer.ptr as usize - address;
+            pushed[start..start + op.bytes].copy_from_slice(&read_rect(&op.lands[0].0)?);
+        }
+        for step in &records.steps {
+            let [Job::FitqVision { dst, .. }] = &step.jobs[..] else { anyhow::bail!("unexpected job") };
+            let parts = step.rects.iter().map(read_rect).collect::<anyhow::Result<Vec<_>>>()?.concat();
+            let out = step.decode_vision(&parts)?;
+            let start = dst.ptr as usize - address;
+            pushed[start..start + out.len()].copy_from_slice(&out);
+        }
+        anyhow::ensure!(pushed == mounted, "pushed GLM-5.4 fq6 vision differs from mounted bytes");
+        Ok(())
     }
 }

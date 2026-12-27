@@ -17,9 +17,7 @@ pub enum DensePrograms { Fp8, Trellis }
 
 impl DensePrograms {
     pub fn stage(self, name: &str, split: bool) -> bool {
-        let stage = name.strip_prefix("glm_stage_")
-            .or_else(|| if split { name.strip_prefix("glm2_stage_") } else { None });
-        let Some(stage) = stage else { return false; };
+        if !name.starts_with("glm_stage_") && !(split && name.starts_with("glm2_stage_")) { return false; }
         if cuteafd_core::coordinator_programs::fp8_base_record(name) != cuteafd_core::MlaKvLayout::Fp8 { return false; }
         match self {
             Self::Fp8 => false,

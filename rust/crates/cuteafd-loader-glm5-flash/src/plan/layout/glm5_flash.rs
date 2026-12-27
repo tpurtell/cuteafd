@@ -1,8 +1,8 @@
 //! GLM Flash plan adapter. All coordinator admission is the runtime's shared request.
 use cuteafd_loader_plan::plan::layout::*;
-use cuteafd_loader_plan::plan::{Component, ExpertPlacement, Owner, PlanReport, Status};
+use cuteafd_loader_plan::plan::{Component, ExpertPlacement, PlanReport, Status};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::{decode_graph_buckets::BucketsMode, Exl3Epilogue};
+use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 use anyhow::Context;
 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
 use cuteafd_loader_placement::{placement, placement::Baseline, placement::Onboard};
@@ -106,10 +106,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((view, manifest)) = fitq {
             anyhow::ensure!(ranks == 2 && physical_sparks == 0
-                && options.glmf_drafter_disabled && options.drafter_bytes == 0
-                && options.glmf_drafter_snapshot.is_none() && !options.tp2_dflash
                 && !options.host_embedding && options.decode_graphs,
-                "GLM Flash FITQ requires local TP2, SPECULATOR=off, GPU embedding and decode graphs");
+                "GLM Flash FITQ requires local TP2, GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             let programs = fitq2::installed_programs(options);
@@ -126,7 +124,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 None => cuteafd_loader_io::installed_drafter_snapshot("incoai/GLM-5.3-Flash-DFlash2",
                     "provide --glmf-drafter-snapshot or disable the drafter")?,
             };
-            let config = serde_json::from_slice::<serde_json::Value>(&std::fs::read(path.join("config.json"))?)?;
+            let config = std::fs::read(path.join("config.json")).with_context(|| format!("drafter {}", path.display()))?;
+            let config = serde_json::from_slice::<serde_json::Value>(&config)?;
             let (slots, batch) = cuteafd_loader_plan::draft_representation::flash_serving_draft_limits(
                 usize::try_from(sequences)?, usize::try_from(options.glm_draft_sequences())?,
                 options.draft_context_slots.map(usize::try_from).transpose()?);
@@ -306,7 +305,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 let (_, _, path) = draft_config.as_ref().context("TP2 drafter snapshot")?;
                 draft_tp2 = glmf::drafter_tp2_inventory(path, *capacity, &draft_sms,
                     options.glmf_draft_representation,
-                    options.glmf_draft_fp8_mode, options.draft_kv_cache)?;
+                    options.glmf_draft_fp8_mode, options.draft_kv_cache).with_context(|| format!("drafter {}", path.display()))?;
                 (0, placement::ResidentWeights::default(), vec![0; ranks], None, None)
             } else {
             let (bytes, scratch) = glmf::drafter_inventory(config, slots, batch,
@@ -365,7 +364,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             baselines.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: 0 }));
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
-        let mut inputs = glmf::GlmfInputs { decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
+        let mut inputs = glmf::GlmfInputs { native_core: core_charge.as_ref(), decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
             decode_rows, partial_bytes: if options.glmf_kda_fp32_partials && !native_kda { 4 } else { 2 }, max_context: context, sequences, speculation, state_slots: options.resolved_state_slots("glm5_flash"),
@@ -462,7 +461,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             process.mount_load = Some(glmf::admission::mount_load(checkpoint, ranks)?);
         }
         let selected = if let Some((view, _)) = fitq {
-            anyhow::ensure!(!process.push_required, "GLM Flash FITQ requires a mounted checkpoint");
+            anyhow::ensure!(!process.push_required, "GLM Flash FITQ has no push loading yet: load the package from a mounted copy");
             fitq2::admit_local(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?

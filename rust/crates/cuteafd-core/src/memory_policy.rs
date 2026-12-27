@@ -5,10 +5,10 @@
 //! grows into what the fixed layout leaves, up to a KV max, and a launch is
 //! refused below the KV min.
 //!
-//! The reserve is a sum of named components. Families supply their measured
-//! components (CUDA context, loaded code, graphs, runtime growth), release padding and a
-//! `FAMILY_RESERVE` constant; the operator may replace the whole reserve with
-//! `GPU_RESERVE` / `SPARK_RESERVE`, which zeroes every built-in component.
+//! The reserve breakdown includes physical occupancy and policy reserves.
+//! `GPU_RESERVE` / `SPARK_RESERVE` replace policy reserves, including release
+//! padding. The planned or sampled CUDA context, program code and bounded
+//! graph cache remain charged.
 //! Installed once per process before planning or allocation, like the Spark
 //! reply formats.
 use serde::{Deserialize, Serialize};
@@ -160,9 +160,9 @@ pub struct MemoryPolicy {
     pub gpu_cap: Option<u64>,
     /// Total per-Spark ceiling (`SPARK_MEMORY_CAP`); `None` is the family's Spark default.
     pub spark_cap: Option<u64>,
-    /// Whole GPU reserve (`GPU_RESERVE`); zeroes every built-in GPU component.
+    /// `GPU_RESERVE` replaces the GPU policy reserve, including release padding.
     pub gpu_reserve: Option<u64>,
-    /// Whole Spark reserve (`SPARK_RESERVE`); zeroes every built-in Spark component.
+    /// `SPARK_RESERVE` replaces the Spark policy reserve. Physical driver costs remain charged.
     pub spark_reserve: Option<u64>,
     /// Per-GPU named reserve (`FAMILY_RESERVE`); `None` is the family constant.
     pub family_reserve: Option<u64>,
@@ -174,6 +174,10 @@ pub struct MemoryPolicy {
     pub kv_target: Option<u64>,
     pub kv_min: Option<u64>,
     pub kv_max: Option<u64>,
+    /// Set by `cuteafd plan` when it has no card sample: each GPU also keeps free what a real card
+    /// holds beyond the planner's tables (`placement::reserve::untabled_baseline`). A server samples its cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsampled_cards: bool,
 }
 
 static INSTALLED: OnceLock<MemoryPolicy> = OnceLock::new();

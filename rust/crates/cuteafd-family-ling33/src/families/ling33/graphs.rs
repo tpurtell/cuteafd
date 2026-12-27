@@ -3,6 +3,12 @@
 //! step, the rows of the bucket that count are read from the card, and the two launches that take the widths of the tables
 //! are outside. So a section has one graph for each bucket, and two where its launches are told whether the rows may be
 //! rejected; none depends on how long a sequence is. What runs without a graph are the same launches with the same programs.
+//!
+//! The two table readers stay outside on purpose (#1444). Keyed by the tables' power-of-two widths as in GLM-5.4, an MLA layer
+//! would be one graph instead of two and lose its two single launches, 27 launches a step on one card. But a context of
+//! 131,072 tokens has 15 pairs of widths, which makes about 1,360 graphs at the start instead of 539, or captures at requests
+//! (#1265). On two RTX all graphs together gave 1.7% with one request and 0.7% with 16 (#1399, job 38753): the cards are the
+//! limit, not the host, so those launches cannot be worth the memory and the start time.
 use super::layers::{Schedule, Shape};
 use crate::shared::{decode_graph::{device::{Basis, Cycle, Preference, Site}, sections::{Names, SectionGraphs}, sites::{spans, Scope, Table}}, memory::device::Stream};
 use anyhow::Result;
