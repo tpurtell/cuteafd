@@ -1168,6 +1168,31 @@ pub fn host_scoring_owner(bytes: u64, maximum: u64) -> Component {
 /// shared scheduler builds the cache before readiness. `add_driver_page_tables`
 /// therefore charges one SM120 mapping per coordinator context at
 /// ceil(bytes / 512) from Ready, matching Step-5's portable host prefix.
+/// Inputs to the shared Kimi K3 host prefix quota calculation used by both
+/// offline planning (`cuteafd plan`) and live serving admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostPrefixRequest {
+    /// Explicit host quota (`None` = `auto`, `Some(0)` = disabled).
+    pub explicit: Option<u64>,
+    /// Retained prefix entry limit (`0` disables host retention).
+    pub prefix_entries: u64,
+    /// Configured serving context (explicit `--max-context-tokens` pin when set,
+    /// otherwise the model maximum — never the raw compiled capacity when pinned lower).
+    pub context: Context,
+    /// Serving concurrency (active sequence slots).
+    pub concurrency: u64,
+    /// Coordinator host RAM total in bytes.
+    pub host_total: u64,
+}
+
+/// Resolved host prefix geometry and quota shared by plan and server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedHostPrefix {
+    pub geometry: cuteafd_core::prefix::HostCacheGeometry,
+    pub quota_bytes: u64,
+    pub chunk_bytes: u64,
+}
+
 /// The retained-prefix size classes offline admission and the serving admission share: one
 /// unit of target MLA records, the KDA marks plus the drafter's window marks, and the drafter's
 /// full-context pages (`KimiPrefix::layout`).
@@ -1175,8 +1200,64 @@ pub fn host_prefix_geometry(page_bytes: u64, mark_bytes: u64,
     draft: Option<&crate::families::kimi_k3::draft::DraftLayout>) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
     let window = draft.map(|layout| layout.window_mark_bytes()).transpose()?.unwrap_or(0) as u64;
     let pages = draft.map(|layout| layout.draft_page_bytes()).transpose()?.unwrap_or(0) as u64;
-    Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows: 64, page_bytes, mark_bytes: mark_bytes + window,
+    Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS, page_bytes, mark_bytes: mark_bytes + window,
         draft_bytes: 0, draft_page_bytes: pages })
+}
+
+/// Resolve Kimi K3's host-tier prefix geometry from the resolved layer modes,
+/// physical rank count, MLA KV record layout, and optional drafter.
+pub fn host_prefix_geometry_for_modes(
+    cfg: &crate::families::kimi_k3::config::KimiK3Config,
+    modes: &[LayerMode],
+    ranks: usize,
+    cache_format: cuteafd_core::MlaKvLayout,
+    context_split: bool,
+    draft: Option<&crate::families::kimi_k3::draft::DraftLayout>,
+) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
+    let resident = modes.iter().enumerate().fold(vec![0usize; ranks], |mut resident, (layer, mode)| {
+        if cfg.attention[layer] == crate::families::kimi_k3::config::KimiAttention::Mla {
+            for (rank, layers) in resident.iter_mut().enumerate() {
+                if !matches!(mode, LayerMode::Whole { gpu, .. } if usize::from(*gpu) != rank) {
+                    *layers += 1;
+                }
+            }
+        }
+        resident
+    });
+    let geometry = crate::families::kimi_k3::kda::cache_geometry_for_ranks(
+        cfg, &resident, cache_format, context_split)?;
+    let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
+    let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
+    host_prefix_geometry(page_bytes, mark_bytes, draft)
+}
+
+/// Shared Kimi K3 host prefix cache sizing for both offline planning and live serving admission.
+/// Sizes against `request.context.configured()` (the explicit `--max-context-tokens` pin when set,
+/// else the model maximum) rather than `compiled_context()` so plan and server never drift.
+pub fn resolve_host_prefix(
+    geometry: cuteafd_core::prefix::HostCacheGeometry,
+    request: HostPrefixRequest,
+) -> anyhow::Result<ResolvedHostPrefix> {
+    use anyhow::Context as _;
+    anyhow::ensure!(geometry.unit_rows == PAGE_ROWS, "Kimi host prefix unit rows");
+    let chunk = geometry.chunk_bytes();
+    if request.explicit == Some(0) || request.prefix_entries == 0 {
+        return Ok(ResolvedHostPrefix { geometry, quota_bytes: 0, chunk_bytes: 0 });
+    }
+    let quota_bytes = geometry
+        .resolve(
+            request.explicit,
+            request.context.configured(),
+            request.concurrency,
+            request.host_total,
+            chunk,
+        )
+        .context("Kimi retained host prefix quota")?;
+    Ok(ResolvedHostPrefix {
+        geometry,
+        quota_bytes,
+        chunk_bytes: if quota_bytes == 0 { 0 } else { chunk.min(quota_bytes) },
+    })
 }
 
 pub fn host_prefix_owner(bytes: u64, maximum: u64) -> Component {
@@ -2099,6 +2180,57 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_host_prefix_sizes_for_configured_context_not_compiled_maximum() -> anyhow::Result<()> {
+        use crate::families::kimi_k3::config::KimiK3Config;
+        let cfg = KimiK3Config::from_hf(&crate::families::kimi_k3::config::tests::release_config())?;
+        let modes = vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
+        let geometry = host_prefix_geometry_for_modes(
+            &cfg, &modes, 1, cuteafd_core::MlaKvLayout::Fp8, false, None)?;
+        let host_total = 183u64 << 30;
+        let concurrency = 16;
+        // Server builds Context::resolve(1_048_576, Some(49_152)) while plan builds
+        // Context::resolve(49_152, Some(49_152)); both must yield the exact same quota below the 32 GiB cap.
+        let plan_ctx = Context::resolve(49_152, Some(49_152));
+        let server_ctx = Context::resolve(cfg.max_position as u64, Some(49_152));
+        let auto_ctx = Context::resolve(cfg.max_position as u64, None);
+        assert_eq!(plan_ctx.configured(), 49_152);
+        assert_eq!(server_ctx.configured(), 49_152);
+        assert_eq!(server_ctx.maximum, 1_048_576);
+        assert_eq!(auto_ctx.configured(), 1_048_576);
+
+        let plan_resolved = resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: None, prefix_entries: 20, context: plan_ctx, concurrency, host_total,
+        })?;
+        let server_resolved = resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: None, prefix_entries: 20, context: server_ctx, concurrency, host_total,
+        })?;
+        let auto_resolved = resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: None, prefix_entries: 20, context: auto_ctx, concurrency, host_total,
+        })?;
+        let chunk = geometry.chunk_bytes();
+        let expected_cap = cuteafd_core::prefix::default_host_cache_bytes(host_total) / chunk * chunk;
+        assert_eq!(plan_resolved, server_resolved);
+        assert_eq!(auto_resolved.quota_bytes, expected_cap, "1M context hits the rounded 32 GiB auto cap");
+        assert!(server_resolved.quota_bytes < auto_resolved.quota_bytes,
+            "configured 49,152-token context ({}) must stay below 1M auto cap ({})",
+            server_resolved.quota_bytes, auto_resolved.quota_bytes);
+        // Zero entries or explicit 0 disable cleanly; undersized explicit refuses; tiny host auto-disables.
+        assert_eq!(resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: Some(0), prefix_entries: 20, context: server_ctx, concurrency, host_total,
+        })?.quota_bytes, 0);
+        assert_eq!(resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: None, prefix_entries: 0, context: server_ctx, concurrency, host_total,
+        })?.quota_bytes, 0);
+        assert_eq!(resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: None, prefix_entries: 20, context: server_ctx, concurrency, host_total: 1 << 30,
+        })?.quota_bytes, 0);
+        assert!(resolve_host_prefix(geometry, HostPrefixRequest {
+            explicit: Some(1), prefix_entries: 20, context: server_ctx, concurrency, host_total,
+        }).is_err());
         Ok(())
     }
 }
