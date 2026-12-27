@@ -3307,9 +3307,10 @@ two-RTX serving qualification completes (#1856).
 `cuteafd plan --config FILE` and the launcher share deterministic GLM Flash index,
 replay and draft-linear defaults. Plan reports `resolved_settings` with explicit,
 config or auto-rule provenance, plus `planning_inputs` identifying simulated or
-explicit device capacity and estimated runtime owners. The plan
-`--coordinator-weight-budget-gib` default follows this capacity (including
-`--gpu-memory-cap`); the launcher passes Qwen occupancy as an explicit adjusted
+explicit device capacity and estimated runtime owners. Direct serving and
+`cuteafd plan` default `--coordinator-weight-budget-gib` to the coordinator
+capacity (`--gpu-memory-cap` or the RTX PRO 6000 total of 94.97 GiB without a
+card sample). The launcher passes Qwen occupancy as an explicit adjusted
 capacity. Explicit weight ceilings override that derivation. For ERNIE this
 per-RTX limit covers packed target, dSpark and locally resident expert weights.
 The shared planner reserves the KV pool before selecting optional expert layers.

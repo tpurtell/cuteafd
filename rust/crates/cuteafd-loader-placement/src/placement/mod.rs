@@ -53,7 +53,7 @@ pub use attention::{AttentionPlacement, ContextBuffers, ContextExchangeLayout, K
 pub struct ResidentWeights(pub u64);
 
 impl ResidentWeights {
-    pub const DEFAULT_LIMIT: Self = Self(80 << 30);
+    pub const DEFAULT_LIMIT: Self = Self(inventory::PRO_TOTAL_BYTES);
 
     pub fn check(self, gpu: u8, limit: Self) -> Result<(), PlacementError> {
         if self.0 > limit.0 {

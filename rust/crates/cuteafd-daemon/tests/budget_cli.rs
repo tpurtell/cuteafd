@@ -1146,7 +1146,7 @@ fn installed_mimo_min_onboarding_is_eligible() {
 
 fn installed_launcher_memory_args(root: &std::path::Path, configured_cap: &str,
     family: &str) -> Vec<String> {
-    // Use the launcher's resolver and GiB conversion, not the direct CLI's 80 GiB default.
+    // Exercise the launcher's resolver and GiB conversion.
     let output = test_command("timeout").args([HANG_GUARD_SECONDS, "bash", "-c", r#"
 repo_root="$1"
 source "$repo_root/scripts/lib/release-common.sh"
