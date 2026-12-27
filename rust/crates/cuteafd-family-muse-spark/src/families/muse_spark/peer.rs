@@ -9,26 +9,14 @@ use super::device::PeerExchange as RankExchange;
 use crate::shared::peer_split::{PeerExchange, RankDevice};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{peer_exchange::PeerPlane, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_muse_spark::{families::muse_spark::tp2::receive_slot, families::muse_spark::tp2::receive_slots, families::muse_spark::tp2::slot_bytes, families::muse_spark::tp2::Channel};
+use cuteafd_loader_muse_spark::families::muse_spark::tp2::{receive_slot, receive_slots, Channel};
+pub use cuteafd_loader_muse_spark::families::muse_spark::tp2::slot_sizes;
 use std::cell::Cell;
 
 /// First exchange slot of `channel`: channels in [`Channel::ALL`] order, each
 /// taking `receive_slots(channel)` consecutive slots.
 pub fn base(channel: Channel) -> usize {
     Channel::ALL.iter().take_while(|c| **c != channel).map(|&c| receive_slots(c)).sum()
-}
-
-/// Per-slot receive bytes of the pair, in slot order. `Partials` is sized only
-/// when a layer onboards; otherwise its slots are 16 bytes, keeping every
-/// channel's indices (and flags) fixed.
-pub fn slot_sizes(hidden: usize, expert: usize, topk: usize, rows: usize, onboarded: bool) -> Result<Vec<usize>> {
-    let mut sizes = Vec::new();
-    for &channel in &Channel::ALL {
-        let bytes = if channel == Channel::Partials && !onboarded { 16 }
-            else { slot_bytes(channel, hidden, expert, topk, rows)? };
-        sizes.extend(std::iter::repeat(bytes).take(receive_slots(channel)));
-    }
-    Ok(sizes)
 }
 
 /// Largest single decode/verify push at `rows` verify rows, not the sum of receive slots.
@@ -282,16 +270,14 @@ mod tests {
         Ok(())
     }
 
-    /// The runtime's slots are what admission charged: the fixed channels as
-    /// "Muse TP2 exchange slots", `Partials` as the peer half of `tp2_workspace`.
+    /// The load budget subtracts both planes, even though the planner
+    /// charges the peer's plane to the exchange.
     #[test]
-    fn runtime_slots_equal_the_admitted_exchange() -> Result<()> {
-        use cuteafd_loader_muse_spark::{placement::families::muse_spark::tp2_exchange_bytes, placement::families::muse_spark::tp2_partial_bytes};
+    fn runtime_partial_planes_equal_the_loader_budget() -> Result<()> {
+        use cuteafd_loader_muse_spark::placement::families::muse_spark::tp2_partial_bytes;
         let cfg = cuteafd_loader_muse_spark::families::muse_spark::MuseSparkConfig::from_hf(
             &cuteafd_loader_placement::plan::testing::muse_spark_config())?;
         for unit in [64, 2752, 4096] {
-            let fixed = slot_sizes(cfg.hidden, cfg.expert_hidden, cfg.topk, unit, false)?;
-            assert_eq!(fixed.iter().sum::<usize>() - 16, tp2_exchange_bytes(&cfg, unit)?);
             let onboarded = slot_sizes(cfg.hidden, cfg.expert_hidden, cfg.topk, unit, true)?;
             assert_eq!(2 * onboarded[base(Channel::Partials)], tp2_partial_bytes(&cfg, unit));
         }
