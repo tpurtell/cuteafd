@@ -483,7 +483,7 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 For GLM 5.3 Flash FITQ 2.0, use `RTX_GPUS=2`, `SPARK_COUNT` 0, 1, 2, 4 or 8, GPU embeddings
 and decode graphs enabled ([when Sparks help](models/glm5_flash.md)).
-One RTX card needs Sparks for the experts; that layout has not run on hardware yet.
+One RTX card needs at least one Spark for the experts.
 The standard server checks the installed routed programs and the cards’
 memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. A package that lies in SparkNest is pushed to the cards
