@@ -428,6 +428,12 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         &mut self.backend
     }
 
+    /// Replaces where this engine reports a failed QP set. For engines whose loss must not
+    /// end the server (the default sink records a process-terminal failure).
+    pub fn set_failure_sink(&mut self, sink: FailureSink) {
+        self.failure_sink = sink;
+    }
+
     /// Joins this engine to its port's read budget (`PortBudget::for_port`). Callers take a
     /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
     /// completion or a proven drain; a drain that proves nothing closes the port.

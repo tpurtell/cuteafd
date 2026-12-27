@@ -186,6 +186,8 @@ mod tests {
             assert!(!link.done(0).unwrap(), "the mock holds the read back");
             assert!(budget.try_read(Class::Miss, 1, 1, 4096).is_none(), "the head read counts for card 0");
             assert_eq!(link.fail("test"), proven);
+            // Once the stop has begun nothing is submitted any more, proven or not.
+            assert!(link.start(1, Op::Head, 0).is_err() && link.start(0, Op::Write { index: 0, words: [1, 0, 0], count: 1 }, 0).is_err());
             assert_eq!(budget.closed(), !proven);
             assert_eq!(budget.try_read(Class::Miss, 1, 1, 4096).is_some(), proven);
         }

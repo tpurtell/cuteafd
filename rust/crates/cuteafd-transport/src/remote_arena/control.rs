@@ -4650,6 +4650,8 @@ mod tests {
             .expect("ring release");
         assert_eq!(host.expert_export_generation(), 2);
         assert!(host.pin_expert_export().is_none());
+        // The QP set and the network card's registration are gone before the memory goes.
+        assert_eq!((fabric.live_responder_qp_sets(), fabric.live_remote_mr_count()), (0, 0));
         assert!(memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1) >= pinned_before + bytes);
         // SAFETY: the retired arena is still mapped until `unpin_expert_export`.
         unsafe { (ptr as *mut u8).write_volatile(7) };

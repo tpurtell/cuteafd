@@ -973,8 +973,13 @@ pub enum Stop {
     Cancelled,
 }
 
+/// Where the expert pull (#1518) sees jobs, posts and landings; `None` while it is off.
+fn pull_stamps() -> Option<&'static super::experts::pull::Stamps> { super::experts::pull_attach::stamps() }
+
 pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
     timing: bool) -> (Result<Stop>, Option<u32>) {
+    // What an earlier worker left outstanding will never land.
+    if let Some(stamps) = pull_stamps() { stamps.restart(super::experts::pull::now_ns()); }
     let mut queued = VecDeque::<Job>::new();
     let mut inflight = VecDeque::<Inflight<B::Wave>>::new();
     let mut highest: Option<u32> = None;
@@ -1004,7 +1009,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
                 // Nothing outstanding: block until the engine sends.
                 match inbox.recv() {
-                    Ok(Command::Wave(job)) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
+                    Ok(Command::Wave(job)) => {
+                        if let Some(stamps) = pull_stamps() { stamps.queued(); }
+                        highest = Some(job.sequence); queued.push_back(job); progressed = true;
+                    }
                     Ok(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
                     Ok(Command::Census(reply)) => answer_census(backend, true, reply),
                     Err(_) => {
@@ -1016,7 +1024,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             }
             loop {
                 match inbox.try_recv() {
-                    Ok(Command::Wave(job)) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
+                    Ok(Command::Wave(job)) => {
+                        if let Some(stamps) = pull_stamps() { stamps.queued(); }
+                        highest = Some(job.sequence); queued.push_back(job); progressed = true;
+                    }
                     // Outstanding waves are given up by the caller (`finish_worker`).
                     Ok(Command::Cancel) => return Ok(Stop::Cancelled),
                     Ok(Command::Census(reply)) => answer_census(backend, queued.is_empty() && inflight.is_empty(), reply),
@@ -1045,6 +1056,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     let mut times = WaveTimes { staged: job.sent.elapsed().as_secs_f64(), ..Default::default() };
                     Pace::add(&mut pace.staging, job.sent.max(last_landed).elapsed().as_secs_f64());
                     let started = Instant::now();
+                    if let Some(stamps) = pull_stamps() { stamps.posting(super::experts::pull::now_ns()); }
                     let wave = backend.post(job)?;
                     info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
                     times.posted = started.elapsed().as_secs_f64();
@@ -1060,6 +1072,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     Pace::add(&mut pace.round_trip, done.times.received);
                     last_landed = Instant::now();
                     backend.publish(done.info.sequence);
+                    if let Some(stamps) = pull_stamps() { stamps.landed(super::experts::pull::now_ns()); }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,

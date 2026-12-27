@@ -79,22 +79,32 @@ impl Copier for CudaCopier<'_> {
     fn done(&mut self) -> Result<bool> { unsafe { self.library.cuda_event_query(self.event) } }
 }
 
+/// Gives a ring up in order: drain the copies, give up the CUDA registration, let the host
+/// unmap. A step runs only if every step before it succeeded; `false` if one failed, and
+/// then what the later steps would have given up stays for the process.
+fn give_up(drain: impl FnOnce() -> Result<()>, unregister: impl FnOnce() -> Result<()>, unmap: impl FnOnce()) -> bool {
+    let result = drain().context("draining the copy stream").and_then(|()| unregister().context("cudaHostUnregister"));
+    match result {
+        Ok(()) => { unmap(); true }
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "expert pull: the ring stays registered and mapped on this Spark");
+            false
+        }
+    }
+}
+
 struct Ring<'a> { producer: Producer<CudaCopier<'a>>, registration: RegisteredHostMapping<'a> }
 impl Ring<'_> {
-    /// Drains the stream and gives the CUDA registration up. `false` if that could not be
-    /// done: then registration and memory stay for the process.
-    fn close(self) -> bool {
-        let copier = self.producer.copier;
+    /// Drains the stream, gives the CUDA registration up and lets the host unmap.
+    fn close(self, host: &Host) -> bool {
+        let (copier, registration) = (self.producer.copier, self.registration);
         // SAFETY: the stream is live; after the synchronize nothing of it runs any more, and
         // only then are the event, the stream and the registration given up.
-        let result = unsafe {
-            copier.library.cuda_stream_synchronize(copier.stream)
-                .and_then(|()| copier.library.cuda_event_destroy(copier.event))
-                .and_then(|()| copier.library.cuda_stream_destroy(copier.stream))
-                .and_then(|()| self.registration.unregister())
-        };
-        if let Err(error) = &result { tracing::error!(error = %format!("{error:#}"), "expert pull: the ring stays registered and mapped on this Spark"); }
-        result.is_ok()
+        give_up(|| unsafe {
+            copier.library.cuda_stream_synchronize(copier.stream)?;
+            copier.library.cuda_event_destroy(copier.event)?;
+            copier.library.cuda_stream_destroy(copier.stream)
+        }, || unsafe { registration.unregister() }, || host.unpin_expert_export())
     }
 }
 
@@ -130,9 +140,11 @@ impl<'a> Export<'a> {
     }
 
     fn close(&mut self) {
-        let closed = self.ring.take().is_none_or(Ring::close);
-        // The host unmaps released arenas only when nothing of ours can touch them.
-        if closed { self.host.unpin_expert_export(); }
+        match self.ring.take() {
+            Some(ring) => { ring.close(&self.host); }
+            // Nothing of ours touches a released arena.
+            None => self.host.unpin_expert_export(),
+        }
     }
 
     /// Takes the committed arena over. `None` if none is committed; an error names why this
@@ -176,13 +188,12 @@ impl<'a> Export<'a> {
             Err(error) => {
                 // SAFETY: created above or null; the synchronize ends what was queued before the
                 // registration goes. If that fails, everything stays for the process.
-                let undone = unsafe {
-                    (if streams.0.is_null() { Ok(()) } else { self.library.cuda_stream_synchronize(streams.0) })
-                        .and_then(|()| if streams.1.is_null() { Ok(()) } else { self.library.cuda_event_destroy(streams.1) })
-                        .and_then(|()| if streams.0.is_null() { Ok(()) } else { self.library.cuda_stream_destroy(streams.0) })
-                        .and_then(|()| registration.unregister())
-                };
-                if undone.is_ok() { self.host.unpin_expert_export(); }
+                give_up(|| unsafe {
+                    if !streams.0.is_null() { self.library.cuda_stream_synchronize(streams.0)?; }
+                    if !streams.1.is_null() { self.library.cuda_event_destroy(streams.1)?; }
+                    if !streams.0.is_null() { self.library.cuda_stream_destroy(streams.0)?; }
+                    Ok(())
+                }, || unsafe { registration.unregister() }, || self.host.unpin_expert_export());
                 Err(error)
             }
         }
@@ -194,7 +205,25 @@ impl Drop for Export<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::segments;
+    use super::{give_up, segments};
+    use std::cell::RefCell;
+
+    #[test]
+    fn the_cuda_pin_and_the_mapping_outlive_a_drain_that_failed() {
+        let ran = RefCell::new(Vec::new());
+        let step = |name: &'static str, ok: bool| {
+            let ran = &ran;
+            move || { ran.borrow_mut().push(name); if ok { Ok(()) } else { anyhow::bail!("{name} failed") } }
+        };
+        assert!(give_up(step("drain", true), step("unregister", true), || ran.borrow_mut().push("unmap")));
+        assert_eq!(ran.take(), ["drain", "unregister", "unmap"]);
+        // The copies are not proven ended: the page lock and the mapping stay.
+        assert!(!give_up(step("drain", false), step("unregister", true), || ran.borrow_mut().push("unmap")));
+        assert_eq!(ran.take(), ["drain"]);
+        // The page lock could not be given up: the mapping stays.
+        assert!(!give_up(step("drain", true), step("unregister", false), || ran.borrow_mut().push("unmap")));
+        assert_eq!(ran.take(), ["drain", "unregister"]);
+    }
 
     #[test]
     fn a_piece_is_cut_at_the_planes_of_its_expert() {

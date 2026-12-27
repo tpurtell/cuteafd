@@ -176,13 +176,17 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     /// A link whose transfers complete at once and whose Sparks never copy anything.
-    struct Quiet { ranks: usize, proven: bool, started: Arc<AtomicUsize> }
+    struct Quiet { ranks: usize, proven: bool, started: Arc<AtomicUsize>, failed: bool }
     impl Link for Quiet {
         fn ranks(&self) -> usize { self.ranks }
-        fn start(&mut self, _: usize, _: Op, _: u8) -> Result<bool> { self.started.fetch_add(1, Release); Ok(true) }
+        fn start(&mut self, _: usize, _: Op, _: u8) -> Result<bool> {
+            assert!(!self.failed, "a transfer was started after the stop began");
+            self.started.fetch_add(1, Release);
+            Ok(true)
+        }
         fn done(&mut self, _: usize) -> Result<bool> { Ok(true) }
         fn head(&self, _: usize, _: usize) -> u64 { 0 }
-        fn fail(&mut self, _: &str) -> bool { self.proven }
+        fn fail(&mut self, _: &str) -> bool { self.failed = true; self.proven }
     }
     struct Memory(Arc<AtomicBool>, usize);
     impl AreaMemory for Memory {
@@ -195,7 +199,7 @@ mod tests {
     fn catalog() -> Catalog { Catalog::new([(3, vec![1000, 0, 3000])]) }
     fn transport(proven: bool, freed: &Arc<AtomicBool>, ended: &Arc<AtomicBool>) -> (PullTransport<'static>, Arc<AtomicUsize>) {
         let started = Arc::new(AtomicUsize::new(0));
-        let link = Quiet { ranks: 2, proven, started: Arc::clone(&started) };
+        let link = Quiet { ranks: 2, proven, started: Arc::clone(&started), failed: false };
         let ended = Arc::clone(ended);
         let areas: Vec<Box<dyn AreaMemory>> = vec![Box::new(Memory(Arc::clone(freed), 8000))];
         (PullTransport::start(link, areas, &[catalog(), catalog()], stamps(), move |_, proven| ended.store(proven, Release)).unwrap(), started)
