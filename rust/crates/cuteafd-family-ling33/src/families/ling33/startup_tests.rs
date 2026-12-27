@@ -209,7 +209,7 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
         facts.apply(&mut context);
         let pool = planned.admitted.placement.pool_tokens.to_string();
         for (name, value) in [("prefix-cache-entries", entries.as_str()), ("decode-graphs", graphs), ("pool-tokens", &pool), ("exl3-decode", "int8"),
-            ("mla-kv-cache", "fp8"), ("kda-state", "f32"), ("max-context-tokens", "131072"), ("decode-rows", "64"), ("rtx-expert-layers", "68")] {
+            ("mla-kv-cache", "fp8"), ("kda-state", "fp32"), ("max-context-tokens", "131072"), ("decode-rows", "64"), ("rtx-expert-layers", "68")] {
             let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
             ensure!(found == Some(value), "{flags:?} {name}: {found:?}, not {value}");
         }

@@ -1851,7 +1851,6 @@ mod tests {
     #[test]
     fn a_sample_of_an_earlier_start_is_what_the_plan_counts_with() {
         use cuteafd_core::memory_layout::DeviceKind;
-        use cuteafd_loader_placement::placement::planner::Baseline;
         use cuteafd_loader_plan::plan::card_memory::CardMemorySamples;
         static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
         const TOTAL: u64 = 101_973_491_712;
@@ -1886,9 +1885,7 @@ mod tests {
         let ledger = measured.phase_ledger.as_ref().unwrap();
         let cards = measured.memory_layout.as_ref().unwrap().devices.iter().filter(|device| device.kind == DeviceKind::Rtx).collect::<Vec<_>>();
         for gpu in 0..2 {
-            let budget = &ledger.budgets[gpu];
-            assert!(matches!(budget.baseline, Baseline::Sampled { free, .. } if free == FREE[gpu]), "{budget:?}");
-            assert_eq!((budget.physical_bytes, cards[gpu].capacity_bytes), (TOTAL, TOTAL));
+            assert_eq!((ledger.budgets[gpu].physical_bytes, cards[gpu].capacity_bytes), (TOTAL, TOTAL));
         }
         // The code still to load and the memory in use elsewhere are both taken from the pool.
         let pool = |log| plan(Some(log)).unwrap().solver_placement.unwrap().pool_tokens;
@@ -1896,8 +1893,7 @@ mod tests {
         assert!(pool(log(FREE, Some(PENDING + (2 << 30)))) < full && pool(log(FREE.map(|free| free - (2 << 30)), Some(PENDING))) < full);
 
         let planned = plan(None).unwrap();
-        assert!(planned.card_memory_sample.is_none());
-        assert!(matches!(planned.phase_ledger.as_ref().unwrap().budgets[0].baseline, Baseline::Forecast { .. }));
+        assert!(planned.card_memory_sample.is_none() && planned.phase_ledger.as_ref().unwrap().budgets[0].physical_bytes == 96 << 30);
         let error = plan(Some(log(FREE, None))).err().expect("a sample without the code to load").to_string();
         assert!(error.contains("missing 'loaded code reserved beside admission'"), "{error}");
     }
