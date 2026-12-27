@@ -108,22 +108,30 @@ impl<'a> RemoteDflash<'a> {
 
     fn launch_head_at(&self, head: &TargetHead<'_>, hidden: *const c_void, logits: *mut c_void,
         rows: usize, serving: bool, stream: *mut c_void) -> Result<()> {
-        self.target.device.run(|| match head {
-            TargetHead::Bf16(weight) if serving => {
-                self.draft.cfg.require_bf16_head_supported()?;
+        self.target.device.run(|| {
+            // The target's BF16 head, by its owner or as a view of the target's weights on this card.
+            let weight = match head {
+                TargetHead::Bf16(weight) => weight.buffer.ptr,
+                TargetHead::Bf16Buffer(buffer) => {
+                    let c = &self.draft.cfg;
+                    ensure!(buffer.device_id == self.target.device.id && !buffer.ptr.is_null() && buffer.bytes == c.vocab * c.hidden * 2,
+                        "the bridge's head is borrowed from device {} with {} bytes, not from the target's card with [{}, {}] in BF16",
+                        buffer.device_id, buffer.bytes, c.vocab, c.hidden);
+                    buffer.ptr
+                }
+                TargetHead::Launch(launch) => return launch(hidden, logits.cast(), rows, stream),
+            };
+            self.draft.cfg.require_bf16_head_supported()?;
+            let program = self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?;
+            if serving {
                 // SAFETY: target-owned weight and admitted scratch stay live on this stream.
-                unsafe { crate::shared::draft::launch_bf16_head(self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?,
-                    hidden.cast(), weight.buffer.ptr.cast(), logits.cast(), rows, stream) }
-            }
-            TargetHead::Bf16(weight) => {
-                self.draft.cfg.require_bf16_head_supported()?;
+                unsafe { crate::shared::draft::launch_bf16_head(program, hidden.cast(), weight.cast(), logits.cast(), rows, stream) }
+            } else {
                 // SAFETY: target head and admitted operands share the target stream.
-                unsafe { crate::shared::speculation::dflash::launch_draft_head(self.draft.device.library,
-                    self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?, hidden, weight.buffer.ptr.cast_const(), logits.cast(), rows,
-                    self.draft.cfg.hidden, self.draft.cfg.vocab, stream, self.draft.draft_head_mode()) }
+                unsafe { crate::shared::speculation::dflash::launch_draft_head(self.draft.device.library, program, hidden,
+                    weight.cast_const(), logits.cast(), rows, self.draft.cfg.hidden, self.draft.cfg.vocab, stream,
+                    self.draft.draft_head_mode()) }
             }
-            TargetHead::Bf16Buffer(_) => anyhow::bail!("GLM Flash remote adapter requires its retained target head owner"),
-            TargetHead::Launch(launch) => launch(hidden, logits.cast(), rows, stream),
         })
     }
 
