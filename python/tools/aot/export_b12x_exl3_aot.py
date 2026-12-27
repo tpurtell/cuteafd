@@ -41,6 +41,10 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 # `fitq2::slots::SlotClass::id`). A slot export's `bits` name its package (the class menu of the routed INT8
 # decode, for class X of the 16-bit one); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
 FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3, "X": 4}
+# Native info v4 words 11..12. EXL3 classes each have one immutable full
+# menu, so the FITQ ladder mask is always zero. 25 is the MUL1 K2.5 key.
+EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
+SLOT_CLASS_IDS = {**FITQ2_SLOT_CLASS_IDS, "mul1": 5, "mcg": 6}
 FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 
@@ -158,13 +162,23 @@ def _check_header_core(manifest, entry):
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
     slots = manifest.get('fitq2_slots')
-    if slots is None and len(manifest['bits']) != 2:
-        raise ValueError('EXL3 export requires two decoder tiers')
     if slots is not None and (not fitq_slot_bits(slots['path'], slots['slot_class'], manifest['bits'])
                               or slots['tile_order'] not in FITQ2_SLOT_TILE_ORDERS
                               or manifest.get('native_info_version') != 4):
         raise ValueError('a FITQ 2.0 slot export declares its class menu as bits, a known class and tile order, '
                          'and native info version 4')
+    if 'exl3_slots' in manifest:
+        native = manifest['exl3_slots']
+        cls = native['slot_class']
+        if (slots is not None or cls not in EXL3_SLOT_MENUS or manifest.get('codebook') != cls
+                or tuple(manifest['bits']) != EXL3_SLOT_MENUS[cls] or native['menu'] != manifest['bits']
+                or native['tile_order'] != 'input_major' or manifest.get('native_info_version') != 4
+                or (native['path'], native.get('kernel')) not in (('a16_decode', 'generic'), ('a16_prefill', None))
+                or (native['slot_count'], native['abi_version']) != (4, 1)):
+            raise ValueError('EXL3 slots require the full native A16 menu and four-slot ABI')
+        slots = native
+    if slots is None and len(manifest['bits']) != 2:
+        raise ValueError('EXL3 export requires two decoder tiers')
     if (manifest['blocks_per_sm'] not in (1, 2)
             or not 1 <= manifest['sms'] <= (2**31 - 1) // manifest['blocks_per_sm']):
         raise ValueError('invalid EXL3 cooperative grid capacity')
@@ -276,7 +290,8 @@ def write_bridge(output: Path, manifest: dict) -> None:
     # Slot-class binaries (native info version 4) carry their slot count, class, code menu mask,
     # tile order and slot ABI version where the paired programs carry their tier count and bits.
     tiers = ([len(manifest['bits']), *([0] * 4)] if slots is None
-             else [slots['slot_count'], FITQ2_SLOT_CLASS_IDS[slots['slot_class']], slots['fitq_code_menu'],
+             else [slots['slot_count'], SLOT_CLASS_IDS[slots['slot_class']],
+                   slots['fitq_code_menu'] if 'fitq2_slots' in manifest else 0,
                    FITQ2_SLOT_TILE_ORDERS.index(slots['tile_order']), slots['abi_version']])
     info = [manifest.get('native_info_version', 2), manifest['hidden'], manifest['intermediate'], manifest['experts'],
         manifest['capacity'], manifest['top_k'], tiers[0],
@@ -1084,15 +1099,15 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
                  ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
                  package_class: str | None = None) -> dict:
-    """Export one FITQ 2.0 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
+    """Export one FITQ 2.0 or EXL3 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
 
     ``slot_kernel`` names the A16 decode kernel: ``c6`` (SM120, up to 80 rows, fewer codes) or ``generic``. The INT8
     prefill reads one SUH row for every expert, as the paired INT8 prefill of these checkpoints does;
     ``shared_fc1_rotation`` is its Spark form."""
-    if slot_class not in FITQ2_SLOT_CLASS_IDS:
-        raise ValueError(f"FITQ 2.0 slot class must be one of {sorted(FITQ2_SLOT_CLASS_IDS)}")
+    if slot_class not in SLOT_CLASS_IDS:
+        raise ValueError(f"trellis slot class must be one of {sorted(SLOT_CLASS_IDS)}")
     if path not in FITQ2_SLOT_PATHS:
         raise ValueError(f"FITQ 2.0 slot path must be one of {FITQ2_SLOT_PATHS}")
     if tile_order not in FITQ2_SLOT_TILE_ORDERS:
@@ -1101,9 +1116,17 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         raise ValueError("EXL3 output must be bf16 or fp32")
     prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
     # The class of the package that holds the program, whose menu every export of it records as `bits`.
-    bits = FITQ_SLOT_CLASSES.get(package_class or slot_class, ())
-    if not fitq_slot_bits(path, slot_class, bits):
-        raise ValueError(f"FITQ 2.0 slot packages of class {package_class} hold no {path} program of class {slot_class}")
+    exl3 = slot_class in EXL3_SLOT_MENUS
+    codebook = slot_class if exl3 else "fitq"
+    if exl3:
+        if (a8 or tile_order != "input_major" or slot_kernel not in (None, "generic")
+                or package_class not in (None, slot_class)):
+            raise ValueError("EXL3 slots require generic A16, input_major and a matching package class")
+        bits = EXL3_SLOT_MENUS[slot_class]
+    else:
+        bits = FITQ_SLOT_CLASSES.get(package_class or slot_class, ())
+        if not fitq_slot_bits(path, slot_class, bits):
+            raise ValueError(f"FITQ 2.0 slot packages of class {package_class} hold no {path} program of class {slot_class}")
     if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
         raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
     # As the paired INT8 decode (#1057).
@@ -1150,11 +1173,14 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate, top_k=topk, route_num_experts=experts,
         max_m_blocks=route_blocks, sms=workspace_sms, workspace_sms=workspace_sms,
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=force_tile, slot_class=slot_class,
-        trellis_codebook="fitq", tile_order=tile_order, swiglu_limit=swiglu_limit,
+        trellis_codebook=codebook, tile_order=tile_order, swiglu_limit=swiglu_limit,
         activation=activation, moe_block_size=block_m, rotation_input_dtype="bf16",
         full_rotation_output_dtype=output_dtype, route_ids_dtype=torch.int32, **form)
     if hasattr(launch, "fitq_srow_bytes"):
         raise ValueError("legacy FITQ slot compiler has variable row-scale width")
+    if exl3 and (launch.trellis_codebook != codebook or tuple(launch.code_menu) != bits
+                 or launch.fitq_code_menu != 0 or launch.fitq2_routed_layout is not None):
+        raise ValueError(f"slot compiler did not bind the full native {codebook} menu")
     bound = (launch.slot_class, launch.slot_count, launch.slot_abi_version, launch.path, launch.activations,
              launch.total_experts, launch.route_num_experts, launch.tile_order)
     if bound != (slot_class, 4, 1, path, form["activations"], experts, experts, tile_order):
@@ -1186,14 +1212,18 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         "trellis_lut": {"file": "trellis_lut.bin", "bytes": len(lut_bytes),
             "sha256": hashlib.sha256(lut_bytes).hexdigest()},
         "native_execution_verified": False,
-        "codebook": "fitq", "fitq_abi": 1, "fitq2_routed_layout": launch.fitq2_routed_layout,
-        "native_info_version": 4,
-        "fitq2_slots": {"abi_version": launch.slot_abi_version, "slot_count": launch.slot_count,
-            "slot_class": slot_class, "menu": [int(marker) for marker in launch.code_menu],
-            "fitq_code_menu": launch.fitq_code_menu, "tile_order": tile_order, "path": launch.path}}
-    # The keys every other EXL3 export of the same form records.
+        "codebook": codebook}
+    if not exl3:
+        manifest.update(fitq_abi=1, fitq2_routed_layout=launch.fitq2_routed_layout)
+    manifest["native_info_version"] = 4
+    slots = {"abi_version": launch.slot_abi_version, "slot_count": launch.slot_count,
+             "slot_class": slot_class, "menu": [int(marker) for marker in launch.code_menu]}
+    if not exl3:
+        slots["fitq_code_menu"] = launch.fitq_code_menu
+    slots.update(tile_order=tile_order, path=launch.path)
     if slot_kernel is not None:
-        manifest["fitq2_slots"]["kernel"] = slot_kernel
+        slots["kernel"] = slot_kernel
+    manifest["exl3_slots" if exl3 else "fitq2_slots"] = slots
     if a8:
         manifest["activations"] = "a8"
     if path == "a8_decode":
@@ -1275,8 +1305,8 @@ def main() -> None:
                         help="Private SM121 persistent MUL1 decode export (--capability 121 --routing packed)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
-    parser.add_argument("--slot-class", choices=sorted(FITQ2_SLOT_CLASS_IDS),
-                        help="FITQ 2.0 slot-class binary (#1053); replaces --bits, --codebook, --activations and "
+    parser.add_argument("--slot-class", choices=sorted(SLOT_CLASS_IDS),
+                        help="FITQ 2.0 or native MUL1/MCG A16 slot binary; replaces --bits, --codebook, --activations and "
                              "the routing options")
     parser.add_argument("--slot-path", choices=FITQ2_SLOT_PATHS, default="a16_decode",
                         help="Routed path of a slot-class binary (default: a16_decode)")

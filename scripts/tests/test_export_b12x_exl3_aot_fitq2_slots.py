@@ -45,6 +45,9 @@ _MENUS = {"L": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325),
 _MASKS = {"L": 0xFF, "M": 0x3FF, "H": 0x3FF | 1 << 10 | 1 << 11 | 1 << 14, "X": 0x7FFF}
 
 
+_EXL3 = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
+
+
 class _SlotCompiled:
     """A compiled program with these runtime arguments, in this order."""
 
@@ -79,7 +82,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
         cls = kwargs["slot_class"]
         tile = kwargs["tile_order"]
         a8, prefill = kwargs["activations"] == "a8", kwargs.get("warp_specialized", False)
-        menu, mask = _MENUS[cls], _MASKS[cls]
+        menu, mask = (_EXL3[cls], 0) if cls in _EXL3 else (_MENUS[cls], _MASKS[cls])
         if kwargs.get("slot_kernel") == "c6":
             menu, mask = menu[:7], mask & 0x7F
         reduce = a8 and prefill
@@ -98,7 +101,9 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
             slot_kernel=kwargs.get("slot_kernel", "a8"),
             total_experts=kwargs["route_num_experts"], route_num_experts=kwargs["route_num_experts"],
             tile_order=tile, code_menu=menu, fitq_code_menu=mask,
-            fitq2_routed_layout="option_c_input_major" if tile == "input_major" else "option_c_n64_major",
+            trellis_codebook=kwargs["trellis_codebook"],
+            fitq2_routed_layout=None if cls in _EXL3 else (
+                "option_c_input_major" if tile == "input_major" else "option_c_n64_major"),
             broadcast_suh=kwargs.get("broadcast_suh", False), row_addresses=False,
             fitq_ws_a8_fused_reduce=reduce, fitq_ws_a8_in_kernel_finalize=False, fitq_ws_a8_prerotate=True,
             fitq_ws_a8_shared_rotation=kwargs.get("ws_shared_fc1_rotation", False),
@@ -343,3 +348,38 @@ def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 def test_paired_exports_stay_byte_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Paired output from 1b4d88fe3b with only the fixed FITQ ABI tag substituted.
     assert _paired_digest(tmp_path, monkeypatch) == "7d7cb5b85691a7b924ae16913c6967364e7bb210f85284c65c17ff864d2ae820"
+
+
+@pytest.mark.parametrize("cls,class_id", [("mul1", 5), ("mcg", 6)])
+@pytest.mark.parametrize("path,rows,kernel", [("a16_decode", 16, "generic"), ("a16_prefill", 512, None)])
+def test_native_slots(tmp_path, monkeypatch, cls, class_id, path, rows, kernel):
+    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    out = tmp_path / "slots"
+    manifest = exporter.export_slots(out, 512, 256, rows, cls, path, slot_kernel=kernel)
+    assert calls[0]["trellis_codebook"] == manifest["codebook"] == cls
+    assert manifest["bits"] == manifest["exl3_slots"]["menu"] == list(_EXL3[cls])
+    assert not any(key.startswith("fitq") for key in manifest)
+    assert _info_words(out)[11:15] == [class_id, 0, 0, 1]
+    manifest["bits"].pop()
+    with pytest.raises(ValueError, match="full native"):
+        exporter.write_bridge(out, manifest)
+
+
+@pytest.mark.parametrize("path,options", [
+    ("a8_decode", {}), ("a8_prefill", {}), ("a16_decode", dict(slot_kernel="c6")),
+    ("a16_prefill", dict(tile_order="n64_major")), ("a16_prefill", dict(package_class="mcg")),
+])
+def test_native_slots_reject_incompatible_forms(tmp_path, monkeypatch, path, options):
+    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="EXL3 slots require"):
+        exporter.export_slots(tmp_path, 512, 256, 16, "mul1", path, **options)
+    assert not calls
+
+
+def test_native_slots_reject_partial_compiler_menu(tmp_path, monkeypatch):
+    exporter, _ = _slot_exporter(monkeypatch, tmp_path)
+    monkeypatch.setitem(_EXL3, "mul1", (2, 3, 4, 5, 6))
+    out = tmp_path / "slots"
+    with pytest.raises(ValueError, match="full native mul1 menu"):
+        exporter.export_slots(out, 512, 256, 16, "mul1", "a16_decode", slot_kernel="generic")
+    assert not out.exists()
