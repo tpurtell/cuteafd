@@ -1846,8 +1846,10 @@ mod tests {
         }
     }
 
-    /// A host half that binds one set of programs for each of `sets`, of two capacities each, and notes the steps it runs.
-    struct TwoSets<'a> { half: HostHalf<'a>, sets: Vec<usize>, ran: std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>> }
+    type Ran = std::rc::Rc<std::cell::RefCell<Vec<(super::UsagePhase, usize, usize)>>>;
+
+    /// A host half that binds a decode and a prefill program for each of `sets`, and notes the steps it runs: phase, layer, rows.
+    struct TwoSets<'a> { half: HostHalf<'a>, sets: Vec<usize>, ran: Ran }
 
     impl super::RtxExpertLayer for TwoSets<'_> {
         fn shard(&self) -> super::RtxShard { self.half.shard() }
@@ -1861,16 +1863,18 @@ mod tests {
         fn device(&self) -> i32 { self.half.device() }
         fn workspace_bytes(&self) -> usize { self.half.workspace_bytes() }
         fn output(&self) -> *mut std::ffi::c_void { self.half.output() }
-        unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: super::ExpertInput, routes: super::Routes,
-            stream: *mut std::ffi::c_void, abort: &mut dyn FnMut()) -> anyhow::Result<()> {
-            self.ran.borrow_mut().push((layer, rows));
+        unsafe fn enqueue(&mut self, _: usize, _: usize, _: super::ExpertInput, _: super::Routes, _: *mut std::ffi::c_void,
+            _: &mut dyn FnMut()) -> anyhow::Result<()> { anyhow::bail!("startup must name each step's phase") }
+        unsafe fn enqueue_phase(&mut self, phase: super::UsagePhase, layer: usize, rows: usize, input: super::ExpertInput,
+            routes: super::Routes, stream: *mut std::ffi::c_void, abort: &mut dyn FnMut()) -> anyhow::Result<()> {
+            self.ran.borrow_mut().push((phase, layer, rows));
             // SAFETY: the caller's contract, forwarded.
             unsafe { self.half.enqueue(layer, rows, input, routes, stream, abort) }
         }
     }
 
-    /// Startup runs every set of programs a half binds once per capacity, not only that of its first layer: a second
-    /// set would otherwise be launched for the first time while the other GPU waits.
+    /// Startup runs every step of every set of programs a half binds, in the step's own phase, not only those of its first
+    /// layer: a second set would otherwise be launched for the first time while the other GPU waits.
     #[test]
     fn startup_runs_every_set_of_programs_of_a_half() -> anyhow::Result<()> {
         use super::*;
@@ -1900,7 +1904,7 @@ mod tests {
                 // SAFETY: initialized maximum-row planes on idle streams.
                 unsafe { pair.prime(rank, ExpertInput::Bf16(at(0)), Routes { ids: at(1), weights: at(2) }, ROWS,
                     SharedHalf::F32 { half: planes[rank][3].buffer, sum: planes[rank][4].buffer }, at(5))?; }
-                let expected: Vec<_> = sets.iter().flat_map(|&layer| [(layer, 3), (layer, ROWS)]).collect();
+                let expected: Vec<_> = sets.iter().flat_map(|&layer| [(UsagePhase::Decode, layer, 3), (UsagePhase::Prefill, layer, ROWS)]).collect();
                 assert_eq!(*ran[rank].borrow(), expected, "rank {rank} with sets {sets:?}");
             }
         }
