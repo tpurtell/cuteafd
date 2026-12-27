@@ -1074,8 +1074,8 @@ tokens, and video is refused.
 ### Ling-3.3-flash Serving
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. It is planned. So far it has served a 2-bit package on two RTX without Sparks; [its page](models/ling33.md#what-has-run-on-hardware)
-says what has run. It serves text, still images and video without a drafter. With
+alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
+with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded. With
 `./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
 for decode graphs, which the server refuses until it has them.
 
