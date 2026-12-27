@@ -27,17 +27,17 @@
     "NVCC_PREPEND_FLAGS": ""
   },
   "cuda_version": "13.2",
-  "dpkg_sha256": "7bfebf4d465f224f86a4ded352cf14c6dc27a6952ff1ecc92f99fc423c0c6f83",
+  "dpkg_sha256": "32bc9f882d1f894affc3e11b4dc586e01dba2d2538df48a826d8d28365785f35",
   "libraries_sha256": "86d6cca519b7f89a82f9fa2d6b3c6f6e00e5c7128c99f854613983c85f909d7e",
   "python": {
-    "absent": 33,
+    "absent": 12,
     "distributions": 246,
-    "exceptions_sha256": "6d6b9cc830d8aee6bfa8cee093830dc34ffbc036d2da8af6908a3bdac2c9355c",
-    "files": 62884,
-    "installed_sha256": "b18276ea6670b497ce5fc9cd301b93376d9faa0c6c491321d044d20aff29211f",
-    "modified": 7,
+    "exceptions_sha256": "b79fa5926ea055ebf34bcf2151f643349b5edd1ad7724b3b19cfc98e8af2d147",
+    "files": 62840,
+    "installed_sha256": "236d2a0ddc5e166a5b60e2b1414ebf4da8dce6d2112b15e1d6166bd870e4570a",
+    "modified": 4,
     "no_RECORD": 5,
-    "records_sha256": "266f2bb0bafaf7c4d0c8d85ee8031c9e041152d30e0e5d8b92299806e327fa02",
+    "records_sha256": "c5a82229d916bd29ab9e0f7256aae10e3018a827da0f502084b74fa816a11c28",
     "unhashed": 241
   },
   "python_abi": "cpython-312-x86_64-linux-gnu",
@@ -46,9 +46,9 @@
   "source": {
     "arch": "amd64",
     "base": "nvcr.io/nvidia/pytorch:26.05-py3@sha256:ca73b4795f0d3ae27e9cd81b1b1f1b7fc6c0a129f7d51a359d2326e95af48a3d",
-    "dev_toolchain": "df1d230c237fd414",
+    "dev_toolchain": "e233cf74b318f7e8",
     "inputs_sha256": {
-      "docker/Dockerfile.dev": "d83edbfb0b8ee092ca79091a4edaa8625fe73e748211ec3c24634e3d889a54f5",
+      "docker/Dockerfile.dev": "6e46df3658d03e2cc388bc7e952833190251c105ad375e4de32d8ec2df07530d",
       "docker/entrypoint.sh": "3fd18cc8f77d77cdda0c40e2c2a3bab6e99dfe625e58286e196244729f53bcef",
       "quantization/mcq/adapters/qwen4_moe.requirements.txt": "8ad73c5908d509cd689b41bc5383f1568883eac12945e0ed57bf490317d0ff84",
       "scripts/build/dev-toolchain.py": "f0f01f1c90c0fdabcb52cb4504bb7d8209224d8104ec9e500586cb87343e7bfb",

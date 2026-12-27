@@ -20,11 +20,7 @@ CUTEAFD_CONTAINER_PIDS_LIMIT=8192
 CUTEAFD_CONTAINER_MEMORY_DEFAULT=24g
 
 # Docker arguments of every container cuteafd-dev.sh and sparkinfer-suite start.
-# MKL 2021.1 in the amd64 dev image fills in its vector-math function pointers without
-# a lock: the first exp, log or cos from several PyTorch threads can jump to address 0
-# (#825, #1249). One MKL thread per call skips that code. PyTorch keeps its own threads
-# and the results keep their bits. Remove the -e with #1107, which brings MKL 2021.4 into the image.
-CUTEAFD_CONTAINER_ARGS=(--pids-limit "$CUTEAFD_CONTAINER_PIDS_LIMIT" -e MKL_DOMAIN_NUM_THREADS=MKL_DOMAIN_VML=1)
+CUTEAFD_CONTAINER_ARGS=(--pids-limit "$CUTEAFD_CONTAINER_PIDS_LIMIT")
 
 # Parse a positive Docker size ([1-9][0-9]*[bBkKmMgG]?) into signed 64-bit integer bytes.
 _cuteafd_docker_size_bytes() {
