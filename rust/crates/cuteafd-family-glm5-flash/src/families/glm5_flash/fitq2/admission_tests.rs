@@ -2222,20 +2222,29 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
     kit.publish()?;
     let view = kit.input.checkpoint().view.as_ref().unwrap();
     let capacity = 110u64 << 30;
+    let charges = |items: &[cuteafd_core::memory_layout::Item]| {
+        let mut items: Vec<_> = items.iter().map(|item| (item.group.clone(), item.bytes)).collect();
+        items.sort();
+        items
+    };
     // The plan's layers on the cards, its prefill waves, and what it charges each Spark, checked against the start's.
-    let both = |world: usize, setting: &str| -> Result<(usize, u64, usize)> {
-        let at = format!("{world} Sparks, RTX_EXPERT_LAYERS={setting}");
+    let start = |world: usize, setting: &str, drafter: Option<bool>| -> Result<(usize, u64, usize)> {
+        let at = format!("{world} Sparks, RTX_EXPERT_LAYERS={setting}, drafter {drafter:?}");
         let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--rtx-expert-layers", setting,
-            "--peers", &vec!["127.0.0.1:1"; world].join(",")]);
+            "--exl3-prefill", "exact", "--peers", &vec!["127.0.0.1:1"; world].join(",")]);
         args.native_lib = kit.kit.path().join("libcuteafd_native.so");
         args.manifest = kit.manifest();
         args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+        args.draft = drafter.map(|_| kit.draft.path().to_owned());
+        args.tp2_dflash = drafter == Some(true);
         let report = kit.input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(world), draft_ownership: Some(DraftOwnership::None), decode_rows: Some(64),
             layout: Some(LayoutOptions {
-                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true, glmf_drafter_disabled: true,
+                rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, decode_graphs: true,
+                glmf_drafter_disabled: drafter.is_none(), tp2_dflash: drafter == Some(true),
+                glmf_drafter_snapshot: drafter.map(|_| kit.draft.path().into()),
                 spark_bytes: capacity, workspace_manifest: Some(kit.manifest()),
-                decode_rows: 64, onboard: args.rtx_expert_layers, ..Default::default()
+                decode_rows: 64, onboard: args.rtx_expert_layers, fitq_prefill: args.fitq_prefill, ..Default::default()
             }),
             ..Default::default()
         })?;
@@ -2243,7 +2252,8 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         let (waves, rows) = (report.prefill_waves.context("no waves")?, report.prefill_unit_rows.context("no rows")?);
         let cards = report.onboard_layers.context("no split")?;
         let layout = report.memory_layout.as_ref().context("no layout")?;
-        let planned: Vec<_> = layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark).map(|device| &device.items).collect();
+        let planned: Vec<_> = layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark)
+            .map(|device| charges(&device.items)).collect();
         let sparks = if cards == 4 { 0 } else { world };
         assert_eq!(planned.len(), sparks, "{at}");
         assert!(report.unqualified_work_warnings[0].cell.starts_with(&format!("2xRTX+{sparks}xSpark/")), "{at}");
@@ -2256,19 +2266,24 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
         input.decode_rows = args.program_decode_rows() as u64;
         (input.speculation, input.drafter_bytes, input.drafter_weights.0) = (false, 0, 0);
         (input.expert_workspace, input.tp2_workspace) = (0, [0; 2]);
-        let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(vec![capacity; world]);
+        let (input, process) = with_drafter(&args, input, kit.draft.path(), drafter)?;
+        let process = process.with_spark_capacities(vec![capacity; world]);
         let (admitted, pending) = runtime::prepare_tp2(&args, view, input, 188, process).with_context(|| at.clone())?;
         assert_eq!((admitted.working.rtx_layers.len(), pending.workers.is_some()), (cards, sparks > 0), "{at}");
         for (rank, planned) in planned.into_iter().enumerate() {
             let started = admitted.solved.items(p::Location { device: p::Device::Spark(rank as u8), domain: p::Domain::Managed })?;
-            assert_eq!(*planned, started, "{at}, Spark {rank}");
+            assert_eq!(planned, charges(&started), "{at}, Spark {rank}");
         }
         Ok((cards, waves, sparks))
     };
+    let both = |world, setting: &str| start(world, setting, None);
     for world in [1usize, 2, 4] {
         let remote = ["0", "1", "all", "auto"].map(|setting| both(world, setting));
         let remote = remote.into_iter().collect::<Result<Vec<_>>>()?;
         assert_eq!((remote[0].0, remote[1].0, remote[2]), (0, 1, (4, 1, 0)), "{world} Sparks");
+        for split in [true, false] {
+            assert_eq!(start(world, "0", Some(split))?, remote[0], "{world} Sparks with a drafter, split {split}");
+        }
         assert!(remote[0].1 > 1, "{world} Sparks run {} prefill waves", remote[0].1);
 
         let ranks: Vec<_> = (0..world).map(|rank| kit.package.with_file_name(format!("tp{world}-rank{rank}"))).collect();

@@ -1972,17 +1972,19 @@ mod tests {
         ]) {
             let report = plan(layout, ExpertPlacement::Local)?;
             assert!(!report.executable() && !report.wip_launchable());
-            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires two RTX cards")),
+            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires GPU embedding and decode graphs")),
                 "{:?}", report.hints);
             assert!(report.unqualified_work_warnings.is_empty());
         }
         for target in [target, drafting] {
             let single = LayoutOptions { rtx_bytes: vec![target.rtx_bytes[0]], head_split: false, tp2_dflash: false,
                 ..target.clone() };
-            for report in [plan(single, ExpertPlacement::Local)?, plan(target, ExpertPlacement::from_spark_ranks(3))?] {
-                assert!(!report.executable() && !report.wip_launchable());
-                assert!(report.memory_layout.is_none() && report.unqualified_work_warnings.is_empty());
-            }
+            let report = plan(single, ExpertPlacement::Local)?;
+            assert!(!report.executable() && !report.wip_launchable());
+            assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires two RTX cards")), "{:?}", report.hints);
+            assert!(report.unqualified_work_warnings.is_empty());
+            let error = plan(target, ExpertPlacement::from_spark_ranks(3)).err().context("planned three Sparks")?;
+            assert!(error.to_string().contains("uneven routed K split for 3 Sparks"), "{error}");
         }
         Ok(())
     }
@@ -2030,6 +2032,30 @@ mod tests {
         let drafting = report.memory_layout.context("no layout with the drafter")?.pool_tokens;
         eprintln!("KV pool: {pool} tokens, {drafting} with the drafter");
         assert!(drafting < pool);
+        let mut single = options.clone();
+        let layout = single.layout.as_mut().unwrap();
+        layout.rtx_bytes.truncate(1);
+        (layout.head_split, layout.glmf_drafter_disabled, layout.tp2_dflash) = (false, true, false);
+        let report = input.plan_spark_count(&single, 0, None)?;
+        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("GB more than this card has")), "{:?}", report.hints);
+        eprintln!("one card: {:?}", report.hints);
+        // In INT8, beside Sparks with 115 GiB each: as the solver splits the layers, and with all of them on the Sparks.
+        let layout = options.layout.as_mut().unwrap();
+        (layout.fitq_prefill, layout.fitq_decode, layout.spark_bytes) = (Default::default(), fitq_decode::Request::AUTO, 115 << 30);
+        for (drafter, world, setting) in [false, true].into_iter().flat_map(|drafter|
+            [(0, "auto"), (2, "auto"), (4, "auto"), (2, "0"), (4, "0")].map(|(world, setting)| (drafter, world, setting))) {
+            let layout = options.layout.as_mut().unwrap();
+            (layout.glmf_drafter_disabled, layout.tp2_dflash) = (!drafter, drafter);
+            layout.onboard = Some(setting.parse().map_err(anyhow::Error::msg)?);
+            let report = input.plan_spark_count(&options, world, Some(world))?;
+            assert!(report.executable(), "{world} Sparks, {setting}: {:?}", report.hints);
+            let spec = DeploymentSpec::from_report(&report, &launch)?;
+            let layout = report.memory_layout.as_ref().context("no layout")?;
+            eprintln!("drafter {drafter}, {world} Sparks, RTX_EXPERT_LAYERS={setting}: {} layers on the cards, KV pool {} tokens, {:?} prefill waves, \
+                roles {}, {}", report.onboard_layers.unwrap_or(0), layout.pool_tokens, report.prefill_waves, spec.spark_roles.len(),
+                layout.devices.iter().map(|d| format!("{:?}{} {:.2} of {:.2} GB", d.kind, d.index, d.used_bytes() as f64 / 1e9,
+                    d.capacity_bytes as f64 / 1e9)).collect::<Vec<_>>().join(", "));
+        }
         Ok(())
     }
 

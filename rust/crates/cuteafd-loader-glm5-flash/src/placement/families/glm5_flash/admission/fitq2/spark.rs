@@ -62,10 +62,8 @@ impl Rank {
                     lifetime: resident,
                     bytes: reserve,
                     assumed: policy.spark_reserve.is_none(),
-                    source: format!(
-                        "spark{rank} {}",
-                        cuteafd_core::memory_layout::spark_runtime_reserve_group()
-                    ),
+                    // The plan recognizes the reserve by this name and does not add it again.
+                    source: cuteafd_core::memory_layout::spark_runtime_reserve_group().into(),
                 }),
             });
         }

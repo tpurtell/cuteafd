@@ -134,9 +134,16 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((view, manifest)) = fitq {
-            anyhow::ensure!(ranks == 2
-                && !options.host_embedding && options.decode_graphs && exlr8.is_none(),
-                "GLM Flash FITQ requires two RTX cards, GPU embedding and decode graphs");
+            if ranks == 1 {
+                let gb = |bytes: u64| bytes as f64 / 1e9;
+                let experts = report.fitq2.as_ref().context("missing FITQ inventory")?.routed_bytes;
+                let card = options.rtx_bytes.first().copied().unwrap_or(0);
+                anyhow::ensure!(expert_world > 0 || experts <= card, "GLM Flash FITQ requires two RTX cards: its experts alone take \
+                    {:.1} GB, {:.1} GB more than this card has", gb(experts), gb(experts - card));
+                anyhow::bail!("GLM Flash FITQ requires two RTX cards, also with its experts on Sparks");
+            }
+            anyhow::ensure!(!options.host_embedding && options.decode_graphs && exlr8.is_none(),
+                "GLM Flash FITQ requires GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             let programs = fitq2::installed_programs(options);
