@@ -6,8 +6,9 @@ use crate::families::ling33::{
     layers::{Kernel, Op, Schedule, Value as Field, Weight},
     scheduler::fixture::{on_cards, Launched, Rig, Setup, MARKS},
 };
-use crate::shared::prefill_pipeline::prefill_units;
+use crate::shared::{prefill_pipeline::prefill_units, qwen::scheduler::seal_appends};
 use clap::Parser;
+use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ling33::families::ling33::{testing::official_config, Ling33Config};
 use std::cell::Cell;
@@ -50,8 +51,10 @@ impl Taps for Painted<'_> {
     }
 }
 
-fn with_gpus(gpus: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 }, run)
+fn with_gpus(gpus: usize, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> { with_records(gpus, MlaKvLayout::Fp8, run) }
+
+fn with_records(gpus: usize, kv: MlaKvLayout, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    on_cards(Setup { gpus, waves: if kv.is_bms() { 1 } else { 2 }, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, run)
 }
 
 fn read(path: &Path) -> Result<(Value, Vec<u8>)> {
@@ -128,11 +131,14 @@ fn a_file_has_the_numbers_of_every_layer() -> Result<()> {
 }
 
 /// Every launch with its operands, and every copy between the GPUs, is the same with the dump and without it, in the same
-/// order. Without it the list has no taps.
+/// order. Without it the list has no taps. The decoded rows go over the end of a page, which BMS records seal there.
 #[test]
 fn the_launches_are_the_same_with_the_dump_and_without() -> Result<()> {
-    for gpus in [1, 2] {
-        with_gpus(gpus, |mut rig| {
+    const ROWS: usize = 130;
+    const FIRST: usize = ROWS - KEPT;
+    let text = || (0..ROWS as u32).map(|n| 3 + n % 200).collect::<Vec<_>>();
+    for (gpus, kv) in [1, 2].into_iter().flat_map(|gpus| [MlaKvLayout::Fp8, MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8].map(|kv| (gpus, kv))) {
+        with_records(gpus, kv, |mut rig| {
             let (fixture, library) = rig.fixture();
             let queued = |rig: &Rig<'_>, run: &mut dyn FnMut() -> Result<()>| -> Result<(Vec<Launched>, Vec<[usize; 5]>)> {
                 rig.backend.engine().drain()?;
@@ -154,15 +160,22 @@ fn the_launches_are_the_same_with_the_dump_and_without() -> Result<()> {
                     let mut request = backend.placement(pool.alloc(pools::units(ROWS)).context("units")?, 0);
                     if !decoded { return backend.prefill_tapped(&mut request, &tokens, 64, Vec::new(), &pool).map(drop); }
                     backend.prefill_device(&mut request, &tokens[..FIRST], 0, &pool)?;
-                    tokens[FIRST..].chunks(1).try_for_each(|token| backend.score_device(&mut [(&mut request, token)], &pool).map(drop))
+                    tokens[FIRST..].chunks(1).try_for_each(|token| {
+                        backend.score_device(&mut [(&mut request, token)], &pool)?;
+                        seal_appends(backend, UNIT_ROWS, [(&request, request.len - 1..request.len)])
+                    })
                 })?);
             }
+            // Rows 122 to 129 complete the second page: one seal for all MLA layers of a GPU, before the next row's first launch.
+            let seals = without[1].0.iter().enumerate().filter(|(_, launch)| launch.name.contains("bms_seal")).map(|(at, _)| at).collect::<Vec<_>>();
+            let prefilled = without[1].0.iter().rposition(|launch| launch.name.contains("prefill")).context("no prefill")?;
+            assert_eq!(seals.iter().filter(|&&at| at > prefilled).count(), if kv.is_bms() { 2 } else { 0 }, "{kv} on {gpus} GPUs");
             let recording = attach(&mut rig.backend);
             for (decoded, without) in [false, true].into_iter().zip(&without) {
                 let with = queued(&rig, &mut || record(&rig.backend, &recording, &text(), decoded, 0).map(drop))?;
                 assert!(!with.0.is_empty() && with.1.is_empty() == (gpus == 1));
                 // Which receive buffer an exchange uses goes on from call to call, so both have to begin with the same one.
-                assert!(with == *without, "other launches or copies on {gpus} GPUs, decoded {decoded}");
+                assert!(with == *without, "other launches or copies with {kv} on {gpus} GPUs, decoded {decoded}");
             }
             let tapped = &rig.backend.engine().list.ops;
             assert_eq!(tapped.iter().filter(|op| !matches!(op, Op::Tap { .. })).cloned().collect::<Vec<_>>(), plain);

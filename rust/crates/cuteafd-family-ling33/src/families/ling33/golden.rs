@@ -138,6 +138,12 @@ fn sizes_give_the_same_bits(launch: &Launch) -> bool {
     launch.activations().iter().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
 }
 
+/// Whether a prompt in two calls must give the bits of one call. With BMS records it cannot, wherever the cut is: the attention
+/// reads the last page of a call from its open rows, also where the call ends with a page and a unit, and that page is sealed
+/// behind it. A call that goes on seals the same page before the attention of the same unit, which then reads the i4 records
+/// (`bms::tests`, `a_call_that_ends_with_a_unit_reads_its_last_page_open`).
+fn cuts_give_the_same_bits(same_bits: bool, kv: cuteafd_core::MlaKvLayout) -> bool { same_bits && !kv.is_bms() }
+
 /// Up to how many rows of a unit the 16-bit routes do: the projections' programs attest one arithmetic route up to their
 /// `exact_row_cap` and pick their tiles by the rows of a launch above it, the rule that Ling 3 holds its prefill programs to
 /// (`decode_graph::require_exact_prefill_rows`). `None` if they attest a whole unit of `unit` rows.
@@ -159,8 +165,7 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool, 
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        // The last page of a call is read while it is open, so with BMS records a cut gives other bits on every route.
-        let cuts_must_match = same_bits && !args.engine.mla_kv_cache.is_bms();
+        let cuts_must_match = cuts_give_the_same_bits(same_bits, args.engine.mla_kv_cache);
         let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match, one_route_rows: one_route, prompts, prefill, decode,
             waves, decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
@@ -537,6 +542,8 @@ mod tests {
         // With INT8 prefill a cut only reports.
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
         assert!(plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, false, None)?.iter().all(|cases| !cases.cuts_must_match));
+        // And with BMS records, on the 16-bit routes too.
+        assert!(planned(&["--mla-kv-cache", "i4m"], 1 << 16, SIZES)?.iter().all(|cases| !cases.cuts_must_match));
         // Programs that keep one route up to 129 rows: every run knows it.
         let capped = plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, true, Some(129))?;
         assert!(capped.iter().all(|cases| cases.cuts_must_match && cases.one_route_rows == Some(129)) && long.one_route_rows.is_none());
@@ -734,28 +741,43 @@ mod tests {
     }
 
     /// With BMS records every case runs too: steps end with the page, proposed rows as well, and restores go on inside a page
-    /// from the cards and from main memory.
+    /// from the cards and from main memory. Of the cases that are gated with FP8 records all are gated here but one, the cut
+    /// at the end of a page.
     #[test]
     fn every_case_runs_with_bms_records() -> Result<()> {
         use crate::{families::ling33::prefix::tests::{served, with, HOST}, shared::prefix::budget::HostBudget};
-        for (gpus, kv) in [(1, cuteafd_core::MlaKvLayout::I4m), (2, cuteafd_core::MlaKvLayout::I4mRopeI8), (2, cuteafd_core::MlaKvLayout::I4m)] {
+        use cuteafd_core::MlaKvLayout::{Fp8, I4m, I4mRopeI8};
+        let mut fp8 = Vec::new();
+        for (gpus, kv) in [(1, Fp8), (1, I4m), (2, I4mRopeI8), (2, I4m)] {
+            let mut gates = Vec::new();
             on_cards(with(gpus, kv), |rig| {
                 let rig = rig.with_host(HOST);
                 let sizes = rig.backend.sizes();
-                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: false,
+                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: cuts_give_the_same_bits(true, kv),
                     one_route_rows: None, prompts: prompts(700), prefill, decode: 64, waves: 1, decode_rows: sizes.decode_rows, every_bucket: true,
                     resume_at: Vec::new(), tiers: vec![Tier::Device] };
                 let mut report = Report::new("ling33-golden");
                 let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
                 check_in_parts(&rig, &args, &[cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)], &mut report)?;
                 assert!(report.failed().is_empty(), "{kv} on {gpus} GPUs: {:?}", report.failed());
+                // The names of restores begin with the record, unless it is FP8.
+                let record = if kv == Fp8 { String::new() } else { format!("{} ", kv.label()) };
                 let names = report.checks.iter().map(|check| check.name.clone()).collect::<Vec<_>>();
                 for name in ["decode at 64 rows per step equals one row per step".to_owned(), "rows after a partial keep equal never having proposed the rejected ones".to_owned(),
-                    format!("{} restore at row 100 from the device tier", kv.label()), format!("{} restore at row 257 from the host tier, then 100 prefilled and 16 decoded rows", kv.label())] {
+                    format!("{record}restore at row 100 from the device tier"), format!("{record}restore at row 257 from the host tier, then 100 prefilled and 16 decoded rows")] {
                     assert!(names.contains(&name), "{name} missing from {names:?}");
                 }
+                let of = |gated: bool| report.checks.iter().filter(|check| check.gated == gated && !check.skipped)
+                    .map(|check| if record.is_empty() { check.name.clone() } else { check.name.replace(&record, "") }).collect::<Vec<_>>();
+                gates = of(true);
+                let cuts = ["prefill in two calls, cut at row 256", "prefill in two calls, cut at row 383", "across an index page: prefill in two calls, cut at row 127"];
+                assert_eq!(of(false), cuts[usize::from(!kv.is_bms())..], "what {kv} on {gpus} GPUs reports only");
                 Ok(())
             })?;
+            if kv == Fp8 { fp8 = gates; continue; }
+            fp8.retain(|name| name != "prefill in two calls, cut at row 256");
+            assert_eq!(gates, fp8, "what {kv} on {gpus} GPUs gates");
+            assert_eq!(gates.len(), 111);
         }
         Ok(())
     }

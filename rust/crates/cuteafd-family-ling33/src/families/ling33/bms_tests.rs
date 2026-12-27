@@ -297,6 +297,68 @@ fn every_page_is_sealed_from_its_own_rows_before_it_is_read_again() -> Result<()
     Ok(())
 }
 
+/// Why the self-test gates no prompt in two calls with BMS records, not even one that is cut where a unit ends: a call of 512 rows
+/// and one that goes on run rows 256 to 511 as the same unit, but only the one that goes on seals the last page before the
+/// attention. The other one reads it from its open rows, and seals it behind (`seals_lie_around_the_attention...`).
+#[test]
+fn a_call_that_ends_with_a_unit_reads_its_last_page_open() -> Result<()> {
+    use crate::{families::ling33::bms, shared::bms_seal::{BmsSeal, FROM_STAGING}};
+    let (pages, limits) = ([11, 4, 7], prefill::Limits { rows: 256, waves: 1, logit_rows: 64 });
+    let last = |rows: usize| -> Result<_> {
+        let positions = text_positions(0, rows);
+        let units = prefill::units(&[Span { slot: 2, units: &pages, start: 0, rows, positions: &positions }], &limits, 1, 1, true)?;
+        assert_eq!(units[1].rows, 256..512, "a call of {rows} rows");
+        bms::unit(&[Span { slot: 2, units: &pages, start: 256, rows: 256, positions: &positions[3 * 256..3 * 512] }], &[rows])
+    };
+    // The unit's pages: the first three from the rows of the launch, on either way.
+    let page = |n: u32, start: i32| BmsSeal { slot: 2, unit: 4, row: 64 * n, start };
+    let first = [page(0, 0), page(1, 64), page(2, 128)];
+    let ((ends, ending), (goes_on, going)) = (last(512)?, last(768)?);
+    assert_eq!(ending.lists(), [&first[..], &[page(3, FROM_STAGING)]]);
+    assert_eq!(going.lists(), [&[&first[..], &[page(3, 192)]].concat()[..], &[]]);
+    // And only the call that ends has the page's rows in the open page.
+    assert_eq!((ends, goes_on), ([vec![-1; 192], vec![2; 64]].concat(), vec![-1; 256]));
+    Ok(())
+}
+
+/// What `--dump-decode` runs row by row, over the end of a page, leaves the bytes that a served request has: every attention
+/// reads the full pages sealed ([`Memory::run`]), and the pages of both are the same in the end.
+#[test]
+fn a_dump_seals_the_pages_that_its_rows_complete() -> Result<()> {
+    use crate::shared::qwen::scheduler::score_appended;
+    for (gpus, kv) in setups().filter(|(_, kv)| kv.is_bms()) {
+        on_cards(with(gpus, kv), |mut rig| {
+            let tokens = prompt(132, 6);
+            let (mut served, mut dumped) = (rig.request(0, 132)?, rig.request(1, 132)?);
+            let pool = std::mem::replace(&mut rig.pages, RefPagePool::new(1, UNIT_ROWS));
+            let mut memory = Memory::new(&rig);
+            for request in [&mut served, &mut dumped] { memory.prefill(&mut [(request, &tokens[..124])])?; }
+            for (at, token) in tokens.chunks(1).enumerate().skip(124) {
+                memory.step(&pool, &mut [(&mut served, token, 1)], false)?;
+                memory.extend(1, token);
+                memory.step = vec![Share { slot: 1, units: dumped.pages.clone(), rows: at..at + 1, end: at + 1 }];
+                rig.record()?;
+                score_appended(&rig.backend, &mut dumped, token, &pool)?.context("no logits")?;
+                memory.run_all().with_context(|| format!("row {at} of the dump"))?;
+                memory.check(&dumped).with_context(|| format!("the dump behind row {at}"))?;
+            }
+            memory.check(&served)?;
+            let stride = kv.page_bytes(64, PAGE_ROWS);
+            for n in 0..2 {
+                let (gpu, bank) = memory.bank(n)?;
+                let read = |request: &Placement, page: usize, bytes: usize| -> Result<Vec<u8>> {
+                    Ok(memory.at(gpu, bank + pools::record_page(&request.pages, page) as usize * stride, bytes)?.to_vec())
+                };
+                for (page, bytes) in [(0, stride), (1, stride), (2, 4 * kv.record_bytes_for(512, 64))] {
+                    ensure!(read(&served, page, bytes)? == read(&dumped, page, bytes)?, "page {page} of MLA layer {n}");
+                }
+            }
+            Ok(())
+        }).with_context(|| format!("{kv} on {gpus} GPUs"))?;
+    }
+    Ok(())
+}
+
 /// Each seal of the list, and each layer's place for its open rows, is missed when it is wrong.
 #[test]
 fn a_list_with_a_mistake_is_noticed() -> Result<()> {
