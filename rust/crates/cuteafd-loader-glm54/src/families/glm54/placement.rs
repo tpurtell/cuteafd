@@ -34,17 +34,39 @@ pub const LANES: u64 = 1;
 pub struct Draft {
     pub drafter: LoopDrafter,
     pub arena: WeightArenaLayout,
-    /// The weight file, which is read as a whole.
-    pub file_bytes: u64,
+    load: DraftLoad,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DraftLoad {
+    Mount { file_bytes: u64, upload: usize },
+    Push { staging: usize, upload: usize },
+}
+
+impl DraftLoad {
+    fn new(drafter: &LoopDrafter) -> anyhow::Result<Self> {
+        use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+        use cuteafd_loader_plan::draft_physical::GqaLoad;
+        // Startup calls load_alone on the drafter, independently of the target's transfer.
+        let snapshot = &drafter.snapshot;
+        let push = required_namespace(snapshot, namespace(snapshot))?.is_some();
+        let load = GqaLoad::new(snapshot, &drafter.config, drafter.representation, 0, 1, push)?;
+        Ok(if push {
+            Self::Push { staging: load.push_staging_bytes, upload: load.sync_upload_bytes }
+        } else {
+            let file_bytes = std::fs::metadata(snapshot.join("model.safetensors"))?.len();
+            Self::Mount { file_bytes, upload: load.sync_upload_bytes }
+        })
+    }
 }
 
 impl Draft {
     pub fn new(drafter: LoopDrafter) -> anyhow::Result<Self> {
         let home = usize::from(drafter.home == DraftHome::Gpu1);
         let arena = WeightArenaLayout::new(format!("glm54/draft/{home}"), drafter.weights.iter().cloned())?;
-        let file_bytes = std::fs::metadata(drafter.snapshot.join("model.safetensors"))
-            .with_context(|| format!("the weights of the drafter in {}", drafter.snapshot.display()))?.len();
-        let draft = Self { drafter, arena, file_bytes };
+        let load = DraftLoad::new(&drafter)
+            .with_context(|| format!("loading the drafter in {}", drafter.snapshot.display()))?;
+        let draft = Self { drafter, arena, load };
         let removed: u64 = draft.drafter.layout.owners().iter().filter(|owner| draft.in_arena(&owner.id)).map(|owner| owner.bytes).sum();
         anyhow::ensure!(removed == draft.arena.payload_bytes() as u64,
             "the drafter's weights take {removed} bytes, and its arena has {}", draft.arena.payload_bytes());
@@ -58,7 +80,7 @@ impl Draft {
         id == "markov_norms" || self.drafter.layout.weight_owners().any(|owner| owner.id == id)
     }
 
-    fn components(&self, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    fn components(&self, gpus: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let location = self.location();
         let mut out = weight_arena_components(&self.arena, location, Lifetime::RESIDENT, maximum, MemoryKind::DrafterWeights)?;
         for owner in self.drafter.layout.allocations("", location) {
@@ -67,21 +89,43 @@ impl Draft {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             out.push(Component::allocation(Allocation { id: format!("glm54.draft.{id}"), ..owner }, bytes, false, maximum));
         }
-        // Matrices that run in FP8 are converted on the card, one after the other.
+        // The target is loaded before Drafter::start. Both routes retire their staging before readiness.
         let load = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
-        let members = self.drafter.layout.weight_owners().filter_map(|owner| {
-            let matrix = owner.id.strip_suffix(".values")?;
-            Some(Allocation::buffer(format!("glm54.draft.load.{matrix}"), location, (2 * owner.bytes).max(256), load,
-                Category::Staging, "BF16 source of an FP8 drafter matrix"))
-        }).collect::<Vec<_>>();
-        if !members.is_empty() {
-            let group = Sequential { id: "glm54.draft.load".into(), members };
-            out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
-                kind: ComponentKind::Sequential(group) });
-        }
-        // The file is read while the target loads.
-        out.extend(allowance(Location::HOST, self.file_bytes, Lifetime { first: Phase::Load, last: Phase::DraftLoad },
-            "the drafter's weight file".into(), false, maximum));
+        let upload = match self.load {
+            DraftLoad::Mount { file_bytes, upload } => {
+                out.extend(allowance(Location::HOST, file_bytes, load, "the drafter's weight file".into(), false, maximum));
+                // Each joined BF16 source retires once its conversion has drained.
+                let members = self.drafter.layout.weight_owners().filter_map(|owner| {
+                    let matrix = owner.id.strip_suffix(".values")?;
+                    Some(Allocation::buffer(format!("glm54.draft.load.{matrix}"), location, (2 * owner.bytes).max(256), load,
+                        Category::Staging, "BF16 source of an FP8 drafter matrix"))
+                }).collect::<Vec<_>>();
+                if !members.is_empty() {
+                    let group = Sequential { id: "glm54.draft.load".into(), members };
+                    out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(group.peak(), maximum),
+                        kind: ComponentKind::Sequential(group) });
+                }
+                upload
+            }
+            DraftLoad::Push { staging, upload } => {
+                use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
+                use cuteafd_loader_placement::shared::dense_read::{DEVICE_STAGING_OWNER, STEP_BYTES};
+                let ring = RegisteredRing::registered_bytes(DEFAULT_SLOTS, DEFAULT_SLOT_BYTES).map_err(refusal)?;
+                for rank in 0..gpus {
+                    out.extend(buffer(format!("glm54.draft.load.ring.{rank}"), Location::PINNED, ring as u64,
+                        load, Category::Staging, "drafter push receive ring", maximum));
+                }
+                if staging > 0 {
+                    out.extend(buffer("glm54.draft.load.steps", Location::PINNED, staging as u64, load,
+                        Category::Staging, "drafter push transform pool", maximum));
+                    out.extend(buffer("glm54.draft.load.scratch", location, STEP_BYTES as u64, load,
+                        Category::Staging, DEVICE_STAGING_OWNER, maximum));
+                }
+                upload
+            }
+        };
+        out.extend(buffer("glm54.draft.load.sync_h2d", Location::PINNED, upload as u64, load,
+            Category::Staging, "synchronous drafter uploads", maximum));
         for demand in &self.drafter.bridge {
             let lifetime = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };
             if demand.group == "DFlash bridge exchange" {
@@ -545,7 +589,7 @@ impl Recipe for Glm54Inputs {
         let maximum = self.maximum_pages();
         let mut components = Vec::new();
         for gpu in 0..self.gpus() { components.extend(self.card(gpu, maximum)?); }
-        if let Some(draft) = &self.draft { components.extend(draft.components(maximum)?); }
+        if let Some(draft) = &self.draft { components.extend(draft.components(self.gpus(), maximum)?); }
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
