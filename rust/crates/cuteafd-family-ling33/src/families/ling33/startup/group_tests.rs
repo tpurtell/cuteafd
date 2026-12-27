@@ -109,6 +109,28 @@ fn one_card_with_experts_and_one_without_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// The plan has one charge for each Spark, by rank. No bank leaves a Spark empty today.
+#[test]
+fn a_spark_without_experts_keeps_its_place() -> Result<()> {
+    let package = package(BPW4, |_| false);
+    package.mark();
+    let planned = [plan(&package, 0, 1)];
+    let group = Group::new([planned[0].card(&package)], package.expected.clone());
+    let sparks = |empty: Option<usize>| -> Result<Vec<u64>> {
+        let mut experts = experts::<1>(&package, 0, 4);
+        if let Some(rank) = empty { experts.sparks[rank].clear(); }
+        Ok(Receivers::plan(&group, &experts)?.sparks)
+    };
+    let full = sparks(None)?;
+    assert!(full.len() == 4 && full.iter().all(|&bytes| bytes > 0), "{full:?}");
+    for empty in 0..4 {
+        let mut expected = full.clone();
+        expected[empty] = 0;
+        assert_eq!(sparks(Some(empty))?, expected);
+    }
+    Ok(())
+}
+
 /// SparkNest's namespace decides, and nothing that goes wrong in it leads back to the mount.
 #[test]
 fn a_push_that_cannot_run_is_refused_by_name() -> Result<()> {

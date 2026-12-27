@@ -91,7 +91,7 @@ when idle. The last column is for a checkpoint that is read through the mount; a
 - **The limit of weights per card (`--coordinator-weight-budget-gib`) decides how many layers two cards take.** `cuteafd plan` and the launcher
   use the memory of the card, 94.97 GiB, and so does a `serve-ling33` that is started by hand.
 - A smaller KV pool leaves room for one more layer: 20 on two cards with 1,048,576 tokens.
-- [The drafter](#the-drafter) runs with this checkpoint too, but has done so only with stand-in kernels on the CPU. It takes the same memory of its
+- [The drafter](#the-drafter) runs with this checkpoint too: [results](#the-original-checkpoint-on-2-rtx-and-4-sparks). It takes the same memory of its
   card as with a FITQ package, so with it the plan has 17 layers on two cards (100.5 GiB on each of 4 Sparks) and 5 on one with 5 or 6 Sparks.
   1 RTX + 4 Sparks doesn't fit with it.
 - The cards run one of the two expert packages, so they can't hold layers of both groups. `RTX_EXPERT_LAYERS` with more than
@@ -289,9 +289,17 @@ Each Spark kept 96.7 GB. The machine with the cards was busy with other work:
 
 The mounted start missed the goal of 2 GB/s.
 
-**What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card; the drafter;
-the prefix cache and its restores; vision; decode graphs; more than 4 requests at once; key/value records other than `fp8`; a start through
-`run.sh`.
+**With the drafter**, on the same day and in the same layout, commit `9ed83e218c`, SparkInfer `f515da0d`, 16 sequences and the plan's own pool and layers:
+
+- 17 expert layers on the cards instead of 19. 1,291 of 2,047 proposed tokens were accepted. In one long answer the first proposed token was
+  right in 129 of 192 rounds (67%), with 49.9 tokens/s against 38.1 without the drafter: one run each, no benchmark.
+- The texts are the same with and without the drafter at the same placement; `auto` puts fewer expert layers on the cards with the drafter,
+  and that can change the wording.
+- One start through `run.sh` with the drafter and `VISION=auto` had the image tower on a Spark. Two texts and one picture with a question
+  were answered correctly. A picture without a question was described correctly in the thought, which then reached the limit of 1,024 tokens.
+
+**What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
+a hit in the prefix cache and its restores; video; decode graphs; more than 4 requests at once; key/value records other than `fp8`.
 
 ### Distance from an FP32 reference
 

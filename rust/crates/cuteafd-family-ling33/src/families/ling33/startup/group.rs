@@ -72,7 +72,7 @@ pub struct Receivers<const N: usize> {
     pub charges: Vec<Allocation>,
     /// What the cards' experts add.
     pub expert_charges: Vec<Allocation>,
-    /// Host bytes of each Spark's receiver, which are gone before the Spark allocates what it serves with.
+    /// Host bytes of each Spark's receiver, by rank and 0 without experts, which are gone before the Spark allocates what it serves with.
     pub sparks: Vec<u64>,
     /// Host bytes of each card's dense receiver.
     pub dense: [usize; N],
@@ -125,7 +125,8 @@ impl<const N: usize> Receivers<N> {
             sets.push(RtxSet::new(snapshot, layers.clone().into(), experts.admitted[rank], push.tail_bytes(), push.pinned_bytes())
                 .with_context(|| format!("experts of card {rank}"))?);
         }
-        let sparks = experts.sparks.iter().filter(|layers| !layers.is_empty()).map(|layers| {
+        let sparks = experts.sparks.iter().map(|layers| {
+            if layers.is_empty() { return Ok(0); }     // one entry for each Spark, as the plan counts them
             let plans = layers.iter().collect::<Vec<_>>();
             let push = RoutedPush::new(&plans, 0)?;
             Ok(u64::try_from(push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(snapshot)?)?)
