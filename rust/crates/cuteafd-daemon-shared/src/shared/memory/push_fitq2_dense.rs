@@ -320,7 +320,7 @@ impl Recipe {
             }
         }
         pinned = pinned
-            .max(push_finish::window(matrices.iter().flat_map(Matrix::pieces).map(|(piece, _)| piece))?);
+            .max(push_finish::window(matrices.iter().flat_map(Matrix::pieces).map(|(piece, _)| Ok(piece)))?);
         let mut recipe = Self {
             local: Vec::new(),
             fixes: Vec::new(),
@@ -333,7 +333,7 @@ impl Recipe {
             tail,
             pinned,
         };
-        recipe.pinned = pinned.max(push_finish::window(recipe.reordered()?.into_iter().map(|(piece, _)| piece))?);
+        recipe.pinned = pinned.max(push_finish::window(recipe.reordered().map(|piece| Ok(piece?.0)))?);
         if let Some(selected) = selected {
             recipe.select(view, layout, &encoded, selected)?;
         } else {
@@ -529,16 +529,17 @@ impl Recipe {
     }
 
     /// The tiles that need another order than the package's, in the blocks that one thread takes at a time.
-    fn reordered(&self) -> Result<Vec<(Piece, &Projection)>> {
-        let mut pieces = Vec::new();
-        for (p, start) in &self.projections {
-            let Some(width) = block(p)? else { continue };
-            pieces.extend((0..p.tiles_bytes).step_by(width).map(|pos| {
+    fn reordered(&self) -> impl Iterator<Item = Result<(Piece, &Projection)>> {
+        self.projections.iter().flat_map(|(p, start)| {
+            let (width, error) = match block(p) {
+                Ok(width) => (width, None),
+                Err(error) => (None, Some(Err(error))),
+            };
+            error.into_iter().chain(width.into_iter().flat_map(move |width| (0..p.tiles_bytes).step_by(width).map(move |pos| {
                 let bytes = width.min(p.tiles_bytes - pos);
-                (Piece { at: start + pos, read: bytes, write: bytes }, p)
-            }));
-        }
-        Ok(pieces)
+                Ok((Piece { at: start + pos, read: bytes, write: bytes }, p))
+            })))
+        })
     }
 
     /// Compute demand before a host budget exists. Use the exact tail size as
@@ -731,10 +732,10 @@ impl PushDestination for Receiver<'_, '_> {
                 Ok(())
             })?;
             // The mounted loader decodes the same matrices with several threads too.
-            let matrices = recipe.matrices.iter().flat_map(Matrix::pieces).collect::<Vec<_>>();
             let tail = arena.validation();
-            step(id, "core: decode matrices to BF16", matrices.iter().map(|(piece, _)| piece.write).sum(), || {
-                push_finish::rewrite(arena, &stream, &mut scratch, &matrices, |(e, rows), packed, out| {
+            step(id, "core: decode matrices to BF16", recipe.matrices.iter().map(|e| 2 * e.rows * e.cols).sum(), || {
+                let matrices = recipe.matrices.iter().flat_map(Matrix::pieces).map(Ok);
+                push_finish::rewrite(arena, &stream, &mut scratch, matrices, |(e, rows), packed, out| {
                     let scales = &tail[e.tail..];
                     match &e.rotated {
                         Some((decoder, signs)) => decoder.decode(
@@ -775,9 +776,9 @@ impl PushDestination for Receiver<'_, '_> {
                 }
                 Ok(())
             })?;
-            let tiles = recipe.reordered()?;
-            step(id, "core: order of the tiles", tiles.iter().map(|(piece, _)| piece.read).sum(), || {
-                push_finish::rewrite(arena, &stream, &mut scratch, &tiles, |p, raw, out| {
+            let tiles = recipe.projections.iter().filter(|(p, _)| p.tile_transform != Transform::Planar);
+            step(id, "core: order of the tiles", tiles.map(|(p, _)| p.tiles_bytes).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, recipe.reordered(), |p, raw, out| {
                     if p.tile_transform != Transform::Plain8LaneOrder {
                         return raw.chunks_exact(p.tile_bytes).zip(out.chunks_exact_mut(p.tile_bytes))
                             .try_for_each(|(raw, tile)| Ok(stage_tile_words_into(p.marker, raw, tile)?));

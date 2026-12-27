@@ -146,24 +146,27 @@ impl<'a> Fitq2RoutedSigns<'a> {
         self.slices.iter().map(|slice| slice.selected.len() * 2).sum::<usize>().min(most).max(self.scratch_bytes)
     }
 
-    /// After checked delivery and drain. Scratch is filled with as many signs as fit, then the
-    /// writer gets their destinations, each with its bytes in the slice. It must have consumed
-    /// the bytes when it returns, including on failure, since scratch is reused.
+    /// After checked delivery and drain. Up to `most` bytes of signs go into scratch, which may be
+    /// larger, and a record above `most` goes alone. Then the writer gets their destinations, each
+    /// with its bytes in the slice. It must have consumed the bytes when it returns, including on
+    /// failure, since scratch is reused.
     pub fn initialize(
         &self,
         tail: &[u8],
         scratch: &mut [u8],
+        most: usize,
         mut write: impl FnMut(&[(Destination, Range<usize>)], &[u8]) -> Result<()>,
     ) -> Result<()> {
         ensure!(
             tail.len() == self.packed_bytes && scratch.len() >= self.scratch_bytes,
             "wrong FITQ sign buffer size"
         );
+        let most = most.min(scratch.len());
         let mut used = 0;
         let mut writes = Vec::new();
         for slice in &self.slices {
             let bytes = slice.selected.len() * 2;
-            if used + bytes > scratch.len() {
+            if used > 0 && used + bytes > most {
                 write(&writes, &scratch[..used])?;
                 writes.clear();
                 used = 0;
@@ -377,6 +380,32 @@ impl Builder {
     }
 }
 
+/// The scratch is shared with the tiles and far larger than a batch of signs may be. A record above the limit goes alone.
+#[test]
+fn sign_batches_keep_their_limit_in_a_large_scratch() -> Result<()> {
+    let tail = (0..128u32).map(|i| (i * 37 % 251) as u8).collect::<Vec<_>>();
+    let at = |offset| Destination { rank: 0, offset, bytes: 0 };
+    let mut next = 0;
+    let slices = [64, 64, 512, 64, 32].map(|len| {
+        next += len;
+        SignSlice { packed: 0..128, total: 1024, selected: next - len..next, destinations: vec![at(2 * (next - len) as u64)] }
+    });
+    let signs = Fitq2RoutedSigns { arena: at(0), parts: vec![], slices: slices.into(), packed_bytes: 128, scratch_bytes: 1024 };
+    let mut want = vec![0; 2 * next];
+    unpack_signs_f16_range_into(&tail, 1024, 0..next, &mut want)?;
+    for (scratch, most, batches) in [(4096, 256, vec![256, 1024, 192]), (4096, 1 << 20, vec![2 * next]), (1024, 1 << 20, vec![256, 1024, 192])] {
+        let (mut found, mut sizes) = (vec![0; 2 * next], vec![]);
+        signs.initialize(&tail, &mut vec![0; scratch], most, |writes, data| {
+            sizes.push(data.len());
+            for (dst, range) in writes { found[dst.offset as usize..][..range.len()].copy_from_slice(&data[range.clone()]); }
+            Ok(())
+        })?;
+        assert_eq!(sizes, batches, "scratch {scratch}, at most {most}");
+        assert!(found == want);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires FITQ_QWEN4_SNAPSHOT in a real SparkNest namespace"]
 fn real_fitq2_routed_matrices() -> Result<()> {
@@ -489,16 +518,16 @@ fn real_fitq2_routed_matrices() -> Result<()> {
         let mut scratch = vec![0; signs.scratch_bytes()];
         assert!(
             signs
-                .initialize(&tail[1..], &mut scratch, |_, _| unreachable!())
+                .initialize(&tail[1..], &mut scratch, 1 << 20, |_, _| unreachable!())
                 .is_err()
         );
         assert!(
             signs
-                .initialize(&tail, &mut scratch[1..], |_, _| unreachable!())
+                .initialize(&tail, &mut scratch[1..], 1 << 20, |_, _| unreachable!())
                 .is_err()
         );
         let mut actual = HashMap::new();
-        signs.initialize(&tail, &mut scratch, |writes, data| {
+        signs.initialize(&tail, &mut scratch, 1 << 20, |writes, data| {
             for (dst, range) in writes {
                 assert_eq!(dst.rank, arena.rank);
                 assert_eq!(dst.bytes, range.len() as u64);
@@ -509,7 +538,7 @@ fn real_fitq2_routed_matrices() -> Result<()> {
         // A larger window changes how often the writer is called, not what is written.
         let mut window = vec![0; signs.window_bytes(1 << 20)];
         let (mut calls, mut wide) = (0, HashMap::new());
-        signs.initialize(&tail, &mut window, |writes, data| {
+        signs.initialize(&tail, &mut window, 1 << 20, |writes, data| {
             calls += 1;
             wide.extend(writes.iter().map(|(dst, range)| (dst.offset, data[range.clone()].to_vec())));
             Ok(())

@@ -12,7 +12,7 @@ use cuteafd_loader_io::formats::fitq2::{
     TileWordTransform, fitq2_marker_tile_bytes, stage_tile_words_into, tile_word_transform,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::{RoutedLayerStaging, rank_arena_layout},
+    formats::fitq2::{RoutedLayerStaging, RoutedProjectionSource, rank_arena_layout},
     push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
     serving_capacity::WeightArenaLayout,
 };
@@ -154,6 +154,11 @@ impl RtxSet {
     }
 }
 
+/// The projections whose tiles do not land in their final word order.
+fn moved(layer: &RoutedLayerStaging) -> impl Iterator<Item = &RoutedProjectionSource> {
+    layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
+}
+
 pub struct RoutedPush<'a> {
     layers: &'a [&'a RoutedLayerStaging],
     layout: WeightArenaLayout,
@@ -203,26 +208,30 @@ impl<'a> RoutedPush<'a> {
             signs,
             pinned,
         };
-        push.pinned = pinned.max(push_finish::window(push.reordered()?.into_iter().map(|(piece, _)| piece))?);
+        push.pinned = pinned.max(push_finish::window(push.reordered().map(|piece| Ok(piece?.0)))?);
         Ok(push)
     }
 
     /// The tiles that need another word order than the package's, with their marker and their size, in the order of the
-    /// arena. Both tile orders land at their final positions, only the words within a tile move.
-    fn reordered(&self) -> Result<Vec<(Piece, (u32, usize))>> {
-        let mut pieces = Vec::new();
-        for layer in self.layers {
-            for p in layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar) {
-                let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+    /// arena: the layers follow each other there, so only one layer's projections are sorted at a time. Both tile orders
+    /// land at their final positions, only the words within a tile move.
+    fn reordered(&self) -> impl Iterator<Item = Result<(Piece, (u32, usize))>> + use<'_, 'a> {
+        self.layers.iter().flat_map(move |layer| {
+            let places = moved(layer).map(|p| Ok((self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?, p)))
+                .collect::<Result<Vec<_>>>();
+            let (mut places, error) = match places {
+                Ok(places) => (places, None),
+                Err(error) => (Vec::new(), Some(Err(error))),
+            };
+            places.sort_unstable_by_key(|(at, _)| *at);
+            error.into_iter().chain(places.into_iter().flat_map(|(at, p)| {
                 let width = BLOCK / p.tile_bytes * p.tile_bytes;
-                pieces.extend((0..p.tiles_bytes).step_by(width).map(|pos| {
+                (0..p.tiles_bytes).step_by(width).map(move |pos| {
                     let bytes = width.min(p.tiles_bytes - pos);
-                    (Piece { at: at + pos, read: bytes, write: bytes }, (p.marker, p.tile_bytes))
-                }));
-            }
-        }
-        pieces.sort_unstable_by_key(|(piece, _)| piece.at);
-        Ok(pieces)
+                    Ok((Piece { at: at + pos, read: bytes, write: bytes }, (p.marker, p.tile_bytes)))
+                })
+            }))
+        })
     }
 
     pub fn device_bytes(&self) -> usize {
@@ -370,7 +379,7 @@ impl<'a> RoutedPush<'a> {
             // weights and scale guards, even the portion after a Q header.
             step(id, "experts: zero the padding", 0, || arena.zero_padding())?;
             step(id, "experts: signs", self.signs.packed_bytes(), || {
-                self.signs.initialize(arena.validation(), scratch.bytes_mut(), |writes, data| {
+                self.signs.initialize(arena.validation(), scratch.bytes_mut(), SIGNS, |writes, data| {
                     ensure!(data.as_ptr() == window.ptr.cast::<u8>(), "FITQ signs outside pinned scratch");
                     push_finish::scatter(&stream, window, writes.iter().map(|(dst, range)| {
                         let at = usize::try_from(dst.offset)?;
@@ -391,9 +400,9 @@ impl<'a> RoutedPush<'a> {
                 }
                 Ok(())
             })?;
-            let tiles = self.reordered()?;
-            step(id, "experts: word order of the tiles", tiles.iter().map(|(piece, _)| piece.read).sum(), || {
-                push_finish::rewrite(arena, &stream, &mut scratch, &tiles, |&(marker, tile), raw, out| {
+            let tiles = self.layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum();
+            step(id, "experts: word order of the tiles", tiles, || {
+                push_finish::rewrite(arena, &stream, &mut scratch, self.reordered(), |&(marker, tile), raw, out| {
                     raw.chunks_exact(tile).zip(out.chunks_exact_mut(tile))
                         .try_for_each(|(raw, out)| Ok(stage_tile_words_into(marker, raw, out)?))
                 })
@@ -806,6 +815,29 @@ mod tests {
         Ok(())
     }
 
+    /// Only one layer at a time is sorted, yet the tiles of a rank come in the order of its arena, each block once.
+    #[test]
+    fn tiles_of_two_layers_come_in_the_order_of_the_arena() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        let dir = tempfile::tempdir()?;
+        write_routed_code_fixture(dir.path(), 256, 256,
+            &[&[("fq4", "fq3"), ("fq6", "fq4"), ("fq3", "fq6")], &[("fq6", "fq4"), ("fq4", "fq4"), ("fq3", "fq3")]])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let layer = |index: usize| plan_routed_layer_staging_abi(&view, &format!("model.layers.{index}.mlp"), 2, 0, 1, 0, false,
+            false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots);
+        let (first, second) = (layer(0)?, layer(1)?);
+        let layers = [&first, &second];
+        let push = RoutedPush::new(&layers, 0)?;
+        let pieces = push.reordered().map(|piece| Ok(piece?.0)).collect::<Result<Vec<_>>>()?;
+        let bytes = layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum::<usize>();
+        ensure!(layers.iter().all(|layer| moved(layer).count() == 6), "the fixture has other codes");
+        let planned = layers.iter().flat_map(|layer| moved(layer).map(|p| push.offset(layer, &p.tiles_buffer, p.tiles_offset, 1)));
+        ensure!(!planned.collect::<Result<Vec<_>>>()?.is_sorted(), "the projections are in the order of the arena already");
+        ensure!(pieces.windows(2).all(|two| two[0].at + two[0].read <= two[1].at), "out of order");
+        assert_eq!(pieces.iter().map(|piece| piece.read).sum::<usize>(), bytes);
+        Ok(())
+    }
+
     /// The smallest window and the full one finish a rank alike, and no rank is ready after a failed copy: what the group
     /// commits on is the return of `initialize`, so every batch must have arrived by then.
     #[test]
@@ -863,7 +895,8 @@ mod tests {
             // One record of signs, one block of tiles or one table at a time.
             let mut words = 0;
             routed_initial_words(&layer, |_, w| { words = words.max(w.len() * 4); Ok(()) })?;
-            let blocks = plan.reordered()?.iter().map(|(piece, _)| piece.read + piece.write).max().unwrap_or(0);
+            let blocks = plan.reordered().map(|piece| piece.map(|(piece, _)| piece.read + piece.write))
+                .try_fold(0, |most, bytes| anyhow::Ok(most.max(bytes?)))?;
             plan.pinned = plan.signs.scratch_bytes().max(words).max(blocks);
             ensure!(plan.pinned < full, "the fixture has one record only");
             let small = image(plan.initialize(deliver()?, plan.pinned)?)?;
@@ -871,6 +904,9 @@ mod tests {
             fixture.fail_h2d_after(&library, i32::try_from(spans.len() - 1)?)?;
             ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a failed copy left a ready rank");
             fixture.fail_h2d_after(&library, -1)?;
+            fixture.fail_h2d_async_after(&library, 1)?;
+            ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a half-queued batch of signs left a ready rank");
+            fixture.fail_h2d_async_after(&library, -1)?;
         }
         Ok(())
     }
