@@ -21,6 +21,16 @@ pub const REVISION: &str = "2e5428869729d8afd7824b06d88c531d06593a92";
 /// The model the drafter names as its target. Quantized copies of it keep its layers and vocabulary.
 pub const TARGET: &str = "LiquidAI/LFM3-1.7B";
 
+/// The engine's name for the drafter's weight arena.
+pub const ARENA: &str = "lfm3/draft/0";
+
+/// The record a speculative verify step of `rows` rows keeps of its gated convolution inputs: one BF16 row of the
+/// hidden width per step row and conv layer. Accepting commits a prefix of each sequence's rows into its state.
+pub fn conv_replay_bytes(target: &Config, rows: usize) -> usize {
+    let layers = target.layer_types.iter().filter(|kind| **kind == super::Layer::Conv).count();
+    layers * rows * target.hidden_size * 2
+}
+
 /// Why two cards serve LFM3 without its drafter.
 pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied embedding and output head are split by \
     vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
@@ -173,6 +183,65 @@ mod tests {
         let mut no_pad = raw.clone();
         no_pad.as_object_mut().unwrap().remove("pad_token_id");
         assert!(refused(&|_| {}, &no_pad).contains("pad token"));
+    }
+
+    #[test]
+    fn plan_charges_the_drafter_on_one_card_and_leaves_the_target_owners_as_they_were() -> Result<()> {
+        use crate::placement::families::lfm3 as placement;
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        use cuteafd_loader_placement::{placement::graph_reserve, placement::planner as p};
+        let checkpoint = crate::families::lfm3::tests::synthetic_checkpoint();
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+            id: id.into(), locations, physical_bytes: 32 << 30, logical_bytes: 32 << 30, headroom: 1 << 30,
+            baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+        };
+        let solve = |world: usize, drafter: Option<&Drafter>| {
+            let graphs = (0..world).map(graph_reserve::disabled).collect::<Vec<_>>();
+            let mut budgets = (0..world)
+                .map(|rank| budget(&format!("rtx{rank}"), vec![p::Location::coordinator(rank as u8)])).collect::<Vec<_>>();
+            budgets.push(budget("host", vec![p::Location::HOST, p::Location::PINNED]));
+            MemoryPolicy::default().scoped(|| placement::solve(&checkpoint, placement::Settings {
+                formats: crate::families::lfm3::cache::KvFormats::default(), context: p::Context::pinned(8192),
+                pool: Some(32768), target: None, slots: 4, rows: 4096, head_rows: 64, mark_slots: 4,
+                device_sampling: true, peer_diagnostics: false,
+                weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                graphs: &graphs, drafter }, budgets, 64 << 20))
+        };
+        let alone = solve(1, None)?;
+        let owners = |plan: &p::ResolvedPlan| plan.facts.allocations.iter()
+            .map(|owner| (owner.id.clone(), owner.location, owner.bytes)).collect::<Vec<_>>();
+        assert!(owners(&alone).iter().all(|(id, ..)| !id.contains("draft") && !id.contains("conv-replay")));
+        for fp8 in [Some(false), None] {
+            let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: 4, sequences: 4,
+                ..request(dir.path(), 1, fp8) })?;
+            let plan = solve(1, Some(&drafter))?;
+            let with = owners(&plan);
+            // Every owner of the target alone is there with its bytes; the pool is the pinned one.
+            for owner in owners(&alone) { assert!(with.contains(&owner), "{owner:?}"); }
+            assert_eq!(plan.pool_tokens, alone.pool_tokens);
+            let added: Vec<_> = with.iter().filter(|owner| !owners(&alone).contains(owner)).collect();
+            assert!(added.iter().all(|(id, location, _)| id.starts_with("lfm3.draft.") && *location != p::Location::coordinator(1)
+                || id == "lfm3.r0.conv-replay" || id.starts_with(ARENA)), "{added:?}");
+            assert!(added.contains(&&("lfm3.r0.conv-replay".to_owned(), p::Location::coordinator(0), 13 * 64 * 4096)));
+            for name in ["layer.0.k_ring", "layer.4.v_ring"] {
+                assert!(added.iter().any(|(id, ..)| *id == format!("lfm3.draft.{name}")), "{name} in {added:?}");
+            }
+            let device: u64 = added.iter().filter(|(_, location, _)| *location == p::Location::coordinator(0))
+                .map(|(.., bytes)| bytes).sum();
+            assert!(device >= drafter.weight_bytes() + 13 * 64 * 4096, "{device} < arena {}", drafter.weight_bytes());
+        }
+        let drafter = Drafter::open(&target, &raw, &request(dir.path(), 1, None))?;
+        let error = format!("{:#}", solve(2, Some(&drafter)).unwrap_err());
+        assert!(error.contains("split by vocabulary rows"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn conv_replay_is_one_hidden_row_per_step_row_and_conv_layer() {
+        // 13 conv layers, 4,096 B per row: 3.4 MB at 64 rows.
+        assert_eq!(conv_replay_bytes(&target().0, 64), 13 * 64 * 4096);
     }
 
     #[test]

@@ -509,6 +509,7 @@ fn live_admission_charges_each_rank_sample_once_as_a_named_owner() -> Result<()>
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                         host_prefix: None,
                         graphs: &graphs,
+                        drafter: None,
                     },
                     budgets,
                     64 << 20,
@@ -592,6 +593,7 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
                     weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                     host_prefix: None,
                     graphs: &graphs,
+                    drafter: None,
                 },
                 budgets,
                 64 << 20,
@@ -659,6 +661,7 @@ fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                         host_prefix: None,
                         graphs: &graphs,
+                        drafter: None,
                     },
                     budgets,
                     scratch,
@@ -728,6 +731,7 @@ fn sub_mib_requests_charge_the_shared_driver_block_rounding() -> Result<()> {
                     weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                     host_prefix: None,
                     graphs: &graphs,
+                    drafter: None,
                 },
                 budgets,
                 64 << 20,
@@ -914,6 +918,7 @@ fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<(
                         mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
                         graphs: &graphs,
+                        drafter: None,
                     }, budgets, scratch)
             })?;
             assert_eq!(old.pool_tokens as usize, shape.pages * 64);
@@ -1010,6 +1015,7 @@ fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
                 mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
                 weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
                 graphs: &graphs,
+                drafter: None,
             };
             let budgets = |last_free| {
                 let mut v = (0..world).map(|rank| budget(&format!("rtx{rank}"),

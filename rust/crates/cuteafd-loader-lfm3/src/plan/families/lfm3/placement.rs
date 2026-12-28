@@ -179,6 +179,7 @@ pub(super) fn layout(
                 target: opts.target_pool_tokens,
                 host_prefix,
                 graphs: &selection.reserves,
+                drafter: None,
                 weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
             },
             budgets,

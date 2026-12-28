@@ -25,6 +25,8 @@ pub struct Settings<'a> {
     pub weight_limit: placement::ResidentWeights,
     pub host_prefix: Option<(u64, u64)>,
     pub graphs: &'a [placement::graph_reserve::Resolved],
+    /// The DFlash2 drafter on the one card, or none: the target alone.
+    pub drafter: Option<&'a crate::families::lfm3::draft::Drafter>,
 }
 struct Prepared(p::Contract);
 impl p::Recipe for Prepared {
@@ -312,6 +314,17 @@ fn solve_inner(
                 );
             }
         }
+    }
+    if let Some(drafter) = s.drafter {
+        use crate::families::lfm3::draft;
+        ensure!(world == 1, "{}", draft::ONE_CARD);
+        let gpu = p::Location::coordinator(0);
+        let charge = cuteafd_loader_plan::placement::gqa_draft::GqaDraftCharge::new("lfm3.draft", draft::ARENA.into(), gpu,
+            &drafter.snapshot, &drafter.config, drafter.representation, &drafter.layout, &drafter.weights)?;
+        components.extend(charge.components(world, maximum)?);
+        // A speculative step records its rows' gated inputs here until the accepted ones are committed.
+        allocs.push(p::Allocation::buffer("lfm3.r0.conv-replay", gpu, draft::conv_replay_bytes(&cfg, s.head_rows) as u64,
+            life, Category::Workspace, "convolution replay of a speculative step"));
     }
     allocs.extend(mount.allocations("lfm3.mount"));
     // Scoring downloads only one streamed vocabulary tile at a time.
