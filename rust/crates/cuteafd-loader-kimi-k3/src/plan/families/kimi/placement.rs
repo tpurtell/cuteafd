@@ -181,31 +181,9 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     let state = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) * slots / gpus as u64;
     let mark_bytes = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) / gpus as u64;
-    let host_active = opts.prefix_entries("kimi_k3") > 0 && {
-        let geom = cuteafd_core::prefix::HostCacheGeometry {
-            unit_rows: PAGE,
-            page_bytes: 1,
-            mark_bytes: gpus as u64 * mark_bytes,
-            draft_bytes: 0,
-            draft_page_bytes: u64::from(opts.kimi_drafter_snapshot.is_some()),
-        };
-        geom.host_tier_active(opts.host_cache_bytes, host_total, geom.chunk_bytes())
-    };
-    let legacy_marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-        opts.resolved_concurrency("kimi_k3"), opts.prefix_entries("kimi_k3"), gpus as u64 * mark_bytes, opts.mimo_prefix_mark_bytes,
-        host_active));
     let mut mark_demands = (0..gpus).map(|gpu| Demand::new(gpu as u8, Category::Prefix,
         "Kimi exact KDA marks", mark_bytes, Basis::Formula)).collect::<Vec<_>>();
     let mut fixed = Vec::new();
-    for demand in &mark_demands {
-        let mut demand = demand.clone();
-        let Some(bytes) = demand.bytes.checked_mul(legacy_marks) else {
-            report.refuse_placement("Kimi mark reservation overflow".into(), "Reduce prefix retention.");
-            return memory;
-        };
-        demand.bytes = bytes;
-        fixed.push(demand);
-    }
     // Weight upload extents come from checkpoint geometry, not executable
     // workspace metadata. Header-only forecasts retain the same physical owners.
     let final_tap = (|| -> anyhow::Result<bool> {
@@ -423,13 +401,7 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                 fixed.push(demand);
             }
         }
-        for per_mark in layout.window_mark_demands(head_rank as u8)? {
-            if legacy_marks>0 {
-                let mut total=per_mark.clone();
-                total.bytes=total.bytes.checked_mul(legacy_marks).context("Kimi draft mark overflow")?;
-                fixed.push(total); mark_demands.push(per_mark);
-            }
-        }
+        mark_demands.extend(layout.window_mark_demands(head_rank as u8)?);
         Ok(layout)
     }).transpose();
     let draft = match draft {
@@ -440,6 +412,25 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             return memory;
         }
     };
+    let geom = match kimi::prefix_budget_geometry(cfg, gpus, attention, opts.mla_kv, draft.as_ref()) {
+        Ok(geom) => geom,
+        Err(error) => {
+            report.refuse_placement(format!("Kimi prefix geometry refused: {error:#}"),
+                "Supply a supported cache and drafter layout.");
+            return memory;
+        }
+    };
+    let legacy_marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+        opts.resolved_concurrency("kimi_k3"), opts.prefix_entries("kimi_k3"), geom.mark_bytes,
+        opts.mimo_prefix_mark_bytes, geom.host_tier_active(opts.host_cache_bytes, host_total, geom.chunk_bytes())));
+    for mut demand in mark_demands {
+        let Some(bytes) = demand.bytes.checked_mul(legacy_marks) else {
+            report.refuse_placement("Kimi mark reservation overflow".into(), "Reduce prefix retention.");
+            return memory;
+        };
+        demand.bytes = bytes;
+        fixed.push(demand);
+    }
     let record = opts.mla_kv.page_bytes(64, PAGE as usize) as u64;
     let prefill = cuteafd_loader_placement::placement::planner::PrefillShape { rows: shape.unit_rows, waves: shape.waves };
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
@@ -579,14 +570,6 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     let ceiling = pool.maximum_tokens();
     let maximum_pages = ceiling.div_ceil(page_rows);
-    // The drafter's window marks and full-context pages size the host tier below
-    // (`kimi::host_prefix_geometry`); an inventory it cannot state refuses here.
-    if let Some(Err(error)) = draft.as_ref().map(|layout| layout.window_mark_bytes()
-        .and_then(|_| layout.draft_page_bytes())) {
-        report.refuse_placement(format!("Kimi draft window inventory refused: {error:#}"),
-            "Supply a supported native drafter window layout.");
-        return memory;
-    }
     let draft_layout = draft.clone();
     let block_tp2 = matches!(draft,Some(crate::families::kimi_k3::draft::DraftLayout::BlockTp2 { .. }));
     let draft = match &draft {

@@ -198,15 +198,15 @@ fn load_target<'a, const RANKS: usize>(args: &ServeArgs,
     library: &'a Arc<cuteafd_ffi::NativeLibrary>, opened: &'a super::kv_programs::Opened<'a>,
     checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
     cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config, devices: [i32; RANKS],
-    slots: usize, marks: usize, prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan)
+    slots: usize, prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan)
     -> Result<startup::Loaded<'a>> {
     startup::load_opened(library, opened, checkpoint, cfg, cfg,
-        startup_options(args, cfg, devices, slots, marks, prefill)?)
+        startup_options(args, cfg, devices, slots, prefill)?)
 }
 
 pub(super) fn startup_options<'a, const RANKS: usize>(args: &'a ServeArgs,
     cfg: &cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config, devices: [i32; RANKS],
-    slots: usize, marks: usize, prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan)
+    slots: usize, prefill: cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan)
     -> Result<startup::Options<'a, RANKS>> {
     let draft = args.draft_options();
     Ok(startup::Options { token_select: args.token_io.token_select, media: Some(&args.media), role: startup::Role::Serve,
@@ -215,7 +215,8 @@ pub(super) fn startup_options<'a, const RANKS: usize>(args: &'a ServeArgs,
         attention: cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
         peers: args.peers.clone(), rtx_expert_layers: args.rtx_expert_layers,
         rows: usize::try_from(prefill.span_rows)?, waves: usize::try_from(prefill.waves)?,
-        prefill_rows: Some(usize::try_from(prefill.unit_rows)?), slots, marks,
+        prefill_rows: Some(usize::try_from(prefill.unit_rows)?), slots,
+        marks: startup::Marks::Budgeted { concurrency: usize::from(args.max_sequences) },
         max_context: args.max_context.filter(|&tokens| tokens > 0).unwrap_or(cfg.max_position),
         context: cuteafd_loader_placement::placement::planner::Context::resolve(cfg.max_position as u64, args.max_context.map(|n| n as u64)),
         pool_tokens: args.pool_tokens.filter(|&tokens| tokens > 0),
@@ -269,19 +270,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let concurrency = usize::from(worker_args.max_sequences);
             let slots = cuteafd_core::concurrency::state_slots(concurrency as u64) as usize;
             let prefill = worker_args.prefill()?;
-            let physical_ranks = 1 + usize::from(worker_args.split_device.is_some());
-            let mark_bytes = super::state::KdaLayout::for_ranks(&cfg, slots, 1, 1, physical_ranks)?.mark_bytes()
-                .checked_mul(physical_ranks).context("Kimi prefix mark extent overflow")?;
-            let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
-                .map_or(u64::MAX, |(total, _)| total);
-            let host_geom = cuteafd_core::prefix::HostCacheGeometry {
-                unit_rows: 64,
-                page_bytes: 1,
-                mark_bytes: mark_bytes as u64,
-                draft_bytes: 0,
-                draft_page_bytes: u64::from(worker_args.draft.is_some()),
-            };
-            let marks = worker_args.prefix.mark_rule_for_host(concurrency, host_geom, host_total).slots(mark_bytes);
             startup::preflight(&checkpoint, &worker_args.manifest, &worker_args.native_lib)?;
             // SAFETY: every native owner drops on this worker before the library.
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
@@ -289,9 +277,9 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 super::kv_programs::formats(worker_args.kv_cache, worker_args.draft_options().as_ref())?)?;
             let loaded = match worker_args.split_device {
                 Some(peer) => load_target(&worker_args, &library, &opened, &checkpoint, &cfg,
-                    [worker_args.device, peer], slots, marks, prefill)?,
+                    [worker_args.device, peer], slots, prefill)?,
                 None => load_target(&worker_args, &library, &opened, &checkpoint, &cfg,
-                    [worker_args.device], slots, marks, prefill)?,
+                    [worker_args.device], slots, prefill)?,
             };
             let physical_devices = std::iter::once(worker_args.device).chain(worker_args.split_device).collect::<Vec<_>>();
             crate::shared::memory_report::release_load_staging(&library)?;

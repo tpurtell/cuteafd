@@ -156,6 +156,12 @@ impl Role {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Marks {
+    Fixed(usize),
+    Budgeted { concurrency: usize },
+}
+
 pub struct Options<'a, const RANKS: usize = 2> {
     pub media: Option<&'a crate::shared::vision::still::Options>,
     pub role: Role,
@@ -176,7 +182,7 @@ pub struct Options<'a, const RANKS: usize = 2> {
     /// Explicit unit rows; unset takes `rows / waves`.
     pub prefill_rows: Option<usize>,
     pub slots: usize,
-    pub marks: usize,
+    pub marks: Marks,
     pub max_context: usize,
     pub context: cuteafd_loader_placement::placement::planner::Context,
     pub pool_tokens: Option<u64>,
@@ -271,7 +277,7 @@ pub(super) fn validate_bms_prefill<const RANKS: usize>(
             == AttentionPlacement::Context
         && options.draft.is_none() && !options.graphs && !options.decode_graphs
         && options.verify_rows == 0 && options.decode_rows == 64
-        && options.media.is_none() && options.marks > 0 && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
+        && options.media.is_none() && matches!(options.marks, Marks::Fixed(1..)) && cfg.mla_layers() > 0 && cfg.dsa.is_some() == full.dsa.is_some(),
         "Kimi BMS requires eager TP2 Context golden prefill and exact marks");
     Ok(())
 }
@@ -588,11 +594,23 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         let host=cuteafd_loader_io::formats::mapped_preload::host_memory()?.0;
         Ok((inventory,media.vision,media.vision_replicas,media.media_cache_bytes.unwrap_or((8<<30).min(host/20))))
     }).transpose()?;
+    let prefix_marks = match options.marks {
+        Marks::Fixed(count) => count,
+        Marks::Budgeted { concurrency } => {
+            let prefix = options.prefix.context("Kimi prefix budget requires cache options")?;
+            let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+                .map_or(u64::MAX, |(total, _)| total);
+            let attention = cuteafd_loader_kimi_k3::families::kimi_k3::resolve_attention(options.attention, RANKS);
+            let geom = cuteafd_loader_kimi_k3::placement::families::kimi::prefix_budget_geometry(
+                cfg, RANKS, attention, options.cache_format, draft_layout.as_ref())?;
+            prefix.mark_rule_for_host(concurrency, geom, host_total).slots(usize::try_from(geom.mark_bytes)?)
+        }
+    };
     let inputs = admission::Inputs { device_sampling: options.token_select == crate::shared::token_io::SelectPlacement::Device,
         vision, skip_routed_experts, expert_usage: options.expert_usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?, cfg, core,
         resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(), cache_format: options.cache_format, gpus, devices: options.devices,
         peer_access: RANKS == 2, spark_ranks, attention: options.attention, context: context_layout, serving_context: options.context, requested_pool: options.pool_tokens,
-        state_slots: options.slots, prefix_marks: options.marks, rows, lanes: 1, waves: options.waves,
+        state_slots: options.slots, prefix_marks, rows, lanes: 1, waves: options.waves,
         unit_rows: options.prefill_rows, lane_layouts, fixed,
         startup: reserve_demands, pool_bounded: vec![], rtx,
         spark_budget, draft: draft_layout.clone(), verify_rows, prefix: options.prefix };

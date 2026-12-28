@@ -741,7 +741,7 @@ mod tests {
                 native_lib: &args.native_lib, manifest: &args.manifest, peers: args.peers.clone(), rtx_expert_layers: args.rtx_expert_layers,
                 rows: usize::try_from(prefill.span_rows)?,
                 waves: usize::try_from(prefill.waves)?, prefill_rows: Some(usize::try_from(prefill.unit_rows)?),
-                context: cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context.unwrap_or(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT) as u64, args.max_context.map(|n| n as u64)), slots: usize::from(args.max_sequences), marks: 1,
+                context: cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context.unwrap_or(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT) as u64, args.max_context.map(|n| n as u64)), slots: usize::from(args.max_sequences), marks: crate::families::kimi_k3::startup::Marks::Fixed(1),
                 max_context: args.max_context.unwrap_or(cuteafd_loader_kimi_k3::families::kimi_k3::COMPILED_CONTEXT),
                 pool_tokens: args.pool_tokens, graphs: true, decode_graphs: args.decode_graphs, decode_graph_buckets: args.decode_graph_buckets, ffn_mode: cuteafd_ffi::KimiFfnMode::default(),
                 hosted_layers: None, draft: Some(super::super::draft::Options {

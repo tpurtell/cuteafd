@@ -1608,7 +1608,13 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
         options.attention_placement = Some(AttentionPlacement::Context);
         let layout = options.layout.as_mut().unwrap();
         layout.pool_tokens = Some(262_144);
-        layout.prefix_slots = Some(1);
+        // With the host tier off, two KDA-only marks fit exactly. Even one
+        // draft window per mark must reduce the retained count to one.
+        const KDA: u64 = 449_372_160;
+        layout.prefix_slots = None;
+        layout.host_cache_bytes = Some(0);
+        layout.mimo_prefix_entries = 20;
+        layout.mimo_prefix_mark_bytes = 2 * KDA;
         layout.workspace_manifest = Some(path.clone());
         layout.mla_kv = mla_kv;
         layout.kimi_drafter_snapshot = draft.map(std::path::Path::to_path_buf);
@@ -1618,6 +1624,13 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
         let report = input.plan(&options)?;
         assert!(report.solver_placement.is_some(), "{:?}", report.hints);
         let memory = report.memory_layout.as_ref().context("memory layout")?;
+        let reserved = device(memory, DeviceKind::Rtx).into_iter()
+            .map(|gpu| category(gpu, cuteafd_core::memory_layout::Category::Prefix)).sum::<u64>();
+        if draft.is_some() {
+            assert!(reserved > KDA && reserved <= 2 * KDA, "draft mark reservation: {reserved}");
+        } else {
+            assert_eq!(reserved, 2 * KDA);
+        }
         Ok(memory.devices.iter().filter(|d| d.kind == DeviceKind::Rtx)
             .map(|gpu| gpu.items.iter().filter(|item| item.group == CODE_OWNER).map(|i| i.bytes).sum())
             .collect())
