@@ -259,9 +259,12 @@ impl<'a> LocalExpertWave<'a> {
     /// The package's workspace and FP32 token sums ([`Exl3Tp2::whole_workspace_bytes`], the
     /// planner's `exl3_workspace`) of the exports `prefill` selects, then this lane's finished BF16 rows.
     pub fn exl3_device_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry, prefill: Exl3Prefill) -> Result<usize> {
+        Self::exl3_selected_bytes(package, capacity, geometry, RtxSelectionPolicy::CanonicalDecode, prefill)
+    }
+    pub fn exl3_selected_bytes(package: &Path, capacity: u32, geometry: ExpertGeometry,
+        selection: RtxSelectionPolicy, prefill: Exl3Prefill) -> Result<usize> {
         Self::require_geometry(geometry)?;
-        Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize, geometry,
-            RtxSelectionPolicy::CanonicalDecode, prefill)?
+        Exl3Tp2::whole_workspace_bytes_with_prefill(package, capacity as usize, geometry, selection, prefill)?
             .checked_add(capacity as usize * geometry.row_bytes() as usize)
             .context("local EXL3 workspace overflow")
     }
@@ -275,7 +278,7 @@ impl<'a> LocalExpertWave<'a> {
         geometry: ExpertGeometry,
         modules: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
-        let workspace = Self::exl3_device_bytes(package, capacity, geometry, weights.prefill())?;
+        let workspace = Self::exl3_selected_bytes(package, capacity, geometry, weights.selection(), weights.prefill())?;
         ensure!(workspace <= budget, "local EXL3 workspace exceeds budget");
         let device = weights.device();
         let library = device.library;

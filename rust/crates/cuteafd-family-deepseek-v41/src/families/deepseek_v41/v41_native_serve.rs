@@ -897,7 +897,7 @@ fn worker(
     if local_workspace > 0 {
         admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 1, capacity,
             slots, reserve as u64, decode_rows, lanes,
-            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, local_workspace)?;
+            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, args.fitq_decode.opt_in(), local_workspace)?;
     }
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
@@ -912,7 +912,7 @@ fn worker(
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 1)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
+    let prefill = crate::families::deepseek_v41::v41_experts::publish_programs(&args, &catalog)?;
     let budgets = (0..local_layers).map(|layer| {
         let layer = ExpertLayer::BackboneFull { layer };
         if exl3.is_some() { crate::shared::experts::exl3::Exl3Weights::plan(&catalog, layer) }

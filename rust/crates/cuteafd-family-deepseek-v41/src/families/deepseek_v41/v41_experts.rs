@@ -41,6 +41,23 @@ pub fn exl3_draft_package(root: &std::path::Path, catalog: &cuteafd_loader_place
     Ok(exl3::aot_package_layout(root, &manifest.draft_package_name("v41_dspark"), rtx_layout(cards)?))
 }
 
+use cuteafd_loader_placement::plan::fitq_decode::{Decode, RoutedPrograms};
+
+pub fn launch_decode(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<Decode> {
+    cuteafd_loader_deepseek::placement::families::deepseek_v41::launch_decode(catalog, args.fitq_decode, args.resolved_decode_rows(), args.peers.len())
+}
+
+pub fn routed_programs(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<RoutedPrograms> {
+    Ok(RoutedPrograms { prefill: routed_prefill(args, catalog)?, decode: launch_decode(args, catalog)?.routed, c6_decode: false })
+}
+
+fn selection(programs: RoutedPrograms) -> crate::shared::experts::rtx::RtxSelectionPolicy {
+    use crate::shared::experts::rtx::RtxSelectionPolicy;
+    if programs.decode.routed() { RtxSelectionPolicy::Int8Decode } else { RtxSelectionPolicy::CanonicalDecode }
+}
+
 /// What the routed target experts prefill with under this launch's `EXL3_PREFILL`, on the RTX cards and on the
 /// Sparks alike (#898): the installed RTX package decides. Experts that are not EXL3 have no int8 programs, and
 /// the drafter always runs exact, whatever this says.
@@ -62,6 +79,16 @@ fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_load
     if catalog.exl3().is_none() { return catalog.routed_prefill(request, false); }
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.native_lib),
         args.rtx_gpus as usize, request)
+}
+
+pub fn publish_programs(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<RoutedPrograms> {
+    let decode = launch_decode(args, catalog)?;
+    if decode.int8() {
+        tracing::info!(%decode, "V4.1 MUL1 routed decode");
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), "exact");
+    }
+    Ok(RoutedPrograms { prefill: publish_routed_prefill(args, catalog)?, decode: decode.routed, c6_decode: false })
 }
 
 /// [`routed_prefill`] of the launch being served, reported beside its settings with what `auto` would run. Says so when `auto` leaves

@@ -97,6 +97,10 @@ impl Request {
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str, codebook: Option<Exl3Codebook>) -> Result<()> {
         if !self.int8() { return Ok(()); }
         let model = super::checkpoint::model_name(snapshot);
+        if family == "deepseek_v41" && codebook == Some(Exl3Codebook::Mul1)
+            && self.core != Mode::Int8 && self.routed == Mode::Int8 {
+            return Ok(());
+        }
         if family == "muse_glimmer" && codebook == Some(Exl3Codebook::FitqF32) {
             ensure!(
                 self.core == Mode::Int8,
@@ -112,7 +116,7 @@ impl Request {
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
              muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54 and ling33 (core and/or routed), \
-             not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
+             plus deepseek_v41 MUL1 (routed only via {KEY}=rtx:int8), not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
     }
@@ -620,6 +624,10 @@ mod tests {
                 for request in [Request::AUTO, EXACT] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
                 for request in [INT8, CORE, ROUTED] {
                     let asked = request.check_checkpoint(snapshot, family, codebook);
+                    if family == "deepseek_v41" && codebook == Some(Mul1) && request == ROUTED {
+                        asked.unwrap();
+                        continue;
+                    }
                     if codebook == Some(FitqF32)
                         && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33")
                             || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))

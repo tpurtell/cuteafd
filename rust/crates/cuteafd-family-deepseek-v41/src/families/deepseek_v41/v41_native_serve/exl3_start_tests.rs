@@ -152,7 +152,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
                 let _server = server_rows_for_test(decode);
                 let mut verify = |ranks, exact: usize| if let Err(error) = admission::verify_expert_charges(&catalog,
                     &root.join("libcuteafd_native.so"), 188, ranks, unit, slots, u64::from(reserve), decode, lanes, request,
-                    exact as u64) {
+                    Default::default(), exact as u64) {
                     report.0.push(format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit} {policy}: {error:#}", quant.name));
                 };
                 let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?, prefill)?;
@@ -171,7 +171,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
     let (reserve, unit, slots, decode, lanes) = SHAPES[0];
     let _server = server_rows_for_test(decode);
     let error = admission::verify_expert_charges(&catalog, &root.join("libcuteafd_native.so"), 188, 2, unit, slots,
-        u64::from(reserve), decode, lanes, Request::Auto, 0).unwrap_err();
+        u64::from(reserve), decode, lanes, Request::Auto, Default::default(), 0).unwrap_err();
     assert!(format!("{error:#}").starts_with("V4.1 expert workspaces of the plan: "), "{error:#}");
     Ok(())
 }
@@ -1630,11 +1630,22 @@ fn exl3_spark_selection_names_int8_prefill_only_when_it_runs() -> Result<()> {
         args.fitq_prefill = request;
         assert_eq!(select(&args)?, (None, wire.clone()), "{request}");
     }
+    args.fitq_decode = "rtx:int8".parse().unwrap();
+    let int8 = admission::plan_sparks(&args, &catalog, 0, 2752, false, false)?.context("INT8 selection")?;
+    let selection = int8.selection_for_test();
+    assert_eq!(selection.fitq_programs().unwrap().decode, Policy::Int8);
+    assert_eq!(selection.model().unwrap().executions.decode[0].compiled_capacity, 64);
+    args.fitq_decode = Default::default();
     // Four Sparks hold compact slices without an int8 kernel.
     args.fitq_prefill = Request::Int8;
     let two = std::mem::replace(&mut args.peers, (1..=4).map(|rank| format!("10.55.0.{rank}:19441").parse().unwrap()).collect());
     let error = format!("{:#}", select(&args).unwrap_err());
     assert!(error.contains("not for 4"), "{error}");
+    args.fitq_prefill = Request::Exact;
+    args.fitq_decode = "rtx:int8".parse().unwrap();
+    assert!(format!("{:#}", select(&args).unwrap_err()).contains("compact TP4"));
+    args.fitq_decode = Default::default();
+    args.fitq_prefill = Request::Int8;
     args.peers = two;
     // A decode lane wider than the 16-bit programs would run the int8 ones.
     args.decode_rows = "256".parse().map_err(|error| anyhow::anyhow!("{error}"))?;

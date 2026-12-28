@@ -103,6 +103,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     pub fn execution(&self) -> Result<Exl3Tp2<'a>> {
         self.execution_with_modules(None)
     }
+    pub(crate) fn selection(&self) -> RtxSelectionPolicy { self.selection }
     /// The routed prefill these weights were admitted with; every lane built from them runs it.
     pub fn prefill(&self) -> Exl3Prefill {
         self.prefill

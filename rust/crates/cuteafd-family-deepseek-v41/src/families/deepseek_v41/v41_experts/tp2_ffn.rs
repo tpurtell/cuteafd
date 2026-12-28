@@ -64,9 +64,11 @@ pub fn load_exl3_routed_weights<'a>(
     layers: usize,
     capacity: u32,
     budgets: [usize; 2],
-    prefill: Exl3Prefill,
+    programs: impl Into<super::RoutedPrograms>,
 ) -> Result<[OwnerWeights<'a>; 2]> {
-    let OwnerPolicy::Exl3 { selection, .. } = OwnerPolicy::exl3(package, prefill) else { unreachable!() };
+    let programs = programs.into();
+    let selection = super::selection(programs);
+    let prefill = Exl3Prefill::from(programs.prefill);
     let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
     let workspace = Exl3Tp2::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize, capacity as usize,
         cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection, Exl3Tp2::input_format_for(geometry), prefill,
@@ -163,8 +165,10 @@ impl<'a> Storage<'a> {
     }
     /// [`Self::storage_bytes`] of EXL3 routed halves that run `package`, and of the shared expert as `catalog` stores it.
     pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-        package: &std::path::Path, rows: u32, unit: u32, step: Step, prefill: Exl3Prefill) -> Result<usize> {
-        Self::storage_bytes_over(library, rows, unit, OwnerPolicy::exl3(package, prefill),
+        package: &std::path::Path, rows: u32, unit: u32, step: Step, programs: impl Into<super::RoutedPrograms>) -> Result<usize> {
+        let programs = programs.into();
+        let policy = OwnerPolicy::Exl3 { package, selection: super::selection(programs), prefill: programs.prefill.into() };
+        Self::storage_bytes_over(library, rows, unit, policy,
             Self::shared_storage_bytes(library, catalog, rows, unit, step)?)
     }
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
