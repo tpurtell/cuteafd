@@ -11,14 +11,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions};
 use cuteafd_loader_io::formats::{
-    exl3_storage::{
-        Exl3Codebook, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3,
-        FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q4K6,
-    },
-    fitq2::slots::{code_kind, SlotKernel},
+    exl3_storage::Exl3Codebook,
+    fitq2::slots::SlotKernel,
 };
 use cuteafd_loader_placement::formats::fitq2::{
-    fitq2_layer_codes, plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms, RoutedLayerStaging,
+    plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms, RoutedLayerStaging,
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::{self, RoutedPrograms};
@@ -83,7 +80,6 @@ impl RoutedBank {
         check_buffer_turns(catalog, &LayerPlan::new(&catalog.cfg))?;
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
         check_request(launch.prefill, launch.decode, decode_rows)?;
-        check_codes(fitq2_layer_codes(view)?.into_values().flatten())?;
         view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?.a8.require_a8()
             .context("GLM-5.4's experts run in INT8 only")?;
         let routed = catalog.routed_programs(view)?;
@@ -188,23 +184,6 @@ fn check_request(prefill: Request, decode: fitq_decode::Request, decode_rows: us
         for GLM-5.4's experts: set their part to int8, or leave it at auto", fitq_decode::KEY);
     ensure!(decode_rows <= fitq_decode::STRIPED_MAX_ROWS, "DECODE_ROWS is {decode_rows}, and INT8 decode of GLM-5.4's \
         experts stops at {} rows", fitq_decode::STRIPED_MAX_ROWS);
-    Ok(())
-}
-
-/// The codes GLM-5.4's experts are admitted with: fq0p5 to fq4p5 and fq6, without fq5 and fq5p5.
-pub const EXPERT_CODES: [usize; 13] = [
-    FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3,
-    FITQ_Q2K3P5, 4, FITQ_Q3K4P5, FITQ_Q4K6,
-];
-
-/// Refuses a package with a code outside [`EXPERT_CODES`].
-fn check_codes(codes: impl IntoIterator<Item = usize>) -> Result<()> {
-    let mut refused = codes.into_iter().filter(|code| !EXPERT_CODES.contains(code)).collect::<Vec<_>>();
-    refused.sort_unstable();
-    refused.dedup();
-    ensure!(refused.is_empty(), "GLM-5.4's experts are not admitted with {}; encode them in other codes",
-        refused.iter().map(|&code| code_kind(code).map_or_else(|| format!("code {code}"), str::to_owned))
-            .collect::<Vec<_>>().join(", "));
     Ok(())
 }
 

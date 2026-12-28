@@ -673,7 +673,8 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
     # A pair or a single code, which other families run on pair programs, takes the smallest slot class too. The
     # built-in drafter (layer 2 of this fixture) adds no package.
     for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "M"), (("fq4", "fq6"), "X"),
-                                             (("fq3", "fq4", "fq4p5", "fq6"), "X"))):
+                                             (("fq3", "fq4", "fq4p5", "fq6"), "X"), (("fq4", "fq5"), "X"),
+                                             (("fq5p5",), "X"))):
         snap = _glm54_snapshot(tmp_path / str(i), codes, mtp_code="fq5p5")
         package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
         for sparks in (0, 2, 4):
@@ -689,10 +690,6 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
                 scopes(snap, sparks)
     assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in scopes(snap, VISION="off")
 
-    for code in ("fq5", "fq5p5"):
-        snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
-        with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*GLM-5.4's experts do not take"):
-            scopes(snap)
     # GLM-5.4 core codes outside fq6/plain8 require CUTEAFD_WIP_FITQ_DENSE_CODES to name them.
     for code in ("fq0p5", "fq1p5", "fq1p75", "fq2", "fq4", "fq5"):
         snap = _glm54_snapshot(tmp_path / f"core-{code}", ("fq4",), core_code=code)

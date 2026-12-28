@@ -883,8 +883,9 @@ refuse larger budgets because the Hy4-flash split-K decode exports cover at
 most 64 rows on either topology. Scratch is charged for the resolved budget.
 Routed LatentMoE layers use MUL1 EXL3 (`hy4f:exl3-k45-mul1`), or the native FITQ 2.0 slot programs for the
 codes of a FITQ 2.0 package (`hy4f:exl3-k<codes>-fitq`). Release builds newer than v9.0.0 have the
-programs of slot class X, which holds every expert code. A package runs on the smallest class of the build that holds
-its codes, and the plan names it. In a slot, `./wip.sh --config CONFIG` picks the programs from
+programs of slot class X, which holds every expert code. A package runs the programs of the smallest class that holds
+its codes, and a build without that class refuses it by the package's name. In a slot, `./wip.sh --config CONFIG`
+picks the programs from
 the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
 ([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
 Sparks and decode in INT8 by default ([`EXL3_DECODE`](#fitq-int8-decode)). From a package in SparkNest the cards
@@ -2274,15 +2275,16 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
       programs can't check them; each Spark then checks its own at the start and refuses. Rebuild the Sparks' programs, or
       set `EXL3_DECODE=core:int8,rtx:exact`. Measured on 1 RTX and 2 Sparks: [quality and speed](models/hy4_flash.md#int8-experts-on-sparks).
     - Decode graphs run exact rows; with `DECODE_GRAPH_BUCKETS=on`, `auto` keeps 16 bits and INT8 by name is refused.
-  - **GLM-5.4:** FITQ 2.0 packages with 2 or 4 Sparks, `DECODE_ROWS` up to 128, without `fq5`/`fq5p5` codes. The routed
+  - **GLM-5.4:** FITQ 2.0 packages with 2 or 4 Sparks, `DECODE_ROWS` up to 128, in every expert code. The routed
     experts, on the cards and on the Sparks, run INT8 only; `core:exact,rtx:int8` runs the core in 16 bits.
   - Asked for by name, routed INT8 is refused with Spark experts outside GLM-5.4, NemoChonk, Hy4-flash and Qwen4 MoE, on other
     families and codebooks and with unsupported `DECODE_ROWS`, with a message that names the reason; nothing falls back to 16 bits.
     A build whose installed INT8 programs lack one of the experts' codes refuses them by name: slot class M ends at
     `fq3p5`, class X has every code.
 - **The expert programs** read each layer's codes at launch, up to four codes in a layer. Prefill follows `EXL3_PREFILL` as for other FITQ 2.0
-  checkpoints. Qwen4 MoE, NemoChonk, Hy4-flash and GLM 5.3 Flash have these programs.
-  Other families refuse such a checkpoint by name. On Qwen4 MoE, Hy4-flash and GLM 5.3 Flash they have the same choices for `EXL3_DECODE`. On
+  checkpoints. Qwen4 MoE, NemoChonk, Hy4-flash, GLM 5.3 Flash, GLM-5.4 and Ling-3.3 have these programs.
+  Other families refuse such a checkpoint by name. On Qwen4 MoE, Hy4-flash, GLM 5.3 Flash and Ling-3.3 they have the same choices for
+  `EXL3_DECODE`; GLM-5.4's experts run in INT8 only. On
   NemoChonk the routed experts run at 16 bits on the cards and in INT8 on Sparks. A bundled MTP drafter picks its
   programs by its own experts' codes and stays at 16 bits on Qwen4 MoE and NemoChonk.
 - **Programs:** the package must carry them, and regular and WIP SM120 coordinator builds export them by default for

@@ -927,20 +927,16 @@ def fitq2_native_scope(family, values) -> str:
             )
         layer_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
-    return _fitq2_bank_scope(family, manifest_path, layer_codes, registry)
+    return _fitq2_bank_scope(manifest_path, layer_codes, registry)
 
 
-def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
+def _fitq2_bank_scope(manifest_path, layer_codes, registry) -> str:
     routed_codes = set().union(*layer_codes.values())
     if not routed_codes:
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} has no active backbone routed experts')
     unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
-    refused = sorted(routed_codes & {'fq5', 'fq5p5'}) if family == 'glm54' else []
-    if refused:  # As check_codes in the engine's glm54/routed.rs.
-        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has routed experts in {refused}, '
-                         "which GLM-5.4's experts do not take")
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
     # The slot package of the smallest class that holds every code serves every layer (#1053).
     crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)

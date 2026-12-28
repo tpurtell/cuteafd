@@ -1,6 +1,5 @@
 use super::*;
 use crate::families::glm54::{testing, GlmLoopConfig};
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -106,14 +105,19 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
+/// GLM-5.4's experts run in INT8 only, so every expert code needs an INT8 decode and an INT8 prefill body in the class
+/// that a package with it gets.
 #[test]
-fn codes_outside_the_admitted_list_are_refused_by_name() {
-    let codes = |view: &CheckpointView| fitq2_layer_codes(view).unwrap().into_values().flatten().collect::<Vec<_>>();
-    check_codes(codes(&package().view)).unwrap();
-    for (code, name) in [(FITQ_Q3K5, "fq5"), (FITQ_Q3K5P5, "fq5p5")] {
-        let error = check_codes([4, code, 4, code]).unwrap_err().to_string();
-        assert!(error.contains(&format!("not admitted with {name};")), "{error}");
+fn every_expert_code_has_int8_programs_in_its_class() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
+    assert_eq!(FITQ2_CODE_LADDER.len(), 15);
+    for (name, code) in FITQ2_CODE_LADDER {
+        let class = SlotClass::for_codes([code])?;
+        for kernel in [SlotKernel::A8Decode, SlotKernel::A8Prefill] {
+            assert!(kernel.menu(class).contains(&code), "{name} in {kernel:?} of class {class:?}");
+        }
     }
+    Ok(())
 }
 
 #[test]
