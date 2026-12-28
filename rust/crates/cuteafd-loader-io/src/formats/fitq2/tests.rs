@@ -1346,4 +1346,21 @@ fn mapped_tables_form_accepts_int8row_and_packedrow_fq6_and_fails_closed_otherwi
         let err = format!("{:#}", open_package(bad_dir.path(), tables_only).unwrap_err());
         assert!(err.contains(name) && err.contains(reason), "{name} ({reason}): {err}");
     }
+
+    // Embedding record labeled role="table" must NOT bypass `int8row_embedding: false`
+    // even when `mapped_tables: true` (keeps embedding and mapped-table opt-ins independent).
+    const EMBEDDING: &str = "model.embed_tokens.weight";
+    for (label, record) in [
+        ("int8row", int8row_record_with_role("table", [4, 256], &scales, u8_payload)),
+        ("packedrow", packedrow_fq6_record([4, 256], &scales, stream_payload)),
+    ] {
+        let embed_dir = tempfile::tempdir().unwrap();
+        write_package(embed_dir.path(), json!({}), vec![(EMBEDDING, -1, record)], |_| {});
+        let err = format!("{:#}", open_package(embed_dir.path(), tables_only).unwrap_err());
+        assert!(
+            err.contains(EMBEDDING)
+                && err.contains(&format!("storage kind {label} is not supported")),
+            "embedding role=table {label} must be refused when int8row_embedding=false: {err}"
+        );
+    }
 }

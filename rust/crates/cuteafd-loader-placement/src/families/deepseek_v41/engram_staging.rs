@@ -1112,8 +1112,10 @@ mod tests {
             }
 
             // On-gather bad F16 scale rejection: untouched rows in the sparse file have scale 0x0000;
-            // gathering a brand-new token with unpopulated hashes must fail closed AND leave view invalid.
+            // gathering a brand-new token with unpopulated hashes must fail closed AND leave view invalid
+            // AND never publish the corrupt rows into RowCache.
             let bad_batch = history.prepare(0, &[Some(999)], 1)?;
+            let bad_rows = bad_batch.prefetch_rows(0)?;
             let err = staging
                 .gather(&table, &[&bad_batch], 0)
                 .err()
@@ -1123,7 +1125,14 @@ mod tests {
                 "{encoding:?}: {err:#}"
             );
             assert!(staging.view().is_err(), "failed gather must invalidate staging view");
-            // Repeating the same bad gather must still fail (never published into RowCache).
+            // Directly verify none of the corrupt rows were published into RowCache (Lookup::Ready).
+            let (_pins, lookups) = table.cache().acquire_demand(&bad_rows, RowClass::Prefill);
+            assert!(
+                lookups.iter().all(|l| !matches!(l, Lookup::Ready(_))),
+                "{encoding:?}: corrupt row must NOT be Lookup::Ready in RowCache after failed gather"
+            );
+            drop(_pins);
+            // Repeating the same bad gather must still fail.
             assert!(staging.gather(&table, &[&bad_batch], 0).is_err());
         }
         Ok(())
