@@ -1861,21 +1861,14 @@ pub fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, 
 /// Offline host owners are future allocations, unlike the runtime's live pinned
 /// ledger. The OS sample excludes external consumers, not this unstarted server.
 /// One V4.1 Engram row as the row cache stores it (weight then scale bytes),
-/// from the first engram layer's tensor headers: strided rows carry both.
+/// from a validated FITQ 2.0 manifest when present, else from the checkpoint's
+/// tensor headers (264 FP8/strided, 258 FITQ 2.0 int8row, 194 FITQ 2.0 fq6, 144 NVFP4).
 pub fn engram_row_bytes(checkpoint: &super::Checkpoint) -> anyhow::Result<usize> {
-    use anyhow::Context;
-    let mut layer = None;
-    let mut bytes = 0;
-    for tensor in &checkpoint.tensors {
-        let Some((stem, suffix)) = tensor.meta.name.split_once(".engram.embed.") else { continue };
-        if layer.is_some_and(|layer| layer != stem) || tensor.meta.shape.len() != 2 { continue; }
-        layer = Some(stem);
-        if suffix.starts_with("strided_") { return Ok(tensor.meta.shape[1]); }
-        if suffix == "weight" || suffix == "scale" { bytes += tensor.meta.shape[1]; }
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+        return cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_fitq2_manifest(manifest);
     }
-    anyhow::ensure!(bytes > 0, "V4.1 checkpoint has no engram table headers");
-    layer.context("V4.1 checkpoint has no engram layer")?;
-    Ok(bytes)
+    let headers: Vec<_> = checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect();
+    cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_headers(&headers)
 }
 
 #[derive(Clone, Copy)]

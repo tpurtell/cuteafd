@@ -1958,6 +1958,8 @@ native_symbols! {
     cuteafd_cuda_kv_cache_write_blocks_async: unsafe extern "C" fn(*const u8, *mut u8, *const u64, *const u64, *const u64, usize, *mut c_void) -> CuteafdStatus,
     cuteafd_cuda_engram_dequant_bf16_async: unsafe extern "C" fn(*const u8, *const u8, *mut u16, i32, *mut c_void) -> CuteafdStatus,
     cuteafd_cuda_engram_nvfp4_dequant_bf16_async: unsafe extern "C" fn(*const u8, *const u8, f32, *mut u16, i32, *mut c_void) -> CuteafdStatus,
+    cuteafd_cuda_engram_int8row_dequant_bf16_async: unsafe extern "C" fn(*const u8, *const u16, *const u8, *mut u16, i32, *mut c_void) -> CuteafdStatus,
+    cuteafd_cuda_engram_fq6_dequant_bf16_async: unsafe extern "C" fn(*const u32, *const u16, f32, *const u8, *mut u16, i32, *mut c_void) -> CuteafdStatus,
     cuteafd_cuda_engram_gate_bf16_async: unsafe extern "C" fn(*const u16, *const u16, *const u16, *const u16, *const u8, *mut u16, i32, *mut c_void) -> CuteafdStatus,
     cuteafd_cuda_ds4_rmsnorm_bf16_rne_async: CudaDs4RmsNormBf16RneAsyncFn,
     cuteafd_cuda_nvfp4_pad_expert_async: CudaNvfp4PadExpertAsyncFn,
@@ -4408,6 +4410,129 @@ impl NativeLibrary {
         let kernel: Kernel = self.cuteafd_cuda_engram_nvfp4_dequant_bf16_async()?;
         let status = unsafe { kernel(weights.ptr.cast(), scales.ptr.cast(), global_scale,
             out.ptr.cast(), hash_rows, cuda_stream) };
+        self.status_to_result(NAME, status)
+    }
+
+    /// Decode gathered FITQ 2.0 `int8row` Engram rows (`U8 [hash_rows, 256]` + `F16 [hash_rows]`)
+    /// directly to BF16 (`[hash_rows, 256]`), emitting literal BF16 `+0.0` (`0x0000`) on masked
+    /// image rows (`text_mask[row / 24] == 0`).
+    ///
+    /// # Safety
+    /// Input/output regions must not overlap, must be device-resident on the stream's device,
+    /// and must remain live until the stream completes.
+    pub unsafe fn cuda_engram_int8row_dequant_bf16_async(
+        &self,
+        weights: CuteafdDeviceBuffer,
+        scales_f16: CuteafdDeviceBuffer,
+        text_mask: Option<CuteafdDeviceBuffer>,
+        out: CuteafdDeviceBuffer,
+        hash_rows: i32,
+        cuda_stream: *mut c_void,
+    ) -> Result<()> {
+        const NAME: &str = "cuteafd_cuda_engram_int8row_dequant_bf16_async";
+        validate_f32_rows(NAME, hash_rows, 256)?;
+        let rows_usize = hash_rows as usize;
+        let values = checked_row_values(NAME, rows_usize, 256)?;
+        validate_device_buffer_bytes(NAME, weights, values)?;
+        validate_u16_buffer_values(NAME, scales_f16, rows_usize)?;
+        validate_u16_buffer_values(NAME, out, values)?;
+        anyhow::ensure!(
+            (scales_f16.ptr as usize).is_multiple_of(std::mem::align_of::<u16>())
+                && (out.ptr as usize).is_multiple_of(std::mem::align_of::<u16>()),
+            "{NAME}: scales_f16 and out buffers must be 2-byte aligned"
+        );
+        if let Some(mask) = text_mask {
+            anyhow::ensure!(
+                rows_usize.is_multiple_of(24),
+                "{NAME}: hash_rows ({hash_rows}) must be divisible by 24 when text_mask is provided"
+            );
+            validate_device_buffer_bytes(NAME, mask, rows_usize / 24)?;
+        }
+        type Kernel = unsafe extern "C" fn(
+            *const u8,
+            *const u16,
+            *const u8,
+            *mut u16,
+            i32,
+            *mut c_void,
+        ) -> CuteafdStatus;
+        let kernel: Kernel = self.cuteafd_cuda_engram_int8row_dequant_bf16_async()?;
+        let status = unsafe {
+            kernel(
+                weights.ptr.cast(),
+                scales_f16.ptr.cast(),
+                text_mask.map_or(std::ptr::null(), |mask| mask.ptr.cast()),
+                out.ptr.cast(),
+                hash_rows,
+                cuda_stream,
+            )
+        };
+        self.status_to_result(NAME, status)
+    }
+
+    /// Decode gathered FITQ 2.0 `packedrow (fq6)` Engram rows (`U32 [hash_rows, 48]` +
+    /// `F16 [hash_rows]` + manifest FP32 `unit`) directly to BF16 (`[hash_rows, 256]`),
+    /// emitting literal BF16 `+0.0` (`0x0000`) on masked image rows (`text_mask[row / 24] == 0`).
+    ///
+    /// # Safety
+    /// Input/output regions must not overlap, must be device-resident on the stream's device,
+    /// and must remain live until the stream completes.
+    pub unsafe fn cuda_engram_fq6_dequant_bf16_async(
+        &self,
+        streams: CuteafdDeviceBuffer,
+        scales_f16: CuteafdDeviceBuffer,
+        unit: f32,
+        text_mask: Option<CuteafdDeviceBuffer>,
+        out: CuteafdDeviceBuffer,
+        hash_rows: i32,
+        cuda_stream: *mut c_void,
+    ) -> Result<()> {
+        const NAME: &str = "cuteafd_cuda_engram_fq6_dequant_bf16_async";
+        anyhow::ensure!(
+            unit.is_finite() && unit > 0.0,
+            "{NAME}: invalid FITQ 2.0 fq6 unit ({unit})"
+        );
+        validate_f32_rows(NAME, hash_rows, 256)?;
+        let rows_usize = hash_rows as usize;
+        let stream_words = checked_row_values(NAME, rows_usize, 48)?;
+        let values = checked_row_values(NAME, rows_usize, 256)?;
+        validate_u32_buffer_values(NAME, streams, stream_words)?;
+        validate_u16_buffer_values(NAME, scales_f16, rows_usize)?;
+        validate_u16_buffer_values(NAME, out, values)?;
+        anyhow::ensure!(
+            (streams.ptr as usize).is_multiple_of(std::mem::align_of::<u32>())
+                && (scales_f16.ptr as usize).is_multiple_of(std::mem::align_of::<u16>())
+                && (out.ptr as usize).is_multiple_of(std::mem::align_of::<u16>()),
+            "{NAME}: streams must be 4-byte aligned and scales_f16/out must be 2-byte aligned"
+        );
+        if let Some(mask) = text_mask {
+            anyhow::ensure!(
+                rows_usize.is_multiple_of(24),
+                "{NAME}: hash_rows ({hash_rows}) must be divisible by 24 when text_mask is provided"
+            );
+            validate_device_buffer_bytes(NAME, mask, rows_usize / 24)?;
+        }
+        type Kernel = unsafe extern "C" fn(
+            *const u32,
+            *const u16,
+            f32,
+            *const u8,
+            *mut u16,
+            i32,
+            *mut c_void,
+        ) -> CuteafdStatus;
+        let kernel: Kernel = self.cuteafd_cuda_engram_fq6_dequant_bf16_async()?;
+        let status = unsafe {
+            kernel(
+                streams.ptr.cast(),
+                scales_f16.ptr.cast(),
+                unit,
+                text_mask.map_or(std::ptr::null(), |mask| mask.ptr.cast()),
+                out.ptr.cast(),
+                hash_rows,
+                cuda_stream,
+            )
+        };
         self.status_to_result(NAME, status)
     }
 

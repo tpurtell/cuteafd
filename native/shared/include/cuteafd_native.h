@@ -649,6 +649,23 @@ cuteafd_status_t cuteafd_cuda_engram_nvfp4_dequant_bf16_async(
     const uint8_t* weights, const uint8_t* scales, float global_scale,
     uint16_t* out, int hash_rows, void* cuda_stream);
 
+// FITQ 2.0 int8row gathered rows: U8 weights [hash_rows,256], little-endian
+// IEEE F16 per-row scales [hash_rows] (raw uint16_t bits), optional U8
+// token-level text_mask [hash_rows/24] (zero emits literal BF16 +0.0 directly).
+// Output is BF16 [hash_rows,256]. Valid during CUDA graph capture.
+cuteafd_status_t cuteafd_cuda_engram_int8row_dequant_bf16_async(
+    const uint8_t* weights, const uint16_t* scales_f16, const uint8_t* text_mask,
+    uint16_t* out, int hash_rows, void* cuda_stream);
+
+// FITQ 2.0 packedrow (fq6) gathered rows: U32 streams [hash_rows,48] (192 B/row:
+// 16 coarse ring words + 32 planar 4-bit fine words), little-endian IEEE F16
+// per-row scales [hash_rows] (raw uint16_t bits), manifest FP32 unit, optional
+// U8 token-level text_mask [hash_rows/24] (zero emits literal BF16 +0.0 directly).
+// Output is BF16 [hash_rows,256]. Valid during CUDA graph capture.
+cuteafd_status_t cuteafd_cuda_engram_fq6_dequant_bf16_async(
+    const uint32_t* streams, const uint16_t* scales_f16, float unit,
+    const uint8_t* text_mask, uint16_t* out, int hash_rows, void* cuda_stream);
+
 // V4.1 engram gate: BF16 x/out [rows,4,5120], projected kv [rows,5,5120],
 // q/k weights [4,5120], optional U8 text_mask [rows] (zero preserves x).
 // All pointers are device-resident; out may equal x but must not alias kv/weights.

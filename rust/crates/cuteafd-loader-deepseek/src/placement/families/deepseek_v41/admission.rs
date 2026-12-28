@@ -1277,6 +1277,12 @@ pub fn v41_engram_cell_encoding(
     if row_bytes == cuteafd_core::remote_arena::ENGRAM_NVFP4_ROW_BYTES {
         return "nvfp4-engram";
     }
+    if row_bytes == cuteafd_core::remote_arena::ENGRAM_INT8ROW_ROW_BYTES {
+        return "fitq2-int8row";
+    }
+    if row_bytes == cuteafd_core::remote_arena::ENGRAM_FQ6_ROW_BYTES {
+        return "fitq2-fq6";
+    }
     if row_bytes != cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES {
         return "unknown";
     }
@@ -1297,7 +1303,8 @@ pub fn v41_engram_cell_encoding(
 /// (Item #570 PR 2, Item `#810`).
 ///
 /// Under `ENGRAM_PLACEMENT=auto`, ALL topologies with `spark_ranks > 0` and ABI-supported
-/// `264 B/row` FP8 / StridedPLE Engram tables (including ModelOpt NVFP4 routed-expert checkpoints,
+/// V4.1 Engram tables (`264 B/row` FP8 / StridedPLE, `258 B/row` FITQ 2.0 `int8row`, and
+/// `194 B/row` FITQ 2.0 `packedrow (fq6)`, including ModelOpt NVFP4 routed-expert checkpoints,
 /// which keep standard paired FP8 `264 B/row` Engram tables) are eligible and proceed whenever
 /// physical Spark RAM fits after `remote-arena/kv`. Hard local fallbacks remain strictly for
 /// genuine ABI/format incompatibilities:
@@ -1305,7 +1312,7 @@ pub fn v41_engram_cell_encoding(
 ///   EXL3 for DeepSeek V4.1 Flash.
 /// - `144 B/row` NVFP4 Engram tables (`ENGRAM_NVFP4_ROW_BYTES`): not yet wired in
 ///   `OfficialV41Catalog::map_engram` (`v41_catalog.rs`) or `expected_tensors()`.
-/// - Any other unknown row width (`!= ENGRAM_FP8_ROW_BYTES`).
+/// - Any other unknown row width.
 pub fn evaluate_spark_engram_candidate(
     mode: cuteafd_core::remote_arena::EngramPlacementMode,
     engram_row_bytes: usize,
@@ -1316,7 +1323,8 @@ pub fn evaluate_spark_engram_candidate(
     Option<String>,
 ) {
     use cuteafd_core::remote_arena::{
-        EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+        EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_FQ6_ROW_BYTES,
+        ENGRAM_INT8ROW_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
     };
     match mode {
         EngramPlacementMode::Local => (None, None),
@@ -1341,11 +1349,14 @@ pub fn evaluate_spark_engram_candidate(
                     )),
                 );
             }
-            if engram_row_bytes != ENGRAM_FP8_ROW_BYTES {
+            if !matches!(
+                engram_row_bytes,
+                ENGRAM_FP8_ROW_BYTES | ENGRAM_INT8ROW_ROW_BYTES | ENGRAM_FQ6_ROW_BYTES
+            ) {
                 return (
                     None,
                     Some(format!(
-                        "ENGRAM_PLACEMENT=auto stays local: unsupported Engram table encoding ({engram_row_bytes} B/row; supported: {ENGRAM_FP8_ROW_BYTES} B/row FP8)"
+                        "ENGRAM_PLACEMENT=auto stays local: unsupported Engram table encoding ({engram_row_bytes} B/row; supported: {ENGRAM_FP8_ROW_BYTES} B/row FP8, {ENGRAM_INT8ROW_ROW_BYTES} B/row FITQ2 int8row, {ENGRAM_FQ6_ROW_BYTES} B/row FITQ2 fq6)"
                     )),
                 );
             }
@@ -1545,47 +1556,33 @@ pub fn v41_spark_leftover_bytes(
     Ok(leftovers)
 }
 
-/// Extracts the packed Engram `[weight|scale]` row width in bytes (`264` FP8 or `144` NVFP4)
-/// from V4.1 checkpoint tensor headers.
+/// Extracts the packed Engram `[weight|scale]` row width in bytes (`264` FP8 / StridedPLE,
+/// `258` FITQ 2.0 `int8row`, `194` FITQ 2.0 `packedrow fq6`, or `144` NVFP4) from V4.1
+/// checkpoint tensor headers.
 pub fn engram_row_bytes_from_headers(
     headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
 ) -> anyhow::Result<usize> {
-    use anyhow::{Context, ensure};
-    let table_headers = headers
-        .iter()
-        .copied()
-        .filter(|h| h.name.contains(".engram.embed.") && h.shape.len() == 2)
-        .collect::<Vec<_>>();
-    let first = table_headers
-        .first()
-        .context("V4.1 host contract requires Engram headers")?;
-    let stem = first.name.split_once(".engram.embed.").unwrap().0;
-    let row_bytes = if first.name.contains(".engram.embed.strided_") {
-        first.shape[1]
-    } else {
-        table_headers
-            .iter()
-            .filter(|h| h.name.starts_with(&format!("{stem}.engram.embed.")))
-            .map(|h| h.shape[1])
-            .sum::<usize>()
-    };
-    ensure!(row_bytes > 0, "V4.1 Engram row width is zero");
-    Ok(row_bytes)
+    cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_headers(headers)
+}
+
+/// Extracts the packed Engram `[weight|scale]` row width (`258` `int8row` or `194` `packedrow fq6`)
+/// directly from a validated FITQ 2.0 manifest.
+pub fn engram_row_bytes_from_fitq2_manifest(
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+) -> anyhow::Result<usize> {
+    cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_fitq2_manifest(manifest)
 }
 
 impl HostFacts {
     pub fn mapped_placement(headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
         shape: cuteafd_loader_placement::families::deepseek_v41::engram_gather::EngramStagingShape, host_budget: u64, preload_cap: u64)
         -> anyhow::Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
-        let row_bytes = engram_row_bytes_from_headers(headers)?;
-        let table_headers = headers.iter().copied().filter(|h| h.name.contains(".engram.embed.")
-            && h.shape.len() == 2).collect::<Vec<_>>();
-        let scales = table_headers.iter().filter(|h| h.name.ends_with(".scale")).count();
-        let scale_bytes = table_headers.iter().filter(|h| h.name.ends_with(".scale")).map(|h| h.byte_length).sum();
-        let table_bytes = table_headers.iter().map(|h| h.byte_length).sum();
-        Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(table_headers.len(), scales,
-            scale_bytes, preload_cap, shape.preload_budget(host_budget, row_bytes))
-            .admit_tables(table_bytes))
+        cuteafd_loader_placement::placement::shared_helpers::engram_mapped_placement(
+            headers,
+            shape,
+            host_budget,
+            preload_cap,
+        )
     }
 
     #[cfg(test)]
@@ -5526,7 +5523,8 @@ mod measured_adoption_tests {
     #[test]
     fn evaluate_spark_engram_candidate_allows_all_feasible_topologies_and_blocks_abi_gaps() {
         use cuteafd_core::remote_arena::{
-            EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+            EngramPlacementMode, RemoteArenaDecision, ENGRAM_FP8_ROW_BYTES, ENGRAM_FQ6_ROW_BYTES,
+            ENGRAM_INT8ROW_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
         };
 
         let pro_bytes = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
@@ -5548,17 +5546,23 @@ mod measured_adoption_tests {
         // Every Spark world > 0 with supported 264 B/row FP8/StridedPLE Engram tables (including
         // ModelOpt NVFP4 routed-expert checkpoints, which keep 264 B/row paired FP8 Engram) is
         // eligible under ENGRAM_PLACEMENT=auto; physical Spark RAM admission decides fit.
-        for sparks in [1usize, 2, 3, 4, 5, 6, 8] {
-            assert_eq!(
-                evaluate_spark_engram_candidate(
-                    EngramPlacementMode::Auto,
-                    ENGRAM_FP8_ROW_BYTES,
-                    false,
-                    sparks,
-                ),
-                (Some(RemoteArenaDecision::Commit), None),
-                "sparks={sparks} must not be blocked by any topology allowlist"
-            );
+        for row_bytes in [
+            ENGRAM_FP8_ROW_BYTES,
+            ENGRAM_INT8ROW_ROW_BYTES,
+            ENGRAM_FQ6_ROW_BYTES,
+        ] {
+            for sparks in [1usize, 2, 3, 4, 5, 6, 8] {
+                assert_eq!(
+                    evaluate_spark_engram_candidate(
+                        EngramPlacementMode::Auto,
+                        row_bytes,
+                        false,
+                        sparks,
+                    ),
+                    (Some(RemoteArenaDecision::Commit), None),
+                    "row_bytes={row_bytes} sparks={sparks} must not be blocked by any topology allowlist"
+                );
+            }
         }
 
         // Genuine ABI incompatibilities stay Local with an explicit typed reason:
@@ -6639,5 +6643,286 @@ mod measured_adoption_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fitq2_int8row_and_fq6_engram_admission_and_spark_accounting_have_zero_other_bytes() -> anyhow::Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, EngramPlacementMode, HostCachePlacementMode, RemoteArenaDecision,
+            ResolvedEngramPlacement, ENGRAM_FQ6_ROW_BYTES, ENGRAM_INT8ROW_ROW_BYTES,
+            OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+
+        let ratios: Vec<u64> = (0..40)
+            .map(|l| if l < 2 { 0 } else if l < 20 { 2 } else { 1 })
+            .collect();
+        let config = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "vocab_size": 129280,
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "num_attention_heads": 64,
+            "head_dim": 512,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "sliding_window": 128,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "compress_ratios": ratios,
+            "index_head_dim": 128,
+            "index_n_heads": 32,
+            "v_head_dim": 128,
+            "qk_nope_head_dim": 128,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0",
+                "manifest": "fitq_manifest.json",
+                "tile_order": "input_major"
+            }
+        });
+
+        let r0 = cuteafd_core::ENGRAM_ROWS[0];
+        let r1 = cuteafd_core::ENGRAM_ROWS[1];
+        let prefill = PrefillShape { rows: 2752, waves: 3 };
+        let links = V41SparkLinks {
+            active: true,
+            decode_lanes: 1,
+            decode_rows: cuteafd_core::V41_VERIFY_ROWS as u32,
+            bf16: false,
+        };
+        let pro_bytes = cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+        let host = (180u64 << 30, 140u64 << 30);
+
+        for (label, expected_row_bytes, expected_cell_enc, headers_owned) in [
+            (
+                "int8row_3.25bpw",
+                ENGRAM_INT8ROW_ROW_BYTES,
+                "fitq2-int8row",
+                vec![
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.1.engram.embed.weight.q".into(),
+                        dtype: cuteafd_core::DType::U8,
+                        shape: vec![r0 as usize, 256],
+                        byte_offset: 0,
+                        byte_length: r0 * 256,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.1.engram.embed.weight.scales".into(),
+                        dtype: cuteafd_core::DType::F16,
+                        shape: vec![r0 as usize],
+                        byte_offset: 0,
+                        byte_length: r0 * 2,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.14.engram.embed.weight.q".into(),
+                        dtype: cuteafd_core::DType::U8,
+                        shape: vec![r1 as usize, 256],
+                        byte_offset: 0,
+                        byte_length: r1 * 256,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.14.engram.embed.weight.scales".into(),
+                        dtype: cuteafd_core::DType::F16,
+                        shape: vec![r1 as usize],
+                        byte_offset: 0,
+                        byte_length: r1 * 2,
+                    },
+                ],
+            ),
+            (
+                "fq6_2.60bpw",
+                ENGRAM_FQ6_ROW_BYTES,
+                "fitq2-fq6",
+                vec![
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.1.engram.embed.weight.streams".into(),
+                        dtype: cuteafd_core::DType::Unknown("U32".into()),
+                        shape: vec![r0 as usize, 48],
+                        byte_offset: 0,
+                        byte_length: r0 * 192,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.1.engram.embed.weight.scales".into(),
+                        dtype: cuteafd_core::DType::F16,
+                        shape: vec![r0 as usize],
+                        byte_offset: 0,
+                        byte_length: r0 * 2,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.14.engram.embed.weight.streams".into(),
+                        dtype: cuteafd_core::DType::Unknown("U32".into()),
+                        shape: vec![r1 as usize, 48],
+                        byte_offset: 0,
+                        byte_length: r1 * 192,
+                    },
+                    cuteafd_loader_io::SafetensorsTensorMetadata {
+                        name: "layers.14.engram.embed.weight.scales".into(),
+                        dtype: cuteafd_core::DType::F16,
+                        shape: vec![r1 as usize],
+                        byte_offset: 0,
+                        byte_length: r1 * 2,
+                    },
+                ],
+            ),
+        ] {
+            let header_refs: Vec<_> = headers_owned.iter().collect();
+            let row_bytes = engram_row_bytes_from_headers(&header_refs)?;
+            assert_eq!(row_bytes, expected_row_bytes, "{label}");
+            assert_eq!(
+                v41_engram_cell_encoding(&config, &header_refs, row_bytes),
+                expected_cell_enc,
+                "{label}"
+            );
+
+            // 4 Sparks with 64 GiB/rank leftover easily fits both 46.1 GiB/rank (int8row) and
+            // 34.7 GiB/rank (fq6) with exact zero other_bytes accounting.
+            let spark_leftovers = [64u64 << 30; 4];
+            let (commit, reason) =
+                evaluate_spark_engram_candidate(EngramPlacementMode::Auto, row_bytes, false, 4);
+            assert_eq!(commit, Some(RemoteArenaDecision::Commit), "{label}");
+            assert!(reason.is_none(), "{label}");
+
+            let spark_facts = HostFacts::prepare_with_spark_plan(
+                &config,
+                &header_refs,
+                prefill,
+                links,
+                1,
+                pro_bytes,
+                4,
+                131_072,
+                16,
+                false,
+                None,
+                true,
+                256 << 20,
+                host,
+                0,
+                None,
+                HostCachePlacementMode::Local,
+                EngramPlacementMode::Auto,
+                false,
+                Some(&spark_leftovers),
+                commit.as_ref(),
+                None,
+            )?;
+            assert_eq!(spark_facts.engram_row_bytes, expected_row_bytes, "{label}");
+            assert_eq!(
+                spark_facts.engram_decision.resolved,
+                ResolvedEngramPlacement::Spark,
+                "{label}"
+            );
+            assert!(spark_facts.spark_engram_active, "{label}");
+            assert_eq!(
+                spark_facts.mapped.table_bytes,
+                (r0 + r1) * expected_row_bytes as u64,
+                "{label}"
+            );
+            assert_eq!(spark_facts.mapped.scale_bytes, (r0 + r1) * 2, "{label}");
+            assert_eq!(spark_facts.mapped.preloaded_bytes, 0, "{label}");
+
+            // Unqualified-work warning is emitted with the exact FITQ 2.0 cell encoding until PR 3 qualifies it.
+            let warn = spark_facts
+                .engram_unqualified_warning
+                .as_ref()
+                .expect("unqualified auto cell warning expected for FITQ 2.0 Engram");
+            assert!(
+                warn.cell.ends_with(&format!("/{expected_cell_enc}")),
+                "{label}: unexpected cell {}",
+                warn.cell
+            );
+
+            // Spark RemoteArena accounting has zero other_bytes and matches EngramColumnMap::for_v41.
+            let plan = spark_facts
+                .spark_remote_arena_plan
+                .as_ref()
+                .expect("Spark RemoteArena plan");
+            assert!(plan.engram_granted(), "{label}");
+            assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0, "{label}");
+            let expected_map = EngramColumnMap::for_v41(expected_row_bytes, 4)?;
+            assert_eq!(
+                plan.total_per_rank_accounting.engram_bytes,
+                expected_map.per_rank_arena_bytes() as u64,
+                "{label}"
+            );
+
+            // Host owners charge exact width-scaled pinned RowCache and per-lane Uncached scratch.
+            let [prefill_share, decode_share] = spark_facts.engram_shape.cache_shares();
+            let expected_spark_cache = spark_facts
+                .engram_shape
+                .spark_cache_bytes(expected_row_bytes, prefill_share + decode_share)?
+                as u64;
+            let expected_scratch = spark_facts
+                .engram_shape
+                .total_uncached_scratch_bytes(expected_row_bytes)
+                as u64;
+            assert_eq!(
+                spark_facts
+                    .engram_shape
+                    .uncached_scratch_per_layer_lane(expected_row_bytes),
+                2752 * 24 * expected_row_bytes,
+                "{label}"
+            );
+            let cache_owner = spark_facts
+                .owners
+                .iter()
+                .find(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE)
+                .expect("RowCache owner");
+            assert_eq!(cache_owner.location, Location::PINNED, "{label}");
+            assert_eq!(cache_owner.bytes, expected_spark_cache, "{label}");
+            let scratch_owner = spark_facts
+                .owners
+                .iter()
+                .find(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH)
+                .expect("Uncached scratch owner");
+            assert_eq!(scratch_owner.location, Location::PINNED, "{label}");
+            assert_eq!(scratch_owner.bytes, expected_scratch, "{label}");
+
+            // Local mode charges unpinned width-scaled RowCache and zero Uncached scratch.
+            let local_facts = HostFacts::prepare_with_spark_plan(
+                &config,
+                &header_refs,
+                prefill,
+                links,
+                1,
+                pro_bytes,
+                4,
+                131_072,
+                16,
+                false,
+                None,
+                true,
+                256 << 20,
+                host,
+                0,
+                None,
+                HostCachePlacementMode::Local,
+                EngramPlacementMode::Local,
+                false,
+                Some(&spark_leftovers),
+                None,
+                None,
+            )?;
+            assert_eq!(local_facts.engram_row_bytes, expected_row_bytes, "{label}");
+            assert!(!local_facts.spark_engram_active, "{label}");
+            let local_cache_owner = local_facts
+                .owners
+                .iter()
+                .find(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE)
+                .expect("local RowCache owner");
+            assert_eq!(local_cache_owner.location, Location::HOST, "{label}");
+            assert_eq!(
+                local_cache_owner.bytes,
+                local_facts.engram_shape.cache_bytes(expected_row_bytes) as u64,
+                "{label}"
+            );
+            assert!(
+                !local_facts
+                    .owners
+                    .iter()
+                    .any(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH),
+                "{label}: local mode must not charge Spark uncached scratch"
+            );
+        }
+        Ok(())
     }
 }
