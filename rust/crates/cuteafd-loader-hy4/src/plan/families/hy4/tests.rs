@@ -1424,3 +1424,88 @@ fn check_hy4_planner_wide_decode_128_refuses_narrow_manifest(
     }
     Ok(())
 }
+
+#[test]
+fn hy4_kv_tier_off_spark_and_spark_ddr5_admission_and_zero_other_bytes() -> anyhow::Result<()> {
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_core::remote_arena::{
+        DMABUF_AFFINE_OVERALLOC_BYTES, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let (dir, manifest) = synthetic_hy4_snapshot_with_dfly2();
+    let selected = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+        dir.path(),
+        cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+    )?;
+    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+
+    let make_opts = |sparks: usize, kv_tier: KvTierPlanMode, host_cache_bytes: Option<u64>| {
+        let mut host = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = 2;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.mla_kv = MlaKvLayout::Fp8;
+        layout.kv_tier = kv_tier;
+        layout.host_cache_bytes = host_cache_bytes;
+        layout.target_pool_tokens = Some(16_384);
+        PlanOptions {
+            placement: cuteafd_loader_plan::plan::ExpertPlacement::from_spark_ranks(sparks),
+            draft_ownership: Some(DraftOwnership::None),
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+
+    // 1. Default `KV_TIER=off`: zero Spark remote-arena KV items, positive default host cache.
+    let off = input.plan(&make_opts(4, KvTierPlanMode::Off, None))?;
+    assert!(off.placement_supported && off.fits, "off: {:?}", off.hints);
+    let off_ml = off.memory_layout.as_ref().expect("off memory_layout");
+    for d in off_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark) {
+        assert!(
+            d.items.iter().all(|i| i.group != OWNER_REMOTE_ARENA_KV && i.group != OWNER_REMOTE_ARENA_REGISTRATION),
+            "KV_TIER=off must not attach Spark KV vault items"
+        );
+    }
+
+    // 2. `KV_TIER=spark` (2xRTX + 4xSpark): zeroes coordinator host_budget_bytes, attaches
+    //    exact `remote-arena/kv` + `remote-arena/registration` on every Spark rank (`other_bytes == 0`),
+    //    and adds exact DMABUF_AFFINE_OVERALLOC_BYTES (8192 B) per KV pool on coordinator GPUs.
+    let spark = input.plan(&make_opts(4, KvTierPlanMode::Spark, None))?;
+    assert!(spark.placement_supported && spark.fits, "spark: {:?}", spark.hints);
+    assert_eq!(spark.host_budget_bytes, 0, "pure KV_TIER=spark must reserve 0 coordinator DDR5 host cache");
+    let spark_ml = spark.memory_layout.as_ref().expect("spark memory_layout");
+    let spark_devs: Vec<_> = spark_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+    assert_eq!(spark_devs.len(), 4);
+    for d in &spark_devs {
+        let kv_item = d.items.iter().find(|i| i.group == OWNER_REMOTE_ARENA_KV).expect("remote-arena/kv item");
+        let reg_item = d.items.iter().find(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION).expect("remote-arena/registration item");
+        assert_eq!(kv_item.category, Category::Prefix);
+        assert_eq!(reg_item.category, Category::Transport);
+        assert!(kv_item.bytes > 0 && reg_item.bytes > 0);
+        let total_spark: u64 = d.items.iter().map(|i| i.bytes).sum();
+        assert!(total_spark <= d.capacity_bytes, "spark{} overflow: {total_spark} > {}", d.index, d.capacity_bytes);
+        assert!(d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")), "zero 'other' owners");
+    }
+    assert!(DMABUF_AFFINE_OVERALLOC_BYTES == 8192);
+
+    // 3. `KV_TIER=spark-ddr5` (2xRTX + 4xSpark): retains BOTH Spark remote-arena/kv AND positive DDR5 host cache!
+    let hybrid = input.plan(&make_opts(4, KvTierPlanMode::SparkDdr5, None))?;
+    assert!(hybrid.placement_supported && hybrid.fits, "spark-ddr5: {:?}", hybrid.hints);
+    assert!(hybrid.host_budget_bytes > 0, "KV_TIER=spark-ddr5 must preserve coordinator DDR5 host cache");
+    let hybrid_ml = hybrid.memory_layout.as_ref().expect("spark-ddr5 memory_layout");
+    for d in hybrid_ml.devices.iter().filter(|d| d.kind == DeviceKind::Spark) {
+        assert!(d.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+        assert!(d.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
+    }
+
+    // 4. Fail-closed refusals: `spark` / `spark-ddr5` with 0 Sparks, or `spark-ddr5` with HOST_CACHE_BYTES=0.
+    for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+        let zero_sparks = input.plan(&make_opts(0, mode, None))?;
+        assert!(!zero_sparks.placement_supported || !zero_sparks.fits, "{mode:?} with 0 Sparks must fail closed");
+    }
+    let zero_ddr5 = input.plan(&make_opts(4, KvTierPlanMode::SparkDdr5, Some(0)))?;
+    assert!(!zero_ddr5.placement_supported || !zero_ddr5.fits, "spark-ddr5 with HOST_CACHE_BYTES=0 must fail closed");
+    Ok(())
+}

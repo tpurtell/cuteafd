@@ -1860,8 +1860,8 @@ case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CA
 [[ "$v41_host_cache_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
 release_kv_tier_normalize "$(get KV_TIER off)" v41_kv_tier
-[[ "$v41_kv_tier" != spark || "$SPARK_COUNT" -gt 0 ]] ||
-  release_die "KV_TIER=spark requires at least one Spark peer"
+[[ "$v41_kv_tier" != spark && "$v41_kv_tier" != spark-ddr5 || "$SPARK_COUNT" -gt 0 ]] ||
+  release_die "KV_TIER=$v41_kv_tier requires at least one Spark peer"
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -4145,7 +4145,9 @@ case $family in
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
     release_kv_tier_normalize "$(get KV_TIER off)" family_kv_tier
-    [[ "$family_kv_tier" != spark ]] || release_die "KV_TIER=spark is only supported for DeepSeek V4.1"
+    if [[ "$family_kv_tier" == spark || "$family_kv_tier" == spark-ddr5 ]]; then
+      [[ "$SPARK_COUNT" -gt 0 ]] || release_die "KV_TIER=$family_kv_tier requires at least one Spark peer"
+    fi
     [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
@@ -4936,6 +4938,7 @@ audio_encoder_hash=""
   plan_host_cache=0
   for ((i=0; i<${#family_args[@]}; i++)); do
     [[ "${family_args[i]}" != --host-cache-bytes ]] || plan_host_cache="${family_args[i+1]}"
+    [[ "${family_args[i]}" != --kv-tier ]] || plan_draft_args+=(--kv-tier "${family_args[i+1]}")
     [[ "${family_args[i]}" != --media-cache-bytes ]] || plan_draft_args+=(--media-cache-bytes "${family_args[i+1]}")
     if [[ ( "$family" == glm5 || "$family" == glm5_flash || "$family" == glm54 || "$family" == kimi_k3 ) && ( "${family_args[i]}" == --draft-fp8 || "${family_args[i]}" == --draft-linear ) ]] ||
        [[ ( "$family" == glm5 || "$family" == glm5_flash || "$family" == glm54 ) && ( "${family_args[i]}" == --draft-context-slots || "${family_args[i]}" == --draft-sequences ) ]]; then

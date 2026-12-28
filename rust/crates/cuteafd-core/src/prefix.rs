@@ -1381,6 +1381,45 @@ mod staging_tests {
 /// Structured `[UNQUALIFIED_WORK]` area name for opt-in `#1521` KV tiering (`--kv-tier`).
 pub const KV_TIER_UNQUALIFIED_AREA: &str = "kv_tier";
 
+/// Planner/admission mode for opt-in `#1521` Landing 1 exclusive whole-page KV tiering
+/// (`--kv-tier` / `CUTEAFD_KV_TIER`), shared by `cuteafd-core`, `cuteafd-loader-*`, and
+/// `cuteafd-daemon*`. Default [`Self::Off`] keeps v10 plans and memory owners 100% unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KvTierPlanMode {
+    #[default]
+    Off,
+    /// Exclusive Spark `#1519` RDMA KV vault only (zero coordinator DDR5 prefix backing).
+    Spark,
+    /// Spark `#1519` RDMA KV vault primary + pinned coordinator Host DDR5 fallback within
+    /// `HOST_CACHE_BYTES`.
+    SparkDdr5,
+    /// Exclusive pinned coordinator Host DDR5 backing within `HOST_CACHE_BYTES`.
+    HostDdr5,
+}
+
+impl KvTierPlanMode {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn uses_spark(self) -> bool {
+        matches!(self, Self::Spark | Self::SparkDdr5)
+    }
+
+    pub const fn uses_host_ddr5(self) -> bool {
+        matches!(self, Self::SparkDdr5 | Self::HostDdr5)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Spark => "spark",
+            Self::SparkDdr5 => "spark_ddr5",
+            Self::HostDdr5 => "host_ddr5",
+        }
+    }
+}
+
 /// High-level paged KV + positional-state architecture declared explicitly by every family's
 /// `PrefixFamily::kv_tier_spec` (`#1521`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1514,6 +1553,31 @@ impl FamilyKvTierSpec {
             has_draft_state: false,
             eligibility: KvTierEligibility::Supported {
                 backing: KvTierBackingSupport::HOST_DDR5_ONLY,
+                native_unit_rows,
+                hardware_verified,
+            },
+        }
+    }
+
+    /// Declares a mark-free shared-scheduler family configuration eligible for opt-in `#1521`
+    /// exclusive KV tiering across Spark `#1519` RDMA (`spark`), Spark + DDR5 fallback
+    /// (`spark-ddr5`), and pinned Host DDR5 (`host-ddr5` / `ddr5`; default `off`).
+    pub const fn supported_spark_and_host_ddr5(
+        family: &'static str,
+        page_kind: KvTierPageKind,
+        native_unit_rows: u16,
+        parity_pool: bool,
+        hardware_verified: bool,
+    ) -> Self {
+        Self {
+            family,
+            page_kind,
+            uses_shared_scheduler: true,
+            has_positional_marks: false,
+            parity_pool,
+            has_draft_state: false,
+            eligibility: KvTierEligibility::Supported {
+                backing: KvTierBackingSupport::SPARK_AND_HOST_DDR5,
                 native_unit_rows,
                 hardware_verified,
             },
@@ -1702,8 +1766,8 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: true,
-        supports_kv_tier_spark: false,
-        summary_reason: "hy4 supports opt-in KV_TIER=host-ddr5 on non-BMS mark-free MLA-DSA launches (Uniform and Parity ContextSplit; BMS open-page marks and KV_TIER=spark fail closed; #1521)",
+        supports_kv_tier_spark: true,
+        summary_reason: "hy4 supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 on non-BMS mark-free MLA-DSA launches (Uniform and Parity ContextSplit; BMS open-page marks fail closed; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "hy4_flash",
@@ -1783,8 +1847,8 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
         uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: true,
-        supports_kv_tier_spark: false,
-        summary_reason: "minimax_m3 supports opt-in KV_TIER=host-ddr5 on non-BMS mark-free launches with SPECULATOR=off (dSpark drafter window marks, BMS open-page marks, and KV_TIER=spark fail closed; #1521)",
+        supports_kv_tier_spark: true,
+        summary_reason: "minimax_m3 supports opt-in KV_TIER=spark|spark-ddr5|host-ddr5 on non-BMS mark-free launches with SPECULATOR=off (dSpark drafter window marks and BMS open-page marks fail closed; #1521)",
     },
     FamilyKvTierDescriptor {
         family: "muse_glimmer",

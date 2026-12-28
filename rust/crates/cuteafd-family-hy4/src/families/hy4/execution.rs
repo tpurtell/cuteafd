@@ -2114,6 +2114,60 @@ impl<'a> Hy4Engine<'a> {
     pub fn new_serving(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
+        preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
+        preloaded_weights: Option<Vec<Hy4RankWeights<'a>>>,
+        manifest_path: Option<&Path>,
+        checkpoint: &Checkpoint,
+        cfg: Hy4Config,
+        kv_format: MlaKvLayout,
+        attention: AttentionPlacement,
+        unit_rows: usize,
+        decode_rows: usize,
+        prefill_waves: usize,
+        max_pages: usize,
+        max_sequences: usize,
+        max_context: usize,
+        admitted_context: usize,
+        mark_slots: usize,
+        skip_routed_experts: bool,
+        onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
+        draft_peer_rows: usize,
+        media: crate::shared::vision::push::Contribution,
+        target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
+    ) -> Result<Self> {
+        Self::new_serving_with_dmabuf(
+            devices,
+            programs,
+            preloaded_programs,
+            preloaded_weights,
+            manifest_path,
+            checkpoint,
+            cfg,
+            kv_format,
+            attention,
+            unit_rows,
+            decode_rows,
+            prefill_waves,
+            max_pages,
+            max_sequences,
+            max_context,
+            admitted_context,
+            mark_slots,
+            skip_routed_experts,
+            onboarded_experts,
+            draft_peer_rows,
+            media,
+            target_prefill,
+            false,
+        )
+    }
+
+    /// Serving constructor with explicit `dmabuf_kv` toggle (true strictly when
+    /// `KV_TIER=spark|spark-ddr5` admitted `Hy4Inputs::dmabuf_kv == true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_serving_with_dmabuf(
+        devices: &[Device<'a>],
+        programs: &'a Programs<'a>,
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
         preloaded_weights: Option<Vec<Hy4RankWeights<'a>>>,
         manifest_path: Option<&Path>,
@@ -2134,6 +2188,7 @@ impl<'a> Hy4Engine<'a> {
         draft_peer_rows: usize,
         media: crate::shared::vision::push::Contribution,
         target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
+        dmabuf_kv: bool,
     ) -> Result<Self> {
         ensure!(
             (1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
@@ -2255,13 +2310,14 @@ impl<'a> Hy4Engine<'a> {
             let mla_splits = MlaSplitPlan::new(&progs, max_context, decode_rows, sms)?;
             let attn_scratch = mla_split_scratch_bytes(decode_rows, gpus)
                 .max(if context_split { hy4_dsa_partial_scratch_bytes(decode_rows) } else { 0 });
-            let cache = Rc::new(Hy4CacheRank::new(
+            let cache = Rc::new(Hy4CacheRank::new_with_dmabuf(
                 vec![stream.clone()],
                 &cfg,
                 kv_format,
                 max_pages,
                 max_sequences,
                 bms_owners[rank].as_ref().map(|owners| (owners.staging, mark_slots)),
+                dmabuf_kv,
             )?);
             let chain_rows = target_prefill.map(|plan| plan.chain_rows(gpus, unit_rows, decode_rows))
                 .transpose()?.unwrap_or(max_rows);

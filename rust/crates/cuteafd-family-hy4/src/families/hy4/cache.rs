@@ -64,6 +64,22 @@ impl<'a> Hy4CacheRank<'a> {
         sequences: usize,
         bms: Option<(BmsStaging, usize)>,
     ) -> Result<Self> {
+        Self::new_with_dmabuf(readers, cfg, kv_format, pages, sequences, bms, false)
+    }
+
+    /// Allocates per-rank DSA KV and IndexCache pools. When `dmabuf` is `true` (strictly under
+    /// `KV_TIER=spark|spark-ddr5`), allocates with `Allocation::dmabuf_exportable_exact_raw`
+    /// (`+ DMABUF_AFFINE_OVERALLOC_BYTES`) so both pools are 4 KiB-aligned for GPUDirect RDMA
+    /// while reconciling byte-for-byte with `Hy4Inputs::dmabuf_kv == true` (`other_bytes == 0`).
+    pub fn new_with_dmabuf(
+        readers: Vec<Rc<Stream<'a>>>,
+        cfg: &Hy4Config,
+        kv_format: MlaKvLayout,
+        pages: usize,
+        sequences: usize,
+        bms: Option<(BmsStaging, usize)>,
+        dmabuf: bool,
+    ) -> Result<Self> {
         let first = readers
             .first()
             .context("Hy4 cache requires at least one reader stream")?;
@@ -91,8 +107,34 @@ impl<'a> Hy4CacheRank<'a> {
             .and_then(|v| v.checked_mul(layout.index_page_bytes))
             .context("Hy4 DSA index pool overflow")?;
 
-        let dsa_kv = Allocation::new(device, dsa_kv_bytes, Tag::kv("hy4/dsa-kv"))?;
-        let dsa_index = Allocation::new(device, dsa_index_bytes, Tag::kv("hy4/dsa-index"))?;
+        let (dsa_kv, dsa_index) = if dmabuf {
+            let pad = cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+            let kv_raw = dsa_kv_bytes
+                .checked_add(pad)
+                .context("Hy4 DSA KV dmabuf raw overflow")?;
+            let idx_raw = dsa_index_bytes
+                .checked_add(pad)
+                .context("Hy4 DSA index dmabuf raw overflow")?;
+            (
+                Allocation::dmabuf_exportable_exact_raw(
+                    device,
+                    dsa_kv_bytes,
+                    kv_raw,
+                    Tag::kv("hy4/dsa-kv"),
+                )?,
+                Allocation::dmabuf_exportable_exact_raw(
+                    device,
+                    dsa_index_bytes,
+                    idx_raw,
+                    Tag::kv("hy4/dsa-index"),
+                )?,
+            )
+        } else {
+            (
+                Allocation::new(device, dsa_kv_bytes, Tag::kv("hy4/dsa-kv"))?,
+                Allocation::new(device, dsa_index_bytes, Tag::kv("hy4/dsa-index"))?,
+            )
+        };
         ensure!(bms.is_some() == kv_format.is_bms(), "Hy4 BMS staging must come with BMS pages ({kv_format})");
         let bms = bms.map(|(staging, mark_slots)| -> Result<BmsState<'a>> {
             ensure!(staging.slots >= sequences && staging.layers == kv_layers, "Hy4 BMS staging {staging:?} does not \
@@ -539,6 +581,10 @@ impl<'a> Hy4Prefix<'a> {
             .collect()
     }
 
+    pub fn kv_format(&self) -> MlaKvLayout {
+        self.ranks[0].kv_format
+    }
+
     fn validate(&self, placement: &Hy4Placement, len: usize) -> Result<()> {
         let r0 = &self.ranks[0];
         ensure!(
@@ -589,7 +635,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
             && layout.draft_page_bytes == 0
             && layout.open_page == OpenPageRows::NoBmsPages
         {
-            FamilyKvTierSpec::supported_host_ddr5(
+            FamilyKvTierSpec::supported_spark_and_host_ddr5(
                 "hy4",
                 KvTierPageKind::MlaPagedKv,
                 PAGE_ROWS as u16,

@@ -221,6 +221,9 @@ pub struct Hy4Inputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Bundled 40-layer ViT owner candidates; None when VISION=off or no vision_config.
     pub vision: Option<cuteafd_loader_plan::placement::still_encoder::StillEncoder>,
+    /// True ONLY when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable KV pools
+    /// (`DMABUF_AFFINE_OVERALLOC_BYTES` per KV backing, `other_bytes == 0`; `false` when `off`).
+    pub dmabuf_kv: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +353,49 @@ impl Hy4Inputs {
 
     pub fn maximum_pages(&self) -> u64 {
         self.pool.maximum_tokens().div_ceil(self.page_rows())
+    }
+
+    /// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
+    /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1.
+    pub fn spark_kv_components(
+        &self,
+    ) -> Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>, Refusal> {
+        let context_split = self.modes.iter().any(|m| *m == LayerMode::ContextSplit);
+        let cache = CacheLayout::new(
+            self.kv_format,
+            self.cfg.layers,
+            self.cfg.index_cache.full_count(),
+        )
+        .map_err(refusal)?;
+        let kv_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: cache.kv_page_bytes as u64,
+            records_per_page: PAGE_ROWS as u64,
+            record_bytes: (cache.kv_page_bytes / PAGE_ROWS) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        let idx_page = cuteafd_core::remote_arena::KvBankPage {
+            page_bytes: cache.index_page_bytes as u64,
+            records_per_page: PAGE_ROWS as u64,
+            record_bytes: (cache.index_page_bytes / PAGE_ROWS) as u64,
+            format_version: 1,
+            bms: None,
+        };
+        let mut out = Vec::new();
+        // Under 1x RTX (Uniform) or 2x RTX ContextSplit (Parity), each logical page lives on 1 GPU.
+        // Under 2x RTX Heads (Uniform), each logical page has segments on GPU 0 AND GPU 1, so the
+        // mapper creates one homogeneous component group per `(gpu, segment_bytes)`.
+        let reps = if self.gpus == 2 && !context_split { 2 } else { 1 };
+        for _ in 0..reps {
+            if self.cfg.layers > 0 {
+                out.push((self.cfg.layers as u32, kv_page));
+            }
+            let full_idx = self.cfg.index_cache.full_count();
+            if full_idx > 0 {
+                out.push((full_idx as u32, idx_page));
+            }
+        }
+        Ok(out)
     }
 
     fn head_gpu(&self) -> u8 {
@@ -743,21 +789,29 @@ impl Hy4Inputs {
             }
         }
         let cache = CacheLayout::new(self.kv_format, owned_kv, owned_full_idx).map_err(refusal)?;
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         if owned_kv > 0 {
             let kv_page = (owned_kv as u64)
                 .checked_mul(cache.kv_page_bytes as u64)
                 .ok_or(Refusal::Overflow("Hy4 DSA KV page"))?;
+            let kv_first = kv_page
+                .checked_add(dmabuf_pad)
+                .ok_or(Refusal::Overflow("Hy4 DSA KV dmabuf pad"))?;
             out.push(Component::allocation(
                 Allocation::buffer(
                     format!("hy4.cache.{gpu}.dsa_kv"),
                     location,
-                    kv_page,
+                    kv_first,
                     Lifetime::TARGET,
                     Category::Kv,
                     "DSA MLA paged KV records",
                 ),
                 ByteCurve::linear_rounded(
-                    kv_page,
+                    kv_first,
                     kv_page,
                     maximum,
                     SM120_ALLOCATION_GRANULARITY_BYTES,
@@ -770,17 +824,20 @@ impl Hy4Inputs {
             let idx_page = (owned_full_idx as u64)
                 .checked_mul(cache.index_page_bytes as u64)
                 .ok_or(Refusal::Overflow("Hy4 DSA index page"))?;
+            let idx_first = idx_page
+                .checked_add(dmabuf_pad)
+                .ok_or(Refusal::Overflow("Hy4 DSA index dmabuf pad"))?;
             out.push(Component::allocation(
                 Allocation::buffer(
                     format!("hy4.cache.{gpu}.dsa_index"),
                     location,
-                    idx_page,
+                    idx_first,
                     Lifetime::TARGET,
                     Category::Kv,
                     "DSA IndexCache per-token key cache (full layers only)",
                 ),
                 ByteCurve::linear_rounded(
-                    idx_page,
+                    idx_first,
                     idx_page,
                     maximum,
                     SM120_ALLOCATION_GRANULARITY_BYTES,

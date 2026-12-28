@@ -1698,8 +1698,9 @@ release_kv_tier_normalize() {
   case "$raw" in
     off) printf -v "$out_var" '%s' "off" ;;
     spark) printf -v "$out_var" '%s' "spark" ;;
-    host-ddr5|host_ddr5) printf -v "$out_var" '%s' "host-ddr5" ;;
-    *) release_die "KV_TIER must be off, spark, or host-ddr5" ;;
+    spark-ddr5|spark_ddr5) printf -v "$out_var" '%s' "spark-ddr5" ;;
+    host-ddr5|host_ddr5|ddr5) printf -v "$out_var" '%s' "host-ddr5" ;;
+    *) release_die "KV_TIER must be off, spark, spark-ddr5, or host-ddr5" ;;
   esac
 }
 

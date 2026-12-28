@@ -176,6 +176,28 @@ impl<'a> MiniMaxPrefix<'a> {
             .chain(self.0.draft.iter().map(|draft| draft.marks.backing())).collect()
     }
 
+    /// Only the per-layer paged KV/index allocations (`layer.*`) across all ranks, suitable for
+    /// `#1519` GPUDirect dma-buf MR registration under `KV_TIER=spark|spark-ddr5`.
+    pub fn kv_page_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.0.banks.iter().flat_map(|bank| bank.kv_owners()).collect()
+    }
+
+    pub fn kv_layout_label(&self) -> &'static str {
+        use cuteafd_core::{GqaBmsKvLayout, GqaPlaneIntKvLayout};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        match self.0.banks[0].layout.kv_layout {
+            KvLayout::Fp8 => "fp8",
+            KvLayout::Bf16 => "bf16",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I8) => "i8",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I8I4) => "i8:i4",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I4) => "i4",
+            KvLayout::Bms(GqaBmsKvLayout::I8I4m) => "i8:i4m",
+            KvLayout::Bms(GqaBmsKvLayout::I4m) => "i4m",
+            KvLayout::Bms(GqaBmsKvLayout::I8I4mr) => "i8:i4mr",
+            KvLayout::Bms(GqaBmsKvLayout::I4mr) => "i4mr",
+        }
+    }
+
     pub fn mark_slots(&self) -> usize { self.0.mark_slots }
     pub fn draft(&self) -> Option<&Rc<DraftPrefix<'a>>> { self.0.draft.as_ref() }
 
@@ -244,7 +266,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
             && self.0.draft.is_none()
             && !self.0.bms
         {
-            FamilyKvTierSpec::supported_host_ddr5(
+            FamilyKvTierSpec::supported_spark_and_host_ddr5(
                 "minimax_m3",
                 KvTierPageKind::StandardPagedKv,
                 PAGE_ROWS as u16,

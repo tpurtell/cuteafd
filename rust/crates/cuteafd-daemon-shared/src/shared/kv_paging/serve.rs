@@ -21,6 +21,10 @@
 //!   timeout on shutdown, reclaims vault slots and quiescent pages cleanly, isolates single-tier
 //!   failures via `on_tier_failure`, and permanently quarantines unproven (`!quiescent`) frames.
 
+use super::admission::{
+    plan_ract_bundles, ComponentVaultSpec, FamilyKvTierSpec as AdmissionFamilyKvTierSpec,
+    RactAdmissionOutcome, RactPartitionRequest,
+};
 use super::driver::{
     DriverShutdownError, DriverStats, ProgressDriverHandle, ProgressParticipant, WakeSignal,
 };
@@ -35,8 +39,11 @@ use super::vault::{
     VaultFetchReq, VaultHandle, VaultStoreReq,
 };
 use super::{BackingTier, KvPagingError, KvTierMode, TierHealth};
+use crate::shared::memory::device::{Device, Stream as DeviceStream};
 use crate::shared::prefix::cuda_copy::CudaCopyEngine;
-use crate::shared::prefix::remote_copy::{ProducerReady, RemoteArenaCopyEngine, VaultStatus};
+use crate::shared::prefix::remote_copy::{
+    ProducerReady, RemoteArenaCopyEngine, VaultLimits, VaultStatus,
+};
 use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
 use cuteafd_core::prefix::{kv_tier_unqualified_warning, KvTierEligibility, SnapshotKind};
 use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout};
@@ -47,12 +54,15 @@ use cuteafd_engine::prefix::{
     SnapshotEntryMeta,
 };
 use cuteafd_engine::reserve::{Demand, DraftDemand, KvReserve, Lease};
+use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{NativeRemoteArenaBackend, RemoteArenaBackend};
+use cuteafd_transport::wait_policy::HostWait;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Object-safe serving vault seam bridging production [`PrefixCache`]-owned Spark engines
 /// ([`SparkPrefixServingVault`]), standalone in-memory `#1519` Spark engines
@@ -66,6 +76,17 @@ pub trait ServingVault<E: CopyEngine, M = ()> {
         cache: &mut PrefixCache<E, M>,
         f: &mut dyn FnMut(&mut dyn BackingVault),
     ) -> Result<(), KvPagingError>;
+
+    /// Records any physical pinned/device/host allocations owned directly by this vault (outside
+    /// `PrefixCache`'s `HostCopyEngine`, e.g. `OwnedCudaPrefixHostVault` fallback in `spark-ddr5`)
+    /// into startup memory reconciliation (`other_bytes == 0`).
+    fn allocation_receipts(
+        &self,
+        _inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        _name: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 struct DynVaultHandle<'v, E: CopyEngine, M>(&'v mut dyn ServingVault<E, M>);
@@ -190,6 +211,14 @@ impl<E: CopyEngine, M, B: RemoteArenaBackend> ServingVault<E, M> for OwnedSparkS
         let mut vault = SparkRdmaVault::new(&mut self.engine, &mut self.registry, &self.producers);
         f(&mut vault);
         Ok(())
+    }
+
+    fn allocation_receipts(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        self.engine.allocation_receipts(inventory, name)
     }
 }
 
@@ -575,7 +604,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     ) -> Result<Self, KvPagingError> {
         let Some(expected_tier) = config.mode.backing_tier() else {
             return Err(KvPagingError::InvalidConfig(
-                "KvTierRuntime requires an enabled KvTierMode (Spark or HostDdr5)".into(),
+                "KvTierRuntime requires an enabled KvTierMode (Spark, SparkDdr5, or HostDdr5)".into(),
             ));
         };
         if primary.backing_tier() != expected_tier {
@@ -584,6 +613,16 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 primary.backing_tier(),
                 config.mode
             )));
+        }
+        if config.mode == KvTierMode::SparkDdr5 {
+            match fallback.as_ref().map(|f| f.backing_tier()) {
+                Some(BackingTier::HostDdr5) => {}
+                other => {
+                    return Err(KvPagingError::InvalidConfig(format!(
+                        "KvTierMode::SparkDdr5 requires a HostDdr5 fallback vault (got {other:?})"
+                    )));
+                }
+            }
         }
         if let Some(fb) = &fallback {
             if fb.backing_tier() == primary.backing_tier() {
@@ -743,17 +782,29 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
     }
 
+    /// Records allocation receipts owned directly by the primary and optional fallback vaults
+    /// (e.g., `OwnedCudaPrefixHostVault` pinned fallback chunks in `spark-ddr5`) into startup
+    /// memory reconciliation (`other_bytes == 0`).
+    pub fn allocation_receipts(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        self.primary
+            .allocation_receipts(inventory, &format!("{name}.primary"))?;
+        if let Some(fb) = &self.fallback {
+            fb.allocation_receipts(inventory, &format!("{name}.fallback"))?;
+        }
+        Ok(())
+    }
+
     /// JSON telemetry block published under `/v1/stats` `"kv_tier"` ONLY when KV tiering is on.
     /// Note: `abandoned_vault_slots` is monotonic over the lifetime of this `KvTierRuntime`
     /// instance and resets if the runtime is rebuilt.
     pub fn stats_json(&self) -> serde_json::Value {
         let snap = self.stats_snapshot();
         serde_json::json!({
-            "mode": match snap.mode {
-                KvTierMode::Off => "off",
-                KvTierMode::Spark => "spark",
-                KvTierMode::HostDdr5 => "host_ddr5",
-            },
+            "mode": snap.mode.label(),
             "primary_tier": snap.primary_tier.map(BackingTier::label),
             "primary_active": snap.primary_active,
             "primary_eviction_halted": snap.primary_eviction_halted,
@@ -1181,6 +1232,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .snapshot_entry_meta(victim.id)
                 .map(VaultedSnapshotMeta::from);
         }
+
+        // Drain any family-side copy streams before sealing pages so producer GPU writes are
+        // strictly complete prior to `#1519` RDMA_WRITE / CUDA D2H copies.
+        family
+            .drain()
+            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
 
         let leg_specs: Vec<StoreLegSpec> = self.mapper.store_leg_specs(target_tier).to_vec();
         let max_poll_rounds = self.max_poll_rounds_per_step;
@@ -2253,25 +2310,94 @@ impl LinearSegment {
 struct ComponentGroup {
     page: KvBankPage,
     segment_indices: Vec<usize>,
+    /// For `PageOwners::Uniform`, the unique CUDA `device_id` owning all segments in this
+    /// component vault (never crossing GPUs inside a single `#1519` `VaultStoreReq`).
+    /// For `PageOwners::Parity`, unused (resolved per-page from `parity_devices[page & 1]`).
+    owner_device_id: i32,
+    /// Index into `PrefixFamilyPageMapper::device_ids` (used as `producer_ready_token` on
+    /// `PageOwners::Uniform`).
+    producer_token: u64,
 }
 
 /// Generic, zero-allocation-at-runtime [`KvTierPageMapper`] derived directly from any mark-free
 /// [`PrefixFamily`]'s registered linear-stride `page_segments` (supporting both
-/// [`PageOwners::Uniform`] and [`PageOwners::Parity`]).
+/// [`PageOwners::Uniform`] — including 2-GPU Uniform splits such as MiniMax Heads/Layers and Hy4
+/// Heads — and [`PageOwners::Parity`] TP2 ContextSplit, across BOTH [`BackingTier::SparkRdma`]
+/// and [`BackingTier::HostDdr5`]).
+///
+/// Guarantees every single [`VaultStoreReq`] and [`VaultFetchReq`] targets strictly ONE CUDA
+/// device with its matching recorded [`ProducerReady`] token (`#1519` `Plan::seal` contract).
 pub struct PrefixFamilyPageMapper {
     parity: bool,
+    /// Sorted unique CUDA device ordinals referenced by this family's page segments (indexed by
+    /// `producer_ready_token`).
+    device_ids: Vec<i32>,
+    /// `[even_device_id, odd_device_id]` when `parity == true`.
+    parity_devices: [i32; 2],
+    /// `[even_producer_token, odd_producer_token]` when `parity == true`.
+    parity_producer_tokens: [u64; 2],
     /// `[uniform]` for `PageOwners::Uniform`, or `[even_gpu0, odd_gpu1]` for `PageOwners::Parity`.
     templates: Vec<Vec<LinearSegment>>,
     components: Vec<ComponentGroup>,
-    host_specs: Vec<StoreLegSpec>,
+    leg_specs: Vec<StoreLegSpec>,
+    native_unit_rows: u16,
     page_bytes: usize,
 }
 
 impl PrefixFamilyPageMapper {
     /// Extracts and exhaustively verifies linear page segment templates across every physical page
     /// `0..family.layout().pages`, grouping homogeneous segment sizes into component vaults.
+    ///
+    /// Assumes default device IDs (`0` for Uniform; `[0, 1]` for Parity). For multi-GPU Uniform
+    /// layouts or live `#1519` Spark vaults, prefer [`Self::from_family_with_devices`] using
+    /// `RemoteArenaCopyEngine::device_id_for_range` / `CudaCopyEngine::device_id_for_range`.
     pub fn from_family<M: Clone + Default, F: PrefixFamily<M>>(
         family: &F,
+    ) -> Result<Self, KvPagingError> {
+        let parity = family.layout().page_owners == PageOwners::Parity;
+        if parity {
+            // Resolve even/odd template ranges against their parity half without needing external
+            // engine regions (preserving exact backward compatibility for single/parity host tests).
+            let even_addrs: BTreeSet<(u64, usize)> = family
+                .page_segments(0)
+                .into_iter()
+                .map(|r| (r.addr, r.bytes))
+                .collect();
+            let odd_addrs: BTreeSet<(u64, usize)> = if family.layout().pages >= 2 {
+                family
+                    .page_segments(1)
+                    .into_iter()
+                    .map(|r| (r.addr, r.bytes))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            Self::from_family_with_devices(family, |range| {
+                let key = (range.addr, range.bytes);
+                if even_addrs.contains(&key) {
+                    Ok(0)
+                } else if odd_addrs.contains(&key) {
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            })
+        } else {
+            Self::from_family_with_devices(family, |_| Ok(0))
+        }
+    }
+
+    /// Extracts and exhaustively verifies linear page segment templates AND per-segment CUDA GPU
+    /// ownership across every physical page `0..family.layout().pages`:
+    /// - Under [`PageOwners::Parity`]: verifies every even page's segments live on one GPU `d0`,
+    ///   every odd page's segments live on one GPU `d1`, and `d0 != d1`.
+    /// - Under [`PageOwners::Uniform`]: groups segments by `(device_id, seg.bytes)` so every
+    ///   component vault stays strictly single-GPU (even on 2-GPU Uniform layouts like MiniMax
+    ///   Heads/Layers or Hy4 Heads!), never crossing GPU ownership inside a single `#1519`
+    ///   `VaultStoreReq`.
+    pub fn from_family_with_devices<M: Clone + Default, F: PrefixFamily<M>>(
+        family: &F,
+        mut resolve_device: impl FnMut(DeviceRange) -> Result<i32, KvPagingError>,
     ) -> Result<Self, KvPagingError> {
         let layout = family.layout();
         if layout.pages == 0 || layout.page_rows == 0 || layout.page_bytes == 0 {
@@ -2357,7 +2483,51 @@ impl PrefixFamilyPageMapper {
             vec![extract_template(0, (layout.pages >= 2).then_some(1))?]
         };
 
-        // Exhaustively verify every physical page matches its linear template (and parity owner).
+        // Resolve template segment CUDA device IDs from page 0 (and page 1 for parity).
+        let template_devices: Vec<Vec<i32>> = if parity {
+            let even_devs = family
+                .page_segments(0)
+                .into_iter()
+                .map(&mut resolve_device)
+                .collect::<Result<Vec<_>, _>>()?;
+            let odd_devs = family
+                .page_segments(1)
+                .into_iter()
+                .map(&mut resolve_device)
+                .collect::<Result<Vec<_>, _>>()?;
+            let d0 = even_devs[0];
+            let d1 = odd_devs[0];
+            if even_devs.iter().any(|&d| d != d0) || odd_devs.iter().any(|&d| d != d1) {
+                return Err(KvPagingError::InvalidConfig(
+                    "parity page segments cross GPU ownership within a single page".into(),
+                ));
+            }
+            if d0 == d1 {
+                return Err(KvPagingError::InvalidConfig(format!(
+                    "parity even and odd pages must live on distinct GPUs (both resolved to GPU {d0})"
+                )));
+            }
+            vec![even_devs, odd_devs]
+        } else {
+            let devs = family
+                .page_segments(0)
+                .into_iter()
+                .map(&mut resolve_device)
+                .collect::<Result<Vec<_>, _>>()?;
+            vec![devs]
+        };
+
+        // Exhaustively verify every physical page matches its linear template and boundary pages
+        // keep exact per-segment GPU ownership.
+        let mut boundary_pages = BTreeSet::new();
+        boundary_pages.insert(0usize);
+        if layout.pages > 1 {
+            boundary_pages.insert(1);
+            boundary_pages.insert(layout.pages - 1);
+        }
+        if layout.pages > 2 {
+            boundary_pages.insert(layout.pages - 2);
+        }
         for page in 0..layout.pages {
             let page_u32 = u32::try_from(page)
                 .map_err(|_| KvPagingError::Overflow("prefix_mapper_page_u32"))?;
@@ -2367,11 +2537,12 @@ impl PrefixFamilyPageMapper {
                     family.page_device(page_u32)
                 )));
             }
-            let (tmpl, local) = if parity {
-                (&templates[page & 1], page >> 1)
+            let (tmpl_idx, local) = if parity {
+                (page & 1, page >> 1)
             } else {
-                (&templates[0], page)
+                (0, page)
             };
+            let tmpl = &templates[tmpl_idx];
             let got = family.page_segments(page_u32);
             if got.len() != tmpl.len() {
                 return Err(KvPagingError::InvalidConfig(format!(
@@ -2380,6 +2551,7 @@ impl PrefixFamilyPageMapper {
                     tmpl.len()
                 )));
             }
+            let check_dev = boundary_pages.contains(&page);
             for (seg_idx, (actual, lin)) in got.iter().zip(tmpl.iter()).enumerate() {
                 let expected = lin
                     .range_for(local)
@@ -2389,21 +2561,68 @@ impl PrefixFamilyPageMapper {
                         "page {page_u32} segment {seg_idx} is non-linear (got {actual:?}, expected {expected:?})"
                     )));
                 }
+                if check_dev && page >= templates.len() {
+                    let dev = resolve_device(*actual)?;
+                    let expected_dev = template_devices[tmpl_idx][seg_idx];
+                    if dev != expected_dev {
+                        return Err(KvPagingError::InvalidConfig(format!(
+                            "page {page_u32} segment {seg_idx} GPU ownership {dev} differs from template GPU {expected_dev}"
+                        )));
+                    }
+                }
             }
         }
 
-        // Group segments by homogeneous byte size into `#1519`-compatible component vaults.
-        let mut by_size: Vec<(usize, Vec<usize>)> = Vec::new();
+        // Collect sorted unique CUDA device IDs (indexed by `producer_ready_token`).
+        let mut device_ids: Vec<i32> = template_devices
+            .iter()
+            .flat_map(|devs| devs.iter().copied())
+            .collect();
+        device_ids.sort_unstable();
+        device_ids.dedup();
+        if device_ids.is_empty() {
+            return Err(KvPagingError::InvalidConfig(
+                "PrefixFamilyPageMapper resolved zero CUDA devices".into(),
+            ));
+        }
+        let token_for = |dev: i32| -> u64 {
+            device_ids
+                .binary_search(&dev)
+                .expect("device_id collected from template_devices") as u64
+        };
+
+        let (parity_devices, parity_producer_tokens) = if parity {
+            let d0 = template_devices[0][0];
+            let d1 = template_devices[1][0];
+            ([d0, d1], [token_for(d0), token_for(d1)])
+        } else {
+            ([device_ids[0], device_ids[0]], [0, 0])
+        };
+
+        // Group segments into `#1519`-compatible homogeneous single-GPU component vaults:
+        // - Parity: group by `seg.bytes` (each single page already lives wholly on 1 GPU).
+        // - Uniform: group by `(owner_device_id, seg.bytes)` so TP2 Uniform layouts keep every
+        //   vault strictly single-GPU (never violating `#1519` `Plan::seal`).
+        let mut groups: Vec<(i32, usize, Vec<usize>)> = Vec::new();
         for (idx, seg) in templates[0].iter().enumerate() {
-            if let Some((_, indices)) = by_size.iter_mut().find(|(sz, _)| *sz == seg.bytes) {
+            let group_dev = if parity {
+                0
+            } else {
+                template_devices[0][idx]
+            };
+            if let Some((_, _, indices)) = groups
+                .iter_mut()
+                .find(|(dev, sz, _)| *dev == group_dev && *sz == seg.bytes)
+            {
                 indices.push(idx);
             } else {
-                by_size.push((seg.bytes, vec![idx]));
+                groups.push((group_dev, seg.bytes, vec![idx]));
             }
         }
-        let mut components = Vec::with_capacity(by_size.len());
-        let mut host_specs = Vec::with_capacity(by_size.len());
-        for (vault_idx, (seg_bytes, segment_indices)) in by_size.into_iter().enumerate() {
+        let mut components = Vec::with_capacity(groups.len());
+        let mut leg_specs = Vec::with_capacity(groups.len());
+        for (vault_idx, (owner_device_id, seg_bytes, segment_indices)) in groups.into_iter().enumerate()
+        {
             let page = KvBankPage {
                 page_bytes: seg_bytes as u64,
                 records_per_page: layout.page_rows as u64,
@@ -2411,13 +2630,21 @@ impl PrefixFamilyPageMapper {
                 format_version: 1,
                 bms: None,
             };
+            let producer_token = if parity {
+                0
+            } else {
+                token_for(owner_device_id)
+            };
+            let owner_rank = if parity { 0 } else { producer_token as u16 };
             components.push(ComponentGroup {
                 page,
                 segment_indices,
+                owner_device_id,
+                producer_token,
             });
-            host_specs.push(StoreLegSpec {
+            leg_specs.push(StoreLegSpec {
                 vault_id: vault_idx as u32,
-                owner_rank: 0,
+                owner_rank,
                 format_tag: (vault_idx as u64) + 1,
                 subpage_rows,
             });
@@ -2425,11 +2652,19 @@ impl PrefixFamilyPageMapper {
 
         Ok(Self {
             parity,
+            device_ids,
+            parity_devices,
+            parity_producer_tokens,
             templates,
             components,
-            host_specs,
+            leg_specs,
+            native_unit_rows: subpage_rows,
             page_bytes: layout.page_bytes,
         })
+    }
+
+    pub fn device_ids(&self) -> &[i32] {
+        &self.device_ids
     }
 
     pub fn component_specs(&self) -> Vec<(u32, KvBankPage)> {
@@ -2437,6 +2672,37 @@ impl PrefixFamilyPageMapper {
             .iter()
             .map(|c| (c.segment_indices.len() as u32, c.page))
             .collect()
+    }
+
+    /// Builds an [`AdmissionFamilyKvTierSpec`] matching this mapper's exact homogeneous single-GPU
+    /// component vaults for [`plan_ract_bundles`] and [`SparkVaultRegistry::apply_family_spec`].
+    pub fn admission_spec(
+        &self,
+        family: &'static str,
+        kv_format: &'static str,
+        reserved_vault_slots: u64,
+    ) -> AdmissionFamilyKvTierSpec {
+        const COMPONENT_NAMES: [&str; 8] = [
+            "comp0", "comp1", "comp2", "comp3", "comp4", "comp5", "comp6", "comp7",
+        ];
+        let components = self
+            .components
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| ComponentVaultSpec {
+                name: COMPONENT_NAMES.get(idx).copied().unwrap_or("comp"),
+                page: c.page,
+                group_banks: c.segment_indices.len() as u32,
+                slots_per_native_unit: 1,
+                reserved_slots: reserved_vault_slots,
+            })
+            .collect();
+        AdmissionFamilyKvTierSpec {
+            family,
+            kv_format,
+            native_unit_rows: self.native_unit_rows,
+            components,
+        }
     }
 
     pub fn page_bytes(&self) -> usize {
@@ -2460,11 +2726,8 @@ impl PrefixFamilyPageMapper {
 }
 
 impl KvTierPageMapper for PrefixFamilyPageMapper {
-    fn store_leg_specs(&self, tier: BackingTier) -> &[StoreLegSpec] {
-        match tier {
-            BackingTier::HostDdr5 => &self.host_specs,
-            BackingTier::SparkRdma => &[],
-        }
+    fn store_leg_specs(&self, _tier: BackingTier) -> &[StoreLegSpec] {
+        &self.leg_specs
     }
 
     fn build_store_reqs(
@@ -2477,16 +2740,27 @@ impl KvTierPageMapper for PrefixFamilyPageMapper {
             return Vec::new();
         }
         let page = unit_pages[0];
+        let parity_half = (page as usize) & 1;
         self.components
             .iter()
             .zip(legs)
-            .map(|(comp, leg)| VaultStoreReq {
-                vault_id: leg.vault_id,
-                slot: leg.slot,
-                generation: leg.generation,
-                bank_ranges: self.page_ranges_for_component(page, comp),
-                producer_ready_token: 0,
-                device_id: 0,
+            .map(|(comp, leg)| {
+                let (device_id, producer_ready_token) = if self.parity {
+                    (
+                        self.parity_devices[parity_half],
+                        self.parity_producer_tokens[parity_half],
+                    )
+                } else {
+                    (comp.owner_device_id, comp.producer_token)
+                };
+                VaultStoreReq {
+                    vault_id: leg.vault_id,
+                    slot: leg.slot,
+                    generation: leg.generation,
+                    bank_ranges: self.page_ranges_for_component(page, comp),
+                    producer_ready_token,
+                    device_id,
+                }
             })
             .collect()
     }
@@ -2502,8 +2776,9 @@ impl KvTierPageMapper for PrefixFamilyPageMapper {
             return Vec::new();
         }
         let page = frames[0].0;
+        let parity_half = (page as usize) & 1;
         // Under PageOwners::Parity, logical unit `unit_idx` MUST land on matching GPU parity.
-        if self.parity && ((page as usize) & 1) != (unit_idx & 1) {
+        if self.parity && parity_half != (unit_idx & 1) {
             return Vec::new();
         }
         self.components
@@ -2516,12 +2791,17 @@ impl KvTierPageMapper for PrefixFamilyPageMapper {
                     .enumerate()
                     .map(|(bank, r)| (bank as u32, r))
                     .collect();
+                let device_id = if self.parity {
+                    self.parity_devices[parity_half]
+                } else {
+                    comp.owner_device_id
+                };
                 VaultFetchReq {
                     vault_id: leg.vault_id,
                     slot: leg.slot,
                     generation: leg.generation,
                     dst_ranges,
-                    device_id: 0,
+                    device_id,
                 }
             })
             .collect()
@@ -3099,12 +3379,261 @@ impl<'a, M: Clone + Default> ServingVault<HostCopyEngine<'a>, M> for CudaPrefixH
     }
 }
 
+/// Self-contained pinned-DDR5 [`ServingVault`] owning its own [`CudaCopyEngine`] (for use as
+/// the Host DDR5 fallback in `KV_TIER=spark-ddr5` while `PrefixCache` holds
+/// `HostCopyEngine::Remote`, or as a standalone CUDA host vault).
+///
+/// Shares the exact same `CudaPrefixHostVaultState` / `CudaVaultSession` transfer path and
+/// publishes exact pinned allocation receipts (`other_bytes == 0`).
+pub struct OwnedCudaPrefixHostVault<'a> {
+    cuda: CudaCopyEngine<'a>,
+    state: CudaPrefixHostVaultState,
+}
+
+impl<'a> OwnedCudaPrefixHostVault<'a> {
+    pub fn new(
+        mut cuda: CudaCopyEngine<'a>,
+        components: &[(u32, KvBankPage)],
+        page_bytes: usize,
+        quota_bytes: u64,
+    ) -> Result<Self, KvPagingError> {
+        let inner = CudaPrefixHostVault::new(&mut cuda, components, page_bytes, quota_bytes)?;
+        Ok(Self {
+            cuda,
+            state: inner.state,
+        })
+    }
+
+    pub fn total_pinned_bytes(&self) -> u64 {
+        self.state.total_pinned_bytes
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.state.chunks.len()
+    }
+}
+
+impl Drop for OwnedCudaPrefixHostVault<'_> {
+    fn drop(&mut self) {
+        let _ = self.cuda.synchronize(Stream::Store);
+        let _ = self.cuda.synchronize(Stream::Restore);
+        for chunk in self.state.chunks.drain(..) {
+            let _ = self.cuda.release_chunk(chunk);
+        }
+    }
+}
+
+impl<E: CopyEngine, M> ServingVault<E, M> for OwnedCudaPrefixHostVault<'_> {
+    fn backing_tier(&self) -> BackingTier {
+        BackingTier::HostDdr5
+    }
+
+    fn access_vault(
+        &mut self,
+        _cache: &mut PrefixCache<E, M>,
+        f: &mut dyn FnMut(&mut dyn BackingVault),
+    ) -> Result<(), KvPagingError> {
+        let mut session = CudaVaultSession {
+            cuda: &mut self.cuda,
+            state: &mut self.state,
+        };
+        f(&mut session);
+        Ok(())
+    }
+
+    fn allocation_receipts(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        self.cuda.allocation_receipts(inventory, name)
+    }
+}
+
+/// Derives bounded `#1519` [`VaultLimits`] from a mapper's component list and concurrent-unit
+/// budget so every component leg fits inside preallocated vault ticket/op descriptors without
+/// runtime reallocation.
+pub fn default_spark_vault_limits(
+    components: &[(u32, KvBankPage)],
+    max_units_in_flight: usize,
+) -> VaultLimits {
+    let max_banks = components
+        .iter()
+        .map(|&(banks, _)| banks as usize)
+        .max()
+        .unwrap_or(1);
+    let tickets = (components.len().saturating_mul(max_units_in_flight.max(1)).saturating_mul(2))
+        .max(16);
+    let ops_per_ticket = (max_banks.saturating_mul(4)).max(64);
+    VaultLimits {
+        tickets,
+        ops_per_ticket,
+        timeout: Duration::from_secs(30),
+    }
+}
+
+/// Builds one recorded [`ProducerReady`] event per CUDA device ordinal in `device_ids`.
+///
+/// The runtime drains `family.drain()` before submitting `seal_pages` on inactive
+/// `sole_owner_pages`, so each recorded event strictly satisfies `#1519` `Plan::seal`'s
+/// `producer_ready.recorded` and owning-device checks without racing active compute streams.
+fn build_recorded_producers<'a>(
+    library: &'a NativeLibrary,
+    device_ids: &[i32],
+) -> anyhow::Result<Vec<ProducerReady<'a>>> {
+    anyhow::ensure!(
+        !device_ids.is_empty(),
+        "Spark KV tiering requires at least one registered CUDA device for ProducerReady events"
+    );
+    let mut producers = Vec::with_capacity(device_ids.len());
+    for &id in device_ids {
+        let dev = Device { library, id };
+        let stream = DeviceStream::new(dev)?;
+        let mut producer = ProducerReady::new(dev)?;
+        producer.record(&stream)?;
+        stream.drain()?;
+        producers.push(producer);
+    }
+    Ok(producers)
+}
+
+/// Live startup configuration for [`build_shared_kv_tier_runtime_with_spark`].
+pub struct SparkKvTierFactoryConfig<'a> {
+    pub library: &'a NativeLibrary,
+    /// Optional Host DDR5 fallback `(CudaCopyEngine, admitted_quota_bytes)`:
+    /// - Required (`Some` with `quota_bytes > 0`) when `KV_TIER=spark-ddr5`.
+    /// - Must be `None` when `KV_TIER=spark` (fail closed so no extra DDR5 is silently pinned).
+    pub fallback_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
+    /// Reserved vault slots per component subtracted before net-bundle capacity (default 0).
+    pub reserved_vault_slots: u64,
+    /// Minimum required net logical tokens (`KV_MIN_TOKENS`; 0 requires `>= 1` complete vault unit).
+    pub kv_min_tokens: u64,
+    /// Optional explicit `#1519` descriptor limits (`None` derives via [`default_spark_vault_limits`]).
+    pub vault_limits: Option<VaultLimits>,
+    /// Topology label for telemetry/diagnostics (e.g. `"2xRTX+4xSpark"`).
+    pub topology: String,
+    /// KV format label for telemetry/diagnostics (e.g. `"fp8"`).
+    pub kv_format: &'static str,
+}
+
+fn boundary_check_pages(pages: usize) -> BTreeSet<u32> {
+    let mut check_pages = BTreeSet::new();
+    if pages == 0 {
+        return check_pages;
+    }
+    check_pages.insert(0u32);
+    if pages > 1 {
+        check_pages.insert(1u32);
+        check_pages.insert((pages - 1) as u32);
+    }
+    if pages > 2 {
+        check_pages.insert((pages - 2) as u32);
+    }
+    check_pages
+}
+
+fn validate_spark_engine_ready<B: RemoteArenaBackend>(
+    family: &str,
+    mode: KvTierMode,
+    engine: &RemoteArenaCopyEngine<'_, B>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        engine.num_ranks() > 0,
+        "KV_TIER={} for family '{family}' requires at least one connected Spark rank",
+        mode.label()
+    );
+    anyhow::ensure!(
+        !engine.is_terminal(),
+        "KV_TIER={} for family '{family}' refused: Spark RemoteArenaCopyEngine is terminal",
+        mode.label()
+    );
+    anyhow::ensure!(
+        engine.owner_landing_verified(),
+        "KV_TIER={} for family '{family}' refused: GPUDirect dma-buf owner GPU landing ordering is unverified",
+        mode.label()
+    );
+    if let Some(budget) = engine.port_budget() {
+        anyhow::ensure!(
+            !budget.closed(),
+            "KV_TIER={} for family '{family}' refused: coordinator RDMA PortBudget is closed",
+            mode.label()
+        );
+    }
+    anyhow::ensure!(
+        engine.per_rank_arena_bytes() > 0,
+        "KV_TIER={} for family '{family}' refused: Spark per-rank remote-arena/kv grant is 0 B",
+        mode.label()
+    );
+    Ok(())
+}
+
 /// Shared declarative `#1521` KV-tiering runtime builder for every `shared::qwen::scheduler`
 /// family (`#1566` impl/verify split: default-off zero overhead, fail-closed on unsupported
 /// families/modes or layout mismatches, structured `[UNQUALIFIED_WORK]` warning when enabled on
 /// an unverified family).
+///
+/// Handles `Off` and `HostDdr5` without requiring a `NativeLibrary`; for `Spark` and `SparkDdr5`
+/// (which require `ProducerReady` events on `library`), use
+/// [`build_shared_kv_tier_runtime_for_library`] or [`build_shared_kv_tier_runtime_with_spark`].
 pub fn build_shared_kv_tier_runtime<'a, M, F>(
     args: &PrefixArgs,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
+where
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    build_shared_kv_tier_runtime_inner(args, None, family, cache)
+}
+
+/// Library-aware shared `#1521` KV-tiering runtime builder called by
+/// `Backend::build_kv_tier_runtime` for `Off`, `HostDdr5`, and `Spark` (using the
+/// `RemoteArenaCopyEngine` retained inside `PrefixCache`). For `SparkDdr5`, supply the fallback
+/// `CudaCopyEngine` via [`build_shared_kv_tier_runtime_with_spark`].
+pub fn build_shared_kv_tier_runtime_for_library<'a, M, F>(
+    args: &PrefixArgs,
+    library: &'a NativeLibrary,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+    spark_cfg: Option<SparkKvTierFactoryConfig<'a>>,
+) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
+where
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    let cfg = spark_cfg.unwrap_or_else(|| SparkKvTierFactoryConfig {
+        library,
+        fallback_ddr5: None,
+        reserved_vault_slots: 0,
+        kv_min_tokens: 0,
+        vault_limits: None,
+        topology: format!("kv_tier_{}", args.kv_tier.into_mode().label()),
+        kv_format: "native",
+    });
+    build_shared_kv_tier_runtime_inner(args, Some(cfg), family, cache)
+}
+
+/// Full live startup `#1521` `ServingVault` factory supporting `Off`, `HostDdr5` (`ddr5`),
+/// `Spark` (`#1519` `SparkPrefixServingVault`), and `SparkDdr5` (`SparkPrefixServingVault` +
+/// `OwnedCudaPrefixHostVault` fallback) with exact RACT net-bundle partition, per-GPU
+/// `ProducerReady` events, `ProgressDriverHandle` wake loop, and `[UNQUALIFIED_WORK]` emission.
+pub fn build_shared_kv_tier_runtime_with_spark<'a, M, F>(
+    args: &PrefixArgs,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+    spark_cfg: SparkKvTierFactoryConfig<'a>,
+) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
+where
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    build_shared_kv_tier_runtime_inner(args, Some(spark_cfg), family, cache)
+}
+
+fn build_shared_kv_tier_runtime_inner<'a, M, F>(
+    args: &PrefixArgs,
+    spark_cfg: Option<SparkKvTierFactoryConfig<'a>>,
     family: &F,
     cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
 ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
@@ -3134,7 +3663,8 @@ where
         } => (backing, native_unit_rows, hardware_verified),
         KvTierEligibility::Unsupported { reason } => {
             anyhow::bail!(
-                "KV_TIER={mode:?} is not supported for family '{}': {reason}",
+                "KV_TIER={} is not supported for family '{}': {reason}",
+                mode.label(),
                 spec.family
             );
         }
@@ -3142,16 +3672,235 @@ where
 
     match mode {
         KvTierMode::Off => Ok(None),
-        KvTierMode::Spark => {
+        KvTierMode::Spark | KvTierMode::SparkDdr5 => {
             anyhow::ensure!(
                 backing.spark_rdma,
-                "KV_TIER=spark is not yet supported for family '{}': Spark #1519 vault staging is not wired for this family (#1521)",
+                "KV_TIER={} is not supported for family '{}': Spark #1519 vault staging is not wired for this family (#1521)",
+                mode.label(),
                 spec.family
             );
-            anyhow::bail!(
-                "KV_TIER=spark for family '{}' requires a family-provided #1519 Spark vault runtime",
-                spec.family
+            if mode == KvTierMode::SparkDdr5 {
+                anyhow::ensure!(
+                    backing.host_ddr5,
+                    "KV_TIER=spark_ddr5 is not supported for family '{}': Host DDR5 fallback is not supported (#1521)",
+                    spec.family
+                );
+            }
+            let Some(mut cfg) = spark_cfg else {
+                anyhow::bail!(
+                    "KV_TIER={} for family '{}' requires a NativeLibrary / SparkKvTierFactoryConfig to construct #1519 Spark vaults",
+                    mode.label(),
+                    spec.family
+                );
+            };
+            if mode == KvTierMode::Spark {
+                anyhow::ensure!(
+                    cfg.fallback_ddr5.is_none(),
+                    "KV_TIER=spark for family '{}' does not accept a Host DDR5 fallback engine (use --kv-tier spark-ddr5)",
+                    spec.family
+                );
+            }
+            let fallback_ddr5 = if mode == KvTierMode::SparkDdr5 {
+                let (fb_cuda, fb_quota) = cfg.fallback_ddr5.take().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KV_TIER=spark_ddr5 for family '{}' requires a registered fallback CudaCopyEngine and positive HOST_CACHE_BYTES",
+                        spec.family
+                    )
+                })?;
+                anyhow::ensure!(
+                    fb_quota > 0,
+                    "KV_TIER=spark_ddr5 for family '{}' requires positive HOST_CACHE_BYTES for DDR5 fallback (got 0)",
+                    spec.family
+                );
+                Some((fb_cuda, fb_quota))
+            } else {
+                None
+            };
+
+            let remote = cache
+                .host_engine_mut()
+                .and_then(HostCopyEngine::as_remote_mut)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KV_TIER={} for family '{}' requires PrefixCache to own a connected #1519 RemoteArenaCopyEngine (check Spark peers and HostTier::build)",
+                        mode.label(),
+                        spec.family
+                    )
+                })?;
+            validate_spark_engine_ready(spec.family, mode, remote)?;
+
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(family, |range| {
+                remote
+                    .device_id_for_range(range)
+                    .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
+            })
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "family '{}' Spark KV tier mapper init failed: {e}",
+                    spec.family
+                )
+            })?;
+
+            for page in boundary_check_pages(layout.pages) {
+                let segs = family.page_segments(page);
+                remote.check_registered(&segs).map_err(|e| {
+                    anyhow::anyhow!(
+                        "KV_TIER={} for family '{}' page {page} is not registered in RemoteArenaCopyEngine: {e:#}",
+                        mode.label(),
+                        spec.family
+                    )
+                })?;
+            }
+
+            let components = mapper.component_specs();
+            let page_bytes = mapper.page_bytes();
+            let admission_spec =
+                mapper.admission_spec(spec.family, cfg.kv_format, cfg.reserved_vault_slots);
+            let ract_req = RactPartitionRequest {
+                spec: admission_spec.clone(),
+                tier: BackingTier::SparkRdma,
+                topology: cfg.topology.clone(),
+                ranks: remote.num_ranks(),
+                grant_per_rank: remote.per_rank_arena_bytes(),
+                prefix_per_rank: 0,
+                hot_card_units: layout.pages as u64,
+                reserved_hot_units: 0,
+                kv_min_tokens: cfg.kv_min_tokens,
+                kv_target_tokens: (layout.pages as u64).saturating_mul(u64::from(native_unit_rows)),
+                hardware_verified: true, // warning emitted once below using canonical kv_tier area
+            };
+            let admission = match plan_ract_bundles(&ract_req)
+                .map_err(|e| anyhow::anyhow!("family '{}' Spark RACT partition failed: {e}", spec.family))?
+            {
+                RactAdmissionOutcome::Admitted(plan) => plan,
+                RactAdmissionOutcome::DeclinedAndReleased { reason, .. } => {
+                    anyhow::bail!(
+                        "KV_TIER={} for family '{}' declined fail-closed by RACT bundle admission: {reason}",
+                        mode.label(),
+                        spec.family
+                    );
+                }
+            };
+            anyhow::ensure!(
+                admission.net_vault_units >= 1,
+                "KV_TIER={} for family '{}' refused: Spark RACT grant ({} B/rank across {} rank(s)) fits 0 complete {}-token KV units",
+                mode.label(),
+                spec.family,
+                remote.per_rank_arena_bytes(),
+                remote.num_ranks(),
+                native_unit_rows
             );
+            let vault_layouts: Vec<KvVaultLayout> = admission
+                .components
+                .iter()
+                .map(|c| {
+                    c.layout.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "KV_TIER={} component '{}' has no KvVaultLayout",
+                            mode.label(),
+                            c.name
+                        )
+                    })
+                })
+                .collect::<anyhow::Result<_>>()?;
+
+            let producers = build_recorded_producers(cfg.library, mapper.device_ids())?;
+            let fallback: Option<Box<dyn ServingVault<HostCopyEngine<'a>, M> + 'a>> =
+                if let Some((fb_cuda, fb_quota)) = fallback_ddr5 {
+                    for page in boundary_check_pages(layout.pages) {
+                        let segs = family.page_segments(page);
+                        fb_cuda.check_registered(&segs).map_err(|e| {
+                            anyhow::anyhow!(
+                                "KV_TIER=spark_ddr5 for family '{}' page {page} is not registered in fallback CudaCopyEngine: {e:#}",
+                                spec.family
+                            )
+                        })?;
+                    }
+                    let fb_vault =
+                        OwnedCudaPrefixHostVault::new(fb_cuda, &components, page_bytes, fb_quota)
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "family '{}' SparkDdr5 fallback HostDdr5 KV vault init failed: {e}",
+                                    spec.family
+                                )
+                            })?;
+                    Some(Box::new(fb_vault))
+                } else {
+                    None
+                };
+
+            let limits = cfg
+                .vault_limits
+                .unwrap_or_else(|| default_spark_vault_limits(&components, 4));
+            let mut registry = SparkVaultRegistry::reserve_on_engine(remote, &vault_layouts, limits)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "KV_TIER={} for family '{}' failed to reserve #1519 Spark vaults: {e}",
+                        mode.label(),
+                        spec.family
+                    )
+                })?;
+            registry.apply_family_spec(&admission_spec).map_err(|e| {
+                anyhow::anyhow!(
+                    "KV_TIER={} for family '{}' failed to install Spark vault geometry: {e}",
+                    mode.label(),
+                    spec.family
+                )
+            })?;
+
+            let wake = WakeSignal::new();
+            let scheduler_wakeup = Arc::new(tokio::sync::Notify::new());
+            let pending_work = Arc::new(AtomicBool::new(false));
+            let participant = SchedulerWakeParticipant::new(
+                format!("kv-tier-spark-{}", spec.family),
+                Arc::clone(&pending_work),
+                Arc::clone(&scheduler_wakeup),
+            );
+            let driver = ProgressDriverHandle::spawn(
+                wake.clone(),
+                vec![Box::new(participant)],
+                HostWait::Block,
+                Duration::from_millis(2),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "family '{}' Spark KV tier progress driver spawn failed: {e}",
+                    spec.family
+                )
+            })?;
+
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode,
+                    native_unit_rows,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4,
+                },
+                Box::new(SparkPrefixServingVault::new(registry, producers)),
+                fallback,
+                Box::new(mapper),
+                Some(driver),
+                wake,
+                scheduler_wakeup,
+                pending_work,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "family '{}' Spark KvTierRuntime init failed: {e}",
+                    spec.family
+                )
+            })?;
+
+            if !hardware_verified {
+                kv_tier_unqualified_warning(
+                    spec.family,
+                    mode.label(),
+                    spec.page_kind,
+                    spec.parity_pool,
+                )
+                .emit();
+            }
+            Ok(Some(runtime))
         }
         KvTierMode::HostDdr5 => {
             anyhow::ensure!(
@@ -3159,11 +3908,6 @@ where
                 "KV_TIER=host-ddr5 is not supported for family '{}' (#1521)",
                 spec.family
             );
-            let mapper = PrefixFamilyPageMapper::from_family(family)
-                .map_err(|e| anyhow::anyhow!("family '{}' KV tier mapper init failed: {e}", spec.family))?;
-            let components = mapper.component_specs();
-            let page_bytes = mapper.page_bytes();
-
             let cuda = cache
                 .host_engine_mut()
                 .and_then(HostCopyEngine::as_cuda_mut)
@@ -3179,18 +3923,19 @@ where
                     spec.family
                 )
             })?;
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(family, |range| {
+                cuda.device_id_for_range(range)
+                    .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
+            })
+            .map_err(|e| {
+                anyhow::anyhow!("family '{}' KV tier mapper init failed: {e}", spec.family)
+            })?;
+            let components = mapper.component_specs();
+            let page_bytes = mapper.page_bytes();
+
             // Verify registration of boundary pages (covering both GPU halves on parity pools)
             // before allocating pinned vault chunks.
-            let mut check_pages = BTreeSet::new();
-            check_pages.insert(0u32);
-            if layout.pages > 1 {
-                check_pages.insert(1u32);
-                check_pages.insert((layout.pages - 1) as u32);
-            }
-            if layout.pages > 2 {
-                check_pages.insert((layout.pages - 2) as u32);
-            }
-            for page in check_pages {
+            for page in boundary_check_pages(layout.pages) {
                 let segs = family.page_segments(page);
                 cuda.check_registered(&segs).map_err(|e| {
                     anyhow::anyhow!(
@@ -3232,4 +3977,230 @@ where
             Ok(Some(runtime))
         }
     }
+}
+
+/// Generic `#1519` Spark `ServingVault` factory taking an owned [`RemoteArenaCopyEngine`] (for
+/// both production `NativeRemoteArenaBackend` and CPU loopback/in-process
+/// `MockRemoteArenaBackend` clusters) plus an optional fallback [`ServingVault`] (`HostDdr5Vault`
+/// or `OwnedCudaPrefixHostVault`), exercising the exact same validation, per-GPU
+/// `PrefixFamilyPageMapper`, `plan_ract_bundles`, `SparkVaultRegistry::reserve_on_engine`,
+/// `ProducerReady`, `ProgressDriverHandle`, and `[UNQUALIFIED_WORK]` pipeline as live startup!
+#[allow(clippy::too_many_arguments)]
+pub fn build_spark_kv_tier_runtime_with_engine<'a, B, E, M, F>(
+    mode: KvTierMode,
+    library: &'a NativeLibrary,
+    family: &F,
+    mut engine: RemoteArenaCopyEngine<'a, B>,
+    fallback: Option<Box<dyn ServingVault<E, M> + 'a>>,
+    reserved_vault_slots: u64,
+    kv_min_tokens: u64,
+    vault_limits: Option<VaultLimits>,
+    topology: &str,
+    kv_format: &'static str,
+) -> anyhow::Result<Option<KvTierRuntime<'a, E, M>>>
+where
+    B: RemoteArenaBackend + 'a,
+    E: CopyEngine,
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    if !mode.is_enabled() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        mode.uses_spark(),
+        "build_spark_kv_tier_runtime_with_engine requires KvTierMode::Spark or SparkDdr5 (got {mode:?})"
+    );
+    let spec = family.kv_tier_spec();
+    let layout = family.layout();
+    validate_family_kv_tier_spec(&spec, layout).map_err(|err| {
+        anyhow::anyhow!(
+            "family '{}' FamilyKvTierSpec failed layout contract validation: {err}",
+            spec.family
+        )
+    })?;
+    let (backing, native_unit_rows, hardware_verified) = match spec.eligibility {
+        KvTierEligibility::Supported {
+            backing,
+            native_unit_rows,
+            hardware_verified,
+        } => (backing, native_unit_rows, hardware_verified),
+        KvTierEligibility::Unsupported { reason } => {
+            anyhow::bail!(
+                "KV_TIER={} is not supported for family '{}': {reason}",
+                mode.label(),
+                spec.family
+            );
+        }
+    };
+    anyhow::ensure!(
+        backing.spark_rdma,
+        "KV_TIER={} is not supported for family '{}': Spark #1519 vault staging is not declared (#1521)",
+        mode.label(),
+        spec.family
+    );
+    if mode == KvTierMode::SparkDdr5 {
+        anyhow::ensure!(
+            backing.host_ddr5,
+            "KV_TIER=spark_ddr5 is not supported for family '{}' (#1521)",
+            spec.family
+        );
+        anyhow::ensure!(
+            fallback
+                .as_ref()
+                .is_some_and(|fb| fb.backing_tier() == BackingTier::HostDdr5),
+            "KV_TIER=spark_ddr5 for family '{}' requires a HostDdr5 fallback ServingVault",
+            spec.family
+        );
+    } else {
+        anyhow::ensure!(
+            fallback.is_none(),
+            "KV_TIER=spark for family '{}' does not accept a fallback vault (use SparkDdr5)",
+            spec.family
+        );
+    }
+    validate_spark_engine_ready(spec.family, mode, &engine)?;
+
+    let mapper = PrefixFamilyPageMapper::from_family_with_devices(family, |range| {
+        engine
+            .device_id_for_range(range)
+            .map_err(|e| KvPagingError::Rejected(format!("{e:#}")))
+    })
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "family '{}' Spark KV tier mapper init failed: {e}",
+            spec.family
+        )
+    })?;
+    for page in boundary_check_pages(layout.pages) {
+        let segs = family.page_segments(page);
+        engine.check_registered(&segs).map_err(|e| {
+            anyhow::anyhow!(
+                "KV_TIER={} for family '{}' page {page} is not registered in RemoteArenaCopyEngine: {e:#}",
+                mode.label(),
+                spec.family
+            )
+        })?;
+    }
+
+    let components = mapper.component_specs();
+    let admission_spec = mapper.admission_spec(spec.family, kv_format, reserved_vault_slots);
+    let ract_req = RactPartitionRequest {
+        spec: admission_spec.clone(),
+        tier: BackingTier::SparkRdma,
+        topology: topology.to_string(),
+        ranks: engine.num_ranks(),
+        grant_per_rank: engine.per_rank_arena_bytes(),
+        prefix_per_rank: 0,
+        hot_card_units: layout.pages as u64,
+        reserved_hot_units: 0,
+        kv_min_tokens,
+        kv_target_tokens: (layout.pages as u64).saturating_mul(u64::from(native_unit_rows)),
+        hardware_verified: true,
+    };
+    let admission = match plan_ract_bundles(&ract_req)
+        .map_err(|e| anyhow::anyhow!("family '{}' Spark RACT partition failed: {e}", spec.family))?
+    {
+        RactAdmissionOutcome::Admitted(plan) => plan,
+        RactAdmissionOutcome::DeclinedAndReleased { reason, .. } => {
+            anyhow::bail!(
+                "KV_TIER={} for family '{}' declined fail-closed by RACT bundle admission: {reason}",
+                mode.label(),
+                spec.family
+            );
+        }
+    };
+    anyhow::ensure!(
+        admission.net_vault_units >= 1,
+        "KV_TIER={} for family '{}' refused: Spark RACT grant ({} B/rank across {} rank(s)) fits 0 complete {}-token KV units",
+        mode.label(),
+        spec.family,
+        engine.per_rank_arena_bytes(),
+        engine.num_ranks(),
+        native_unit_rows
+    );
+    let vault_layouts: Vec<KvVaultLayout> = admission
+        .components
+        .iter()
+        .map(|c| {
+            c.layout.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KV_TIER={} component '{}' has no KvVaultLayout",
+                    mode.label(),
+                    c.name
+                )
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let producers = build_recorded_producers(library, mapper.device_ids())?;
+    let limits = vault_limits.unwrap_or_else(|| default_spark_vault_limits(&components, 4));
+    let mut registry = SparkVaultRegistry::reserve_on_engine(&mut engine, &vault_layouts, limits)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "KV_TIER={} for family '{}' failed to reserve #1519 Spark vaults: {e}",
+                mode.label(),
+                spec.family
+            )
+        })?;
+    registry.apply_family_spec(&admission_spec).map_err(|e| {
+        anyhow::anyhow!(
+            "KV_TIER={} for family '{}' failed to install Spark vault geometry: {e}",
+            mode.label(),
+            spec.family
+        )
+    })?;
+
+    let wake = WakeSignal::new();
+    let scheduler_wakeup = Arc::new(tokio::sync::Notify::new());
+    let pending_work = Arc::new(AtomicBool::new(false));
+    let participant = SchedulerWakeParticipant::new(
+        format!("kv-tier-spark-{}", spec.family),
+        Arc::clone(&pending_work),
+        Arc::clone(&scheduler_wakeup),
+    );
+    let driver = ProgressDriverHandle::spawn(
+        wake.clone(),
+        vec![Box::new(participant)],
+        HostWait::Block,
+        Duration::from_millis(2),
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "family '{}' Spark KV tier progress driver spawn failed: {e}",
+            spec.family
+        )
+    })?;
+
+    let runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode,
+            native_unit_rows,
+            max_restore_units_per_step: 4,
+            max_evict_units_per_step: 4,
+        },
+        Box::new(OwnedSparkServingVault::new(engine, registry, producers)),
+        fallback,
+        Box::new(mapper),
+        Some(driver),
+        wake,
+        scheduler_wakeup,
+        pending_work,
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "family '{}' Spark KvTierRuntime init failed: {e}",
+            spec.family
+        )
+    })?;
+
+    if !hardware_verified {
+        kv_tier_unqualified_warning(
+            spec.family,
+            mode.label(),
+            spec.page_kind,
+            spec.parity_pool,
+        )
+        .emit();
+    }
+    Ok(Some(runtime))
 }

@@ -333,6 +333,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     /// Ordinary prefix chunks grow from the front. Vaults reserve THP-aligned tails.
     prefix_rank_bytes: u64,
     vaults: Option<Box<vault::VaultState<'a>>>,
+    /// Set by `HostCopyEngine::prepare_for_kv_tier` under `KV_TIER=spark|spark-ddr5` so
+    /// `PrefixCache::new` retains this engine with a zero-byte `SlabPool` before `reserve_vaults`
+    /// runs during scheduler initialization.
+    exclusive_kv_tier_enabled: bool,
     owner_landing_verified: bool,
     chunks: Vec<Option<VirtualChunk>>,
     next_flat_offset: u64,
@@ -589,6 +593,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             ranks,
             prefix_rank_bytes: rank_arena_bytes,
             vaults: None,
+            exclusive_kv_tier_enabled: false,
             owner_landing_verified: false,
             chunks: Vec::new(),
             next_flat_offset: 0,
@@ -661,6 +666,32 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     /// True once `#1519` KV vaults have been reserved on this engine.
     pub fn has_vault(&self) -> bool {
         self.vaults.is_some()
+    }
+
+    /// True when `#1521` exclusive Spark KV tiering has claimed this engine ahead of
+    /// `reserve_vaults` (keeping `PrefixCache` `SlabPool` disabled while retaining this engine).
+    pub fn exclusive_kv_tier_enabled(&self) -> bool {
+        self.exclusive_kv_tier_enabled
+    }
+
+    pub fn set_exclusive_kv_tier_enabled(&mut self, enabled: bool) {
+        self.exclusive_kv_tier_enabled = enabled;
+    }
+
+    /// True once GPUDirect dma-buf GPU landing ordering has been verified for every registered GPU.
+    pub fn owner_landing_verified(&self) -> bool {
+        self.owner_landing_verified
+    }
+
+    /// Sorted unique CUDA device ordinals covered by this engine's registered dma-buf regions.
+    pub fn device_ids(&self) -> &[i32] {
+        &self.read_device_ids
+    }
+
+    /// Returns the unique owning CUDA `device_id` for registered `range`, failing closed if
+    /// unregistered or crossing GPU ownership.
+    pub fn device_id_for_range(&self, range: DeviceRange) -> Result<i32> {
+        self.regions.single_device(range)
     }
 
     /// True while any vault ticket still has queued ops or in-flight CQEs.
@@ -1708,6 +1739,10 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
 
     fn has_vault(&self) -> bool {
         self.has_vault()
+    }
+
+    fn retain_zero_byte_host_cache(&self) -> bool {
+        self.has_vault() || self.exclusive_kv_tier_enabled
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {

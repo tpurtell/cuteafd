@@ -191,12 +191,26 @@ pub struct MiniMaxBackend<'e, 'a> {
     terminal: Cell<bool>,
     selector_receipts: RefCell<Option<Vec<cuteafd_loader_placement::placement::planner::Receipt>>>,
     packing: crate::shared::prefill_packing::PackingMode,
+    spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
+    spark_kv_topology: String,
+    host_quota_bytes: u64,
 }
 
 impl<'e, 'a> MiniMaxBackend<'e, 'a> {
     pub fn with_media_enabled(mut self, enabled: bool) -> Self { self.media_enabled=enabled; self }
     pub fn with_probe_snapshot(mut self, snapshot: &Path) -> Self {
         self.snapshot = snapshot.to_owned(); self
+    }
+    pub fn with_spark_kv_tier(
+        mut self,
+        spec: crate::shared::prefix::SparkKvTierSpec,
+        topology: String,
+        host_quota_bytes: u64,
+    ) -> Self {
+        *self.spark_kv_tier.borrow_mut() = Some(spec);
+        self.spark_kv_topology = topology;
+        self.host_quota_bytes = host_quota_bytes;
+        self
     }
     pub fn new(owners: &'e Owners<'a>, cfg: &'e MiniMaxM3Config, execution: ServingPrefill<'a>,
         served_context: usize, host: Option<cuteafd_hostcache::config::Config>,
@@ -226,10 +240,12 @@ impl<'e, 'a> MiniMaxBackend<'e, 'a> {
         drop(state);
         let streams = storage.ranks.iter().map(|rank| { let decode = rank.decode.borrow(); (decode.stream.device.id, decode.stream.raw) }).collect::<Vec<_>>();
         let graph_cycles = crate::shared::decode_graph::device::EventCycles::new(rank.decode.borrow().stream.device.library, &streams)?;
+        let host_quota_bytes = host.as_ref().map_or(0, |c| c.bytes);
         Ok(Self { graph_cycles: RefCell::new(graph_cycles), media_enabled: false, snapshot: Default::default(), owners, cfg, execution: RefCell::new(execution), schedule, context: served_context,
             host, profile: RefCell::new([0.0; 2]), identities: RefCell::new(BTreeMap::new()),
             next_identity: Cell::new(1), pending: RefCell::new(None), terminal: Cell::new(false),
-            selector_receipts: RefCell::new(None), packing })
+            selector_receipts: RefCell::new(None), packing,
+            spark_kv_tier: RefCell::new(None), spark_kv_topology: String::new(), host_quota_bytes })
     }
 
     fn live(&self) -> Result<()> {
@@ -461,16 +477,82 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         validate_prefix_concurrency(concurrency, self.geometry().slots)?;
         ensure!(args.prefix_partial == Toggle::Off, "MiniMax requires exact prefix restores");
         let family = self.owners.storage.prefix.clone();
-        let host = self.host.clone().map(|config| HostCopyEngine::registered_owned(self.library(),
-            family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
-        let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+        let kv_tier_mode = args.kv_tier.into_mode();
+        let (host, host_bytes) = if kv_tier_mode.uses_spark() {
+            let spark_spec = self.spark_kv_tier.borrow_mut().take().context(
+                "MiniMax KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
+            )?;
+            let cluster_bytes = spark_spec
+                .per_rank_arena_bytes
+                .saturating_mul(spark_spec.peers.len()) as u64;
+            // SAFETY: `family.kv_page_owners()` holds strong `Rc<Allocation>` references to the
+            // 4 KiB dma-buf exportable `layer.*` KV planes retained through drop/quarantine.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                    self.library(),
+                    &[],
+                    family.kv_page_owners(),
+                    vec![],
+                    Some(spark_spec),
+                )?
+            };
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 0;
+            let prepared =
+                HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+            (prepared, cluster_bytes)
+        } else {
+            let host = self.host.clone().map(|config| HostCopyEngine::registered_owned(self.library(),
+                family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
+            let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+            let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+            (host, host_bytes)
+        };
         let layout = family.layout();
         let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
             mark_slots: family.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;
         cuteafd_bench::context::set_kv((layout.pages * layout.page_rows) as u64,
             Some((layout.pages * layout.page_rows) as u64), layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
+    }
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        let fallback_ddr5 = if mode == crate::shared::kv_paging::KvTierMode::SparkDdr5 {
+            ensure!(
+                self.host_quota_bytes > 0,
+                "MiniMax KV_TIER=spark-ddr5 requires a positive admitted HOST_CACHE_BYTES quota"
+            );
+            let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                self.library(),
+                family.kv_page_owners(),
+            )?;
+            Some((fb_cuda, self.host_quota_bytes))
+        } else {
+            None
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.library(),
+                fallback_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.spark_kv_topology.clone(),
+                kv_format: family.kv_layout_label(),
+            },
+        )
     }
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(scheduler::Prompt, RequestMedia, Vec<EncodeJob>)> {
         self.owners.storage.embedding.check(&tokens)?;
