@@ -1846,42 +1846,9 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
 
-def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch) -> None:
+def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch, ling33_programs) -> None:
     wip = _load_module("wip_aot_scopes_ling33_manifest", SCRIPT)
-    base_names = [
-        "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
-        "ling33_index_expand", "ling33_index_expand_live",
-        "ling33_index_producer_c_m4096", "ling33_index_producer_c_m64_live", "ling33_index_producer_c_m128_live",
-        "ling33_index_topk_decode_m64_live", "ling33_index_topk_decode_m128_live", "ling33_index_topk_prefill_m4096",
-        "ling33_kda_commit_c_m64", "ling33_kda_commit_c_m128", "ling33_kda_core_m4096",
-        "ling33_kda_core_m64_live", "ling33_kda_core_m128_live",
-        "ling332_kda_commit_c_m64", "ling332_kda_commit_c_m128", "ling332_kda_core_m4096",
-        "ling332_kda_core_m64_live", "ling332_kda_core_m128_live",
-        "ling33_mla_gate_uv_bf16_h64_decode_live", "ling33_mla_gate_uv_bf16_h64_prefill",
-        "ling33_mla_q_absorb_bf16_h64_decode_live", "ling33_mla_q_absorb_bf16_h64_prefill",
-        "ling33_mla_rank_norm_pack_fp8", "ling33_mla_rank_norm_pack_fp8_live",
-        "ling33_sparse_mla_prefill_h64_fp8_m4096",
-        "ling3_bf16_projection_k4096_n512_f32_comp", "ling3_bf16_projection_k4096_n512_f32_comp_live",
-        "ling3_expert_input_quant",
-        "ling3_post_silu_split_w1280_c10", "ling3_post_silu_split_w1280_c10_live",
-        "ling3_swiglu_split_i10240", "ling3_swiglu_split_i10240_live",
-        "ling3_swiglu_split_i1280", "ling3_swiglu_split_i1280_live",
-        "ling32_bf16_projection_k4096_n512_f32_comp", "ling32_bf16_projection_k4096_n512_f32_comp_live",
-        "ling32_expert_input_quant",
-        "ling32_post_silu_split_w640_c10", "ling32_post_silu_split_w640_c10_live",
-        "ling32_swiglu_split_i5120", "ling32_swiglu_split_i5120_live",
-        "ling32_swiglu_split_i640", "ling32_swiglu_split_i640_live",
-    ]
-    programs = [{"family": "ling33", "name": n} for n in base_names]
-    for cap in (64, 128):
-        programs.append({
-            "family": "ling33",
-            "name": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live",
-            "card_plans": [
-                {"sm_count": 170, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm170"},
-                {"sm_count": 188, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm188"},
-            ],
-        })
+    programs = ling33_programs
     programs.append({
         "family": "dense_trellis_k6",
         "name": "dense_trellis_k6_trellis_k4096_n8192_a8_decode",
