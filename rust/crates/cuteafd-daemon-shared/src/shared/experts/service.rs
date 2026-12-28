@@ -4023,8 +4023,8 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// The coordinator chooses the slot class once. Builds that hold other classes make a Spark run that one or refuse,
-    /// never choose for itself.
+    /// The coordinator runs the package's own slot class, and a build without it refuses the package. A Spark runs the
+    /// class the coordinator names or refuses, never chooses for itself.
     #[test]
     fn a_hy4_flash_spark_runs_the_coordinators_slot_class_or_refuses() -> Result<()> {
         hy4_flash_spark_class(|expert| ["fq2", "fq3", "fq3p5"][expert % 3], false)
@@ -4084,12 +4084,17 @@ mod fitq2_service_tests {
         let admit = |spark: &std::path::Path, class| admit_programs(spark, class, Policy::Int8.into());
         let sparks = [(build("spark-m", &[M], &[], &[2]), vec![M]), (build("spark-x", &[X], &[], &[2]), vec![X]),
             (build("spark-mx", &[M, X], &[], &[2]), vec![M, X])];
-        for (name, installed, chosen) in [("m", &[M][..], M), ("x", &[X], X), ("mx", &[M, X], M)] {
-            let coordinator = build(name, installed, &[1], &[]);
-            let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &coordinator.join("PROGRAMS.json"), cards: 1,
-                sparks: 2, rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: Policy::Exact,
-                prefill_reply: SparkReplyFormat::Bf16 })?;
-            assert_eq!((bank.routed, bank.sparks_installed), (of(chosen), false));
+        let open = |coordinator: &std::path::Path| RoutedBank::open(&view, &catalog, &RoutedRequest {
+            programs: &coordinator.join("PROGRAMS.json"), cards: 1, sparks: 2, rows: 4096, decode_rows: 64,
+            prefill: Request::Auto, decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 });
+        // The coordinator runs the package's own class, M, and no other class of its build.
+        for (name, installed) in [("m", &[M][..]), ("mx", &[M, X])] {
+            let bank = open(&build(name, installed, &[1], &[]))?;
+            assert_eq!((bank.routed, bank.sparks_installed), (of(M), false));
+        }
+        let error = format!("{:#}", open(&build("x", &[X], &[1], &[])).err().context("class X ran a class M package")?);
+        assert!(error.contains(&format!("no expert programs {}", routed::package_name(of(M)))), "{error}");
+        for chosen in [M, X] {
             for (spark, holds) in &sparks {
                 let admitted = admit(spark, Some(chosen));
                 if holds.contains(&chosen) {
