@@ -4248,7 +4248,7 @@ mod fitq2_service_tests {
         let world = config.spark_world()?;
         experts.require_bootstrap_wire(world)?;
         let geometry = experts.geometry()?;
-        let identity = WorkerIdentity::from_view(&view, geometry, world, None)?;
+        let identity = WorkerIdentity::from_view(&view, geometry, world)?;
         let model = ModelAdmission::for_clients(geometry,
             SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
             cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,

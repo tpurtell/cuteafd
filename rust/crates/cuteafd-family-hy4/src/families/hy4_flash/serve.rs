@@ -735,7 +735,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             }
 
             // The programs of a FITQ 2.0 package, checked before anything is loaded.
-            let open = |args: &ServeArgs| model.fitq2.clone().map(|catalog| {
+            let open = |args: &ServeArgs, unit_rows: u64| model.fitq2.clone().map(|catalog| {
                 ensure!(args.expert_package.is_none(),
                     "--expert-package names one EXL3 layout; a FITQ 2.0 package takes its programs from beside --manifest");
                 Launch::open(&checkpoint, catalog, &LaunchRequest {
@@ -743,7 +743,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     gpus,
                     attention: attention_placement,
                     sparks: args.peers.len(),
-                    rows: DenseRows { prefill: usize::try_from(args.prefill()?.unit_rows)?, decode: decode_rows },
+                    rows: DenseRows { prefill: usize::try_from(unit_rows)?, decode: decode_rows },
                     prefill: args.exl3_prefill,
                     decode: args.exl3_decode,
                     buckets: args.decode_graph_buckets.into(),
@@ -759,16 +759,18 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             if model.fitq2.is_some() && onboard_req == Onboard::Layers(routed_layers.len()) {
                 local(&mut worker_args);
             }
-            let mut launch = open(&worker_args)?;
+            let mut prefill = worker_args.prefill()?;
+            let mut launch = open(&worker_args, prefill.unit_rows)?;
             let cards_only = match &launch {
                 Some(launch) => launch.bank.cards_only_reason(onboard_req, routed_layers.len())?,
                 None => None,
             };
             if let Some(why) = &cards_only {
+                tracing::warn!("{why}");
                 local(&mut worker_args);
-                launch = open(&worker_args).with_context(|| why.clone())?;
+                prefill = worker_args.prefill()?;
+                launch = open(&worker_args, prefill.unit_rows)?;
             }
-            let prefill = worker_args.prefill()?;
             cuteafd_bench::context::ResolvedSettings::prefill(prefill)
                 .value("decode-rows", decode_rows)
                 .value("dfly2", worker_args.dfly2 == Some(true))
@@ -905,7 +907,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 ),
                 Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
             }).map_err(explain_admission)?;
-            if let Some(why) = cards_only { tracing::warn!("{why}"); }
 
             let engram_mode = worker_args.engram_placement.into_mode();
             let engram_needs_sparks = !cfg.engram_layers.is_empty()
@@ -1032,7 +1033,12 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     .map(|catalog| (catalog, model_adm.clone()));
                 let mut admission = match &launch {
                     Some(launch) => {
-                        let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
+                        let available = if working.spark_layers.is_empty() {
+                            engram_leftovers.as_deref().context("missing Spark Engram budgets")?
+                        } else {
+                            spark_bytes.as_slice()
+                        };
+                        let budgets = available.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
                         let loading: Vec<u64> = if working.spark_layers.is_empty() { Vec::new() } else {
                             inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
                                 .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?

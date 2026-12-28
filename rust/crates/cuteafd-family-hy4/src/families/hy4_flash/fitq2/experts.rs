@@ -71,17 +71,20 @@ fn shard(cards: usize, rank: usize) -> RtxShard {
 /// For expert ranks, `loading` is the planned cost of the SparkNest push or mounted reader.
 pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank, working: &SparkWorkingSet,
     model: ModelAdmission, budgets: &[usize], loading: &[u64]) -> Result<SparkAdmission> {
+    ensure!(model.executions.capacity() as usize == bank.rows,
+        "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
     // Table-only ranks have already been budgeted by the Engram probe. Bind their identities and
     // empty assignments to the table peers, even when the cards-only bank has no Spark programs.
     if working.spark_layers.is_empty() {
+        ensure!(working.spark_ranks > 0 && budgets.len() == working.spark_ranks && loading.is_empty(),
+            "{} Spark table peers, {} budgets and {} expert loading charges",
+            working.spark_ranks, budgets.len(), loading.len());
         return SparkAdmission::plan_view(view, GEOMETRY, None, working, working.spark_ranks, model);
     }
     let world = bank.sparks;
     ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world && loading.len() == world,
         "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());
     bank.check_spark_layers(working.spark_layers.len())?;
-    ensure!(model.executions.capacity() as usize == bank.rows,
-        "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
     let plans = (0..world).map(|rank| {
         let layers = bank.spark_layers(view, catalog, rank, &working.spark_layers)?;
         Ok(layers.into_iter().map(|(_, plan)| plan).collect())

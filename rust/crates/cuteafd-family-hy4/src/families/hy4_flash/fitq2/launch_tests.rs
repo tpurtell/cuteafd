@@ -238,7 +238,18 @@ fn cards_only_experts_keep_spark_engram() -> Result<()> {
         let working = SparkWorkingSet { rtx_layers: catalog.cfg.routed_layers(), spark_layers: vec![],
             spark_ranks: tables.engram_peers.len(), prefill_lanes: 1 };
         let model = spark_model(&launch.bank.spark_exports()?, unit as usize, 64, unit, report.prefill_waves.unwrap())?;
-        let admission = admit_sparks(&launch.view, &catalog, &launch.bank, &working, model, &[], &[])?
+        let budgets = leftovers.iter().map(|&bytes| bytes as usize).collect::<Vec<_>>();
+        let admit = |bank: &_, working: &SparkWorkingSet, budgets: &[usize], loading: &[u64]| {
+            admit_sparks(&launch.view, &catalog, bank, working, model.clone(), budgets, loading)
+        };
+        let empty = SparkWorkingSet { spark_ranks: 0, ..working.clone() };
+        assert!(admit(&launch.bank, &empty, &[], &[]).is_err());
+        assert!(admit(&launch.bank, &working, &budgets[1..], &[]).is_err());
+        assert!(admit(&launch.bank, &working, &budgets, &[1]).is_err());
+        let mut wrong_capacity = launch.bank.clone();
+        wrong_capacity.rows += 1;
+        assert!(admit(&wrong_capacity, &working, &budgets, &[]).is_err());
+        let admission = admit(&launch.bank, &working, &budgets, &[])?
             .with_expected_worker_sessions(tables.engram_sessions.unwrap())?.with_remote_engram(load)?;
         let selection = admission.selection_for_test();
         selection.validate_for(&worker)?;
