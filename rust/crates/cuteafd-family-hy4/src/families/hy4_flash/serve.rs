@@ -146,6 +146,13 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
+    fn resolved_peers(&self) -> cuteafd_bench::context::ResolvedSettings {
+        let csv = |peers: &[SocketAddr]| peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        cuteafd_bench::context::ResolvedSettings::default()
+            .value("peers", csv(&self.peers))
+            .value("engram-peers", csv(&self.engram_peers))
+    }
+
     /// The DSA and SWA records this launch stores; refused here before anything is loaded.
     fn kv_formats(&self) -> Result<KvFormats> { KvFormats::launch(self.kv_format, self.swa_format) }
 
@@ -1322,7 +1329,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .then(|| worker_args.prefix.host_config_for(family.layout(), served_context, host_quota))
                 .transpose()?;
 
-            cuteafd_bench::context::ResolvedSettings::default()
+            worker_args.resolved_peers()
                 .value("expert-usage", expert_usage)
                 .value("max-context-tokens", served_context)
                 .value("pool-tokens", pool_tokens)
@@ -1650,7 +1657,7 @@ mod tests {
             let decode_rows = args.resolved_decode_rows(2)?;
             assert_eq!(decode_rows, 32);
             super::publish_activations(None, args.exl3_prefill, true, false)?;
-            cuteafd_bench::context::ResolvedSettings::default()
+            args.resolved_peers()
                 .value("decode-rows", decode_rows)
                 .value("dfly2", args.dfly2 == Some(true))
                 .value("tp2-dflash", if args.tp2_dflash { "on" } else { "off" })
