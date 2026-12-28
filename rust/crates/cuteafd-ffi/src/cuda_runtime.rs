@@ -67,9 +67,62 @@ pub fn device_pci_bus_id(device: i32) -> Option<String> {
 /// engine already holds source memory alive until the event after the copy.
 const CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_uint = 1;
 
+/// Longest host-to-device list that still goes to the batch call (#1527). With more copies
+/// both wrappers issue ordered `cudaMemcpyAsync` copies instead. Reason: a driver fault.
+/// `cudaMemcpyBatchAsync` from host memory crashes, hangs, fails with error 719 or leaves
+/// copies unwritten without an error when a list's first copy is shorter than later ones. Seen
+/// on GB10 (libcuda 580.178.04 and 595.58.03) and RTX PRO 6000 (595.91.07) from 512 copies up;
+/// the longest lists that never failed had 256 copies, and device-to-host and device-to-device
+/// lists passed at every count. 16 keeps the short wave-path lists (1 to 10 copies) on the call
+/// they were qualified with; it is not a proven bound of the fault. The native library carries the same number
+/// (`CUTEAFD_H2D_BATCH_MAX_COPIES`).
+pub const HOST_TO_DEVICE_BATCH_MAX_COPIES: usize = 16;
+
+/// What a copy list moves between; the values are `cudaMemcpyKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    HostToDevice = 1,
+    DeviceToHost = 2,
+    DeviceToDevice = 3,
+}
+
+/// Consecutive copies of a list issued as one: `first` is the index of the run's first copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyRun {
+    pub first: usize,
+    pub bytes: usize,
+}
+
+/// The list as runs, in order: copy `i + 1` joins the run of copy `i` where `continues(i)`
+/// says that it starts where `i` ends on both sides, in the same source and destination.
+pub fn merged_runs(sizes: &[usize], continues: impl Fn(usize) -> bool) -> Vec<CopyRun> {
+    let mut runs: Vec<CopyRun> = Vec::new();
+    for (index, &bytes) in sizes.iter().enumerate() {
+        match runs.last_mut() {
+            Some(run) if continues(index - 1) => run.bytes += bytes,
+            _ => runs.push(CopyRun { first: index, bytes }),
+        }
+    }
+    runs
+}
+
+/// One copy list on one stream: the batch call, or for a host-to-device list of more than
+/// [`HOST_TO_DEVICE_BATCH_MAX_COPIES`] copies one `single` call per merged run, in list order.
+/// The first failing call ends the list: runs before it stay queued (the caller drains its
+/// stream, as after any failed submission), runs after it are not issued.
+pub fn submit_copy_list<E>(kind: CopyKind, sizes: &[usize], continues: impl Fn(usize) -> bool,
+    batch: impl FnOnce() -> Result<(), E>, mut single: impl FnMut(CopyRun) -> Result<(), E>) -> Result<(), E> {
+    if kind != CopyKind::HostToDevice || sizes.len() <= HOST_TO_DEVICE_BATCH_MAX_COPIES {
+        return batch();
+    }
+    merged_runs(sizes, continues).into_iter().try_for_each(&mut single)
+}
+
 /// `cudaError_t` is a C enum; `cudaGetErrorString` maps it to text.
 type GetErrorStringFn = unsafe extern "C" fn(c_int) -> *const c_char;
 type RuntimeGetVersionFn = unsafe extern "C" fn(*mut c_int) -> c_int;
+/// `cudaMemcpyAsync(dst, src, count, kind, stream)`, the same in every supported runtime.
+type MemcpyAsyncFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int;
 /// CUDA 13.x: no `failIdx` (fleet header, `cuda_runtime_api.h:6540`).
 type MemcpyBatchThirteenFn = unsafe extern "C" fn(
     *const *mut c_void,
@@ -178,6 +231,7 @@ pub struct CudaRuntime {
     _library: Arc<Library>, // keepalive: the batch fn pointers stay valid only while the runtime stays loaded
     version: i32,
     batch: BatchFn,
+    memcpy_async: MemcpyAsyncFn,
     get_error_string: GetErrorStringFn,
 }
 
@@ -202,7 +256,11 @@ impl CudaRuntime {
     /// Enqueue one batch of `count` copies on `stream`: entry `i` moves `sizes[i]` bytes from
     /// `srcs[i]` to `dsts[i]`. The batch executes in stream order as a whole; the copies are
     /// disjoint (the cache coalesces a non-overlapping plan), so intra-batch order is
-    /// irrelevant.
+    /// irrelevant. A host-to-device list of more than [`HOST_TO_DEVICE_BATCH_MAX_COPIES`]
+    /// copies is issued as ordered `cudaMemcpyAsync` copies instead (see the constant), one per
+    /// entry: the entries are raw addresses, so this wrapper cannot tell where one host chunk or
+    /// device allocation ends, and the cache has already merged what continues inside one.
+    /// A failure may leave earlier entries queued; the caller drains the stream.
     ///
     /// # Safety
     /// The pointers must name valid memory of at least `sizes[i]` bytes on the stream's
@@ -210,6 +268,7 @@ impl CudaRuntime {
     /// disjoint. `stream` must be a created (non-legacy) stream.
     pub unsafe fn memcpy_batch_async(
         &self,
+        kind: CopyKind,
         dsts: &[*mut c_void],
         srcs: &[*const c_void],
         sizes: &[usize],
@@ -227,6 +286,22 @@ impl CudaRuntime {
             !stream.is_null(),
             "cudaMemcpyBatchAsync needs a created stream"
         );
+        submit_copy_list(kind, sizes, |_| false,
+            || unsafe { self.batch_call(dsts, srcs, sizes, stream) },
+            |run| {
+                // SAFETY: the caller's contract for entry `run.first`, on its created stream.
+                let status = unsafe { (self.memcpy_async)(dsts[run.first], srcs[run.first], run.bytes, kind as c_int, stream) };
+                if status != 0 {
+                    bail!("cudaMemcpyAsync (entry {} of {} in place of cudaMemcpyBatchAsync) failed with status {}: {}",
+                        run.first, count, status, self.error_string(status));
+                }
+                Ok(())
+            })
+    }
+
+    /// The batch call itself.
+    unsafe fn batch_call(&self, dsts: &[*mut c_void], srcs: &[*const c_void], sizes: &[usize], stream: *mut c_void) -> Result<()> {
+        let count = dsts.len();
         // Every copy must have a valid attribute entry; one entry applying to the whole batch
         // satisfies the contract (see CudaMemcpyAttributes::stream_order).
         let mut attrs = [CudaMemcpyAttributes::stream_order()];
@@ -308,14 +383,20 @@ impl CudaRuntime {
             }
             CopyMechanism::Merged1d => return None,
         };
+        let memcpy_async: MemcpyAsyncFn = unsafe { *_library.get(b"cudaMemcpyAsync").ok()? };
         Some(CudaRuntime {
             _library,
             version,
             batch,
+            memcpy_async,
             get_error_string,
         })
     }
 }
+
+#[cfg(test)]
+#[path = "cuda_runtime_gpu_tests.rs"]
+mod gpu_tests;
 
 #[cfg(test)]
 mod tests {
@@ -360,6 +441,83 @@ mod tests {
         let attrs = CudaMemcpyAttributes::stream_order();
         assert_eq!(attrs.src_access_order, 1);
         assert_eq!(attrs.flags, 0);
+    }
+
+    /// A recording stand-in for the runtime: which entry point got which copies, in order.
+    #[derive(Default)]
+    struct Recorded {
+        batches: Vec<usize>,
+        singles: Vec<CopyRun>,
+    }
+
+    fn submit(kind: CopyKind, sizes: &[usize], continues: impl Fn(usize) -> bool, fail_at: Option<usize>)
+        -> (Recorded, std::result::Result<(), usize>) {
+        let calls = std::cell::RefCell::new(Recorded::default());
+        let result = submit_copy_list(kind, sizes, continues,
+            || { calls.borrow_mut().batches.push(sizes.len()); Ok(()) },
+            |run| {
+                if fail_at == Some(calls.borrow().singles.len()) { return Err(run.first); }
+                calls.borrow_mut().singles.push(run);
+                Ok(())
+            });
+        (calls.into_inner(), result)
+    }
+
+    #[test]
+    fn host_to_device_lists_leave_the_batch_call_above_the_limit() {
+        for count in [1, 2, HOST_TO_DEVICE_BATCH_MAX_COPIES] {
+            let (calls, result) = submit(CopyKind::HostToDevice, &vec![8; count], |_| true, None);
+            assert_eq!((result, calls.batches, calls.singles.len()), (Ok(()), vec![count], 0), "{count} copies");
+        }
+        let count = HOST_TO_DEVICE_BATCH_MAX_COPIES + 1;
+        let (calls, result) = submit(CopyKind::HostToDevice, &vec![8; count], |_| false, None);
+        assert_eq!(result, Ok(()));
+        assert!(calls.batches.is_empty());
+        // One copy per entry, in list order, each with its own length.
+        assert_eq!(calls.singles, (0..count).map(|first| CopyRun { first, bytes: 8 }).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn other_directions_keep_the_batch_call_at_every_count() {
+        for kind in [CopyKind::DeviceToHost, CopyKind::DeviceToDevice] {
+            let (calls, result) = submit(kind, &vec![8; 60_000], |_| true, None);
+            assert_eq!((result, calls.batches, calls.singles.len()), (Ok(()), vec![60_000], 0), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn neighbours_merge_only_where_the_caller_says_they_continue() {
+        // 20 copies of different lengths; 3 -> 4 and 4 -> 5 continue, and so does 18 -> 19.
+        let sizes: Vec<usize> = (1..=20).collect();
+        let (calls, result) = submit(CopyKind::HostToDevice, &sizes, |i| matches!(i, 3 | 4 | 18), None);
+        assert_eq!(result, Ok(()));
+        let mut expected: Vec<CopyRun> = (0..3).map(|first| CopyRun { first, bytes: first + 1 }).collect();
+        expected.push(CopyRun { first: 3, bytes: 4 + 5 + 6 });
+        expected.extend((6..18).map(|first| CopyRun { first, bytes: first + 1 }));
+        expected.push(CopyRun { first: 18, bytes: 19 + 20 });
+        assert_eq!(calls.singles, expected);
+        assert_eq!(calls.singles.iter().map(|run| run.bytes).sum::<usize>(), sizes.iter().sum::<usize>());
+        // A list that continues throughout is one copy; an empty list is no call at all above
+        // the limit and one (empty) batch below it, as before.
+        assert_eq!(merged_runs(&[4; 40], |_| true), vec![CopyRun { first: 0, bytes: 160 }]);
+        assert!(merged_runs(&[], |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_failing_copy_ends_the_list_and_keeps_what_was_queued() {
+        let sizes = vec![8; 40];
+        let (calls, result) = submit(CopyKind::HostToDevice, &sizes, |_| false, Some(25));
+        // The 26th copy failed: 25 are queued for the caller's drain, none after it was issued.
+        assert_eq!(result, Err(25));
+        assert_eq!(calls.singles.len(), 25);
+        assert_eq!(calls.singles.last(), Some(&CopyRun { first: 24, bytes: 8 }));
+        assert!(calls.batches.is_empty());
+    }
+
+    #[test]
+    fn the_native_library_uses_the_same_limit() {
+        let header = include_str!("../../../../native/shared/include/cuteafd_native.h");
+        assert!(header.contains(&format!("#define CUTEAFD_H2D_BATCH_MAX_COPIES {HOST_TO_DEVICE_BATCH_MAX_COPIES}\n")));
     }
 
     #[test]

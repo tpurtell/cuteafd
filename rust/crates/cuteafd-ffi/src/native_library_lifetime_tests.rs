@@ -153,12 +153,14 @@ fn host_copy_batch_preserves_order_at_stack_boundary() -> Result<()> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.immediate_copies(&library)?;
-    let input: Vec<u8> = (1..=13).collect();
+    let input: Vec<u8> = (1..=40).collect();
     let mut source = library.alloc_host_buffer(input.len(), memory_ledger::TEST)?;
     let mut target = library.alloc_device_buffer(input.len(), memory_ledger::TEST)?;
     // SAFETY: the fixture allocated a live pinned region of input.len() bytes.
     unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), source.ptr.cast(), input.len()); }
-    for count in [1, 12, 13] {
+    // 17 and 40 are past HOST_TO_DEVICE_BATCH_MAX_COPIES: ordered single copies, nothing merges
+    // here (the sources run backwards).
+    for count in [1, 12, 13, 16, 17, 40] {
         let srcs: Vec<_> = (0..count).map(|i| CuteafdHostBuffer {
             ptr: source.ptr.wrapping_byte_add(count - i - 1), bytes: 1, ..source
         }).collect();
