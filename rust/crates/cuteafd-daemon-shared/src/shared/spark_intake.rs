@@ -3354,9 +3354,8 @@ mod tests {
             ExpertV2Dtype, ExpertV2SourceKind, SparkSessionShape,
         };
 
-        let geometry = G::GLM5;
-        let hidden = geometry.hidden as usize;
-        let topk = geometry.topk as usize;
+        let base_geometry = G::GLM5;
+        let hidden = base_geometry.hidden as usize;
         let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
         let row_bytes = dtype.row_bytes(hidden)?;
         let rings = SparkRings {
@@ -3366,9 +3365,8 @@ mod tests {
             alignment: 4096,
         };
 
-        let _ = topk;
         for topk in [7usize, 8] {
-            let mut geometry = geometry;
+            let mut geometry = base_geometry;
             geometry.topk = topk as u32;
             for rows in [1u32, 2, 3, 4, 8, 63, 64] {
                 let request = ExpertProtocolV2Request::new(

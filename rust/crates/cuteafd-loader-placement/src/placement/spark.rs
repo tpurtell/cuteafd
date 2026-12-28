@@ -318,11 +318,13 @@ impl PreparedSparkLink {
             row_bytes,
             masked_routes,
         )
-        .map_err(|err| {
-            if err.contains("overflow") {
+        .map_err(|err| match err {
+            cuteafd_core::RouteStagingError::ArithmeticOverflow(_) => {
                 Refusal::Overflow("Spark request staging")
-            } else {
-                Refusal::InvalidFact(err.into())
+            }
+            other @ (cuteafd_core::RouteStagingError::Zero(_)
+            | cuteafd_core::RouteStagingError::ProtocolOverflow(_)) => {
+                Refusal::InvalidFact(other.to_string())
             }
         })?
         .bytes

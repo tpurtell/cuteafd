@@ -8,6 +8,26 @@ pub fn expert_request_payload_offset(header: usize, row_bytes: usize, route_byte
     header.checked_add(row_bytes)?.checked_add(route_bytes)?.checked_add(15).map(|n| n & !15)
 }
 
+/// Validation error returned by [`RouteStagingSize::compute`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteStagingError {
+    Zero(&'static str),
+    ProtocolOverflow(&'static str),
+    ArithmeticOverflow(&'static str),
+}
+
+impl std::fmt::Display for RouteStagingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Zero(what) => write!(f, "Spark staging {what} must be positive"),
+            Self::ProtocolOverflow(what) => write!(f, "Spark staging {what} exceeds protocol fields"),
+            Self::ArithmeticOverflow(what) => write!(f, "Spark staging {what} overflow"),
+        }
+    }
+}
+
+impl std::error::Error for RouteStagingError {}
+
 /// Canonical layout dimensions for host-staged Spark request metadata and wire rows.
 ///
 /// Shared by admission (`cuteafd-loader-placement`) and exchange staging
@@ -17,8 +37,12 @@ pub struct RouteStagingSize {
     pub route_bytes: u64,
     /// Per-row `u32` cold-route bitmask bytes (`0` when unmasked, `rows * 4` when masked).
     pub mask_bytes: u64,
-    /// Alignment padding (`0..15` bytes) immediately after `masks` so `wire` stays
-    /// 16-byte aligned relative to a 256-byte-aligned arena base for every row/top-k count.
+    /// Alignment padding (`0..15` bytes) immediately after `masks` so the masked `wire` offset
+    /// (`route_meta_bytes()`) is 16-byte aligned relative to the slot base for
+    /// `cuteafd_sm_copy_regions` on every row/top-k count (`0` when unmasked).
+    ///
+    /// Unmasked layouts preserve the legacy unpadded layout, so their `wire` offset
+    /// (`8 * rows * topk`) is only 8-byte aligned when `rows * topk` is odd.
     pub mask_pad_bytes: u64,
     pub wire_bytes: u64,
     pub bytes: u64,
@@ -33,51 +57,65 @@ impl RouteStagingSize {
 
     /// Computes canonical staging extents with checked `u64` arithmetic.
     ///
+    /// When `masked_routes` is `true`, pads `route_meta_bytes()` to a 16-byte boundary for
+    /// `cuteafd_sm_copy_regions`. When `masked_routes` is `false`, preserves the exact legacy
+    /// unmasked layout (8-byte aligned `8 * rows * topk`, unpadded when `rows * topk` is odd).
+    ///
     /// Rejects zero extents, counts exceeding `u32` protocol fields, and arithmetic overflow.
     pub fn compute(
         rows: u64,
         topk: u64,
         wire_row_bytes: u64,
         masked_routes: bool,
-    ) -> Result<Self, &'static str> {
-        if rows == 0 || topk == 0 || wire_row_bytes == 0 {
-            return Err("Spark staging geometry must be positive");
+    ) -> Result<Self, RouteStagingError> {
+        if rows == 0 {
+            return Err(RouteStagingError::Zero("rows"));
         }
-        if u32::try_from(rows).is_err() || u32::try_from(topk).is_err() {
-            return Err("Spark staging geometry exceeds protocol fields");
+        if topk == 0 {
+            return Err(RouteStagingError::Zero("top-k"));
+        }
+        if wire_row_bytes == 0 {
+            return Err(RouteStagingError::Zero("wire row bytes"));
+        }
+        if u32::try_from(rows).is_err() {
+            return Err(RouteStagingError::ProtocolOverflow("row count"));
+        }
+        if u32::try_from(topk).is_err() {
+            return Err(RouteStagingError::ProtocolOverflow("top-k count"));
         }
         let routes = rows
             .checked_mul(topk)
-            .ok_or("Spark staging route count overflow")?;
+            .ok_or(RouteStagingError::ArithmeticOverflow("route count"))?;
         if u32::try_from(routes).is_err() {
-            return Err("Spark staging route offsets exceed protocol fields");
+            return Err(RouteStagingError::ProtocolOverflow("route offsets"));
         }
         let route_bytes = routes
             .checked_mul(4)
-            .ok_or("Spark staging route size overflow")?;
+            .ok_or(RouteStagingError::ArithmeticOverflow("route size"))?;
         let routes_meta = route_bytes
             .checked_mul(2)
-            .ok_or("Spark staging route metadata overflow")?;
+            .ok_or(RouteStagingError::ArithmeticOverflow("route metadata"))?;
         let (mask_bytes, mask_pad_bytes, meta_bytes) = if masked_routes {
             let mask_bytes = rows
                 .checked_mul(4)
-                .ok_or("Spark staging mask size overflow")?;
+                .ok_or(RouteStagingError::ArithmeticOverflow("mask size"))?;
             let unpadded = routes_meta
                 .checked_add(mask_bytes)
-                .ok_or("Spark staging masked metadata overflow")?;
+                .ok_or(RouteStagingError::ArithmeticOverflow("masked metadata"))?;
             let aligned = unpadded
                 .checked_next_multiple_of(16)
-                .ok_or("Spark staging masked metadata alignment overflow")?;
+                .ok_or(RouteStagingError::ArithmeticOverflow("masked metadata alignment"))?;
             (mask_bytes, aligned - unpadded, aligned)
         } else {
+            // Preserve legacy unmasked layout (only 8-byte aligned when rows * topk is odd).
             (0, 0, routes_meta)
         };
         let wire_bytes = rows
             .checked_mul(wire_row_bytes)
-            .ok_or("Spark staging wire size overflow")?;
+            .ok_or(RouteStagingError::ArithmeticOverflow("wire size"))?;
         let bytes = meta_bytes
             .checked_add(wire_bytes)
-            .ok_or("Spark staging size overflow")?;
+            .ok_or(RouteStagingError::ArithmeticOverflow("size"))?;
         Ok(Self {
             route_bytes,
             mask_bytes,
@@ -1639,7 +1677,7 @@ mod tests {
 
     #[test]
     fn route_staging_size_matches_expected_alignment_and_rejects_invalid() {
-        use super::RouteStagingSize;
+        use super::{RouteStagingError, RouteStagingSize};
         for topk in [7u64, 8] {
             for rows in [1u64, 2, 3, 4, 8, 63, 64] {
                 let row_bytes = 7168 + 7168 / 32;
@@ -1648,7 +1686,9 @@ mod tests {
                 assert_eq!(unmasked.route_bytes, rows * topk * 4);
                 assert_eq!(unmasked.mask_bytes, 0);
                 assert_eq!(unmasked.mask_pad_bytes, 0);
-                assert_eq!(unmasked.bytes, 2 * unmasked.route_bytes + rows * row_bytes);
+                assert_eq!(unmasked.route_meta_bytes(), 8 * rows * topk);
+                assert_eq!(unmasked.route_meta_bytes() % 8, 0);
+                assert_eq!(unmasked.bytes, unmasked.route_meta_bytes() + rows * row_bytes);
 
                 let mask_end = 2 * masked.route_bytes + rows * 4;
                 assert_eq!(masked.mask_bytes, rows * 4);
@@ -1656,12 +1696,34 @@ mod tests {
                 assert_eq!(masked.route_meta_bytes() % 16, 0);
                 assert_eq!(masked.mask_pad_bytes, masked.route_meta_bytes() - mask_end);
                 assert_eq!(masked.bytes, masked.route_meta_bytes() + rows * row_bytes);
-                assert_eq!(masked.bytes.next_multiple_of(256) % 16, 0);
+                assert_eq!(masked.bytes % 16, 0);
             }
         }
-        for bad in [(0, 8, 4), (1, 0, 4), (1, 8, 0), (u64::MAX, 8, 4), (u32::MAX as u64, 2, 4), (1, 8, u64::MAX)] {
-            assert!(RouteStagingSize::compute(bad.0, bad.1, bad.2, false).is_err());
-            assert!(RouteStagingSize::compute(bad.0, bad.1, bad.2, true).is_err());
+        for masked in [false, true] {
+            assert!(matches!(
+                RouteStagingSize::compute(0, 8, 4, masked),
+                Err(RouteStagingError::Zero("rows"))
+            ));
+            assert!(matches!(
+                RouteStagingSize::compute(1, 0, 4, masked),
+                Err(RouteStagingError::Zero("top-k"))
+            ));
+            assert!(matches!(
+                RouteStagingSize::compute(1, 8, 0, masked),
+                Err(RouteStagingError::Zero("wire row bytes"))
+            ));
+            assert!(matches!(
+                RouteStagingSize::compute(u64::MAX, 8, 4, masked),
+                Err(RouteStagingError::ProtocolOverflow(_))
+            ));
+            assert!(matches!(
+                RouteStagingSize::compute(u32::MAX as u64, 2, 4, masked),
+                Err(RouteStagingError::ProtocolOverflow(_))
+            ));
+            assert!(matches!(
+                RouteStagingSize::compute(1, 8, u64::MAX, masked),
+                Err(RouteStagingError::ArithmeticOverflow(_))
+            ));
         }
     }
 }

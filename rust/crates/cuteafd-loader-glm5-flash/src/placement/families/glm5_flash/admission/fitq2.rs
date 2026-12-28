@@ -1944,18 +1944,17 @@ pub fn plan_static_startup_fill(
 
     let mut long_layers = std::collections::BTreeSet::new();
     let mut short_layers = std::collections::BTreeSet::new();
-    if let Some(manifest) = view.fitq2() {
-        for name in manifest.records.keys() {
-            for (head, set) in [
-                ("model.language_model.layers.", &mut long_layers),
-                ("model.layers.", &mut short_layers),
-            ] {
-                if let Some((id_str, tail)) = name.strip_prefix(head).and_then(|rest| rest.split_once('.')) {
-                    if tail.starts_with("mlp.experts.") {
-                        if let Ok(id) = id_str.parse::<usize>() {
-                            set.insert(id);
-                            break;
-                        }
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    for name in manifest.records.keys() {
+        for (head, set) in [
+            ("model.language_model.layers.", &mut long_layers),
+            ("model.layers.", &mut short_layers),
+        ] {
+            if let Some((id_str, tail)) = name.strip_prefix(head).and_then(|rest| rest.split_once('.')) {
+                if tail.starts_with("mlp.experts.") {
+                    if let Ok(id) = id_str.parse::<usize>() {
+                        set.insert(id);
+                        break;
                     }
                 }
             }

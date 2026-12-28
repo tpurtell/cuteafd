@@ -48,7 +48,7 @@ pub use expert_packages::{ExpertPackage, ExpertPackageError};
 pub use expert_geometry::{ergo_expert_input, ergo_spark_exl3_mode, expert_geometry, selected_expert_geometry, set_ergo_expert_input, ErgoExpertInput, requested_ergo_spark_exl3_mode, resolve_ergo_spark_exl3_mode, set_ergo_spark_exl3_mode, set_expert_geometry, spark_worker_intake_row_bytes, ErgoSparkExl3Mode, ErgoSparkExl3ModeError, ExpertActivation, ExpertGeometry, Exl3RowPolicy, Mxfp4SparkPackage, EXL3_CAPACITIES,
     NATIVE_EXPERT_HIDDEN_SIZES,
     ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample, SparkEndpoint, SparkIngress, SparkRings, SparkRuntimeInventory, SparkSlice, RoutedSparkSlice,
-    nvfp4_wire_row_bytes, RouteStagingSize};
+    nvfp4_wire_row_bytes, RouteStagingError, RouteStagingSize};
 mod draft_history;
 pub use draft_history::{clamped, CutRule, RoundCost, DraftControl, DraftHistory, DraftHistoryStats, DraftOutcome, DrafterSpec, HeadScore, PositionTrace,
     RequestTrace, RoundTrace, Track, TruncatedSource, TruncationReason, COPY_COLD_RATE, KEEP_CUT, NEURAL_COLD_RATE, PRIOR_STRENGTH, REQUEST_WINDOW,
