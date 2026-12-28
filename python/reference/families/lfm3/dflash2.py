@@ -22,7 +22,9 @@ Writes per prompt i (anchors at --stride over the generated positions):
 off by one either way, rotate-half RoPE, gate/up swapped, no dynamic kernel,
 unary argmax without the selector): a reading that is wrong shows as a lower
 mean accepted prefix. window-N keeps only the last N context rows, the
-engine's drafter ring.
+engine's drafter ring. Every run also drafts with the engine's weight order
+(each head's even q/k rows first, then the odd, under rotate-half RoPE) and
+fails if a draft differs from the checkpoint's own order.
 
   scripts/build/cuteafd-dev.sh cpu -- python3 -m cpu_reference -u \
     /workspace/cuteafd/python/reference/families/lfm3/dflash2.py \
@@ -81,6 +83,9 @@ def target_run(model, prompt: list[int], generate: int, taps: list[int]):
 
 
 ABLATIONS = ("taps-1", "taps+1", "rope-neox", "gate-up-swapped", "static-conv", "unary-argmax", "window-2048", "window-256")
+# The engine's loading: each head's even q/k rows and norm entries first, then the odd, under rotate-half RoPE.
+# The same network as the reference, so it runs with it and must draft the same tokens.
+ENGINE_ROPE = "rope-rows-reordered"
 
 
 def ablated(drafter: dflash2.Drafter, name: str) -> dflash2.Drafter:
@@ -88,7 +93,16 @@ def ablated(drafter: dflash2.Drafter, name: str) -> dflash2.Drafter:
 
     d = copy.copy(drafter)
     d.w = dict(drafter.w)
-    if name == "rope-neox":
+    if name == ENGINE_ROPE:
+        d.rope = dflash2.rope
+        dim = d.head_dim
+        order = torch.cat([torch.arange(0, dim, 2), torch.arange(1, dim, 2)])
+        for k in [k for k in d.w if k.endswith(("self_attn.q_proj.weight", "self_attn.k_proj.weight"))]:
+            w = d.w[k]
+            d.w[k] = w.view(-1, dim, w.shape[-1])[:, order].reshape(w.shape)
+        for k in [k for k in d.w if k.endswith(("self_attn.q_norm.weight", "self_attn.k_norm.weight"))]:
+            d.w[k] = d.w[k][order]
+    elif name == "rope-neox":
         d.rope = dflash2.rope
     elif name == "gate-up-swapped":
         for k in [k for k in d.w if k.endswith("mlp.gate_proj.weight")]:
@@ -131,7 +145,7 @@ def main() -> None:
         model = model.float()
         drafter.w = {k: v.float() for k, v in drafter.w.items()}
         drafter.embed, drafter.lm_head = drafter.embed.float(), drafter.lm_head.float()
-    variants = {"reference": drafter}
+    variants = {"reference": drafter, ENGINE_ROPE: ablated(drafter, ENGINE_ROPE)}
     if args.ablate:
         variants.update({name: ablated(drafter, name) for name in ABLATIONS})
     args.out.mkdir(parents=True, exist_ok=True)
@@ -162,6 +176,10 @@ def main() -> None:
                     drafts.append(d.select(tokens[p], h)[0])
                     hidden.append(h.to(torch.bfloat16).cpu())
                 lengths = [accepted(t, tokens[p + 1:p + block]) for t, p in zip(drafts, anchors)]
+                if name == "reference":
+                    reference_drafts = drafts
+                elif name == ENGINE_ROPE and drafts != reference_drafts:
+                    raise ValueError(f"prompt {index}: reordered q/k rows under rotate-half RoPE draft other tokens")
                 entry["accepted"][name] = lengths
                 totals[name].extend(lengths)
                 if name == "reference":
