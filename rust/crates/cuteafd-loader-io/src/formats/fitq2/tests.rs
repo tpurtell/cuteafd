@@ -176,6 +176,51 @@ fn the_first_refused_shard_is_named() {
     assert_eq!(refusal(&root), "invalid FITQ shard filename ../x");
 }
 
+/// Headers that are too large together are read one by one, with the same entries and the same first refusal.
+#[test]
+fn headers_over_the_limit_together_are_read_one_by_one() {
+    use crate::catalog::MAX_JSON_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let original = generate(d, true);
+    let shards = |root: &Value| serde_json::from_value::<Vec<storage::Shard>>(root["meta"]["shards"].clone()).unwrap();
+    let all = storage::all_headers(d, &shards(&original)).unwrap();
+    assert_eq!(all.len(), 2);
+    for (at_once, shard) in all.into_iter().zip(shards(&original)) {
+        assert_eq!(format!("{:?}", at_once.unwrap()), format!("{:?}", storage::headers(d, &shard).unwrap()));
+    }
+
+    let field = |i: usize, name: &str| original["meta"]["shards"][i][name].as_u64().unwrap();
+    let files = [0, 1].map(|i| original["meta"]["shards"][i]["file"].as_str().unwrap().to_owned());
+    let whole = fs::read(d.join(&files[0])).unwrap();
+    let rest = MAX_JSON_BYTES - field(0, "data_offset");
+    // The second shard's declared offset and size, whether all are read at once, and how the shard is refused.
+    for (offset, bytes, at_once, refused) in [
+        (rest, u64::MAX, true, format!("{}: invalid shard size", files[1])),
+        (rest + 1, u64::MAX, false, format!("{}: invalid shard size", files[1])),
+        (u64::MAX, u64::MAX, false, format!("{}: invalid shard size", files[1])),
+        (u64::MAX, field(1, "bytes"), false, "invalid shard data_offset".to_owned()),
+    ] {
+        let mut root = original.clone();
+        root["meta"]["shards"][1]["data_offset"] = offset.into();
+        root["meta"]["shards"][1]["bytes"] = bytes.into();
+        assert_eq!(storage::all_headers(d, &shards(&root)).is_some(), at_once, "{offset}");
+        let refusal = || format!("{:#}", load(d, &serde_json::to_vec(&root).unwrap()).unwrap_err());
+        assert_eq!(refusal(), refused);
+        fs::write(d.join(&files[0]), b"x").unwrap();
+        assert_eq!(refusal(), format!("{}: invalid shard size", files[0]));
+        fs::write(d.join(&files[0]), &whole).unwrap();
+    }
+
+    // The name is refused before the offset.
+    let mut root = original.clone();
+    root["meta"]["shards"][1]["file"] = json!("../x");
+    root["meta"]["shards"][1]["data_offset"] = u64::MAX.into();
+    let index = fs::read_to_string(d.join(INDEX)).unwrap().replace(&files[1], "../x");
+    fs::write(d.join(INDEX), index).unwrap();
+    assert_eq!(format!("{:#}", load(d, &serde_json::to_vec(&root).unwrap()).unwrap_err()), "invalid FITQ shard filename ../x");
+}
+
 #[test]
 fn a8_dispatch_distinguishes_absent_null_and_explicit() {
     assert_eq!(A8Block::parse(&json!({})).unwrap(), A8Block::Default);

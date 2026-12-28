@@ -5,14 +5,14 @@ use cuteafd_core::DType;
 use std::{collections::HashMap, fs::File, io::Read};
 
 #[derive(Deserialize)]
-struct Shard {
+pub(super) struct Shard {
     file: String,
     bytes: u64,
     data_offset: u64,
 }
 
-#[derive(Deserialize)]
-struct Header {
+#[derive(Debug, Deserialize)]
+pub(super) struct Header {
     dtype: String,
     shape: Vec<usize>,
     data_offsets: [u64; 2],
@@ -21,16 +21,18 @@ struct Header {
 /// Shard headers are read by this many threads: they are independent, and there are 70 or more in a large package.
 const THREADS: usize = 8;
 
-/// The entries of every shard's header, or why it is refused, in the order of `shards`.
-fn all_headers(dir: &Path, shards: &[Shard]) -> Vec<Result<Vec<(String, Header)>>> {
-    std::thread::scope(|scope| {
+/// The entries of every shard's header, or why it is refused, in the order of `shards`. None, with nothing read, if their
+/// declared sizes together are over the limit for one: then they must not be held at the same time.
+pub(super) fn all_headers(dir: &Path, shards: &[Shard]) -> Option<Vec<Result<Vec<(String, Header)>>>> {
+    let total = shards.iter().try_fold(0u64, |sum, shard| sum.checked_add(shard.data_offset))?;
+    (total <= MAX_JSON_BYTES).then(|| std::thread::scope(|scope| {
         let threads: Vec<_> = shards.chunks(shards.len().div_ceil(THREADS).max(1))
             .map(|chunk| scope.spawn(move || chunk.iter().map(|shard| headers(dir, shard)).collect::<Vec<_>>())).collect();
         threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-    })
+    }))
 }
 
-fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
+pub(super) fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
     let mut file = File::open(dir.join(&shard.file))?;
     ensure!(
         file.metadata()?.len() == shard.bytes && shard.bytes % 16384 == 0,
@@ -159,7 +161,7 @@ pub(super) fn read(
         format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len())
     };
     // Nothing is opened from the first wrong name on.
-    let mut headers = all_headers(dir, &shards[..(0..shards.len()).take_while(|&i| named(i)).count()]).into_iter();
+    let mut read_ahead = all_headers(dir, &shards[..(0..shards.len()).take_while(|&i| named(i)).count()]).map(Vec::into_iter);
     for (i, s) in shards.iter().enumerate() {
         ensure!(named(i), "invalid FITQ shard filename {}", s.file);
         let mut cursor = 0;
@@ -168,7 +170,11 @@ pub(super) fn read(
             .bytes
             .checked_sub(s.data_offset)
             .context("invalid shard data_offset")?;
-        for (key, h) in headers.next().context("missing shard header")?.with_context(|| s.file.clone())? {
+        let entries = match &mut read_ahead {
+            Some(all) => all.next().context("missing shard header")?,
+            None => headers(dir, s),
+        };
+        for (key, h) in entries.with_context(|| s.file.clone())? {
             let [start, end] = h.data_offsets;
             ensure!(
                 start == cursor && end > start && end <= data_size,
