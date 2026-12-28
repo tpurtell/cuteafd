@@ -325,6 +325,11 @@ fn solve_inner(
         // A speculative step records its rows' gated inputs here until the accepted ones are committed.
         allocs.push(p::Allocation::buffer("lfm3.r0.conv-replay", gpu, draft::conv_replay_bytes(&cfg, s.head_rows) as u64,
             life, Category::Workspace, "convolution replay of a speculative step"));
+        let table = draft::conv_commit_bytes(s.slots) as u64;
+        allocs.push(p::Allocation::buffer("lfm3.r0.conv-commit", gpu, table, life, Category::Workspace,
+            "rows a step's sequences keep"));
+        allocs.push(p::Allocation::buffer("lfm3.r0.upload.conv-commit", p::Location::PINNED, table, life, Category::Staging,
+            "ordered H2D"));
     }
     allocs.extend(mount.allocations("lfm3.mount"));
     // Scoring downloads only one streamed vocabulary tile at a time.

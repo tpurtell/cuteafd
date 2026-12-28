@@ -31,6 +31,12 @@ pub fn conv_replay_bytes(target: &Config, rows: usize) -> usize {
     layers * rows * target.hidden_size * 2
 }
 
+/// The table that names, per sequence of a step, its conv slot, its first row and the rows it keeps: three i32 for
+/// each of `slots` sequences. It is uploaded in order with the step, so the same bytes are pinned on the host.
+pub fn conv_commit_bytes(slots: usize) -> usize {
+    (3 * slots * 4).max(256)
+}
+
 /// Why two cards serve LFM3 without its drafter.
 pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied embedding and output head are split by \
     vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
@@ -212,7 +218,7 @@ mod tests {
         let alone = solve(1, None)?;
         let owners = |plan: &p::ResolvedPlan| plan.facts.allocations.iter()
             .map(|owner| (owner.id.clone(), owner.location, owner.bytes)).collect::<Vec<_>>();
-        assert!(owners(&alone).iter().all(|(id, ..)| !id.contains("draft") && !id.contains("conv-replay")));
+        assert!(owners(&alone).iter().all(|(id, ..)| !id.contains("draft") && !id.contains("conv-")));
         for fp8 in [Some(false), None] {
             let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: 4, sequences: 4,
                 ..request(dir.path(), 1, fp8) })?;
@@ -223,7 +229,11 @@ mod tests {
             assert_eq!(plan.pool_tokens, alone.pool_tokens);
             let added: Vec<_> = with.iter().filter(|owner| !owners(&alone).contains(owner)).collect();
             assert!(added.iter().all(|(id, location, _)| id.starts_with("lfm3.draft.") && *location != p::Location::coordinator(1)
-                || id == "lfm3.r0.conv-replay" || id.starts_with(ARENA)), "{added:?}");
+                || ["lfm3.r0.conv-replay", "lfm3.r0.conv-commit", "lfm3.r0.upload.conv-commit"].contains(&id.as_str())
+                || id.starts_with(ARENA)), "{added:?}");
+            // The commit table of four sequences, and the same bytes pinned for its ordered upload.
+            assert!(added.contains(&&("lfm3.r0.conv-commit".to_owned(), p::Location::coordinator(0), 256)));
+            assert!(added.contains(&&("lfm3.r0.upload.conv-commit".to_owned(), p::Location::PINNED, 256)));
             assert!(added.contains(&&("lfm3.r0.conv-replay".to_owned(), p::Location::coordinator(0), 13 * 64 * 4096)));
             for name in ["layer.0.k_ring", "layer.4.v_ring"] {
                 assert!(added.iter().any(|(id, ..)| *id == format!("lfm3.draft.{name}")), "{name} in {added:?}");
@@ -242,6 +252,7 @@ mod tests {
     fn conv_replay_is_one_hidden_row_per_step_row_and_conv_layer() {
         // 13 conv layers, 4,096 B per row: 3.4 MB at 64 rows.
         assert_eq!(conv_replay_bytes(&target().0, 64), 13 * 64 * 4096);
+        assert_eq!([1, 16, 64].map(conv_commit_bytes), [256, 256, 768]);
     }
 
     #[test]

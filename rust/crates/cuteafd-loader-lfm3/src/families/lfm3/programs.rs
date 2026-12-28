@@ -549,6 +549,58 @@ impl<'a> RankPrograms<Twin<'a>> {
     }
 }
 
+/// What a decode step runs in place of `conv` when its rows may be rejected, on the one card that drafts:
+/// `record` convolves as `conv` does, writes each row's gated input to a replay record and leaves the history;
+/// `commit` shifts the rows a sequence keeps from the record into its history.
+pub struct SpecPrograms<K> {
+    pub record: K,
+    pub commit: K,
+}
+
+impl<K> SpecPrograms<K> {
+    fn resolve(mut bind: impl FnMut(Contract) -> Result<K>) -> Result<Self> {
+        let geometry = || json!({"channels":2048,"taps":7,"history":"oldest_first","cache_abi":1});
+        Ok(Self {
+            record: bind(Contract::new(
+                "tp1_conv_spec",
+                &["proj", "weight", "history", "first", "slots", "out", "replay"],
+                b"il",
+                geometry(),
+            ))?,
+            commit: bind(Contract::new("tp1_conv_commit", &["history", "replay", "tables"], b"il", geometry()))?,
+        })
+    }
+
+    /// The exported names, record then commit.
+    pub fn names() -> Result<SpecPrograms<String>> {
+        SpecPrograms::resolve(|contract| Ok(contract.name))
+    }
+}
+
+impl<'a> SpecPrograms<Twin<'a>> {
+    /// Binds both for steps of at most `rows` rows. Neither takes scratch.
+    pub fn load(programs: &Programs<'a>, rows: usize) -> Result<Self> {
+        ensure!(rows > 0 && rows <= package_capacity(programs)?, "requested LFM3 row capacity exceeds the export");
+        Self::resolve(|contract| {
+            let spec = programs.spec(&contract.name)?;
+            contract.validate(spec, rows)?;
+            ensure!(contract.scratch(spec)? == 0, "{}: takes no scratch", contract.name);
+            Ok(Twin::new(programs.bound(&contract.name, contract.pointers)?))
+        })
+    }
+
+    /// Binds the record's `_live` twin for bucketed decode steps. The commit runs once per accepted step over the
+    /// sequences it names and has no twin.
+    pub fn bind_live(&self, programs: &Programs<'a>) -> Result<()> {
+        let name = Self::names()?.record;
+        let live = live_spec(programs, &name)?
+            .with_context(|| format!("bucketed LFM3 decode requires {}", cuteafd_ffi::live_program_name(&name)))?;
+        let pointers: Vec<&str> = live.pointers.iter().map(String::as_str).collect();
+        ensure!(self.record.live.set(programs.bound(&live.name, &pointers)?).is_ok(), "{name}: live twin already bound");
+        Ok(())
+    }
+}
+
 /// The `*_live` twins a bucketed LFM3 decode step on a rank of `world` needs and
 /// `programs` lacks, in bind order. Present twins are validated against their
 /// exact programs (`validate_live_twin`); a malformed one is an error.
@@ -956,6 +1008,13 @@ pub mod tests {
     use super::*;
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
+
+    #[test]
+    fn the_recording_convolution_and_its_commit_are_named_apart_from_the_rank_programs() -> Result<()> {
+        let names = SpecPrograms::<String>::names()?;
+        assert_eq!([names.record.as_str(), names.commit.as_str()], ["lfm3_tp1_conv_spec", "lfm3_tp1_conv_commit"]);
+        Ok(())
+    }
 
     fn ptr(name: &str, dtype: &str, shape: &str, role: &str) -> Value {
         json!({"name": name, "dtype": dtype, "shape": shape, "role": role})
