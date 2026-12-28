@@ -4436,6 +4436,22 @@ def test_lfm3_drafts_only_when_asked_and_plan_and_server_get_the_same_drafter(tm
         assert _kv_flag(serve, "--draft-kv-cache") == rings and _kv_flag(plan, "--draft-kv-cache") == rings
 
 
+@pytest.mark.parametrize("speculator", ["dflash2", "off"])
+def test_lfm3_passes_the_speculation_trace_to_the_server_only_when_set(tmp_path, speculator):
+    """The shared scheduler writes the trace named in CUTEAFD_SPECULATION_TRACE, as for every other family; the
+    card run counts accepted drafts per round from it."""
+    trace = tmp_path / "trace" / "lfm3.jsonl"
+    base = f"RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR={speculator}\n"
+    lines = {}
+    for name, keys in (("unset", base), ("set", base + f"SPECULATION_TRACE={trace}\n")):
+        result = _family_launch_result(tmp_path / name, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4", keys,
+                                       extra_args=("--wip", "lfm3-test"))
+        assert result.returncode == 0, result.stderr
+        lines[name] = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    assert "CUTEAFD_SPECULATION_TRACE" not in lines["unset"]
+    assert f"-e CUTEAFD_SPECULATION_TRACE={trace}" in lines["set"] and f"-v {trace.parent}:{trace.parent}" in lines["set"]
+
+
 def test_lfm3_refuses_a_drafter_ring_format_it_does_not_have(tmp_path):
     result = _family_launch_result(
         tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
