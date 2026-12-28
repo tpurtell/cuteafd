@@ -231,6 +231,7 @@ struct MockPullInner {
     serial: u64,
     down: bool,
     share_bytes: u32,
+    share_override: Option<Vec<Share>>,
     tickets: Vec<MockPullTicket>,
     /// Tracks active non-ended `(offset, ticket)` to panic immediately on ANY slot-range reuse!
     live_ranges: BTreeMap<u64, Ticket>,
@@ -249,6 +250,7 @@ impl MockPullClient {
                 serial: 0,
                 down: false,
                 share_bytes,
+                share_override: None,
                 tickets: Vec::new(),
                 live_ranges: BTreeMap::new(),
                 request_log: Vec::new(),
@@ -272,6 +274,10 @@ impl MockPullClient {
 
     fn set_down(&self, down: bool) {
         self.inner.borrow_mut().down = down;
+    }
+
+    fn set_share_override(&self, shares: Option<Vec<Share>>) {
+        self.inner.borrow_mut().share_override = shares;
     }
 
     fn last_ticket(&self) -> Ticket {
@@ -308,6 +314,9 @@ impl ExpertPullClient for MockPullClient {
 
     fn shares(&self, _key: ExpertKey) -> Result<Vec<Share>, PullError> {
         let inner = self.inner.borrow();
+        if let Some(custom) = &inner.share_override {
+            return Ok(custom.clone());
+        }
         Ok((0..TEST_WORLD)
             .map(|r| Share {
                 rank: r as u8,
@@ -1406,6 +1415,195 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
         &dst_w2_srow[hdr + promoted_bundle.fc2_local * fc2_srow..hdr + (promoted_bundle.fc2_local + 1) * fc2_srow],
         &gt_w2_srow[hdr + gt_fc2_local * fc2_srow..hdr + (gt_fc2_local + 1) * fc2_srow],
         "e2e #1518 promoted expert 3 down srow mismatch"
+    );
+    Ok(())
+}
+
+/// Review #5314 `[IMPORTANT]` #3: pre-DMA rank share & `slot_stride` bounds validation MUST reject
+/// oversized shares (`sum > slot_stride`), wrong rank count, out-of-order ranks, or mismatched
+/// per-rank byte lengths BEFORE issuing any `#1518` RDMA `request()` — protecting neighboring
+/// staging slots currently read by GPU repack!
+#[test]
+fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> Result<()> {
+    let expected_share = fitq2_spark_share_bytes(
+        TEST_H,
+        TEST_I,
+        TEST_WORLD,
+        true,
+        ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 },
+    )? as u32;
+    let mut coord = make_coordinator(2, 2)?;
+    let slot_stride = coord.staging().slot_stride_bytes();
+    let mut now = 1_000_000_000u64;
+
+    // Warm up cold expert 5 on layer 3 so Arm 3 wants to promote it.
+    let mut deltas = RouteDeltaBatch::default();
+    deltas.layers.push((3, 10, vec![(5, 10)]));
+    deltas.cold_routes = 10;
+    deltas.observed_waves = 10;
+
+    // Case 1: oversized per-rank shares whose sum exceeds `slot_stride` (would clobber slot 1!).
+    let huge_half = (slot_stride / 2 + 4096) as u32;
+    coord.pull_client().unwrap().set_share_override(Some(vec![
+        Share { rank: 0, bytes: huge_half },
+        Share { rank: 1, bytes: huge_half },
+    ]));
+    let s1 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s1.swaps_requested, 0);
+    assert_eq!(
+        coord.pull_client().unwrap().request_count(),
+        0,
+        "oversized shares must NEVER issue DMA request"
+    );
+    assert_eq!(coord.telemetry().pull_failed_mismatch, 1);
+    assert_eq!(coord.staging().free_count(), 2, "staging slot stays Free");
+
+    // Case 2: wrong rank count (1 share for world=2) after retry cooldown elapses.
+    now += 6_000_000_000;
+    coord
+        .pull_client()
+        .unwrap()
+        .set_share_override(Some(vec![Share { rank: 0, bytes: expected_share }]));
+    let s2 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s2.swaps_requested, 0);
+    assert_eq!(
+        coord.pull_client().unwrap().request_count(),
+        0,
+        "wrong rank count must NEVER issue DMA request"
+    );
+    assert_eq!(coord.telemetry().pull_failed_mismatch, 2);
+
+    // Case 3: out-of-order rank indices `[1, 0]` after cooldown.
+    now += 6_000_000_000;
+    coord.pull_client().unwrap().set_share_override(Some(vec![
+        Share { rank: 1, bytes: expected_share },
+        Share { rank: 0, bytes: expected_share },
+    ]));
+    let s3 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s3.swaps_requested, 0);
+    assert_eq!(
+        coord.pull_client().unwrap().request_count(),
+        0,
+        "out-of-order ranks must NEVER issue DMA request"
+    );
+    assert_eq!(coord.telemetry().pull_failed_mismatch, 3);
+
+    // Case 4: share byte count that fits slot_stride but disagrees with FITQ 2.0 code geometry.
+    now += 6_000_000_000;
+    coord.pull_client().unwrap().set_share_override(Some(vec![
+        Share { rank: 0, bytes: expected_share.saturating_sub(64) },
+        Share { rank: 1, bytes: expected_share.saturating_sub(64) },
+    ]));
+    let s4 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s4.swaps_requested, 0);
+    assert_eq!(
+        coord.pull_client().unwrap().request_count(),
+        0,
+        "mismatched FITQ2 share bytes must NEVER issue DMA request"
+    );
+    assert_eq!(coord.telemetry().pull_failed_mismatch, 4);
+
+    // Case 5: restore valid shares — after cooldown, promotion proceeds cleanly!
+    now += 6_000_000_000;
+    coord.pull_client().unwrap().set_share_override(None);
+    let s5 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s5.swaps_requested, 1);
+    assert_eq!(coord.pull_client().unwrap().request_count(), 1);
+    Ok(())
+}
+
+/// Review #5314 `[BLOCKER]` #2: prove that `RepackOwnerHold` releases BOTH the source `#1518`
+/// pull `AreaLease` and owning destination weight-arena handles when repack stream quiescence is
+/// proven (`Ok(())`), and permanently retains BOTH when repack stream drain fails (`Err(...)`) so
+/// destination GPU arenas can never be freed while async repack copies may still write into them!
+#[test]
+fn repack_owner_hold_releases_on_proven_drain_and_quarantines_both_pull_and_dest_owners_on_unproven_drain()
+-> Result<()> {
+    use crate::shared::experts::pull::{Link, Op, Stamps};
+    use crate::shared::experts::pull_ring::Catalog;
+    use crate::shared::experts::pull_transport::{AreaMemory, PullTransport};
+    use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+    use std::sync::Arc;
+
+    struct DummyLink;
+    impl Link for DummyLink {
+        fn ranks(&self) -> usize { 1 }
+        fn start(&mut self, _: usize, _: Op, _: u8) -> Result<bool> { Ok(true) }
+        fn done(&mut self, _: usize) -> Result<bool> { Ok(true) }
+        fn head(&self, _: usize, _: usize) -> u64 { 0 }
+        fn fail(&mut self, _: &str) -> bool { true }
+    }
+    struct TrackedArea(Arc<AtomicBool>);
+    impl AreaMemory for TrackedArea {
+        fn buffer(&self) -> cuteafd_ffi::CuteafdDeviceBuffer {
+            cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: std::ptr::null_mut(),
+                bytes: 4096,
+                device_id: 0,
+                flags: 0,
+            }
+        }
+    }
+    impl Drop for TrackedArea {
+        fn drop(&mut self) {
+            self.0.store(true, Release);
+        }
+    }
+    struct TrackedDestArena(Arc<AtomicBool>);
+    impl Drop for TrackedDestArena {
+        fn drop(&mut self) {
+            self.0.store(true, Release);
+        }
+    }
+
+    let stamps: &'static Stamps = Box::leak(Box::default());
+    let catalog = Catalog::new([(0, vec![1024])]);
+
+    // Arm A: proven drain (`Ok(())`) -> BOTH pull area AND destination weight arena drop cleanly!
+    let src_dropped_ok = Arc::new(AtomicBool::new(false));
+    let dst_dropped_ok = Arc::new(AtomicBool::new(false));
+    let transport_ok = PullTransport::start(
+        DummyLink,
+        vec![Box::new(TrackedArea(Arc::clone(&src_dropped_ok)))],
+        &[catalog.clone()],
+        stamps,
+        |_, _| {},
+    )?;
+    let lease_ok = transport_ok.area(0)?;
+    drop(transport_ok);
+    assert!(!src_dropped_ok.load(Acquire), "lease holds pull area alive");
+    let hold_ok = RepackOwnerHold::new(
+        Some(lease_ok),
+        vec![Box::new(TrackedDestArena(Arc::clone(&dst_dropped_ok)))],
+    );
+    assert!(hold_ok.finish(Ok(())));
+    assert!(src_dropped_ok.load(Acquire), "proven drain must release pull area");
+    assert!(dst_dropped_ok.load(Acquire), "proven drain must release destination weight owner");
+
+    // Arm B: unproven drain (`Err(...)`) -> BOTH pull area AND destination weight arena stay retained!
+    let src_dropped_err = Arc::new(AtomicBool::new(false));
+    let dst_dropped_err = Arc::new(AtomicBool::new(false));
+    let transport_err = PullTransport::start(
+        DummyLink,
+        vec![Box::new(TrackedArea(Arc::clone(&src_dropped_err)))],
+        &[catalog],
+        stamps,
+        |_, _| {},
+    )?;
+    let lease_err = transport_err.area(0)?;
+    drop(transport_err);
+    let hold_err = RepackOwnerHold::new(
+        Some(lease_err),
+        vec![Box::new(TrackedDestArena(Arc::clone(&dst_dropped_err)))],
+    );
+    assert!(!hold_err.finish(Err(anyhow::anyhow!("simulated cuda_stream_synchronize failure"))));
+    assert!(
+        !src_dropped_err.load(Acquire),
+        "unproven drain MUST permanently retain pull area lease"
+    );
+    assert!(
+        !dst_dropped_err.load(Acquire),
+        "unproven drain MUST permanently retain destination weight-arena owner"
     );
     Ok(())
 }

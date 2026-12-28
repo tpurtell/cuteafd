@@ -1459,7 +1459,6 @@ impl<T: Transport> Backend for Native<T> {
             Source::Staged { combined_reply, .. } => Some(*combined_reply),
             Source::Built(_) => None,
         };
-        let mut observed_masks: Option<Vec<u32>> = None;
         let mut request = match job.source {
             Source::Built(request) => request,
             Source::Staged { layout, build, in_place, .. } => {
@@ -1485,9 +1484,6 @@ impl<T: Transport> Backend for Native<T> {
                     None => build(routes, arena.payload(layout.route_meta_bytes(), layout.wire_bytes)?)?,
                 };
                 if let Some(masks) = masks {
-                    if self.route_observer.is_some() {
-                        observed_masks = Some(masks.clone());
-                    }
                     req = req.with_masked_routes(masks)?;
                 }
                 req
@@ -1544,8 +1540,9 @@ impl<T: Transport> Backend for Native<T> {
         let slices = (self.placed && self.landing != 0).then(|| vec![cuteafd_transport::LandingSlice {
             offset: job.slice.0, bytes: payload_bytes }; self.ranks]);
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
-        // Record masked decode route telemetry AFTER RDMA dispatch (zero critical-path latency!).
-        if let (Some(observer), Some(masks)) = (&self.route_observer, &observed_masks) {
+        // Record masked decode route telemetry AFTER RDMA dispatch (zero critical-path latency,
+        // borrowing `request.route_masks` directly with zero per-wave allocation!).
+        if let (Some(observer), Some(masks)) = (&self.route_observer, request.route_masks.as_deref()) {
             let rows = request.header.row_count as usize;
             if rows > 0 && request.routes.len() % rows == 0 {
                 let topk = request.routes.len() / rows;

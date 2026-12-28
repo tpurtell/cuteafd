@@ -228,10 +228,12 @@ pub struct EngineArgs {
     /// layer of the target model), or an exact N.
     #[arg(long, env = "RTX_EXPERT_LAYERS", value_parser = parse_onboard)]
     pub rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer static expert cache boundary (`#1520` Step 2b): `off` (default, v10 whole-layer
-    /// placement) or `static` (balanced static partial startup fill across remote layers overlapped
-    /// with masked Spark decode waves; prefill remains unmasked on Sparks). `on` is rejected until
-    /// Step 3 online swapping lands; unknown values fail closed.
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3): `off` (default, v10
+    /// whole-layer placement), `static` (balanced static partial startup fill across remote layers
+    /// overlapped with masked Spark decode waves; prefill remains unmasked on Sparks), or `on`
+    /// (GLM-5.3-Flash FITQ 2.0 1×RTX + Sparks step-boundary online expert swapping over `#1518`
+    /// pull; currently non-speculative only until Step 4 residency-independent combine preserves
+    /// strict bitwise `spec == decode` invariance). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying an independent
@@ -1332,6 +1334,14 @@ mod draft_cli_tests {
             assert!(check_options(&parse(&["--expert-swap-boundary", flag, "--peers", "127.0.0.1:19441",
                 "--skip-experts"])).is_err());
         }
+        // `static` permits speculative drafting (fixed residency), whereas `on` fails closed with
+        // `--draft` until Step 4 residency-independent combine preserves strict `spec == decode`.
+        assert!(check_options(&parse(&[
+            "--expert-swap-boundary", "static", "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
+        ])).is_ok());
+        assert!(check_options(&parse(&[
+            "--expert-swap-boundary", "on", "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
+        ])).is_err());
         // `cohort` and unknown values fail closed.
         for bad in ["cohort", "auto", "dynamic", ""] {
             assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
@@ -2616,6 +2626,14 @@ fn check_options(args: &EngineArgs) -> Result<()> {
             args.peers.is_some() && !args.skip_experts,
             "EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers and active routed experts"
         );
+        if mode.is_online() {
+            ensure!(
+                args.draft.is_none() && args.nextn.is_none(),
+                "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft / NextN) until \
+                 Step 4 residency-independent combine preserves strict bitwise spec == decode \
+                 invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
+            );
+        }
     } else {
         ensure!(
             args.expert_static_ranking_json.is_none() && args.expert_static_budget_bytes.is_none(),

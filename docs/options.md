@@ -1862,6 +1862,17 @@ these are not `KEY=VALUE` launch-config keys.
 | `MIMO_SNAPSHOT_WAIT` | `off` | `on`, `off` | MiMo snapshot wait. |
 | `MIMO_PREFILL_CHUNK_S` | unset | seconds | MiMo prefill chunk time. |
 
+`EXPERT_SWAP_BOUNDARY` (`--expert-swap-boundary`, values `off`, `static`, `on`;
+default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash daemon CLI/environment
+option, not a `KEY=VALUE` launcher config key yet. `off` keeps v10 whole-layer
+onboarding unchanged; `static` enables balanced partial-layer RTX expert caching
+overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 checkpoints
+(prefill stays unmasked on Sparks); `on` adds step-boundary lossless online expert
+swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` is GLM-5.3-Flash
+FITQ 2.0 1×RTX + Sparks only and currently fails closed when combined with a
+drafter/speculation until Step 4 residency-independent combine preserves strict
+bitwise `spec == decode` invariance). Other families and unknown values fail closed.
+
 ## Memory and pools
 
 One memory policy covers every family

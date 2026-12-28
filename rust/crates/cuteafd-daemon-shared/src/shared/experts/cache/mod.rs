@@ -193,14 +193,68 @@ pub trait RepackExecutor {
     fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()>;
 }
 
+/// Type-erased marker for owning destination weight-arena / lane handles retained across async
+/// GPU repack copies (supports non-`'static` handles such as `Rc<LocalLane<'a>>`).
+pub trait RepackDestOwner {}
+impl<T: ?Sized> RepackDestOwner for T {}
+
+/// Retains BOTH the source `#1518` pull `AreaLease` and the owning GPU destination weight-arena
+/// handles (e.g. `Rc<LocalLane<'a>>`) across async repack copies. On drop, releases both ONLY when
+/// repack stream quiescence is proven (`drain.is_ok()`); on unproven drain, permanently retains
+/// (forgets) BOTH the pull lease and every destination owner so neither RDMA nor GPU DMA can UAF.
+pub(crate) struct RepackOwnerHold<'a> {
+    area: Option<AreaLease<'a>>,
+    dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+}
+
+impl<'a> RepackOwnerHold<'a> {
+    pub(crate) fn new(
+        area: Option<AreaLease<'a>>,
+        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+    ) -> Self {
+        Self { area, dest_owners }
+    }
+
+    pub(crate) fn area(&self) -> Option<&AreaLease<'a>> {
+        self.area.as_ref()
+    }
+
+    /// Release all retained owners when `drain.is_ok()`; otherwise permanently retain (forget)
+    /// BOTH pull lease and destination weight-arena owners and return `false`.
+    pub(crate) fn finish(mut self, drain: Result<()>) -> bool {
+        match drain {
+            Ok(()) => {
+                drop(self.area.take());
+                self.dest_owners.clear();
+                true
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    dest_owner_count = self.dest_owners.len(),
+                    "online expert repack stream failed to drain on drop; permanently retaining pull area lease and destination weight owners"
+                );
+                if let Some(area) = self.area.take() {
+                    std::mem::forget(area);
+                }
+                for owner in self.dest_owners.drain(..) {
+                    std::mem::forget(owner);
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Production GPU repack executor running async `copy_d2d_async` + `copy_d2d_2d_async` on a
 /// dedicated non-blocking `repack_stream` with one ordering event per staging slot.
 pub struct GpuRepackExecutor<'a> {
     library: &'a NativeLibrary,
     repack_stream: *mut c_void,
     slot_events: Vec<*mut c_void>,
-    /// AreaLease keeps `experts/pull-area` live until `repack_stream` drains in `Drop`.
-    area: Option<AreaLease<'a>>,
+    /// Retains both `experts/pull-area` AND owning destination weight-arena handles until
+    /// `repack_stream` is proven quiescent in `Drop`.
+    owners: Option<RepackOwnerHold<'a>>,
     targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
     next_fence_id: u64,
     active_fences: BTreeMap<u64, usize>,
@@ -210,10 +264,15 @@ impl<'a> GpuRepackExecutor<'a> {
     pub fn new(
         library: &'a NativeLibrary,
         area: Option<AreaLease<'a>>,
+        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
         targets: BTreeMap<usize, Fitq2LayerDeviceTarget>,
         slot_count: usize,
     ) -> Result<Self> {
         ensure!(slot_count > 0, "GpuRepackExecutor requires slot_count > 0");
+        ensure!(
+            targets.is_empty() || !dest_owners.is_empty(),
+            "GpuRepackExecutor requires owning destination weight-arena handles whenever targets are present"
+        );
         let repack_stream = library.cuda_stream_create_named("expert-repack")?;
         let mut slot_events = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
@@ -234,7 +293,7 @@ impl<'a> GpuRepackExecutor<'a> {
             library,
             repack_stream,
             slot_events,
-            area,
+            owners: Some(RepackOwnerHold::new(area, dest_owners)),
             targets,
             next_fence_id: 1,
             active_fences: BTreeMap::new(),
@@ -259,7 +318,7 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
         slot_offset: u64,
         plan: &Fitq2RepackPlan,
     ) -> std::result::Result<u64, RepackStartError> {
-        let Some(area) = &self.area else {
+        let Some(area) = self.owners.as_ref().and_then(RepackOwnerHold::area) else {
             return Err(RepackStartError::PreEnqueue(anyhow::anyhow!(
                 "no pull area lease attached"
             )));
@@ -336,24 +395,22 @@ impl RepackExecutor for GpuRepackExecutor<'_> {
 
 impl Drop for GpuRepackExecutor<'_> {
     fn drop(&mut self) {
-        // Drain all async repacks before releasing events, stream, and area lease.
+        // Drain all async repacks before releasing events, stream, pull area lease, and
+        // destination weight-arena owners. On unproven drain, permanently retain BOTH pull
+        // source and destination owners so GPU DMA cannot UAF freed CUDA memory!
         let drained = unsafe { self.library.cuda_stream_synchronize(self.repack_stream) };
-        if let Err(error) = drained {
-            tracing::error!(
-                %error,
-                "online expert repack stream failed to drain on drop; retaining stream, events, and area lease"
-            );
-            // Leak the area lease so RDMA / DMA never frees memory while GPU copies may run.
-            if let Some(area) = self.area.take() {
-                std::mem::forget(area);
-            }
+        let owners_released = self
+            .owners
+            .take()
+            .map_or(drained.is_ok(), |owners| owners.finish(drained));
+        if !owners_released {
             return;
         }
         for event in self.slot_events.drain(..) {
-            // SAFETY: stream synchronized above.
+            // SAFETY: repack stream proven quiescent above.
             let _ = unsafe { self.library.cuda_event_destroy(event) };
         }
-        // SAFETY: stream synchronized above.
+        // SAFETY: repack stream proven quiescent above.
         let _ = unsafe { self.library.cuda_stream_destroy(self.repack_stream) };
     }
 }
@@ -955,6 +1012,76 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         layer: dec.layer_id as u32,
                         expert: dec.promote_expert as u32,
                     };
+                    // Pre-DMA bounds & layout guard: verify exact Spark rank count, rank order,
+                    // per-rank FITQ 2.0 share sizes, and checked total bytes <= `slot_stride`
+                    // BEFORE issuing any `#1518` RDMA pull so an oversized share can NEVER
+                    // overwrite a neighboring staging slot still being read by GPU repack!
+                    let shares = match self.pull.as_ref().unwrap().shares(key) {
+                        Ok(shares) => shares,
+                        Err(PullError::Down) => {
+                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                            self.transport_down = true;
+                            self.telemetry.transport_down_events += 1;
+                            tracing::warn!(
+                                layer_id = dec.layer_id,
+                                expert_id = dec.promote_expert,
+                                "online expert cache: #1518 pull transport reported Down during share validation; falling back to static residency"
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                            self.policy.abort_promotion(
+                                dec.layer_id,
+                                dec.promote_expert,
+                                dec.evict_expert,
+                                Some(now_ns),
+                            );
+                            continue;
+                        }
+                    };
+                    let ranks_ordered = shares.len() == self.spark_world
+                        && shares
+                            .iter()
+                            .enumerate()
+                            .all(|(r, s)| usize::from(s.rank) == r);
+                    let total_share_bytes = shares
+                        .iter()
+                        .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.bytes)));
+                    let share_lens: Vec<usize> =
+                        shares.iter().map(|s| s.bytes as usize).collect();
+                    let slot_stride = self.staging.slot_stride_bytes();
+                    let pre_dma_valid = ranks_ordered
+                        && total_share_bytes.is_some_and(|total| total <= slot_stride)
+                        && Fitq2RepackPlan::build(
+                            &self.targets[&dec.layer_id],
+                            self.spark_world,
+                            dec.promote_expert,
+                            dec.codes,
+                            dst_bundle,
+                            &share_lens,
+                        )
+                        .is_ok();
+                    if !pre_dma_valid {
+                        tracing::warn!(
+                            layer_id = dec.layer_id,
+                            expert_id = dec.promote_expert,
+                            spark_world = self.spark_world,
+                            share_count = shares.len(),
+                            total_share_bytes = ?total_share_bytes,
+                            slot_stride,
+                            "online expert cache: pre-DMA share/slot_stride check failed; skipping pull without issuing DMA"
+                        );
+                        self.telemetry.pull_failed_mismatch += 1;
+                        self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                        self.policy.abort_promotion(
+                            dec.layer_id,
+                            dec.promote_expert,
+                            dec.evict_expert,
+                            Some(now_ns),
+                        );
+                        continue;
+                    }
                     let req = self.pull.as_ref().unwrap().request(key, offset);
                     match req {
                         Ok(ticket) => {

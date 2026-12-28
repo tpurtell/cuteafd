@@ -3413,5 +3413,57 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
         assert_eq!(prepared_ws, admitted.fitq2_workspace.unwrap());
         assert_eq!(ranks.len(), 1);
     }
+
+    // Fail-closed strict `spec == decode` guard: `EXPERT_SWAP_BOUNDARY=on` must refuse
+    // speculative drafting in BOTH serving (`prepare_tp2` + `--draft`) and placement planning
+    // (`LayoutOptions` with active drafter), while `static` continues to allow fixed-residency drafts.
+    let mut spec_args = args.clone();
+    spec_args.draft = Some(std::path::PathBuf::from("/tmp/dummy-draft"));
+    let (mut spec_on_input, spec_on_process) = make_input(ExpertSwapBoundary::On)?;
+    spec_on_input.speculation = true;
+    let err = runtime::prepare_tp2(&spec_args, view, spec_on_input, 188, spec_on_process)
+        .err()
+        .expect("EXPERT_SWAP_BOUNDARY=on with --draft must fail closed");
+    assert!(
+        err.to_string().contains("spec == decode"),
+        "unexpected refusal message: {err:#}"
+    );
+
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, PlanOptions};
+    let report = kit.input.plan(&PlanOptions {
+        placement: ExpertPlacement::Sparks { ranks: world },
+        decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            host_memory: Some(HOST),
+            rtx_bytes: vec![16 << 30],
+            spark_bytes: spark_cap,
+            decode_graphs: true,
+            force_gpu_embedding: true,
+            glmf_drafter_disabled: false,
+            drafter_bytes: 64 << 20,
+            decode_rows: 64,
+            onboard: Some(OnboardSetting::Layers(0)),
+            pool_tokens: Some(65_536),
+            workspace_manifest: Some(kit.manifest()),
+            fitq_prefill: "exact".parse().unwrap(),
+            fitq_decode: "exact".parse().unwrap(),
+            expert_swap_boundary: ExpertSwapBoundary::On,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    assert!(
+        !report.placement_supported,
+        "cuteafd plan with EXPERT_SWAP_BOUNDARY=on and active drafter must fail closed"
+    );
+    assert!(
+        report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("spec == decode") || h.how.contains("spec == decode")),
+        "expected spec == decode refusal in plan hints, got: {:?}",
+        report.hints
+    );
     Ok(())
 }
