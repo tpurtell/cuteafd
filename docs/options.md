@@ -1090,6 +1090,10 @@ tokens, and video is refused.
 
 ### Ling-3.3-flash Serving
 
+The [qualification examples](../examples/configs/README.md#families-under-qualification) pin the published
+2 and 4 bpw FITQ 2.0 checkpoints. Use a [development build](models/ling33.md#start-it) with the matching snapshot.
+The example layouts still need admission and quality checks with these revisions.
+
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
 with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded.
