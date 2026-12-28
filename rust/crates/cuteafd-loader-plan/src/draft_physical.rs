@@ -232,6 +232,16 @@ impl GlmDflashConfig {
         if !self.interleaved_rope { i } else if i < half { 2 * i } else { 2 * (i - half) + 1 }
     }
 
+    /// The q/k projections and the q/k norm vectors the loader stores in [`Self::rope_source`] order, by checkpoint
+    /// name; `None` when the checkpoint already has the kernels' order.
+    pub fn rope_ordered(&self) -> Option<(Vec<String>, Vec<String>)> {
+        if !self.interleaved_rope { return None; }
+        let [q_norm, k_norm, ..] = self.names.stems();
+        let layers = || (0..self.layers).map(|l| format!("layers.{l}.self_attn"));
+        Some((layers().flat_map(|a| [format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight")]).collect(),
+            layers().flat_map(|a| [format!("{a}.{q_norm}.weight"), format!("{a}.{k_norm}.weight")]).collect()))
+    }
+
     /// Fail closed when the shared BF16 head path (`TargetProjection::Bf16` / `TargetHead::Bf16*`)
     /// cannot apply this checkpoint's `dflash_config.output_multiplier`.
     pub fn require_bf16_head_supported(&self) -> Result<()> {
@@ -880,6 +890,25 @@ pub fn absorb_geometry(heads: usize, nope: usize, value: usize, latent: usize) -
 
 pub use crate::{draft_physical_layout::draft_device_requests, draft_physical_layout::GlmDflashPhysicalLayout};
 
+/// `config.json` of LiquidAI/LFM3-1.7B-DFlash2 at 2e5428869729d8afd7824b06d88c531d06593a92.
+#[cfg(any(test, feature = "test-support"))]
+pub fn lfm3_drafter_config() -> serde_json::Value {
+    let own = serde_json::json!({"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 4,
+        "head_dim": 128, "intermediate_size": 6144, "num_hidden_layers": 5, "block_size": 16,
+        "target_layer_ids": [2, 6, 10, 18, 22], "max_position_embeddings": 128000, "rope_theta": 1000000.0,
+        "norm_eps": 1e-05, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
+        "selector_top_k": 16, "vocab_size": 128000});
+    let mut config = own.clone();
+    for (name, value) in [("architectures", serde_json::json!(["DFlash2DraftLfm3"])),
+        ("model_type", "lfm3_dflash2_draft".into()), ("torch_dtype", "bfloat16".into()),
+        ("prediction_tokens", 15.into()), ("verified_anchor_tokens", 1.into()),
+        ("rope_is_neox_style", false.into()), ("trained_context_length", 32768.into()),
+        ("target_model", "LiquidAI/LFM3-1.7B".into()), ("native_model_kwargs", own)] {
+        config[name] = value;
+    }
+    config
+}
+
 #[cfg(test)]
 mod arena_tests {
     use super::*;
@@ -912,23 +941,7 @@ mod arena_tests {
         Ok(())
     }
 
-    /// `config.json` of LiquidAI/LFM3-1.7B-DFlash2 at 2e5428869729d8afd7824b06d88c531d06593a92.
-    fn lfm3_config_json() -> serde_json::Value {
-        let own = serde_json::json!({"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 4,
-            "head_dim": 128, "intermediate_size": 6144, "num_hidden_layers": 5, "block_size": 16,
-            "target_layer_ids": [2, 6, 10, 18, 22], "max_position_embeddings": 128000, "rope_theta": 1000000.0,
-            "norm_eps": 1e-05, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
-            "selector_top_k": 16, "vocab_size": 128000});
-        let mut config = own.clone();
-        for (name, value) in [("architectures", serde_json::json!(["DFlash2DraftLfm3"])),
-            ("model_type", "lfm3_dflash2_draft".into()), ("torch_dtype", "bfloat16".into()),
-            ("prediction_tokens", 15.into()), ("verified_anchor_tokens", 1.into()),
-            ("rope_is_neox_style", false.into()), ("trained_context_length", 32768.into()),
-            ("target_model", "LiquidAI/LFM3-1.7B".into()), ("native_model_kwargs", own)] {
-            config[name] = value;
-        }
-        config
-    }
+    fn lfm3_config_json() -> serde_json::Value { super::lfm3_drafter_config() }
 
     #[test]
     fn native_lfm3_config_maps_names_rope_and_bytes() -> Result<()> {

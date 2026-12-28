@@ -1455,7 +1455,7 @@ impl<'a> DflashDrafter<'a> {
         let checkpoint = match file {
             Some(file) => super::weights::Load::with_shared_prefetched_file(library, &snapshot.join("model.safetensors"), file)?,
             None => super::weights::Load::open(library, snapshot)?,
-        }.with_allocator(allocate);
+        }.with_allocator(allocate).with_row_order(super::weights::RowOrder::rope(&source_cfg));
         checkpoint.validate_gqa(&source_cfg, representation)?;
         let zeroed = |id: &str, tag: Tag| -> Result<Dev<'a>> {
             let allocation = DeviceAllocation::new(library, physical.owner_bytes(id)?, tag)?;
