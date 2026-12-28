@@ -2718,6 +2718,10 @@ impl<'a> GlmfEngine<'a> {
             self.ranks() == 1 && !cache.partial_layer_ids.is_empty(),
             "static partial expert cache requires 1 coordinator GPU and nonempty partial layers"
         );
+        ensure!(
+            !(cache.online.is_some() && (self.drafter.is_some() || self.nextn_hidden.is_some())),
+            "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (strict spec == decode bitwise contract)"
+        );
         let installed = native_local_layers(lane.experts.borrow().as_ref(), self.device)?;
         for &layer in &cache.partial_layer_ids {
             ensure!(
@@ -2918,6 +2922,7 @@ impl<'a> GlmfEngine<'a> {
             let repack = GpuRepackExecutor::new(
                 self.library,
                 area_lease,
+                vec![Box::new(Rc::clone(&lane))],
                 device_targets,
                 online_cfg.staging_slots,
             )?;
@@ -3835,11 +3840,24 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
-    /// Both ranks' (and a remote drafter's) streams drained, without judging their results:
-    /// terminal teardown's completion proof.
+    /// Both ranks' (and a remote drafter's and online expert repack's) streams drained, without
+    /// judging their results: terminal teardown's completion proof.
     fn drain_streams(&self) -> Result<()> {
-        drain_ranks(self.ranks() + usize::from(self.drafter.is_some()), |rank| {
-            if rank == self.ranks() { return self.drafter.as_ref().unwrap().synchronize_remote(); }
+        let extra_drafter = usize::from(self.drafter.is_some());
+        let has_online_repack = self
+            .static_partial
+            .as_ref()
+            .is_some_and(|partial| partial.online.is_some());
+        let drafter_idx = self.ranks();
+        let repack_idx = drafter_idx + extra_drafter;
+        drain_ranks(repack_idx + usize::from(has_online_repack), |rank| {
+            if rank == drafter_idx && extra_drafter == 1 {
+                return self.drafter.as_ref().unwrap().synchronize_remote();
+            }
+            if rank == repack_idx && has_online_repack {
+                let online = self.static_partial.as_ref().unwrap().online.as_ref().unwrap();
+                return self.on(0, || online.borrow().coordinator.repack().drain_shutdown());
+            }
             // SAFETY: the engine owns these streams and retains all queued operands.
             self.on(rank, || unsafe { self.library.cuda_stream_synchronize(self.stream_of(rank)) })
         })
@@ -4972,6 +4990,11 @@ impl<'a> GlmfEngine<'a> {
             for rank in 0..self.ranks() { self.graphs_of(rank).borrow_mut().cache_cycle(cycle); }
         }
         if spec {
+            ensure!(
+                !self.static_partial.as_ref().is_some_and(|p| p.online.is_some()),
+                "EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
+                 residency-independent combine preserves strict bitwise spec == decode invariance"
+            );
             // The step records at its programs' capacity; the commit reads that many rows.
             self.replay_rows.set(replay_rows_of(decode_cap(rows)));
         }
