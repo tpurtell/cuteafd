@@ -119,6 +119,10 @@ pub struct LayoutOptions {
     /// Explicit checkpoint-resident drafter weights; no inferred runtime storage.
     pub drafter_bytes: u64,
     pub dense_qwen_drafter_snapshot: Option<std::path::PathBuf>,
+    /// The LFM3 DFlash2 drafter (`SPECULATOR=dflash2`); `None` plans the target alone.
+    pub lfm3_drafter_snapshot: Option<std::path::PathBuf>,
+    /// `DRAFT_FP8` for it: FP8 at load unless it says no.
+    pub lfm3_draft_fp8: Option<bool>,
     pub dense_qwen_mtp: bool,
     pub minimax_dspark: bool,
     pub inkling_dspark: bool,
@@ -449,6 +453,8 @@ impl Default for LayoutOptions {
             target_pool_tokens: None,
             drafter_bytes: 0,
             dense_qwen_drafter_snapshot: None,
+            lfm3_drafter_snapshot: None,
+            lfm3_draft_fp8: None,
             dense_qwen_mtp: false,
             minimax_dspark: false,
             inkling_dspark: false,

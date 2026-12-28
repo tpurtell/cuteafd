@@ -75,6 +75,11 @@ pub struct Drafter {
 
 impl Drafter {
     /// `target_raw` is the target's `config.json`, for its pad token.
+    /// [`Self::open`] for the target in `target_snapshot`.
+    pub fn open_at(target: &Config, target_snapshot: &Path, request: &DraftRequest<'_>) -> Result<Self> {
+        Self::open(target, &read_json(&target_snapshot.join("config.json"))?, request)
+    }
+
     pub fn open(target: &Config, target_raw: &serde_json::Value, request: &DraftRequest<'_>) -> Result<Self> {
         ensure!(request.ranks == 1, "{ONE_CARD}");
         let raw = read_json(&request.snapshot.join("config.json"))?;
@@ -219,6 +224,19 @@ mod tests {
         let owners = |plan: &p::ResolvedPlan| plan.facts.allocations.iter()
             .map(|owner| (owner.id.clone(), owner.location, owner.bytes)).collect::<Vec<_>>();
         assert!(owners(&alone).iter().all(|(id, ..)| !id.contains("draft") && !id.contains("conv-")));
+        // The target alone is what dev cc546afbca planned and bound before the drafter existed: every owner with its
+        // place and bytes, the pool, and the programs and scratch of a rank, on one card and on two. The digest was
+        // taken there with these lines.
+        use sha2::Digest as _;
+        let mut pinned = sha2::Sha256::new();
+        for world in [1, 2] {
+            let plan = solve(world, None)?;
+            pinned.update(format!("{world} {:?} {}\n", owners(&plan), plan.pool_tokens));
+            let bound = crate::families::lfm3::programs::inventory(
+                &crate::families::lfm3::programs::synthetic_fused_manifest(64, 4096), world, Default::default())?;
+            pinned.update(format!("{:?} {} {} {}\n", bound.programs.names, bound.rows, bound.head_rows, bound.scratch_bytes));
+        }
+        assert_eq!(format!("{:x}", pinned.finalize()), "c808b05545385e13405bf0991a38fef280e716bc27caf2477103ea7e5e2c8aa5");
         for fp8 in [Some(false), None] {
             let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: 4, sequences: 4,
                 ..request(dir.path(), 1, fp8) })?;

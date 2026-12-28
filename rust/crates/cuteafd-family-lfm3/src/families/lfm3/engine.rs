@@ -1095,9 +1095,11 @@ impl<'a> Engine<'a> {
         // Pass 0 runs once eagerly so modules and cuBLAS workspaces settle before capture.
         self.warm_eager_step()?;
 
+        // With a drafter one request alone runs steps of up to a block of rows: they are captured here, not on
+        // their first use.
         let plan = prewarm_geometries(
             decode_rows,
-            VERIFY_ROWS_PER_SEQUENCE,
+            lead.spec.as_ref().map_or(VERIFY_ROWS_PER_SEQUENCE, |spec| spec.block()),
             lead.cache.layout.pages,
             lead.work.context,
             self.live,
@@ -2364,6 +2366,14 @@ mod tests {
 
         #[test]
         fn no_draft_prewarm_keys_stride_zero_only_at_one_row() {
+            // With a drafter one request alone verifies up to 16 rows: its stride-zero steps of 4, 8 and 16 rows are
+            // captured at start beside the one-row step, and nothing else changes.
+            let alone = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false);
+            let drafting = prewarm_geometries(64, 16, 1 << 20, 262_144, false);
+            let added: Vec<_> = drafting.iter().filter(|key| !alone.contains(key)).copied().collect();
+            assert!(alone.iter().all(|key| drafting.contains(key)));
+            assert!(!added.is_empty() && added.iter().all(|&(rows, stride)| stride == 0 && (2..=16).contains(&rows)), "{added:?}");
+            assert!(added.contains(&(16, 0)), "{added:?}");
             assert_eq!(VERIFY_ROWS_PER_SEQUENCE, 1);
             let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false);
             let zero: Vec<_> = plan.iter().filter(|g| g.1 == 0).collect();

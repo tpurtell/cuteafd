@@ -77,6 +77,16 @@ pub struct Args {
     gqa_kv_cache: GqaKvFormat,
     #[arg(long, default_value = "fp8")]
     swa_kv_cache: KvPrecision,
+    /// The DFlash2 drafter's snapshot (LiquidAI/LFM3-1.7B-DFlash2). It runs beside the target on one card; two
+    /// cards serve without it.
+    #[arg(long)]
+    pub draft: Option<std::path::PathBuf>,
+    /// `DRAFT_FP8`: the drafter's matrices as FP8 at load (the default) or as stored.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub draft_fp8: Option<bool>,
+    /// `DRAFT_KV_CACHE`: the drafter's ring storage.
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
     #[arg(long, default_value = "0.0.0.0:8000")]
     listen: String,
     #[arg(long)]
@@ -97,7 +107,29 @@ pub struct Args {
     console: console::ConsoleArgs,
 }
 
+fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cuteafd_core::KvFormatError> {
+    value.parse()
+}
+
 impl Args {
+    /// The admitted drafter of `--draft`, or the reason it cannot run: two cards, BMS pages, a foreign checkpoint.
+    fn drafter(&self, cfg: &cuteafd_loader_lfm3::families::lfm3::Config, formats: KvFormats, sms: usize)
+        -> Result<Option<cuteafd_loader_lfm3::families::lfm3::draft::Drafter>> {
+        use cuteafd_loader_lfm3::families::lfm3::draft::{DraftRequest, Drafter};
+        let Some(snapshot) = self.draft.as_deref() else { return Ok(None) };
+        ensure!(formats.full.bms_layout().is_none(), "the LFM3 drafter does not run over BMS KV pages; set SPECULATOR=off");
+        Drafter::open_at(cfg, &self.snapshot, &DraftRequest {
+            snapshot,
+            ranks: self.devices().len(),
+            context_slots: self.max_sequences,
+            sequences: self.max_sequences,
+            fp8: self.draft_fp8,
+            kv_cache: self.draft_kv_cache,
+            sms,
+        })
+        .map(Some)
+    }
+
     fn devices(&self) -> Vec<i32> {
         std::iter::once(self.device).chain(self.split_device).collect()
     }
@@ -148,6 +180,11 @@ impl Args {
             "LFM3 has no speculator draft context window"
         );
         let devices = self.devices();
+        ensure!(
+            self.draft.is_none() || devices.len() == 1,
+            "{}",
+            cuteafd_loader_lfm3::families::lfm3::draft::ONE_CARD
+        );
         ensure!(
             devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1]),
             "LFM3 needs distinct non-negative RTX ranks"
@@ -403,9 +440,15 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                 decode_rows,
                 pool_tokens: boot.pool_tokens,
                 peer_host_hooks: peer_graph_host_hooks(),
+                drafter: boot.draft.is_some(),
             };
             let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
             let programs = library.programs()?.with_manifest_value(manifest)?;
+            let drafter = boot.drafter(
+                &cuteafd_loader_lfm3::families::lfm3::Config::parse(&checkpoint)?,
+                formats,
+                library.sm_count()?,
+            )?;
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
             ensure!(
@@ -519,7 +562,7 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                         prefix: &boot.prefix,
                         selector: boot.token_io.token_select,
                         graphs: &candidate.reserves,
-                        drafter: None,
+                        drafter: drafter.as_ref(),
                     },
                     &samples,
                     logical,
@@ -552,6 +595,9 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                 &admitted.capacity,
                 live,
             )?;
+            if let Some(drafter) = &drafter {
+                engine.attach_drafter(&programs, drafter, live)?;
+            }
             reconcile_runtime_inventory(
                 &admitted.plan.facts.allocations,
                 &engine.inventory(&devices)?.receipts,
@@ -602,14 +648,17 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
             let _coverage_session = backend.engine.graph_coverage.session();
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
             let length = boot.draft_length.clone();
-            length.report_inactive(false);
+            length.report_inactive(drafter.is_some());
+            let drafts = drafter.as_ref().map_or(scheduler::Drafts::None, |drafter| scheduler::Drafts::Neural {
+                depth: drafter.config.drafts(),
+            });
             scheduler::schedule(
                 &backend,
                 &boot.snapshot,
                 &mut receiver,
                 &worker_stats,
                 lanes,
-                scheduler::Drafts::None,
+                drafts,
                 length,
                 eos,
                 boot.decode_share,
@@ -1053,6 +1102,7 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 decode_rows,
                 pool_tokens: Some(boot.pool_tokens),
                 peer_host_hooks: peer_graph_host_hooks(),
+                drafter: false,
             };
             let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
             let programs = library.programs()?.with_manifest_value(manifest)?;
@@ -1394,6 +1444,7 @@ pub fn prepare_elastic_sidecar_plan(
         decode_rows,
         pool_tokens: Some(spec.pool_tokens),
         peer_host_hooks: peer_graph_host_hooks(),
+        drafter: false,
     };
     let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
     let graph_policy = selection.reserves.clone();

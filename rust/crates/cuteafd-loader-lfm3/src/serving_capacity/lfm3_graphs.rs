@@ -72,6 +72,16 @@ pub struct Launch {
     pub decode_rows: usize,
     pub pool_tokens: Option<u64>,
     pub peer_host_hooks: bool,
+    /// The one card also runs the DFlash2 drafter: its steps tap and record, and one request alone runs steps of up
+    /// to a block of rows.
+    pub drafter: bool,
+}
+
+/// TP1 with the drafter: each step graph also holds the five tap copies, and the single-request steps of 4, 8 and 16
+/// rows are captured at start beside the 29 of the target alone. A forecast from those counts (32 graphs of about
+/// 3 % more launches); the census on the card replaces it.
+fn drafter_working_set() -> WorkingSet {
+    WorkingSet { w1: 22 * MIB, step_growth: 4 * MIB, capture_growth: 4 * MIB }
 }
 
 pub struct Selection {
@@ -253,7 +263,13 @@ pub fn select(launch: &Launch, snapshot: &Path, manifest: &Value) -> Result<Sele
 
 fn padded(launch: &Launch) -> Result<Selection> {
     let reserves = (0..launch.ranks)
-        .map(|rank| policy(launch.ranks, rank, launch.decode_graphs))
+        .map(|rank| {
+            if launch.drafter && launch.decode_graphs && launch.ranks == 1 {
+                graph_reserve::current_working_set(rank, drafter_working_set())
+            } else {
+                policy(launch.ranks, rank, launch.decode_graphs)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Selection { reserves, live_programs: Vec::new() })
 }
@@ -296,7 +312,21 @@ mod tests {
             decode_rows: MEASURED_DECODE_ROWS,
             pool_tokens: None,
             peer_host_hooks: false,
+            drafter: false,
         }
+    }
+
+    #[test]
+    fn a_drafter_reserves_for_its_wider_single_request_steps_and_changes_nothing_without_it() {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            let alone = Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) };
+            let drafting = Launch { drafter: true, ..Launch { ranks: 1, ..measured_launch(BucketsMode::Auto) } };
+            let bytes = |launch: &Launch| select(launch, Path::new(""), &Value::Null).unwrap().reserves[0].bytes;
+            assert_eq!(bytes(&alone), policy(1, 0, true).unwrap().bytes, "the target alone keeps its census");
+            assert!(bytes(&drafting) >= bytes(&alone) + 4 * MIB, "{} against {}", bytes(&drafting), bytes(&alone));
+            let off = Launch { decode_graphs: false, ..drafting };
+            assert_eq!(bytes(&off), 0, "no graphs, no reserve");
+        });
     }
 
     fn measured_selection() -> Selection {

@@ -203,6 +203,9 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
+                lfm3_drafter_snapshot: args.drafter_snapshot.clone()
+                    .filter(|_| !args.no_speculator && args.speculator == "dflash2"),
+                lfm3_draft_fp8: args.draft_fp8,
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
                 glmf_draft_representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(
                     args.draft_fp8),
@@ -692,6 +695,13 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     // Without a drafter there are no rings, so their record is checked but not named.
     if family == "ling33" && args.speculator == "dspark" && args.kv.ling33_draft != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ling33_draft.label()), None, "", "")));
+    }
+    if family == "lfm3" && args.draft_fp8.is_none() {
+        // The launcher passes the same choice to the server: unset and auto leave the engine's default, FP8 at load.
+        args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
+            Some("off") => Some(false), Some("on") => Some(true), Some("auto") | Some("") | None => None,
+            _ => anyhow::bail!("SPECULATOR_FP8 must be auto, on or off"),
+        };
     }
     if family == "ergo" && args.draft_fp8.is_none() {
         // SPECULATOR_FP8 (#598): unset, auto and on store the drafter body in FP8; off keeps BF16.

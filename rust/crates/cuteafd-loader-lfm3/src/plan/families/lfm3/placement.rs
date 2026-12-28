@@ -86,7 +86,14 @@ pub(super) fn layout(
         decode_rows: opts.decode_rows as usize,
         pool_tokens: opts.pool_tokens,
         peer_host_hooks: peer_graph_host_hooks(),
+        drafter: opts.lfm3_drafter_snapshot.is_some(),
     };
+    // Two cards are refused here by reason: the drafter reads the whole tied table on its own card.
+    let drafter = opts.lfm3_drafter_snapshot.as_deref().map(|snapshot| {
+        crate::families::lfm3::draft::Drafter::open_at(&model.config, &input.checkpoint().snapshot,
+            &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots, sequences: slots,
+                fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_format(), sms: opts.coordinator_sms(0) as usize })
+    }).transpose()?;
     let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
     let geometry = model
         .config
@@ -179,7 +186,7 @@ pub(super) fn layout(
                 target: opts.target_pool_tokens,
                 host_prefix,
                 graphs: &selection.reserves,
-                drafter: None,
+                drafter: drafter.as_ref(),
                 weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
             },
             budgets,
