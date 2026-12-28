@@ -1693,10 +1693,12 @@ release_validate_elastic_vmm_values() {
 }
 
 release_kv_tier_normalize() {
-  case "${1:-off}" in
-    off) printf 'off\n' ;;
-    spark) printf 'spark\n' ;;
-    host-ddr5|host_ddr5) printf 'host-ddr5\n' ;;
+  local raw="${1:-off}"
+  local out_var="$2"
+  case "$raw" in
+    off) printf -v "$out_var" '%s' "off" ;;
+    spark) printf -v "$out_var" '%s' "spark" ;;
+    host-ddr5|host_ddr5) printf -v "$out_var" '%s' "host-ddr5" ;;
     *) release_die "KV_TIER must be off, spark, or host-ddr5" ;;
   esac
 }
@@ -2124,7 +2126,7 @@ release_load_config() {
   [[ "$HOST_CACHE_BYTES" == auto || "$HOST_CACHE_BYTES" =~ ^[0-9]+([.][0-9]{1,6})?(B|MB|GB|MiB|GiB)?$ ]] ||
     release_die "HOST_CACHE_BYTES must be auto, 0, or a byte size"
   case "${HOST_CACHE_PLACEMENT:-auto}" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
-  KV_TIER="$(release_kv_tier_normalize "${KV_TIER:-off}")"
+  release_kv_tier_normalize "${KV_TIER:-off}" KV_TIER
   [[ "$ADDR" == *:* ]] || release_die "ADDR must be HOST:PORT"
   [[ -n "$MODEL_ID" && "$MODEL_ID" == */* && "$MODEL_ID" != *[[:space:]]* ]] ||
     release_die "MODEL_ID must be a Hugging Face repository ID"

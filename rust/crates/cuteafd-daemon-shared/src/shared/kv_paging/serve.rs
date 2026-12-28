@@ -2735,15 +2735,28 @@ impl CudaVaultSession<'_, '_> {
             Ok(true) => {
                 if let Some(t) = self.state.tickets.get_mut(&id) {
                     if t.is_seal {
-                        if let Some(pool) = self.state.pools.get_mut(t.vault_id as usize) {
-                            if pool
-                                .slots
-                                .validate_reserved(t.vault_id, t.slot, t.generation)
-                                .is_ok()
-                            {
+                        let Some(pool) = self.state.pools.get_mut(t.vault_id as usize) else {
+                            t.terminal = Some(VaultStatus::Failed {
+                                quiescent: true,
+                                reason: format!("seal completion unknown vault {}", t.vault_id),
+                            });
+                            return;
+                        };
+                        match pool
+                            .slots
+                            .validate_reserved(t.vault_id, t.slot, t.generation)
+                        {
+                            Ok(()) => {
                                 if let Some(entry) = pool.sealed_gen.get_mut(t.slot as usize) {
                                     *entry = Some(t.generation);
                                 }
+                            }
+                            Err(err) => {
+                                t.terminal = Some(VaultStatus::Failed {
+                                    quiescent: true,
+                                    reason: format!("seal completion slot validation failed: {err}"),
+                                });
+                                return;
                             }
                         }
                     }
