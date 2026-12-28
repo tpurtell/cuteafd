@@ -378,7 +378,7 @@ mod tests {
             let mut args = args(&[])?;
             (args.manifest, args.kv_cache) = (path.clone(), target);
             let opened = kv_programs::open(&library, &path, opened_for)?;
-            let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, 0, args.prefill()?)
+            let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, args.prefill()?)
                 .err().context("a start with another choice must be refused")?;
             assert!(format!("{error:#}").contains("Kimi programs were opened for"), "{opened_for:?}: {error:#}");
             assert!(fixture.loaded_programs(&library, &programs)?.is_empty(), "a program loaded first");
@@ -398,7 +398,7 @@ mod tests {
         let mut other = manifest(&programs);
         other["families"]["other"]["a"] = 2.into();
         write(&path, &other);
-        let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, 0, args.prefill()?)
+        let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, args.prefill()?)
             .err().context("a changed manifest must be refused")?;
         assert!(format!("{error:#}").contains("changed after its Kimi programs were opened"), "{error:#}");
         assert!(fixture.loaded_programs(&library, &programs)?.is_empty(), "a program loaded first");
