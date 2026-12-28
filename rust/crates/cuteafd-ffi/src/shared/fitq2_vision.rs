@@ -166,8 +166,9 @@ pub fn validate_spec(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> Result<(us
     Ok((max_rows, expected_scratch))
 }
 
-fn spec_matches_geometry(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> bool {
-    let g = &spec.geometry;
+/// Shared geometry predicate used by both runtime program resolution (`Fitq2Fq6VisionProgram::load`)
+/// and plan-time manifest gating (`owners::require_fitq2_vision_programs`).
+pub fn geometry_matches_value(g: &serde_json::Value, want: Fitq2Fq6VisionSpec) -> bool {
     g["kind"].as_str() == Some("fq6")
         && g["rot_in"].as_u64() == Some(want.rot_in as u64)
         && g["rot_out"].as_u64() == Some(1)
@@ -177,6 +178,10 @@ fn spec_matches_geometry(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> bool {
         && g["output_dtype"].as_str() == Some("bf16")
         && g["has_bias"].as_bool() == Some(want.has_bias)
         && g.get("live_rows").is_none_or(|v| v == false)
+}
+
+fn spec_matches_geometry(spec: &ProgramSpec, want: Fitq2Fq6VisionSpec) -> bool {
+    geometry_matches_value(&spec.geometry, want)
 }
 
 /// Bound `#1405` native packed `fq6` vision linear program ready for stream-ordered launches.
@@ -196,7 +201,7 @@ fn resolve_fallback_name<'a>(
     canonical: &str,
 ) -> Result<String> {
     let mut matches = Vec::new();
-    let mut first_err: Option<(String, anyhow::Error)> = None;
+    let mut unverified: Vec<(String, anyhow::Error)> = Vec::new();
     for name in names {
         match lookup(name) {
             Ok(spec) if spec_matches_geometry(spec, want) => {
@@ -204,30 +209,41 @@ fn resolve_fallback_name<'a>(
             }
             Ok(_) => {}
             Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some((name.to_owned(), err));
-                }
+                // Unknown geometry: cannot rule this candidate in or out.
+                unverified.push((name.to_owned(), err));
             }
         }
     }
     matches.sort_unstable();
+    if !unverified.is_empty() {
+        let failed_names: Vec<&str> = unverified.iter().map(|(n, _)| n.as_str()).collect();
+        let (first_name, first_err) = &unverified[0];
+        bail!(
+            "cannot resolve native #1405 FITQ 2.0 fq6 vision AOT program {canonical} \
+             (K={}, N={}, rot_in={}, precision={}, has_bias={}, min_rows={}): \
+             {} unverified manifest entry lookup(s) ({failed_names:?}; matched={matches:?}); \
+             first error on {first_name}: {first_err:#}",
+            want.k,
+            want.n,
+            want.rot_in,
+            want.precision,
+            want.has_bias,
+            want.min_rows,
+            unverified.len()
+        );
+    }
     match matches.as_slice() {
-        [] => {
-            let detail = first_err
-                .map(|(n, err)| format!("; first manifest lookup error on {n}: {err:#}"))
-                .unwrap_or_default();
-            bail!(
-                "missing native #1405 FITQ 2.0 fq6 vision AOT program {canonical} \
-                 (K={}, N={}, rot_in={}, precision={}, has_bias={}, min_rows={}) in PROGRAMS.json; \
-                 rebuild/export native fq6 vision programs before serving FITQ 2.0 vision{detail}",
-                want.k,
-                want.n,
-                want.rot_in,
-                want.precision,
-                want.has_bias,
-                want.min_rows
-            );
-        }
+        [] => bail!(
+            "missing native #1405 FITQ 2.0 fq6 vision AOT program {canonical} \
+             (K={}, N={}, rot_in={}, precision={}, has_bias={}, min_rows={}) in PROGRAMS.json; \
+             rebuild/export native fq6 vision programs before serving FITQ 2.0 vision",
+            want.k,
+            want.n,
+            want.rot_in,
+            want.precision,
+            want.has_bias,
+            want.min_rows
+        ),
         [only] => Ok(only.clone()),
         many => bail!("ambiguous native #1405 FITQ 2.0 fq6 vision programs for {want:?}: {many:?}"),
     }
@@ -446,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_scan_surfaces_first_spec_lookup_error_when_missing() -> Result<()> {
+    fn fallback_scan_fails_closed_on_unverified_candidates() -> Result<()> {
         let want = Fitq2Fq6VisionSpec {
             k: 1024,
             n: 3072,
@@ -464,6 +480,7 @@ mod tests {
             },
             1024,
         );
+        // Missing match + broken candidate fails closed naming the failing candidate and error.
         let err = resolve_fallback_name(
             ["broken_vision_alias", "unrelated_program"],
             |name| match name {
@@ -480,12 +497,28 @@ mod tests {
         assert!(msg.contains("broken_vision_alias"), "{msg}");
         assert!(msg.contains("unsupported SM count 120 in record ABI"), "{msg}");
 
-        // When a unique valid match exists, an unrelated program's lookup error is ignored.
+        // Even when another candidate matches, an unverified lookup fails closed instead of
+        // silently bypassing ambiguity checks.
         let matching = mock_spec(want, 9216);
-        let chosen = resolve_fallback_name(
-            ["broken_unrelated", "valid_vision_alias"],
+        let err = resolve_fallback_name(
+            ["broken_candidate", "valid_vision_alias"],
             |name| match name {
-                "broken_unrelated" => Err(anyhow::anyhow!("unrelated record error")),
+                "broken_candidate" => Err(anyhow::anyhow!("corrupt record ABI")),
+                _ => Ok(&matching),
+            },
+            want,
+            &canonical,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("broken_candidate"), "{msg}");
+        assert!(msg.contains("valid_vision_alias"), "{msg}");
+
+        // When every candidate lookup succeeds and exactly one matches, fallback resolves cleanly.
+        let chosen = resolve_fallback_name(
+            ["unrelated_program", "valid_vision_alias"],
+            |name| match name {
+                "unrelated_program" => Ok(&unrelated),
                 _ => Ok(&matching),
             },
             want,

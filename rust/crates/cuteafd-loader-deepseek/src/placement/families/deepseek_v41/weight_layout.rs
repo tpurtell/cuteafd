@@ -396,6 +396,7 @@ mod fitq2_tests {
                     "rot_out": 1,
                     "input_features": k,
                     "output_features": n,
+                    "max_rows": cap,
                     "precision": "a8",
                     "output_dtype": "bf16",
                     "has_bias": has_bias,
@@ -421,14 +422,61 @@ mod fitq2_tests {
         assert!(err.contains("fitq2_fq6_vision_k5120_n5120_r128_a8_bias"), "{err}");
 
         // Capacity shortfall on a ViT block fails closed.
-        let mut short = all_six;
+        let mut short = all_six.clone();
         short[0]["capacity_rows"] = serde_json::json!(4096);
+        short[0]["geometry"]["max_rows"] = serde_json::json!(4096);
         let err = format!(
             "{:#}",
             owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": short }), 9216)
                 .unwrap_err()
         );
         assert!(err.contains("fitq2_fq6_vision_k1024_n3072_r128_a8_bias"), "{err}");
+
+        // Missing abi_version fails closed (mirrors runtime validate_spec).
+        let mut no_abi = all_six.clone();
+        no_abi[0]["geometry"].as_object_mut().unwrap().remove("abi_version");
+        assert!(
+            owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": no_abi }), 9216)
+                .is_err()
+        );
+
+        // Mismatched geometry.max_rows vs capacity_rows fails closed.
+        let mut bad_max_rows = all_six.clone();
+        bad_max_rows[0]["geometry"]["max_rows"] = serde_json::json!(16384);
+        assert!(
+            owners::require_fitq2_vision_programs(
+                &serde_json::json!({ "programs": bad_max_rows }),
+                9216
+            )
+            .is_err()
+        );
+
+        // Canonical name with wrong geometry (flipped has_bias) fails closed.
+        let mut bad_geom = all_six.clone();
+        bad_geom[0]["geometry"]["has_bias"] = serde_json::json!(false);
+        assert!(
+            owners::require_fitq2_vision_programs(
+                &serde_json::json!({ "programs": bad_geom }),
+                9216
+            )
+            .is_err()
+        );
+
+        // Ambiguous duplicate non-canonical entries for the same geometry fail closed.
+        let mut ambiguous = all_six;
+        let mut dup = ambiguous[0].clone();
+        ambiguous[0]["name"] = serde_json::json!("custom_vision_alias_a");
+        dup["name"] = serde_json::json!("custom_vision_alias_b");
+        ambiguous.push(dup);
+        let err = format!(
+            "{:#}",
+            owners::require_fitq2_vision_programs(
+                &serde_json::json!({ "programs": ambiguous }),
+                9216
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("ambiguous"), "{err}");
         Ok(())
     }
 

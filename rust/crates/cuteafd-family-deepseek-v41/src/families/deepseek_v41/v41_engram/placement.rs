@@ -104,6 +104,35 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         }
         Ok(())
     }
+    fn gate_bytes_for(weights: &PlacedEngramWeights<'_>, unit: usize) -> Result<[usize; 2]> {
+        use crate::families::deepseek_v41::v41_core_matrix::Step;
+        let mut gate_bytes = [0usize; 2];
+        for (idx, weight) in weights.weights.iter().enumerate() {
+            gate_bytes[idx] = weight
+                .device
+                .run(|| EngramGate::device_bytes_for(weight, unit, Step::Decode))?;
+        }
+        Ok(gate_bytes)
+    }
+    fn budget_from_gate_bytes(
+        weights: &PlacedEngramWeights<'_>,
+        reserve: usize,
+        gate_bytes: &[usize; 2],
+    ) -> Result<[usize; 2]> {
+        let upload = EngramDeviceRows::device_bytes(reserve)?;
+        let mut bytes = [0usize; 2];
+        for (idx, weight) in weights.weights.iter().enumerate() {
+            let gpu = weight.device.id as usize;
+            ensure!(gpu < bytes.len(), "placed Engram GPU index {gpu} out of range");
+            if bytes[gpu] == 0 {
+                bytes[gpu] = upload;
+            }
+            bytes[gpu] = bytes[gpu]
+                .checked_add(gate_bytes[idx])
+                .context("placed Engram workspace overflow")?;
+        }
+        Ok(bytes)
+    }
     pub fn device_bytes(
         weights: &PlacedEngramWeights<'_>,
         capacity: usize,
@@ -118,44 +147,23 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         reserve: usize,
         unit: usize,
     ) -> Result<[usize; 2]> {
-        use crate::families::deepseek_v41::v41_core_matrix::Step;
         ensure!(unit <= reserve, "Engram unit exceeds reserve");
-        let upload = EngramDeviceRows::device_bytes(reserve)?;
-        let mut bytes = [0usize; 2];
-        for weight in &weights.weights {
-            let gpu = weight.device.id as usize;
-            ensure!(gpu < bytes.len(), "placed Engram GPU index {gpu} out of range");
-            let gate = weight
-                .device
-                .run(|| EngramGate::device_bytes_for(weight, unit, Step::Decode))?;
-            if bytes[gpu] == 0 {
-                bytes[gpu] = upload;
-            }
-            bytes[gpu] = bytes[gpu]
-                .checked_add(gate)
-                .context("placed Engram workspace overflow")?;
-        }
-        Ok(bytes)
+        let gate_bytes = Self::gate_bytes_for(weights, unit)?;
+        Self::budget_from_gate_bytes(weights, reserve, &gate_bytes)
     }
     pub fn new(
         weights: &'w PlacedEngramWeights<'a>,
         capacity: usize,
         budgets: [usize; 2],
     ) -> Result<Self> {
-        use crate::families::deepseek_v41::v41_core_matrix::Step;
         let library = weights.weights[0].device.library;
         let upload_bytes = EngramDeviceRows::device_bytes(capacity)?;
-        let required = Self::device_bytes(weights, capacity)?;
+        let gate_bytes = Self::gate_bytes_for(weights, capacity)?;
+        let required = Self::budget_from_gate_bytes(weights, capacity, &gate_bytes)?;
         ensure!(
             required.into_iter().zip(budgets).all(|(n, b)| n <= b),
             "Engram workspace exceeds a GPU budget"
         );
-        let mut gate_bytes = [0usize; 2];
-        for (idx, weight) in weights.weights.iter().enumerate() {
-            gate_bytes[idx] = weight.device.run(|| {
-                EngramGate::device_bytes_for(weight, capacity, Step::Decode)
-            })?;
-        }
         let gates = weights
             .weights
             .iter()
