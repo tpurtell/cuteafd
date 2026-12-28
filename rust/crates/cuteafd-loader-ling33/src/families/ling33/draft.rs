@@ -22,9 +22,6 @@ pub const REVISION: &str = "75169994ab632375fed7c84011b090390ab04abc";
 /// The first upload of the weights. They load and draft almost nothing (about one accepted token in ten rounds); the
 /// authors replaced the file a day later, with the config and the tensor list unchanged, so only the name tells them apart.
 pub const WITHDRAWN_REVISION: &str = "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c";
-/// What `SPECULATOR=auto` means: no drafter until a run on the cards has shown what it gains (#1396). The launcher
-/// has the same line (`ling33_auto_speculator`), and a test of the plan command holds the two together.
-pub const AUTO_SPECULATOR: &str = "off";
 pub const WEIGHTS: &str = "draft_model.safetensors";
 
 /// The states the drafter reads, by boundary of the launch list and in the order it concatenates them.

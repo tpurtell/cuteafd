@@ -3623,17 +3623,11 @@ fi
 # Ergo drafts with the external Amazon-FMR/Ergo-dspark block drafter by default (#530);
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
-# Ling-3.3's drafter is a separate, pinned dSpark checkpoint. Until a run on the cards has shown what it gains
-# (#1396), only SPECULATOR=dspark selects it. This line is the default, and the plan's is checked against it
+# Ling-3.3 drafts with its own pinned dSpark checkpoint on every layout (#1396). The plan resolves auto the same way
 # (AUTO_SPECULATOR in rust/crates/cuteafd-loader-ling33/src/families/ling33/draft.rs).
-ling33_auto_speculator=off
 if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
-  speculator="$ling33_auto_speculator"
-  if [[ "$speculator" == off ]]; then
-    echo "note: Ling-3.3 serves without a drafter; SPECULATOR=dspark drafts with inclusionAI/Ling-3.3-flash-dspark" >&2
-  else
-    echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2
-  fi
+  speculator=dspark
+  echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2
 fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto ) ]]; then

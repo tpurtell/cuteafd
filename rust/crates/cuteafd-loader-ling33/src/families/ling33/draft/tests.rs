@@ -8,7 +8,7 @@ use crate::families::ling33::{
     placement::{Admitted, Ling33Inputs},
     programs::Purpose,
     testing::{dense_code_4bpw, expert_code_2bpw, expert_code_4bpw, fixture, full_dense_ladder_code, official_config,
-        write_planner_inputs},
+        write_official_planner_inputs, write_planner_inputs},
 };
 use cuteafd_loader_placement::placement::planner::{Location, Refusal};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
@@ -47,9 +47,14 @@ struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
 
 impl Case {
     fn new(two_bit: bool) -> Self {
+        Self::of(|dir| if two_bit { write_planner_inputs(dir, full_dense_ladder_code, expert_code_2bpw) }
+            else { write_planner_inputs(dir, dense_code_4bpw, expert_code_4bpw) })
+    }
+
+    /// The checkpoint that `write` puts into a folder, with the programs it names.
+    fn of(write: impl FnOnce(&Path) -> PathBuf) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let programs = if two_bit { write_planner_inputs(dir.path(), full_dense_ladder_code, expert_code_2bpw) }
-            else { write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw) };
+        let programs = write(dir.path());
         let drafter = drafter_snapshot(dir.path());
         let case = Self { dir, programs, drafter };
         // A build lists the drafter's programs for every ring format, each once: nine of them are the same for all.
@@ -191,6 +196,31 @@ fn the_plan_has_the_drafter_whole_on_its_home_card_before_the_experts() {
             pool {} and {} tokens", without.solved.pool_tokens, with.solved.pool_tokens);
         assert!(after < before, "{gpus} card(s): {after} layers with the drafter, {before} without");
         assert!(with.solved.pool_tokens >= 2_097_152 && without.solved.pool_tokens >= 2_097_152);
+    }
+}
+
+/// The drafter is the default, so every example layout has room for it beside a KV pool of 2 M tokens (#1396), and so
+/// has the original checkpoint on the layout it has run on and on one card with five Sparks.
+#[test]
+fn the_example_layouts_have_room_for_the_default_drafter() {
+    macro_rules! example { ($name:literal) => { include_str!(concat!("../../../../../../../examples/configs/ling33-fitq2-", $name, ".config")) } }
+    let layout = |config: &str| {
+        let key = |name: &str| config.lines().find_map(|line| line.strip_prefix(name)).unwrap().to_owned();
+        assert_eq!(key("SPECULATOR="), "auto");
+        (key("RTX_GPUS=").parse::<usize>().unwrap(), key("SPARK_COUNT=").parse::<usize>().unwrap())
+    };
+    for (label, case, layouts) in [
+        ("2 bpw", Case::new(true), [example!("2bpw-min"), example!("2bpw-max")].map(layout).to_vec()),
+        ("4 bpw", Case::new(false), [example!("4bpw-min"), example!("4bpw-max")].map(layout).to_vec()),
+        ("FP8", Case::of(write_official_planner_inputs), vec![(2, 4), (1, 5)]),
+    ] {
+        for (gpus, sparks) in layouts {
+            let (_, admitted) = case.admitted(gpus, sparks, Some(MlaKvLayout::Fp8))
+                .unwrap_or_else(|error| panic!("{label}, {gpus} RTX, {sparks} Sparks: {error:#}"));
+            eprintln!("{label}, {gpus} RTX, {sparks} Sparks: {} expert layers on the cards, {} tokens",
+                admitted.placement.onboard_layers, admitted.solved.pool_tokens);
+            assert!(admitted.solved.pool_tokens >= 2_097_152, "{label}, {gpus} RTX, {sparks} Sparks");
+        }
     }
 }
 
