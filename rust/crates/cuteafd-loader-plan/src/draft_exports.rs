@@ -27,20 +27,53 @@ fn bf16_exports_cover_draft_bindings() -> Result<()> {
             "-B",
             "-c",
             r#"
-import json, sys, types
+import json, re, sys, types
+from types import SimpleNamespace as NS
 # Worklist construction needs neither the native compiler nor a mounted fork.
 sys.modules['_pinned_sparkinfer'] = types.ModuleType('_pinned_sparkinfer')
 import export_b12x_dsv4_aot as a
 
+def projections(work, dtype='', rows=2048):
+    pattern = re.compile(r'k([0-9]+)_n([0-9]+)' + dtype)
+    return [list(map(int, match.groups())) for family, suffix, _, params, _ in work
+            if family == 'draft_bf16' and params['max_rows'] >= rows
+            and (match := pattern.fullmatch(suffix))]
+
 def exported(target):
     work = a.shared_draft_bf16_work(ergo=target == 'ergo')
     a.append_glm_draft_projections(work, [target])
-    return [list(map(int, suffix[1:].split('_n'))) for family, suffix, _, params, _ in work
-            if family == 'draft_bf16' and params['max_rows'] >= 2048]
+    return projections(work)
 
 tables = {g: exported(g) for g in ('shared', 'ergo', 'glm2', 'glm54', 'glm54_tp2', 'glmf', 'glmf2')}
 tables['glimmer'] = sorted(a.glimmer_draft_bf16_shapes())
 tables['qwen4moe'] = sorted(a.qwen4moe_draft_bf16_shapes())
+# MiniMax, Hy4 Flash and LFM3 also ship without the shared table. Exercise
+# their standalone worklists, skipping only unrelated target kernels.
+import lfm3_programs
+import export_b12x_p3d_k3
+sys.modules['_pinned_sparkinfer'].REVISION = 'test'
+sys.modules['torch'] = NS(bfloat16='bf16', float32='f32', uint32='u32', uint8='u8')
+models = ('FLASH GLM53 GLM53_FLASH MIMO_V2_FLASH MIMO_V26_FLASH MIMO_V26_PRO PRO '
+          'QWEN35_9B QWEN38_27B QWEN38_FLASH_NEXT').split()
+sys.modules['b12x.integration.cuteafd'] = NS(**{m: NS(name=m.lower()) for m in models})
+sys.modules['b12x.integration.cuteafd.pointwise'] = NS(compile_gated_residual_bf16_aot=lambda: None)
+def empty(*args, **kwargs):
+    return []
+sys.modules['export_b12x_hy4_aot'] = NS(programs=empty, wide_decode_programs=empty, WIDE_DECODE_ROWS=128)
+sys.modules['export_b12x_dense_trellis_k6_aot'] = NS(HY4F_SHAPES=())
+export_b12x_p3d_k3.FAMILIES = ()
+a.geometry_kv_caches = lambda spelling, names, split: dict.fromkeys(names, ('bf16',))
+lfm3_programs.programs = empty
+a.minimax_programs = a.minimax_sparse_programs = a.minimax_producer_programs = empty
+a.minimax_forward_programs = a.minimax_wire_programs = empty
+
+for target in ('minimax', 'hy4f', 'hy4f2', 'lfm3'):
+    args = a.parse_args(['--output-dir', '/nonexistent', '--geometry', target,
+                         '--decode-rows', '64', '--prefill-rows', '4096'])
+    _, work = a.build_worklist(args, NS(major=12, minor=0, multi_processor_count=188))
+    # Hy4.1 Flash keeps logit correction on GPU 0 with the full vocabulary
+    # and F32 output, including when the target is split over two GPUs.
+    tables[target] = projections(work, '_f32', 64) if target.startswith('hy4f') else projections(work)
 print(json.dumps([a.draft_geometries(), tables]))
 "#,
         ])
@@ -117,7 +150,15 @@ print(json.dumps([a.draft_geometries(), tables]))
     let minimax = BlockDsparkConfig::from_json(&read(
         "cuteafd-loader/src/families/minimax_m3/fixtures/dspark-config.json",
     )?)?;
-    check("shared", "MiniMax M3", vec![minimax.projection_shapes()[0]]);
+    for target in ["minimax", "shared"] {
+        check(target, "MiniMax M3", vec![minimax.projection_shapes()[0]]);
+    }
+    // DFly2.1 logit_correction.out_proj.weight is [vocab_size, LOGIT_RANK].
+    for target in ["hy4f", "hy4f2"] {
+        check(target, "DFly2.1 logit correction (F32)", vec![(128, 120_832)]);
+    }
+    let lfm3 = GlmDflashConfig::from_native_value(&super::lfm3_drafter_config(), 124893)?;
+    check("lfm3", "LFM3", lfm3.bf16_projection_shapes(Bf16Only));
 
     // Use the exporter's geometry catalog, not a second list of matrix sizes.
     for (name, [hidden, heads, kv_heads, head_dim, intermediate, taps]) in families {
