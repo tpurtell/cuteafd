@@ -804,6 +804,10 @@ pub fn absorb_geometry(heads: usize, nope: usize, value: usize, latent: usize) -
 pub use crate::{draft_physical_layout::draft_device_requests, draft_physical_layout::GlmDflashPhysicalLayout};
 
 #[cfg(test)]
+#[path = "draft_exports.rs"]
+mod draft_exports;
+
+#[cfg(test)]
 mod arena_tests {
     use super::*;
 
@@ -885,7 +889,7 @@ mod arena_tests {
         Ok(())
     }
 
-    fn muse_glimmer_config_json() -> serde_json::Value {
+    pub(super) fn muse_glimmer_config_json() -> serde_json::Value {
         serde_json::json!({
             "architectures": ["DFlash2DraftModel"],
             "model_type": "qwen3",

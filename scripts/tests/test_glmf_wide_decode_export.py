@@ -1568,6 +1568,26 @@ def test_default_shared_draft_worklist_equals_the_dev_base(exporter):
     assert ergo[:len(work)] == work and [suffix for suffix, _ in ergo[len(work):]] == ["k8192_n32768", "k16384_n8192"]
 
 
+@pytest.mark.parametrize("targets,extra", [
+    (("glm",), []),
+    (("glm2",), ["k6144_n5120"]),
+    (("glm54",), ["k6144_n7680"]),
+    (("glm54_tp2",), ["k6144_n7680"]),
+    (("glmf",), ["k24576_n4096"]),
+    (("glmf2",), ["k24576_n4096"]),
+    (("glm", "glm2", "glm54", "glm54_tp2", "glmf", "glmf2"),
+     ["k6144_n5120", "k6144_n7680", "k24576_n4096"]),
+])
+def test_glm_draft_programs_append_only_missing_coordinator_shapes(exporter, targets, extra):
+    work = exporter.shared_draft_bf16_work()
+    original = work.copy()
+    exporter.append_glm_draft_projections(work, targets)
+    exporter.append_glm_draft_projections(work, targets)
+    assert work[:len(original)] == original
+    assert [(family, suffix, params["max_rows"]) for family, suffix, _, params, _ in work[len(original):]] == [
+        ("draft_bf16", suffix, 2048) for suffix in extra]
+
+
 def test_glmf_tp2_drafter_exports_every_rank_local_projection(exporter):
     shapes = exporter.draft_bf16_shapes()
     expected = {(20480, 4096), (4096, 3072), (4096, 1024),
