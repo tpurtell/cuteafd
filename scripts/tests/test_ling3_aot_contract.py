@@ -514,8 +514,10 @@ def _ling33_step_programs():
     """The names in `required` of the Ling-3.3 loader (`programs.rs`), at every KV format, KDA state, number of cards
     and decode width it takes. The planner asks for them without the live twins (`Twins::Planned`)."""
     source = (ROOT / "rust/crates/cuteafd-loader-ling33/src/families/ling33/programs.rs").read_text()
+    shared = (ROOT / "rust/crates/cuteafd-loader-placement/src/plan/fitq_programs.rs").read_text()
     constants = {"LIVE": "", "PREFILL_CAPACITY": re.search(r"PREFILL_CAPACITY: usize = (\d+);", source)[1]}
-    assert 'LIVE: &str = "_live"' in source
+    assert "pub use cuteafd_loader_placement::plan::fitq_programs::{Purpose, Twins, LIVE};" in source
+    assert 'LIVE: &str = "_live"' in shared
     tags = re.findall(r'MlaKvLayout::\w+ => "(\w+)"', source)
     assert len(tags) == 8
     body = re.search(r"pub fn required\(.*?\n}\n", source, re.S)[0]
