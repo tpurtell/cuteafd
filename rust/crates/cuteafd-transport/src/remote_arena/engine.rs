@@ -522,6 +522,17 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         ops: Vec<TransferOp>,
         hold: Option<TransferHold>,
     ) -> Result<TransferId, RemoteArenaError> {
+        self.submit_slice(opcode, &ops, hold)
+    }
+
+    /// Submit preallocated descriptors. The pending queue copies each operation
+    /// before return so the caller can reuse its chain buffer immediately.
+    pub fn submit_slice(
+        &mut self,
+        opcode: RemoteArenaOpcode,
+        ops: &[TransferOp],
+        hold: Option<TransferHold>,
+    ) -> Result<TransferId, RemoteArenaError> {
         self.ensure_active()?;
         if ops.is_empty() {
             return Err(RemoteArenaError::InvalidArgument(
@@ -567,7 +578,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 hold,
             },
         );
-        for (idx, op) in ops.into_iter().enumerate() {
+        for (idx, op) in ops.iter().copied().enumerate() {
             if opcode == RemoteArenaOpcode::Read {
                 self.pending_read_bytes =
                     self.pending_read_bytes.saturating_add(op.bytes as usize);

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+mod bank_page;
+pub use bank_page::{KvBankPage, KvVaultLayout};
+
 /// Strict Spark arena transparent huge page backing size (2 MiB; no 4 KiB fallback, RFC I4).
 pub const REMOTE_ARENA_THP_BYTES: usize = 2 * 1024 * 1024;
 /// Virtual stripe unit across Spark ranks (2 MiB, RFC §4a, N3).
@@ -323,6 +326,8 @@ pub enum RemoteArenaContractError {
         rank: usize,
         rank_arena_bytes: u64,
     },
+    #[error("invalid RemoteArena bank page: {0}")]
+    InvalidBankPage(&'static str),
     #[error("RemoteArena arithmetic overflow")]
     Overflow,
     #[error("invalid RemoteArena Engram column layout: {detail}")]
@@ -348,10 +353,17 @@ pub fn stripe_location(
     flat_offset: u64,
     num_ranks: usize,
 ) -> Result<(usize, u64, u64), RemoteArenaContractError> {
+    stripe_location_with_size(flat_offset, num_ranks, REMOTE_ARENA_STRIPE_BYTES as u64)
+}
+
+fn stripe_location_with_size(
+    flat_offset: u64,
+    num_ranks: usize,
+    stripe: u64,
+) -> Result<(usize, u64, u64), RemoteArenaContractError> {
     if num_ranks == 0 {
         return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
     }
-    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
     let ranks = num_ranks as u64;
     let stripe_index = flat_offset / stripe;
     let offset_in_stripe = flat_offset % stripe;

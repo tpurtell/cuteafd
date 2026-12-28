@@ -2,7 +2,8 @@
 //!
 //! Moves prefix snapshot pages and marks directly between GPUDirect dma-buf registered GPU VRAM
 //! allocations and 2 MiB-striped Spark RAM arenas via per-rank [`RemoteArenaEngine`] (`kv` QP sets):
-//! - Splits every extent at both `Regions` allocation boundaries and 2 MiB stripe boundaries taken
+//! - Optional typed KV vaults reserve disjoint rank-local tails for whole bank pages.
+//! - Splits prefix extents at both `Regions` allocation boundaries and 2 MiB stripe boundaries taken
 //!   over the flat virtual offset `chunk_id * chunk_bytes + offset`, assigning stripes round-robin
 //!   across Spark ranks (`(flat_offset / 2 MiB) % num_ranks`, RFC §4a N3).
 //! - `d2h_many` posts batched `RDMA_WRITE`s immediately (via RO=1 read-source or RO=0 MR per
@@ -34,6 +35,12 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod vault;
+pub use vault::{
+    KvVault, KvVaultTransport, ProducerReady, VaultError, VaultLimits, VaultPageFetch,
+    VaultPageStore, VaultRecordFetch, VaultStatus, VaultTicket,
+};
 
 /// Default upper bound for [`CopyEngine::release_barrier`] waiting on live Spark CQEs before
 /// escalating to `#408` terminal drain (`10 * REMOTE_ARENA_DRAIN_BOUND_MS` = 5 s).
@@ -323,7 +330,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     /// Index into `read_device_ids` for each entry of `device_regions`.
     region_dev_slots: Vec<usize>,
     ranks: Vec<RemoteRankEndpoint<B>>,
-    rank_arena_bytes: u64,
+    /// Ordinary prefix chunks grow from the front. Vaults reserve THP-aligned tails.
+    prefix_rank_bytes: u64,
+    vaults: Option<Box<vault::VaultState<'a>>>,
+    owner_landing_verified: bool,
     chunks: Vec<Option<VirtualChunk>>,
     next_flat_offset: u64,
     started: Instant,
@@ -577,7 +587,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             read_device_ids,
             region_dev_slots,
             ranks,
-            rank_arena_bytes,
+            prefix_rank_bytes: rank_arena_bytes,
+            vaults: None,
+            owner_landing_verified: false,
             chunks: Vec::new(),
             next_flat_offset: 0,
             started: Instant::now(),
@@ -627,7 +639,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     }
 
     pub fn total_cluster_bytes(&self) -> u64 {
-        (self.ranks.len() as u64).saturating_mul(self.rank_arena_bytes)
+        (self.ranks.len() as u64).saturating_mul(self.ranks[0].arena_bytes)
+    }
+
+    /// Capacity for SlabPool after all vault reservations. Prefix chunks cannot enter a vault.
+    pub fn prefix_cluster_bytes(&self) -> Result<u64> {
+        self.prefix_rank_bytes.checked_mul(self.num_ranks() as u64)
+            .context("prefix capacity overflow")
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -851,6 +869,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     ) -> Result<()> {
         inventory.host(&format!("{name}.device_regions"), &self.device_regions)?;
         inventory.host(&format!("{name}.chunks"), &self.chunks)?;
+        if let Some(vaults) = &self.vaults {
+            vaults.receipts(inventory, name)?;
+        }
         inventory.host(&format!("{name}.routed"), &self.routed)?;
         inventory.host(&format!("{name}.stripes"), &self.stripes)?;
         inventory.host(&format!("{name}.owners"), &self.owners)?;
@@ -913,7 +934,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     ) -> Result<()> {
         self.ensure_active()?;
         let num_ranks = self.ranks.len();
-        let rank_arena_bytes = self.rank_arena_bytes;
+        let rank_arena_bytes = self.prefix_rank_bytes;
         let max_msg_bytes = self.min_max_msg_bytes();
         ensure!(max_msg_bytes > 0, "RemoteArena backend reported max_msg_sz == 0");
 
@@ -1458,6 +1479,16 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
         }
 
+        if self.vaults.is_some() {
+            match self.progress_vaults() {
+                Ok(progress) => made_progress |= progress,
+                Err(err) => {
+                    self.fail_all_ranks(format!("KV vault progress failed: {err}"));
+                    return Err(err);
+                }
+            }
+        }
+
         if !self.queued_writes.is_empty() && self.pump_writes()? > 0 {
             made_progress = true;
         }
@@ -1499,6 +1530,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             if !rank.engine.is_drain_quiescent() {
                 all_quiescent = false;
             }
+        }
+        if let Some(vaults) = &mut self.vaults {
+            vaults.drained(&self.ranks);
         }
         self.terminal = if all_quiescent {
             TerminalState::Quiescent { reason }
@@ -1570,7 +1604,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
         let end_flat = base_flat_offset
             .checked_add(bytes as u64)
             .context("RemoteArena virtual chunk end overflow")?;
-        let cluster_bytes = self.total_cluster_bytes();
+        let cluster_bytes = self.prefix_cluster_bytes()?;
         ensure!(
             end_flat <= cluster_bytes,
             "RemoteArena Spark prefix capacity exhausted: chunk [{base_flat_offset}, {end_flat}) exceeds {cluster_bytes} B"
@@ -1581,7 +1615,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
             base_flat_offset,
             bytes,
             self.ranks.len(),
-            self.rank_arena_bytes,
+            self.prefix_rank_bytes,
             self.min_max_msg_bytes().max(1),
             &mut check,
         )
@@ -1738,6 +1772,9 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
 impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
     fn drop(&mut self) {
         let quiescent = match &self.terminal {
+            TerminalState::Active if self.vault_work_pending() => {
+                self.fail_all_ranks("RemoteArenaCopyEngine dropped with outstanding vault work")
+            }
             TerminalState::Active => {
                 let store_ok = self.release_barrier(Stream::Store).is_ok();
                 let restore_ok = self.release_barrier(Stream::Restore).is_ok();
@@ -1837,7 +1874,7 @@ pub mod tests {
         })
     }
 
-    fn make_mock_cluster<'a>(
+    pub(super) fn make_mock_cluster<'a>(
         num_ranks: usize,
         rank_arena_bytes: usize,
         region_specs: &[(u64, usize, i32, bool)],
