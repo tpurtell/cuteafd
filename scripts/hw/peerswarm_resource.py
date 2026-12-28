@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -110,6 +111,20 @@ def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+def defined_resources(root: Path | None = None) -> frozenset[str]:
+    """Return resource names declared in `[resources.definitions]` of `peerswarm.toml`."""
+    cfg_path = (root or repo_root()) / 'peerswarm.toml'
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return frozenset()
+    resources = data.get('resources') if isinstance(data, Mapping) else None
+    defs = resources.get('definitions') if isinstance(resources, Mapping) else None
+    if not isinstance(defs, Mapping):
+        return frozenset()
+    return frozenset(str(k).strip() for k in defs if str(k).strip())
 
 
 def parse_pool_spec(token: str) -> tuple[str, int] | None:
@@ -236,25 +251,41 @@ def locks_cover_layout(
     *,
     gpus: Iterable[int] = (),
     spark_hosts: Iterable[str] = (),
+    spark_count: int | None = None,
+    gpu_count: int | None = None,
     extra_locks: Iterable[str] = (),
 ) -> list[str]:
     """Return missing lock/host names not covered by `held`.
 
     Accepts concrete Spark locks (`ostrich..cassowary`) matching the requested
-    Spark hosts as well as legacy `sparks` covering `ostrich,dodo,emu,kiwi`.
+    Spark hosts as well as legacy `sparks` covering `ostrich,dodo,emu,kiwi`, and
+    supports counted pool requirements (`spark_count`, `gpu_count`, or
+    `sparks:N` / `gpu:N` tokens in `extra_locks`).
     Never infers full 4-Spark ownership from a partial concrete grant.
     """
+    if spark_count is not None:
+        if isinstance(spark_count, bool) or not isinstance(spark_count, int) or not 1 <= spark_count <= POOL_LIMITS['sparks']:
+            raise ValueError(f'spark_count out of range: {spark_count!r} (must be 1..{POOL_LIMITS["sparks"]})')
+    if gpu_count is not None:
+        if isinstance(gpu_count, bool) or not isinstance(gpu_count, int) or not 1 <= gpu_count <= POOL_LIMITS['gpu']:
+            raise ValueError(f'gpu_count out of range: {gpu_count!r} (must be 1..{POOL_LIMITS["gpu"]})')
+
     held_set = {str(h).strip().removesuffix('.lock') for h in held if str(h).strip()}
+    held_sparks = (set(LEGACY_SPARK_HOSTS) if 'sparks' in held_set else set()) | (held_set & set(FABRIC_SPARK_HOSTS))
+    held_gpus = {tok for tok in held_set if _GPU_LOCK_RE.fullmatch(tok)}
     missing: list[str] = []
 
     def _add(name: str) -> None:
         if name not in missing:
             missing.append(name)
 
+    explicit_fabric_sparks: set[str] = set()
     for host in spark_hosts:
         h = str(host).strip()
         if not h:
             continue
+        if h in FABRIC_SPARK_HOSTS:
+            explicit_fabric_sparks.add(h)
         if h in held_set:
             continue
         # Legacy `sparks` covers the 4-Spark legacy pool and generic non-dedicated
@@ -263,15 +294,28 @@ def locks_cover_layout(
             continue
         _add(h)
 
+    explicit_gpu_locks: set[str] = set()
     for gpu in gpus:
         lock = f'gpu{int(gpu)}'
+        explicit_gpu_locks.add(lock)
         if lock not in held_set:
             _add(lock)
 
+    pool_reqs: list[tuple[str, str, int]] = []
     for lock in extra_locks:
         clean = str(lock).strip().removesuffix('.lock')
         if not clean:
             continue
+        spec = parse_pool_spec(clean)
+        if spec is not None:
+            pool_reqs.append((clean, spec[0], spec[1]))
+            continue
+        if clean == 'sparks':
+            explicit_fabric_sparks.update(LEGACY_SPARK_HOSTS)
+        elif clean in FABRIC_SPARK_HOSTS:
+            explicit_fabric_sparks.add(clean)
+        elif _GPU_LOCK_RE.fullmatch(clean):
+            explicit_gpu_locks.add(clean)
         if clean in held_set:
             continue
         if clean == 'sparks' and set(LEGACY_SPARK_HOSTS) <= held_set:
@@ -280,7 +324,146 @@ def locks_cover_layout(
             continue
         _add(clean)
 
+    if spark_count is not None and len(held_sparks) < spark_count:
+        _add(f'sparks:{spark_count}')
+    if gpu_count is not None and len(held_gpus) < gpu_count:
+        _add(f'gpu:{gpu_count}')
+
+    for raw_token, pool, needed in pool_reqs:
+        if pool == 'sparks':
+            if len(held_sparks - explicit_fabric_sparks) < needed:
+                _add(raw_token)
+        elif pool == 'gpu':
+            if len(held_gpus - explicit_gpu_locks) < needed:
+                _add(raw_token)
+
     return missing
+
+
+def require_held_locks(
+    required: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+    *,
+    gpus: Iterable[int] = (),
+    spark_hosts: Iterable[str] = (),
+    spark_count: int | None = None,
+    gpu_count: int | None = None,
+) -> dict[str, object]:
+    """Verify the enclosing PeerSwarm lease covers all concrete and counted requirements.
+
+    Raises `ValueError` naming every missing lock/pool requirement when uncovered,
+    otherwise returns concrete `held`, `spark_hosts`, and `gpu_devices`.
+    """
+    held = held_locks(env)
+    missing = locks_cover_layout(
+        held,
+        gpus=gpus,
+        spark_hosts=spark_hosts,
+        spark_count=spark_count,
+        gpu_count=gpu_count,
+        extra_locks=required,
+    )
+    if missing:
+        held_desc = ','.join(held) if held else 'none'
+        raise ValueError(
+            f'enclosing PeerSwarm lease does not cover required locks '
+            f'(missing: {",".join(missing)}; held: {held_desc})'
+        )
+    return {
+        'held': held,
+        'spark_hosts': leased_spark_hosts(env) or [],
+        'gpu_devices': leased_gpu_devices(env) or [],
+    }
+
+
+def _grant_concrete_locks(grant_data: Mapping[str, object]) -> list[str]:
+    if not isinstance(grant_data, Mapping):
+        raise ValueError(f'ready-file payload must be a JSON object, got {type(grant_data).__name__}')
+    raw_granted = None
+    for field in ('granted_locks', 'resources', 'locks'):
+        candidate = grant_data.get(field)
+        if candidate is not None:
+            raw_granted = candidate
+            break
+    if not isinstance(raw_granted, list) or not all(isinstance(x, str) and x.strip() for x in raw_granted):
+        raise ValueError(f'ready-file missing valid granted locks list: {raw_granted!r}')
+    granted_locks = [x.strip().removesuffix('.lock') for x in raw_granted]
+    if any(':' in tok for tok in granted_locks):
+        raise ValueError(f'ready-file granted locks must be concrete, got: {granted_locks!r}')
+    return granted_locks
+
+
+def granted_spark_hosts(
+    grant_data: Mapping[str, object],
+    *,
+    expected_count: int | None = None,
+) -> list[str]:
+    """Extract concrete granted Spark hostnames strictly from a `--ready-file` grant payload."""
+    if expected_count is not None and (isinstance(expected_count, bool) or not isinstance(expected_count, int) or expected_count < 0):
+        raise ValueError(f'invalid expected Spark count: {expected_count!r}')
+    concrete = set(_grant_concrete_locks(grant_data))
+    env_map = grant_data.get('env') if isinstance(grant_data.get('env'), Mapping) else {}
+    pool_grants = grant_data.get('pool_grants') if isinstance(grant_data.get('pool_grants'), Mapping) else {}
+    raw_spark_env = env_map.get('PEERSWARM_SPARK_HOSTS')
+    if isinstance(raw_spark_env, str):
+        raw_tokens = [h.strip() for h in raw_spark_env.split(',') if h.strip()]
+        if len(set(raw_tokens)) != len(raw_tokens):
+            raise ValueError(f'duplicate Spark hosts in grant payload: {raw_tokens!r}')
+    else:
+        raw_pool = _extract_pool_members(pool_grants.get('sparks'))
+        if len(set(raw_pool)) != len(raw_pool):
+            raise ValueError(f'duplicate Spark hosts in grant pool_grants: {raw_pool!r}')
+    propagated = extract_grant_env(grant_data, base_env={})
+    raw = propagated.get('PEERSWARM_SPARK_HOSTS', '').strip()
+    hosts = [h.strip() for h in raw.split(',') if h.strip()] if raw else []
+    if len(set(hosts)) != len(hosts):
+        raise ValueError(f'duplicate Spark hosts in grant payload: {hosts!r}')
+    for host in hosts:
+        if ':' in host:
+            raise ValueError(f'non-concrete Spark host in grant payload: {host!r}')
+        if host not in concrete and not (host in LEGACY_SPARK_HOSTS and 'sparks' in concrete):
+            raise ValueError(f'granted Spark host {host!r} is not backed by granted locks {sorted(concrete)!r}')
+    if expected_count is not None and len(hosts) != expected_count:
+        raise ValueError(f'expected {expected_count} granted Spark host(s), got {len(hosts)} ({hosts!r})')
+    return hosts
+
+
+def granted_gpu_devices(
+    grant_data: Mapping[str, object],
+    *,
+    expected_count: int | None = None,
+) -> list[int]:
+    """Extract concrete granted GPU device indices strictly from a `--ready-file` grant payload."""
+    if expected_count is not None and (isinstance(expected_count, bool) or not isinstance(expected_count, int) or expected_count < 0):
+        raise ValueError(f'invalid expected GPU count: {expected_count!r}')
+    concrete = set(_grant_concrete_locks(grant_data))
+    env_map = grant_data.get('env') if isinstance(grant_data.get('env'), Mapping) else {}
+    raw_gpu_env = env_map.get('PEERSWARM_GPU_DEVICES')
+    if isinstance(raw_gpu_env, str):
+        raw_tokens = [t.strip() for t in raw_gpu_env.split(',') if t.strip()]
+        if any(not t.isdigit() for t in raw_tokens):
+            raise ValueError(f'invalid granted GPU device index in {raw_tokens!r}')
+        if len(set(raw_tokens)) != len(raw_tokens):
+            raise ValueError(f'duplicate granted GPU device index in {raw_tokens!r}')
+    propagated = extract_grant_env(grant_data, base_env={})
+    raw = propagated.get('PEERSWARM_GPU_DEVICES', '').strip()
+    devices: list[int] = []
+    if raw:
+        for tok in raw.split(','):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if not tok.isdigit():
+                raise ValueError(f'invalid granted GPU device index: {tok!r}')
+            dev = int(tok)
+            if dev in devices:
+                raise ValueError(f'duplicate granted GPU device index: {dev}')
+            if f'gpu{dev}' not in concrete:
+                raise ValueError(f'granted GPU device {dev} is not backed by granted locks {sorted(concrete)!r}')
+            devices.append(dev)
+    if expected_count is not None and len(devices) != expected_count:
+        raise ValueError(f'expected {expected_count} granted GPU device(s), got {len(devices)} ({devices!r})')
+    return devices
 
 
 def _extract_pool_members(pool_entry: object) -> list[str]:
