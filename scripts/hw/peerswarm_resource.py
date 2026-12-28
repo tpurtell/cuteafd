@@ -127,6 +127,24 @@ def defined_resources(root: Path | None = None) -> frozenset[str]:
     return frozenset(str(k).strip() for k in defs if str(k).strip())
 
 
+def pool_members(pool_name: str, root: Path | None = None) -> tuple[str, ...]:
+    """Return configured member names for `[resources.pools.<pool_name>]` from `peerswarm.toml`."""
+    cfg_path = (root or repo_root()) / 'peerswarm.toml'
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return ()
+    resources = data.get('resources') if isinstance(data, Mapping) else None
+    pools = resources.get('pools') if isinstance(resources, Mapping) else None
+    entry = pools.get(pool_name) if isinstance(pools, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return ()
+    raw = entry.get('members')
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(m).strip() for m in raw if isinstance(m, str) and m.strip())
+
+
 def parse_pool_spec(token: str) -> tuple[str, int] | None:
     """Parse a `<pool>:<N>` request token, failing closed on invalid pool/count."""
     if ':' not in token:
@@ -259,8 +277,9 @@ def locks_cover_layout(
 
     Accepts concrete Spark locks (`ostrich..cassowary`) matching the requested
     Spark hosts as well as legacy `sparks` covering `ostrich,dodo,emu,kiwi`, and
-    supports counted pool requirements (`spark_count`, `gpu_count`, or
-    `sparks:N` / `gpu:N` tokens in `extra_locks`).
+    supports additive counted pool requirements (`spark_count`, `gpu_count`, and
+    `sparks:N` / `gpu:N` tokens in `extra_locks`), which require distinct held
+    members beyond all explicitly pinned hosts/GPUs.
     Never infers full 4-Spark ownership from a partial concrete grant.
     """
     if spark_count is not None:
@@ -301,14 +320,20 @@ def locks_cover_layout(
         if lock not in held_set:
             _add(lock)
 
-    pool_reqs: list[tuple[str, str, int]] = []
+    counted_totals: dict[str, int] = {'sparks': 0, 'gpu': 0}
+    if spark_count is not None:
+        counted_totals['sparks'] += spark_count
+    if gpu_count is not None:
+        counted_totals['gpu'] += gpu_count
+
     for lock in extra_locks:
         clean = str(lock).strip().removesuffix('.lock')
         if not clean:
             continue
         spec = parse_pool_spec(clean)
         if spec is not None:
-            pool_reqs.append((clean, spec[0], spec[1]))
+            pool_name, needed = spec
+            counted_totals[pool_name] += needed
             continue
         if clean == 'sparks':
             explicit_fabric_sparks.update(LEGACY_SPARK_HOSTS)
@@ -324,18 +349,12 @@ def locks_cover_layout(
             continue
         _add(clean)
 
-    if spark_count is not None and len(held_sparks) < spark_count:
-        _add(f'sparks:{spark_count}')
-    if gpu_count is not None and len(held_gpus) < gpu_count:
-        _add(f'gpu:{gpu_count}')
-
-    for raw_token, pool, needed in pool_reqs:
-        if pool == 'sparks':
-            if len(held_sparks - explicit_fabric_sparks) < needed:
-                _add(raw_token)
-        elif pool == 'gpu':
-            if len(held_gpus - explicit_gpu_locks) < needed:
-                _add(raw_token)
+    total_sparks = counted_totals['sparks']
+    if total_sparks > 0 and len(held_sparks - explicit_fabric_sparks) < total_sparks:
+        _add(f'sparks:{total_sparks}')
+    total_gpus = counted_totals['gpu']
+    if total_gpus > 0 and len(held_gpus - explicit_gpu_locks) < total_gpus:
+        _add(f'gpu:{total_gpus}')
 
     return missing
 

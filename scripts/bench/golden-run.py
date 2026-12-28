@@ -599,20 +599,42 @@ def spark_lanes(config_path, hosts):
     return [lanes[h] for h in hosts]
 
 
-def validate_spark_pool_config(config_path, count):
-    """Verify `config_path` defines valid lanes for at least `count` serving Sparks.
+def grantable_spark_pool_hosts():
+    """Return every Spark host the `sparks` pool may grant (from peerswarm.toml, else HOST_LOCKS)."""
+    members = hwlock.pool_members('sparks')
+    if members:
+        return list(members)
+    return list(HOST_LOCKS)
 
-    Returns preview lanes strictly for pre-enqueue CPU-only Clap/`--check-headers` validation
-    (never used for SSH or actual worker launches).
+
+def validate_spark_pool_config(config_path, count):
+    """Verify `config_path` defines valid lanes for EVERY grantable member of the `sparks` pool.
+
+    Because `sparks:N` may grant any pool member, partial configs must pin explicit hosts
+    (`--sparks h1,h2`) rather than failing after queueing. Returns preview lanes strictly for
+    pre-enqueue CPU-only Clap/`--check-headers` validation (never used for SSH or launches).
     """
     lanes = spark_lane_map(config_path)
-    eligible = [(host, addr) for host, addr in lanes.items() if host in HOST_LOCKS]
-    if len(eligible) < count:
+    required_hosts = grantable_spark_pool_hosts()
+    if len(required_hosts) < count:
         raise ValueError(
-            f'{config_path} only configures {len(eligible)} serving Spark lane(s) '
-            f'({", ".join(h for h, _ in eligible) or "none"}), fewer than requested sparks:{count}'
+            f'sparks:{count} exceeds configured sparks pool size ({len(required_hosts)}: '
+            f'{", ".join(required_hosts) or "none"})'
         )
-    return [addr for _, addr in eligible[:count]]
+    missing = [host for host in required_hosts if host not in lanes]
+    if missing:
+        configured = [host for host in lanes if host in HOST_LOCKS]
+        hint_hosts = ','.join(configured[:count]) if len(configured) >= count else ','.join(configured)
+        hint = (
+            f'; pin explicit hosts with --sparks {hint_hosts} or add the missing SPARK_i_HOST/SPARK_i_LANE_A rows'
+            if hint_hosts
+            else '; add SPARK_i_HOST/SPARK_i_LANE_A rows for all pool Sparks'
+        )
+        raise ValueError(
+            f'{config_path} is missing SPARK_i_HOST/SPARK_i_LANE_A lane(s) for grantable sparks pool member(s): '
+            f'{", ".join(missing)} (sparks:{count} may grant any pool member{hint})'
+        )
+    return [lanes[host] for host in required_hosts[:count]]
 
 
 def build_seed(config_path):
@@ -1130,13 +1152,105 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden, *, cidfil
     return cmd, env
 
 
+def _local_sm121_slot_metadata(arm):
+    """Read local raptor slot directory metadata (`seed-host`, `spark-nest.json`, `coordinator/META.json`)."""
+    slot_dir = cuteafd_paths.builds_root(REPO) / f"wip-{arm['instance']}" / 'slots' / arm['slot']
+    if not slot_dir.is_dir():
+        return None
+    sealed_on = seed_record(arm)
+    nest_fingerprint = None
+    nest_path = slot_dir / 'spark-nest.json'
+    if nest_path.is_file():
+        try:
+            nest = json.loads(nest_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"arm {arm['instance']}:{arm['slot']}: unreadable {nest_path}: {error}") from None
+        fp = nest.get('fingerprint') if isinstance(nest, dict) else None
+        if isinstance(fp, str) and re.fullmatch(r'[0-9a-f]{64}', fp):
+            nest_fingerprint = fp
+    coord_source_sha = None
+    coord_meta = slot_dir / 'coordinator/META.json'
+    if coord_meta.is_file():
+        try:
+            meta = json.loads(coord_meta.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"arm {arm['instance']}:{arm['slot']}: unreadable {coord_meta}: {error}") from None
+        src_sha = meta.get('source_manifest_sha256') if isinstance(meta, dict) else None
+        if isinstance(src_sha, str) and re.fullmatch(r'[0-9a-f]{64}', src_sha):
+            coord_source_sha = src_sha
+    return dict(
+        slot_dir=str(slot_dir),
+        seed_host=sealed_on,
+        nest_fingerprint=nest_fingerprint,
+        coord_source_manifest_sha256=coord_source_sha,
+    )
+
+
+def preflight_sm121_deferred(state, arms):
+    """Pre-enqueue validation for `--sm121-host sparks:1` before the target Spark is granted.
+
+    Validates each arm's local slot record on raptor. When `seed-host` names a valid GB10 host,
+    probes that sealing host with `check_sm121` to validate the sealed Spark leg and `--native-test`
+    ELF/sha256 up front and pin its seal for enqueue-vs-grant comparison. Otherwise records local
+    seal metadata (`spark-nest.json` / `coordinator/META.json`) and marks remote host checks as
+    explicitly deferred until grant.
+    """
+    records = {}
+    local_seals = {}
+    probed_hosts = {}
+    deferred_arms = []
+    for name, arm in arms.items():
+        meta = _local_sm121_slot_metadata(arm)
+        if meta is None:
+            expected_dir = cuteafd_paths.builds_root(REPO) / f"wip-{arm['instance']}" / 'slots' / arm['slot']
+            raise ValueError(
+                f"arm {name}: no local slot record for {arm['instance']}:{arm['slot']} at {expected_dir} "
+                '(cannot preflight --sm121-host sparks:1 before grant; build/seal with ./wip.sh or pass a pinned --sm121-host HOST)'
+            )
+        sealed_on = meta['seed_host']
+        if sealed_on:
+            if sealed_on not in SM121_HOSTS:
+                raise ValueError(
+                    f"arm {name}: invalid seed-host {sealed_on!r} recorded for {arm['instance']}:{arm['slot']}"
+                )
+            probe_state = {**state, 'sm121': {**state['sm121'], 'host': sealed_on}}
+            records[name] = check_sm121(probe_state, name, arm)
+            probed_hosts[name] = sealed_on
+        else:
+            if not meta['nest_fingerprint'] and not meta['coord_source_manifest_sha256']:
+                raise ValueError(
+                    f"arm {name}: local slot directory {meta['slot_dir']} has no seed-host, spark-nest.json, "
+                    'or coordinator/META.json seal record'
+                )
+            local_seals[name] = meta
+            deferred_arms.append(name)
+    state['sm121']['probed_seed_hosts'] = probed_hosts
+    state['sm121']['local_seals'] = local_seals
+    state['sm121']['remote_preflight_deferred'] = bool(deferred_arms)
+    return records
+
+
 def preflight_sm121(state, arms):
     records = {name: check_sm121(state, name, arm) for name, arm in arms.items()}
-    previous = state.get('slots')
+    previous = state.get('slots') or {}
+    local_seals = state['sm121'].get('local_seals') or {}
     for name, record in records.items():
-        if previous and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
+        if name in previous and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
                 previous[name]['seal_sha256'], previous[name]['artifacts'], (previous[name]['native_test'] or {}).get('sha256')):
             raise ValueError(f"arm {name}: sealed Spark leg or --native-test on {state['sm121']['host']} changed since enqueue")
+        local_meta = local_seals.get(name)
+        if local_meta:
+            if local_meta.get('nest_fingerprint') and record['seal_sha256'] != local_meta['nest_fingerprint']:
+                raise ValueError(
+                    f"arm {name}: sealed Spark leg on {state['sm121']['host']} changed since enqueue "
+                    '(seal_sha256 differs from local spark-nest.json fingerprint)'
+                )
+            if (local_meta.get('coord_source_manifest_sha256')
+                    and record.get('source_manifest_sha256') != local_meta['coord_source_manifest_sha256']):
+                raise ValueError(
+                    f"arm {name}: sealed Spark leg on {state['sm121']['host']} source manifest differs "
+                    'from local coordinator/META.json'
+                )
     return records
 
 
@@ -1294,10 +1408,13 @@ def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False
             state['granted_locks'] = list(held)
             if any(':' in tok for tok in state['locks']):
                 if state.get('sm121'):
-                    state['locks'] = sm121_locks(state['sm121']['host'])
+                    host = state['sm121']['host']
+                    bound = [host, f'{host}-gpu'] if host in hwlock.LAN_SEEDS else [host]
+                    state['locks'] = hwlock.canonical(bound)
                 else:
-                    bound_hosts = state['sparks']['hosts'] if state.get('sparks') else ()
-                    state['locks'] = locks_for(state['gpus'], bound_hosts)
+                    bound_hosts = list(state['sparks']['hosts']) if state.get('sparks') else []
+                    bound = [*(f'gpu{g}' for g in state['gpus']), *bound_hosts]
+                    state['locks'] = hwlock.canonical(bound)
     return state
 
 
@@ -3467,7 +3584,7 @@ def main(argv=None):
             if len(container_name(args.task, name)) > 128:
                 raise ValueError('task and arm names make a container name over 128 characters')
         if state.get('sm121'):
-            state['slots'] = preflight_sm121(state, arms) if state['sm121'].get('host') else {}
+            state['slots'] = preflight_sm121(state, arms) if state['sm121'].get('host') else preflight_sm121_deferred(state, arms)
         else:
             state['serving_args'] = serving_args()
             state['slots'] = preflight(state, arms, at_grant=False)
@@ -3496,6 +3613,15 @@ def main(argv=None):
                     view = core_view_arg([*state['sparks']['resolved_args'], *state['sparks']['core_view_args'][name]])
                     if view is not None:
                         print(f'# arm {name} worker argv: {shlex.join(["--core-view", view])}')
+        if state.get('sm121') and state['sm121'].get('host') is None:
+            probed = state['sm121'].get('probed_seed_hosts') or {}
+            if state['sm121'].get('remote_preflight_deferred'):
+                print('# SM121 preflight: local slot metadata verified; remote Spark host/ELF checks deferred until sparks:1 grant')
+            elif probed:
+                hosts_desc = ', '.join(f'{k}@{v}' for k, v in probed.items())
+                print(f'# SM121 preflight: verified sealed slot on seed host ({hosts_desc}); target Spark host checks deferred until sparks:1 grant')
+        elif state.get('sparks') and state['sparks'].get('hosts') is None:
+            print(f"# Spark worker preflight: coordinator slot verified; remote Spark worker checks deferred until {state['sparks']['pool_spec']} grant")
         print('golden-run: preflight pass')
         return 0
     root = Path(state['root'])

@@ -162,6 +162,18 @@ def test_locks_cover_layout_and_require_held_locks_counted_pools():
     assert ps.locks_cover_layout(['gpu0'], extra_locks=['gpu0', 'gpu:1']) == ['gpu:1']
     assert ps.locks_cover_layout(['gpu0', 'gpu1'], extra_locks=['gpu0', 'gpu:1']) == []
 
+    # Review #5344 F1: keyword `spark_count` / `gpu_count` use the exact same additive accounting
+    # as `<pool>:<N>` tokens: pinned members cannot double-count toward counted slots, and
+    # multiple/mixed counted specs sum across the pool.
+    assert ps.locks_cover_layout(['ostrich'], spark_hosts=['ostrich'], spark_count=1) == ['sparks:1']
+    assert ps.locks_cover_layout(['ostrich', 'dodo'], spark_hosts=['ostrich'], spark_count=1) == []
+    assert ps.locks_cover_layout(['gpu0'], gpus=[0], gpu_count=1) == ['gpu:1']
+    assert ps.locks_cover_layout(['gpu0', 'gpu1'], gpus=[0], gpu_count=1) == []
+    assert ps.locks_cover_layout(['ostrich', 'dodo', 'emu'], extra_locks=['sparks:2'], spark_count=2) == ['sparks:4']
+    assert ps.locks_cover_layout(['ostrich', 'dodo', 'emu', 'kiwi'], extra_locks=['sparks:2'], spark_count=2) == []
+    assert ps.locks_cover_layout(['ostrich', 'dodo'], extra_locks=['sparks:1', 'sparks:2']) == ['sparks:3']
+    assert ps.locks_cover_layout(['ostrich', 'dodo', 'emu'], extra_locks=['sparks:1', 'sparks:2']) == []
+
     # Invalid counts fail closed.
     for bad in (0, -1, 9, True, False):
         with pytest.raises(ValueError):
@@ -180,6 +192,23 @@ def test_locks_cover_layout_and_require_held_locks_counted_pools():
     assert res['spark_hosts'] == ['moa', 'rhea']
     assert res['gpu_devices'] == [1]
     assert set(res['held']) == {'gpu1', 'moa', 'rhea'}
+
+    # Additive checks via require_held_locks (Review #5344 F1).
+    with pytest.raises(ValueError, match='sparks:1'):
+        ps.require_held_locks(spark_hosts=['ostrich'], spark_count=1, env={'PEERSWARM_LOCKS_HELD': 'ostrich'})
+    assert ps.require_held_locks(
+        spark_hosts=['ostrich'], spark_count=1, env={'PEERSWARM_LOCKS_HELD': 'ostrich,dodo'}
+    )['spark_hosts'] == ['ostrich', 'dodo']
+    with pytest.raises(ValueError, match='gpu:1'):
+        ps.require_held_locks(gpus=[0], gpu_count=1, env={'PEERSWARM_LOCKS_HELD': 'gpu0'})
+    assert ps.require_held_locks(
+        gpus=[0], gpu_count=1, env={'PEERSWARM_LOCKS_HELD': 'gpu0,gpu1'}
+    )['gpu_devices'] == [0, 1]
+    with pytest.raises(ValueError, match='sparks:4'):
+        ps.require_held_locks(['sparks:2'], spark_count=2, env={'PEERSWARM_LOCKS_HELD': 'ostrich,dodo,emu'})
+    assert len(ps.require_held_locks(
+        ['sparks:2'], spark_count=2, env={'PEERSWARM_LOCKS_HELD': 'ostrich,dodo,emu,kiwi'}
+    )['spark_hosts']) == 4
 
     with pytest.raises(ValueError, match='sparks:3'):
         ps.require_held_locks(['gpu:1', 'sparks:3'], env=env_ok)
@@ -646,7 +675,7 @@ def test_golden_run_counted_pool_timeout_writes_summary_cleanly(tmp_path, monkey
     assert events['start_workers_calls'] == []
 
 
-def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypatch):
+def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypatch, capsys):
     gr = _load_mod('gr_1559_sm121', 'scripts/bench/golden-run.py')
     ws_root = _write_pool_workspace(tmp_path)
     monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
@@ -655,16 +684,25 @@ def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypa
         monkeypatch.delenv(k, raising=False)
     snap = _make_fake_model(tmp_path)
 
+    # Seed realistic local slot directory with seed-host record (`kakapo`) so pre-enqueue
+    # validates the sealed slot on the sealing host and locks its seal before grant.
+    slot_dir = tmp_path / 'caches/builds/wip-inst/slots/slot1'
+    slot_dir.mkdir(parents=True)
+    (slot_dir / 'seed-host').write_text('kakapo\n', encoding='utf-8')
+
     seen_hosts = []
     hold_locks = []
+    seal_by_host = {'kakapo': 'b' * 64, 'emu': 'b' * 64}
 
     def fake_check_sm121(state, name, arm):
-        seen_hosts.append(state['sm121']['host'])
+        host = state['sm121']['host']
+        seen_hosts.append(host)
         return {
-            'root': '/slot', 'artifacts': {}, 'variants': {}, 'packages': {},
+            'root': '/slot', 'artifacts': {'cuteafd': '1'}, 'variants': {}, 'packages': {},
             'snapshot': str(snap), 'hub': str(tmp_path), 'serving_args': [],
             'image_id': 'sha256:' + 'a' * 64, 'image': 'spark:dev', 'sealed_image_id': 'sha256:' + 'a' * 64,
-            'seal_sha256': 'b' * 64, 'artifact_manifest_sha256': 'c' * 64, 'source_manifest_sha256': 'd' * 64,
+            'seal_sha256': seal_by_host[host], 'artifact_manifest_sha256': 'c' * 64,
+            'source_manifest_sha256': 'd' * 64,
             'seccomp': '/seccomp', 'gpu': 'GB10', 'compute_cap': '12.1', 'stats': {},
             'native_test': None, 'toolchain': 'tc', 'scratch': '/scratch/golden-sm121',
         }
@@ -690,14 +728,197 @@ def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypa
         lambda argv, stdout, **_kw: SimpleNamespace(pid=99998, wait=lambda timeout=None: 0, poll=lambda: 0),
     )
 
+    # 1. --dry-run runs seed-host preflight and explicitly notes target host check is deferred until grant.
+    rc_dry = gr.main([
+        '--task', 'sm121-pool', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--dry-run', '--', 'true',
+    ])
+    assert rc_dry == 0
+    dry_out = capsys.readouterr().out
+    assert 'verified sealed slot on seed host (a@kakapo)' in dry_out
+    assert 'deferred until sparks:1 grant' in dry_out
+    assert seen_hosts == ['kakapo']
+
+    # 2. Full run probes seed host pre-enqueue, acquires sparks:1, and runs at-grant check + payload on `emu`.
+    seen_hosts.clear()
     rc = gr.main([
         '--task', 'sm121-pool', '--family', 'glmf', '--model', str(snap),
         '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--', 'true',
     ])
     assert rc == 0
     assert hold_locks == [['sparks:1']]
-    assert seen_hosts == ['emu']
+    assert seen_hosts == ['kakapo', 'emu']
     assert ssh_hosts and all(h == 'emu' for h in ssh_hosts)
+
+    # 3. Review #5344 F3: slot resealed while queued MUST fail closed at grant!
+    seal_by_host['emu'] = '9' * 64
+    rc_reseal = gr.main([
+        '--task', 'sm121-reseal', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--', 'true',
+    ])
+    assert rc_reseal == 2
+    assert 'changed since enqueue' in capsys.readouterr().err
+
+
+def test_golden_run_sm121_sparks_1_preflight_rejects_missing_slot_and_checks_local_nest_seal(tmp_path, monkeypatch, capsys):
+    """Review #5344 F3: `--sm121-host sparks:1` fails fast on missing local slots in --dry-run/--preflight-only,
+    and verifies local spark-nest.json fingerprint across enqueue -> grant when no seed-host exists."""
+    gr = _load_mod('gr_1559_sm121_f3', 'scripts/bench/golden-run.py')
+    ws_root = _write_pool_workspace(tmp_path)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('CUTEAFD_CACHE_ROOT', str(tmp_path / 'caches'))
+    for k in gr.hwlock.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    snap = _make_fake_model(tmp_path)
+
+    # 1. Missing local slot MUST fail immediately in --dry-run and --preflight-only!
+    for flag in ('--dry-run', '--preflight-only'):
+        rc_missing = gr.main([
+            '--task', 'sm121-missing', '--family', 'glmf', '--model', str(snap),
+            '--sm121-host', 'sparks:1', '--arm', 'a=noinst:noslot', '--command', flag, '--', 'true',
+        ])
+        assert rc_missing == 2
+        assert 'no local slot record for noinst:noslot' in capsys.readouterr().err
+
+    # 2. Local spark-nest.json (without seed-host): --dry-run explicitly notes deferred remote check,
+    #    and at-grant seal mismatch fails closed!
+    slot_dir = tmp_path / 'caches/builds/wip-inst2/slots/nest1'
+    slot_dir.mkdir(parents=True)
+    (slot_dir / 'spark-nest.json').write_text(json.dumps({'fingerprint': 'a' * 64}), encoding='utf-8')
+    rc_dry = gr.main([
+        '--task', 'sm121-nest', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst2:nest1', '--command', '--dry-run', '--', 'true',
+    ])
+    assert rc_dry == 0
+    assert 'remote Spark host/ELF checks deferred until sparks:1 grant' in capsys.readouterr().out
+
+    @contextlib.contextmanager
+    def fake_hold(*_a, **_kw):
+        yield {'ticket_seq': 902, 'granted_locks': ['rhea'], 'env': {'PEERSWARM_SPARK_HOSTS': 'rhea'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold)
+    monkeypatch.setattr(gr, 'check_sm121', lambda *_a, **_kw: {
+        'root': '/slot', 'artifacts': {}, 'variants': {}, 'packages': {},
+        'snapshot': str(snap), 'hub': str(tmp_path), 'serving_args': [],
+        'image_id': 'sha256:' + 'a' * 64, 'image': 'spark:dev', 'sealed_image_id': 'sha256:' + 'a' * 64,
+        'seal_sha256': 'f' * 64, 'artifact_manifest_sha256': 'c' * 64, 'source_manifest_sha256': 'd' * 64,
+        'seccomp': '/seccomp', 'gpu': 'GB10', 'compute_cap': '12.1', 'stats': {},
+        'native_test': None, 'toolchain': 'tc', 'scratch': '/scratch/golden-sm121',
+    })
+    rc_mismatch = gr.main([
+        '--task', 'sm121-nest-bad', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst2:nest1', '--command', '--', 'true',
+    ])
+    assert rc_mismatch == 2
+    assert 'spark-nest.json fingerprint' in capsys.readouterr().err
+
+
+def test_golden_run_partial_config_rejected_for_counted_pool_but_accepted_for_pinned(tmp_path, monkeypatch, capsys):
+    """Review #5344 F2: a partial 2-Spark config rejects `--sparks 2` before enqueue (listing
+    missing grantable pool members and hinting to pin), while accepting `--sparks ostrich,dodo`."""
+    grant_pinned = {
+        'ticket_seq': 750,
+        'granted_locks': ['gpu0', 'ostrich', 'dodo'],
+        'pool_grants': {'gpu': ['gpu0'], 'sparks': ['ostrich', 'dodo']},
+        'env': {'PEERSWARM_GPU_DEVICES': '0', 'PEERSWARM_SPARK_HOSTS': 'ostrich,dodo'},
+    }
+    gr, snap, _full_cfg, events = _setup_golden_run_harness(tmp_path, monkeypatch, grant_payload=grant_pinned)
+    partial_cfg = tmp_path / 'partial-2sparks.config'
+    partial_cfg.write_text(
+        'WIP_BUILD_SEED=kakapo\n'
+        'SPARK_0_HOST=ostrich\nSPARK_0_LANE_A=10.55.0.1\n'
+        'SPARK_1_HOST=dodo\nSPARK_1_LANE_A=10.55.0.2\n',
+        encoding='utf-8',
+    )
+
+    # Counted `--sparks 2` MUST fail BEFORE enqueue (zero hold calls!) with actionable message.
+    rc_pool = gr.main([
+        '--task', 'partial-pool', '--family', 'glmf', '--model', str(snap),
+        '--arm', 'a=inst:slot1', '--config', str(partial_cfg),
+        '--gpus', '0', '--sparks', '2', '--command', '--', 'echo', '{peers}',
+    ])
+    assert rc_pool == 2
+    err = capsys.readouterr().err
+    for missing_host in ('emu', 'kiwi', 'rhea', 'moa'):
+        assert missing_host in err
+    assert '--sparks ostrich,dodo' in err
+    assert events['hold_calls'] == []
+
+    # Explicit pinned `--sparks ostrich,dodo` succeeds on the same partial config!
+    rc_pinned = gr.main([
+        '--task', 'partial-pinned', '--family', 'glmf', '--model', str(snap),
+        '--arm', 'a=inst:slot1', '--config', str(partial_cfg),
+        '--gpus', '0', '--sparks', 'ostrich,dodo', '--command', '--', 'echo', '{peers}',
+    ])
+    assert rc_pinned == 0
+    assert events['start_workers_calls'] == [(['ostrich', 'dodo'], '10.55.0.1:19451,10.55.0.2:19451', [0])]
+
+
+def test_golden_run_enclosing_counted_lease_preserves_concrete_locks_on_pre3b_toml(tmp_path, monkeypatch):
+    """Review #5344 Nit 1: under an enclosing `ostrich,dodo` lease on a pre-3b peerswarm.toml
+    (which defines only `sparks`, not per-host entries), plan.json/state['locks'] MUST record
+    concrete `['ostrich', 'dodo', 'gpu0']` (and `['emu']` for sm121), NEVER collapsing to `sparks`."""
+    gr, snap, cfg, events = _setup_golden_run_harness(
+        tmp_path,
+        monkeypatch,
+        grant_payload={},
+        enclosing_env={
+            'PEERSWARM_LOCKS_HELD': 'gpu0,ostrich,dodo',
+            'PEERSWARM_SPARK_HOSTS': 'ostrich,dodo',
+            'PEERSWARM_GPU_DEVICES': '0',
+        },
+    )
+    # Overwrite workspace peerswarm.toml with pre-3b definitions (bare `sparks` only).
+    legacy_ws = tmp_path / 'legacy-ws'
+    legacy_ws.mkdir()
+    (legacy_ws / 'peerswarm.toml').write_text(
+        '[resources]\norder = ["sparks", "gpu0", "gpu1", "rhea", "moa"]\n'
+        '[resources.definitions.sparks]\ncapacity = 1\n'
+        '[resources.definitions.gpu0]\ncapacity = 1\n'
+        '[resources.definitions.gpu1]\ncapacity = 1\n',
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('PEERSWARM_ROOT', str(legacy_ws))
+
+    rc = gr.main([
+        '--task', 'enclosing-concrete', '--family', 'glmf', '--model', str(snap),
+        '--arm', 'a=inst:slot1', '--config', str(cfg),
+        '--gpus', 'gpu:1', '--sparks', '2', '--command', '--', 'echo', '{peers}',
+    ])
+    assert rc == 0
+    assert events['hold_calls'] == []
+    root = tmp_path / 'caches/builds/enclosing-concrete/golden'
+    plan = json.loads((root / 'plan.json').read_text())
+    assert plan['locks'] == ['ostrich', 'dodo', 'gpu0']
+    assert 'sparks' not in plan['locks']
+    summary = (root / 'summary.md').read_text()
+    assert 'locks ostrich,dodo,gpu0' in summary
+
+    # Same check for `--sm121-host sparks:1` under enclosing `emu` lease.
+    slot_dir = tmp_path / 'caches/builds/wip-inst/slots/slot1'
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    (slot_dir / 'spark-nest.json').write_text(json.dumps({'fingerprint': 'b' * 64}), encoding='utf-8')
+    monkeypatch.setenv('PEERSWARM_LOCKS_HELD', 'emu')
+    monkeypatch.setenv('PEERSWARM_SPARK_HOSTS', 'emu')
+    monkeypatch.delenv('PEERSWARM_GPU_DEVICES', raising=False)
+    monkeypatch.setattr(gr, 'check_sm121', lambda *_a, **_kw: {
+        'root': '/slot', 'artifacts': {}, 'variants': {}, 'packages': {},
+        'snapshot': str(snap), 'hub': str(tmp_path), 'serving_args': [],
+        'image_id': 'sha256:' + 'a' * 64, 'image': 'spark:dev', 'sealed_image_id': 'sha256:' + 'a' * 64,
+        'seal_sha256': 'b' * 64, 'artifact_manifest_sha256': 'c' * 64, 'source_manifest_sha256': 'd' * 64,
+        'seccomp': '/seccomp', 'gpu': 'GB10', 'compute_cap': '12.1', 'stats': {},
+        'native_test': None, 'toolchain': 'tc', 'scratch': '/scratch/golden-sm121',
+    })
+    monkeypatch.setattr(gr, 'ssh', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr, 'teardown_worker', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr, 'copy_back', lambda *_a, **_kw: None)
+    rc_sm = gr.main([
+        '--task', 'enclosing-sm121', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--', 'true',
+    ])
+    assert rc_sm == 0
+    sm_plan = json.loads((tmp_path / 'caches/builds/enclosing-sm121/golden/plan.json').read_text())
+    assert sm_plan['locks'] == ['emu']
 
 
 def test_golden_run_rejects_both_sparks_and_spark_hosts(tmp_path, monkeypatch, capsys):
