@@ -1380,7 +1380,7 @@ fn mc_compact_views_charge_zero_serving_blas_with_and_without_dflash2() -> anyho
             separate_prefill_slot: false,
             context_pin: Some(32_768),
             sequences: 16,
-            retained_marks: 2,
+            retained_marks: 2, mark_ring_bytes: 0,
             pool_pin: Some(32_768),
             resident_weight_limit: None,
             host_cache_bytes: None,

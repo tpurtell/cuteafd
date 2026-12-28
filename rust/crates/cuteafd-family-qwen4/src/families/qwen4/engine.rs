@@ -1739,6 +1739,8 @@ pub struct Qwen4Engine<'a> {
     pub(super) prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
     pub(super) host_prefix_config: Option<cuteafd_hostcache::config::Config>,
     host_memory_admitted: bool,
+    /// What every prefix mark holds of the external drafter, on the first card (`--prefix-draft`).
+    pub(super) mark_ring_bytes: usize,
     /// Host owners the recipe admitted before allocation; None without a solve.
     pub(super) admitted_host: Option<cuteafd_loader_qwen4::placement::families::qwen4::QwenHost>,
     request_id: Cell<u64>,
@@ -2449,7 +2451,7 @@ impl<'a> Qwen4Engine<'a> {
             None
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
-        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
+        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, half, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, mark_ring_bytes: 0, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_width, mtp_kv_width, bms, kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
             mtp_kv, mtp_chained: Cell::new(false), mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
             pool_pages, workspace: RefCell::new(None), mtp_prefill_workspace: RefCell::new(None),
@@ -2883,15 +2885,6 @@ impl<'a> Qwen4Engine<'a> {
                 self.decode_rows as u64,
                 self.prefill_rows as u64, self.cfg.vocab_size as u64).context("Qwen host scoring overflow")?, 0),
         };
-        if self.dflash().and_then(|draft| draft.warm_mark()).is_some() {
-            let host = self.admitted_host.as_ref().context("warm DFlash2 requires admitted host owner geometry")?;
-            match &config {
-                Some(actual) => ensure!(actual.bytes <= host.prefix_quota
-                    && actual.chunk_bytes == host.prefix_chunk.min(actual.bytes),
-                    "warm DFlash2 runtime host chunk differs from combined mark admission"),
-                None => ensure!(host.prefix_quota == 0, "warm DFlash2 omitted admitted host prefix tier"),
-            }
-        }
         let tables = self.future_host_workspaces()?;
         match &self.admitted_host {
             // The recipe charged every host owner against one host sample before
@@ -3526,7 +3519,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn reset_slot_body(&self, slot: i32) -> Result<()> {
-        if let Some(draft) = self.dflash() { draft.invalidate_binding(slot); }
+        if let Some(draft) = self.dflash() { draft.reset(slot, 0)?; }
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
         // The MTP layer's tails too: its canonical one rides in every mark, and a chain copies it

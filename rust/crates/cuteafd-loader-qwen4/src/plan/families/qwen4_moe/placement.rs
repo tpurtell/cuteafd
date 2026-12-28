@@ -126,6 +126,7 @@ pub(super) fn build_shape(
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
         sequences: u32::try_from(opts.resolved_state_slots(cfg.family_id())).unwrap_or(u32::MAX),
         retained_marks: u32::try_from(opts.prefix_entries(cfg.family_id())).unwrap_or(u32::MAX),
+        mark_ring_bytes: 0,
         pool_pin: opts.pool_tokens.filter(|&tokens| tokens > 0),
         resident_weight_limit: (opts.weight_budget_bytes > 0).then_some(opts.weight_budget_bytes),
         host_cache_bytes: opts.host_cache_bytes,
@@ -330,13 +331,15 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
             report.vision == cuteafd_loader_plan::plan::MediaMode::Off, opts.qwen4_moe_drafter_snapshot.is_some(),
             &expert, &core)?;
-        use crate::{families::qwen4::draft_prefix::ParsedDrafter, families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
+        use crate::families::qwen4::draft_prefix::ParsedDrafter;
         // One validated descriptor serves program selection and owner geometry.
         let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
         let cache_geom = crate::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
             cfg, cfg.layers, shape.mtp, shape.kv_format, shape.decode_rows, shape.rtx, shape.sparks,
         )?;
-        let mark = cache_geom.ranks[0].retained_mark_bytes;
+        shape.mark_ring_bytes = drafter_config.as_ref().filter(|_| opts.keeps_draft(cfg.family_id()))
+            .map_or(0, |drafter| drafter.config().ring_bytes(opts.draft_kv_cache));
+        let mark = cache_geom.ranks[0].retained_mark_bytes + shape.mark_ring_bytes;
         let host_geom = cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: cache_geom.logical_unit_rows,
             page_bytes: cache_geom.ranks[0].persistent_unit_bytes,
@@ -347,30 +350,15 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let entries = opts.prefix_entries(cfg.family_id());
         let host_active = entries > 0
             && host_geom.host_tier_active(opts.host_cache_bytes, total, host_geom.chunk_bytes());
-        let warm = opts.qwen4_moe_warm_hf_home.as_ref().map(|home| -> anyhow::Result<_> {
-            anyhow::ensure!(shape.rtx == 1 && !shape.mtp && shape.kv_format.bms_layout().is_none(),
-                "warm DFlash2 requires one RTX without native MTP or BMS KV");
-            let parsed = drafter_config.as_ref().ok_or_else(|| anyhow::anyhow!("warm DFlash2 requires a validated external drafter"))?;
-            crate::families::qwen4::draft_prefix::resolve_warm_admission(parsed, input.checkpoint(), home, cfg, shape.kv_format, opts.draft_kv_cache,
-                WarmMarkRule { lanes: opts.resolved_concurrency(cfg.family_id()), entries,
-                    budget_bytes: opts.mimo_prefix_mark_bytes, host: host_active,
-                    explicit_slots: opts.prefix_slots })
-        }).transpose()?;
-        let marks = match warm {
-            Some(warm) => warm.marks.slots,
-            None => opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-                opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes,
-                host_active)),
-        };
-        opts.qwen4_moe_warm_admission = warm;
+        let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
+            opts.resolved_concurrency(cfg.family_id()), entries, mark, opts.mimo_prefix_mark_bytes, host_active));
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
         let table = model.mapped_placement();
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
-            host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners_with_warm(
+            host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
                 cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
-                warm.map(WarmAdmission::layout),
             ).ok();
         }
         // Split views (compact, fp8-compact): the core's scratch, stage planes and head beside the
@@ -386,9 +374,9 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             Ok(cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((drafter_config, warm, draft_rows, code))
+        Ok((drafter_config, draft_rows, code))
     })();
-    let (drafter_config, warm, draft_rows, code) = match prepared {
+    let (drafter_config, draft_rows, code) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(host) = &host_for_refusal {
@@ -453,8 +441,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             Some(config) => {
                 let sequences = usize::try_from(shape.sequences)?;
                 let sms = opts.physical_sms.unwrap_or(arches[0].sms);
-                recipe.with_drafter(MoeDrafter::new_with_prefix(cfg, config, sequences, sequences, u64::from(sms),
-                    opts.draft_kv_cache, warm)?)?
+                recipe.with_drafter(MoeDrafter::new(cfg, config, sequences, sequences, u64::from(sms),
+                    opts.draft_kv_cache)?)?
             }
             None => recipe,
         };

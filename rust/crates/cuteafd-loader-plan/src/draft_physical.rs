@@ -23,8 +23,7 @@ pub fn ring_plane_bytes(kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, kv_h
 pub fn prefix_ring_bytes(config: &serde_json::Value, kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, cards: usize)
     -> Result<[u64; 2]> {
     if crate::draft_representation::is_dspark(config) { return Ok([0; 2]); }
-    let cfg = GlmDflashConfig::from_value(config)?.for_tp(cards)?;
-    let bytes = (2 * cfg.layers * ring_plane_bytes(kv, cfg.kv_heads, cfg.head_dim)) as u64;
+    let bytes = GlmDflashConfig::from_value(config)?.for_tp(cards)?.ring_bytes(kv);
     Ok(if cards == 2 { [bytes; 2] } else { [bytes, 0] })
 }
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -106,6 +105,11 @@ pub struct GlmDflashConfig {
 }
 
 impl GlmDflashConfig {
+    /// Bytes of one request's rings: K and V of every layer.
+    pub fn ring_bytes(&self, kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> u64 {
+        (2 * self.layers * ring_plane_bytes(kv, self.kv_heads, self.head_dim)) as u64
+    }
+
     /// GQA heads, retained KV and MLP neurons are independent rank-local owners.
     pub fn for_tp(&self, ranks: usize) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && self.heads % ranks == 0

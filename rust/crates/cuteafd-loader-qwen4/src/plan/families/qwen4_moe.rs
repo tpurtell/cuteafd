@@ -116,6 +116,11 @@ impl Family for Qwen4Moe {
     fn runtime(&self) -> RuntimeStatus {
         RuntimeStatus::Serving
     }
+    fn host_draft_mark_bytes(&self, _: &Checkpoint, options: &cuteafd_loader_plan::plan::layout::LayoutOptions, _: u64)
+        -> anyhow::Result<u64> {
+        let Some(snapshot) = options.qwen4_moe_drafter_snapshot.as_deref().filter(|_| options.keeps_draft(self.id())) else { return Ok(0) };
+        Ok(crate::families::qwen4::draft_prefix::ParsedDrafter::read(snapshot)?.config().ring_bytes(options.draft_kv_cache))
+    }
     fn media_cache_headroom(&self) -> bool {
         true
     }

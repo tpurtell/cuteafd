@@ -143,10 +143,6 @@ pub struct LayoutOptions {
     /// Qwen4 MoE's external DFlash2 drafter (opt-in, one RTX, instead of native MTP), charged
     /// from its own config on the coordinator.
     pub qwen4_moe_drafter_snapshot: Option<std::path::PathBuf>,
-    /// Presence explicitly selects warm retained DFlash2 marks in a trusted HF cache.
-    pub qwen4_moe_warm_hf_home: Option<std::path::PathBuf>,
-    /// Resolved only by the QwenMoe recipe; reused by generic host reporting.
-    pub qwen4_moe_warm_admission: Option<crate::warm_admission::WarmAdmission>,
     /// Muse Spark's lossless partial-reply cutoff (`--expert-partial-bf16-max-rows`).
     pub muse_partial_bf16_max_rows: usize,
     pub kimi_draft_fp8: bool,
@@ -473,8 +469,6 @@ impl Default for LayoutOptions {
             muse_drafter_snapshot: None,
             glimmer_drafter_snapshot: None,
             qwen4_moe_drafter_snapshot: None,
-            qwen4_moe_warm_hf_home: None,
-            qwen4_moe_warm_admission: None,
             muse_partial_bf16_max_rows: cuteafd_loader_placement::family_options::MUSE_DEFAULT_BF16_MAX_ROWS,
             kimi_draft_fp8: false,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -1849,12 +1843,6 @@ pub fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, 
     let family_draft = family.host_draft_mark_bytes(checkpoint, options, context)?;
     if family_draft > 0 {
         mark_bytes = mark_bytes.checked_add(family_draft).context("family draft mark overflow")?;
-    }
-    if id == "qwen4_moe" && options.qwen4_moe_warm_hf_home.is_some() {
-        let warm = options.qwen4_moe_warm_admission.context("warm DFlash2 host geometry requires admitted witness")?;
-        let combined = mark_bytes.checked_add(warm.layout().mark_bytes()).context("warm DFlash2 host mark overflow")?;
-        ensure!(combined == warm.marks.mark_bytes, "warm DFlash2 host mark geometry differs from admitted witness");
-        mark_bytes = combined;
     }
     if id == "deepseek_v4" && options.context_tokens == 0 {
         if let Some(memory) = &report.memory_layout {

@@ -516,7 +516,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 rtx: rtx_gpus, sparks: 4, onboard: None, mtp: false, mtp_on_sparks: false,
                 graphs: true, live_core: false, prefill_rows: 2752, prefill_waves: 3,
                 decode_rows: 64, separate_prefill_slot: true, context_pin: None,
-                sequences: 8, retained_marks: 0, pool_pin: None, resident_weight_limit: None,
+                sequences: 8, retained_marks: 0, mark_ring_bytes: 0, pool_pin: None, resident_weight_limit: None,
                 host_cache_bytes: Some(0),
                 mount_mode: crate::placement::families::qwen4::moe_plan::MountMode::DirectMount,
                 kv_format: cuteafd_core::GqaRowServingLayout::Fp8,

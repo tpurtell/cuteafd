@@ -2701,12 +2701,6 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             "Select one drafter, or set SPECULATOR=off.".into(),
         );
     }
-    if layout.qwen4_moe_warm_hf_home.is_some() {
-        return refusal_plan(
-            "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings)".into(),
-            "Disable QWEN4_MOE_PREFIX_DRAFT / --qwen4-moe-prefix-draft to run cold external DFlash2.".into(),
-        );
-    }
     if layout.host_embedding {
         return refusal_plan(
             "Qwen4 MoE native FITQ 2.0 keeps embed_tokens on coordinator GPU 0".into(),
@@ -3041,6 +3035,7 @@ pub fn build_fitq2_qwen_host(
     context_tokens: u64,
     concurrency: u64,
     native_mtp: bool,
+    mark_ring_bytes: u64,
 ) -> Result<QwenHost> {
     let waves = topology.prefill_waves.max(1);
     let unit_rows = u64::try_from(topology.bound_rows())?;
@@ -3100,7 +3095,7 @@ pub fn build_fitq2_qwen_host(
             }
             let allow_rotated_i4mr =
                 is_public_rht128_i4mr(topology.rtx_ranks, topology.spark_ranks, kv_format);
-            let geometry = prefix_geometry_for_moe_rht128(
+            let mut geometry = prefix_geometry_for_moe_rht128(
                 cfg,
                 cfg.layers,
                 native_mtp,
@@ -3108,6 +3103,7 @@ pub fn build_fitq2_qwen_host(
                 allow_rotated_i4mr,
             )
             .map_err(|e| anyhow::anyhow!("FITQ 2.0 host prefix geometry: {e}"))?;
+            geometry.mark_bytes += mark_ring_bytes;
             prefix_quota(
                 geometry,
                 host_cache_bytes,
@@ -3325,10 +3321,6 @@ pub fn solve_fitq2_memory_layout_with_draft(
 
     let sequences = layout.resolved_state_slots(cfg.family_id());
     if let Some(drafter) = external_dflash {
-        ensure!(
-            !drafter.has_warm_marks(),
-            "Qwen4 MoE native FITQ 2.0 does not enable warm DFlash2 prefix rings"
-        );
         let seq_usize = usize::try_from(sequences)
             .context("Qwen4 MoE FITQ 2.0 sequence count overflow")?;
         ensure!(
@@ -3357,10 +3349,12 @@ pub fn solve_fitq2_memory_layout_with_draft(
     }
     let concurrency = layout.resolved_concurrency(cfg.family_id());
     let entries = layout.prefix_entries(cfg.family_id());
+    // What a mark holds of the external drafter, on its rank 0.
+    let mark_ring_bytes = external_dflash.filter(|_| layout.keeps_draft(cfg.family_id())).map_or(0, |drafter| drafter.ring_bytes);
     let mark_stride: u64 = cache_geom
         .ranks
         .iter()
-        .try_fold(0u64, |acc, rank| {
+        .try_fold(mark_ring_bytes, |acc, rank| {
             acc.checked_add(rank.retained_mark_bytes)
                 .context("FITQ 2.0 retained mark stride overflow")
         })?;
@@ -3387,6 +3381,7 @@ pub fn solve_fitq2_memory_layout_with_draft(
         host_context,
         concurrency,
         native_mtp.is_some(),
+        mark_ring_bytes,
     )?;
     let host_cache_active = qwen_host.prefix_quota > 0;
     let retained_marks = if entries == 0 {
@@ -3922,9 +3917,10 @@ pub fn solve_fitq2_memory_layout_with_draft(
             push_req(&mut device_requests, bytes);
         }
 
-        if retained_marks > 0 && rank_geom.retained_mark_bytes > 0 {
+        let rank_mark = rank_geom.retained_mark_bytes + if rank == 0 { mark_ring_bytes } else { 0 };
+        if retained_marks > 0 && rank_mark > 0 {
             let mark_bytes = retained_marks
-                .checked_mul(rank_geom.retained_mark_bytes)
+                .checked_mul(rank_mark)
                 .context("FITQ 2.0 prefix mark arena overflow")?;
             items.push(MemoryItem::new(
                 Category::Prefix,
@@ -8045,7 +8041,8 @@ mod tests {
                 let pte_delta = item_sum(r0_on, DRIVER_PAGE_TABLES_GROUP) as i128
                     - item_sum(r0_off, DRIVER_PAGE_TABLES_GROUP) as i128;
                 let actual_delta = on_total as i128 - off_total as i128;
-                let expected_delta = (drafter.bytes() + draft_head_bytes) as i128
+                let mark_delta = item_sum(r0_on, "prefix mark arena") - item_sum(r0_off, "prefix mark arena");
+                let expected_delta = (drafter.bytes() + draft_head_bytes + mark_delta) as i128
                     + gran_delta
                     + pte_delta;
                 assert_eq!(
@@ -8331,19 +8328,26 @@ mod tests {
             assert!(report.hints.iter().any(|h| h.what.contains("MTP")));
         }
 
-        // 2. Warm DFlash2 prefix rings (`qwen4_moe_warm_hf_home`) refuses cleanly.
+        // 2. Prefix marks grow by the drafter's rings on its card alone.
         {
-            let mut layout = make_layout_options(vec![101_973_491_712], 128 << 30, Some(manifest.clone()));
-            layout.qwen4_moe_drafter_snapshot = Some(draft_dir.path().to_path_buf());
-            layout.qwen4_moe_warm_hf_home = Some(draft_dir.path().to_path_buf());
-            let opts = PlanOptions {
-                layout: Some(layout),
-                inventory_host_memory: Some((256 << 30, 128 << 30)),
-                ..Default::default()
+            use cuteafd_core::prefix::PrefixDraft;
+            let marks = |rtx: usize, prefix_draft| -> Result<Vec<u64>> {
+                let mut layout = make_layout_options(vec![101_973_491_712; rtx], 128 << 30, Some(manifest.clone()));
+                layout.qwen4_moe_drafter_snapshot = Some(draft_dir.path().to_path_buf());
+                layout.prefix_slots = Some(3);
+                layout.prefix_draft = prefix_draft;
+                let opts = PlanOptions { layout: Some(layout), inventory_host_memory: Some((256 << 30, 128 << 30)),
+                    ..Default::default() };
+                let report = input.plan_spark_count(&opts, 0, Some(0))?;
+                assert!(report.fits, "{:?}", report.hints);
+                Ok(report.memory_layout.as_ref().context("no memory layout")?.devices.iter().map(|device| device.items.iter()
+                    .filter(|item| item.group == "prefix mark arena").map(|item| item.bytes).sum()).collect())
             };
-            let report = input.plan_spark_count(&opts, 0, Some(0))?;
-            assert!(!report.fits);
-            assert!(report.hints.iter().any(|h| h.what.contains("prefix-draft")));
+            for rtx in [1, 2] {
+                let (off, on) = (marks(rtx, PrefixDraft::Off)?, marks(rtx, PrefixDraft::On)?);
+                assert_eq!(on[0], off[0] + 3 * 5_570_560);
+                assert_eq!(on[1..], off[1..]);
+            }
         }
 
         // 3. Incompatible drafter config (wrong hidden_size and out-of-range tap) refuses cleanly.
@@ -8768,7 +8772,7 @@ mod tests {
                     separate_prefill_slot: true,
                     context_pin: (context_tokens > 0).then_some(context_tokens),
                     sequences: 16,
-                    retained_marks: 1,
+                    retained_marks: 1, mark_ring_bytes: 0,
                     pool_pin: pool_tokens.filter(|&t| t > 0),
                     resident_weight_limit: None,
                     host_cache_bytes: Some(0),

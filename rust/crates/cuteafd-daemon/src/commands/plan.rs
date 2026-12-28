@@ -205,8 +205,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 muse_drafter_snapshot: None,
                 glimmer_drafter_snapshot: None,
                 qwen4_moe_drafter_snapshot: None,
-                qwen4_moe_warm_hf_home: args.qwen4_moe_prefix_draft
-                    .then(|| args.hf_home.clone().unwrap_or_else(default_hf_home)),
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
@@ -909,12 +907,6 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     configured!(draft_context_window, "DRAFT_CONTEXT_WINDOW");
     configured!(prefill_waves, "PREFILL_WAVES");
-    if !args.explicit_settings.contains("qwen4_moe_prefix_draft") {
-        if let Some(value) = get("QWEN4_MOE_PREFIX_DRAFT") {
-            anyhow::ensure!(matches!(value.as_str(), "on" | "off"), "QWEN4_MOE_PREFIX_DRAFT must be on or off");
-            args.qwen4_moe_prefix_draft = value == "on";
-        }
-    }
     if args.decode_lanes.is_none() {
         args.decode_lanes = get("DECODE_LANES").map(|v| v.parse().context("DECODE_LANES")).transpose()?;
     }
@@ -1797,10 +1789,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
-    if args.qwen4_moe_prefix_draft {
-        anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
-            "QWEN4_MOE_PREFIX_DRAFT requires the Qwen4 MoE external DFlash2 non-BMS route");
-    }
     let replay_explicit = args.replay_records;
     let mut settings = resolve_settings(&mut args, family, &cfg)?;
     if family == "glm5_flash" {
@@ -6276,7 +6264,6 @@ mod tests {
             prefix_cache_mark_mib: 2048,
             mimo_prefix_draft: false,
             prefix_draft: Default::default(),
-            qwen4_moe_prefix_draft: false,
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
@@ -8657,10 +8644,9 @@ mod tests {
 
         // The external DFlash2 drafter is an explicit choice that replaces native MTP.
         let mut draft_req = args(dir.path(), 0, false);
-        assert!(!draft_req.qwen4_moe_prefix_draft);
-        let warm_cfg = [("QWEN4_MOE_PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
-        resolve_config(&mut draft_req, &warm_cfg).unwrap();
-        assert!(draft_req.qwen4_moe_prefix_draft);
+        let kept = [("PREFIX_DRAFT".to_owned(), "on".to_owned())].into_iter().collect();
+        resolve_config(&mut draft_req, &kept).unwrap();
+        assert_eq!(draft_req.prefix_draft, cuteafd_core::prefix::PrefixDraft::On);
         draft_req.speculator = "dflash2".into();
         draft_req.native_mtp_layers = 3;
         resolve_speculator(&mut draft_req, dir.path(), "qwen4_moe", &cfg).unwrap();
@@ -9101,7 +9087,7 @@ mod tests {
             assert_needs_bms_rollout(run_settings_only(extra, cfg).unwrap_err(), label);
         }
 
-        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, native MTP, and warm prefix stay refused on all BMS layouts.
+        // Negative: DECODE_ROWS > 64, DECODE_GRAPH_BUCKETS=on, and native MTP stay refused on all BMS layouts.
         for kv in ["i4m", "i8:i4m", "i4mr"] {
             let wide = run_settings_only(&["--speculator", "off"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1", "DECODE_ROWS=128"]).unwrap_err();
             assert!(format!("{wide:#}").contains("supported up to 64"), "{kv}: {wide:#}");
@@ -9109,8 +9095,6 @@ mod tests {
             assert!(format!("{buckets:#}").contains("Qwen4 BMS live decode is unqualified"), "{kv}: {buckets:#}");
             let mtp = run_settings_only(&["--speculator", "mtp"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
             assert!(format!("{mtp:#}").contains("refuses native MTP"), "{kv}: {mtp:#}");
-            let warm = run_settings_only(&["--speculator", "dflash2", "--qwen4-moe-prefix-draft"], &[&format!("GQA_KV_CACHE={kv}"), "RTX_GPUS=1"]).unwrap_err();
-            assert!(format!("{warm:#}").contains("non-BMS"), "{kv}: {warm:#}");
         }
     }
 

@@ -664,9 +664,6 @@ pub(crate) struct PlanArgs {
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
     #[arg(long)]
     pub(crate) mimo_prefix_draft: bool,
-    /// Experimental Qwen4 MoE exact external DFlash2 retained ring marks (default off).
-    #[arg(long)]
-    pub(crate) qwen4_moe_prefix_draft: bool,
     /// MiMo target ring count for --layout (at least concurrency).
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,
@@ -1207,18 +1204,15 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_prefix_marks_are_explicit_and_default_off_in_both_commands() {
+    fn the_plan_takes_the_servers_prefix_draft_option() {
         use clap::Parser;
-        for flag in [false, true] {
-            let extra = flag.then_some("--qwen4-moe-prefix-draft");
-            let super::Commands::Plan(plan) = super::Cli::try_parse_from(
-                ["cuteafd", "plan", "/model"].into_iter().chain(extra))
+        for value in ["auto", "on", "off"] {
+            let super::Commands::Plan(plan) = super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--prefix-draft", value])
                 .unwrap().command else { panic!("expected plan"); };
-            assert_eq!(plan.qwen4_moe_prefix_draft, flag);
             let super::Commands::ServeQwen4(serve) = super::Cli::try_parse_from(
-                ["cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so"]
-                    .into_iter().chain(extra)).unwrap().command else { panic!("expected Qwen4 serve"); };
-            assert_eq!(serve.qwen4_moe_prefix_draft, flag);
+                ["cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so", "--prefix-draft", value])
+                .unwrap().command else { panic!("expected Qwen4 serve"); };
+            assert_eq!((plan.prefix_draft, plan.prefix_draft.to_string().as_str()), (serve.prefix.prefix_draft, value));
         }
     }
 
