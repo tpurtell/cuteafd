@@ -2,6 +2,8 @@
 //! Physical part names are opaque and cannot be classified as HF module suffixes.
 //! Families stay fail-closed (inventory-only) until they explicitly opt into
 //! executable native FITQ 2.0 staging via [`super::family::Family::fitq2_executable_plan`].
+pub mod catalog;
+
 use super::{
     spec::Component, ComponentPlan, Family, Hint, Owner, PlanInput, PlanOptions, PlanReport, Rejection, RuntimeStatus, Status,
 };
