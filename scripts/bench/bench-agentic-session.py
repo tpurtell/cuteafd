@@ -418,9 +418,10 @@ def cold_turn(base: str, body: dict, api_key: str | None = None) -> dict:
     if usage.get("prompt_cache_hit_tokens"):
         raise RuntimeError(f"a cold turn hit the prefix cache: {usage}")
     calls = [dict(id=call.get("id") or "", **call["function"]) for call in chat["tool_calls"]]
+    finish_reason = timing.get("finish_reason")
     return dict(reasoning=chat["reasoning"], content=chat["content"], calls=calls, usage=usage,
-                finish_reason="tool_calls" if calls else None, first_output_seconds=timing["ttft_s"],
-                first_content_seconds=None, finish_seconds=timing["ttft_s"] + timing["decode_s"], done=True)
+                finish_reason=finish_reason, done=finish_reason is not None, first_output_seconds=timing["ttft_s"],
+                first_content_seconds=None, finish_seconds=timing["ttft_s"] + timing["decode_s"])
 
 
 def output_text(message: dict) -> str:
@@ -729,6 +730,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--chain-tasks and --target-context go together")
     if args.mode == "record" and args.chain_tasks and args.target_context < 1024:
         parser.error("--target-context must be at least 1024 tokens")
+    if args.mode == "replay" and args.cold and max(args.concurrency) > 1:
+        parser.error("--cold sends one turn at a time: the server runs one probe and refuses a second (--concurrency 1)")
     if args.model == "auto":
         request = urllib.request.Request(args.base_url.rstrip("/") + "/v1/models",
                                          headers={"Authorization": "Bearer " + args.api_key} if args.api_key else {})

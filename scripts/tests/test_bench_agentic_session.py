@@ -205,12 +205,12 @@ def test_cold_replay_repeats_the_recorded_prompts_past_the_cache(tmp_path, monke
         sent.append((request.full_url, request.get_header("Authorization"), json.loads(request.data)))
         first = len(sent) == 1
         return io.BytesIO(json.dumps(dict(
-            timing=dict(ttft_s=2.0, decode_s=1.0), content="" if first else "All tests failed.", reasoning="thinking",
+            timing=dict(ttft_s=2.0, decode_s=1.0, finish_reason=ends[0 if first else 1]), content="" if first else "All tests failed.", reasoning="thinking",
             tool_calls=[{"id": "x", "function": {"name": "run_tests", "arguments": "{}"}}] if first else [],
             usage=dict(prompt_tokens=100, completion_tokens=11, prompt_cache_hit_tokens=hits,
                        speculation=dict(request_id=f"r{len(sent)}")))).encode())
 
-    hits = 0
+    hits, ends = 0, ["tool_calls", "stop"]
     monkeypatch.setattr(bench.urllib.request, "urlopen", urlopen)
     cold = ["replay", "--cold", "--recording", str(recording), "--output", str(tmp_path / "cold.json"),
             "--label", "t/record", "--api-key", "k"]
@@ -223,6 +223,13 @@ def test_cold_replay_repeats_the_recorded_prompts_past_the_cache(tmp_path, monke
     # The first turn repeats the recorded output, the second one leaves it after a few words.
     assert turns[0]["same_output_chars"] == turns[0]["output_chars"] == len("thinkingrun_tests{}")
     assert turns[1]["same_output_chars"] == len("thinkingAll tests ")
+    # The strict replay takes how a turn ended from the server: a normal end passes, one that was cut off or has none fails.
+    for ends, code in ((["tool_calls", "stop"], 0), (["length", "stop"], 1), (["tool_calls", "length"], 1), (["tool_calls", None], 1)):
+        sent.clear()
+        assert bench.main([*cold, "--require-valid-tools"]) == code, ends
+    with pytest.raises(SystemExit):
+        bench.main([*cold, "--concurrency", "4"])
+    sent.clear()
     hits = 64
     with pytest.raises(RuntimeError, match="hit the prefix cache"):
         bench.main(cold)
