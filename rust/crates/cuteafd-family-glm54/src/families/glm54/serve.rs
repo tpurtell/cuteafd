@@ -90,6 +90,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         // Images are only offered once their tower runs.
         if let Some(preparer) = ready.preparer {
             profile = profile.with_loaded_vision(preparer);
+            #[cfg(feature = "dev-glm54-video")]
+            {
+                profile = profile.with_glm54_video(&snapshot)?;
+            }
             profile.vision_health = ready.health;
         }
         let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
