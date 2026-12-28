@@ -156,6 +156,26 @@ fn reject_malformed_headers() {
     }
 }
 
+/// The headers are read at the same time, and still the first refused shard in the manifest's order is named.
+#[test]
+fn the_first_refused_shard_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut root = generate(dir.path(), true);
+    let refusal = |root: &Value| format!("{:#}", load(dir.path(), &serde_json::to_vec(root).unwrap()).unwrap_err());
+    let files = root["meta"]["shards"].as_array().unwrap().iter().map(|s| s["file"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert!(files.len() > 1);
+    let whole = fs::read(dir.path().join(&files[0])).unwrap();
+    for file in &files { fs::write(dir.path().join(file), b"x").unwrap(); }
+    let first = format!("{}: invalid shard size", files[0]);
+    assert_eq!(refusal(&root), first);
+    root["meta"]["shards"][1]["file"] = json!("../x");
+    let index = fs::read_to_string(dir.path().join(INDEX)).unwrap();
+    fs::write(dir.path().join(INDEX), index.replace(&files[1], "../x")).unwrap();
+    assert_eq!(refusal(&root), first);
+    fs::write(dir.path().join(&files[0]), whole).unwrap();
+    assert_eq!(refusal(&root), "invalid FITQ shard filename ../x");
+}
+
 #[test]
 fn a8_dispatch_distinguishes_absent_null_and_explicit() {
     assert_eq!(A8Block::parse(&json!({})).unwrap(), A8Block::Default);

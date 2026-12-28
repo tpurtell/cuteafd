@@ -2,7 +2,7 @@
 use super::*;
 use crate::catalog::MAX_JSON_BYTES;
 use cuteafd_core::DType;
-use std::{fs::File, io::Read};
+use std::{collections::HashMap, fs::File, io::Read};
 
 #[derive(Deserialize)]
 struct Shard {
@@ -16,6 +16,18 @@ struct Header {
     dtype: String,
     shape: Vec<usize>,
     data_offsets: [u64; 2],
+}
+
+/// Shard headers are read by this many threads: they are independent, and there are 70 or more in a large package.
+const THREADS: usize = 8;
+
+/// The entries of every shard's header, or why it is refused, in the order of `shards`.
+fn all_headers(dir: &Path, shards: &[Shard]) -> Vec<Result<Vec<(String, Header)>>> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = shards.chunks(shards.len().div_ceil(THREADS).max(1))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(|shard| headers(dir, shard)).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    })
 }
 
 fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
@@ -45,7 +57,7 @@ fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
         buf.first() == Some(&b'{') && buf[json_len - 1] == b'}' && buf.len() - json_len < 256,
         "invalid FITQ header padding"
     );
-    let mut raw = unique_json(&buf[..json_len])?;
+    let raw = unique_json(&buf[..json_len])?;
     let meta = &raw["__metadata__"];
     ensure!(
         meta["format"] == "fitq"
@@ -54,12 +66,10 @@ fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
             && meta["manifest"] == MANIFEST,
         "invalid shard metadata"
     );
-    raw.as_object_mut()
-        .context("invalid header")?
-        .remove("__metadata__");
-    let map: BTreeMap<String, Header> = serde_json::from_value(raw)?;
-    let mut entries: Vec<_> = map.into_iter().collect();
-    entries.sort_unstable_by_key(|(_, h)| h.data_offsets[0]);
+    let Value::Object(raw) = raw else { bail!("invalid header") };
+    let mut entries = raw.into_iter().filter(|(name, _)| name != "__metadata__")
+        .map(|(name, entry)| Ok((name, Header::deserialize(&entry)?))).collect::<Result<Vec<_>>>()?;
+    entries.sort_unstable_by(|(a, x), (b, y)| (x.data_offsets[0], a).cmp(&(y.data_offsets[0], b)));
     Ok(entries)
 }
 
@@ -74,7 +84,8 @@ fn item_size(dtype: &str) -> Result<u64> {
 }
 
 struct Part<'a> {
-    owner: &'a str,
+    /// Index of its record.
+    owner: usize,
     field: &'static str,
     dtype: &'a str,
     shape: Vec<usize>,
@@ -93,16 +104,16 @@ pub(super) fn read(
         .context("missing weight_map")?;
     let tensors = root["tensors"].as_object().context("missing tensors")?;
     let package = Package::new(root, forms);
-    let mut parts = BTreeMap::new();
-    let mut records = BTreeMap::new();
+    let mut parts = HashMap::with_capacity(weights.len());
+    let mut records = Vec::with_capacity(tensors.len());
     for (name, r) in tensors {
         ensure!(!name.is_empty(), "empty tensor name");
-        let d: Descriptor = serde_json::from_value(r.clone()).with_context(|| name.clone())?;
+        let d = Descriptor::deserialize(r).with_context(|| name.clone())?;
         let shard = &shards.get(d.shard).context("invalid shard index")?.file;
         let (kind, specs) = specs(name, r, &d.shape, &package).with_context(|| name.clone())?;
         ensure!(specs.len() == d.parts.len(), "invalid parts for {name}");
         for (field, dtype, shape) in specs {
-            let key = d
+            let key = *d
                 .parts
                 .get(field)
                 .with_context(|| format!("missing {name}.{field}"))?;
@@ -117,9 +128,9 @@ pub(super) fn read(
             ensure!(
                 parts
                     .insert(
-                        key.clone(),
+                        key,
                         Part {
-                            owner: name,
+                            owner: records.len(),
                             field,
                             dtype,
                             shape
@@ -129,7 +140,7 @@ pub(super) fn read(
                 "aliased part {key}"
             );
         }
-        records.insert(
+        records.push((
             name.clone(),
             Record {
                 kind,
@@ -139,23 +150,25 @@ pub(super) fn read(
                 shard: shard.clone(),
                 parts: BTreeMap::new(),
             },
-        );
+        ));
     }
     ensure!(parts.len() == weights.len(), "orphan weight_map entry");
+    let named = |i: usize| shards[i].file == if shards.len() == 1 {
+        "model.safetensors".into()
+    } else {
+        format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len())
+    };
+    // Nothing is opened from the first wrong name on.
+    let mut headers = all_headers(dir, &shards[..(0..shards.len()).take_while(|&i| named(i)).count()]).into_iter();
     for (i, s) in shards.iter().enumerate() {
-        let expected = if shards.len() == 1 {
-            "model.safetensors".into()
-        } else {
-            format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len())
-        };
-        ensure!(s.file == expected, "invalid FITQ shard filename {}", s.file);
+        ensure!(named(i), "invalid FITQ shard filename {}", s.file);
         let mut cursor = 0;
         let mut used = false;
         let data_size = s
             .bytes
             .checked_sub(s.data_offset)
             .context("invalid shard data_offset")?;
-        for (key, h) in headers(dir, s).with_context(|| s.file.clone())? {
+        for (key, h) in headers.next().context("missing shard header")?.with_context(|| s.file.clone())? {
             let [start, end] = h.data_offsets;
             ensure!(
                 start == cursor && end > start && end <= data_size,
@@ -181,9 +194,9 @@ pub(super) fn read(
                 continue;
             }
             let p = parts
-                .remove(&key)
+                .remove(key.as_str())
                 .with_context(|| format!("unindexed tensor {key}"))?;
-            let record = records.get_mut(p.owner).context("missing part owner")?;
+            let record = &mut records[p.owner].1;
             ensure!(record.shard == s.file, "wrong shard for {key}");
             ensure!(
                 h.dtype == p.dtype && h.shape == p.shape,
@@ -217,8 +230,8 @@ pub(super) fn read(
     ensure!(
         parts.is_empty(),
         "missing FITQ part {:?}",
-        parts.keys().next()
+        parts.keys().min()
     );
     let shard_files = shards.into_iter().map(|s| s.file).collect();
-    Ok((records, shard_files))
+    Ok((records.into_iter().collect(), shard_files))
 }

@@ -4,7 +4,7 @@ use serde::{
     de::{Error, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
-use serde_json::Value;
+use serde_json::{map::Entry, Value};
 use std::fmt;
 
 struct Unique(Value);
@@ -45,10 +45,10 @@ impl<'de> Deserialize<'de> for Unique {
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Unique, A::Error> {
                 let mut values = serde_json::Map::new();
                 while let Some((k, Unique(v))) = a.next_entry::<String, Unique>()? {
-                    if values.contains_key(&k) {
-                        return Err(A::Error::custom(format!("duplicate key {k}")));
-                    }
-                    values.insert(k, v);
+                    match values.entry(k) {
+                        Entry::Vacant(entry) => entry.insert(v),
+                        Entry::Occupied(entry) => return Err(A::Error::custom(format!("duplicate key {}", entry.key()))),
+                    };
                 }
                 Ok(Unique(Value::Object(values)))
             }
