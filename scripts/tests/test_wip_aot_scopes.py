@@ -1906,8 +1906,8 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     fitq = "ling33_unclamped:k4fq2-fitq;ling33_post10:k4fq2-fitq"
     mixed = f"{fitq};ling33:fp8;ling33_post10:fp8"
 
-    def both_checks(present, scope):
-        path.write_text(json.dumps({"programs": [*programs, *({"family": "native_attention", "name": n} for n in present)]}))
+    def both_checks(present, scope, base_programs=programs):
+        path.write_text(json.dumps({"programs": [*base_programs, *({"family": "native_attention", "name": n} for n in present)]}))
         share = tmp_path / "root/share"
         share.mkdir(parents=True, exist_ok=True)
         (share / "PROGRAMS.json").write_bytes(path.read_bytes())
@@ -1939,9 +1939,10 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     ):
         trimmed = {"programs": [p for p in programs if p["name"] != missing]}
         assert not wip.ling33_manifest_ok(trimmed), missing
-        path.write_text(json.dumps(trimmed), encoding="utf-8")
-        with pytest.raises(ValueError, match="cannot seal coordinator slot for ling33"):
-            wip.check_programs("ling33", path)
+        for scope in (fitq, mixed):
+            for check in both_checks(names, scope, trimmed["programs"]):
+                with pytest.raises(ValueError, match="SM120 Ling-3.3"):
+                    check()
 
     # Explicit _sm170 + _sm188 entries also pass; dropping _sm188 fails closed.
     explicit = [
@@ -1957,7 +1958,9 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
                 "card_sm_count": sm,
             })
     assert wip.ling33_manifest_ok({"programs": explicit})
-    assert not wip.ling33_manifest_ok({"programs": [p for p in explicit if not p["name"].endswith("_sm188")]})
+    for check in both_checks((), fitq, [p for p in explicit if not p["name"].endswith("_sm188")]):
+        with pytest.raises(ValueError, match="SM120 Ling-3.3"):
+            check()
 
     # Forbidden m128 INT8 dense decode entry fails closed.
     bad_m128 = [*programs, {
