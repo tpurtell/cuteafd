@@ -37,6 +37,10 @@ pub fn conv_commit_bytes(slots: usize) -> usize {
     (3 * slots * 4).max(256)
 }
 
+/// Why BMS KV pages serve LFM3 without its drafter.
+pub const NO_BMS: &str = "the LFM3 drafter does not run over BMS KV pages (i4m, i8:i4m); set SPECULATOR=off or another \
+    GQA_KV_CACHE";
+
 /// Why two cards serve LFM3 without its drafter.
 pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied embedding and output head are split by \
     vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
@@ -133,7 +137,6 @@ pub fn drafts_at(position: usize, block: usize, positions: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
 
     fn target() -> (Config, serde_json::Value) {
         let checkpoint = crate::families::lfm3::tests::synthetic_checkpoint();
@@ -145,10 +148,7 @@ mod tests {
     /// Headers and `config.json` of the published drafter; no payload is read.
     fn snapshot(config: &serde_json::Value) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
-        let cfg = GlmDflashConfig::from_native_value(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config(), 0).unwrap();
-        write_safetensors(&dir.path().join("model.safetensors"),
-            &cfg.tensor_shapes().iter().map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+        crate::families::lfm3::testing::write_drafter(dir.path(), config);
         dir
     }
 

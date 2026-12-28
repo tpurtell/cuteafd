@@ -40,6 +40,9 @@ pub(super) fn layout(
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")),
     )?;
+    // Before the programs of a BMS layout are asked for: the reason is the drafter, not a missing program.
+    ensure!(opts.lfm3_drafter_snapshot.is_none() || opts.lfm3_kv.full.bms_layout().is_none(),
+        "{}", crate::families::lfm3::draft::NO_BMS);
     let programs::Inventory {
         rows,
         head_rows: heads,
@@ -88,11 +91,12 @@ pub(super) fn layout(
         peer_host_hooks: peer_graph_host_hooks(),
         drafter: opts.lfm3_drafter_snapshot.is_some(),
     };
-    // Two cards are refused here by reason: the drafter reads the whole tied table on its own card.
+    // Two cards are refused here by reason: the drafter reads the whole tied table on its own card. Its rings are
+    // FP8, as `serve-lfm3` keeps them; `DRAFT_KV_CACHE` does not apply to LFM3.
     let drafter = opts.lfm3_drafter_snapshot.as_deref().map(|snapshot| {
         crate::families::lfm3::draft::Drafter::open_at(&model.config, &input.checkpoint().snapshot,
             &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots, sequences: slots,
-                fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_format(), sms: opts.coordinator_sms(0) as usize })
+                fp8: opts.lfm3_draft_fp8, kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8.into(), sms: opts.coordinator_sms(0) as usize })
     }).transpose()?;
     let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
     let geometry = model
