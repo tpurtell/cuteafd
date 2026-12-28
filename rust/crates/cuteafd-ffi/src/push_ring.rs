@@ -182,6 +182,44 @@ fn release_push_ring_mapping(
     rc
 }
 
+/// A live host mapping page-locked for CUDA (`cudaHostRegister`), owned by someone else.
+/// `unregister` gives the page lock up; dropping it without that keeps the lock for the
+/// process, which is right whenever a copy into the mapping may still run.
+pub struct RegisteredHostMapping<'a> {
+    library: &'a NativeLibrary,
+    ptr: *mut c_void,
+}
+
+impl<'a> RegisteredHostMapping<'a> {
+    /// Fails with CUDA's error if the registration is refused.
+    ///
+    /// # Safety
+    /// `ptr..ptr + bytes` stays mapped until `unregister` returned, or for the process.
+    pub unsafe fn register(library: &'a NativeLibrary, ptr: *mut c_void, bytes: usize, tag: crate::memory_ledger::Tag) -> Result<Self> {
+        type Register = unsafe extern "C" fn(*mut c_void, usize, u32, *const std::ffi::c_char) -> i32;
+        let owner = CString::new(tag.owner).context("owner contains NUL")?;
+        // SAFETY: the caller's contract; the owner string lives through the call.
+        let status = unsafe {
+            let register: Symbol<Register> = library.lib.get(b"cuteafd_register_host_mapping")?;
+            register(ptr, bytes, tag.kind.as_raw(), owner.as_ptr())
+        };
+        library.status_to_result("cuteafd_register_host_mapping", status)?;
+        Ok(Self { library, ptr })
+    }
+
+    /// # Safety
+    /// No CUDA copy into or out of the mapping is queued or running.
+    pub unsafe fn unregister(self) -> Result<()> {
+        type Unregister = unsafe extern "C" fn(*mut c_void) -> i32;
+        // SAFETY: the library exposes this native ABI signature; the caller's contract.
+        let status = unsafe {
+            let unregister: Symbol<Unregister> = self.library.lib.get(b"cuteafd_unregister_host_mapping")?;
+            unregister(self.ptr)
+        };
+        self.library.status_to_result("cuteafd_unregister_host_mapping", status)
+    }
+}
+
 impl Drop for RegisteredRing<'_> {
     fn drop(&mut self) {
         if self.library.is_quarantined_after_failed_drain() {

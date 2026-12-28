@@ -188,7 +188,8 @@ impl ArenaRegistrar for NativeArenaRegistrar {
 pub const fn phase1_responder_access(owner: RemoteArenaOwner) -> RemoteArenaAccess {
     match owner {
         // KV arena: LOCAL_WRITE | REMOTE_READ | REMOTE_WRITE (RFC B3).
-        RemoteArenaOwner::Kv => RemoteArenaAccess::KV_ARENA,
+        // The expert pull's ring is read, and its orders page written, by the coordinator.
+        RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => RemoteArenaAccess::KV_ARENA,
         // Engram arena is always populated on Spark prior to RDMA registration and
         // exposed strictly as immutable REMOTE_READ-only (RFC §1, §4b).
         RemoteArenaOwner::Engram => RemoteArenaAccess::ENGRAM_SERVING,

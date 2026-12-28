@@ -4,7 +4,7 @@ use crate::shared::memory::row_window::RowWindow;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -370,7 +370,7 @@ impl<'a> WindowWeights<'a> {
             WindowWeightsBackend::Trellis { wkv, .. } => {
                 ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], owner_rows(unit as usize, step)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes_for(self.library, &[CoreSpec::of(WKV, wkv)?], owner_rows(unit as usize, step)))?;
                 Ok(scratch + cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
                     rows, unit as usize, &(0..layers).collect::<Vec<_>>(), None,
                 )?.bytes())
@@ -404,14 +404,13 @@ impl<'a> WindowWeights<'a> {
     pub fn on_storage(&self, storage: std::rc::Rc<WindowStorage<'a>>) -> Result<WindowWave<'_, 'a>> {
         let plane = storage.planes.iter().position(|p| p.layer == self.layer)
             .context("window storage has no plane for this layer")?;
-        ensure!(
-            matches!(
-                (&storage.backend, &self.backend),
-                (WindowStorageBackend::Fp8 { .. }, WindowWeightsBackend::Fp8 { .. })
-                    | (WindowStorageBackend::Trellis(_), WindowWeightsBackend::Trellis { .. })
-            ),
-            "window storage backend differs from weights"
-        );
+        match (&storage.backend, &self.backend) {
+            (WindowStorageBackend::Fp8 { .. }, WindowWeightsBackend::Fp8 { .. }) => {}
+            (WindowStorageBackend::Trellis(core), WindowWeightsBackend::Trellis { wkv, .. }) => {
+                core.ensure_bound(wkv)?;
+            }
+            _ => anyhow::bail!("window storage backend differs from weights"),
+        }
         ensure!(storage.input.buffer.device_id == self.device_id()?,
             "window storage device differs");
         let unit = storage.unit;
@@ -650,7 +649,7 @@ impl<'a> WindowStorage<'a> {
     ) -> Result<std::rc::Rc<Self>> {
         ensure!(unit >= 1 && unit <= rows && rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096)
             && layers.iter().all(|&l| l < 40), "invalid window storage of {rows} rows, {unit}-row units, layers {layers:?}");
-        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], owner_rows(unit, step), Tag::workspace("v41/window-proposal"))?;
+        let shared = CoreScratch::new_for(library, &[CoreSpec::of(WKV, wkv)?], owner_rows(unit, step), Tag::workspace("v41/window-proposal"))?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, None)?,

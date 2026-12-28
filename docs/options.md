@@ -1859,6 +1859,17 @@ these are not `KEY=VALUE` launch-config keys.
 | `MIMO_SNAPSHOT_WAIT` | `off` | `on`, `off` | MiMo snapshot wait. |
 | `MIMO_PREFILL_CHUNK_S` | unset | seconds | MiMo prefill chunk time. |
 
+`EXPERT_SWAP_BOUNDARY` (`--expert-swap-boundary`, values `off`, `static`, `on`;
+default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash daemon CLI/environment
+option, not a `KEY=VALUE` launcher config key yet. `off` keeps v10 whole-layer
+onboarding unchanged; `static` enables balanced partial-layer RTX expert caching
+overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 checkpoints
+(prefill stays unmasked on Sparks); `on` adds step-boundary lossless online expert
+swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` is GLM-5.3-Flash
+FITQ 2.0 1×RTX + Sparks only and currently fails closed when combined with a
+drafter/speculation until Step 4 residency-independent combine preserves strict
+bitwise `spec == decode` invariance). Other families and unknown values fail closed.
+
 ## Memory and pools
 
 One memory policy covers every family
@@ -2105,6 +2116,10 @@ FITQ 2.0 INT8 programs use one activation scale per row and 128 columns. In `fit
 | `auto` (default) | INT8 where its quality is checked and the installed package has the programs. Today that is FITQ on GLM Flash and Qwen4 MoE, FITQ 2.0 packages of Hy4-flash, GLM-5.4, Muse-Glimmer FITQ2-K6 (which refuses to start when required Glimmer A8 programs are missing, with no 16-bit fallback; set `EXL3_PREFILL=exact` or `core:exact` to run 16-bit prefill), and DeepSeek V4.1's EXL3 checkpoints on launches without Sparks. Everything else prefills at 16 bits. |
 | `int8` | INT8, or the launch is refused. `cuteafd plan`, and so `./run.sh --dry-run`, refuses it for every family and checkpoint without INT8 prefill, with or without Sparks, and for an RTX expert package without the programs. The server refuses the same before it loads any weight. The message names the model. It never falls back to 16 bits. |
 | `exact` | 16 bits, with one exception: beside INT8 decode, routed experts can still run INT8 in short prefill steps ([how a step picks its program](#fitq-int8-decode)). |
+
+Hy4-flash split-K decode programs cover at most 128 rows. Larger `DECODE_ROWS` values are refused for every
+`EXL3_PREFILL` mode. At `DECODE_ROWS=128`, FITQ 2.0 experts still use INT8 under `auto` for prefill steps above
+128 rows when the programs are installed.
 
 To set the dense core and the routed experts apart, give `part:mode` items separated by commas, such as
 `EXL3_PREFILL=core:int8,rtx:exact`. The parts are `core`, `rtx` and `sparks`, and the modes are `auto`, `int8` and

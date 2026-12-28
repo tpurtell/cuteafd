@@ -229,6 +229,8 @@ pub fn context_workspace_rows(cfg: &GlmNextConfig, extent: u64, rows: u64, decod
     out.extend((0..lanes).map(|_| ("commit blocks", 3 * 3 * context_commit_units(rows) * 8)));
     // The staging view's identity pool-page map (the prefill index expansion reads it).
     out.push(("staging pool map", extent.div_ceil(256) * 4));
+    // lse_combine2 still requires a device pointer when the sink is disabled.
+    out.push(("disabled sink", 0));
     out
 }
 
@@ -2417,10 +2419,12 @@ pub mod tests {
             (32768, 32896, 4096));
         assert_eq!(buffers.lanes, 1);
         let workspace = context_workspace(&cfg, 1 << 20, 4096, 3, context);
+        let (sink, workspace) = workspace.split_last().unwrap();
+        assert_eq!(*sink, ("disabled sink", 0));
         assert_eq!(workspace.len(), 11);
         assert_eq!(workspace[workspace.len() - 2].1, 3 * 3 * 9 * 8);
         assert_eq!(workspace.last().unwrap().1, (1 << 20) / 256 * 4);
-        assert_eq!(buffers.workspace_bytes, workspace.iter().map(|&(_, bytes)| bytes.max(256)).sum::<u64>());
+        assert_eq!(buffers.workspace_bytes, 256 + workspace.iter().map(|&(_, bytes)| bytes.max(256)).sum::<u64>());
         let demands = buffers.demands().unwrap();
         for gpu in 0..2 {
             let bytes = |group: &str| demands.iter().find(|d| d.gpu == gpu && d.group == group).unwrap().bytes;

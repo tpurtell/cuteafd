@@ -391,6 +391,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             baselines.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: 0 }));
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
+        anyhow::ensure!(
+            !options.expert_swap_boundary.is_online() || !speculation,
+            "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance; \
+             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
+        );
         let mut inputs = glmf::GlmfInputs { native_core: core_charge.as_ref(), decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), spark_reply_format: options.resolved_spark_reply_format(false), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), attention, cfg: &cfg, layers: cfg.layers, local_tp2_exl3: local_tp2_exl3 && core.projections.is_empty(), gpus: baselines, pending_code,
             headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("glm5_flash"), spark_ranks, prefill_lanes: lanes, prefill_rows: rows,
@@ -491,18 +497,19 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         if fitq.is_none() && !process.push_required {
             process.mount_load = Some(glmf::admission::mount_load(checkpoint, ranks)?);
         }
-        if inputs.expert_swap_boundary.is_static() {
+        if inputs.expert_swap_boundary.is_enabled() {
+            let mode = inputs.expert_swap_boundary;
             anyhow::ensure!(
                 fitq.is_some(),
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 checkpoint"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 checkpoint"
             );
             anyhow::ensure!(
                 ranks == 1,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires 1 coordinator GPU (got {ranks})"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {ranks})"
             );
             anyhow::ensure!(
                 spark_ranks > 0,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires Spark workers"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires Spark workers"
             );
         }
         let selected = if let Some((view, _)) = fitq {
@@ -511,8 +518,15 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
         };
         if let Some(cache) = &selected.static_expert_cache {
+            let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+                format!(
+                    ", pull_area_bytes={}, k_stage={}",
+                    o.pull_area_raw_bytes, o.k_stage
+                )
+            });
             notes.push(format!(
-                "EXPERT_SWAP_BOUNDARY=static: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}",
+                "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+                cache.plan.boundary,
                 selected.working.rtx_layers.len(),
                 cache.partial_layer_ids.len(),
                 cache.plan.cached_expert_count,

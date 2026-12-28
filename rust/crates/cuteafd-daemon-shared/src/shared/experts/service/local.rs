@@ -1719,9 +1719,21 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let mut pending_steady_log = false;
     let profile_queue = std::env::var("CUTEAFD_EXPERT_TIMING").is_ok_and(|value| value == "1");
     let mut prefill_overlap_high_water = 1usize;
+    // Expert pull (#1518): does nothing unless the coordinator attached the export arena.
+    // Retains owning Spark source handles (e.g. `Rc<Vec<Exl3Weights>>`) and proves copy-stream
+    // quiescence via `drain_for_teardown` before `weights` can be dropped.
+    let (export_layers, export_owners) = weights.export_layers();
+    let mut export = super::pull_export::Export::new(
+        &library,
+        Arc::clone(&_retained_remote_arenas),
+        config.rank as u8,
+        export_layers,
+        export_owners,
+    );
     let result = (|| -> Result<()> { loop {
         fatal_wake.check_fatal()?;
         let mut progressed = false;
+        export.step(false, executions.iter().any(Execution::has_staged), last_activity);
         for (owner, execution) in executions.iter_mut().enumerate() {
             progressed |= queues.complete_ready(owner, execution)?;
         }
@@ -1763,6 +1775,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             }
         }
         let waiting = !progressed
+            && !export.busy()
             && !connections.is_empty()
             && last_activity.elapsed() >= idle_spin;
         let wait_index = waiting.then(|| idle_cursor % connections.len());
@@ -1776,6 +1789,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             let mut executed = false;
             let mut intake_blocked = false;
             let mut received = false;
+            let mut decode_replied = false;
             let wait = (intake == 0 && !executions.iter().any(Execution::has_staged)
                 && wait_index == Some(index)).then_some(idle_wait);
             let mut serve = Serve { config: &config, executor_id, resident: &resident,
@@ -1793,6 +1807,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         holding[index].pop_front();
                         queues.release(unit)?;
                         executed = true;
+                        decode_replied = unit.owner < owners.decode.len() && holding[index].is_empty();
                         Ok(true)
                     }),
                     _ => Ok(false),
@@ -1874,6 +1889,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     }
                 })
             };
+            if decode_replied { export.step(true, false, last_activity); }
             match result {
                 Ok(processed) => {
                     progressed |= processed;
@@ -2026,6 +2042,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     for execution in &executions {
         crate::shared::decode_graph::fatal_drain(execution.synchronize(), "Spark owner teardown");
     }
+    crate::shared::decode_graph::fatal_drain(export.drain_for_teardown(), "Spark expert export teardown");
     result
 }
 

@@ -27,7 +27,7 @@
 use crate::shared::memory::Tag;
 use crate::shared::fp8_linear;
 use crate::shared::memory::DeviceAllocation;
-use crate::shared::memory::device::{Allocation, Device, DeviceOwner};
+use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::peer_split::{PeerExchange, DIRECT};
 use super::gqa_tp2::GqaHeadSplit;
 use std::rc::Rc;
@@ -51,8 +51,12 @@ pub type Dev<'a> = DeviceAllocation<'a>;
 mod allocation;
 #[path = "dflash_context.rs"]
 pub mod context_split;
+#[path = "dflash_dflash2.rs"]
+mod dflash2;
 #[path = "dflash_ling33.rs"]
 mod ling33;
+#[path = "dflash_ml4.rs"]
+mod ml4;
 pub use ling33::ling33_push_staging;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "dflash_physical_fixtures.rs"]
@@ -186,59 +190,140 @@ pub use super::weights::Weight as DraftWeight;
 pub struct DraftLayer<'a> {
     input_norm: Dev<'a>,
     post_norm: Dev<'a>,
-    body: LayerBody<'a>,
     pub attention: DraftAttention<'a>,
     gate_up: DraftWeight<'a>,
     down: DraftWeight<'a>,
 }
 
-/// What surrounds a draft layer's attention and MLP: DFlash2's two-tap grouped
-/// dynamic convolutions, or (mtp_dspark) plain pre-norm residual blocks.
-enum LayerBody<'a> {
-    Dflash { attn_conv: DraftWeight<'a>, attn_base: Dev<'a>, mlp_conv: DraftWeight<'a>, mlp_base: Dev<'a> },
-    Plain,
+/// Output of [`DraftSteps::run_head`]: how many tokens were written into `head.tokens` and the
+/// optional device buffer of per-token F32 scores to land right behind them.
+pub struct HeadOutput {
+    pub drafted: usize,
+    pub scores: Option<CuteafdDeviceBuffer>,
 }
 
-/// The drafted rows' head after the target's vocabulary head: DFlash2's top-16
-/// candidate selector, or mtp_dspark's soft cap and recurrent Markov head.
-pub enum DraftHeadOps<'a> {
-    Peer,
-    /// The head of the drafter's [`DraftSteps`].
-    Steps,
-    Selector { projection: DraftWeight<'a>, predecessor: Dev<'a>, successor: Dev<'a> },
-    RnnMarkov { softcap: f32, embedding: Dev<'a>, joint_w: Dev<'a>, joint_b: Dev<'a>, output: Dev<'a>,
-        norms: Dev<'a>, rank: usize },
+/// Rank-split inputs for TP2 head-split forward (GQA DFlash2 and ML4 dSpark TP2).
+pub enum Tp2Input<'t, 'a> {
+    Gqa { positions: &'t [i64], tables: &'t [i32], sequences: usize, max_keys: usize },
+    Mla {
+        context: &'t MlaContext<'a>,
+        lead_batches: &'t [Vec<cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch>],
+        sequences: &'t [DraftSeq],
+    },
 }
 
-/// The kernels of a kind that brings its own, in four steps. The drafter keeps what every kind shares: the rings and
-/// their pages, the window marks, the staged taps, the block's input rows, the bridge to another card, the landing and
-/// the timing. It also keeps the weights its structs have a place for (the FC and its norm, the layers' norms and
-/// attention weights, the final norm); a kind's steps hold its programs and what is left of its weights.
-///
-/// Ling-3.3's drafter is the first user (#1396). DFlash2 and Mistral Large 4's block drafter still run through the arms
-/// in this file; each of them has the same four steps.
+/// Every drafter kind's kernels, in four steps: fuse, write context, layer, and head.
+/// The drafter keeps what every kind shares: the rings and their pages, the window marks, the
+/// staged taps, the block's input rows, the bridge to another card, the landing and the timing.
+/// It also keeps the weights its structs have a place for (the FC and its norm, the layers' norms
+/// and attention weights, the shared FFN, the final norm); each kind's steps hold its programs
+/// and the rest of its weights.
 pub trait DraftSteps<'a> {
     /// What the head leaves beside its tokens.
     fn score(&self) -> cuteafd_core::HeadScore;
+    /// True for a token-only drafter whose head emits neither selector features nor scores.
+    fn token_only(&self) -> bool { false }
+    /// True for a TP2 peer rank that owns no vocabulary/selection head.
+    fn is_peer(&self) -> bool { false }
+    /// True if this kind supports packed variable-depth head compaction (`depths: Some(...)`).
+    fn supports_packed_depths(&self) -> bool { false }
+    /// Number of rotary axes staged per row in `context_positions` (3 for M-RoPE, 1 for 1D RoPE).
+    fn rotary_axes(&self) -> usize { 3 }
     /// Fuse: `fused_norm` rows `0..rows` from the tapped rows `first..first + rows`.
     fn fuse(&self, drafter: &DflashDrafter<'a>, first: usize, rows: usize) -> Result<()>;
+    /// Preflight an MLA context update before staging metadata or mutating caches.
+    fn check_context(&self, _drafter: &DflashDrafter<'a>, _context: &MlaContext<'a>, _rows: usize) -> Result<()> {
+        Ok(())
+    }
     /// Write context: the ring records of layer `layer` for the fused rows `0..rows`. The drafter has staged their ring
-    /// rows for this layer in the context's `slots` (I64, -1 writes nothing) and their rotary positions on three axes in
-    /// its `context_positions` (I64 `[rows, 3]`).
+    /// rows for this layer in the context's `slots` (I64, -1 writes nothing) and their rotary positions on
+    /// [`Self::rotary_axes`] axes in its `context_positions`.
     fn write_context(&self, drafter: &DflashDrafter<'a>, context: &MlaContext<'a>, layer: usize, rows: usize) -> Result<()>;
-    /// What [`Self::layer`] would refuse, before anything of the round is launched.
+    /// Write context for MLA with host physical slots (used by context-split scatter).
+    fn write_context_slots(&self, drafter: &DflashDrafter<'a>, context: &MlaContext<'a>, layer: usize,
+        rows: usize, _slots: &[i64]) -> Result<()> {
+        self.write_context(drafter, context, layer, rows)
+    }
+    /// Write context for GQA ring layers.
+    fn write_gqa_context(&self, _drafter: &DflashDrafter<'a>, _context: &GqaContext<'a>, _layer: usize, _rows: usize) -> Result<()> {
+        anyhow::bail!("GQA context write requested on a non-GQA drafter")
+    }
+    /// Optional post-embedding fixup on `work.h` before layer 0 (ML4 position-specific masks).
+    fn prepare_block_input(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>, _sequences: usize) -> Result<()> {
+        Ok(())
+    }
+    /// What [`Self::layer`] / [`Self::mla_layer`] would refuse, before anything of the round is launched.
     fn check_layer(&self, drafter: &DflashDrafter<'a>, work: &Workspace<'a>, layer: usize,
         chunk: &cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch) -> Result<()>;
-    /// One layer over the block rows of `chunk`: from the stream `h` to the stream `h`, attention over ring and block and
-    /// the body. The first layer starts from the block's input in `h`; the last one leaves the final norm's rows in `n`.
+    /// One layer over a single MLA chunk of block rows.
     fn layer(&self, drafter: &DflashDrafter<'a>, work: &Workspace<'a>, layer: usize,
         chunk: &cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch) -> Result<()>;
+    /// One layer over all MLA chunks of a round (`rows = sequences * block`).
+    /// Default runs [`Self::layer`] chunk by chunk (Ling-3.3); DFlash2 and ML4 run their
+    /// full-batch pre/post layer body around the chunked MLA attention loop.
+    fn mla_layer(&self, drafter: &DflashDrafter<'a>, work: &Workspace<'a>, layer: usize, _rows: usize,
+        chunks: &[cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch]) -> Result<()> {
+        for chunk in chunks {
+            self.layer(drafter, work, layer, chunk)?;
+        }
+        Ok(())
+    }
+    /// One layer over a GQA batch (`sequences * block` rows).
+    fn gqa_layer(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>, _context: &GqaContext<'a>,
+        _layer: usize, _sequences: usize, _max_keys: usize) -> Result<()> {
+        anyhow::bail!("GQA forward layer requested on a non-GQA drafter")
+    }
+    /// Two-card head-split forward across all layers (GQA TP2 and ML4 TP2).
+    fn forward_tp2(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>,
+        _split: &GqaHeadSplit<'a, DflashDrafter<'a>>, _input: Tp2Input<'_, 'a>) -> Result<()> {
+        anyhow::bail!("this drafter does not support TP2 head-split forward")
+    }
+    fn tp2_attention_partial_gqa(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>,
+        _layer: usize, _sequences: usize, _max_keys: usize) -> Result<()> {
+        anyhow::bail!("this drafter does not support GQA TP2 attention partial")
+    }
+    fn tp2_attention_partial_mla(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>,
+        _context: &MlaContext<'a>, _layer: usize,
+        _chunks: &[cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch]) -> Result<()> {
+        anyhow::bail!("this drafter does not support MLA TP2 attention partial")
+    }
+    fn tp2_ffn_partial(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>,
+        _layer: usize, _rows: usize, _delta: *const c_void) -> Result<()> {
+        anyhow::bail!("this drafter does not support TP2 FFN partial")
+    }
+    fn tp2_finish_layer(&self, _drafter: &DflashDrafter<'a>, _work: &Workspace<'a>,
+        _layer: usize, _rows: usize, _delta: *const c_void) -> Result<()> {
+        anyhow::bail!("this drafter does not support TP2 layer finish")
+    }
     /// Head: the tokens of `sequences` blocks into the head workspace's `tokens`, from the target's logits in its
     /// `logits`, the rows in `n` and the anchors. Returns the buffer of the scores, one F32 for each token, if
     /// [`Self::score`] has any.
     fn head(&self, drafter: &DflashDrafter<'a>, work: &Workspace<'a>, sequences: usize) -> Result<Option<CuteafdDeviceBuffer>>;
+    /// Full head step including target-head projection and optional packed-depth compaction.
+    #[allow(clippy::too_many_arguments)]
+    fn run_head(&self, drafter: &DflashDrafter<'a>, work: &mut Workspace<'a>, sequences: usize,
+        packed_offsets: Option<&[u32]>, target_head: &HeadCall<'_>, serving: bool,
+        landing_guard: &mut LandingDmaGuard<'a>) -> Result<HeadOutput> {
+        let _ = (packed_offsets, landing_guard);
+        let rows = sequences * drafter.cfg.block;
+        let s = drafter.stream;
+        let head_span = drafter.timing.begin("head_topk", None, rows, s)?;
+        drafter.launch_target_head(work, target_head, work.n.buffer.ptr, rows, serving)?;
+        drafter.timing.end(head_span, s)?;
+        let steps_span = drafter.timing.begin("steps_head", None, rows, s)?;
+        let scores = self.head(drafter, work, sequences)?;
+        drafter.timing.end(steps_span, s)?;
+        Ok(HeadOutput { drafted: sequences * drafter.cfg.drafts(), scores })
+    }
     /// The weights and workspaces the steps hold themselves, by name, for the receipts of the drafter's memory.
-    fn owners(&self) -> Vec<(String, &Dev<'a>)>;
+    fn owners(&self) -> Vec<(String, &Dev<'a>)> { Vec::new() }
+    /// Emit every receipt owned by these steps (including `DraftWeight`s with scales).
+    fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
+        for (name, owner) in self.owners() {
+            owner.inventory(inventory, &name)?;
+        }
+        Ok(())
+    }
 }
 
 /// The rotary positions of a context update on three axes: the rows' places in the sequence on every axis, or what the
@@ -280,27 +365,10 @@ pub struct GqaAttention<'a> {
 
 #[allow(dead_code)]
 pub struct MlaAttention<'a> {
-    /// None for a kind that launches its attention in its [`DraftSteps`].
-    program: Option<cuteafd_ffi::mla_draft::MlaDraft<'a>>,
     qkv_a: Dev<'a>, q_norm: Dev<'a>, kv_norm: Dev<'a>,
     q_b: Dev<'a>, uk: Dev<'a>, uv: Dev<'a>, output: Dev<'a>,
     pub fp8_scales: Option<[Dev<'a>; 5]>,
     cache: Dev<'a>, page_table: Dev<'a>,
-}
-
-impl<'a> MlaAttention<'a> {
-    fn program(&self) -> Result<&cuteafd_ffi::mla_draft::MlaDraft<'a>> {
-        self.program.as_ref().context("this drafter launches its attention in its steps")
-    }
-
-    fn weights(&self) -> cuteafd_ffi::mla_draft::MlaDraftWeights {
-        cuteafd_ffi::mla_draft::MlaDraftWeights { qkv_a: self.qkv_a.buffer,
-            q_a_norm: self.q_norm.buffer, kv_a_norm: self.kv_norm.buffer,
-            q_b: self.q_b.buffer, uk: self.uk.buffer, uv: self.uv.buffer, output: self.output.buffer,
-            fp8_scales: self.fp8_scales.as_ref().map(|scales| cuteafd_ffi::mla_draft::MlaDraftScales {
-                qkv_a: scales[0].buffer, q_b: scales[1].buffer, uk: scales[2].buffer,
-                uv: scales[3].buffer, output: scales[4].buffer }) }
-    }
 }
 
 /// Admitted native MLA arenas, consumed into the common executor's owners.
@@ -338,9 +406,7 @@ impl<'a> MlaDraftStorage<'a> {
             ensure!(selector_bytes == expected("topk_workspace")?,
                 "MLA draft top-k workspace disagrees with admission");
             let drafted = layout.capacity().block_rows - layout.capacity().max_batch_sequences;
-            let native_bytes = if layout.kind() == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2 {
-                library.dflash_topk_workspace_width(drafted, layout.kind().selector_top_k())?
-            } else { library.glm_dflash_topk_workspace(drafted)? };
+            let native_bytes = library.dflash_topk_workspace_width(drafted, layout.parts().selector_top_k)?;
             ensure!(native_bytes.max(256) == selector_bytes,
                 "MLA draft native top-k workspace disagrees with admission");
         }
@@ -642,7 +708,7 @@ impl Drop for MlaPageLease<'_, '_> {
 /// `landing` bytes are never overwritten or freed while queued DMA reads or
 /// writes them. On the normal path, `disarm()` runs immediately after
 /// `round.wait(stream)` succeeds (zero steady-state overhead).
-struct LandingDmaGuard<'a> {
+pub struct LandingDmaGuard<'a> {
     library: &'a NativeLibrary,
     stream: *mut c_void,
     armed: bool,
@@ -782,24 +848,6 @@ struct MlaWorkspace<'a> {
     query: Dev<'a>, q_residual: Option<Dev<'a>>, attention: Dev<'a>, lse: Dev<'a>,
     scratch: Dev<'a>, lengths: Dev<'a>, query_offsets: Dev<'a>,
     slots: Dev<'a>, positions: Dev<'a>, inverse_frequencies: Dev<'a>,
-}
-
-impl MlaWorkspace<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn batch(&self, context: &MlaContext<'_>, layer: &MlaAttention<'_>, rows: usize,
-        requests: usize, page_table_width: usize, x: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer,
-        slots: CuteafdDeviceBuffer, positions: CuteafdDeviceBuffer) -> Result<cuteafd_ffi::mla_draft::MlaDraftBatch> {
-        let program = layer.program()?;
-        Ok(cuteafd_ffi::mla_draft::MlaDraftBatch { rows, requests, page_table_width,
-            cache_pages: layer.cache.buffer.bytes / (64 * program.cache_format().record_bytes()), active_splits: program.splits(),
-            rotary_factor: context.cfg.rotary.attention_factor, attention_scale: context.cfg.attention_scale(),
-            x, slots, positions, inv_freq: self.inverse_frequencies.buffer, cache: layer.cache.buffer,
-            page_table: layer.page_table.buffer, lengths: self.lengths.buffer, query_offsets: self.query_offsets.buffer,
-            query: self.query.buffer, q_resid: self.q_residual.as_ref().map_or_else(Default::default, |b| b.buffer),
-            attention: self.attention.buffer,
-            lse: self.lse.buffer, output, producer_scratch: self.scratch.buffer,
-            attention_scratch: self.scratch.buffer, output_scratch: self.scratch.buffer })
-    }
 }
 
 impl<'a> Workspace<'a> {
@@ -1070,7 +1118,7 @@ pub enum TargetHead<'h> {
 }
 
 /// A resolved [`TargetHead`] inside a draft step.
-enum HeadCall<'h> {
+pub enum HeadCall<'h> {
     Bf16(*const c_void),
     Launch(&'h HeadLaunch<'h>),
 }
@@ -1118,14 +1166,12 @@ pub struct DflashDrafter<'a> {
     fc: DraftWeight<'a>,
     projections: cuteafd_ffi::draft_projection::DraftProjections<'a>,
     nvfp4_linear: Option<cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'a>>,
-    context_fc: Option<cuteafd_ffi::mla_draft::Ml4ContextProjection<'a>>,
     physical: Option<cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout>,
     pub head_split: Option<GqaHeadSplit<'a,DflashDrafter<'a>>>,
     hidden_norm: Dev<'a>,
     norm: Dev<'a>,
-    pub head_ops: DraftHeadOps<'a>,
-    /// The kernels of a kind that brings its own; None for the kinds that run through the arms in this file.
-    steps: Option<Box<dyn DraftSteps<'a> + 'a>>,
+    /// This drafter kind's four steps (fuse, write context, layer, head) and its own programs/weights.
+    steps: Box<dyn DraftSteps<'a> + 'a>,
     pub layers: Vec<DraftLayer<'a>>,
     /// [TAP_ROWS, taps * hidden] BF16: the last step's tapped rows.
     pub taps: Dev<'a>,
@@ -1136,11 +1182,6 @@ pub struct DflashDrafter<'a> {
     pub context: DraftContext<'a>,
     /// The mask token's embedding row.
     mask_row: Vec<u8>,
-    /// Position-specific mask rows [block - 1, hidden] BF16 (mtp_dspark); None
-    /// for drafters with one mask token.
-    mask_rows: Option<Dev<'a>>,
-    /// The recurrent Markov head's workspace (mtp_dspark).
-    markov_workspace: Option<Dev<'a>>,
     target_projection: TargetProjection,
     pub workspace: RefCell<Option<Workspace<'a>>>,
     startup_primed: Cell<bool>,
@@ -1308,47 +1349,14 @@ pub fn check_target_head_source(t: &SafetensorsTensorMetadata, hidden: usize, vo
 impl<'a> DflashDrafter<'a> {
     pub fn is_head_split(&self) -> bool { self.head_split.is_some() }
 
-    fn load_projections(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &DflashConfig,
-        representation: GlmDraftRepresentation, mla: bool, ml4: bool, sequences: usize)
-        -> Result<cuteafd_ffi::draft_projection::DraftProjections<'a>> {
-        let h = cfg.hidden;
-        let mut shapes = Vec::new();
-        match representation {
-            GlmDraftRepresentation::Bf16Only => {
-                if !mla && !ml4 {
-                    shapes.extend(cfg.projection_shapes());
-                } else {
-                    shapes.extend([(h, 2 * cfg.intermediate), (cfg.intermediate, h)]);
-                    if !ml4 {
-                        shapes.extend([(h * cfg.taps.len(), h), (h, cfg.conv_width()), (h, cfg.rank)]);
-                    }
-                }
-            }
-            GlmDraftRepresentation::Fp8Only => {}
-            GlmDraftRepresentation::Nvfp4W4a16 => {
-                ensure!(!mla && !ml4, "NVFP4 W4A16 drafter requires standard GQA DFlash2");
-                shapes.extend(cfg.bf16_projection_shapes(representation));
-            }
-        }
-        Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs, &shapes,
-            cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, cfg.block, sequences,
-                programs.capacities().decode_rows.unwrap_or(0)))?)
-    }
+    pub fn is_peer(&self) -> bool { self.steps.is_peer() }
 
-    fn load_nvfp4_linear(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &DflashConfig,
-        representation: GlmDraftRepresentation, mla: bool, ml4: bool, sequences: usize)
-        -> Result<Option<cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear<'a>>> {
-        if representation != GlmDraftRepresentation::Nvfp4W4a16 {
-            return Ok(None);
-        }
-        ensure!(!mla && !ml4, "NVFP4 W4A16 drafter requires standard GQA DFlash2");
-        let max_rows = cuteafd_ffi::draft_projection::batch_rows(
-            TAP_ROWS,
-            cfg.block,
-            sequences,
-            programs.capacities().decode_rows.unwrap_or(0),
-        );
-        Ok(Some(cuteafd_ffi::nvfp4_w4a16_linear::Nvfp4W4a16Linear::load(programs, max_rows)?))
+    fn load_projections_for(programs: &'a cuteafd_ffi::programs::Programs<'a>, shapes: &[(usize, usize)],
+        block: usize, sequences: usize)
+        -> Result<cuteafd_ffi::draft_projection::DraftProjections<'a>> {
+        Ok(cuteafd_ffi::draft_projection::DraftProjections::load(programs, shapes,
+            cuteafd_ffi::draft_projection::batch_rows(TAP_ROWS, block, sequences,
+                programs.capacities().decode_rows.unwrap_or(0)))?)
     }
 
     /// Whether NVFP4 W4A16 body projections have their zero-waste `*_live` twin bound
@@ -1370,531 +1378,11 @@ impl<'a> DflashDrafter<'a> {
         Ok(())
     }
 
-    /// The keyed selector prior (`family/dflash2/numerics`), or the generic
-    /// GLM-5.3 fit when the drafter ships none for this key.
     /// Drafts carry no per-token evidence (mtp_dspark's Markov head): the
     /// draft policy uses the pooled request-history prior.
-    pub fn token_only(&self) -> bool { matches!(self.head_ops, DraftHeadOps::RnnMarkov { .. }) }
+    pub fn token_only(&self) -> bool { self.steps.token_only() }
 
     pub fn max_batch_sequences(&self) -> usize { self.max_sequences }
-    /// Loads the drafter's weights from `file` (its safetensors bytes, see
-    /// [`prefetch`]) and allocates `slots` ring contexts; draft steps take up
-    /// to `max_sequences` sequences. `mask_row` is the target embedding of
-    /// the mask token. `fp8_rows` is how the FP8 GEMMs run (their scratch serves
-    /// it and the modes before it, see [`Self::set_draft_linear`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn load(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection, snapshot: &Path, file: Vec<u8>, stream: *mut c_void, slots: usize,
-        max_sequences: usize, mask_row: Vec<u8>, row_window: bool, representation: GlmDraftRepresentation,
-        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> Result<Self> {
-        Self::load_with(library, programs, target_projection, snapshot, file, stream, slots, max_sequences, mask_row,
-            row_window, representation, scales, fp8_rows, kv_cache,
-            |device, name, bytes| super::weights::standalone(library, device, name, bytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        snapshot: &Path, file: Vec<u8>, stream: *mut c_void, slots: usize, max_sequences: usize,
-        mask_row: Vec<u8>, row_window: bool, representation: GlmDraftRepresentation,
-        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
-        kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        let config = DflashConfig::read(snapshot)?;
-        Self::load_with_config(library, programs, target_projection, snapshot, &config, file, stream, slots,
-            max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache, allocate)
-    }
-
-    /// A caller that already selected its programs and owner budget from this config
-    /// must not reload config.json when installing the actual executor.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_with_config(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        target_projection: TargetProjection, snapshot: &Path, config: &DflashConfig, file: Vec<u8>,
-        stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>, row_window: bool,
-        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
-        kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        Self::load_rank(library, programs, target_projection, snapshot, config, Some(Rc::new(file)), stream,
-            slots, max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache.into(), 0, 1, &mut allocate)
-    }
-
-    /// Header-only requests use the same immutable-weight traversal as `load_with`.
-    /// `devices` are physical exchange devices; logical selector rank zero follows the head.
-    pub fn arena_requests(snapshot: &Path, representation: GlmDraftRepresentation,
-        devices: &[i32], head_rank: usize) -> Result<std::collections::BTreeMap<i32, Vec<(String, usize)>>> {
-        ensure!(matches!(devices.len(), 1 | 2) && head_rank < devices.len()
-            && devices.iter().all(|&id| id >= 0)
-            && (devices.len() == 1 || devices[0] != devices[1]), "invalid DFlash arena devices/head rank");
-        let mut requests = std::collections::BTreeMap::new();
-        for rank in 0..devices.len() {
-            let exchange_rank = if rank == 0 { head_rank } else { 1 - head_rank };
-            requests.insert(devices[exchange_rank],
-                super::weights::gqa_arena_requests(snapshot, representation, rank, devices.len())?);
-        }
-        Ok(requests)
-    }
-
-    /// Shared header-only MLA requests; all immutable weights live on the head
-    /// device even when the mutable context cache is split across two devices.
-    pub fn mla_arena_requests(snapshot: &Path, representation: GlmDraftRepresentation,
-        device: i32) -> Result<std::collections::BTreeMap<i32, Vec<(String, usize)>>> {
-        ensure!(device >= 0, "invalid MLA DFlash arena device");
-        Ok(std::collections::BTreeMap::from([(device,
-            super::weights::mla_arena_requests(snapshot, representation)?)]))
-    }
-
-    /// Reuses the target's peer exchange and cooperative streams; no extra transport owners.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_tp2(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        exchange: Rc<PeerExchange<'a>>) -> Result<Self> {
-        Self::load_tp2_on(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
-            row_window, representation, scales, fp8_rows, kv_cache, exchange, 0)
-    }
-
-    /// The target head may live on either exchange rank; keep its selector local.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_tp2_on(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        exchange: Rc<PeerExchange<'a>>, head_rank: usize) -> Result<Self> {
-        Self::load_tp2_on_with(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
-            row_window, representation, scales, fp8_rows, kv_cache, exchange, head_rank,
-            |device, name, bytes| super::weights::standalone(library, device, name, bytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_tp2_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        exchange: Rc<PeerExchange<'a>>,
-        allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        Self::load_tp2_on_with(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
-            row_window, representation, scales, fp8_rows, kv_cache, exchange, 0, allocate)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_tp2_on_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
-        exchange: Rc<PeerExchange<'a>>, head_rank: usize,
-        mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        let kv_cache = kv_cache.into();
-        ensure!(head_rank < 2 && library.cuda_get_device()? == exchange.device(head_rank),
-            "invalid DFlash head rank or current device");
-        let config = DflashConfig::read(snapshot)?;
-        let file = Rc::new(file);
-        let mut lead = Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file.clone()), exchange.stream(head_rank), slots,
-            max_sequences, mask_row.clone(), row_window, representation, scales, fp8_rows, kv_cache, 0, 2, &mut allocate)?;
-        let device = Device { library, id: exchange.device(1 - head_rank) };
-        let peer = device.own(|| Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file), exchange.stream(1 - head_rank), slots,
-            max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache, 1, 2, &mut allocate).map(Box::new))?;
-        let bytes = max_sequences * lead.cfg.block * lead.cfg.hidden * 2;
-        lead.head_split = Some(GqaHeadSplit::new(peer,exchange,head_rank,bytes,
-            [Tag::drafter_workspace("shared/dflash-reduce"),Tag::transport("shared/dflash-reduce")])?);
-        Ok(lead)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_rank(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection, snapshot: &Path,
-        config: &DflashConfig, file: Option<Rc<Vec<u8>>>, stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
-        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::WindowedPlaneKvLayout,
-        rank: usize, ranks: usize, allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<Self> {
-        let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
-        let source_cfg = DflashConfig { row_window, ..config.clone() };
-        if target_projection == TargetProjection::Bf16 {
-            source_cfg.require_bf16_head_supported()?;
-        }
-        let cfg = source_cfg.for_tp(ranks)?;
-        let projections = Self::load_projections(programs, &cfg, representation, false, false, max_sequences)?;
-        let nvfp4_linear = Self::load_nvfp4_linear(programs, &cfg, representation, false, false, max_sequences)?;
-        let capacity = GlmDraftCapacity::new(slots, max_sequences, cfg.block)?;
-        let layout = cfg.runtime_layout(representation, capacity)?;
-        let physical = cuteafd_loader_plan::draft_physical::GlmDflashPhysicalLayout::read_tp_with_config(
-            snapshot, &source_cfg, representation, capacity, library.sm_count()?, fp8_rows.code() as u8, kv_cache, rank, ranks)?;
-        tracing::info!(rank, ranks, resident_bytes = physical.owners().iter()
-            .map(|owner| owner.bytes).sum::<u64>(), resident_weight_bytes = physical.resident_weights().0,
-            kv_cache = kv_cache.label(), "DFlash shared readiness inventory");
-        ensure!(mask_row.len() == cfg.hidden * 2, "DFlash BF16 mask row has wrong hidden width");
-        let checkpoint = match file {
-            Some(file) => super::weights::Load::with_shared_prefetched_file(library, &snapshot.join("model.safetensors"), file)?,
-            None => super::weights::Load::open(library, snapshot)?,
-        }.with_allocator(allocate);
-        checkpoint.validate_gqa(&source_cfg, representation)?;
-        let zeroed = |id: &str, tag: Tag| -> Result<Dev<'a>> {
-            let allocation = DeviceAllocation::new(library, physical.owner_bytes(id)?, tag)?;
-            library.cuda_zero_bytes(allocation.buffer, allocation.buffer.bytes)?;
-            Ok(allocation)
-        };
-        let fp8_workspace = layout.fp8_scratch.as_ref().map(|scratch| {
-            let shapes: Vec<_> = scratch.shapes.iter().map(|shape|
-                Ok((usize::try_from(shape.k)?, usize::try_from(shape.n)?))).collect::<Result<_>>()?;
-            fp8_linear::scratch_rows(library, scratch.rows, &shapes, fp8_rows)
-        }).transpose()?;
-        let weights = super::weights::gqa_weight_recipe_with_kind(&source_cfg, rank, ranks,
-            |name, shape| checkpoint.tensor(name, shape),
-            |parts, cols, axis, kind| {
-                let storage = cuteafd_loader_plan::draft_representation::gqa_matrix_storage(representation, kind);
-                checkpoint.matrix_with_storage(parts, cols, axis, rank, ranks, storage, scales, stream)
-            })?;
-        let layers = weights.layers.into_iter().enumerate().map(|(l, weight)| -> Result<DraftLayer<'a>> {
-            Ok(DraftLayer {
-                input_norm: weight.input_norm, post_norm: weight.post_norm,
-                body: LayerBody::Dflash { attn_conv: weight.attn_conv, attn_base: weight.attn_base,
-                    mlp_conv: weight.mlp_conv, mlp_base: weight.mlp_base },
-                attention: DraftAttention::Gqa(GqaAttention { qkv: weight.qkv,
-                    q_norm: weight.q_norm, k_norm: weight.k_norm, o: weight.o,
-                    k_ring: zeroed(&format!("layer.{l}.k_ring"), Tag::drafter_kv("shared/dflash-rings"))?,
-                    v_ring: zeroed(&format!("layer.{l}.v_ring"), Tag::drafter_kv("shared/dflash-rings"))?,
-                }), gate_up: weight.gate_up, down: weight.down,
-            })
-        }).collect::<Result<Vec<_>>>()?;
-        tracing::info!(?representation, context_slots = slots, max_batch_sequences = max_sequences,
-            own_weight_bytes = physical.resident_weights().0, max_load_staging = layout.weights.max_load_staging,
-            "DFlash single-copy storage admitted; vocabulary head borrowed from target");
-        Ok(Self {
-            library,
-            stream,
-            slots,
-            max_sequences,
-            fc: weights.fc, context_fc: None, steps: None, projections, nvfp4_linear,
-            hidden_norm: weights.hidden_norm, norm: weights.norm,
-            head_ops: match weights.selector {
-                Some((projection, predecessor, successor)) => DraftHeadOps::Selector { projection, predecessor, successor },
-                None => DraftHeadOps::Peer,
-            },
-            layers,
-            taps: zeroed("taps", Tag::drafter_workspace("shared/dflash-taps"))?,
-            fused: zeroed("fused", Tag::drafter_workspace("shared/dflash-context-update"))?,
-            fused_norm: zeroed("fused_norm", Tag::drafter_workspace("shared/dflash-context-update"))?,
-            context_positions: zeroed("context_positions", Tag::drafter_workspace("shared/dflash-context-update"))?,
-            context: DraftContext::Gqa(GqaContext {
-                kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
-                slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
-                kv_cache,
-                spans: RingSpans::new(slots, RING),
-            }),
-            mask_row,
-            mask_rows: None,
-            markov_workspace: None,
-            target_projection, workspace: RefCell::new(None),
-            startup_primed: Cell::new(false), trace_features: Cell::new(false), policy_scores: Cell::new(false),
-            representation,
-            fp8_workspace,
-            timing: crate::shared::draft::timing::DraftTiming::from_env(library, "glm-dflash")?,
-            round: std::cell::RefCell::new(crate::shared::memory::BlockingWait::new(library)),
-            head_mode: Cell::new(DraftHead::Exact),
-            fp8_rows: Cell::new(fp8_rows),
-            fp8_admitted: fp8_rows,
-            physical: Some(physical), head_split: None,
-            valid_vocab: cfg.vocab,
-            cfg,
-        })
-    }
-
-    /// Called inside the one admitted `device.own` callback, before target weights.
-    /// Programs and headers are checked before the exact arenas are allocated.
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub fn load_mla(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        program_namespace: &str, snapshot: &Path, stream: *mut c_void,
-        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
-        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows,
-        split: Option<context_split::ContextOwner<'a>>) -> Result<Self> {
-        Self::load_mla_with(library, programs, target_projection, program_namespace, snapshot, stream, layout,
-            representation, scales, fp8_rows, split,
-            |device, name, bytes| super::weights::standalone(library, device, name, bytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_mla_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        program_namespace: &str, snapshot: &Path, stream: *mut c_void,
-        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
-        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, split: Option<context_split::ContextOwner<'a>>,
-        mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        use cuteafd_ffi::mla_draft::{MlaDraft, MlaDraftWindow};
-        use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
-        let _scope = cuteafd_ffi::memory_ledger::scope("drafter");
-        let native = MlaDflashConfig::read(snapshot)?;
-        let admitted_source = if layout.complete_fp8_body() {
-            ensure!(representation == GlmDraftRepresentation::Fp8Only, "complete MLA body requires FP8 representation");
-            native.complete_fp8_runtime_layout(layout.capacity(), layout.program().context,
-                layout.paged_cache().target_tokens, library.sm_count()?, fp8_rows.code() as u8, layout.cache_format())?
-        } else {
-            native.runtime_layout(representation, layout.capacity(), layout.program().context,
-                layout.paged_cache().target_tokens, library.sm_count()?, fp8_rows.code() as u8, layout.cache_format())?
-        };
-        ensure!(admitted_source.with_context_split(layout.context_split())? == layout && layout.context_split() == split.is_some(),
-            "MLA draft checkpoint/runtime differs from admitted immutable layout");
-        let cfg = DflashConfig::mla(&native);
-        let projections = Self::load_projections(programs, &cfg, representation, true, false, layout.capacity().max_batch_sequences)?;
-        let load = super::weights::Load::open(library, snapshot)?.with_allocator(&mut allocate);
-        load.validate(native.tensor_shapes())?;
-        let programs = native.windows.iter().map(|window| -> Result<_> {
-            let window = match window { Some(1024) => MlaDraftWindow::CausalSliding1024,
-                Some(4096) => MlaDraftWindow::Sliding4096, None => MlaDraftWindow::Full,
-                _ => anyhow::bail!("unsupported checkpoint MLA draft window") };
-            let program = if layout.complete_fp8_body() {
-                MlaDraft::load_fp8_weights(programs, program_namespace, window, layout.cache_format())?
-            } else { MlaDraft::load(programs, program_namespace, window, layout.cache_format())? };
-            ensure!(program.max_context() >= layout.program().context
-                && program.splits() == layout.program().splits
-                && program.scratch_bytes() == layout.program().scratch,
-                "MLA draft program differs from admitted scratch/context");
-            Ok(program)
-        }).collect::<Result<Vec<_>>>()?;
-        let mut owners = MlaDraftStorage::allocate(library, layout.clone())?.into_owners()?;
-        use super::weights::MlaMatrix;
-        let weights = cuteafd_loader_plan::draft_physical::mla_weight_recipe_with_attention(&native,
-            |parts| load.tensor_parts(parts),
-            |parts, cols| load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only, scales, stream),
-            |parts, cols| if layout.complete_fp8_body() {
-                load.mla_fp8_matrix(parts, cols, scales, stream).map(MlaMatrix::Fp8)
-            } else { load.concat(parts, cols).map(MlaMatrix::Bf16) },
-            |name| if layout.complete_fp8_body() {
-                let (uk, uv) = load.mla_fp8_absorb(name, native.mla.heads, native.mla.nope,
-                    native.mla.value, native.mla.kv_rank, scales, stream)?;
-                Ok((MlaMatrix::Fp8(uk), MlaMatrix::Fp8(uv)))
-            } else {
-                let (uk, uv) = load.absorb(name, native.mla.heads, native.mla.nope,
-                    native.mla.value, native.mla.kv_rank, stream)?;
-                Ok((MlaMatrix::Bf16(uk), MlaMatrix::Bf16(uv)))
-            })?;
-        drop(load);
-        let mut layers = Vec::with_capacity(cfg.layers);
-        for (index, (program, weight)) in programs.into_iter().zip(weights.layers).enumerate() {
-            let (qkv_a, sqkv) = weight.qkv_a.into_parts();
-            let (q_b, sqb) = weight.q_b.into_parts();
-            let (uk, suk) = weight.uk.into_parts();
-            let (uv, suv) = weight.uv.into_parts();
-            let (output, so) = weight.output.into_parts();
-            let fp8_scales = if layout.complete_fp8_body() {
-                Some([sqkv.context("MLA qkv scale missing")?, sqb.context("MLA query scale missing")?,
-                    suk.context("MLA UK scale missing")?, suv.context("MLA UV scale missing")?, so.context("MLA output scale missing")?])
-            } else { None };
-            layers.push(DraftLayer {
-                input_norm: weight.input_norm, post_norm: weight.post_norm,
-                body: LayerBody::Dflash { attn_conv: weight.attn_conv, attn_base: weight.attn_base,
-                    mlp_conv: weight.mlp_conv, mlp_base: weight.mlp_base },
-                attention: DraftAttention::Mla(MlaAttention { program: Some(program), qkv_a,
-                    q_norm: weight.q_norm, kv_norm: weight.kv_norm, q_b,
-                    uk, uv, output, fp8_scales,
-                    cache: owners.take(&format!("layer.{index}.cache"))?,
-                    page_table: owners.take(&format!("layer.{index}.page_table"))?,
-                }),
-                gate_up: weight.gate_up, down: weight.down,
-            });
-        }
-        let workspace = Workspace::admitted_mla(library, &cfg, layout.capacity().max_batch_sequences, target_projection, &layout, &mut owners)?;
-        let AttentionWorkspace::Mla(attention) = &workspace.attention else { unreachable!() };
-        library.copy_h2d(draft_view(attention.inverse_frequencies.buffer, 0,
-            native.rotary.inv_freq.len() * 4)?, bytes_of(&native.rotary.inv_freq))?;
-        let result = Self { library, stream, slots: layout.capacity().context_slots,
-            max_sequences: layout.capacity().max_batch_sequences,
-            fc: weights.fc, context_fc: None, steps: None, physical: None, head_split: None, projections, nvfp4_linear: None,
-            hidden_norm: weights.hidden_norm, norm: weights.norm,
-            head_ops: DraftHeadOps::Selector { projection: weights.selector.0,
-                predecessor: weights.selector.1, successor: weights.selector.2 }, layers,
-            taps: owners.take("taps")?, fused: owners.take("fused")?, fused_norm: owners.take("fused_norm")?,
-            context_positions: owners.take("context_positions")?,
-            context: DraftContext::Mla(MlaContext { cfg: native, state: RefCell::new(MlaPagedState::new(&layout)?),
-                split, layout, slots: owners.take("context_slots")? }),
-            mask_row: Vec::new(), mask_rows: None, markov_workspace: None, target_projection, workspace: RefCell::new(Some(workspace)), startup_primed: Cell::new(false), trace_features: Cell::new(false), policy_scores: Cell::new(false), representation,
-            fp8_workspace: if representation == GlmDraftRepresentation::Fp8Only { Some(owners.take("fp8_scratch")?) } else { None },
-            head_mode: Cell::new(DraftHead::Exact), fp8_rows: Cell::new(fp8_rows), fp8_admitted: fp8_rows,
-            timing: crate::shared::draft::timing::DraftTiming::from_env(library, "mla-dflash")?, valid_vocab: cfg.vocab, cfg,
-            round: std::cell::RefCell::new(crate::shared::memory::BlockingWait::new(library)),
-        };
-        owners.finish()?;
-        Ok(result)
-    }
-
-    /// Mistral Large 4's bundled mtp_dspark on the shared MLA block-draft path,
-    /// called inside the admitted `device.own` callback like [`Self::load_mla`].
-    /// `source(name)` selects a BF16 rectangle of the target checkpoint (the drafter
-    /// ships under `mtp_dspark.*`); `embedding`/head stay the target's. Plain
-    /// pre-norm layers (attention_norm, MLA, ffn_norm, SwiGLU), position-specific
-    /// mask rows, the target's soft-capped head and the RNN Markov head.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_ml4(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
-        source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>) -> Result<Self> {
-        Self::load_ml4_with(library, programs, target_projection, native, target, softcap, stream, layout, source,
-            |device, name, bytes| super::weights::standalone(library, device, name, bytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_ml4_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
-        source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
-        mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        let (drafter, reduced) = Self::load_ml4_rank(library, programs, target_projection, native, target, softcap,
-            stream, layout, source, &mut allocate)?;
-        ensure!(reduced.is_none(), "whole mtp_dspark must not allocate a TP2 reduction buffer");
-        Ok(drafter)
-    }
-
-    /// Two-GPU tensor-parallel mtp_dspark (32 heads and half dense FFN per rank,
-    /// RNN Markov head and masks on GPU0, reusing the target's peer exchange).
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_ml4_tp2_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32,
-        layouts: [cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout; 2],
-        source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
-        exchange: Rc<PeerExchange<'a>>,
-        mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
-        ensure!(native.kind == cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2
-            && library.cuda_get_device()? == exchange.device(0),
-            "load_ml4_tp2 requires Ml4DsparkTp2 on the lead exchange device");
-        let [lead_layout, peer_layout] = layouts;
-        let (mut lead, lead_reduced) = Self::load_ml4_rank(library, programs, target_projection, native.clone(),
-            target, softcap, exchange.stream(0), lead_layout, source, &mut allocate)?;
-        let lead_reduced = lead_reduced.context("ML4 TP2 lead reduced buffer missing")?;
-        let device = Device { library, id: exchange.device(1) };
-        let peer_pair = device.own(|| {
-            let (peer, reduced) = Self::load_ml4_rank(library, programs, target_projection, native,
-                target, softcap, exchange.stream(1), peer_layout, source, &mut allocate)?;
-            Ok((Box::new(peer), reduced.context("ML4 TP2 peer reduced buffer missing")?))
-        })?;
-        let (peer_box, peer_red) = peer_pair.into_inner();
-        let peer_reduced = device.own(|| Ok(peer_red))?;
-        let peer = device.own(|| Ok(peer_box))?;
-        lead.head_split = Some(GqaHeadSplit::from_buffers(peer, exchange, 0, lead_reduced, peer_reduced)?);
-        Ok(lead)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_ml4_rank(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
-        native: cuteafd_loader_plan::formats::dflash::MlaDflashConfig,
-        target: &cuteafd_loader_glm5::families::mistral_large4::Ml4Config, softcap: f32, stream: *mut c_void,
-        layout: cuteafd_loader_plan::formats::dflash::MlaDraftRuntimeLayout,
-        source: &dyn Fn(&str, &[usize]) -> Result<crate::shared::experts::rtx::dense::Rect>,
-        allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<(Self, Option<Dev<'a>>)> {
-        use cuteafd_core::coordinator_programs::MlaDraftKind;
-        use cuteafd_ffi::mla_draft::MlaDraft;
-        use cuteafd_loader_plan::formats::dflash::MlaDraftPacking;
-        use crate::shared::experts::rtx::dense::{DenseLoad, Finish};
-        let _scope = cuteafd_ffi::memory_ledger::scope("drafter");
-        ensure!(native.kind == layout.kind() && native.kind.is_ml4(),
-            "load_ml4 takes the mtp_dspark draft kind");
-        let tp2 = layout.kind() == MlaDraftKind::Ml4DsparkTp2;
-        let expected_layout = match layout.tp2_rank() {
-            Some(rank) => native.ml4_tp2_runtime_layout(rank, layout.capacity(), layout.program().context,
-                layout.paged_cache().target_tokens, library.sm_count()?, layout.cache_format())?,
-            None => native.runtime_layout(GlmDraftRepresentation::Bf16Only, layout.capacity(), layout.program().context,
-                layout.paged_cache().target_tokens, library.sm_count()?, 0, layout.cache_format())?,
-        };
-        ensure!(expected_layout == layout,
-            "mtp_dspark checkpoint/runtime differs from admitted immutable layout");
-        let cfg = DflashConfig::mla(&native);
-        let projections = Self::load_projections(programs, &cfg, GlmDraftRepresentation::Bf16Only, true, true,
-            layout.capacity().max_batch_sequences)?;
-        let context_fc = cuteafd_ffi::mla_draft::Ml4ContextProjection::load(programs)?;
-        let mut owners = MlaDraftStorage::allocate_with(library, layout.clone(), allocate)?.into_owners()?;
-        let dense = DenseLoad::mount(library);
-        // Destination owners and source rectangles both come from the admitted recipe.
-        for weight in layout.weight_destinations().iter().filter(|w| w.packing == MlaDraftPacking::UnitScale) {
-            let owner = owners.owners.get(&weight.owner).context("draft weight owner missing")?;
-            library.copy_h2d(owner.buffer, &weight.pack(&mut |_, _| unreachable!("synthetic unit scale"))?)?;
-        }
-        super::weights::mla_weights_into(&dense, layout.weight_destinations(), &native.mla,
-            |name| Ok(owners.owners.get(name).context("draft weight owner missing")?.buffer), source, stream)?;
-        let tensor = |owners: &mut AdmittedBuffers<Dev<'a>>, name: &str, shape: &[usize]| -> Result<Dev<'a>> {
-            let id = format!("weight.{name}");
-            let recipe = layout.weight_destinations().iter().find(|w| w.owner == id)
-                .context("draft tensor destination missing")?;
-            ensure!(recipe.shape == shape, "draft tensor shape differs from recipe: {name}");
-            owners.take(&id)
-        };
-        let (h, inter, heads) = (cfg.hidden, cfg.intermediate, native.mla.heads);
-        let (nope, v, c) = (native.mla.nope, native.mla.value, native.mla.kv_rank);
-        let mut layers = Vec::with_capacity(cfg.layers);
-        for index in 0..cfg.layers {
-            let p = format!("backbone.layers.{index}");
-            let a = format!("{p}.attention");
-            let program = if tp2 { MlaDraft::load_ml4_tp2(programs, layout.cache_format())? }
-                else { MlaDraft::load_ml4(programs, layout.cache_format())? };
-            ensure!(program.max_context() >= layout.program().context && program.splits() == layout.program().splits
-                && program.scratch_bytes() == layout.program().scratch,
-                "mtp_dspark draft program differs from admitted scratch/context");
-            layers.push(DraftLayer {
-                input_norm: tensor(&mut owners, &format!("{p}.attention_norm.weight"), &[h])?,
-                post_norm: tensor(&mut owners, &format!("{p}.ffn_norm.weight"), &[h])?,
-                body: LayerBody::Plain,
-                attention: DraftAttention::Mla(MlaAttention { program: Some(program),
-                    qkv_a: tensor(&mut owners, &format!("{a}.wq.weight"), &[heads * (nope + native.mla.rope), h])?,
-                    q_norm: owners.take(&format!("weight.{a}.unit_scale"))?,
-                    kv_norm: tensor(&mut owners, &format!("{a}.kv_a_norm.weight"), &[c])?,
-                    q_b: tensor(&mut owners, &format!("{a}.wkv_a_with_mqa.weight"), &[c + native.mla.rope, h])?,
-                    uk: owners.take(&format!("weight.{a}.wkv_b.weight.uk"))?,
-                    uv: owners.take(&format!("weight.{a}.wkv_b.weight.uv"))?,
-                    output: tensor(&mut owners, &format!("{a}.wo.weight"), &[h, heads * v])?,
-                    fp8_scales: None,
-                    cache: owners.take(&format!("layer.{index}.cache"))?,
-                    page_table: owners.take(&format!("layer.{index}.page_table"))?,
-                }),
-                gate_up: DraftWeight::Bf16(owners.take(&format!("weight.{p}.feed_forward.w1.weight.gate_up"))?),
-                down: DraftWeight::Bf16(tensor(&mut owners, &format!("{p}.feed_forward.w2.weight"), &[h, inter])?),
-            });
-        }
-        let reduced = if tp2 { Some(owners.take("reduced")?) } else { None };
-        let workspace = Workspace::admitted_mla(library, &cfg, layout.capacity().max_batch_sequences, target_projection, &layout, &mut owners)?;
-        let AttentionWorkspace::Mla(attention) = &workspace.attention else { unreachable!() };
-        // The draft's FP32 cos|sin table (YaRN, no LeRoPE) in the producer's rotary slot.
-        let table = target.rope_table(&vec![0.0; native.mla.rope / 2], layout.program().context)?;
-        library.copy_h2d(draft_view(attention.inverse_frequencies.buffer, 0, table.len() * 4)?, bytes_of(&table))?;
-        let (head_ops, masks, markov_workspace) = if layout.has_head() {
-            let rank = native.markov_rank;
-            let output = tensor(&mut owners, "autoregressive_head.output.weight", &[cfg.vocab, rank])?;
-            let norms = owners.take("markov_norms")?;
-            dense.finish(Finish::RowNorms { source: output.buffer, norms: norms.buffer, rows: cfg.vocab, cols: rank }, stream)?;
-            let markov_workspace = owners.take("markov_workspace")?;
-            ensure!(markov_workspace.buffer.bytes >= library.ml4_dspark_markov_workspace(
-                layout.capacity().max_batch_sequences, cfg.block)?, "mtp_dspark Markov workspace below its native size");
-            let masks = tensor(&mut owners, "backbone.mask_embedding", &[cfg.block - 1, h])?;
-            (DraftHeadOps::RnnMarkov { softcap,
-                embedding: tensor(&mut owners, "autoregressive_head.embedding.weight", &[cfg.vocab, rank])?,
-                joint_w: tensor(&mut owners, "autoregressive_head.joint_proj.weight", &[3 * rank, h + 2 * rank])?,
-                joint_b: tensor(&mut owners, "autoregressive_head.joint_proj.bias", &[3 * rank])?,
-                output, norms, rank }, Some(masks), Some(markov_workspace))
-        } else {
-            (DraftHeadOps::Peer, None, None)
-        };
-        let result = Self { library, stream,
-            slots: layout.capacity().context_slots, max_sequences: layout.capacity().max_batch_sequences,
-            fc: DraftWeight::Bf16(tensor(&mut owners, "backbone.target_projection.weight", &[h, cfg.taps.len() * h])?),
-            context_fc: Some(context_fc), steps: None, physical: None, head_split: None, projections, nvfp4_linear: None,
-            hidden_norm: tensor(&mut owners, "backbone.target_norm.weight", &[h])?,
-            norm: tensor(&mut owners, "backbone.final_norm.weight", &[h])?,
-            head_ops,
-            layers,
-            taps: owners.take("taps")?, fused: owners.take("fused")?, fused_norm: owners.take("fused_norm")?,
-            context_positions: owners.take("context_positions")?,
-            context: DraftContext::Mla(MlaContext { cfg: native, state: RefCell::new(MlaPagedState::new(&layout)?),
-                split: None, layout, slots: owners.take("context_slots")? }),
-            mask_row: Vec::new(), mask_rows: masks, markov_workspace,
-            target_projection, workspace: RefCell::new(Some(workspace)), startup_primed: Cell::new(false), trace_features: Cell::new(false), policy_scores: Cell::new(false),
-            representation: GlmDraftRepresentation::Bf16Only, fp8_workspace: None,
-            head_mode: Cell::new(DraftHead::Exact), fp8_rows: Cell::new(fp8_linear::Fp8Rows::default()),
-            fp8_admitted: fp8_linear::Fp8Rows::default(),
-            timing: crate::shared::draft::timing::DraftTiming::from_env(library, "ml4-dspark")?, valid_vocab: cfg.vocab, cfg,
-            round: std::cell::RefCell::new(crate::shared::memory::BlockingWait::new(library)),
-        };
-        // SAFETY: absorption/norms launches were queued on this live stream above.
-        unsafe { library.cuda_stream_synchronize(stream)?; }
-        owners.finish()?;
-        Ok((result, reduced))
-    }
 
     /// How the FP8 GEMMs run from now on: the load's mode or one before it (whose scratch the
     /// load's covers). A BF16 drafter ignores it.
@@ -1926,13 +1414,7 @@ impl<'a> DflashDrafter<'a> {
         self.policy_scores.set(scored);
     }
 
-    pub fn score_source(&self) -> cuteafd_core::HeadScore {
-        match self.head_ops {
-            DraftHeadOps::Selector { .. } => cuteafd_core::HeadScore::CandidateProbability,
-            DraftHeadOps::RnnMarkov { .. } | DraftHeadOps::Peer => cuteafd_core::HeadScore::None,
-            DraftHeadOps::Steps => self.steps.as_ref().map_or(cuteafd_core::HeadScore::None, |steps| steps.score()),
-        }
-    }
+    pub fn score_source(&self) -> cuteafd_core::HeadScore { self.steps.score() }
 
     pub fn draft_head_mode(&self) -> DraftHead {
         self.head_mode.get()
@@ -2000,20 +1482,23 @@ impl<'a> DflashDrafter<'a> {
         }
     }
 
-    fn project_context(&self, first: usize, rows: usize) -> Result<()> {
-        ensure!(rows > 0 && first.checked_add(rows).is_some_and(|end| end <= TAP_ROWS),
-            "draft context projection tap extent");
-        let (h, width) = (self.cfg.hidden, self.cfg.taps.len() * self.cfg.hidden);
-        let x = draft_view(self.taps.buffer, first * width * 2, rows * width * 2)?;
-        let out = draft_view(self.fused.buffer, 0, rows * h * 2)?;
-        if let Some(program) = &self.context_fc {
-            let DraftWeight::Bf16(weight) = &self.fc else { anyhow::bail!("ML4 context FC requires BF16 weights") };
-            program.launch(x, weight.buffer, out, rows, self.stream)?;
-        } else {
-            // SAFETY: checked tap/output views and the immutable loaded FC shape.
-            unsafe { self.linear(x.ptr, &self.fc, 0, out.ptr, rows, width, h)?; }
+    fn launch_target_head(&self, w: &Workspace<'a>, head: &HeadCall<'_>, x: *const c_void, rows: usize,
+        serving: bool) -> Result<()> {
+        // SAFETY: `x` holds `rows` BF16 rows of `self.cfg.hidden`, `w.head()?.logits` covers `rows`
+        // rows of `self.cfg.vocab`, and the borrowed head survives `self.stream`.
+        unsafe {
+            match head {
+                HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(
+                    w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
+                    x.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), rows, self.stream),
+                HeadCall::Bf16(weight) => launch_draft_head(
+                    self.library,
+                    w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
+                    x, *weight, w.head()?.logits.buffer.ptr.cast(), rows, self.cfg.hidden, self.cfg.vocab,
+                    self.stream, self.head_mode.get()),
+                HeadCall::Launch(launch) => launch(x, w.head()?.logits.buffer.ptr.cast(), rows, self.stream),
+            }
         }
-        Ok(())
     }
 
     /// Index of `layer` among the tapped target layers.
@@ -2333,27 +1818,11 @@ impl<'a> DflashDrafter<'a> {
         self.put(&self.context_positions, bytes_of(&positions))?;
         self.put(&context.slots, bytes_of(&slots))?;
         ready()?;
-        let (h, kv) = (self.cfg.hidden, self.cfg.kv_width());
-        let width = self.cfg.taps.len() * h;
         let s = self.stream;
         let context_span = self.timing.begin("context", None, n, s)?;
-        // SAFETY: every buffer holds TAP_ROWS rows of its width; the stream orders the chain.
-        unsafe {
-            self.linear(at(&self.taps, first * width * 2), &self.fc, 0,
-                self.fused.buffer.ptr, n, width, h)?;
-            self.library.glm_dflash_rmsnorm(self.fused.buffer.ptr, self.hidden_norm.buffer.ptr,
-                self.fused_norm.buffer.ptr, n, h, self.cfg.eps, s)?;
-            for layer in &self.layers {
-                let layer = layer.attention.gqa()?;
-                let q_rows = self.cfg.heads * self.cfg.head_dim;
-                self.linear(self.fused_norm.buffer.ptr, &layer.qkv, q_rows,
-                    context.kv.buffer.ptr, n, h, 2 * kv)?;
-                self.library.glm_dflash_qk_rope(context.kv.buffer.ptr, layer.q_norm.buffer.ptr,
-                    layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, context.slots.buffer.ptr,
-                    std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, self.cfg.kv_heads,
-                    self.cfg.theta, self.cfg.eps, context.kv_cache,
-                    self.cfg.head_dim, s)?;
-            }
+        self.steps.fuse(self, first, n)?;
+        for layer in 0..self.layers.len() {
+            self.steps.write_gqa_context(self, context, layer, n)?;
         }
         context.spans.written(spans);
         self.timing.end(context_span, s)?;
@@ -2365,13 +1834,9 @@ impl<'a> DflashDrafter<'a> {
     pub fn mla_context_projection_readback(&self, first: usize, rows: usize) -> Result<[Vec<u8>; 2]> {
         ensure!(first + rows <= TAP_ROWS && rows > 0, "MLA projection diagnostic tap extent");
         let h = self.cfg.hidden;
+        self.steps.fuse(self, first, rows)?;
         // SAFETY: the fixed tap span and both output arenas are admitted for TAP_ROWS.
-        unsafe {
-            self.project_context(first, rows)?;
-            self.library.glm_dflash_rmsnorm(self.fused.buffer.ptr, self.hidden_norm.buffer.ptr,
-                self.fused_norm.buffer.ptr, rows, h, self.cfg.eps, self.stream)?;
-            self.library.cuda_stream_synchronize(self.stream)?;
-        }
+        unsafe { self.library.cuda_stream_synchronize(self.stream)?; }
         let read = |buffer| -> Result<Vec<u8>> {
             let mut bytes = vec![0; rows * h * 2];
             self.library.copy_d2h_quiescent(&mut bytes, draft_view(buffer, 0, rows * h * 2)?)?;
@@ -2809,71 +2274,30 @@ impl<'a> DflashDrafter<'a> {
         let (plan, reservations) = MlaContextUpdate::checked_paged(&mut context.state.borrow_mut(), &context.layout, rows)?;
         // From here on a refusal gives the reserved pages back.
         let lease = MlaPageLease { context, library: self.library, stream: self.stream, reservations };
-        if let Some(steps) = &self.steps {
-            let positions = rotary_axes(&plan.positions, plan.first, rows, rotary)?;
-            let n = positions.len();
-            ensure!(self.context_positions.buffer.bytes >= n * 24, "the drafter's context positions have one axis");
-            // As below: the rows' positions and the first layer's ring rows are staged before the taps are waited for.
-            self.put(&self.context_positions, bytes_of(&positions))?;
-            self.put(&context.slots, bytes_of(&plan.slots[0]))?;
-            ready()?;
-            let span = self.timing.begin("context", None, n, self.stream)?;
-            steps.fuse(self, plan.first, n)?;
-            for layer in 0..self.layers.len() {
-                if layer > 0 { self.put(&context.slots, bytes_of(&plan.slots[layer]))?; }
-                steps.write_context(self, context, layer, n)?;
-            }
-            self.timing.end(span, self.stream)?;
-            return self.finish_update(context, rows, plan, lease);
-        }
-        let positions = rotary_positions(&plan.positions, plan.first, rows, rotary)?;
-        let workspace = self.workspace.borrow();
-        let w = workspace.as_ref().context("MLA draft requires admitted workspace")?;
-        let AttentionWorkspace::Mla(attention) = &w.attention else { anyhow::bail!("MLA draft workspace mismatch") };
         let n = plan.positions.len();
-        let h = self.cfg.hidden;
-        // Preflight every layer and m64 chunk before the first cache mutation.
-        let mut batches = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            let DraftAttention::Mla(layer) = &layer.attention else { anyhow::bail!("MLA draft layer mismatch") };
-            let mut chunks = Vec::new();
-            for offset in (0..n).step_by(64) {
-                let rows = (n - offset).min(64);
-                let views = context.layout.context_views(offset, rows)?;
-                let b = attention.batch(context, layer, rows, 0, 0,
-                    bind_draft_view(self.fused_norm.buffer, &views[0])?, w.delta.buffer,
-                    bind_draft_view(context.slots.buffer, &views[1])?,
-                    bind_draft_view(self.context_positions.buffer, &views[2])?)?;
-                let b = if let Some(split) = &context.split { split.producer(b)? } else { b };
-                layer.program()?.check_produce(layer.weights(), b)?;
-                chunks.push(b);
+        let axes = self.steps.rotary_axes();
+        let positions_bytes = match axes {
+            3 => {
+                let staged = rotary_axes(&plan.positions, plan.first, rows, rotary)?;
+                ensure!(self.context_positions.buffer.bytes >= n * 24, "the drafter's context positions have one axis");
+                bytes_of(&staged).to_vec()
             }
-            batches.push(chunks);
-        }
-        self.put(&self.context_positions, bytes_of(&positions))?;
+            1 => bytes_of(&rotary_positions(&plan.positions, plan.first, rows, rotary)?).to_vec(),
+            _ => anyhow::bail!("unsupported drafter rotary axis count {axes}"),
+        };
+        // Preflight every layer and chunk before staging metadata or mutating caches.
+        self.steps.check_context(self, context, n)?;
+        self.put(&self.context_positions, &positions_bytes)?;
         self.put(&context.slots, bytes_of(&plan.slots[0]))?;
         ready()?;
         let span = self.timing.begin("context", None, n, self.stream)?;
-        // SAFETY: checked tap span and admitted full-sized common arenas; one ordered stream.
-        unsafe {
-            self.project_context(plan.first, n)?;
-            self.library.glm_dflash_rmsnorm(self.fused.buffer.ptr, self.hidden_norm.buffer.ptr,
-                self.fused_norm.buffer.ptr, n, h, self.cfg.eps, self.stream)?;
-        }
-        for (index, (layer, chunks)) in self.layers.iter().zip(batches).enumerate() {
-            let DraftAttention::Mla(layer) = &layer.attention else { unreachable!() };
-            if index > 0 {
+        self.steps.fuse(self, plan.first, n)?;
+        for layer in 0..self.layers.len() {
+            if layer > 0 {
                 // ordered copy fence, not a compute drain; the staging owner retains its bytes.
-                self.put(&context.slots, bytes_of(&plan.slots[index]))?;
+                self.put(&context.slots, bytes_of(&plan.slots[layer]))?;
             }
-            for (chunk, batch) in chunks.into_iter().enumerate() {
-                if let Some(split) = &context.split { split.producer_slots(batch.rows)?; }
-                layer.program()?.produce(layer.weights(), batch, self.stream)?;
-                if let Some(split) = &context.split {
-                    split.scatter_update(index, layer.cache.buffer,
-                        &plan.slots[index][chunk * 64..chunk * 64 + batch.rows], &self.timing)?;
-                }
-            }
+            self.steps.write_context_slots(self, context, layer, n, &plan.slots[layer])?;
         }
         self.timing.end(span, self.stream)?;
         self.finish_update(context, rows, plan, lease)
@@ -2916,199 +2340,8 @@ impl<'a> DflashDrafter<'a> {
         result
     }
 
-    fn forward_tp2(&self, w: &Workspace<'a>, split: &GqaHeadSplit<'a,DflashDrafter<'a>>, positions: &[i64],
-        tables: &[i32], sequences: usize, max_keys: usize) -> Result<()> {
-        let rows = sequences * self.cfg.block;
-        let h = self.cfg.hidden;
-        let peer_work = split.peer.workspace.borrow();
-        let pw = peer_work.as_ref().context("TP2 draft workspace not primed")?;
-        split.peer.device.run(|| {
-            split.peer.put(&pw.positions, bytes_of(positions))?;
-            split.peer.put(&pw.attention.gqa()?.tables, bytes_of(tables))
-        })?;
-        split.exchange.push_to(split.lead, DIRECT, w.h.buffer.ptr, pw.h.buffer.ptr, rows * h * 2)?;
-        split.exchange.wait(1 - split.lead, DIRECT)?;
-        split.peer.device.run(|| {
-            // SAFETY: peer residual and normalized arenas cover this admitted block.
-            unsafe { self.library.glm_dflash_rmsnorm(pw.h.buffer.ptr, split.peer.layers[0].input_norm.buffer.ptr,
-                pw.n.buffer.ptr, rows, h, self.cfg.eps, split.peer.stream) }
-        })?;
-        for index in 0..self.layers.len() {
-            self.gqa_attention_partial(w, index, sequences, max_keys)?;
-            split.peer.device.run(|| split.peer.gqa_attention_partial(pw, index, sequences, max_keys))?;
-            Self::reduce_gqa(split, [w, pw], rows * h)?;
-            self.gqa_ffn_partial(w, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.gqa_ffn_partial(pw, index, rows, split.peer_reduced.buffer.ptr))?;
-            Self::reduce_gqa(split, [w, pw], rows * h)?;
-            self.gqa_finish_layer(w, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.gqa_finish_layer(pw, index, rows, split.peer_reduced.buffer.ptr))?;
-        }
-        split.exchange.signal(1 - split.lead, DIRECT)?;
-        split.exchange.wait(split.lead, DIRECT)
-    }
-
-    fn gqa_attention_partial(&self, w: &Workspace<'_>, index: usize, sequences: usize, max_keys: usize) -> Result<()> {
-        let c = &self.cfg;
-        let rows = sequences * c.block;
-        let layer = &self.layers[index];
-        let a = layer.attention.gqa()?;
-        let attention = w.attention.gqa()?;
-        let LayerBody::Dflash { attn_conv, attn_base, .. } = &layer.body else {
-            anyhow::bail!("head-split GQA requires the DFlash block body");
-        };
-        let DraftContext::Gqa(gqa) = &self.context else { anyhow::bail!("head-split GQA requires GQA context"); };
-        let d = w.dflash()?;
-        // SAFETY: rank-local projections and KV share the checked local geometry.
-        unsafe {
-            self.linear(w.n.buffer.ptr, attn_conv, 0, d.dynamic.buffer.ptr, rows, c.hidden, c.conv_width())?;
-            self.library.glm_dflash_conv(w.n.buffer.ptr, d.dynamic.buffer.ptr, attn_base.buffer.ptr,
-                d.conv.buffer.ptr, rows, c.block, c.hidden, c.group, self.stream)?;
-            self.linear(d.conv.buffer.ptr, &a.qkv, 0, attention.qkv.buffer.ptr, rows, c.hidden, c.qkv_width())?;
-            self.library.glm_dflash_qk_rope(attention.qkv.buffer.ptr, a.q_norm.buffer.ptr, a.k_norm.buffer.ptr,
-                w.positions.buffer.ptr, std::ptr::null(), attention.q.buffer.ptr, attention.k.buffer.ptr,
-                attention.v.buffer.ptr, rows, c.heads, c.kv_heads, c.theta, c.eps, cuteafd_core::WindowedPlaneKvLayout::Bf16, c.head_dim, self.stream)?;
-            self.library.glm_dflash_attention(attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
-                a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
-                at(&attention.tables, sequences * 4), at(&attention.tables, sequences * 8),
-                attention.attn.buffer.ptr, attention.scratch.buffer.ptr, sequences, c.block, c.heads, c.kv_heads,
-                RING, max_keys, if c.row_window { c.window } else { 0 }, c.causal, 1.0 / (c.head_dim as f32).sqrt(),
-                gqa.kv_cache, c.head_dim, self.stream)?;
-            self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, c.heads * c.head_dim, c.hidden)
-        }
-    }
-
-    fn gqa_ffn_partial(&self, w: &Workspace<'_>, index: usize, rows: usize, delta: *const c_void) -> Result<()> {
-        let c = &self.cfg;
-        let layer = &self.layers[index];
-        let LayerBody::Dflash { attn_base, mlp_conv, mlp_base, .. } = &layer.body else {
-            anyhow::bail!("head-split GQA requires the DFlash block body");
-        };
-        let d = w.dflash()?;
-        // SAFETY: reduced full-hidden attention feeds replicated convolution and rank-local MLP.
-        unsafe {
-            self.library.glm_dflash_conv_residual_norm(delta, d.dynamic.buffer.ptr, attn_base.buffer.ptr,
-                w.h.buffer.ptr, layer.post_norm.buffer.ptr, w.h.buffer.ptr, w.n.buffer.ptr,
-                rows, c.block, c.hidden, c.group, c.eps, self.stream)?;
-            self.linear(w.n.buffer.ptr, mlp_conv, 0, d.dynamic.buffer.ptr, rows, c.hidden, c.conv_width())?;
-            self.library.glm_dflash_conv(w.n.buffer.ptr, d.dynamic.buffer.ptr, mlp_base.buffer.ptr, d.conv.buffer.ptr,
-                rows, c.block, c.hidden, c.group, self.stream)?;
-            self.linear(d.conv.buffer.ptr, &layer.gate_up, 0, w.gate_up.buffer.ptr, rows, c.hidden, 2 * c.intermediate)?;
-            self.library.glm_dflash_silu_mul(w.gate_up.buffer.ptr, w.act.buffer.ptr, rows, c.intermediate, self.stream)?;
-            self.linear(w.act.buffer.ptr, &layer.down, 0, w.delta.buffer.ptr, rows, c.intermediate, c.hidden)
-        }
-    }
-
-    fn gqa_finish_layer(&self, w: &Workspace<'_>, index: usize, rows: usize, delta: *const c_void) -> Result<()> {
-        let c = &self.cfg;
-        let LayerBody::Dflash { mlp_base, .. } = &self.layers[index].body else {
-            anyhow::bail!("head-split GQA requires the DFlash block body");
-        };
-        let next = self.layers.get(index + 1).map_or(self.norm.buffer.ptr, |layer| layer.input_norm.buffer.ptr);
-        // SAFETY: reduced full-hidden MLP and replicated residual/norm have matching extents.
-        unsafe { self.library.glm_dflash_conv_residual_norm(delta, w.dflash()?.dynamic.buffer.ptr, mlp_base.buffer.ptr,
-            w.h.buffer.ptr, next, w.h.buffer.ptr, w.n.buffer.ptr, rows, c.block, c.hidden, c.group, c.eps, self.stream) }
-    }
-
     fn reduce_gqa(split: &GqaHeadSplit<'_,DflashDrafter<'_>>, work: [&Workspace<'_>; 2], elements: usize) -> Result<()> {
         split.reduce([work[0].delta.buffer,work[1].delta.buffer],elements)
-    }
-
-    fn forward_mla_tp2(&self, w: &Workspace<'a>, split: &GqaHeadSplit<'a, DflashDrafter<'a>>,
-        context: &MlaContext<'a>, lead_batches: &[Vec<cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch>],
-        sequences: &[DraftSeq]) -> Result<()> {
-        let rows = sequences.len() * self.cfg.block;
-        let h = self.cfg.hidden;
-        let peer_work = split.peer.workspace.borrow();
-        let pw = peer_work.as_ref().context("TP2 MLA draft workspace not primed")?;
-        let DraftContext::Mla(peer_context) = &split.peer.context else {
-            anyhow::bail!("TP2 MLA peer has non-MLA context");
-        };
-        let AttentionWorkspace::Mla(peer_attention) = &pw.attention else {
-            anyhow::bail!("TP2 MLA peer has non-MLA workspace");
-        };
-        // Preflight peer frontiers and every layer/chunk before mutating either cache.
-        let requests = sequences.iter().map(|seq| cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest {
-            slot: seq.slot, position: seq.position, valid_from: seq.valid_from }).collect::<Vec<_>>();
-        let peer_batches = {
-            let state = peer_context.state.borrow();
-            let mut all = Vec::with_capacity(split.peer.layers.len());
-            for (index, layer) in split.peer.layers.iter().enumerate() {
-                let DraftAttention::Mla(layer) = &layer.attention else { anyhow::bail!("TP2 MLA peer layer mismatch") };
-                let chunks = state.block_batches(index, &requests, &[], false)?;
-                for chunk in &chunks {
-                    let chunk_rows = chunk.positions.len();
-                    let views = peer_context.layout.block_views(chunk.first_sequence, chunk_rows)?;
-                    let batch = peer_attention.batch(peer_context, layer, chunk_rows, chunk.lengths.len(),
-                        chunk.page_table_width, block_input(pw, &views[0])?, bind_draft_view(pw.delta.buffer, &views[1])?,
-                        peer_attention.slots.buffer, peer_attention.positions.buffer)?;
-                    layer.program()?.check_launch(layer.weights(), batch)?;
-                }
-                all.push(chunks);
-            }
-            all
-        };
-        split.exchange.push_to(split.lead, DIRECT, w.h.buffer.ptr, pw.h.buffer.ptr, rows * h * 2)?;
-        split.exchange.wait(1 - split.lead, DIRECT)?;
-        split.peer.device.run(|| {
-            // SAFETY: peer residual and normalized arenas cover this admitted block.
-            unsafe { self.library.glm_dflash_rmsnorm(pw.h.buffer.ptr, split.peer.layers[0].input_norm.buffer.ptr,
-                pw.n.buffer.ptr, rows, h, self.cfg.eps, split.peer.stream) }
-        })?;
-        for index in 0..self.layers.len() {
-            let layer_span = self.timing.begin("layer", Some(index), rows, self.stream)?;
-            self.mla_attention_layer(w, context, index, &lead_batches[index])?;
-            split.peer.device.run(|| split.peer.mla_attention_layer(pw, peer_context, index, &peer_batches[index]))?;
-            Self::reduce_gqa(split, [w, pw], rows * h)?;
-            self.plain_ffn_partial(w, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.plain_ffn_partial(pw, index, rows, split.peer_reduced.buffer.ptr))?;
-            Self::reduce_gqa(split, [w, pw], rows * h)?;
-            self.plain_finish_layer(w, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.plain_finish_layer(pw, index, rows, split.peer_reduced.buffer.ptr))?;
-            self.timing.end(layer_span, self.stream)?;
-        }
-        split.exchange.signal(1 - split.lead, DIRECT)?;
-        split.exchange.wait(split.lead, DIRECT)
-    }
-
-    fn mla_attention_layer(&self, w: &Workspace<'_>, context: &MlaContext<'_>, index: usize,
-        chunks: &[cuteafd_loader_plan::formats::dflash::MlaDraftCacheBatch]) -> Result<()> {
-        let DraftAttention::Mla(a) = &self.layers[index].attention else { anyhow::bail!("MLA draft layer mismatch") };
-        let AttentionWorkspace::Mla(attention) = &w.attention else { anyhow::bail!("MLA draft workspace mismatch") };
-        for chunk in chunks {
-            self.put(&attention.positions, bytes_of(&chunk.positions))?;
-            self.put(&attention.slots, bytes_of(&chunk.slots))?;
-            self.put(&attention.lengths, bytes_of(&chunk.lengths))?;
-            self.put(&attention.query_offsets, bytes_of(&chunk.query_offsets))?;
-            self.put(&a.page_table, bytes_of(&chunk.page_table))?;
-            let chunk_rows = chunk.positions.len();
-            let views = context.layout.block_views(chunk.first_sequence, chunk_rows)?;
-            let batch = attention.batch(context, a, chunk_rows, chunk.lengths.len(), chunk.page_table_width,
-                block_input(w, &views[0])?, bind_draft_view(w.delta.buffer, &views[1])?,
-                attention.slots.buffer, attention.positions.buffer)?;
-            a.program()?.launch(a.weights(), batch, self.stream)?;
-        }
-        Ok(())
-    }
-
-    fn plain_ffn_partial(&self, w: &Workspace<'_>, index: usize, rows: usize, delta: *const c_void) -> Result<()> {
-        let c = &self.cfg;
-        let layer = &self.layers[index];
-        // SAFETY: reduced full-hidden attention feeds replicated residual/norm and rank-local SwiGLU MLP.
-        unsafe {
-            self.library.glmf_dspark_add_rmsnorm(w.h.buffer.ptr, delta, layer.post_norm.buffer.ptr,
-                w.h.buffer.ptr, w.n.buffer.ptr, rows, c.hidden, c.eps, self.stream)?;
-            self.linear(w.n.buffer.ptr, &layer.gate_up, 0, w.gate_up.buffer.ptr, rows, c.hidden, 2 * c.intermediate)?;
-            self.library.glm_dflash_silu_mul(w.gate_up.buffer.ptr, w.act.buffer.ptr, rows, c.intermediate, self.stream)?;
-            self.linear(w.act.buffer.ptr, &layer.down, 0, w.delta.buffer.ptr, rows, c.intermediate, c.hidden)
-        }
-    }
-
-    fn plain_finish_layer(&self, w: &Workspace<'_>, index: usize, rows: usize, delta: *const c_void) -> Result<()> {
-        let c = &self.cfg;
-        let next = self.layers.get(index + 1).map_or(self.norm.buffer.ptr, |layer| layer.input_norm.buffer.ptr);
-        // SAFETY: reduced full-hidden MLP and replicated residual/norm have matching extents.
-        unsafe { self.library.glmf_dspark_add_rmsnorm(w.h.buffer.ptr, delta, next,
-            w.h.buffer.ptr, w.n.buffer.ptr, rows, c.hidden, c.eps, self.stream) }
     }
 
     /// Shared startup path for every serving DFlash family; diagnostics may
@@ -3194,7 +2427,7 @@ impl<'a> DflashDrafter<'a> {
             let head: HeadLaunch<'_> = Box::new(head);
             self.draft_from_rank(&sequences, None, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
         }
-        if matches!(self.head_ops, DraftHeadOps::Selector { .. }) {
+        if self.steps.supports_packed_depths() {
             // Prime packed head compaction, top-k, and candidate-selection CUDA kernels
             // (`sm_copy_regions`, `dflash_topk_packed`, `dflash_select_packed`) and small/max-M
             // selector projection tiles at startup so the first live request never lazy-loads.
@@ -3275,7 +2508,7 @@ impl<'a> DflashDrafter<'a> {
         let rows = sequences * c.block;
         let drafted = sequences * c.drafts();
         let physical = self.physical.as_ref().context("GQA draft has no physical layout")?;
-        let has_head = !matches!(self.head_ops, DraftHeadOps::Peer);
+        let has_head = !self.steps.is_peer();
         if has_head {
         ensure!(physical.owner_bytes("workspace.head")? == VOCABULARY_HEAD_WORKSPACE,
             "native vocabulary head scratch differs from layout");
@@ -3506,7 +2739,7 @@ impl<'a> DflashDrafter<'a> {
                     total = total.checked_add(d).context("draft depth sum overflow")?;
                     offsets.push(u32::try_from(total)?);
                 }
-                matches!(self.head_ops, DraftHeadOps::Selector { .. }).then_some(offsets)
+                self.steps.supports_packed_depths().then_some(offsets)
             }
             None => None,
         };
@@ -3533,38 +2766,18 @@ impl<'a> DflashDrafter<'a> {
                 for layer in &self.layers { layer.attention.gqa()?; }
                 None
             }
-            (DraftContext::Mla(context), AttentionWorkspace::Mla(attention)) => {
+            (DraftContext::Mla(context), AttentionWorkspace::Mla(_)) => {
                 let requests = sequences.iter().map(|seq| cuteafd_loader_plan::formats::dflash::MlaDraftCacheRequest {
                     slot: seq.slot, position: seq.position, valid_from: seq.valid_from }).collect::<Vec<_>>();
                 let state = context.state.borrow();
                 let mut all = Vec::with_capacity(self.layers.len());
                 for (index, layer) in self.layers.iter().enumerate() {
-                    let DraftAttention::Mla(layer) = &layer.attention else { anyhow::bail!("MLA draft layer mismatch") };
+                    let DraftAttention::Mla(_) = &layer.attention else { anyhow::bail!("MLA draft layer mismatch") };
                     let mut chunks = state.block_batches(index, &requests,
                         &mla_lease.as_ref().expect("MLA lease").reservations,
                         context.layout.cache().layers[index].window().is_none())?;
                     for chunk in &mut chunks { shift_block_positions(&mut chunk.positions, chunk.first_sequence, block, shifts)?; }
-                    if let Some(steps) = &self.steps {
-                        for chunk in &chunks { steps.check_layer(self, w, index, chunk)?; }
-                        all.push(chunks);
-                        continue;
-                    }
-                    for chunk in &chunks {
-                        let chunk_rows = chunk.positions.len();
-                        let views = context.layout.block_views(chunk.first_sequence, chunk_rows)?;
-                        let batch = attention.batch(context, layer, chunk_rows, chunk.lengths.len(), chunk.page_table_width,
-                            block_input(w, &views[0])?, bind_draft_view(w.delta.buffer, &views[1])?,
-                            attention.slots.buffer, attention.positions.buffer)?;
-                        if let Some(split) = &context.split {
-                            split.preflight(index, layer, attention, chunk, context.cfg.windows[index],
-                                context.layout.paged_cache().layer_bytes[index] / (64 * context.layout.paged_cache().record_bytes),
-                                context.cfg.attention_scale())?;
-                            layer.program()?.check_produce(layer.weights(), split.producer(batch)?)?;
-                            layer.program()?.check_output(layer.weights(), batch)?;
-                        } else {
-                            layer.program()?.check_launch(layer.weights(), batch)?;
-                        }
-                    }
+                    for chunk in &chunks { self.steps.check_layer(self, w, index, chunk)?; }
                     all.push(chunks);
                 }
                 Some(all)
@@ -3631,256 +2844,47 @@ impl<'a> DflashDrafter<'a> {
                 input(&ids, w.h.buffer, self.stream)?;
             }
         }
-        if let Some(masks) = &self.mask_rows {
-            // Position-specific masks (mtp_dspark): block row k > 0 of every sequence is
-            // mask_embedding[k - 1], replacing the placeholder token's embedding.
-            let bytes = (block - 1) * h * 2;
-            for i in 0..s_count {
-                let DraftContext::Mla(context) = &self.context else { anyhow::bail!("position-specific masks require MLA") };
-                let to = bind_draft_view(w.h.buffer, &context.layout.mask_view(i)?)?;
-                // SAFETY: both ranges are checked views of live owners; the drafter stream orders them.
-                unsafe { self.library.copy_d2d_async(to, masks.buffer, bytes, self.stream)?; }
-            }
-        }
+        self.steps.prepare_block_input(self, w, s_count)?;
         let (s, l) = (self.stream, self.library);
         let mut landing_guard = LandingDmaGuard::new(l, s);
-        let (eps, group, inter) = (c.eps, c.group, c.intermediate);
-        let attention_width = c.heads * c.head_dim;
         let forward_span = self.timing.begin("forward", None, rows, s)?;
-        // SAFETY: every workspace buffer holds `rows` rows of its width and the
-        // weights their checkpoint shapes; the stream orders the chain.
-        unsafe {
-            if let Some(steps) = &self.steps {
-                // Layer by layer as below, so that a layer's block rows are in every ring before the next one reads them.
-                for (index, chunks) in mla_batches.as_ref().context("the steps of a drafter without rings")?.iter().enumerate() {
-                    let layer_span = self.timing.begin("layer", Some(index), rows, s)?;
-                    for chunk in chunks { steps.layer(self, w, index, chunk)?; }
-                    self.timing.end(layer_span, s)?;
-                }
-            } else {
-            l.glm_dflash_rmsnorm(w.h.buffer.ptr, self.layers[0].input_norm.buffer.ptr, w.n.buffer.ptr, rows, h, eps, s)?;
-            if let Some(split) = self.head_split.as_ref().filter(|_| paired) {
-                match &self.context {
-                    DraftContext::Gqa(_) => self.checked_head_split(||
-                        self.forward_tp2(w, split, &positions, &tables, s_count, max_keys))?,
-                    DraftContext::Mla(context) => self.checked_head_split(||
-                        self.forward_mla_tp2(w, split, context,
-                            mla_batches.as_ref().context("MLA draft checked batches missing")?, sequences))?,
-                }
-            } else {
-            for (index, layer) in self.layers.iter().enumerate() {
+        if let Some(split) = self.head_split.as_ref().filter(|_| paired) {
+            let tp2_input = match &self.context {
+                DraftContext::Gqa(_) => Tp2Input::Gqa {
+                    positions: &positions, tables: &tables, sequences: s_count, max_keys,
+                },
+                DraftContext::Mla(context) => Tp2Input::Mla {
+                    context,
+                    lead_batches: mla_batches.as_ref().context("MLA draft checked batches missing")?,
+                    sequences,
+                },
+            };
+            self.checked_head_split(|| self.steps.forward_tp2(self, w, split, tp2_input))?;
+        } else {
+            for index in 0..self.layers.len() {
                 let layer_span = self.timing.begin("layer", Some(index), rows, s)?;
-                // The attention input: DFlash2's convolved rows, or (plain) the normed rows.
-                let attention_input = match &layer.body {
-                    LayerBody::Dflash { attn_conv, attn_base, .. } => {
-                        self.linear(w.n.buffer.ptr, attn_conv, 0, w.dflash()?.dynamic.buffer.ptr,
-                            rows, h, c.conv_width())?;
-                        l.glm_dflash_conv(w.n.buffer.ptr, w.dflash()?.dynamic.buffer.ptr, attn_base.buffer.ptr, w.dflash()?.conv.buffer.ptr,
-                            rows, block, h, group, s)?;
-                        w.dflash()?.conv.buffer
-                    }
-                    LayerBody::Plain => w.n.buffer,
-                };
-                match (&layer.attention, &w.attention, &self.context) {
-                    (DraftAttention::Gqa(a), AttentionWorkspace::Gqa(attention), DraftContext::Gqa(gqa)) => {
-                        self.linear(w.dflash()?.conv.buffer.ptr, &a.qkv, 0, attention.qkv.buffer.ptr, rows, h, c.qkv_width())?;
-                        l.glm_dflash_qk_rope(attention.qkv.buffer.ptr, a.q_norm.buffer.ptr, a.k_norm.buffer.ptr,
-                            w.positions.buffer.ptr, std::ptr::null(), attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
-                            rows, c.heads, c.kv_heads, c.theta, eps, cuteafd_core::WindowedPlaneKvLayout::Bf16, c.head_dim, s)?;
-                        l.glm_dflash_attention(attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
-                            a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
-                            at(&attention.tables, s_count * 4), at(&attention.tables, 2 * s_count * 4),
-                            attention.attn.buffer.ptr, attention.scratch.buffer.ptr, s_count, block, c.heads, c.kv_heads, RING,
-                            max_keys, if c.row_window { c.window } else { 0 }, c.causal, 1.0 / (c.head_dim as f32).sqrt(), gqa.kv_cache, c.head_dim, s)?;
-                        self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, attention_width, h)?;
-                    }
-                    (DraftAttention::Mla(a), AttentionWorkspace::Mla(attention), DraftContext::Mla(context)) => {
-                        for chunk in &mla_batches.as_ref().context("MLA draft checked batches missing")?[index] {
-                            // ordered copy fence, not a compute drain; m64 scratch is reused after each ordered launch.
-                            self.put(&attention.positions, bytes_of(&chunk.positions))?;
-                            self.put(&attention.slots, bytes_of(&chunk.slots))?;
-                            self.put(&attention.lengths, bytes_of(&chunk.lengths))?;
-                            self.put(&attention.query_offsets, bytes_of(&chunk.query_offsets))?;
-                            self.put(&a.page_table, bytes_of(&chunk.page_table))?;
-                            let chunk_rows = chunk.positions.len();
-                            let views = context.layout.block_views(chunk.first_sequence, chunk_rows)?;
-                            ensure!(block_input(w, &context.layout.block_views(0, 1)?[0])?.ptr == attention_input.ptr,
-                                "MLA draft body differs from admitted input backing");
-                            let batch = attention.batch(context, a, chunk_rows, chunk.lengths.len(), chunk.page_table_width,
-                                block_input(w, &views[0])?, bind_draft_view(w.delta.buffer, &views[1])?,
-                                attention.slots.buffer, attention.positions.buffer)?;
-                            if let Some(split) = &context.split {
-                                split.producer_slots(chunk_rows)?;
-                                a.program()?.produce(a.weights(), split.producer(batch)?, s)?;
-                                split.attend(index, a, attention, chunk, context.cfg.windows[index],
-                                    context.layout.paged_cache().layer_bytes[index] / (64 * context.layout.paged_cache().record_bytes),
-                                    context.cfg.attention_scale(), &self.timing)?;
-                                a.program()?.output(a.weights(), batch, s)?;
-                            } else {
-                                a.program()?.launch(a.weights(), batch, s)?;
-                            }
-                        }
-                    }
-                    _ => anyhow::bail!("DFlash layer/workspace mismatch"),
-                }
-                let next = self.layers.get(index + 1).map_or(self.norm.buffer.ptr, |n| n.input_norm.buffer.ptr);
-                match &layer.body {
-                    LayerBody::Dflash { attn_base, mlp_conv, mlp_base, .. } => {
-                        l.glm_dflash_conv_residual_norm(w.delta.buffer.ptr, w.dflash()?.dynamic.buffer.ptr, attn_base.buffer.ptr,
-                            w.h.buffer.ptr, layer.post_norm.buffer.ptr, w.h.buffer.ptr, w.n.buffer.ptr, rows, block, h, group, eps, s)?;
-                        self.linear(w.n.buffer.ptr, mlp_conv, 0, w.dflash()?.dynamic.buffer.ptr,
-                            rows, h, c.conv_width())?;
-                        l.glm_dflash_conv(w.n.buffer.ptr, w.dflash()?.dynamic.buffer.ptr, mlp_base.buffer.ptr, w.dflash()?.conv.buffer.ptr,
-                            rows, block, h, group, s)?;
-                        self.linear(w.dflash()?.conv.buffer.ptr, &layer.gate_up, 0, w.gate_up.buffer.ptr,
-                            rows, h, 2 * inter)?;
-                        l.glm_dflash_silu_mul(w.gate_up.buffer.ptr, w.act.buffer.ptr, rows, inter, s)?;
-                        self.linear(w.act.buffer.ptr, &layer.down, 0, w.delta.buffer.ptr, rows,
-                            inter, h)?;
-                        l.glm_dflash_conv_residual_norm(w.delta.buffer.ptr, w.dflash()?.dynamic.buffer.ptr, mlp_base.buffer.ptr,
-                            w.h.buffer.ptr, next, w.h.buffer.ptr, w.n.buffer.ptr, rows, block, h, group, eps, s)?;
-                    }
-                    LayerBody::Plain => {
-                        // h += attn; n = ffn_norm(h); h += w2(silu(w1 n) * w3 n); n = next norm(h).
-                        l.glmf_dspark_add_rmsnorm(w.h.buffer.ptr, w.delta.buffer.ptr, layer.post_norm.buffer.ptr,
-                            w.h.buffer.ptr, w.n.buffer.ptr, rows, h, eps, s)?;
-                        self.linear(w.n.buffer.ptr, &layer.gate_up, 0, w.gate_up.buffer.ptr, rows, h, 2 * inter)?;
-                        l.glm_dflash_silu_mul(w.gate_up.buffer.ptr, w.act.buffer.ptr, rows, inter, s)?;
-                        self.linear(w.act.buffer.ptr, &layer.down, 0, w.delta.buffer.ptr, rows, inter, h)?;
-                        l.glmf_dspark_add_rmsnorm(w.h.buffer.ptr, w.delta.buffer.ptr, next,
-                            w.h.buffer.ptr, w.n.buffer.ptr, rows, h, eps, s)?;
+                match &self.context {
+                    DraftContext::Gqa(context) => self.steps.gqa_layer(self, w, context, index, s_count, max_keys)?,
+                    DraftContext::Mla(_) => {
+                        let chunks = &mla_batches.as_ref().context("MLA draft checked batches missing")?[index];
+                        self.steps.mla_layer(self, w, index, rows, chunks)?;
                     }
                 }
                 self.timing.end(layer_span, s)?;
             }
-            }
-            }
-            self.timing.end(forward_span, s)?;
-            if matches!(self.head_ops, DraftHeadOps::Peer) {
-                return Ok(Vec::new());
-            }
-            // The scores of a head that leaves them in a buffer of its own.
-            let mut scores = None;
-            let drafted = if let Some(offsets) = &packed_offsets {
-                let total_drafted = *offsets.last().unwrap() as usize;
-                // Upload packed offsets asynchronously via pinned `head.landing` into dead
-                // `head.ids` before `head_topk`/`selector_confidence` (zero `copy_h2d_ordered`
-                // event sync on `head.ids`, which was already written at step entry for embed IDs).
-                stage_packed_offsets(l, w.head_mut()?, offsets, s, &mut landing_guard)?;
-                let head_span = self.timing.begin("head_topk", None, total_drafted, s)?;
-                // Compact only the live draft positions `1..=depth` per sequence from `w.n` into
-                // dead `w.delta` (zero anchor rows, zero discarded tail rows; bit-identical to
-                // full-block head/topk/select for fixed-route heads on positions `1..=depth`).
-                let row_bytes = h * 2;
-                let mut regions = Vec::with_capacity(s_count);
-                for seq_idx in 0..s_count {
-                    let first = offsets[seq_idx] as usize;
-                    let count = offsets[seq_idx + 1] as usize - first;
-                    regions.push((
-                        w.delta.buffer.ptr.wrapping_byte_add(first * row_bytes),
-                        w.n.buffer.ptr.wrapping_byte_add((seq_idx * block + 1) * row_bytes).cast_const(),
-                        (count * row_bytes) as u64,
-                    ));
-                }
-                for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
-                    l.sm_copy_regions(chunk, s)?;
-                }
-                match &head {
-                    HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(
-                        w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
-                        w.delta.buffer.ptr.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), total_drafted, s)?,
-                    HeadCall::Bf16(weight) => launch_draft_head(
-                        l, w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
-                        w.delta.buffer.ptr, *weight, w.head()?.logits.buffer.ptr.cast(), total_drafted, h, c.vocab, s, self.head_mode.get())?,
-                    HeadCall::Launch(launch) => launch(w.delta.buffer.ptr.cast_const(), w.head()?.logits.buffer.ptr.cast(), total_drafted, s)?,
-                }
-                let DraftHeadOps::Selector { projection, predecessor, successor } = &self.head_ops else {
-                    unreachable!("packed_offsets is only populated for Selector head ops");
-                };
-                let top_k = match &self.context { DraftContext::Mla(context) => context.cfg.selector_top_k, _ => 16 };
-                let (logits, unary, candidates, scratch) = (w.head()?.logits.buffer.ptr,
-                    w.head()?.unary.as_ref().context("selector workspace missing")?.buffer.ptr,
-                    w.head()?.candidates.as_ref().context("selector workspace missing")?.buffer.ptr,
-                    w.head()?.topk_workspace.as_ref().context("selector workspace missing")?.buffer.ptr);
-                l.dflash_topk_packed(logits, unary, candidates, scratch, total_drafted, self.valid_vocab, c.vocab, top_k, s)?;
-                self.timing.end(head_span, s)?;
-                let select_span = self.timing.begin("selector_confidence", None, total_drafted, s)?;
-                self.linear(w.delta.buffer.ptr, projection, 0,
-                    w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, total_drafted, h, c.rank)?;
-                let (projected, anchors, tokens, features) = (
-                    w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
-                    w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
-                    w.head()?.features.as_ref().context("selector workspace missing")?.buffer.ptr);
-                l.dflash_select_packed(predecessor.buffer.ptr, successor.buffer.ptr, projected,
-                    candidates, unary, anchors, w.head()?.ids.buffer.ptr, tokens, features,
-                    s_count, c.rank, top_k, c.post_selector_softcap, s)?;
-                self.timing.end(select_span, s)?;
-                total_drafted
-            } else {
-                let head_span = self.timing.begin("head_topk", None, rows, s)?;
-                match &head {
-                    HeadCall::Bf16(weight) if serving => crate::shared::draft::launch_bf16_head(w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?,
-                        w.n.buffer.ptr.cast(), weight.cast(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
-                    HeadCall::Bf16(weight) => launch_draft_head(l, w.head()?.head.as_ref().context("BF16 draft projection was not prepared before serving")?, w.n.buffer.ptr, *weight,
-                        w.head()?.logits.buffer.ptr.cast(), rows, h, c.vocab, s, self.head_mode.get())?,
-                    HeadCall::Launch(launch) => launch(w.n.buffer.ptr.cast_const(), w.head()?.logits.buffer.ptr.cast(), rows, s)?,
-                }
-                match &self.head_ops {
-                    DraftHeadOps::Peer => anyhow::bail!("peer drafter cannot launch selection"),
-                    DraftHeadOps::Steps => {
-                        self.timing.end(head_span, s)?;
-                        let steps_span = self.timing.begin("steps_head", None, rows, s)?;
-                        scores = self.steps.as_ref().context("a head in steps without steps")?.head(self, w, s_count)?;
-                        self.timing.end(steps_span, s)?;
-                    }
-                    DraftHeadOps::Selector { projection, predecessor, successor } => {
-                        let top_k = match &self.context { DraftContext::Mla(context) => context.cfg.selector_top_k, _ => 16 };
-                        let (logits, unary, candidates, scratch) = (w.head()?.logits.buffer.ptr,
-                            w.head()?.unary.as_ref().context("selector workspace missing")?.buffer.ptr,
-                            w.head()?.candidates.as_ref().context("selector workspace missing")?.buffer.ptr,
-                            w.head()?.topk_workspace.as_ref().context("selector workspace missing")?.buffer.ptr);
-                        if self.valid_vocab == c.vocab {
-                            l.dflash_topk_width(logits, unary, candidates, scratch, s_count, block, c.drafts(), c.vocab, top_k, s)?;
-                        } else {
-                            l.dflash_topk_valid(logits, unary, candidates, scratch, s_count, block, c.drafts(), self.valid_vocab, c.vocab, top_k, s)?;
-                        }
-                        self.timing.end(head_span, s)?;
-                        let select_span = self.timing.begin("selector_confidence", None, rows, s)?;
-                        self.linear(w.n.buffer.ptr, projection, 0,
-                            w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr, rows, h, c.rank)?;
-                        let (projected, anchors, tokens, features) = (
-                            w.head()?.projected.as_ref().context("selector workspace missing")?.buffer.ptr,
-                            w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr,
-                            w.head()?.features.as_ref().context("selector workspace missing")?.buffer.ptr);
-                        if let Some(cap) = c.post_selector_softcap {
-                            l.dflash_select_post_softcap(predecessor.buffer.ptr, successor.buffer.ptr, projected,
-                                candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, cap, s)?;
-                        } else {
-                            l.dflash_select_width(predecessor.buffer.ptr, successor.buffer.ptr, projected,
-                                candidates, unary, anchors, tokens, features, s_count, block, c.drafts(), c.rank, top_k, s)?;
-                        }
-                        self.timing.end(select_span, s)?;
-                    }
-                    DraftHeadOps::RnnMarkov { softcap, embedding, joint_w, joint_b, output, norms, rank } => {
-                        // The target's soft cap on the base logits, then the recurrent Markov
-                        // head draws every block row greedily (its bias is not capped).
-                        l.cuda_logits_softcap_f32_async(w.head()?.logits.buffer.ptr, rows, c.vocab, c.vocab, *softcap, s)?;
-                        self.timing.end(head_span, s)?;
-                        let markov_span = self.timing.begin("markov", None, rows, s)?;
-                        let workspace = self.markov_workspace.as_ref().context("mtp_dspark Markov workspace")?;
-                        l.ml4_dspark_markov(w.head()?.logits.buffer.ptr, w.n.buffer.ptr, embedding.buffer.ptr,
-                            joint_w.buffer.ptr, joint_b.buffer.ptr, output.buffer.ptr, norms.buffer.ptr,
-                            w.head()?.anchors.buffer.ptr, w.head()?.tokens.buffer.ptr, workspace.buffer.ptr, s_count, block, c.vocab,
-                            *rank, h, s)?;
-                        self.timing.end(markov_span, s)?;
-                    }
-                }
-                s_count * c.drafts()
-            };
-            // The round's results download on its stream; one host wait then
-            // covers the round and both copies (no second, synchronous drain).
-            // SAFETY: the device buffers hold `drafted` rows; the landing is
-            // pinned, owned by the workspace and read only after the wait.
+        }
+        self.timing.end(forward_span, s)?;
+        if self.steps.is_peer() {
+            return Ok(Vec::new());
+        }
+        let HeadOutput { drafted, scores } = self.steps.run_head(
+            self, w, s_count, packed_offsets.as_deref(), &head, serving, &mut landing_guard,
+        )?;
+        // The round's results download on its stream; one host wait then
+        // covers the round and both copies (no second, synchronous drain).
+        // SAFETY: the device buffers hold `drafted` rows; the landing is
+        // pinned, owned by the workspace and read only after the wait.
+        unsafe {
             let host = w.head()?.landing.buffer;
             let landing = |offset: usize, bytes: usize| cuteafd_ffi::CuteafdHostBuffer {
                 ptr: host.ptr.cast::<u8>().add(offset).cast(), bytes, ..host };
@@ -3930,10 +2934,9 @@ impl<'a> DflashDrafter<'a> {
         }
         self.timing.publish_completed()?;
         self.timing.dump_head_input(w.n.buffer, rows, h, s)?;
-        let drafted = packed_offsets.as_ref().map_or(s_count * c.drafts(), |offsets| *offsets.last().unwrap() as usize);
         // Behind the tokens: the selector's four fields a token, or a steps head's one score a token.
-        let steps_scores = self.steps.is_some() && self.score_source() != cuteafd_core::HeadScore::None;
-        let landing_bytes = drafted * if read_features { 20 } else if steps_scores { 8 } else { 4 };
+        let step_scores = scores.is_some();
+        let landing_bytes = drafted * if read_features { 20 } else if step_scores { 8 } else { 4 };
         let (tokens, features) = w.head()?.landing.bytes()[..landing_bytes].split_at(drafted * 4);
         let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         Ok((0..s_count).map(|i| {
@@ -3951,7 +2954,7 @@ impl<'a> DflashDrafter<'a> {
                 }).collect() },
                 confidence: if policy_scores { (first..first + count).map(|row| {
                     f32::from_bits(word(features, row * 4 + 1))
-                }).collect() } else if steps_scores {
+                }).collect() } else if step_scores {
                     (first..first + count).map(|row| f32::from_bits(word(features, row))).collect()
                 } else { Vec::new() },
             }

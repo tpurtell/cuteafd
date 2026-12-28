@@ -269,11 +269,31 @@ pub struct PreparedGlmf<'a> {
     encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
 }
 
-/// Admitted `#1520` Step 2b static partial-layer expert cache on GPU 0 (1×RTX + N×Sparks).
+/// Additional admitted owners and geometry for `#1520` Step 3 online step-boundary expert
+/// swapping (`EXPERT_SWAP_BOUNDARY=on`). `None` when running in `EXPERT_SWAP_BOUNDARY=static`.
+#[derive(Debug, Clone)]
+pub struct OnlineExpertCacheAdmission {
+    pub spark_world: usize,
+    pub k_stage: usize,
+    pub staging_slots: usize,
+    pub max_expert_pull_bytes: u64,
+    pub pull_slot_stride_bytes: u64,
+    pub pull_area_logical_bytes: u64,
+    pub pull_area_raw_bytes: u64,
+    pub lane_meta_stage_bytes: u64,
+    pub pull_words_bytes: u64,
+    pub spark_export_arena_bytes: u64,
+    pub spark_export_reg_bytes: u64,
+    /// Per partial layer: `(fc1_code_marker, fc2_code_marker)` for every expert `0..E`.
+    pub expert_codes: std::collections::BTreeMap<usize, Vec<(u32, u32)>>,
+}
+
+/// Admitted `#1520` Step 2b/Step 3 partial-layer expert cache on GPU 0 (1×RTX + N×Sparks).
 ///
 /// Every RTX-resident layer (whole-pinned `0..P` plus partial-cached remote layers `P..L`) lives
 /// in one unified `DeviceWeightArena` (`arena_layout`) and shares one `Exl3Tp2` execution lane,
-/// with exact named split/bitset owners reconciled in `solved` (`other_bytes == 0`).
+/// with exact named split/bitset (and, when `online.is_some()`, `#1518` pull/staging/Spark-export)
+/// owners reconciled in `solved` (`other_bytes == 0`).
 #[derive(Debug, Clone)]
 pub struct StaticExpertCacheAdmission {
     pub plan: cuteafd_core::expert_cache::StartupFillPlan,
@@ -290,6 +310,8 @@ pub struct StaticExpertCacheAdmission {
     pub split_rtx_ids_bytes: u64,
     pub split_cold_masks_bytes: u64,
     pub split_hot_shared_bytes: u64,
+    /// Step 3 online swapping owners & code metadata (`None` in `EXPERT_SWAP_BOUNDARY=static`).
+    pub online: Option<OnlineExpertCacheAdmission>,
     /// Reference whole-layer onboarding arena bytes from `EXPERT_SWAP_BOUNDARY=off` discovery (for logging/A/B audit).
     pub reference_off_onboard_layers: usize,
     pub reference_off_arena_bytes: u64,

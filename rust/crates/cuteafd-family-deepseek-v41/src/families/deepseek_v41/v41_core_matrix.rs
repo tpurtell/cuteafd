@@ -7,25 +7,64 @@ use crate::shared::memory::{DeviceAllocation, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{BoundProgram, Programs, Scalar};
-use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps};
+use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::WO_A_TABLE_BYTES;
 use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, DecodePrograms, Matrix, Rows};
-use std::cell::Cell;
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 /// The matrix that `weights`, stored as `stem`, are.
 pub fn matrix(stem: &str, weights: &CoreWeights<'_>) -> Result<Matrix> {
     Matrix::new(stem, weights.shape, weights.side, weights.bits, weights.codebook)
 }
 
-/// The eight EXL3 slices of one `attn.wo_a`, and where they lie: I64 `[8]` device tables of their payloads, `suh` and
-/// `svh`, for the programs that run all slices together. The slices must not move.
+fn core_weight_layout_of(stem: &str, weights: &CoreWeights<'_>) -> CoreWeightLayout {
+    CoreWeightLayout {
+        stem: stem.to_owned(),
+        side: weights.side,
+        rank: 0,
+        ranks: if weights.side == TrellisSide::Input { 2 } else { 1 },
+        shape: weights.shape,
+        bytes: weights.payload.buffer.bytes + weights.suh.buffer.bytes + weights.svh.buffer.bytes,
+        bits: weights.bits,
+        codebook: weights.codebook,
+    }
+}
+
+/// Dense core matrix descriptor accepted by [`CoreScratch::new_for`] and
+/// [`CoreScratch::device_bytes_for`]: either EXL3 MUL1 (`v41_routes::Matrix`) or standalone
+/// FITQ 2.0 (`CoreWeightLayout`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreSpec {
+    Mul1(Matrix),
+    Fitq2(CoreWeightLayout),
+}
+
+impl CoreSpec {
+    pub fn of(stem: &str, weights: &CoreWeights<'_>) -> Result<Self> {
+        if weights.codebook.is_fitq() {
+            Ok(Self::Fitq2(core_weight_layout_of(stem, weights)))
+        } else {
+            Ok(Self::Mul1(matrix(stem, weights)?))
+        }
+    }
+
+    pub fn wo_a(weights: &WoAWeights<'_>) -> Result<Self> {
+        weights.core_spec()
+    }
+}
+
+/// The eight EXL3 or FITQ 2.0 slices of one `attn.wo_a`. MUL1 checkpoints also hold I64 `[8]`
+/// device tables of their payloads, `suh` and `svh` for the fused grouped-slice programs; FITQ 2.0
+/// launches each slice through `dense_trellis_k6` directly and allocates no address tables.
 pub struct WoAWeights<'a> {
     pub slices: [CoreWeights<'a>; WO_A_SLICES],
-    tables: Allocation<'a>,
+    tables: Option<Allocation<'a>>,
 }
 impl<'a> WoAWeights<'a> {
     /// `tables` holds [`WO_A_TABLE_BYTES`]. They are written here, before any launch or capture.
@@ -35,7 +74,20 @@ impl<'a> WoAWeights<'a> {
             "wo_a slices lie on another GPU");
         let addresses = slices.each_ref().map(|slice| [&slice.payload, &slice.suh, &slice.svh].map(|plane| plane.buffer.ptr as u64));
         device.run(|| device.library.copy_h2d(tables.buffer, &Self::contents(addresses)))?;
-        Ok(Self { slices, tables })
+        Ok(Self { slices, tables: Some(tables) })
+    }
+    /// Standalone FITQ 2.0 `wo_a` slices (no MUL1 address tables allocated).
+    pub fn new_fitq2(device: Device<'a>, slices: [CoreWeights<'a>; WO_A_SLICES]) -> Result<Self> {
+        for (idx, slice) in slices.iter().enumerate() {
+            ensure!(
+                slice.payload.buffer.device_id == device.id
+                    && slice.codebook.is_fitq()
+                    && slice.shape == [1024, 4096]
+                    && slice.side == TrellisSide::Output,
+                "FITQ 2.0 wo_a slice {idx} invalid device/codebook/geometry"
+            );
+        }
+        Ok(Self { slices, tables: None })
     }
     /// Table by table, slice by slice.
     fn contents(slices: [[u64; 3]; WO_A_SLICES]) -> Vec<u8> {
@@ -48,7 +100,24 @@ impl<'a> WoAWeights<'a> {
         }
         Ok(matrix)
     }
-    pub fn tables(&self) -> &Allocation<'a> { &self.tables }
+    pub fn core_spec(&self) -> Result<CoreSpec> {
+        if self.slices[0].codebook.is_fitq() {
+            let device = self.slices[0].payload.buffer.device_id;
+            for (idx, slice) in self.slices.iter().enumerate() {
+                ensure!(
+                    slice.codebook.is_fitq()
+                        && slice.shape == [1024, 4096]
+                        && slice.side == TrellisSide::Output
+                        && slice.payload.buffer.device_id == device,
+                    "FITQ 2.0 wo_a slice {idx} invalid codebook/geometry/device"
+                );
+            }
+            return Ok(CoreSpec::Fitq2(core_weight_layout_of("wo_a.slice.0", &self.slices[0])));
+        }
+        Ok(CoreSpec::Mul1(self.matrix()?))
+    }
+    pub fn tables(&self) -> Option<&Allocation<'a>> { self.tables.as_ref() }
+    pub fn device_id(&self) -> i32 { self.slices[0].payload.buffer.device_id }
 }
 
 thread_local! {
@@ -69,9 +138,32 @@ pub fn owner_rows(rows: usize, step: Step) -> Rows {
 
 pub use cuteafd_loader_deepseek::serving_capacity::v41_routes::Step;
 
-/// The device memory the EXL3 matrices of one owner share. They run one after another on one stream, and nothing in the
-/// scratch survives a matrix. What has to survive lies beside it: the counters, zero between launches, and the exact
-/// programs' pointer table.
+fn fitq2_step_rows(rows: Rows) -> (usize, Step) {
+    if rows.prefill > 0 {
+        (rows.prefill.max(rows.decode), Step::Prefill)
+    } else {
+        (rows.decode, Step::Decode)
+    }
+}
+
+enum CoreScratchInner<'a> {
+    Mul1 {
+        scratch: DeviceAllocation<'a>,
+        fixed: DeviceAllocation<'a>,
+        sms: usize,
+        fused_decode_counters_bytes: usize,
+    },
+    Fitq2 {
+        scratch: ProjectionScratch<'a>,
+        /// `[inv_rope (rows*65536), slice_in (rows*8192), slice_out (rows*2048)]` when this owner
+        /// executes grouped `attn.wo_a` slices.
+        wo_a: Option<[DeviceAllocation<'a>; 3]>,
+    },
+}
+
+/// The device memory the EXL3 or FITQ 2.0 matrices of one owner share. They run one after another on
+/// one stream, and nothing in the scratch survives a matrix. What has to survive lies beside it:
+/// the counters, zero between launches, and the exact programs' pointer table.
 ///
 /// Only the order of that stream keeps two matrices apart. So the owner names the stream of each step ([`Self::begin`]),
 /// and a matrix launched on another one is an error: an owner whose matrices move to streams or GPUs of their own needs a
@@ -81,24 +173,93 @@ pub use cuteafd_loader_deepseek::serving_capacity::v41_routes::Step;
 /// that does both names the [`Step`] each time.
 pub struct CoreScratch<'a> {
     device: Device<'a>,
-    scratch: DeviceAllocation<'a>,
-    fixed: DeviceAllocation<'a>,
+    inner: CoreScratchInner<'a>,
     rows: Rows,
-    sms: usize,
-    fused_decode_counters_bytes: usize,
     /// The running step's stream, and what it is for.
     step: Cell<Option<(*mut c_void, Step)>>,
 }
 impl<'a> CoreScratch<'a> {
-    /// Device bytes of [`Self::new`].
+    /// Device bytes of [`Self::new`] for EXL3 MUL1 matrices.
     pub fn device_bytes(library: &NativeLibrary, matrices: &[Matrix], rows: Rows) -> Result<usize> {
         Ok(v41_routes::owner_bytes(matrices, rows, library.sm_count()?)?.into_iter().sum())
     }
-    /// On the current device.
+    /// Device bytes of [`Self::new_for`] for either EXL3 MUL1 or standalone FITQ 2.0 dense matrices.
+    pub fn device_bytes_for(library: &NativeLibrary, specs: &[CoreSpec], rows: Rows) -> Result<usize> {
+        ensure!(!specs.is_empty(), "empty dense core scratch specification");
+        if matches!(specs[0], CoreSpec::Fitq2(_)) {
+            let layouts = specs
+                .iter()
+                .map(|spec| match spec {
+                    CoreSpec::Fitq2(layout) => Ok(layout),
+                    CoreSpec::Mul1(_) => anyhow::bail!("one owner cannot mix FITQ 2.0 and MUL1 dense specs"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (max_rows, step) = fitq2_step_rows(rows);
+            let total: u64 = owners::fitq2_owner_scratch_requests(&layouts, max_rows, step)?
+                .into_iter()
+                .try_fold(0u64, |sum, b| sum.checked_add(b).context("FITQ 2.0 dense scratch bytes overflow"))?;
+            return usize::try_from(total).context("FITQ 2.0 dense scratch bytes exceed usize");
+        }
+        let matrices = specs
+            .iter()
+            .map(|spec| match spec {
+                CoreSpec::Mul1(matrix) => Ok(*matrix),
+                CoreSpec::Fitq2(_) => anyhow::bail!("one owner cannot mix MUL1 and FITQ 2.0 dense specs"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::device_bytes(library, &matrices, rows)
+    }
+    /// On the current device (EXL3 MUL1).
     pub fn new(library: &'a NativeLibrary, matrices: &[Matrix], rows: Rows, tag: Tag) -> Result<Rc<Self>> {
         Self::with_sms(library, matrices, rows, library.sm_count()?, tag)
     }
-    /// With the launches of a card of `sms` SMs.
+    /// On the current device for either EXL3 MUL1 or standalone FITQ 2.0 dense matrices.
+    pub fn new_for(library: &'a NativeLibrary, specs: &[CoreSpec], rows: Rows, tag: Tag) -> Result<Rc<Self>> {
+        ensure!(!specs.is_empty(), "empty dense core scratch specification");
+        if matches!(specs[0], CoreSpec::Fitq2(_)) {
+            let layouts = specs
+                .iter()
+                .map(|spec| match spec {
+                    CoreSpec::Fitq2(layout) => Ok(layout),
+                    CoreSpec::Mul1(_) => anyhow::bail!("one owner cannot mix FITQ 2.0 and MUL1 dense specs"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let (max_rows, step) = fitq2_step_rows(rows);
+            let effective_rows = if step == Step::Decode {
+                max_rows.min(v41_routes::DECODE_ROWS)
+            } else {
+                max_rows
+            };
+            let merged = owners::fitq2_merged_scratch_layout(&layouts, max_rows, step)?;
+            let layout = ProjectionLayout { extents: merged.extents, rows: merged.rows };
+            let scratch = layout.allocate_packed_aligned_64k(device, tag)?;
+            let wo_a = if layouts.iter().any(|layout| layout.stem.contains(".slice.")) {
+                Some([
+                    DeviceAllocation::new(library, effective_rows * 65536, tag)?,
+                    DeviceAllocation::new(library, effective_rows * 8192, tag)?,
+                    DeviceAllocation::new(library, effective_rows * 2048, tag)?,
+                ])
+            } else {
+                None
+            };
+            return Ok(Rc::new(Self {
+                device,
+                inner: CoreScratchInner::Fitq2 { scratch, wo_a },
+                rows,
+                step: Cell::new(None),
+            }));
+        }
+        let matrices = specs
+            .iter()
+            .map(|spec| match spec {
+                CoreSpec::Mul1(matrix) => Ok(*matrix),
+                CoreSpec::Fitq2(_) => anyhow::bail!("one owner cannot mix MUL1 and FITQ 2.0 dense specs"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::new(library, &matrices, rows, tag)
+    }
+    /// With the launches of a card of `sms` SMs (EXL3 MUL1).
     fn with_sms(library: &'a NativeLibrary, matrices: &[Matrix], rows: Rows, sms: usize, tag: Tag) -> Result<Rc<Self>> {
         let device = Device { library, id: library.cuda_get_device()? };
         let scratch = DeviceAllocation::aligned_64k(library, v41_routes::scratch_bytes(matrices, rows, sms)?, tag)?;
@@ -117,7 +278,30 @@ impl<'a> CoreScratch<'a> {
         let mut contents = vec![0u8; fixed_len];
         contents[table_at..table_at + 8].copy_from_slice(&(scratch.buffer.ptr as u64).to_le_bytes());
         library.copy_h2d(fixed.buffer, &contents)?;
-        Ok(Rc::new(Self { device, scratch, fixed, rows, sms, fused_decode_counters_bytes, step: Cell::new(None) }))
+        Ok(Rc::new(Self {
+            device,
+            inner: CoreScratchInner::Mul1 { scratch, fixed, sms, fused_decode_counters_bytes },
+            rows,
+            step: Cell::new(None),
+        }))
+    }
+    fn fitq2_projection_rows(&self) -> usize {
+        let (max_rows, step) = fitq2_step_rows(self.rows);
+        if step == Step::Decode {
+            max_rows.min(v41_routes::DECODE_ROWS)
+        } else {
+            max_rows
+        }
+    }
+    fn mul1(&self) -> Result<(&DeviceAllocation<'a>, &DeviceAllocation<'a>, usize, usize)> {
+        match &self.inner {
+            CoreScratchInner::Mul1 { scratch, fixed, sms, fused_decode_counters_bytes } => {
+                Ok((scratch, fixed, *sms, *fused_decode_counters_bytes))
+            }
+            CoreScratchInner::Fitq2 { .. } => {
+                anyhow::bail!("MUL1 scratch requested on a FITQ 2.0 CoreScratch owner")
+            }
+        }
     }
     /// A step of the owner starts: until the next one its matrices run on `stream`. Work of earlier steps that still runs
     /// elsewhere is ordered before this stream's.
@@ -136,28 +320,48 @@ impl<'a> CoreScratch<'a> {
     fn step(&self, rows: usize, stream: *mut c_void) -> Result<Step> {
         let begun = self.step.get();
         let Some((_, step)) = begun.filter(|begun| begun.0 == stream) else {
-            anyhow::bail!("EXL3 matrices that share one scratch run on one stream per step: {} {stream:p}",
+            anyhow::bail!("dense trellis matrices that share one scratch run on one stream per step: {} {stream:p}",
                 begun.map_or("no step begun, launched on".into(), |begun| format!("step on {:p}, launched on", begun.0)));
         };
         let most = match step { Step::Decode => self.rows.decode, Step::Prefill => self.rows.prefill };
         ensure!(rows > 0 && rows <= most, "a {step:?} step of {rows} rows outside a scratch for {:?}", self.rows);
         Ok(step)
     }
-    fn view(&self, at: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> { crate::shared::prefix::view(self.scratch.buffer, at, bytes) }
+    fn view(&self, at: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
+        let (scratch, _, _, _) = self.mul1()?;
+        crate::shared::prefix::view(scratch.buffer, at, bytes)
+    }
     /// Separate, non-aliased, zero-on-create counters buffer for fused-decode programs.
     pub fn fused_decode_counters(&self) -> Result<CuteafdDeviceBuffer> {
-        ensure!(self.fused_decode_counters_bytes > 0,
+        let (_, fixed, sms, fused_decode_counters_bytes) = self.mul1()?;
+        ensure!(fused_decode_counters_bytes > 0,
             "fused-decode counters requested on an EXL3 owner without a fused-decode counter region ({:?})", self.rows);
-        crate::shared::prefix::view(self.fixed.buffer, v41_routes::fused_decode_counters_offset(self.sms), self.fused_decode_counters_bytes)
+        crate::shared::prefix::view(fixed.buffer, v41_routes::fused_decode_counters_offset(sms), fused_decode_counters_bytes)
+    }
+    #[cfg(test)]
+    pub fn fused_decode_counters_bytes(&self) -> usize {
+        match &self.inner {
+            CoreScratchInner::Mul1 { fused_decode_counters_bytes, .. } => *fused_decode_counters_bytes,
+            CoreScratchInner::Fitq2 { .. } => 0,
+        }
     }
     #[cfg(test)]
     pub fn counters(&self) -> Result<CuteafdDeviceBuffer> {
-        crate::shared::prefix::view(self.fixed.buffer, 0, v41_routes::counter_words(self.sms) * 4)
+        let (_, fixed, sms, _) = self.mul1()?;
+        crate::shared::prefix::view(fixed.buffer, 0, v41_routes::counter_words(sms) * 4)
     }
     #[cfg(test)]
-    pub fn scratch(&self) -> CuteafdDeviceBuffer { self.scratch.buffer }
+    pub fn scratch(&self) -> CuteafdDeviceBuffer {
+        match &self.inner {
+            CoreScratchInner::Mul1 { scratch, .. } => scratch.buffer,
+            CoreScratchInner::Fitq2 { scratch, .. } => scratch._owners["projection arena"].buffer,
+        }
+    }
     #[cfg(test)]
-    pub fn fixed(&self) -> CuteafdDeviceBuffer { self.fixed.buffer }
+    pub fn fixed(&self) -> CuteafdDeviceBuffer {
+        let (_, fixed, _, _) = self.mul1().expect("MUL1 fixed buffer");
+        fixed.buffer
+    }
 }
 
 /// Every operand name a program of `v41_routes` may have beside its scratch planes.
@@ -562,42 +766,167 @@ struct Operands {
     slices: Option<[CuteafdDeviceBuffer; WO_A_SLICES]>,
 }
 
+enum CoreMatrixInner<'a> {
+    Mul1 {
+        matrix: Matrix,
+        exact: Option<(Projection<'a>, ProjectionScratch<'a>)>,
+        programs: BTreeMap<String, BoundProgram<'a>>,
+    },
+    Fitq2 {
+        programs: &'a Programs<'a>,
+        shape: [usize; 2],
+        side: TrellisSide,
+        f32: bool,
+        is_wo_a: bool,
+        rope: Option<V41AttentionOps<'a>>,
+        /// Bound `dense_trellis_k6` projections keyed by `weights.bits` (storage marker).
+        /// Populated before graph capture (`new`/`wo_a`/`ensure_bound`); read-only during launch.
+        bank: RefCell<BTreeMap<usize, Projection<'a>>>,
+    },
+}
+
 /// One matrix's programs over its owner's scratch, for the weights of any layer. A plain matrix decodes with the
 /// server's [`DecodePrograms`], V4.1's fused ones or the exact ones all families share, and wider steps in pieces, so a decoded
-/// row never depends on the rows beside it. `wo_a` and every prefill unit run V4.1's own programs.
+/// row never depends on the rows beside it. `wo_a` and every prefill unit run V4.1's own programs (for EXL3 MUL1)
+/// or standard `dense_trellis_k6` programs over the invariant FITQ 2.0 `ProjectionScratch`.
 pub struct CoreMatrix<'a> {
-    matrix: Matrix,
-    exact: Option<(Projection<'a>, ProjectionScratch<'a>)>,
-    programs: BTreeMap<String, BoundProgram<'a>>,
+    inner: CoreMatrixInner<'a>,
     shared: Rc<CoreScratch<'a>>,
 }
 impl<'a> CoreMatrix<'a> {
     pub fn new(programs: &'a Programs<'a>, stem: &str, weights: &CoreWeights<'_>, shared: &Rc<CoreScratch<'a>>) -> Result<Self> {
-        let matrix = matrix(stem, weights)?;
         ensure!(weights.payload.buffer.device_id == shared.device.id, "{stem}: weights and scratch lie on different GPUs");
+        if weights.codebook.is_fitq() {
+            ensure!(
+                matches!(shared.inner, CoreScratchInner::Fitq2 { .. }),
+                "{stem}: FITQ 2.0 weights require a FITQ 2.0 CoreScratch owner"
+            );
+            ensure!(!stem.contains(".slice."), "{stem}: wo_a slices run together via CoreMatrix::wo_a");
+            let f32 = stem == "head";
+            let dtype = if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
+            let projection = load_projection(shared.device, programs, weights, shared.fitq2_projection_rows(), dtype)?;
+            let bank = RefCell::new(BTreeMap::from([(weights.bits, projection)]));
+            return Ok(Self {
+                inner: CoreMatrixInner::Fitq2 {
+                    programs,
+                    shape: weights.shape,
+                    side: weights.side,
+                    f32,
+                    is_wo_a: false,
+                    rope: None,
+                    bank,
+                },
+                shared: Rc::clone(shared),
+            });
+        }
+        let (_, fixed, sms, fused_decode_counters_bytes) = shared.mul1()?;
+        let matrix = matrix(stem, weights)?;
         let Matrix::Dense { f32, .. } = matrix else { anyhow::bail!("{stem}: wo_a slices run together") };
         if matrix.uses_fused_decode(shared.rows) {
             let need_counters = matrix.fused_decode_counter_bytes(shared.rows);
-            ensure!(need_counters > 0 && shared.fused_decode_counters_bytes >= need_counters,
+            ensure!(need_counters > 0 && fused_decode_counters_bytes >= need_counters,
                 "{stem}: fused decode needs {need_counters} B non-aliased zero_on_create counters, owner has {} B",
-                shared.fused_decode_counters_bytes);
+                fused_decode_counters_bytes);
             return Self::bind(programs, matrix, None, shared);
         }
         let Some(planes) = matrix.exact_scratch(shared.rows)? else { return Self::bind(programs, matrix, None, shared) };
         let rows = matrix.piece(shared.rows);
         let projection = load_projection(shared.device, programs, weights, rows, if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 })?;
         let mut buffers = planes.into_iter().map(|(name, at, bytes)| Ok((name, shared.view(at, bytes)?))).collect::<Result<BTreeMap<_, _>>>()?;
-        buffers.insert("table", crate::shared::prefix::view(shared.fixed.buffer, v41_routes::table_offset(shared.sms), 8)?);
+        buffers.insert("table", crate::shared::prefix::view(fixed.buffer, v41_routes::table_offset(sms), 8)?);
         let stated = ProjectionLayout::new(&projection.program, rows)?.extents;
         ensure!(buffers.iter().map(|(&name, plane)| (name, plane.bytes)).eq(stated),
             "{stem}: the exact programs' scratch differs from the planned planes");
         Self::bind(programs, matrix, Some((projection, ProjectionScratch { _owners: BTreeMap::new(), buffers, rows })), shared)
     }
     pub fn wo_a(programs: &'a Programs<'a>, weights: &WoAWeights<'_>, shared: &Rc<CoreScratch<'a>>) -> Result<Self> {
-        ensure!(weights.tables.buffer.device_id == shared.device.id, "wo_a weights and scratch lie on different GPUs");
+        ensure!(weights.device_id() == shared.device.id, "wo_a weights and scratch lie on different GPUs");
+        if weights.slices[0].codebook.is_fitq() {
+            ensure!(
+                matches!(shared.inner, CoreScratchInner::Fitq2 { wo_a: Some(_), .. }),
+                "FITQ 2.0 wo_a requires a FITQ 2.0 CoreScratch owner with wo_a staging"
+            );
+            let max_rows = shared.fitq2_projection_rows();
+            let rope = shared.device.run(|| shared.device.library.v41_attention_ops())?;
+            let mut bank = BTreeMap::new();
+            for slice in &weights.slices {
+                ensure!(
+                    slice.codebook.is_fitq()
+                        && slice.shape == [1024, 4096]
+                        && slice.side == TrellisSide::Output
+                        && slice.payload.buffer.device_id == shared.device.id,
+                    "FITQ 2.0 wo_a slice geometry/codebook/device mismatch"
+                );
+                if !bank.contains_key(&slice.bits) {
+                    let proj = load_projection(shared.device, programs, slice, max_rows, TrellisDType::Bf16)?;
+                    bank.insert(slice.bits, proj);
+                }
+            }
+            return Ok(Self {
+                inner: CoreMatrixInner::Fitq2 {
+                    programs,
+                    shape: [1024, 4096],
+                    side: TrellisSide::Output,
+                    f32: false,
+                    is_wo_a: true,
+                    rope: Some(rope),
+                    bank: RefCell::new(bank),
+                },
+                shared: Rc::clone(shared),
+            });
+        }
         Self::bind(programs, weights.matrix()?, None, shared)
     }
+    /// Pre-bind any new FITQ 2.0 dense codebook encountered when rebinding a wave across layers
+    /// (always called BEFORE graph capture; no-op for EXL3 MUL1).
+    pub fn ensure_bound(&self, weights: &CoreWeights<'_>) -> Result<()> {
+        let CoreMatrixInner::Fitq2 { programs, shape, side, f32, is_wo_a, bank, .. } = &self.inner else {
+            return Ok(());
+        };
+        ensure!(
+            !*is_wo_a
+                && weights.codebook.is_fitq()
+                && weights.shape == *shape
+                && weights.side == *side
+                && weights.payload.buffer.device_id == self.shared.device.id,
+            "FITQ 2.0 rebound weights differ in geometry, side, codebook, or device"
+        );
+        if !bank.borrow().contains_key(&weights.bits) {
+            let dtype = if *f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
+            let proj = load_projection(self.shared.device, programs, weights, self.shared.fitq2_projection_rows(), dtype)?;
+            bank.borrow_mut().insert(weights.bits, proj);
+        }
+        Ok(())
+    }
+    /// Pre-bind any new FITQ 2.0 dense codebooks across all 8 `wo_a` slices on rebind (no-op for EXL3 MUL1).
+    pub fn ensure_wo_a_bound(&self, weights: &WoAWeights<'_>) -> Result<()> {
+        let CoreMatrixInner::Fitq2 { programs, shape, is_wo_a, bank, .. } = &self.inner else {
+            return Ok(());
+        };
+        ensure!(*is_wo_a && weights.device_id() == self.shared.device.id, "FITQ 2.0 wo_a rebind mismatch");
+        for slice in &weights.slices {
+            ensure!(
+                slice.codebook.is_fitq()
+                    && slice.shape == *shape
+                    && slice.side == TrellisSide::Output
+                    && slice.payload.buffer.device_id == self.shared.device.id,
+                "FITQ 2.0 wo_a rebound slice differs in geometry, side, codebook, or device"
+            );
+            if !bank.borrow().contains_key(&slice.bits) {
+                let proj = load_projection(
+                    self.shared.device,
+                    programs,
+                    slice,
+                    self.shared.fitq2_projection_rows(),
+                    TrellisDType::Bf16,
+                )?;
+                bank.borrow_mut().insert(slice.bits, proj);
+            }
+        }
+        Ok(())
+    }
     fn validate_fused_decode_spec(matrix: Matrix, full: &str, spec: &cuteafd_ffi::programs::ProgramSpec, shared: &CoreScratch<'_>) -> Result<()> {
+        let (_, _, _, fused_decode_counters_bytes) = shared.mul1()?;
         let pointers: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
         let need_counters = validate_fused_decode_contract(
             matrix,
@@ -609,14 +938,15 @@ impl<'a> CoreMatrix<'a> {
             None,
             &spec.scratch,
         )?;
-        ensure!(shared.fused_decode_counters_bytes >= need_counters,
-            "{full}: owner fused-decode counters ({} B) smaller than required {need_counters} B", shared.fused_decode_counters_bytes);
+        ensure!(fused_decode_counters_bytes >= need_counters,
+            "{full}: owner fused-decode counters ({} B) smaller than required {need_counters} B", fused_decode_counters_bytes);
         Ok(())
     }
     fn bind(programs: &'a Programs<'a>, matrix: Matrix, exact: Option<(Projection<'a>, ProjectionScratch<'a>)>,
         shared: &Rc<CoreScratch<'a>>) -> Result<Self> {
+        let (_, _, sms, _) = shared.mul1()?;
         let fused_name = matrix.uses_fused_decode(shared.rows).then(|| matrix.fused_decode_program()).flatten();
-        let planes = matrix.all_launches(shared.rows, shared.sms).fold(BTreeMap::<String, Vec<&'static str>>::new(), |mut planes, launch| {
+        let planes = matrix.all_launches(shared.rows, sms).fold(BTreeMap::<String, Vec<&'static str>>::new(), |mut planes, launch| {
             planes.entry(launch.program).or_insert_with(|| launch.scratch.iter().map(|plane| plane.0).collect());
             planes
         });
@@ -635,7 +965,11 @@ impl<'a> CoreMatrix<'a> {
             }
             Ok((name, programs.bound(&full, &pointers.iter().map(String::as_str).collect::<Vec<_>>())?))
         }).collect::<Result<BTreeMap<_, _>>>())?;
-        Ok(Self { matrix, exact, programs: bound, shared: Rc::clone(shared) })
+        Ok(Self { inner: CoreMatrixInner::Mul1 { matrix, exact, programs: bound }, shared: Rc::clone(shared) })
+    }
+    #[cfg(test)]
+    fn has_exact(&self) -> bool {
+        matches!(&self.inner, CoreMatrixInner::Mul1 { exact: Some(_), .. })
     }
     /// [`CoreScratch::begin`] of the scratch this matrix shares.
     pub fn begin(&self, stream: *mut c_void) { self.shared.begin(stream); }
@@ -649,22 +983,68 @@ impl<'a> CoreMatrix<'a> {
     /// `output` aliases neither `input` nor the scratch.
     pub unsafe fn launch(&self, rows: usize, input: CuteafdDeviceBuffer, weights: &CoreWeights<'_>,
         output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
-        let Matrix::Dense { k, n, side, f32, .. } = self.matrix else { anyhow::bail!("wo_a runs through launch_wo_a") };
-        ensure!(matrix(if f32 { "head" } else { "" }, weights)? == self.matrix, "EXL3 weights are not a {:?}", self.matrix);
-        let step = self.check(rows, input, output, stream)?;
-        let planes = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
-        if step == Step::Decode {
-            return pieces(rows, self.matrix.piece(self.shared.rows), [(input, k * 2), (output, n * if f32 { 4 } else { 2 })], |rows, [input, output]| {
-                let Some((projection, scratch)) = self.exact.as_ref() else {
-                    let launch = self.matrix.fused_decode_launch(rows, self.shared.sms)
-                        .with_context(|| format!("{:?}: no fused decode of {rows} rows", self.matrix))?;
-                    return unsafe { self.run_launches(&[launch], &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) };
+        match &self.inner {
+            CoreMatrixInner::Fitq2 { shape, side, f32, is_wo_a, bank, .. } => {
+                ensure!(!*is_wo_a, "FITQ 2.0 wo_a runs through launch_wo_a");
+                ensure!(
+                    weights.codebook.is_fitq()
+                        && weights.shape == *shape
+                        && weights.side == *side
+                        && weights.payload.buffer.device_id == self.shared.device.id,
+                    "FITQ 2.0 weights do not match bound CoreMatrix geometry/side/device"
+                );
+                let step = self.check(rows, input, output, stream)?;
+                let CoreScratchInner::Fitq2 { scratch, .. } = &self.shared.inner else {
+                    anyhow::bail!("FITQ 2.0 CoreMatrix missing FITQ 2.0 CoreScratch");
                 };
-                if side == 2 { projection.local_partial(rows, input, weights, scratch, output, stream) }
-                else { projection.local(rows, input, weights, scratch, output, stream) }
-            });
+                let bank = bank.borrow();
+                let projection = bank.get(&weights.bits).with_context(|| {
+                    format!(
+                        "FITQ 2.0 dense projection width {} not pre-bound before launch (call ensure_bound on rebind)",
+                        weights.bits
+                    )
+                })?;
+                if step == Step::Decode {
+                    let out_width = if *f32 { 4 } else { 2 };
+                    return pieces(
+                        rows,
+                        v41_routes::DECODE_ROWS,
+                        [(input, shape[1] * 2), (output, shape[0] * out_width)],
+                        |count, [input, output]| {
+                            if *side == TrellisSide::Input {
+                                projection.local_partial(count, input, weights, scratch, output, stream)
+                            } else {
+                                projection.local(count, input, weights, scratch, output, stream)
+                            }
+                        },
+                    );
+                }
+                if *side == TrellisSide::Input {
+                    projection.local_partial(rows, input, weights, scratch, output, stream)
+                } else {
+                    projection.local_prefill(rows, input, weights, scratch, output, stream)
+                }
+            }
+            CoreMatrixInner::Mul1 { matrix: this, exact, .. } => {
+                let Matrix::Dense { k, n, side, f32, .. } = *this else { anyhow::bail!("wo_a runs through launch_wo_a") };
+                ensure!(matrix(if f32 { "head" } else { "" }, weights)? == *this, "EXL3 weights are not a {this:?}");
+                let step = self.check(rows, input, output, stream)?;
+                let planes = [weights.payload.buffer, weights.suh.buffer, weights.svh.buffer];
+                let (_, _, sms, _) = self.shared.mul1()?;
+                if step == Step::Decode {
+                    return pieces(rows, this.piece(self.shared.rows), [(input, k * 2), (output, n * if f32 { 4 } else { 2 })], |rows, [input, output]| {
+                        let Some((projection, scratch)) = exact.as_ref() else {
+                            let launch = this.fused_decode_launch(rows, sms)
+                                .with_context(|| format!("{this:?}: no fused decode of {rows} rows"))?;
+                            return unsafe { self.run_launches(&[launch], &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) };
+                        };
+                        if side == 2 { projection.local_partial(rows, input, weights, scratch, output, stream) }
+                        else { projection.local(rows, input, weights, scratch, output, stream) }
+                    });
+                }
+                unsafe { self.run(step, rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
+            }
         }
-        unsafe { self.run(step, rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
     }
     /// The inverse RoPE of `input` (`[rows, 32768]`), then the eight slices, concatenated into `output` (`[rows, 8192]`).
     /// `input` stays as it is, so a replay over it repeats the result.
@@ -673,53 +1053,135 @@ impl<'a> CoreMatrix<'a> {
     /// As [`Self::launch`].
     pub unsafe fn launch_wo_a(&self, rows: usize, input: CuteafdDeviceBuffer, frequencies: CuteafdDeviceBuffer,
         weights: &WoAWeights<'_>, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
-        ensure!(weights.matrix()? == self.matrix, "EXL3 weights are not a {:?}", self.matrix);
-        let step = self.check(rows, input, output, stream)?;
-        ensure!(frequencies.bytes >= rows * 256, "wo_a frequencies of {} bytes for {rows} rows", frequencies.bytes);
-        let table = |plane: usize| crate::shared::prefix::view(weights.tables.buffer, plane * WO_A_SLICES * 8, WO_A_SLICES * 8);
-        let tables = [table(0)?, table(1)?, table(2)?];
-        let slices = weights.slices.each_ref().map(|slice| slice.payload.buffer);
-        let launch = |rows, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
-            self.run(step, rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
-        };
-        if step == Step::Prefill { return launch(rows, [input, frequencies, output]); }
-        pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
+        match &self.inner {
+            CoreMatrixInner::Fitq2 { shape, is_wo_a, rope, bank, .. } => {
+                ensure!(*is_wo_a, "FITQ 2.0 launch_wo_a called on non-wo_a CoreMatrix");
+                ensure!(weights.device_id() == self.shared.device.id, "FITQ 2.0 wo_a device mismatch");
+                let step = self.check(rows, input, output, stream)?;
+                ensure!(frequencies.bytes >= rows * 256, "wo_a frequencies of {} bytes for {rows} rows", frequencies.bytes);
+                let CoreScratchInner::Fitq2 { scratch, wo_a: Some([inv_rope, slice_in, slice_out]) } = &self.shared.inner else {
+                    anyhow::bail!("FITQ 2.0 launch_wo_a missing wo_a staging buffers");
+                };
+                let rope = rope.as_ref().context("missing V4.1 attention RoPE ops for FITQ 2.0 wo_a")?;
+                let bank = bank.borrow();
+                for (g, slice) in weights.slices.iter().enumerate() {
+                    ensure!(
+                        slice.codebook.is_fitq()
+                            && slice.shape == *shape
+                            && slice.side == TrellisSide::Output
+                            && slice.payload.buffer.device_id == self.shared.device.id,
+                        "FITQ 2.0 wo_a slice {g} geometry/codebook/device mismatch"
+                    );
+                    ensure!(
+                        bank.contains_key(&slice.bits),
+                        "FITQ 2.0 wo_a slice {g} width {} not pre-bound before launch (call ensure_wo_a_bound on rebind)",
+                        slice.bits
+                    );
+                }
+                let run_chunk = |count: usize, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| -> Result<()> {
+                    let inv = crate::shared::prefix::view(inv_rope.buffer, 0, count * 65536)?;
+                    let sin = crate::shared::prefix::view(slice_in.buffer, 0, count * 8192)?;
+                    let sout = crate::shared::prefix::view(slice_out.buffer, 0, count * 2048)?;
+                    // SAFETY: all scratch and caller buffers are live, disjoint, and sized for `count` rows on `stream`.
+                    unsafe {
+                        rope.rope(input, frequencies, inv, u32::try_from(count)?, 64, true, stream)?;
+                    }
+                    for (g, slice) in weights.slices.iter().enumerate() {
+                        let proj = &bank[&slice.bits];
+                        let src_g = crate::shared::prefix::view(inv, g * 8192, inv.bytes - g * 8192)?;
+                        // SAFETY: disjoint pitched copy of slice `g`'s `[count, 4096]` BF16 inputs on `stream`.
+                        unsafe {
+                            self.shared.device.library.copy_device_rows_async(
+                                sin, src_g, 8192, count, 8192, 65536, stream,
+                            )?;
+                        }
+                        if step == Step::Decode {
+                            proj.local(count, sin, slice, scratch, sout, stream)?;
+                        } else {
+                            proj.local_prefill(count, sin, slice, scratch, sout, stream)?;
+                        }
+                        let dst_g = crate::shared::prefix::view(output, g * 2048, output.bytes - g * 2048)?;
+                        // SAFETY: disjoint pitched copy of slice `g`'s `[count, 1024]` BF16 outputs into `output`.
+                        unsafe {
+                            self.shared.device.library.copy_device_rows_async(
+                                dst_g, sout, 2048, count, 16384, 2048, stream,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                };
+                if step == Step::Prefill {
+                    return run_chunk(rows, [input, frequencies, output]);
+                }
+                pieces(rows, v41_routes::DECODE_ROWS, [(input, 65536), (frequencies, 256), (output, 16384)], run_chunk)
+            }
+            CoreMatrixInner::Mul1 { matrix: this, .. } => {
+                ensure!(weights.matrix()? == *this, "EXL3 weights are not a {this:?}");
+                let step = self.check(rows, input, output, stream)?;
+                ensure!(frequencies.bytes >= rows * 256, "wo_a frequencies of {} bytes for {rows} rows", frequencies.bytes);
+                let tables_alloc = weights.tables().context("MUL1 wo_a missing address tables")?;
+                let table = |plane: usize| crate::shared::prefix::view(tables_alloc.buffer, plane * WO_A_SLICES * 8, WO_A_SLICES * 8);
+                let tables = [table(0)?, table(1)?, table(2)?];
+                let slices = weights.slices.each_ref().map(|slice| slice.payload.buffer);
+                let launch = |rows, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
+                    self.run(step, rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
+                };
+                if step == Step::Prefill { return launch(rows, [input, frequencies, output]); }
+                pieces(rows, this.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
+            }
+        }
     }
     /// [`CoreScratch::step`], and that the rows fit their planes.
     fn check(&self, rows: usize, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<Step> {
-        let step = self.shared.step(rows, stream).with_context(|| format!("{:?}", self.matrix))?;
-        let [k, n, width] = match self.matrix {
-            Matrix::WoA { .. } => [v41_routes::SLICE[1] * WO_A_SLICES, v41_routes::SLICE[0] * WO_A_SLICES, 2],
-            Matrix::Dense { k, n, f32, .. } => [k, n, if f32 { 4 } else { 2 }],
+        let step = self.shared.step(rows, stream)?;
+        let [k, n, width] = match &self.inner {
+            CoreMatrixInner::Mul1 { matrix: Matrix::WoA { .. }, .. }
+            | CoreMatrixInner::Fitq2 { is_wo_a: true, .. } => {
+                [v41_routes::SLICE[1] * WO_A_SLICES, v41_routes::SLICE[0] * WO_A_SLICES, 2]
+            }
+            CoreMatrixInner::Mul1 { matrix: Matrix::Dense { k, n, f32, .. }, .. } => {
+                [*k, *n, if *f32 { 4 } else { 2 }]
+            }
+            CoreMatrixInner::Fitq2 { shape, f32, is_wo_a: false, .. } => {
+                [shape[1], shape[0], if *f32 { 4 } else { 2 }]
+            }
         };
         ensure!(input.bytes >= rows * k * 2 && output.bytes >= rows * n * width && [input, output].iter()
-            .all(|plane| plane.device_id == self.shared.device.id), "{:?}: input or output too small for {rows} rows, or on another GPU", self.matrix);
+            .all(|plane| plane.device_id == self.shared.device.id), "dense trellis input or output too small for {rows} rows, or on another GPU");
         Ok(step)
     }
     unsafe fn run(&self, step: Step, rows: usize, operands: &Operands, stream: *mut c_void) -> Result<()> {
+        let CoreMatrixInner::Mul1 { matrix: this, .. } = &self.inner else {
+            anyhow::bail!("MUL1 run called on FITQ 2.0 CoreMatrix");
+        };
+        let (_, _, sms, _) = self.shared.mul1()?;
         let launches = match step {
-            Step::Decode => self.matrix.launches(rows, self.shared.sms),
-            Step::Prefill => self.matrix.prefill_launches(rows, self.shared.sms, self.shared.rows.prefill_precision),
+            Step::Decode => this.launches(rows, sms),
+            Step::Prefill => this.prefill_launches(rows, sms, self.shared.rows.prefill_precision),
         };
         unsafe { self.run_launches(&launches, operands, stream) }
     }
     unsafe fn run_launches(&self, launches: &[v41_routes::Launch], operands: &Operands, stream: *mut c_void) -> Result<()> {
+        let CoreMatrixInner::Mul1 { matrix: this, programs, .. } = &self.inner else {
+            anyhow::bail!("MUL1 run_launches called on FITQ 2.0 CoreMatrix");
+        };
+        let (scratch, fixed, _, fused_decode_counters_bytes) = self.shared.mul1()?;
         for launch in launches {
-            let program = self.programs.get(&launch.program).with_context(|| format!("{} is not bound", launch.program))?;
+            let program = programs.get(&launch.program).with_context(|| format!("{} is not bound", launch.program))?;
             let pointers = program.spec().pointers.iter().map(|name| {
                 if let Some(&(_, at, bytes)) = launch.scratch.iter().find(|plane| plane.0 == name.as_str()) {
-                    ensure!(at + bytes <= self.shared.scratch.buffer.bytes, "{}: {name} ends outside the scratch", launch.program);
-                    return Ok(self.shared.scratch.buffer.ptr.wrapping_byte_add(at));
+                    ensure!(at + bytes <= scratch.buffer.bytes, "{}: {name} ends outside the scratch", launch.program);
+                    return Ok(scratch.buffer.ptr.wrapping_byte_add(at));
                 }
                 Ok(match (name.as_str(), launch.slice) {
                     ("x", _) => operands.input,
                     ("output", _) => operands.output,
-                    ("counter", _) => self.shared.fixed.buffer,
+                    ("counter", _) => fixed.buffer,
                     ("counters", _) => {
-                        let need = self.matrix.fused_decode_counter_bytes(self.shared.rows);
-                        ensure!(need > 0 && self.shared.fused_decode_counters_bytes >= need,
+                        let need = this.fused_decode_counter_bytes(self.shared.rows);
+                        ensure!(need > 0 && fused_decode_counters_bytes >= need,
                             "{}: fused-decode counters ({} B) smaller than required {need} B",
-                            launch.program, self.shared.fused_decode_counters_bytes);
+                            launch.program, fused_decode_counters_bytes);
                         self.shared.fused_decode_counters()?
                     }
                     ("frequencies", _) => operands.frequencies.context("inverse RoPE frequencies")?,
@@ -915,8 +1377,8 @@ pub(crate) mod tests {
                     let expected = match pointer["name"].as_str().unwrap() {
                         "x" => input.buffer.ptr as usize + at * 65536, "output" => output.buffer.ptr as usize + at * 16384,
                         "frequencies" => frequencies.buffer.ptr as usize + at * 256, "counter" => shared.counters()?.ptr as usize,
-                        "payload_ptrs" => wo_a.tables.buffer.ptr as usize, "suh_ptrs" => wo_a.tables.buffer.ptr as usize + 64,
-                        "svh_ptrs" => wo_a.tables.buffer.ptr as usize + 128,
+                        "payload_ptrs" => wo_a.tables().unwrap().buffer.ptr as usize, "suh_ptrs" => wo_a.tables().unwrap().buffer.ptr as usize + 64,
+                        "svh_ptrs" => wo_a.tables().unwrap().buffer.ptr as usize + 128,
                         plane => base + wanted.scratch.iter().find(|given| given.0 == plane).unwrap().1,
                     };
                     assert_eq!(address, expected, "{} {}", wanted.program, pointer["name"]);
@@ -1019,7 +1481,7 @@ pub(crate) mod tests {
             let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(128, Step::Decode) };
             let shared = CoreScratch::new(&library, &[matrix], mixed, crate::shared::memory::TEST)?;
             let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
-            assert!(cm.exact.is_none(), "{stem}: decode <= 128 must bind fused decode instead of exact");
+            assert!(!cm.has_exact(), "{stem}: decode <= 128 must bind fused decode instead of exact");
 
             // Counters must be strictly separate from scratch, prefill counter, and exact table, and zero-initialized.
             let fused_counters = shared.fused_decode_counters()?;
@@ -1098,7 +1560,7 @@ pub(crate) mod tests {
                 assert_eq!(v41_routes::owner_bytes(&[matrix], wide_rows, sms)?, cap128_planned, "{stem} cap={server_cap}");
                 let shared = CoreScratch::new(&library, &[matrix], wide_rows, crate::shared::memory::TEST)?;
                 let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
-                assert!(cm.exact.is_none(), "{stem} cap={server_cap}: wide decode must bind fused decode");
+                assert!(!cm.has_exact(), "{stem} cap={server_cap}: wide decode must bind fused decode");
                 let cnt_addr = shared.fused_decode_counters()?.ptr as usize;
                 let scratch_lo = shared.scratch().ptr as usize;
                 let input = Allocation::new(device, server_cap * k * 2, crate::shared::memory::TEST)?;
@@ -1154,7 +1616,7 @@ pub(crate) mod tests {
         assert!(exact_shared.fused_decode_counters().is_err());
         let w = weights_with_side(device, [1280, 5120], 5, TrellisSide::Output)?;
         let cm = CoreMatrix::new(&programs, "backbone_k5_s1", &w, &exact_shared)?;
-        assert!(cm.exact.is_some(), "explicit Exact decode must bind exact 3-program chain");
+        assert!(cm.has_exact(), "explicit Exact decode must bind exact 3-program chain");
         let input = Allocation::new(device, 128 * 5120 * 2, crate::shared::memory::TEST)?;
         let output = Allocation::new(device, 128 * 1280 * 2, crate::shared::memory::TEST)?;
         for rows in [1, 64, 65, 128] {
@@ -1272,7 +1734,7 @@ pub(crate) mod tests {
                     let trellis_side = if side == 2 { TrellisSide::Input } else { TrellisSide::Output };
                     let w = weights_with_side(device, [n, k], bits, trellis_side)?;
                     let cm = CoreMatrix::new(&programs, if f32 { "head" } else { owner_name }, &w, &shared)?;
-                    assert!(cm.exact.is_none(), "{owner_name} {m:?} cap={cap}");
+                    assert!(!cm.has_exact(), "{owner_name} {m:?} cap={cap}");
                     let inp = Allocation::new(device, cap * k * 2, crate::shared::memory::TEST)?;
                     let out = Allocation::new(device, cap * n * if f32 { 4 } else { 2 }, crate::shared::memory::TEST)?;
                     let expected_name = format!("dense_trellis_k6_{}", m.fused_decode_program().unwrap());
@@ -1635,7 +2097,7 @@ pub(crate) mod tests {
             let shared = CoreScratch::new(&library, &[matrix], decode_rows, crate::shared::memory::TEST)?;
             let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)
                 .with_context(|| format!("real exported fused-decode entry {full} must bind cleanly"))?;
-            assert!(cm.exact.is_none(), "{full}: must bind fused decode");
+            assert!(!cm.has_exact(), "{full}: must bind fused decode");
         }
 
         // Negative checks on a real exported fused-decode entry taken verbatim from PROGRAMS.json.

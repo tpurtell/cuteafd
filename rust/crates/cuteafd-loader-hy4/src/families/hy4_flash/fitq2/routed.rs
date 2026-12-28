@@ -78,6 +78,7 @@ impl RoutedBank {
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
             "Hy4-flash FITQ 2.0 experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}");
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
+        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         Decode { core: Policy::Exact, routed: launch.decode }.check_routed_rows(decode_rows)?;
         if launch.decode == Policy::Int8 { check_decode_blocks(view)?; }
         fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
@@ -89,7 +90,6 @@ impl RoutedBank {
         let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
         let spark_dirs = || (0..sparks).map(|rank| package.join(spark_layout(sparks, rank)));
 
-        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         let card_dir = package.join(card_layout(cards));
         ensure!(card_dir.is_dir(), "this build has no expert programs for {cards} cards: {} is missing", card_dir.display());
         for dir in spark_dirs().filter(|_| sparks_installed) {
@@ -276,12 +276,18 @@ fn int8_decode_capacities(programs: RoutedPrograms, rows: usize) -> Result<Vec<u
 }
 
 fn eligible_prefill(view: &CheckpointView, decode_rows: usize, requested: Request) -> Result<Request> {
-    let prefill = requested.for_decode_rows(decode_rows.try_into()?)?;
+    use crate::placement::families::hy4_flash::WIDE_DECODE_ROWS;
+
+    // Decode and prefill share a program per capacity. A wider split-K export would
+    // also need to keep decode out of the INT8 prefill programs above m128.
+    const _: () = assert!(WIDE_DECODE_ROWS <= fitq_prefill::ROUTED_DECODE_ROWS);
+    ensure!(decode_rows <= WIDE_DECODE_ROWS as usize,
+        "Hy4-flash DECODE_ROWS={decode_rows} exceeds the split-K decode export limit of {WIDE_DECODE_ROWS} rows");
     if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
-        ensure!(prefill.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
+        ensure!(requested.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
         return Ok(Request::Exact);
     }
-    Ok(prefill)
+    Ok(requested)
 }
 
 /// INT8 decode quantizes activations per (row, 128 columns), in the dense core and in the experts, so a package made for

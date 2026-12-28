@@ -1040,6 +1040,20 @@ fn fatal_rollback_holds_provisional_draft_pages_after_normal_cleanup() {
 }
 
 #[test]
+fn zero_byte_tier_keeps_transport_without_staging_or_host_stores() {
+    let fake = Fake::new(400, 8, 42);
+    let host = (HostConfig { bytes: 0, ..HostConfig::default() }, Shared(fake.mem.clone()));
+    let mut cache = PrefixCache::new(fake.layout(), config(20, fake.slots), Some(host)).unwrap();
+    assert!(cache.host_engine_mut().is_some());
+    assert!(cache.host_config().is_none());
+    let (_, _, p) = serve(&mut cache, &fake, 0, &seq(100, 14), &seq(5000, 3), 64);
+    cache.release(&fake, &p.pages).unwrap();
+    assert!(cache.stats().host.is_none());
+    assert_eq!(cache.stats().host_store_skips, 0);
+    cache.clear(&fake).unwrap();
+}
+
+#[test]
 fn disabled_cache_is_a_plain_allocator() {
     let fake = Fake::new(8, 2, 0);
     let mut cache = cache(&fake, 0, 1 << 20);

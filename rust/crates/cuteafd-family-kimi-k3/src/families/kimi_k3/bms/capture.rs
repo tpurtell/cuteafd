@@ -502,7 +502,7 @@ fn capture_real_fresh_kimi_layer()->Result<()> {
                 media:None,role:super::super::startup::Role::Golden{skip_routed_experts:false},
                 expert_usage:false,expert_usage_reader:Default::default(),cache_format:cuteafd_core::MlaKvLayout::Fp8,
                 devices:[0,1],attention:Some(AttentionPlacement::Context),native_lib:&native,manifest:&manifest,
-                peers,rtx_expert_layers:onboard,rows:4096,waves:1,prefill_rows:Some(4096),slots:1,marks:0,
+                peers,rtx_expert_layers:onboard,rows:4096,waves:1,prefill_rows:Some(4096),slots:1,marks:super::super::startup::Marks::Fixed(0),
                 max_context:4096,context:cuteafd_loader_placement::placement::planner::Context::pinned(4096),
                 pool_tokens:Some(8192),graphs:true,decode_graphs:true,
                 decode_graph_buckets:crate::shared::decode_graph::DecodeGraphBuckets::Auto,ffn_mode:Default::default(),

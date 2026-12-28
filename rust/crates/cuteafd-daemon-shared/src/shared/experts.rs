@@ -3,6 +3,7 @@
 //! the expertd-native service, the exact FP8 expert packages and the TP2 RTX
 //! expert halves (`rtx`).
 
+pub mod cache;
 pub mod execution;
 pub mod reply;
 pub mod ergo_operators;
@@ -18,6 +19,13 @@ pub(crate) mod load_watch;
 pub mod ling_hw;
 pub mod local;
 pub mod paired_load;
+pub mod pull;
+pub mod pull_attach;
+pub mod pull_check;
+pub mod pull_diag;
+pub mod pull_link;
+pub mod pull_ring;
+pub mod pull_transport;
 pub mod rtx;
 pub mod service;
 pub mod staging;

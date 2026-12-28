@@ -1306,7 +1306,7 @@ mod tests {
                         &lib, map, 16,
                     )?,
                 )?,
-                PlacedEngram::new(&ew, 16, PlacedEngram::device_bytes(&lib, map, 16)?)?,
+                PlacedEngram::new(&ew, 16, PlacedEngram::device_bytes(&ew, 16)?)?,
                 Some(DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
                     DistributedTargetHead::device_bytes(16, 64640)?)?),
                 devices[1]

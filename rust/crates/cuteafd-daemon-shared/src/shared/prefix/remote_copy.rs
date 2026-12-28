@@ -2,7 +2,8 @@
 //!
 //! Moves prefix snapshot pages and marks directly between GPUDirect dma-buf registered GPU VRAM
 //! allocations and 2 MiB-striped Spark RAM arenas via per-rank [`RemoteArenaEngine`] (`kv` QP sets):
-//! - Splits every extent at both `Regions` allocation boundaries and 2 MiB stripe boundaries taken
+//! - Optional typed KV vaults reserve disjoint rank-local tails for whole bank pages.
+//! - Splits prefix extents at both `Regions` allocation boundaries and 2 MiB stripe boundaries taken
 //!   over the flat virtual offset `chunk_id * chunk_bytes + offset`, assigning stripes round-robin
 //!   across Spark ranks (`(flat_offset / 2 MiB) % num_ranks`, RFC §4a N3).
 //! - `d2h_many` posts batched `RDMA_WRITE`s immediately (via RO=1 read-source or RO=0 MR per
@@ -24,15 +25,22 @@ use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
+use cuteafd_transport::remote_arena::port_budget::{Class, Limits, PortBudget, Waiting};
 use cuteafd_transport::remote_arena::{
     NativeArenaContext, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine,
-    SharedPortMonitor, SharedPortPressure, SharedPortState, TransferId, TransferOp,
+    SharedPortMonitor, SharedPortPressure, SharedPortState, TransferHold, TransferId, TransferOp,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod vault;
+pub use vault::{
+    KvVault, KvVaultTransport, ProducerReady, VaultError, VaultLimits, VaultPageFetch,
+    VaultPageStore, VaultRecordFetch, VaultStatus, VaultTicket,
+};
 
 /// Default upper bound for [`CopyEngine::release_barrier`] waiting on live Spark CQEs before
 /// escalating to `#408` terminal drain (`10 * REMOTE_ARENA_DRAIN_BOUND_MS` = 5 s).
@@ -280,6 +288,17 @@ struct QueuedReadOp {
     op: TransferOp,
 }
 
+/// One Spark rank's part of a save that has no write credit on the port yet.
+#[derive(Debug)]
+struct QueuedWrite {
+    stream_i: usize,
+    issue_seq: u64,
+    rank_idx: usize,
+    /// The card the ops read from.
+    device: i32,
+    ops: Vec<TransferOp>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RecordedEvent {
     stream: Stream,
@@ -311,7 +330,10 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     /// Index into `read_device_ids` for each entry of `device_regions`.
     region_dev_slots: Vec<usize>,
     ranks: Vec<RemoteRankEndpoint<B>>,
-    rank_arena_bytes: u64,
+    /// Ordinary prefix chunks grow from the front. Vaults reserve THP-aligned tails.
+    prefix_rank_bytes: u64,
+    vaults: Option<Box<vault::VaultState<'a>>>,
+    owner_landing_verified: bool,
     chunks: Vec<Option<VirtualChunk>>,
     next_flat_offset: u64,
     started: Instant,
@@ -325,6 +347,14 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     port_pressure: Option<Arc<SharedPortPressure>>,
     /// Optional RAII background sysfs monitor updating `port_pressure`; stopped on drop.
     port_monitor: Option<SharedPortMonitor>,
+    /// The port's budget over all engines (#1518). `None`: this engine paces only itself.
+    port_budget: Option<Arc<PortBudget>>,
+    /// While reads are queued: their place in the budget's line, with the device they wait for.
+    port_waiting: Option<(i32, Waiting)>,
+    /// Saves without a write credit yet, oldest first; empty without a port budget.
+    queued_writes: VecDeque<QueuedWrite>,
+    /// The cards queued saves read from, announced to the port's budget.
+    write_waiting: Vec<(i32, Waiting)>,
     /// Paced RDMA_READ queues indexed `[dev_slot][rank_idx]` so multi-GPU restores drain one
     /// destination GPU at a time without cross-root-complex P2P write contention.
     queued_read_ops: Vec<Vec<VecDeque<QueuedReadOp>>>,
@@ -336,6 +366,8 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     routed: Vec<(usize, HostRange, CuteafdDeviceBuffer)>,
     stripes: Vec<StripeSlice>,
     per_rank_ops: Vec<Vec<TransferOp>>,
+    /// With a port budget: the card each of `per_rank_ops` reads from.
+    per_rank_devices: Vec<Vec<i32>>,
     per_dev_rank_read_ops: Vec<Vec<Vec<TransferOp>>>,
     /// Registered allocation owners outlive every in-flight RDMA op (retained on unproven drain).
     owners: Vec<Rc<Allocation<'a>>>,
@@ -555,7 +587,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             read_device_ids,
             region_dev_slots,
             ranks,
-            rank_arena_bytes,
+            prefix_rank_bytes: rank_arena_bytes,
+            vaults: None,
+            owner_landing_verified: false,
             chunks: Vec::new(),
             next_flat_offset: 0,
             started: Instant::now(),
@@ -567,6 +601,10 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             read_pacing: DEFAULT_READ_PACING,
             port_pressure: None,
             port_monitor: None,
+            port_budget: None,
+            port_waiting: None,
+            queued_writes: VecDeque::new(),
+            write_waiting: Vec::new(),
             queued_read_ops: (0..num_dev_slots)
                 .map(|_| (0..num_ranks).map(|_| VecDeque::new()).collect())
                 .collect(),
@@ -577,6 +615,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             routed: Vec::new(),
             stripes: Vec::new(),
             per_rank_ops: (0..num_ranks).map(|_| Vec::new()).collect(),
+            per_rank_devices: (0..num_ranks).map(|_| Vec::new()).collect(),
             per_dev_rank_read_ops: (0..num_dev_slots)
                 .map(|_| (0..num_ranks).map(|_| Vec::new()).collect())
                 .collect(),
@@ -600,7 +639,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     }
 
     pub fn total_cluster_bytes(&self) -> u64 {
-        (self.ranks.len() as u64).saturating_mul(self.rank_arena_bytes)
+        (self.ranks.len() as u64).saturating_mul(self.ranks[0].arena_bytes)
+    }
+
+    /// Capacity for SlabPool after all vault reservations. Prefix chunks cannot enter a vault.
+    pub fn prefix_cluster_bytes(&self) -> Result<u64> {
+        self.prefix_rank_bytes.checked_mul(self.num_ranks() as u64)
+            .context("prefix capacity overflow")
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -636,6 +681,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     pub fn set_port_pressure(&mut self, pressure: Arc<SharedPortPressure>) {
         self.port_monitor = None;
         self.port_pressure = Some(pressure);
+        self.publish_port_limits();
     }
 
     /// Attaches an RAII [`SharedPortMonitor`] whose background thread updates live read pacing
@@ -643,6 +689,123 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     pub fn attach_port_monitor(&mut self, monitor: SharedPortMonitor) {
         self.port_pressure = Some(monitor.pressure());
         self.port_monitor = Some(monitor);
+        self.publish_port_limits();
+    }
+
+    /// Joins this engine and its rank engines to the port's budget (#1518). From then on every
+    /// read goes through the paced refill and takes a `Prefix` credit per op, a save takes one
+    /// `Prefix` write credit per Spark rank, and a drain that proves nothing closes the port.
+    /// The budget takes this engine's pacing as the port's limits, so a restore is paced as
+    /// without it. Without this call nothing changes.
+    ///
+    /// Refused, with nothing attached, if a Spark rank's engine is on another RDMA device or
+    /// port than the budget's, prefix transfers are queued, or vaults already own the attachment.
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<()> {
+        ensure!(self.vaults.is_none(), "cannot replace the port budget after vault reservation");
+        ensure!(self.queued_read_ops_len() == 0 && self.queued_writes.is_empty(),
+            "cannot replace the port budget with queued prefix transfers");
+        for rank in &self.ranks {
+            rank.engine
+                .port_budget_fits(&budget)
+                .with_context(|| format!("Spark rank {}", rank.rank))?;
+        }
+        for rank in &mut self.ranks {
+            rank.engine.attach_port_budget(Arc::clone(&budget))?;
+        }
+        self.port_budget = Some(budget);
+        self.publish_port_limits();
+        Ok(())
+    }
+
+    /// Hands the budget this engine's idle pacing and its view of the port's pressure.
+    fn publish_port_limits(&self) {
+        let Some(budget) = &self.port_budget else {
+            return;
+        };
+        budget.set_limits(Limits {
+            read_bytes: self.read_pacing.max_inflight_read_bytes,
+            ranks: self.read_pacing.max_concurrent_read_ranks,
+            requests: usize::MAX,
+            chunk_bytes: self.read_pacing.max_read_chunk_bytes,
+        });
+        if let Some(pressure) = &self.port_pressure {
+            budget.watch(Arc::clone(pressure));
+        }
+    }
+
+    /// Keeps the budget's waiter in step with the queued reads: one for the device that is
+    /// being read into, or else the first with reads queued.
+    fn announce_queued_reads(&mut self) {
+        let Some(budget) = &self.port_budget else {
+            return;
+        };
+        let queued = |d: &usize| self.queued_read_ops[*d].iter().any(|q| !q.is_empty());
+        let device = self
+            .active_read_dev_slot
+            .filter(queued)
+            .or_else(|| (0..self.read_device_ids.len()).find(queued))
+            .map(|d| self.read_device_ids[d]);
+        if self.port_waiting.as_ref().map(|waiting| waiting.0) != device {
+            self.port_waiting = device.map(|device| (device, budget.waiting(Class::Prefix, device)));
+        }
+    }
+
+    /// Posts every queued save that gets its write credit, a Spark rank's saves in their
+    /// order. Never waits: what gets no credit stays queued and announced, and the next poll
+    /// tries again. Saves are queued only with a port budget.
+    fn pump_writes(&mut self) -> Result<usize> {
+        let Some(budget) = self.port_budget.clone() else {
+            return Ok(0);
+        };
+        let (mut posted, mut held, mut index) = (0usize, 0u64, 0usize);
+        while index < self.queued_writes.len() {
+            let queued = &self.queued_writes[index];
+            let rank_bit = 1u64 << queued.rank_idx;
+            let hold = if held & rank_bit != 0 {
+                None
+            } else {
+                budget
+                    .try_write(Class::Prefix, queued.device)
+                    .map(|credit| Box::new(credit) as TransferHold)
+            };
+            let Some(hold) = hold else {
+                held |= rank_bit;
+                index += 1;
+                continue;
+            };
+            let queued = self.queued_writes.remove(index).expect("index is in the queue");
+            match self.ranks[queued.rank_idx]
+                .engine
+                .submit(RemoteArenaOpcode::Write, queued.ops, Some(hold))
+            {
+                Ok(transfer_id) => {
+                    self.stream_transfers[queued.stream_i].push_back(PendingTransfer {
+                        issue_seq: queued.issue_seq,
+                        rank_idx: queued.rank_idx,
+                        transfer_id,
+                    });
+                    posted += 1;
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "RemoteArena Write submit failed on Spark rank {}: {err}",
+                        self.ranks[queued.rank_idx].rank
+                    );
+                    self.fail_all_ranks(reason.clone());
+                    bail!("{reason}");
+                }
+            }
+        }
+        let queued = &self.queued_writes;
+        self.write_waiting
+            .retain(|waiting| queued.iter().any(|write| write.device == waiting.0));
+        for write in queued {
+            if !self.write_waiting.iter().any(|waiting| waiting.0 == write.device) {
+                self.write_waiting
+                    .push((write.device, budget.waiting_write(Class::Prefix, write.device)));
+            }
+        }
+        Ok(posted)
     }
 
     /// Total RDMA_READ bytes currently outstanding across all Spark ranks (posted in SQs or
@@ -681,6 +844,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             "ReadPacingConfig bounds must all be positive: {config:?}"
         );
         self.read_pacing = config;
+        self.publish_port_limits();
         Ok(())
     }
 
@@ -708,6 +872,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     ) -> Result<()> {
         inventory.host(&format!("{name}.device_regions"), &self.device_regions)?;
         inventory.host(&format!("{name}.chunks"), &self.chunks)?;
+        if let Some(vaults) = &self.vaults {
+            vaults.receipts(inventory, name)?;
+        }
         inventory.host(&format!("{name}.routed"), &self.routed)?;
         inventory.host(&format!("{name}.stripes"), &self.stripes)?;
         inventory.host(&format!("{name}.owners"), &self.owners)?;
@@ -770,7 +937,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     ) -> Result<()> {
         self.ensure_active()?;
         let num_ranks = self.ranks.len();
-        let rank_arena_bytes = self.rank_arena_bytes;
+        let rank_arena_bytes = self.prefix_rank_bytes;
         let max_msg_bytes = self.min_max_msg_bytes();
         ensure!(max_msg_bytes > 0, "RemoteArena backend reported max_msg_sz == 0");
 
@@ -778,6 +945,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         if d2h {
             for ops in &mut self.per_rank_ops {
                 ops.clear();
+            }
+            for devices in &mut self.per_rank_devices {
+                devices.clear();
             }
         } else {
             for dev_ops in &mut self.per_dev_rank_read_ops {
@@ -849,6 +1019,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 };
                 if d2h {
                     self.per_rank_ops[slice.rank].push(op);
+                    if self.port_budget.is_some() {
+                        self.per_rank_devices[slice.rank].push(reg.buffer.device_id);
+                    }
                 } else {
                     self.per_dev_rank_read_ops[dev_slot][slice.rank].push(op);
                 }
@@ -863,7 +1036,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         let next_seq = self.issue_seq + 1;
         let stream_i = stream_index(stream);
 
-        if d2h {
+        if d2h && self.port_budget.is_none() {
             for rank_idx in 0..num_ranks {
                 if self.per_rank_ops[rank_idx].is_empty() {
                     continue;
@@ -890,6 +1063,26 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                     }
                 }
             }
+        } else if d2h {
+            // With a port budget a rank's ops go out per card, each on that card's credit.
+            for rank_idx in 0..num_ranks {
+                let (ops, devices) = (&self.per_rank_ops[rank_idx], &self.per_rank_devices[rank_idx]);
+                let mut cards = Vec::new();
+                for &device in devices {
+                    if cards.contains(&device) {
+                        continue;
+                    }
+                    cards.push(device);
+                    self.queued_writes.push_back(QueuedWrite {
+                        stream_i,
+                        issue_seq: next_seq,
+                        rank_idx,
+                        device,
+                        ops: ops.iter().zip(devices).filter(|op| *op.1 == device).map(|op| *op.0).collect(),
+                    });
+                }
+            }
+            self.pump_writes()?;
         } else {
             let num_dev_slots = self.read_device_ids.len();
             let mut single_dev_slot: Option<usize> = None;
@@ -906,7 +1099,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
 
             let effective_pacing = self.effective_read_pacing();
+            // With a port budget every read takes its credit in the paced refill.
             let direct_dev_slot = if !multi_dev
+                && self.port_budget.is_none()
                 && self.queued_read_count[0] == 0
                 && self.queued_read_count[1] == 0
             {
@@ -1014,8 +1209,10 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             if self.outstanding_read_bytes() == 0 {
                 self.active_read_dev_slot = None;
             }
+            self.port_waiting = None;
             return Ok(0);
         }
+        self.announce_queued_reads();
         let effective_pacing = self.effective_read_pacing();
         let max_bytes = effective_pacing.max_inflight_read_bytes.max(1);
         let max_ranks = effective_pacing
@@ -1023,6 +1220,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             .max(1)
             .min(num_ranks);
         let mut total_posted_ops = 0usize;
+        // Spark ranks the port's budget gave nothing in this refill.
+        let mut denied = 0u64;
 
         loop {
             let mut total_inflight = 0usize;
@@ -1109,6 +1308,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 let Some(front) = self.queued_read_ops[cur_dev_slot][r].front() else {
                     continue;
                 };
+                if denied & (1u64 << r) != 0 {
+                    continue;
+                }
                 let rb = self.ranks[r].engine.outstanding_read_bytes();
                 let was_idle = rb == 0;
                 if was_idle && active_ranks >= max_ranks {
@@ -1153,6 +1355,9 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
 
             let mut batch = Vec::with_capacity(REMOTE_ARENA_MAX_CHAIN);
             let mut batch_bytes = 0usize;
+            let mut credits = Vec::new();
+            let spark_rank = self.ranks[rank_idx].rank as u8;
+            let device = self.read_device_ids[cur_dev_slot];
             while batch.len() < REMOTE_ARENA_MAX_CHAIN {
                 let Some(next) = self.queued_read_ops[cur_dev_slot][rank_idx].front() else {
                     break;
@@ -1163,6 +1368,13 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 let op_bytes = next.op.bytes as usize;
                 if !batch.is_empty() && batch_bytes.saturating_add(op_bytes) > turn_budget {
                     break;
+                }
+                if let Some(budget) = &self.port_budget {
+                    // No credit: the op stays queued and is tried again at the next refill.
+                    match budget.try_read(Class::Prefix, spark_rank, device, op_bytes as u32) {
+                        Some(credit) => credits.push(credit),
+                        None => break,
+                    }
                 }
                 let popped = self.queued_read_ops[cur_dev_slot][rank_idx]
                     .pop_front()
@@ -1177,10 +1389,17 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
 
             let batch_len = batch.len();
-            debug_assert!(batch_len > 0);
+            if batch_len == 0 {
+                // The port's budget gave this Spark nothing, which can be the Spark's own doing
+                // (the port's Spark limit): the others are still tried, and the next poll
+                // tries this one again.
+                denied |= 1u64 << rank_idx;
+                continue;
+            }
+            let hold = self.port_budget.is_some().then(|| Box::new(credits) as TransferHold);
             match self.ranks[rank_idx]
                 .engine
-                .submit(RemoteArenaOpcode::Read, batch, None)
+                .submit(RemoteArenaOpcode::Read, batch, hold)
             {
                 Ok(transfer_id) => {
                     self.stream_transfers[target_stream_i].push_back(PendingTransfer {
@@ -1204,6 +1423,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
         }
 
+        self.announce_queued_reads();
         Ok(total_posted_ops)
     }
 
@@ -1262,6 +1482,19 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             }
         }
 
+        if self.vaults.is_some() {
+            match self.progress_vaults() {
+                Ok(progress) => made_progress |= progress,
+                Err(err) => {
+                    self.fail_all_ranks(format!("KV vault progress failed: {err}"));
+                    return Err(err);
+                }
+            }
+        }
+
+        if !self.queued_writes.is_empty() && self.pump_writes()? > 0 {
+            made_progress = true;
+        }
         if self.queued_read_count[0] > 0 || self.queued_read_count[1] > 0 {
             if self.pump_paced_reads()? > 0 {
                 made_progress = true;
@@ -1291,12 +1524,18 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         }
         self.queued_read_count = [0; 2];
         self.active_read_dev_slot = None;
+        self.port_waiting = None;
+        self.queued_writes.clear();
+        self.write_waiting.clear();
         let mut all_quiescent = true;
         for rank in &mut self.ranks {
             let _ = rank.engine.fail_and_drain(reason.clone());
             if !rank.engine.is_drain_quiescent() {
                 all_quiescent = false;
             }
+        }
+        if let Some(vaults) = &mut self.vaults {
+            vaults.drained(&self.ranks);
         }
         self.terminal = if all_quiescent {
             TerminalState::Quiescent { reason }
@@ -1340,6 +1579,10 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         if self.stream_transfers[stream_i]
             .iter()
             .any(|t| t.issue_seq <= recorded.up_to_seq)
+            || self
+                .queued_writes
+                .iter()
+                .any(|write| write.stream_i == stream_i && write.issue_seq <= recorded.up_to_seq)
         {
             return false;
         }
@@ -1364,7 +1607,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
         let end_flat = base_flat_offset
             .checked_add(bytes as u64)
             .context("RemoteArena virtual chunk end overflow")?;
-        let cluster_bytes = self.total_cluster_bytes();
+        let cluster_bytes = self.prefix_cluster_bytes()?;
         ensure!(
             end_flat <= cluster_bytes,
             "RemoteArena Spark prefix capacity exhausted: chunk [{base_flat_offset}, {end_flat}) exceeds {cluster_bytes} B"
@@ -1375,7 +1618,7 @@ impl<B: RemoteArenaBackend> PinnedMemory for RemoteArenaCopyEngine<'_, B> {
             base_flat_offset,
             bytes,
             self.ranks.len(),
-            self.rank_arena_bytes,
+            self.prefix_rank_bytes,
             self.min_max_msg_bytes().max(1),
             &mut check,
         )
@@ -1498,7 +1741,10 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
                     };
                 }
             }
-            if self.stream_transfers[stream_i].is_empty() && self.queued_read_count[stream_i] == 0 {
+            if self.stream_transfers[stream_i].is_empty()
+                && self.queued_read_count[stream_i] == 0
+                && !self.queued_writes.iter().any(|write| write.stream_i == stream_i)
+            {
                 return Ok(());
             }
             let remaining = bounded_timeout.saturating_sub(started.elapsed());
@@ -1529,6 +1775,9 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
 impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
     fn drop(&mut self) {
         let quiescent = match &self.terminal {
+            TerminalState::Active if self.vault_work_pending() => {
+                self.fail_all_ranks("RemoteArenaCopyEngine dropped with outstanding vault work")
+            }
             TerminalState::Active => {
                 let store_ok = self.release_barrier(Stream::Store).is_ok();
                 let restore_ok = self.release_barrier(Stream::Restore).is_ok();
@@ -1628,7 +1877,7 @@ pub mod tests {
         })
     }
 
-    fn make_mock_cluster<'a>(
+    pub(super) fn make_mock_cluster<'a>(
         num_ranks: usize,
         rank_arena_bytes: usize,
         region_specs: &[(u64, usize, i32, bool)],
@@ -2654,6 +2903,256 @@ pub mod tests {
         }
         assert!(copy.completed(conc_store_ev)?);
         assert!(copy.completed(conc_restore_ev)?);
+        assert!(failures.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    fn complete_all(copy: &mut RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>, ranks: usize) {
+        for r in 0..ranks {
+            for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_behind_a_waiting_miss_is_queued_and_the_issuing_thread_goes_on() -> Result<()> {
+        let (gpu_base, len) = (0x7000_0000u64, 8 << 20);
+        let (mut copy, _shared, _failures) =
+            make_mock_cluster(4, 4 << 20, &[(gpu_base, len, 0, false)], Vec::new(), None)?;
+        let budget = PortBudget::new(Limits::IDLE);
+        copy.attach_port_budget(Arc::clone(&budget))?;
+        let chunk = copy.allocate_chunk(len)?;
+        for r in 0..4 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        // The miss is this thread's own work: it cannot go on while the save waits here.
+        let miss = budget.waiting(Class::Miss, 0);
+        let read = budget.try_read(Class::Miss, 0, 0, 4096).expect("the miss reads");
+        let started = Instant::now();
+        copy.d2h(
+            Stream::Store,
+            DeviceRange { addr: gpu_base, bytes: len },
+            HostRange { chunk: chunk.id, offset: 0, bytes: len },
+        )?;
+        let issued = started.elapsed();
+        let event = copy.record(Stream::Store)?;
+        assert!(issued < Duration::from_millis(90), "the save waited {issued:?} for the port");
+        assert!(!copy.completed(event)?);
+        assert_eq!((0..4).map(|r| copy.rank_engine(r).in_flight_wrs()).sum::<usize>(), 0, "nothing posted behind the miss");
+        assert!(copy.attach_port_budget(PortBudget::new(Limits::IDLE)).is_err());
+        // The same thread finishes the miss; the next poll posts the save.
+        drop((miss, read));
+        assert!(!copy.completed(event)?);
+        assert!((0..4).all(|r| copy.rank_engine(r).in_flight_wrs() > 0));
+        assert!(!budget.drain(0), "the save's credits are out");
+        budget.resume(0);
+        complete_all(&mut copy, 4);
+        assert!(copy.completed(event)?);
+        assert!(budget.drain(0), "every credit is back");
+        Ok(())
+    }
+
+    #[test]
+    fn a_port_budget_of_another_port_is_refused_and_nothing_is_attached() -> Result<()> {
+        let (mut copy, _shared, _failures) =
+            make_mock_cluster(3, 4 << 20, &[(0x7000_0000, 4 << 20, 0, false)], Vec::new(), None)?;
+        let nic = format!("mock-prefix-port-{}", std::process::id());
+        for r in 0..3 {
+            copy.rank_engine_mut(r).backend_mut().set_rdma_port(nic.clone(), if r == 2 { 2 } else { 1 });
+        }
+        // One Spark's engine is on another port: no engine takes the budget.
+        let error = copy.attach_port_budget(PortBudget::for_port(&nic, 1)).unwrap_err();
+        assert!(format!("{error:#}").contains("Spark rank 2"), "{error:#}");
+        assert!((0..3).all(|r| copy.rank_engine(r).port_budget().is_none()));
+        copy.rank_engine_mut(2).backend_mut().set_rdma_port(nic.clone(), 1);
+        assert!(copy.attach_port_budget(PortBudget::for_port(&nic, 2)).is_err());
+        copy.attach_port_budget(PortBudget::for_port(&nic, 1))?;
+        assert!((0..3).all(|r| copy.rank_engine(r).port_budget().is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_from_two_cards_takes_each_cards_own_write_credit() -> Result<()> {
+        let (base_a, base_b, len) = (0x7000_0000u64, 0x9000_0000u64, 4 << 20);
+        let (mut copy, _shared, _failures) = make_mock_cluster(
+            2,
+            8 << 20,
+            &[(base_a, len, 0, false), (base_b, len, 1, false)],
+            Vec::new(),
+            None,
+        )?;
+        let budget = PortBudget::new(Limits::IDLE);
+        copy.attach_port_budget(Arc::clone(&budget))?;
+        let chunk = copy.allocate_chunk(2 * len)?;
+        for r in 0..2 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        let saves = [
+            (DeviceRange { addr: base_a, bytes: len }, HostRange { chunk: chunk.id, offset: 0, bytes: len }),
+            (DeviceRange { addr: base_b, bytes: len }, HostRange { chunk: chunk.id, offset: len, bytes: len }),
+        ];
+        // Card 1 is being drained: only card 0's part of the batch may go out.
+        assert!(budget.drain(1));
+        copy.d2h_many(Stream::Store, &saves)?;
+        let event = copy.record(Stream::Store)?;
+        assert!(!budget.drain(0), "card 0's part is out on card 0's credit");
+        budget.resume(0);
+        complete_all(&mut copy, 2);
+        assert!(!copy.completed(event)?, "card 1's part is still queued");
+        assert_eq!((0..2).map(|r| copy.rank_engine(r).in_flight_wrs()).sum::<usize>(), 0);
+        assert!(budget.drain(0) && budget.drain(1), "no credit is out for either card");
+        budget.resume(0);
+        budget.resume(1);
+        assert!(!copy.completed(event)?);
+        assert!(!budget.drain(1), "card 1's part is out on card 1's credit");
+        assert!(budget.drain(0), "and not on card 0's");
+        budget.resume(0);
+        budget.resume(1);
+        complete_all(&mut copy, 2);
+        assert!(copy.completed(event)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_spark_the_port_has_no_room_for_does_not_stop_the_refill_for_the_others() -> Result<()> {
+        let (gpu_base, len) = (0x7000_0000u64, 12 << 20);
+        let (mut copy, _shared, _failures) =
+            make_mock_cluster(6, 4 << 20, &[(gpu_base, len, 0, false)], Vec::new(), None)?;
+        let budget = PortBudget::new(Limits::IDLE);
+        copy.attach_port_budget(Arc::clone(&budget))?;
+        let chunk = copy.allocate_chunk(len)?;
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        // Pulls are out on Sparks 1, 2 and 3: the port's three Sparks are taken, but a restore
+        // may still read from those three.
+        let pulls: Vec<_> = (1..4).map(|rank| budget.try_read(Class::Pull, rank, 0, 8).expect("a pull reads")).collect();
+        copy.h2d(
+            Stream::Restore,
+            HostRange { chunk: chunk.id, offset: 0, bytes: len },
+            DeviceRange { addr: gpu_base, bytes: len },
+        )?;
+        let event = copy.record(Stream::Restore)?;
+        assert_eq!(copy.rank_engine(0).in_flight_wrs(), 0, "Spark 0 would be a fourth");
+        assert!(copy.outstanding_read_bytes() > 0, "the refill stopped at the first Spark it was refused");
+        drop(pulls);
+        for _ in 0..64 {
+            if copy.completed(event)? {
+                break;
+            }
+            complete_all(&mut copy, 6);
+        }
+        assert!(copy.completed(event)?);
+        assert!(budget.drain(0), "every credit is back");
+        Ok(())
+    }
+
+    #[test]
+    fn a_port_budget_gives_every_read_and_save_its_credit_and_right_of_way() -> Result<()> {
+        let gpu_base = 0x7000_0000u64;
+        let cluster_len = 12 << 20;
+        let (mut copy, shared, failures) = make_mock_cluster(
+            6,
+            4 << 20,
+            &[(gpu_base, cluster_len, 0, false)],
+            Vec::new(),
+            None,
+        )?;
+        let budget = PortBudget::new(Limits::IDLE);
+        copy.attach_port_budget(Arc::clone(&budget))?;
+        let chunk = copy.allocate_chunk(cluster_len)?;
+        let pattern: Vec<u8> = (0..cluster_len)
+            .map(|i| (i.wrapping_mul(13) ^ 0x3c) as u8)
+            .collect();
+        shared.write(0, 0, &pattern);
+        for r in 0..6 {
+            copy.rank_engine_mut(r).backend_mut().auto_execute_on_post = false;
+        }
+        fn complete(copy: &mut RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>) {
+            for r in 0..6 {
+                for qp in 0..copy.rank_engine(r).backend().num_qps() {
+                    copy.rank_engine_mut(r).backend_mut().complete_qp(qp, false);
+                }
+            }
+        }
+        let device = DeviceRange { addr: gpu_base, bytes: cluster_len };
+        let host = HostRange { chunk: chunk.id, offset: 0, bytes: cluster_len };
+
+        // 1. A save takes a `Prefix` write credit per Spark: pulls and a drain of the card wait
+        //    for it, and the credits come back with the completions.
+        copy.d2h(Stream::Store, device, host)?;
+        let store_ev = copy.record(Stream::Store)?;
+        assert!(budget.try_read(Class::Pull, 0, 0, 4096).is_none(), "pulls wait behind a save");
+        assert!(!budget.drain(0), "the save is out for the card");
+        budget.resume(0);
+        complete(&mut copy);
+        assert!(copy.completed(store_ev)?);
+        assert!(budget.try_read(Class::Pull, 0, 0, 4096).is_some());
+
+        // 2. A read that fits the limits no longer bypasses the refill, but is posted at once
+        //    all the same, on credits.
+        let small_len = 3 << 20;
+        shared.write(0, 0, &vec![0u8; small_len]);
+        copy.h2d(
+            Stream::Restore,
+            HostRange { bytes: small_len, ..host },
+            DeviceRange { bytes: small_len, ..device },
+        )?;
+        let small_ev = copy.record(Stream::Restore)?;
+        assert_eq!((copy.queued_read_ops_len(), copy.outstanding_read_bytes()), (0, small_len));
+        assert!(budget.try_read(Class::Pull, 2, 0, 4096).is_none(), "the restore's reads are out");
+        assert!(budget.try_read(Class::Prefix, 5, 0, 1 << 20).is_none(), "3 of the port's 4 MiB are taken");
+        complete(&mut copy);
+        assert!(copy.completed(small_ev)?);
+        assert_eq!(shared.read(0, 0, small_len), pattern[..small_len]);
+
+        // 3. A large restore stays inside the port's limits, stops refilling while a miss
+        //    waits, and goes on afterwards.
+        copy.h2d(Stream::Restore, host, device)?;
+        let restore_ev = copy.record(Stream::Restore)?;
+        assert!(copy.outstanding_read_bytes() > 0 && copy.outstanding_read_bytes() <= 4 << 20);
+        assert!(copy.active_read_ranks() <= 3);
+        let queued = copy.queued_read_ops_len();
+        assert!(queued > 0);
+        let miss = budget.waiting(Class::Miss, 0);
+        complete(&mut copy);
+        assert!(!copy.completed(restore_ev)?);
+        assert_eq!((copy.queued_read_ops_len(), copy.outstanding_read_bytes()), (queued, 0), "no refill past a waiting miss");
+        let read = budget.try_read(Class::Miss, 0, 0, 4096).expect("the miss goes at once");
+        drop((miss, read));
+        for _ in 0..64 {
+            if copy.completed(restore_ev)? {
+                break;
+            }
+            complete(&mut copy);
+        }
+        assert!(copy.completed(restore_ev)?);
+        assert_eq!(shared.read(0, 0, cluster_len), pattern);
+        assert!(budget.drain(0), "every credit is back");
+        budget.resume(0);
+
+        // 4. Pacing derived from faster links carries over: the restore reads from all six
+        //    Sparks and 8 MiB at a time, as it would without the budget.
+        let wide = ReadPacingConfig {
+            max_inflight_read_bytes: 8 << 20,
+            max_concurrent_read_ranks: 6,
+            max_read_chunk_bytes: 512 << 10,
+        };
+        copy.set_read_pacing(wide)?;
+        assert_eq!((budget.limits().ranks, budget.limits().read_bytes), (6, 8 << 20));
+        shared.write(0, 0, &vec![0u8; cluster_len]);
+        copy.h2d(Stream::Restore, host, device)?;
+        let wide_ev = copy.record(Stream::Restore)?;
+        assert_eq!((copy.active_read_ranks(), copy.outstanding_read_bytes()), (6, 8 << 20));
+        for _ in 0..64 {
+            if copy.completed(wide_ev)? {
+                break;
+            }
+            complete(&mut copy);
+        }
+        assert!(copy.completed(wide_ev)?);
+        assert_eq!(shared.read(0, 0, cluster_len), pattern);
         assert!(failures.lock().unwrap().is_empty());
         Ok(())
     }

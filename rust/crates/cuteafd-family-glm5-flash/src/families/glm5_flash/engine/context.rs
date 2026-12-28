@@ -41,8 +41,8 @@ use cuteafd_loader_glm5_flash::{placement::families::glm5_flash::context_buffers
 /// Pool-key page bytes: 64 x 128 E4M3 keys, then 64 FP32 scales.
 pub(super) const POOL_PAGE_BYTES: usize = PAGE_ROWS * 132;
 
-/// One GPU's context buffers, in the order and sizes `glm5_flash::context_workspace` gives the
-/// solver (each with the engine's 256-byte floor), then staging.
+/// One GPU's context workspace buffers through the identity map, then staging.
+/// The split allocates the disabled sink separately after staging.
 pub(super) struct ContextRank<'a> {
     /// Scored top-k output: FP32 scores, then i32 logical pool indices, `[64, K]` each.
     candidates: Dev<'a>,
@@ -125,10 +125,11 @@ impl<'a> GlmfContextSplit<'a> {
                 let partial = resolve_pair(DECODE_ROWS)?;
                 let partial_wide = (engine.decode_rows > DECODE_ROWS)
                     .then(|| resolve_pair(WIDE_DECODE_ROWS)).transpose()?;
-                let mut allocations = list.iter()
-                    .map(|&(_, bytes)| engine.alloc(bytes as usize, Tag::workspace("glmf/context")))
-                    .collect::<Result<Vec<_>>>()?.into_iter();
-                let mut next = || allocations.next().context("context workspace list");
+                let mut allocations = list.iter();
+                let mut next = || {
+                    let &(_, bytes) = allocations.next().context("context workspace list")?;
+                    engine.alloc(bytes as usize, Tag::workspace("glmf/context"))
+                };
                 let (candidates, local, own, peer, topk_scratch, partial_scratch, gather) =
                     (next()?, next()?, next()?, next()?, next()?, next()?, next()?);
                 let commit = (0..lanes).map(|_| next()).collect::<Result<Vec<_>>>()?;
@@ -144,8 +145,8 @@ impl<'a> GlmfContextSplit<'a> {
                 let unit = UNIT_ROWS * cfg.record_bytes() + POOL_PAGE_BYTES;
                 let staging = [engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?,
                     engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?];
-                // The sink operand is never read (no sink): a 256-byte floor allocation, uncharged.
-                let sink = engine.alloc(0, Tag::workspace("glmf/context"))?;
+                let sink = next()?;
+                ensure!(allocations.next().is_none(), "unused context workspace allocation");
                 Ok((ContextRank { candidates, local, own, peer, topk_scratch, partial_scratch, gather, commit, identity,
                     staging },
                     sink, partial, partial_wide))
@@ -161,8 +162,12 @@ impl<'a> GlmfContextSplit<'a> {
     /// Bytes this split allocated on each GPU beside the exchange (the solver's "context
     /// workspace" + "context staging").
     pub fn bytes(&self) -> [usize; 2] {
-        self.ranks.each_ref().map(|r| [&r.candidates, &r.local, &r.own, &r.peer, &r.topk_scratch, &r.partial_scratch,
-            &r.gather].into_iter().chain(&r.commit).chain([&r.identity]).chain(&r.staging).map(|d| d.buffer.bytes).sum())
+        std::array::from_fn(|rank| {
+            let r = &self.ranks[rank];
+            [&r.candidates, &r.local, &r.own, &r.peer, &r.topk_scratch, &r.partial_scratch, &r.gather]
+                .into_iter().chain(&r.commit).chain([&r.identity]).chain(&r.staging).chain([&self.sink[rank]])
+                .map(|d| d.buffer.bytes).sum()
+        })
     }
 }
 

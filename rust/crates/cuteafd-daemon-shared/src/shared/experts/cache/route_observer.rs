@@ -1,0 +1,153 @@
+//! Lock-free host-side route observer for `#1520` Step 3 online expert swapping.
+//!
+//! Invoked on the Spark exchange worker thread **after** `transport.dispatch()` so zero latency
+//! is added before RDMA sends and zero heap allocations occur on the hot path.
+
+use cuteafd_transport::ExpertProtocolV2RouteEntry;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Maximum experts per layer supported by the stack-allocated wave deduplication bitset.
+const MAX_OBSERVED_EXPERTS: usize = 1024;
+const BITSET_WORDS: usize = MAX_OBSERVED_EXPERTS / 64;
+
+/// Reused scratch buffer populated by [`WaveRouteObserver::drain_deltas`].
+#[derive(Debug, Default)]
+pub struct RouteDeltaBatch {
+    /// Per tracked layer index: `(layer_id, wave_delta, Vec<(expert_id, distinct_appearances)>)`.
+    pub layers: Vec<(usize, u64, Vec<(usize, u64)>)>,
+    pub hot_routes: u64,
+    pub cold_routes: u64,
+    pub observed_waves: u64,
+}
+
+impl RouteDeltaBatch {
+    pub fn clear(&mut self) {
+        self.layers.clear();
+        self.hot_routes = 0;
+        self.cold_routes = 0;
+        self.observed_waves = 0;
+    }
+}
+
+/// Lock-free distinct-expert & hot/cold route telemetry shared between the Spark exchange worker
+/// thread (producer) and the coordinator engine thread (consumer at step boundaries).
+pub struct WaveRouteObserver {
+    layer_ids: Vec<usize>,
+    experts_per_layer: usize,
+    distinct_hits: Vec<AtomicU64>,
+    wave_counts: Vec<AtomicU64>,
+    hot_routes: AtomicU64,
+    cold_routes: AtomicU64,
+    observed_waves: AtomicU64,
+}
+
+impl WaveRouteObserver {
+    /// Create an observer tracking `layer_ids` (sorted, unique) with `experts_per_layer` experts.
+    pub fn new(mut layer_ids: Vec<usize>, experts_per_layer: usize) -> anyhow::Result<Self> {
+        layer_ids.sort_unstable();
+        layer_ids.dedup();
+        anyhow::ensure!(
+            !layer_ids.is_empty() && (1..=MAX_OBSERVED_EXPERTS).contains(&experts_per_layer),
+            "invalid wave route observer geometry: {} layers x {experts_per_layer} experts",
+            layer_ids.len()
+        );
+        let total = layer_ids
+            .len()
+            .checked_mul(experts_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("wave route observer counter overflow"))?;
+        Ok(Self {
+            distinct_hits: (0..total).map(|_| AtomicU64::new(0)).collect(),
+            wave_counts: (0..layer_ids.len()).map(|_| AtomicU64::new(0)).collect(),
+            layer_ids,
+            experts_per_layer,
+            hot_routes: AtomicU64::new(0),
+            cold_routes: AtomicU64::new(0),
+            observed_waves: AtomicU64::new(0),
+        })
+    }
+
+    pub fn layer_ids(&self) -> &[usize] {
+        &self.layer_ids
+    }
+
+    pub fn experts_per_layer(&self) -> usize {
+        self.experts_per_layer
+    }
+
+    /// Record one masked decode/verify wave **after** RDMA dispatch.
+    ///
+    /// Deduplicates expert appearances within the wave using a stack-allocated bitset so each
+    /// distinct expert appearing in the wave increments its per-layer counter by 1 (matching
+    /// Arm 3 distinct-appearance scoring in `glm53-replay-report.md`).
+    pub fn record_masked_wave(
+        &self,
+        layer_id: usize,
+        topk: usize,
+        routes: &[ExpertProtocolV2RouteEntry],
+        masks: &[u32],
+    ) {
+        let Ok(layer_idx) = self.layer_ids.binary_search(&layer_id) else {
+            return;
+        };
+        if topk == 0 || topk > 32 || masks.is_empty() || routes.len() < masks.len() * topk {
+            return;
+        }
+        let mut seen = [0u64; BITSET_WORDS];
+        let mut hot = 0u64;
+        let mut cold = 0u64;
+        let e = self.experts_per_layer;
+        for (row, &mask) in masks.iter().enumerate() {
+            let row_base = row * topk;
+            for k in 0..topk {
+                let eid = routes[row_base + k].expert_id as usize;
+                if eid < e {
+                    seen[eid / 64] |= 1u64 << (eid % 64);
+                }
+                if ((mask >> k) & 1) != 0 {
+                    cold += 1;
+                } else {
+                    hot += 1;
+                }
+            }
+        }
+        let base = layer_idx * e;
+        let words = e.div_ceil(64);
+        for (w, mut bits) in seen.into_iter().take(words).enumerate() {
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let eid = w * 64 + tz;
+                if eid < e {
+                    self.distinct_hits[base + eid].fetch_add(1, Relaxed);
+                }
+                bits &= bits - 1;
+            }
+        }
+        self.wave_counts[layer_idx].fetch_add(1, Relaxed);
+        self.hot_routes.fetch_add(hot, Relaxed);
+        self.cold_routes.fetch_add(cold, Relaxed);
+        self.observed_waves.fetch_add(1, Relaxed);
+    }
+
+    /// Atomically drain accumulated deltas into `out` at a step boundary.
+    pub fn drain_deltas(&self, out: &mut RouteDeltaBatch) {
+        out.clear();
+        out.hot_routes = self.hot_routes.swap(0, Relaxed);
+        out.cold_routes = self.cold_routes.swap(0, Relaxed);
+        out.observed_waves = self.observed_waves.swap(0, Relaxed);
+        let e = self.experts_per_layer;
+        for (layer_idx, &layer_id) in self.layer_ids.iter().enumerate() {
+            let waves = self.wave_counts[layer_idx].swap(0, Relaxed);
+            let base = layer_idx * e;
+            let mut counts = Vec::new();
+            for eid in 0..e {
+                let c = self.distinct_hits[base + eid].swap(0, Relaxed);
+                if c > 0 {
+                    counts.push((eid, c));
+                }
+            }
+            if waves > 0 || !counts.is_empty() {
+                out.layers.push((layer_id, waves, counts));
+            }
+        }
+    }
+}

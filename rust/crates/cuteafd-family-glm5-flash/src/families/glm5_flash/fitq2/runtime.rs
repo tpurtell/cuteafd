@@ -158,7 +158,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     ensure!(&selected == cfg, "FITQ launch configuration differs from checkpoint");
     validate_geometry(&input)?;
     let world = input.spark_ranks;
-    let needs_rtx = needs_rtx(&input) || input.expert_swap_boundary.is_static();
+    let needs_rtx = needs_rtx(&input) || input.expert_swap_boundary.is_enabled();
     let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, devices.len(), world, needs_rtx)?;
     let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
     let decode = args.fitq_decode.opt_in();

@@ -241,11 +241,25 @@ impl EngramRowSource {
     }
 
     /// Derives all Engram layer sources from an [`OfficialV41Catalog`] (supports pre-interleaved
-    /// `strided_*` FP8, OG paired FP8, and OG paired NVFP4).
+    /// `strided_*` FP8, OG paired FP8, OG paired NVFP4, and standalone FITQ 2.0 `int8row` /
+    /// `packedrow (fq6)` lookup tables).
     pub fn from_v41_catalog(catalog: &OfficialV41Catalog) -> Result<Vec<Self>> {
         let layer_ids = &catalog.config().text().engram_layer_ids;
         if layer_ids.is_empty() {
             return Err(invalid("checkpoint has no Engram layer IDs"));
+        }
+        if let Some(fitq2) = catalog.fitq2() {
+            return layer_ids
+                .iter()
+                .map(|&layer| {
+                    let (name, record) = fitq2.engram_records.get(&layer).ok_or_else(|| {
+                        BuildError::Layout(format!(
+                            "missing FITQ 2.0 Engram record for layer {layer}"
+                        ))
+                    })?;
+                    Self::from_fitq2_record(catalog.snapshot(), name, record)
+                })
+                .collect();
         }
         let mut sources = Vec::with_capacity(layer_ids.len());
         for &layer in layer_ids {

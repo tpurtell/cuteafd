@@ -1,35 +1,142 @@
 //! Native engram projection carriers and fused residual gate ownership.
 use super::EngramDeviceView;
 use std::rc::Rc;
-use crate::shared::memory::{chain, row_window::{RowWindow, ScratchGuard, MAX_RESERVE_ROWS}};
+use crate::shared::memory::{chain, device::Device, row_window::{RowWindow, ScratchGuard, MAX_RESERVE_ROWS}};
 use crate::shared::memory::{DeviceAllocation, LoadStream};
+use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::decode_graph::{CacheAttached, RowGraphs};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan};
+use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
+use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, CoreWeightLayout};
 use cuteafd_loader_placement::OfficialV41Catalog;
 #[cfg(test)]
 thread_local! {
     static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+enum EngramWkvBackend<'a> {
+    Fp8 {
+        packed_scales: DeviceAllocation<'a>,
+    },
+    Trellis {
+        programs: &'a Programs<'a>,
+        wkv: CoreWeights<'a>,
+    },
+    #[cfg(test)]
+    TrellisBudgetOnly(CoreWeightLayout),
+}
+
 pub struct EngramLayerWeights<'a> {
     tensors: NativeRtxTensors<'a>,
-    packed_scales: DeviceAllocation<'a>,
+    backend: EngramWkvBackend<'a>,
     library: &'a NativeLibrary,
     layer_index: usize,
     names: [String; 4],
 }
 impl<'a> EngramLayerWeights<'a> {
+    fn is_wkv_trellis(catalog: &OfficialV41Catalog, layer_index: usize) -> Result<bool> {
+        let layer = *cuteafd_core::ENGRAM_LAYERS
+            .get(layer_index)
+            .context("invalid engram layer index")?;
+        Ok(v41_trellis_core::has_module(
+            catalog,
+            &format!("layers.{layer}.engram.wkv"),
+        ))
+    }
+    fn device_id(&self) -> Result<i32> {
+        Ok(self.tensors.get(&self.names[2])?.device_id)
+    }
+    fn trellis_layout(&self) -> Option<CoreWeightLayout> {
+        match &self.backend {
+            EngramWkvBackend::Trellis { wkv, .. } => {
+                let layer = cuteafd_core::ENGRAM_LAYERS[self.layer_index];
+                Some(CoreWeightLayout {
+                    stem: format!("layers.{layer}.engram.wkv"),
+                    side: wkv.side,
+                    rank: 0,
+                    ranks: 1,
+                    shape: wkv.shape,
+                    bytes: v41_trellis_core::weights_bytes(wkv),
+                    bits: wkv.bits,
+                    codebook: wkv.codebook,
+                })
+            }
+            #[cfg(test)]
+            EngramWkvBackend::TrellisBudgetOnly(layout) => Some(layout.clone()),
+            EngramWkvBackend::Fp8 { .. } => None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn mock_fitq2_for_budget_test(
+        library: &'a NativeLibrary,
+        layer_index: usize,
+        bits: usize,
+    ) -> Self {
+        use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        let layer = cuteafd_core::ENGRAM_LAYERS[layer_index];
+        let names = ["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
+            .map(|suffix| format!("layers.{layer}.engram.{suffix}"));
+        let layout = CoreWeightLayout {
+            stem: format!("layers.{layer}.engram.wkv"),
+            side: TrellisSide::Output,
+            rank: 0,
+            ranks: 1,
+            shape: [25600, 6144],
+            bytes: 0,
+            bits,
+            codebook: Exl3Codebook::FitqF32,
+        };
+        Self {
+            tensors: NativeRtxTensors::empty_for_tests(),
+            backend: EngramWkvBackend::TrellisBudgetOnly(layout),
+            library,
+            layer_index,
+            names,
+        }
+    }
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)?;
-        self.packed_scales.inventory(inventory,
-            &crate::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[0]))
+        match &self.backend {
+            EngramWkvBackend::Fp8 { packed_scales } => packed_scales.inventory(
+                inventory,
+                &crate::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[0]),
+            ),
+            EngramWkvBackend::Trellis { wkv, .. } => {
+                let layer = cuteafd_core::ENGRAM_LAYERS[self.layer_index];
+                v41_trellis_core::weights_inventory(
+                    wkv,
+                    &format!("layers.{layer}.engram.wkv"),
+                    inventory,
+                )
+            }
+            #[cfg(test)]
+            EngramWkvBackend::TrellisBudgetOnly(_) => Ok(()),
+        }
     }
-    pub fn device_bytes(library:&NativeLibrary,catalog:&OfficialV41Catalog,layer_index:usize)->Result<usize> {
-        let layer=*cuteafd_core::ENGRAM_LAYERS.get(layer_index).context("invalid engram layer index")?;
-        let names=["wkv.weight","wkv.scale","q_weight","k_weight"].map(|suffix| format!("layers.{layer}.engram.{suffix}"));
-        NativeRtxTensors::plan(catalog,&names)?.checked_add(library.v41_fp8_kernel(16)?.info().packed_weight_scale_bytes as usize)
+    pub fn device_bytes(library: &NativeLibrary, catalog: &OfficialV41Catalog, layer_index: usize) -> Result<usize> {
+        let layer = *cuteafd_core::ENGRAM_LAYERS.get(layer_index).context("invalid engram layer index")?;
+        let names = ["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
+            .map(|suffix| format!("layers.{layer}.engram.{suffix}"));
+        if Self::is_wkv_trellis(catalog, layer_index)? {
+            let norms = NativeRtxTensors::plan(catalog, &names[2..4])?;
+            let wkv = v41_trellis_core::module_bytes_from_catalog(
+                catalog,
+                &format!("layers.{layer}.engram.wkv"),
+                CoreSplit::Whole,
+                0,
+                1,
+            )?;
+            return norms.checked_add(wkv).context("FITQ 2.0 engram resident budget overflow");
+        }
+        NativeRtxTensors::plan(catalog, &names)?
+            .checked_add(library.v41_fp8_kernel(16)?.info().packed_weight_scale_bytes as usize)
             .context("engram resident budget overflow")
     }
     #[cfg(test)]
@@ -50,11 +157,53 @@ impl<'a> EngramLayerWeights<'a> {
         staging_bytes: usize,
         arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
     ) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, layer_index, device_budget, staging_bytes, arena, None)
+    }
+    pub fn load_in_with_programs(
+        library: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        layer_index: usize,
+        device_budget: usize,
+        staging_bytes: usize,
+        arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>,
+    ) -> Result<Self> {
         let layer = *cuteafd_core::ENGRAM_LAYERS
             .get(layer_index)
             .context("invalid engram layer index")?;
         let names = ["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
             .map(|suffix| format!("layers.{layer}.engram.{suffix}"));
+        if Self::is_wkv_trellis(catalog, layer_index)? {
+            let programs = programs.context("V4.1 FITQ 2.0 engram.wkv requires dense-trellis Programs")?;
+            let required = Self::device_bytes(library, catalog, layer_index)?;
+            ensure!(required <= device_budget, "FITQ 2.0 engram weights exceed device budget");
+            let tensors = NativeRtxTensors::load_in(
+                library, catalog, &names[2..4], device_budget, staging_bytes, arena,
+            )?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let wkv = v41_trellis_core::load_module_in(
+                device,
+                catalog,
+                &format!("layers.{layer}.engram.wkv"),
+                CoreSplit::Whole,
+                0,
+                1,
+                arena,
+                ArenaTag::weights("v41/target"),
+            )?;
+            ensure!(
+                wkv.shape == [25600, 6144],
+                "layers.{layer}.engram.wkv FITQ 2.0 shape differs: {:?}",
+                wkv.shape
+            );
+            return Ok(Self {
+                tensors,
+                backend: EngramWkvBackend::Trellis { programs, wkv },
+                library,
+                layer_index,
+                names,
+            });
+        }
         let kernel = library.v41_fp8_kernel(16)?;
         let packed_bytes = usize::try_from(kernel.info().packed_weight_scale_bytes)?;
         let required = NativeRtxTensors::plan(catalog, &names)?
@@ -82,15 +231,34 @@ impl<'a> EngramLayerWeights<'a> {
         }
         Ok(Self {
             tensors,
-            packed_scales,
+            backend: EngramWkvBackend::Fp8 { packed_scales },
             library,
             layer_index,
             names,
         })
     }
     pub fn resident_bytes(&self) -> usize {
-        self.tensors.resident_bytes() + self.packed_scales.buffer.bytes
+        self.tensors.resident_bytes()
+            + match &self.backend {
+                EngramWkvBackend::Fp8 { packed_scales } => packed_scales.buffer.bytes,
+                EngramWkvBackend::Trellis { wkv, .. } => v41_trellis_core::weights_bytes(wkv),
+                #[cfg(test)]
+                EngramWkvBackend::TrellisBudgetOnly(layout) => layout.bytes,
+            }
     }
+}
+
+enum EngramGateBackend<'a> {
+    Fp8 {
+        kernel: V41Fp8Plan<'a>,
+        scratch: DeviceAllocation<'a>,
+        alpha: DeviceAllocation<'a>,
+    },
+    Trellis {
+        projection: Projection<'a>,
+        scratch: ProjectionScratch<'a>,
+        step: Step,
+    },
 }
 
 /// Unit-cap gate scratch: residual/embeddings/mask, projected, GEMM workspace
@@ -105,9 +273,7 @@ pub struct EngramGateStorage<'a> {
     embeddings: DeviceAllocation<'a>,
     text_mask: DeviceAllocation<'a>,
     projected: DeviceAllocation<'a>,
-    scratch: DeviceAllocation<'a>,
-    alpha: DeviceAllocation<'a>,
-    kernel: V41Fp8Plan<'a>,
+    backend: EngramGateBackend<'a>,
     rows: usize,
     unit: usize,
 }
@@ -152,19 +318,30 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         }
         unsafe { self.replay(residual, gathered) }
     }
-    pub fn device_bytes(library:&NativeLibrary,capacity:usize)->Result<usize> {
-        ensure!(capacity>0 && capacity<=4096,"invalid engram gate capacity");
-        let scratch=library.v41_fp8_matrix_plan(capacity as u32,6144,25600)?.info().scratch_bytes as usize;
+    pub fn device_bytes(library: &NativeLibrary, capacity: usize) -> Result<usize> {
+        ensure!(capacity > 0 && capacity <= 4096, "invalid engram gate capacity");
+        let scratch = library.v41_fp8_matrix_plan(capacity as u32, 6144, 25600)?.info().scratch_bytes as usize;
         Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(capacity, scratch)?.bytes())
+    }
+    pub fn device_bytes_for(weights: &EngramLayerWeights<'_>, capacity: usize, step: Step) -> Result<usize> {
+        ensure!(capacity > 0 && capacity <= 4096, "invalid engram gate capacity");
+        if let Some(layout) = weights.trellis_layout() {
+            let scratch = owners::fitq2_merged_scratch_layout(&[&layout], capacity, step)?
+                .packed_rotated_first_bytes()?;
+            return Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(capacity, scratch)?.bytes());
+        }
+        Self::device_bytes(weights.library, capacity)
     }
     pub fn new(
         weights: &'weights EngramLayerWeights<'library>,
         capacity: usize,
         device_budget: usize,
     ) -> Result<Self> {
-        ensure!(Self::device_bytes(weights.library, capacity)? <= device_budget,
-            "engram execution exceeds device budget");
-        Self::on_storage(weights, Self::storage(weights.library, capacity, capacity)?)
+        ensure!(
+            Self::device_bytes_for(weights, capacity, Step::Decode)? <= device_budget,
+            "engram execution exceeds device budget"
+        );
+        Self::on_storage(weights, Self::storage_for(weights, capacity, capacity, Step::Decode)?)
     }
     pub fn storage(library: &'library NativeLibrary, rows: usize, unit: usize)
         -> Result<Rc<EngramGateStorage<'library>>> {
@@ -179,27 +356,83 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
             let bytes = arena.layout().view(name).context("Engram plane")?.bytes();
             Ok(DeviceAllocation::from_allocation(arena.view(name, bytes)?))
         };
-        let storage = EngramGateStorage {
-            stream: LoadStream { library, raw: library.cuda_stream_create()? },
+        let scratch = plane("scratch")?;
+        let alpha = plane("alpha")?;
+        let stream = LoadStream { library, raw: library.cuda_stream_create()? };
+        // SAFETY: workspace is owned by storage and initialization drains here.
+        unsafe {
+            kernel.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw)?;
+            library.cuda_stream_synchronize(stream.raw)?;
+        }
+        Ok(Rc::new(EngramGateStorage {
+            stream,
             guard: ScratchGuard::new(library, &[library.cuda_get_device()?])?,
             output: plane("output")?,
             residual: plane("residual")?,
             embeddings: plane("embeddings")?,
             text_mask: plane("text_mask")?,
             projected: plane("projected")?,
-            scratch: plane("scratch")?,
-            alpha: plane("alpha")?, kernel, rows, unit,
+            backend: EngramGateBackend::Fp8 { kernel, scratch, alpha },
+            rows,
+            unit,
+        }))
+    }
+    pub fn storage_for(
+        weights: &EngramLayerWeights<'library>,
+        rows: usize,
+        unit: usize,
+        step: Step,
+    ) -> Result<Rc<EngramGateStorage<'library>>> {
+        let EngramWkvBackend::Trellis { programs, wkv } = &weights.backend else {
+            return Self::storage(weights.library, rows, unit);
         };
-        // SAFETY: workspace is owned by storage and initialization drains here.
-        unsafe { storage.kernel.initialize_scratch(storage.scratch.buffer,
-            storage.alpha.buffer, storage.stream.raw)?;
-            library.cuda_stream_synchronize(storage.stream.raw)?; }
-        Ok(Rc::new(storage))
+        ensure!(
+            (1..=MAX_RESERVE_ROWS).contains(&rows) && (1..=4096).contains(&unit) && unit <= rows,
+            "invalid Engram gate storage dimensions"
+        );
+        let library = weights.library;
+        let layout = weights.trellis_layout().context("missing FITQ 2.0 engram layout")?;
+        let merged = owners::fitq2_merged_scratch_layout(&[&layout], unit, step)?;
+        let scratch_bytes = merged.packed_rotated_first_bytes()?;
+        let arena = crate::shared::memory::weight_arena::workspace_arena(
+            library,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::engram(unit, scratch_bytes)?,
+            ArenaTag::workspace("v41/engram-layer"),
+        )?;
+        let plane = |name| -> Result<_> {
+            let bytes = arena.layout().view(name).context("Engram plane")?.bytes();
+            Ok(DeviceAllocation::from_allocation(arena.view(name, bytes)?))
+        };
+        let device = Device { library, id: library.cuda_get_device()? };
+        let scratch_alloc = arena.view("scratch", scratch_bytes)?;
+        let scratch = ProjectionLayout { extents: merged.extents, rows: merged.rows }
+            .bind_packed_aligned_64k(device, scratch_alloc)?;
+        let projection = v41_trellis_core::load_projection(device, programs, wkv, merged.rows, TrellisDType::Bf16)?;
+        Ok(Rc::new(EngramGateStorage {
+            stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            guard: ScratchGuard::new(library, &[device.id])?,
+            output: plane("output")?,
+            residual: plane("residual")?,
+            embeddings: plane("embeddings")?,
+            text_mask: plane("text_mask")?,
+            projected: plane("projected")?,
+            backend: EngramGateBackend::Trellis { projection, scratch, step },
+            rows,
+            unit,
+        }))
     }
     pub fn on_storage(weights: &'weights EngramLayerWeights<'library>,
         storage: Rc<EngramGateStorage<'library>>) -> Result<Self> {
-        ensure!(weights.tensors.get(&weights.names[0])?.device_id == storage.output.buffer.device_id,
+        ensure!(weights.device_id()? == storage.output.buffer.device_id,
             "Engram weights and storage devices differ");
+        ensure!(
+            matches!(
+                (&storage.backend, &weights.backend),
+                (EngramGateBackend::Fp8 { .. }, EngramWkvBackend::Fp8 { .. })
+                    | (EngramGateBackend::Trellis { .. }, EngramWkvBackend::Trellis { .. })
+            ),
+            "Engram gate storage backend differs from weights"
+        );
         Ok(Self { capacity: storage.unit, storage, weights, window: RowWindow::NONE,
             graphs: RowGraphs::new(weights.library, "engram", crate::families::deepseek_v41::graph_policy::max_decode_rows() as usize, "deepseek_v41"), ready_rows: None })
     }
@@ -329,17 +562,56 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         Ok(())
     }
     unsafe fn enqueue(&self, rows: usize) -> Result<()> {
+        match (&self.storage.backend, &self.weights.backend) {
+            (
+                EngramGateBackend::Fp8 { kernel, scratch, alpha },
+                EngramWkvBackend::Fp8 { packed_scales },
+            ) => unsafe {
+                kernel.launch(
+                    self.storage.embeddings.buffer,
+                    self.weights.tensors.get(&self.weights.names[0])?,
+                    packed_scales.buffer,
+                    scratch.buffer,
+                    alpha.buffer,
+                    self.storage.projected.buffer,
+                    u32::try_from(rows)?,
+                    self.storage.stream.raw,
+                )?;
+            },
+            (
+                EngramGateBackend::Trellis { projection, scratch, step },
+                EngramWkvBackend::Trellis { wkv, .. },
+            ) => {
+                if *step == Step::Decode {
+                    let widest = cuteafd_loader_deepseek::serving_capacity::v41_routes::DECODE_ROWS;
+                    for first in (0..rows).step_by(widest) {
+                        let count = widest.min(rows - first);
+                        let input = crate::shared::prefix::view(
+                            self.storage.embeddings.buffer,
+                            first * 6144 * 2,
+                            count * 6144 * 2,
+                        )?;
+                        let output = crate::shared::prefix::view(
+                            self.storage.projected.buffer,
+                            first * 25600 * 2,
+                            count * 25600 * 2,
+                        )?;
+                        projection.local(count, input, wkv, scratch, output, self.storage.stream.raw)?;
+                    }
+                } else {
+                    projection.local_prefill(
+                        rows,
+                        self.storage.embeddings.buffer,
+                        wkv,
+                        scratch,
+                        self.storage.projected.buffer,
+                        self.storage.stream.raw,
+                    )?;
+                }
+            }
+            _ => anyhow::bail!("Engram gate storage and weight backends differ"),
+        }
         unsafe {
-            self.storage.kernel.launch(
-                self.storage.embeddings.buffer,
-                self.weights.tensors.get(&self.weights.names[0])?,
-                self.weights.packed_scales.buffer,
-                self.storage.scratch.buffer,
-                self.storage.alpha.buffer,
-                self.storage.projected.buffer,
-                u32::try_from(rows)?,
-                self.storage.stream.raw,
-            )?;
             self.weights.library.cuda_engram_gate_bf16_async(
                 self.storage.residual.buffer,
                 self.storage.projected.buffer,
@@ -532,6 +804,16 @@ impl Drop for EngramGate<'_, '_> {
 impl EngramLayerWeights<'_> {
     pub fn visit(&self, prefix: &str, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
         self.tensors.visit(prefix, f);
-        f(format!("{prefix}packed_scale"), self.packed_scales.buffer);
+        match &self.backend {
+            EngramWkvBackend::Fp8 { packed_scales } => {
+                f(format!("{prefix}packed_scale"), packed_scales.buffer);
+            }
+            EngramWkvBackend::Trellis { wkv, .. } => {
+                f(format!("{prefix}wkv.trellis"), wkv.payload.buffer);
+                f(format!("{prefix}wkv.suh"), wkv.suh.buffer);
+                f(format!("{prefix}wkv.svh"), wkv.svh.buffer);
+            }
+            EngramWkvBackend::TrellisBudgetOnly(_) => {}
+        }
     }
 }

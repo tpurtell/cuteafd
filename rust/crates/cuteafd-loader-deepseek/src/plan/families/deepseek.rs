@@ -258,6 +258,51 @@ impl Family for DeepSeek {
         }
         Some(read_deepseek_v4_expert_catalog(snapshot, checkpoint))
     }
+
+    fn fitq2_components(
+        &self,
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    ) -> anyhow::Result<Vec<cuteafd_loader_plan::plan::ComponentPlan>> {
+        use anyhow::Context;
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+        if self.id != "deepseek_v41" {
+            return Ok(Vec::new());
+        }
+        let manifest = view.fitq2().context("DeepSeek V4.1 FITQ 2.0 requires a parsed manifest")?;
+        // Enforce strict 0-unknown / 0-missing V4.1 FITQ 2.0 catalog validation before reporting.
+        let _catalog = fitq2::open_fitq2_catalog(view.clone())?;
+        let dummy = ModelSpec {
+            family: "deepseek_v41",
+            architecture: "DeepseekV41ForCausalLM".into(),
+            hidden: 5120,
+            vocab: 129280,
+            layers: Vec::new(),
+            moe: None,
+            speculator: None,
+            tables: Vec::new(),
+            vision: true,
+            notes: Vec::new(),
+        };
+        let first_routed = manifest
+            .records
+            .keys()
+            .find(|name| name.starts_with("layers.") && name.contains(".ffn.experts."))
+            .map(|name| cuteafd_loader_plan::plan::fitq2::Refused {
+                component: Component::RoutedExpert,
+                tensor: name.as_str(),
+                reason: fitq2::ROUTED_UNSUPPORTED,
+            });
+        cuteafd_loader_plan::plan::fitq2::components(
+            manifest,
+            |name, _| {
+                self.classify(&dummy, name)
+                    .map(|role| role.component)
+                    .with_context(|| format!("unclassified DeepSeek V4.1 FITQ 2.0 record {name}"))
+            },
+            |part| matches!(part, Component::Speculator | Component::SpeculatorExpert),
+            first_routed,
+        )
+    }
 }
 
 fn dedup(values: &[usize]) -> Vec<usize> {

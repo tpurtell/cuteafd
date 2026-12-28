@@ -185,10 +185,22 @@ pub fn register_card_price(price: CardPrice) {
 }
 
 impl Launch {
-    pub fn card_load_bytes(&self, targets: &[CoordinatorWeights]) -> Result<u64> {
+    /// The package lies in SparkNest, so its weights are pushed.
+    fn pushed(&self) -> Result<bool> {
         use cuteafd_loader_placement::push_load::{namespace, required_namespace};
         let snapshot = self.view.snapshot();
-        if required_namespace(snapshot, namespace(snapshot))?.is_some() {
+        Ok(required_namespace(snapshot, namespace(snapshot))?.is_some())
+    }
+
+    /// What each card takes for the matrices it decodes, only while loading.
+    pub fn card_decode_bytes(&self) -> Result<Vec<u64>> {
+        let pushed = self.pushed()?;
+        self.dense.cards.iter().map(|card| Ok(if pushed { card.pushed_load_bytes()? } else { card.load_bytes } as u64)).collect()
+    }
+
+    /// Host bytes that loading the cards takes.
+    pub fn card_load_bytes(&self, targets: &[CoordinatorWeights]) -> Result<u64> {
+        if self.pushed()? {
             CARD_PRICE.get().context("Hy4-flash FITQ push plan needs the daemon's card receiver")?(self, targets)
         } else {
             self.card_staging_bytes()

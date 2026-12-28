@@ -1391,6 +1391,21 @@ pub fn v41_spark_vision_bytes_from_headers<'a>(
         .ok_or_else(|| anyhow::anyhow!("V4.1 Spark vision footprint overflow"))
 }
 
+/// Catalog-aware per-rank Spark vision tower footprint: exact BF16 tower for official/EXL3
+/// checkpoints, or native `#1405` packed `fq6` tower + shared `fq6` scratch for FITQ 2.0.
+pub fn v41_spark_vision_bytes_from_catalog(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+) -> anyhow::Result<u64> {
+    let layout = super::weight_layout::vision_layout_from_catalog(catalog)?;
+    let weights = u64::try_from(layout.bytes())
+        .map_err(|_| anyhow::anyhow!("V4.1 Spark vision arena bytes overflow"))?;
+    let scratch = super::resident::vision_scratch_bytes_for_catalog(catalog)?;
+    weights
+        .checked_add(scratch)
+        .and_then(|n| n.checked_add(cuteafd_loader_plan::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES))
+        .ok_or_else(|| anyhow::anyhow!("V4.1 Spark vision footprint overflow"))
+}
+
 /// Maps comma-separated `vision_peers` endpoints onto physical expert Spark ranks in
 /// `expert_peers` by normalized host/IP identity (`spark_memory::normalize_host_identity`).
 ///
@@ -3706,7 +3721,15 @@ impl Recipe for V41Recipe<'_> {
                         }
                         if matches!(location.device, Device::Coordinator(_)) {
                             let listed = super::resident::vision_scratch_requests();
-                            let requests = if listed.iter().sum::<u64>() == bytes { listed } else { vec![bytes] };
+                            let listed_fitq2 = super::resident::vision_scratch_requests_fitq2()
+                                .map_err(|e| invalid(&e.to_string()))?;
+                            let requests = if listed.iter().sum::<u64>() == bytes {
+                                listed
+                            } else if listed_fitq2.iter().sum::<u64>() == bytes {
+                                listed_fitq2
+                            } else {
+                                vec![bytes]
+                            };
                             components.extend(request_list_tail(&owner.id, location, owner.lifetime, requests,
                                 self.maximum_pages)?);
                         }

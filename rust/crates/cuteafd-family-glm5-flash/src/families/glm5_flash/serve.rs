@@ -1577,6 +1577,8 @@ impl LaneCommit for Commit<'_, '_, '_, '_> {
                 self.active[i].placement.kda_len = self.active[i].placement.len;
             }
         }
+        // Step-boundary online expert cache tick (`#1520` Step 3): zero-stall, no-op in `off`/`static`.
+        self.engine.tick_online_expert_cache()?;
         Ok(())
     }
     fn abort_and_drain(&mut self) -> Result<()> { Ok(()) }

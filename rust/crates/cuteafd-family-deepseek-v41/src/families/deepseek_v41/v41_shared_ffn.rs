@@ -2,7 +2,7 @@
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch, CoreSpec};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use anyhow::{ensure, Result};
@@ -42,6 +42,13 @@ pub fn shared_ffn_matrices(weights: [&CoreWeights<'_>; 3]) -> Result<[Matrix; 2]
     let [w1, w3, w2] = weights;
     ensure!(matrix("w1", w1)? == matrix("w3", w3)?, "shared expert w1 and w3 differ in geometry or bits");
     Ok([matrix("w1", w1)?, matrix("w2", w2)?])
+}
+
+/// The EXL3 or FITQ 2.0 dense specs of one shared expert: w1, w3 (same geometry), then w2.
+pub fn shared_ffn_specs(weights: [&CoreWeights<'_>; 3]) -> Result<[CoreSpec; 2]> {
+    let [w1, w3, w2] = weights;
+    v41_trellis_core::ensure_compatible_weights(w1, w3, "shared expert w1/w3")?;
+    Ok([CoreSpec::of("w1", w1)?, CoreSpec::of("w2", w2)?])
 }
 
 /// Plain unit-cap scratch, used entirely on the containing shared wave's
@@ -114,13 +121,13 @@ impl<'library> SharedFfnStorage<'library> {
         tag: Tag,
     ) -> Result<Rc<Self>> {
         ensure!((1..=4096).contains(&unit), "invalid shared FFN unit");
-        shared_ffn_matrices(weights)?;
+        shared_ffn_specs(weights)?;
         let plane = unit as usize * 4608;
+        let up = CoreMatrix::new(programs, "ffn.shared_experts.w1", weights[0], shared)?;
+        up.ensure_bound(weights[1])?;
+        let down = CoreMatrix::new(programs, "ffn.shared_experts.w2", weights[2], shared)?;
         Ok(Rc::new(Self {
-            backend: SharedFfnStorageBackend::Trellis {
-                up: CoreMatrix::new(programs, "ffn.shared_experts.w1", weights[0], shared)?,
-                down: CoreMatrix::new(programs, "ffn.shared_experts.w2", weights[2], shared)?,
-            },
+            backend: SharedFfnStorageBackend::Trellis { up, down },
             activation: library.v41_shared_swiglu()?,
             gate: DeviceAllocation::new(library, plane, tag)?,
             up: DeviceAllocation::new(library, plane, tag)?,
@@ -173,6 +180,12 @@ impl<'weights, 'library> SharedFfn<'weights, 'library> {
                 "shared FFN rebound EXL3 weight device differs"
             );
         }
+        let SharedFfnStorageBackend::Trellis { up, down } = &self.storage.backend else {
+            anyhow::bail!("cannot rebind FP8 shared FFN storage to trellis weights");
+        };
+        up.ensure_bound(weights[0])?;
+        up.ensure_bound(weights[1])?;
+        down.ensure_bound(weights[2])?;
         self.weights = SharedFfnWeights::Trellis(weights);
         Ok(())
     }
@@ -220,16 +233,18 @@ impl<'weights, 'library> SharedFfn<'weights, 'library> {
         weights: [&'weights CoreWeights<'library>; 3],
         storage: Rc<SharedFfnStorage<'library>>,
     ) -> Result<Self> {
-        ensure!(
-            matches!(storage.backend, SharedFfnStorageBackend::Trellis { .. }),
-            "shared FFN storage backend differs from EXL3 weights"
-        );
+        let SharedFfnStorageBackend::Trellis { up, down } = &storage.backend else {
+            anyhow::bail!("shared FFN storage backend differs from EXL3 weights");
+        };
         for w in weights {
             ensure!(
                 w.payload.buffer.device_id == storage.gate.buffer.device_id,
                 "shared FFN EXL3 weight device differs"
             );
         }
+        up.ensure_bound(weights[0])?;
+        up.ensure_bound(weights[1])?;
+        down.ensure_bound(weights[2])?;
         Ok(Self {
             weights: SharedFfnWeights::Trellis(weights),
             storage,

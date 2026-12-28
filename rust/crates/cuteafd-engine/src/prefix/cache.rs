@@ -413,6 +413,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?
             }),
+            // A zero-byte pool can still own the engine serving active KV vaults.
+            // Keep its transport reachable without enabling prefix staging or stores.
+            Some((host_config, engine)) if !host_config.enabled() => Some(
+                HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
+                    .map_err(|e| PrefixError::Host(format!("{e:#}")))?
+            ),
             _ => None,
         };
         let arena = config.entries > 0 && layout.mark_bytes > 0 && layout.mark_store == MarkStore::Arena;
@@ -570,7 +576,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// The host tier's configuration, when it is on.
     pub fn host_config(&self) -> Option<&cuteafd_hostcache::config::Config> {
-        self.host.as_ref().map(HostCache::config)
+        self.host.as_ref().filter(|h| h.enabled()).map(HostCache::config)
     }
 
     /// Once per prefill chunk: observe the host tier's store stream, then hold the chunk for at
@@ -579,10 +585,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     pub fn prefill_hold(&mut self) -> anyhow::Result<()> {
         self.tick();
         match &mut self.host {
-            Some(host) => {
-                host.prefill_hold()
-            }
-            None => Ok(()),
+            Some(host) if host.enabled() => host.prefill_hold(),
+            _ => Ok(()),
         }
     }
 
@@ -620,7 +624,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     #[doc(hidden)]
     pub fn host_mut(&mut self) -> Option<&mut HostCache<E, HostPayload<M>>> { self.host.as_mut() }
 
-    /// Read the already-present host tier; absence never initializes one.
+    /// A zero-byte prefix tier can still own a transport. Use host_config for prefix availability.
     pub fn host_engine(&self) -> Option<&E> {
         self.host.as_ref().map(HostCache::engine)
     }
@@ -930,7 +934,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     fn host_text_hit(&self, tokens: &[u32], sampled: bool, identity: Option<&PrefixIdentity>)
         -> (Option<(cuteafd_hostcache::snapshot::Hit, usize)>, bool) {
-        let Some(host) = self.host.as_ref() else { return (None, false) };
+        let Some(host) = self.host.as_ref().filter(|h| h.enabled()) else { return (None, false) };
         let mut query = tokens;
         loop {
             let Some(hit) = host.peek(query) else { return (None, false) };
@@ -1068,7 +1072,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 admitted = self.admit_draft(family, &mut placement, draft_capacity);
             }
             admitted?;
-            if self.host.is_some() && mark.is_some() { self.drain(family)?; }
+            if self.host_config().is_some() && mark.is_some() { self.drain(family)?; }
             Ok(())
         });
         if let Err(error) = restored {
@@ -1386,7 +1390,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     pub fn release<F: PrefixFamily<M>>(&mut self, family: &F, pages: &[u32]) -> Result<(), PrefixError> {
         self.drain(family)?;
         let freed = self.pool.release(pages);
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             for page in freed {
                 host.device_page_freed(DevicePageId { compressor: 0, page: page.index, generation: page.generation });
             }
@@ -1646,7 +1650,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Poll the host stream and release staging marks only after their last reader completes.
     pub fn tick(&mut self) {
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             let report = host.tick();
             for entry in self.entries.values_mut() {
                 let Some(ticket) = entry.ticket else { continue };
@@ -1725,7 +1729,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// Only a full staging ring waits. Complete the oldest write without dropping its KV.
     fn reap_marks<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
         self.tick();
-        if self.host.is_none() || !self.staging_full() { return Ok(()); }
+        if self.host_config().is_none() || !self.staging_full() { return Ok(()); }
         let start = std::time::Instant::now();
         let mut waited = false;
         while self.staging_full() {
@@ -1871,9 +1875,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         stats.marks_in_use = self.arena.in_use() + detail[3];
         stats.marks_on_host = detail[4];
         stats.mark_family = self.layout.mark_bytes > 0;
-        stats.marks_lost = self.host.as_ref().map_or(0, |host| self.entries.values()
+        stats.marks_lost = self.host.as_ref().filter(|h| h.enabled()).map_or(0, |host| self.entries.values()
             .filter(|e| e.mark.is_none() && e.host_mark.is_some_and(|key| host.payload(key).is_none())).count());
-        stats.host = self.host.as_ref().map(HostCache::metrics);
+        stats.host = self.host.as_ref().filter(|h| h.enabled()).map(HostCache::metrics);
         stats
     }
 
@@ -1975,7 +1979,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// back once the family's queued copies drained.
     fn evict<F: PrefixFamily<M>>(&mut self, family: &F, id: EntryId) -> Result<(), PrefixError> {
         let Some(entry) = self.entries.get(&id) else { return Ok(()) };
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             match host.before_device_evict(entry.ticket) {
                 EvictDecision::Clean => {}
                 EvictDecision::WaitedClean { .. } => self.stats.host_evict_waits += 1,
@@ -2082,7 +2086,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Issue the write-behind host copy of a new snapshot (after its device copies drained).
     fn host_store<F: PrefixFamily<M>>(&mut self, family: &F, id: EntryId) -> Result<(), PrefixError> {
-        if self.host.is_none() {
+        if self.host_config().is_none() {
             return Ok(());
         }
         self.drain(family)?;

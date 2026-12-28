@@ -67,11 +67,19 @@ struct Prefix {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct OnlinePullOwners {
+    pub(super) pull_area_raw_bytes: u64,
+    pub(super) lane_meta_stage_bytes: u64,
+    pub(super) pull_words_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct StaticSplitOwners {
     pub(super) bitset_bytes: u64,
     pub(super) split_rtx_ids_bytes: u64,
     pub(super) split_cold_masks_bytes: u64,
     pub(super) split_hot_shared_bytes: u64,
+    pub(super) online: Option<OnlinePullOwners>,
 }
 
 pub(super) struct StaticExpertOverride {
@@ -412,6 +420,59 @@ impl<'a> Profile<'a> {
                     format!("glmf.expert_cache.{rank}.{suffix}"),
                     activation.clone(),
                 )?;
+            }
+            if let Some(online) = split.online {
+                // Card-side registered dma-buf pull staging area (`experts/pull-area`).
+                add_demand(
+                    contract,
+                    &Demand::new(
+                        rank as u8,
+                        Category::Experts,
+                        cuteafd_core::expert_cache::OWNER_PULL_AREA,
+                        online.pull_area_raw_bytes,
+                        Basis::Exact,
+                    ),
+                    &[online.pull_area_raw_bytes],
+                    format!("glmf.expert_cache.{rank}.pull_area"),
+                    activation.clone(),
+                )?;
+                // Host-pinned complete-layer staging mirror (`experts/lane-meta-stage`) and
+                // `#1518` registered status words (`experts/pull-words`).
+                let maximum = contract.maximum_pages;
+                for (suffix, category, group, bytes) in [
+                    (
+                        "lane_meta_stage",
+                        Category::Staging,
+                        cuteafd_core::expert_cache::OWNER_LANE_META_STAGE,
+                        online.lane_meta_stage_bytes,
+                    ),
+                    (
+                        "pull_words",
+                        Category::Transport,
+                        cuteafd_core::expert_cache::OWNER_PULL_WORDS,
+                        online.pull_words_bytes,
+                    ),
+                ] {
+                    if bytes == 0 {
+                        continue;
+                    }
+                    let owner = p::Allocation::buffer(
+                        format!("glmf.expert_cache.{rank}.{suffix}"),
+                        p::Location::PINNED,
+                        bytes,
+                        p::Lifetime::TARGET,
+                        category,
+                        group,
+                    );
+                    let mut comp = p::Component::allocation(
+                        owner,
+                        p::ByteCurve::fixed(bytes, maximum),
+                        false,
+                        maximum,
+                    );
+                    comp.activation = activation.clone();
+                    contract.components.push(comp);
+                }
             }
             return workspace
                 .checked_add(arena_bytes)
@@ -2150,6 +2211,39 @@ pub fn plan_balanced_static_startup_fill(
     cuteafd_core::expert_cache::StartupFillPlan,
     Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
 )> {
+    let (plan, staged, _) = plan_balanced_startup_fill_with_specs(
+        view,
+        routed_layer_ids,
+        pinned_layers,
+        budget,
+        world,
+        rank,
+        a8,
+        tile_order,
+        expert_order,
+    )?;
+    Ok((plan, staged))
+}
+
+/// Like [`plan_balanced_static_startup_fill`], also returning the parsed per-layer
+/// [`StartupLayerSpec`]s so Step 3 online admission can extract exact per-expert planar code
+/// markers and pull share bounds without re-scanning the FITQ 2.0 manifest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_balanced_startup_fill_with_specs(
+    view: &CheckpointView,
+    routed_layer_ids: &[usize],
+    pinned_layers: usize,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    world: usize,
+    rank: usize,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+    Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+)> {
     use cuteafd_core::expert_cache::{
         PRIORITY_TIER_STANDARD, plan_balanced_static_startup_fill as plan_balanced_core,
     };
@@ -2211,5 +2305,5 @@ pub fn plan_balanced_static_startup_fill(
         .collect();
     let staged =
         plan_fitq2_static_startup_fill(view, &plan, &prefixes, world, rank, a8, tile_order)?;
-    Ok((plan, staged))
+    Ok((plan, staged, specs))
 }

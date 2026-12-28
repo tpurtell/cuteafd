@@ -3,6 +3,7 @@
 
 use crate::remote_arena::error::{BackendPostError, RemoteArenaError};
 use crate::remote_arena::lifecycle::NativeArenaContext;
+use crate::remote_arena::port_budget::PortBudget;
 use crate::remote_arena::window::{
     drain_marker_wr_id, pack_wr_id, CreditWindow, ErrorCqeOutcome, PostedWr, RetiredWr,
     TransferId, OP24_MAX,
@@ -332,6 +333,8 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     failed_transfers: HashSet<TransferId>,
     /// Optional per-`(device, port)` byte counter for shared-port foreign-traffic attribution.
     port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
+    /// The port's read budget, if this engine was joined to one (`attach_port_budget`).
+    port_budget: Option<Arc<PortBudget>>,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -364,6 +367,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             transfers: HashMap::new(),
             failed_transfers: HashSet::new(),
             port_traffic,
+            port_budget: None,
         })
     }
 
@@ -424,6 +428,42 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         &mut self.backend
     }
 
+    /// Replaces where this engine reports a failed QP set. For engines whose loss must not
+    /// end the server (the default sink records a process-terminal failure).
+    pub fn set_failure_sink(&mut self, sink: FailureSink) {
+        self.failure_sink = sink;
+    }
+
+    /// Joins this engine to its port's read budget (`PortBudget::for_port`). Callers take a
+    /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
+    /// completion or a proven drain; a drain that proves nothing closes the port.
+    /// Refused, with nothing changed, if the budget is for another RDMA device or port than
+    /// this engine's, or while this engine has transfers pending (`port_budget_fits`).
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        self.port_budget_fits(&budget)?;
+        self.port_budget = Some(budget);
+        Ok(())
+    }
+
+    /// Whether `budget` may account for this engine: not if both know their RDMA device and
+    /// port and these differ (a budget made with `PortBudget::new` and a backend that does
+    /// not know its port are not checked), and not while transfers are pending: those hold
+    /// no credit of `budget`, so it would grant more than its limits.
+    pub fn port_budget_fits(&self, budget: &PortBudget) -> Result<(), RemoteArenaError> {
+        if self.in_flight_wrs() != 0 || self.pending_ops_len() != 0 {
+            return Err(RemoteArenaError::InvalidArgument("a port budget is attached only to an engine without pending transfers".into()));
+        }
+        match (self.backend.rdma_port(), budget.port()) {
+            (Some(mine), Some(its)) if mine != its => Err(RemoteArenaError::InvalidArgument(format!(
+                "the port budget of {}:{} does not account for an engine on {}:{}", its.0, its.1, mine.0, mine.1))),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.port_budget.as_ref()
+    }
+
     pub fn in_flight_wrs(&self) -> usize {
         self.window.in_flight_wrs()
     }
@@ -482,6 +522,17 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         ops: Vec<TransferOp>,
         hold: Option<TransferHold>,
     ) -> Result<TransferId, RemoteArenaError> {
+        self.submit_slice(opcode, &ops, hold)
+    }
+
+    /// Submit preallocated descriptors. The pending queue copies each operation
+    /// before return so the caller can reuse its chain buffer immediately.
+    pub fn submit_slice(
+        &mut self,
+        opcode: RemoteArenaOpcode,
+        ops: &[TransferOp],
+        hold: Option<TransferHold>,
+    ) -> Result<TransferId, RemoteArenaError> {
         self.ensure_active()?;
         if ops.is_empty() {
             return Err(RemoteArenaError::InvalidArgument(
@@ -527,7 +578,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 hold,
             },
         );
-        for (idx, op) in ops.into_iter().enumerate() {
+        for (idx, op) in ops.iter().copied().enumerate() {
             if opcode == RemoteArenaOpcode::Read {
                 self.pending_read_bytes =
                     self.pending_read_bytes.saturating_add(op.bytes as usize);
@@ -570,7 +621,8 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                     continue;
                 }
 
-                let head_opcode = self.pending_ops.front().unwrap().opcode;
+                let mut head_opcode = self.pending_ops.front().unwrap().opcode;
+                let mut chain_start = 0;
                 let max_chain = avail.min(REMOTE_ARENA_MAX_CHAIN);
                 let mut chain_len = 0usize;
                 let mut planned_write_bytes = 0usize;
@@ -601,8 +653,16 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 }
 
                 if chain_len == 0 {
-                    // Blocked on write-byte budget across all QPs until CQEs retire bytes.
-                    return Ok(total_posted);
+                    // A write-byte limit does not constrain reads. Preserve FIFO within
+                    // each opcode and bypass stalled writes while SQ credits remain.
+                    if self.pending_read_bytes == 0 {
+                        return Ok(total_posted);
+                    }
+                    head_opcode = RemoteArenaOpcode::Read;
+                    chain_start = self.pending_ops.iter().position(|op| op.opcode == head_opcode)
+                        .expect("pending read bytes require a queued read");
+                    chain_len = self.pending_ops.range(chain_start..).take(max_chain)
+                        .take_while(|op| op.opcode == head_opcode).count();
                 }
 
                 let seqs = match self.window.reserve_sequences(chain_len) {
@@ -612,9 +672,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
                 let mut raw_ops = Vec::with_capacity(chain_len);
                 let mut posted_meta = Vec::with_capacity(chain_len);
-                let mut popped = Vec::with_capacity(chain_len);
-                for i in 0..chain_len {
-                    let pending = self.pending_ops.pop_front().unwrap();
+                for (i, pending) in self.pending_ops.drain(chain_start..chain_start + chain_len).enumerate() {
                     if pending.opcode == RemoteArenaOpcode::Read {
                         self.pending_read_bytes = self
                             .pending_read_bytes
@@ -640,7 +698,6 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                         bytes: pending.op.bytes,
                         signaled,
                     });
-                    popped.push(pending);
                 }
 
                 match self.backend.post(qp_idx, head_opcode, &raw_ops) {
@@ -937,6 +994,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
         // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
         let quiescent = drain_notes.is_empty();
+        if !quiescent {
+            if let Some(budget) = &self.port_budget {
+                budget.unproven();
+            }
+        }
         let full_reason = if quiescent {
             reason
         } else {

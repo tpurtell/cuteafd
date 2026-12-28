@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+mod bank_page;
+pub use bank_page::{KvBankPage, KvVaultLayout};
+
 /// Strict Spark arena transparent huge page backing size (2 MiB; no 4 KiB fallback, RFC I4).
 pub const REMOTE_ARENA_THP_BYTES: usize = 2 * 1024 * 1024;
 /// Virtual stripe unit across Spark ranks (2 MiB, RFC §4a, N3).
@@ -40,6 +43,8 @@ pub const OWNER_REMOTE_ARENA_ENGRAM: &str = "remote-arena/engram";
 /// Named owner label for the Spark reply-wire reference table arena (#573, `MemoryKind::Tables`):
 /// the rank's canonical BF16 direction table, served `REMOTE_READ`-only once at startup.
 pub const OWNER_REMOTE_ARENA_REPLY_REF: &str = "remote-arena/reply-ref";
+/// Named owner label for the Spark staging ring of the expert pull (#1518, `MemoryKind::Experts`).
+pub const OWNER_REMOTE_ARENA_EXPERT_EXPORT: &str = "remote-arena/expert-export";
 /// Named owner label for NIC/kernel `ib_umem` + MTT registration overhead (`MemoryKind::Transport`).
 pub const OWNER_REMOTE_ARENA_REGISTRATION: &str = "remote-arena/registration";
 /// Named owner label for V4.1 coordinator pinned Engram RowCache (data + metadata, RFC §2, I6).
@@ -100,6 +105,9 @@ pub enum RemoteArenaOwner {
     Engram,
     /// Spark-derived reply-wire reference table (#573), read once by the coordinator.
     ReplyRef,
+    /// The staging ring the expert pull reads from and writes its orders to (#1518). Only
+    /// sent by a coordinator that pulls experts.
+    ExpertExport,
 }
 
 impl RemoteArenaOwner {
@@ -108,6 +116,7 @@ impl RemoteArenaOwner {
             Self::Kv => OWNER_REMOTE_ARENA_KV,
             Self::Engram => OWNER_REMOTE_ARENA_ENGRAM,
             Self::ReplyRef => OWNER_REMOTE_ARENA_REPLY_REF,
+            Self::ExpertExport => OWNER_REMOTE_ARENA_EXPERT_EXPORT,
         }
     }
 
@@ -115,6 +124,7 @@ impl RemoteArenaOwner {
         match self {
             Self::Kv => MemoryKind::Prefix,
             Self::Engram | Self::ReplyRef => MemoryKind::Tables,
+            Self::ExpertExport => MemoryKind::Experts,
         }
     }
 
@@ -316,6 +326,8 @@ pub enum RemoteArenaContractError {
         rank: usize,
         rank_arena_bytes: u64,
     },
+    #[error("invalid RemoteArena bank page: {0}")]
+    InvalidBankPage(&'static str),
     #[error("RemoteArena arithmetic overflow")]
     Overflow,
     #[error("invalid RemoteArena Engram column layout: {detail}")]
@@ -341,10 +353,17 @@ pub fn stripe_location(
     flat_offset: u64,
     num_ranks: usize,
 ) -> Result<(usize, u64, u64), RemoteArenaContractError> {
+    stripe_location_with_size(flat_offset, num_ranks, REMOTE_ARENA_STRIPE_BYTES as u64)
+}
+
+fn stripe_location_with_size(
+    flat_offset: u64,
+    num_ranks: usize,
+    stripe: u64,
+) -> Result<(usize, u64, u64), RemoteArenaContractError> {
     if num_ranks == 0 {
         return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
     }
-    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
     let ranks = num_ranks as u64;
     let stripe_index = flat_offset / stripe;
     let offset_in_stripe = flat_offset % stripe;
@@ -527,6 +546,9 @@ pub struct RemoteArenaAccounting {
     pub kv_bytes: u64,
     pub engram_bytes: u64,
     pub reply_ref_bytes: u64,
+    /// Absent in what a build without the expert pull writes.
+    #[serde(default)]
+    pub expert_export_bytes: u64,
     pub registration_bytes: u64,
 }
 
@@ -540,6 +562,7 @@ impl RemoteArenaAccounting {
             RemoteArenaOwner::Kv => accounting.kv_bytes = arena_bytes,
             RemoteArenaOwner::Engram => accounting.engram_bytes = arena_bytes,
             RemoteArenaOwner::ReplyRef => accounting.reply_ref_bytes = arena_bytes,
+            RemoteArenaOwner::ExpertExport => accounting.expert_export_bytes = arena_bytes,
         }
         accounting
     }
@@ -552,6 +575,7 @@ impl RemoteArenaAccounting {
         self.kv_bytes
             .saturating_add(self.engram_bytes)
             .saturating_add(self.reply_ref_bytes)
+            .saturating_add(self.expert_export_bytes)
             .saturating_add(self.registration_bytes)
     }
 
@@ -570,6 +594,13 @@ impl RemoteArenaAccounting {
                 self.reply_ref_bytes,
             ));
         }
+        if self.expert_export_bytes > 0 {
+            entries.push((
+                OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                MemoryKind::Experts,
+                self.expert_export_bytes,
+            ));
+        }
         if self.registration_bytes > 0 {
             entries.push((
                 OWNER_REMOTE_ARENA_REGISTRATION,
@@ -584,6 +615,9 @@ impl RemoteArenaAccounting {
         self.kv_bytes = self.kv_bytes.saturating_add(other.kv_bytes);
         self.engram_bytes = self.engram_bytes.saturating_add(other.engram_bytes);
         self.reply_ref_bytes = self.reply_ref_bytes.saturating_add(other.reply_ref_bytes);
+        self.expert_export_bytes = self
+            .expert_export_bytes
+            .saturating_add(other.expert_export_bytes);
         self.registration_bytes = self.registration_bytes.saturating_add(other.registration_bytes);
     }
 }
@@ -1612,6 +1646,15 @@ mod tests {
         );
         let sum: u64 = entries.iter().map(|(_, _, b)| *b).sum();
         assert_eq!(sum, acc.total_bytes());
+        let export = RemoteArenaAccounting::for_arena(RemoteArenaOwner::ExpertExport, 8 << 20, 8192);
+        assert_eq!(
+            export.named_entries(),
+            vec![
+                (OWNER_REMOTE_ARENA_EXPERT_EXPORT, MemoryKind::Experts, 8 << 20),
+                (OWNER_REMOTE_ARENA_REGISTRATION, MemoryKind::Transport, 8192),
+            ]
+        );
+        assert_eq!(export.total_bytes(), (8 << 20) + 8192);
     }
 
     #[test]

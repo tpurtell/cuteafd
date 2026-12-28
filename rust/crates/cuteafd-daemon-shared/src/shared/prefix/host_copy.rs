@@ -578,10 +578,11 @@ impl HostTier {
             } else {
                 spec.gpu_ids
             };
-            let (rdma, _) =
+            let (rdma, probes) =
                 preflight_spark_kv_rdma_and_gpu_landing(library, &spec.peers, &gpu_ids)?;
             let control_peers = collect_peer_control_peers(&spec.peers)?;
 
+            let probed_port = rdma.port;
             let ctx = match spec.shared_ctx {
                 Some(existing) => existing,
                 None => NativeArenaContext::open(spec.library, rdma)
@@ -603,10 +604,10 @@ impl HostTier {
             )?;
             let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(ctx));
             let client = RemoteArenaClusterClient::new(driver).with_timeout(spec.timeout);
-            Ok((control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port))
+            Ok((control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port, probed_port, probes))
         })();
 
-        let (control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port) = match prep {
+        let (control_peers, client, prereg, local_port_mbps, rdma_device, rdma_port, probed_port, probes) = match prep {
             Ok(ready) => ready,
             Err(err) => {
                 return SparkKvAttachOutcome::DeclinedAndReleased {
@@ -624,6 +625,7 @@ impl HostTier {
             local_port_mbps,
             |ranks| {
                 let mut remote = RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks)?;
+                remote.verify_vault_landings(&rdma_device, rdma_port, probed_port, &probes);
                 if let Some(monitor) = SharedPortMonitor::start_sysfs(
                     &rdma_device,
                     rdma_port,

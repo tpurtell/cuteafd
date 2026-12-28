@@ -1324,7 +1324,7 @@ fn non_slot_zero_prefill_pass_rejects_target_head_execution_and_capture() -> Res
                     Some(IndexLane::new_on_device(&index, rows_u32, IndexLane::workspace_bytes_for(&index, rows_u32, Some(1))?.iter().sum(), 1)?),
                 ],
                 DistributedExecution::new(&producers, rows_u32, PlacedProducerWaves::device_bytes_for(&producers, map, rows_u32)?)?,
-                PlacedEngram::new(&engram_weights, rows, PlacedEngram::device_bytes(library, map, rows)?)?,
+                PlacedEngram::new(&engram_weights, rows, PlacedEngram::device_bytes(&engram_weights, rows)?)?,
                 DistributedTargetHead::for_slot(devices, norm.get(), [shards[0].get(), shards[1].get()], rows, DistributedTargetHead::device_bytes(rows, 64640)?, slot)?,
                 devices[1].own(|| TargetTapWave::new(library, rows, TargetTapWave::device_bytes(rows)?))?,
                 Duration::from_secs(120),

@@ -718,7 +718,7 @@ fn worker(
         None
     };
     let engram_weights = [0, 1]
-        .map(|i| EngramLayerWeights::load_in(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena))
+        .map(|i| EngramLayerWeights::load_in_with_programs(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena, programs.as_ref()))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let vocabulary = VocabularyHead::load_in_with_programs(
@@ -785,7 +785,10 @@ fn worker(
             &producers, reserve, rows))?,
         embedding: admission::scoped(p, "embedding", || TargetEmbeddingWave::storage(&lib, reserve, rows))?,
         upload: admission::scoped(p, "engram rows", || EngramDeviceRows::storage(&lib, reserve, rows))?,
-        gates: admission::scoped(p, "engram gates", || Ok([EngramGate::storage(&lib, reserve, rows)?, EngramGate::storage(&lib, reserve, rows)?]))?,
+        gates: admission::scoped(p, "engram gates", || Ok([
+            EngramGate::storage_for(&engram_weights[0], reserve, rows, super::v41_core_matrix::Step::Prefill)?,
+            EngramGate::storage_for(&engram_weights[1], reserve, rows, super::v41_core_matrix::Step::Prefill)?,
+        ]))?,
         taps: admission::scoped(p, "target taps", || TargetTapWave::storage(&lib, reserve, rows))?,
     };
     let mut slot_passes = (0..slots).map(|slot| TargetPass::new(
@@ -1153,6 +1156,9 @@ fn worker(
     admission::log_runtime_base(&lib, &pool)?;
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");
+    // Expert pull (#1518): only its hardware test attaches it so far.
+    let _pull_test = crate::shared::experts::pull_diag::spawn(&lib, &args.peers,
+        &inventory.gpus.iter().map(|gpu| gpu.device).collect::<Vec<_>>())?;
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(),
         &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, || {
