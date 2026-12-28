@@ -169,7 +169,6 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_prefix_entries: args.prefix_cache_entries.unwrap_or(u64::MAX),
                 mimo_prefix_mark_bytes: args.prefix_cache_mark_mib.checked_mul(1 << 20)
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
-                mimo_prefix_draft: args.mimo_prefix_draft,
                 prefix_draft: args.prefix_draft,
                 mimo_rings: args.mimo_rings,
                 mimo_swa_kv: args.kv.mimo.sliding,
@@ -6262,7 +6261,6 @@ mod tests {
             media_cache_bytes: None,
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
-            mimo_prefix_draft: false,
             prefix_draft: Default::default(),
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
@@ -7531,11 +7529,11 @@ mod tests {
     fn planner_threads_warm_draft_context_override() {
         use clap::Parser;
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout",
-            "--mimo-prefix-draft", "--rings", "20", "--draft-sequences", "8",
+            "--prefix-draft", "on", "--rings", "20", "--draft-sequences", "8",
             "--draft-context-slots", "25", "--attention-plan-rows", "8"]).unwrap();
         let crate::cli::Commands::Plan(args) = cli.command else { unreachable!() };
         let layout = options(&args).unwrap().layout.unwrap();
-        assert!(layout.mimo_prefix_draft);
+        assert!(layout.keeps_draft("mimo_v2"));
         assert_eq!(layout.mimo_rings, 20);
         assert_eq!(layout.draft_sequences, Some(8));
         assert_eq!(layout.draft_context_slots, Some(25));

@@ -464,8 +464,8 @@ pub fn is_dspark(config: &serde_json::Value) -> bool {
         .is_some_and(|a| a.iter().any(|v| v == "DSparkDraftModel" || v == "Qwen3DSparkModel"))
 }
 
-/// One byte-exact retained MiMo DFlash context mark (opaque K/V records and valid floor).
-pub fn mimo_draft_mark_bytes(
+/// Bytes of one request's rings of the MiMo DFlash drafter on a card with `kv_heads` heads: K and V of every layer.
+pub fn mimo_ring_bytes(
     layers: u64,
     kv_heads: u64,
     head_dim: u64,
@@ -485,9 +485,7 @@ pub fn mimo_draft_mark_bytes(
             align16(add(payload, mul(kv_heads, 6)?)?)?
         }
     };
-    mul(mul(mul(layers, 1024)?, plane)?, 2)?
-        .checked_add(8)
-        .ok_or_else(|| "DFlash storage byte count overflow".to_string())
+    mul(mul(mul(layers, 1024)?, plane)?, 2)
 }
 
 /// Serving owns one draft ring per scheduler slot unless explicitly overridden.

@@ -661,9 +661,6 @@ pub(crate) struct PlanArgs {
     /// Whether prefix marks hold the DFlash2 drafter's context for --layout (matches serving).
     #[arg(long, value_name = "auto|on|off", default_value_t)]
     pub(crate) prefix_draft: cuteafd_core::prefix::PrefixDraft,
-    /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
-    #[arg(long)]
-    pub(crate) mimo_prefix_draft: bool,
     /// MiMo target ring count for --layout (at least concurrency).
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,
@@ -1214,23 +1211,6 @@ mod tests {
                 .unwrap().command else { panic!("expected Qwen4 serve"); };
             assert_eq!((plan.prefix_draft, plan.prefix_draft.to_string().as_str()), (serve.prefix.prefix_draft, value));
         }
-    }
-
-    #[test]
-    fn plan_mimo_prefix_marks_stay_experimental_and_off() {
-        use clap::{CommandFactory, Parser};
-        let super::Commands::Plan(args) = super::Cli::try_parse_from(
-            ["cuteafd", "plan", "/model"]).unwrap().command else { panic!("expected plan"); };
-        assert!(!args.mimo_prefix_draft);
-        let super::Commands::ServeNative(served) = super::Cli::try_parse_from(
-            ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"])
-            .unwrap().command else { panic!("expected native serve"); };
-        assert!(!served.prefix.mimo_prefix_draft);
-        let mut cli = super::Cli::command();
-        let help = cli.find_subcommand_mut("plan").unwrap().render_long_help().to_string();
-        assert!(help.contains("Experimental MiMo warm DFlash"), "{help}");
-        assert!(help.contains("https://github.com/tpurtell/cuteafd/issues/41"), "{help}");
-        assert!(!help.contains("off until qualified"), "{help}");
     }
 
     #[test]

@@ -20,9 +20,6 @@ pub use host_copy::{HostCopyEngine, HostTier, SparkKvAttachOutcome, SparkKvTierS
 /// The prefix cache's knobs.
 #[derive(Debug, Clone, clap::Args)]
 pub struct PrefixArgs {
-    /// Experimental MiMo DFlash context in positional prefix marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
-    #[arg(long, env = "CUTEAFD_MIMO_PREFIX_DRAFT", default_value_t = false)]
-    pub mimo_prefix_draft: bool,
     /// Whether prefix marks hold the DFlash2 drafter's context, so that a request that goes on from a snapshot drafts
     /// with it at once. auto: with a host tier. off: the drafter starts empty at the restored row.
     #[arg(long, env = "CUTEAFD_PREFIX_DRAFT", value_name = "auto|on|off", default_value_t)]
@@ -158,7 +155,6 @@ impl PrefixArgs {
     /// pinned host-RAM cache so it never competes with the primary model's host tier).
     pub fn sidecar_device_only(lanes: usize) -> Self {
         Self {
-            mimo_prefix_draft: false,
             prefix_draft: cuteafd_core::prefix::PrefixDraft::Off,
             scoring_host_bytes: 0,
             prefix_cache_entries: cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize,

@@ -1,7 +1,7 @@
 //! Pre-allocation descriptions shared with MiMo's allocation path. CUDA
 //! manifest queries read shape/scratch metadata before loading any weights.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::draft_prefix_reservations, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::ring_mark_reservation, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
 
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_ffi::programs::Programs;
@@ -113,11 +113,6 @@ fn resolve_pool_context(capacity: &mut cuteafd_core::serving_capacity::ResolvedC
     Ok(())
 }
 
-fn aggregate_mark_bytes(target: u64, draft: u64, enabled: bool) -> Result<u64> {
-    target.checked_add(if enabled { draft } else { 0 }).context("MiMo mark size overflow")
-}
-
-
 #[cfg(test)]
 mod draft_prefix_tests {
     use super::*;
@@ -148,19 +143,21 @@ mod draft_prefix_tests {
             for mimo_draft_kv in [cuteafd_core::WindowedPlaneKvLayout::Bf16,
                 cuteafd_core::WindowedPlaneKvLayout::Fp8,
                 cuteafd_core::WindowedPlaneKvLayout::I8] {
-                let draft = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, mimo_draft_kv).unwrap();
+                let draft = cuteafd_loader_plan::draft_representation::mimo_ring_bytes(5, 8, 128, mimo_draft_kv).unwrap();
                 for concurrency in [4, 16] {
                     for enabled in [false, true] {
+                        let rings = if enabled { draft } else { 0 };
+                        let prefix_draft = if enabled { cuteafd_core::prefix::PrefixDraft::On } else { cuteafd_core::prefix::PrefixDraft::Off };
                         // Include a budget-tight case to catch the concurrency floor and
                         // a warm mark changing the number of affordable retained slots.
                         for mib in [0, 1024, 2048] {
                             let cli = Cli::parse_from(["serve", "--prefix-cache-mark-mib", &mib.to_string(),
                                 "--host-cache-bytes", "0"]);
                             let slots = mark_slots(&cli.prefix, concurrency, 64,
-                                aggregate_mark_bytes(target, draft, enabled).unwrap() as usize).unwrap() as u64;
+                                (target + rings) as usize).unwrap() as u64;
                             let layout = plan(dir.path(), &PlanOptions {
                                 layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
-                                    concurrency: concurrency as u64, mimo_prefix_draft: enabled, mimo_draft_kv,
+                                    concurrency: concurrency as u64, prefix_draft, mimo_draft_kv,
                                     mimo_swa_kv: sliding.into(),
                                     mimo_prefix_mark_bytes: mib << 20, host_cache_bytes: Some(0), ..Default::default()
                                 }), ..Default::default()
@@ -176,12 +173,11 @@ mod draft_prefix_tests {
                                 .unwrap() as u64
                             };
                             assert_eq!(bytes("marks"), expected_marks, "C{concurrency}, warm={enabled}, MiB={mib}: {:?}", layout.notes);
-                            let reservations = draft_prefix_reservations(enabled, target, draft, slots, concurrency as u64).unwrap();
-                            assert_eq!(bytes("DFlash context marks"), reservations.first().map_or(0, |r| r.bytes));
-                            assert_eq!(bytes("DFlash valid-floor transfer"), reservations.get(1).map_or(0, |r| r.bytes));
+                            let reserved = ring_mark_reservation(target, rings, slots).unwrap();
+                            assert_eq!(bytes("DFlash context marks"), reserved.map_or(0, |marks| marks.bytes));
                             // Physical combined mark arena (`dmabuf_exportable`) matches marks + DFlash context marks byte-for-byte.
                             if slots > 0 {
-                                let logical_combined = (slots * (target + if enabled { draft } else { 0 })).max(256) as usize;
+                                let logical_combined = (slots * (target + rings)).max(256) as usize;
                                 let physical_combined = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
                                     logical_combined,
                                     cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
@@ -208,40 +204,6 @@ mod draft_prefix_tests {
         }
     }
 
-    #[test]
-    fn disabled_warm_marks_preserve_target_slot_and_host_mark_geometry() {
-        let target = 256u64 << 20;
-        let draft = 20u64 << 20;
-        let bytes = |enabled| aggregate_mark_bytes(target, draft + 8, enabled).unwrap();
-        let slots = |enabled| cuteafd_engine::prefix::MarkArena::slots_for(16, 24, bytes(enabled) as usize, 12usize << 30, false);
-        assert_eq!(slots(false), cuteafd_engine::prefix::MarkArena::slots_for(16, 24, target as usize, 12usize << 30, false));
-        assert!(slots(true) <= slots(false));
-        assert_eq!(bytes(false), target);
-        assert!(draft_prefix_reservations(false, target, draft + 8, 42, 18).unwrap().is_empty());
-        let enabled = draft_prefix_reservations(true, target, draft + 8, 42, 18).unwrap();
-        let (expected_target, expected_draft) =
-            cuteafd_loader_mimo_v2::families::mimo_v2::admission::mimo_mark_arena_split(target, draft + 8, 42)
-                .unwrap();
-        assert_eq!(enabled[0].bytes, expected_draft);
-        assert_eq!(
-            expected_target + enabled[0].bytes,
-            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                ((target + draft + 8) * 42) as usize,
-                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-            )
-            .unwrap() as u64
-        );
-        assert_eq!(
-            enabled[1].bytes,
-            cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                18 * 8,
-                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-            )
-            .unwrap() as u64
-        );
-        assert_eq!(bytes(true), target + draft + 8);
-        assert!(draft_prefix_reservations(true, target, draft + 8, u64::MAX, 18).is_err());
-    }
 }
 
 pub(super) fn resolved_prefill_shape(spark_ranks: usize, rows: usize, waves: usize)
@@ -314,17 +276,16 @@ fn preflight_shape(
         .context("MiMo checkpoint has no max_position_embeddings; specify its context capability in config.json")?;
     let kv = args.kv_formats();
     let cache = mimo_cache_geometry_for(cfg, layers, ranks, kv, args.mtp, decode)?;
-    let draft_mark_bytes = args.draft.as_deref().filter(|_| prefix_draft).map(super::dflash::drafter_dir)
-        .map(|dir| -> Result<u64> {
-            let draft = super::dflash::DflashConfig::read(&dir)?;
-            draft.mark_bytes(if args.tp2_dflash { 2 } else { 1 }, args.draft_kv_cache)
-        }).transpose()?.unwrap_or(0);
+    let draft_ranks = if args.tp2_dflash { 2 } else { 1 };
+    // What a mark holds of the drafter on each of its cards.
+    let mark_rings = args.draft.as_deref().filter(|_| prefix_draft).map(super::dflash::drafter_dir)
+        .map_or(Ok(0), |dir| super::dflash::DflashConfig::read(&dir)?.ring_bytes(draft_ranks, args.draft_kv_cache))?;
     let target_mark_bytes = cache
         .ranks
         .iter()
         .try_fold(0u64, |sum, r| sum.checked_add(r.retained_mark_bytes))
         .context("MiMo mark size overflow")?;
-    let mark_bytes = aggregate_mark_bytes(target_mark_bytes, draft_mark_bytes, prefix_draft)?;
+    let mark_bytes = target_mark_bytes + mark_rings * draft_ranks as u64;
     // Registered snapshot owners restore every physical rank. The host tier
     // receives one aggregate logical page/mark and adds no active GPU KV.
     let host_config = match serving {
@@ -466,16 +427,7 @@ fn preflight_shape(
                 resident_weights = resident_weights.checked_add(reservations.resident_weights)?;
                 additional.extend(reservations.steady);
                 weight_arenas.push(reservations.arena);
-                let local = draft.for_tp(if args.tp2_dflash { 2 } else { 1 })?;
-                let mark = cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
-                    local.layers as u64, local.kv_heads as u64, local.head_dim as u64, args.draft_kv_cache)?;
-                additional.extend(draft_prefix_reservations(
-                    prefix_draft,
-                    cache.ranks[rank].retained_mark_bytes,
-                    if rank == 0 { mark } else { mark - 8 },
-                    mark_slots,
-                    if rank == 0 { args.rings as u64 } else { 0 },
-                )?);
+                additional.extend(ring_mark_reservation(cache.ranks[rank].retained_mark_bytes, mark_rings, mark_slots)?);
                 draft_packing[rank] = reservations.packing;
             }
         }
@@ -1297,7 +1249,7 @@ mod tests {
 
     #[test]
     fn tp2_draft_admission_validates_full_sources_and_charges_local_owners() {
-        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation, families::mimo_v2::draft_representation::mimo_draft_mark_bytes};
+        use cuteafd_loader_mimo_v2::{families::mimo_v2::draft_representation::MimoDraftCapacity, families::mimo_v2::draft_representation::MimoDraftRepresentation};
         use cuteafd_core::GqaPlaneKvLayout;
         let (mut cfg, mut headers) = draft_fixture();
         cfg.heads = 4;
@@ -1353,11 +1305,9 @@ mod tests {
                     last: cuteafd_loader_placement::placement::planner::Phase::Growth,
                 });
                 assert!(local.packing.iter().all(|owner| !owner.name.contains("ring") && !owner.name.contains("workspace")));
-                let whole_mark = mimo_draft_mark_bytes(1, 2, 128, kv.into()).unwrap();
-                let local_mark = mimo_draft_mark_bytes(1, 1, 128, kv.into()).unwrap();
-                assert_eq!(cfg.mark_bytes(2, kv.into()).unwrap(), 2 * local_mark - 8);
-                if kv == GqaPlaneKvLayout::Bf16 { assert_eq!(whole_mark, 2 * local_mark - 8); }
-                else { assert!(cfg.mark_bytes(2, kv.into()).unwrap() > whole_mark); }
+                // A mark takes what the rings of one context slot do.
+                assert_eq!(20 * cfg.ring_bytes(2, kv.into()).unwrap(), ["draft.layer0.k_ring", "draft.layer0.v_ring"].iter()
+                    .map(|ring| bytes(&local.steady, ring)).sum::<u64>());
             }
         }
         headers.iter_mut().find(|t| t.name.ends_with("q_proj.weight")).unwrap().shape[0] /= 2;

@@ -15,6 +15,7 @@
 //! (SGLang's DFlash path for MiMo). Drafts only steer speculation; verify
 //! steps keep output identical to plain greedy decoding.
 use crate::shared::fp8_linear;
+use crate::shared::speculation::dflash::{RingSpan, RingSpans};
 use crate::shared::speculation::weights::{Load, ShardAxis, Weight as DraftWeight};
 use crate::shared::memory::device::{Device, DeviceOwner};
 use crate::shared::peer_split::{PeerExchange, DIRECT};
@@ -146,6 +147,8 @@ pub struct MimoDrafter<'a> {
     round: std::cell::RefCell<crate::shared::memory::BlockingWait<'a>>,
     /// Ring slots (sequences with a drafter context).
     pub slots: usize,
+    /// What the rings hold; the lead card's part speaks for both.
+    spans: RingSpans,
     max_sequences: usize,
     fc: DraftWeight<'a>,
     hidden_norm: Dev<'a>,
@@ -679,6 +682,7 @@ impl<'a> MimoDrafter<'a> {
         let scratch = |bytes: usize| zeroed(bytes, Tag::drafter_workspace("mimo/dflash-workspace"));
         Ok(Self {
             kv_cache,
+            spans: RingSpans::new(slots, RING),
             library, projections,
             stream,
             stream_owner,
@@ -828,16 +832,38 @@ impl<'a> MimoDrafter<'a> {
         unsafe { Ok(self.projections.launch(x, at(bf16, first * k * 2), out, rows, k, n, self.stream)?) }
     }
 
-    pub fn context_rings(&self) -> Vec<(usize, CuteafdDeviceBuffer)> {
-        let mut rings: Vec<_> = self.layers.iter().flat_map(|layer|
-            [(self.rank, layer.k_ring.buffer), (self.rank, layer.v_ring.buffer)]).collect();
-        if let Some(peer) = &self.peer { rings.extend(peer.context_rings()); }
-        rings
+    /// The K and V ring of every layer of slot `slot`, each with its rank.
+    pub fn ring_planes(&self, slot: usize) -> Result<Vec<(usize, CuteafdDeviceBuffer)>> {
+        ensure!(slot < self.slots, "ring slot {slot} of {}", self.slots);
+        let bytes = RING * self.kv_cache.plane_record_bytes(self.cfg.kv_heads, self.cfg.head_dim);
+        let mut planes: Vec<_> = self.layers.iter().flat_map(|layer| [&layer.k_ring, &layer.v_ring]).map(|ring|
+            (self.rank, CuteafdDeviceBuffer { ptr: at(ring, slot * bytes), bytes, ..ring.buffer })).collect();
+        if let Some(peer) = &self.peer { planes.extend(peer.ring_planes(slot)?); }
+        Ok(planes)
+    }
+
+    /// What `slot`'s rings hold of the first `len` rows of its sequence.
+    pub fn context_span(&self, slot: usize, len: usize) -> RingSpan { self.spans.until(slot, len) }
+
+    /// `slot` belongs to another request now, which starts without context.
+    pub fn reset_context(&self, slot: usize) { self.spans.set(slot, None); }
+
+    /// `slot` goes on from a mark that `copy` restores, with the rows of `span` in its rings.
+    pub fn restore_context<E>(&self, slot: usize, span: RingSpan, copy: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.spans.restore(slot, span, copy)
     }
 
     /// Writes the context K/V of committed tapped rows.
     pub fn update(&self, rows: &[ContextRow]) -> Result<()> {
         if rows.is_empty() { return Ok(()); }
+        ensure!(rows.iter().all(|row| row.slot < self.slots), "ring slot past {}", self.slots);
+        let spans = self.spans.writing(rows.iter().map(|row| (row.slot, row.position)));
+        self.update_ranks(rows)?;
+        self.spans.written(spans);
+        Ok(())
+    }
+
+    fn update_ranks(&self, rows: &[ContextRow]) -> Result<()> {
         if let (Some(peer), Some(exchange)) = (&self.peer, &self.exchange) {
             // The completion acknowledgement protects peer taps from the next
             // target commit; both updates use each rank's local KV projections.

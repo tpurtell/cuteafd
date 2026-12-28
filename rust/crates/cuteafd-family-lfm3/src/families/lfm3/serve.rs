@@ -135,8 +135,7 @@ impl Args {
             "LFM3 requires on-device embedding and device token selection"
         );
         ensure!(
-            self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off
-                && !self.prefix.mimo_prefix_draft,
+            self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
             "LFM3 requires exact prefix without neural draft state"
         );
         ensure!(

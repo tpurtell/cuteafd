@@ -161,8 +161,6 @@ pub struct LayoutOptions {
     /// serving.
     pub mimo_prefix_entries: u64,
     pub mimo_prefix_mark_bytes: u64,
-    /// Retain warm external MiMo drafter context with prefix marks (candidate opt-in).
-    pub mimo_prefix_draft: bool,
     pub prefix_draft: cuteafd_core::prefix::PrefixDraft,
     /// MiMo target rings (zero derives concurrency).
     pub mimo_rings: u64,
@@ -479,7 +477,6 @@ impl Default for LayoutOptions {
             prefix_slots: None,
             mimo_prefix_entries: u64::MAX,
             mimo_prefix_mark_bytes: 2 * GIB,
-            mimo_prefix_draft: false,
             prefix_draft: Default::default(),
             mimo_rings: 0,
             mimo_swa_kv: cuteafd_loader_placement::family_options::MimoKvFormats::default().sliding,
@@ -874,22 +871,13 @@ pub const fn gib(hundredths: u64) -> u64 {
     hundredths * GIB / 100
 }
 
-fn mimo_draft_prefix_bytes(config: &serde_json::Value, marks: u64, rings: u64, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(u64, u64), String> {
-    mimo_draft_prefix_bytes_tp(config, marks, rings, kv_cache.into(), 1)
-}
-
-pub fn mimo_draft_prefix_bytes_tp(config: &serde_json::Value, marks: u64, rings: u64,
-    kv_cache: cuteafd_core::WindowedPlaneKvLayout, ranks: usize) -> Result<(u64, u64), String> {
+/// [`crate::draft_representation::mimo_ring_bytes`] of the drafter of `config` on each of the `ranks` cards that it is on.
+pub fn mimo_ring_bytes(config: &serde_json::Value, kv_cache: cuteafd_core::WindowedPlaneKvLayout, ranks: usize) -> Result<u64, String> {
     if !matches!(ranks, 1 | 2) { return Err("invalid DFlash rank count".into()); }
-    let field = |name| config[name].as_u64().filter(|&n| n > 0)
-        .ok_or_else(|| format!("missing or zero {name}"));
+    let field = |name| config[name].as_u64().filter(|&n| n > 0).ok_or_else(|| format!("missing or zero {name}"));
     let heads = field("num_key_value_heads")?;
     if heads % ranks as u64 != 0 { return Err("DFlash KV heads do not divide ranks".into()); }
-    let local = crate::draft_representation::mimo_draft_mark_bytes(field("num_hidden_layers")?, heads / ranks as u64, field("head_dim")?, kv_cache)?;
-    let mark = (local - 8).checked_mul(ranks as u64).and_then(|n| n.checked_add(8))
-        .ok_or("DFlash aggregate marks overflow")?;
-    Ok((mark.checked_mul(marks).ok_or("DFlash marks overflow")?,
-        rings.checked_mul(8).ok_or("DFlash floors overflow")?))
+    crate::draft_representation::mimo_ring_bytes(field("num_hidden_layers")?, heads / ranks as u64, field("head_dim")?, kv_cache)
 }
 
 fn resolved_context(policy: ContextPolicy, requested: u64, checkpoint: u64, manifest: Option<&serde_json::Value>) -> u64 {
@@ -960,38 +948,17 @@ mod draft_prefix_tests {
     }
 
     #[test]
-    fn tp2_draft_prefix_counts_rank_local_padding_and_one_floor() {
-        use cuteafd_core::GqaPlaneKvLayout;
-        let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 2, "head_dim": 128});
-        for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
-            let local = crate::draft_representation::mimo_draft_mark_bytes(
-                5, 1, 128, format.into()).unwrap();
-            let aggregate = (local - 8) * 2 + 8;
-            assert_eq!(mimo_draft_prefix_bytes_tp(&config, 3, 18, format.into(), 2).unwrap(),
-                (aggregate * 3, 144));
-            let whole = mimo_draft_prefix_bytes(&config, 1, 18, format).unwrap().0;
-            match format {
-                GqaPlaneKvLayout::Bf16 => assert_eq!(aggregate, whole),
-                GqaPlaneKvLayout::Fp8 | GqaPlaneKvLayout::I8 => assert!(aggregate > whole),
-            }
-            assert!(mimo_draft_prefix_bytes_tp(&config, u64::MAX, 18, format.into(), 2).is_err());
+    fn a_mimo_mark_holds_both_planes_of_every_draft_layer_on_each_card() {
+        use cuteafd_core::GqaPlaneKvLayout::{Bf16, Fp8};
+        let config = |heads| serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": heads, "head_dim": 128});
+        assert_eq!(mimo_ring_bytes(&config(8), Bf16.into(), 1), Ok(20 * MIB));
+        assert_eq!(mimo_ring_bytes(&config(8), Bf16.into(), 2), Ok(10 * MIB));
+        assert_eq!(mimo_ring_bytes(&config(8), Fp8.into(), 1), Ok(5 * 1024 * 2 * 1056));
+        // One head's record is padded to 16 bytes, so two halves can be more than the whole.
+        assert_eq!(mimo_ring_bytes(&config(2), Fp8.into(), 2), Ok(5 * 1024 * 2 * 144));
+        for (config, ranks) in [(config(8), 0), (config(8), 3), (config(3), 2), (serde_json::json!({}), 1)] {
+            assert!(mimo_ring_bytes(&config, Bf16.into(), ranks).is_err());
         }
-        for ranks in [0, 3] {
-            assert!(mimo_draft_prefix_bytes_tp(&config, 1, 1, GqaPlaneKvLayout::Bf16.into(), ranks).is_err());
-        }
-        let odd = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 3, "head_dim": 128});
-        assert!(mimo_draft_prefix_bytes_tp(&odd, 1, 1, GqaPlaneKvLayout::Bf16.into(), 2).is_err());
-    }
-
-    #[test]
-    fn draft_prefix_reserves_marks_and_all_ring_floors() {
-        let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 8, "head_dim": 128});
-        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap(), ((20 * MIB + 8) * 42, 144));
-        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap(),
-            ((5 * 1024 * 2 * 1056 + 8) * 42, 144));
-        assert!(mimo_draft_prefix_bytes(&config, u64::MAX, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
-        assert!(mimo_draft_prefix_bytes(&config, 42, u64::MAX, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
-        assert!(mimo_draft_prefix_bytes(&serde_json::json!({}), 42, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
     }
 }
 

@@ -13,9 +13,9 @@
 //! hidden ring: `mtp_reset` at the restored length makes every stage recompute its own ring
 //! from them, exactly as after a full prefill (~1 MiB). Rows go back to the same `position %
 //! 256` slots of the new sequence's ring, so the restored ring reads exactly as the captured
-//! one. DFlash restores cold by default. `--mimo-prefix-draft` also retains its K/V rings
-//! and a conservative valid-context floor, excluding rows speculative writes may have
-//! overwritten. Drafts only steer speculation; target state restores exactly.
+//! one. With `--prefix-draft` a mark ends with the DFlash drafter's rings of the sequence, each card's
+//! own half if the drafter is split, and the snapshot's metadata says which rows they hold. Without
+//! them the drafter starts cold.
 //!
 //! Restores are exact: the deepest retained point whose tokens prefix the request wins
 //! (`ReuseRule::EXACT`), and intermediate points (message boundaries, periodic chunk ends; see
@@ -38,7 +38,9 @@
 //! synchronizes it. Under a head split each GPU keeps its own KV heads: its pages and ring rows
 //! are copied on that GPU's stream into its own mark arena (the same slot on both GPUs).
 use super::engine::{MimoEngine, MimoPlacement, PAGE_ROWS, RING_ROWS};
+use super::dflash::MimoDrafter;
 use super::mtp::HIDDEN_ROWS;
+use crate::shared::speculation::dflash::RingSpan;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
@@ -61,7 +63,6 @@ struct RingState {
     rows: usize,
     /// Byte offset of this state's rows inside a mark.
     offset: usize,
-    draft: bool,
 }
 
 impl RingState {
@@ -97,13 +98,12 @@ pub struct MimoPrefix<'e, 'a> {
     arenas: Vec<Rc<Allocation<'a>>>,
     slots: usize,
     partial: bool,
-    draft_slots: RefCell<Vec<Option<usize>>>,
+    /// The drafter whose rings marks end with, and where they begin in each rank's part.
+    rings: Option<&'e MimoDrafter<'a>>,
+    ring_offsets: Vec<usize>,
     /// Per SWA ring: the approximate lineage of the placement on it (`--prefix-partial on`),
     /// set by every bind and restore, read at capture.
     lineage: RefCell<Vec<Option<usize>>>,
-    draft_floors: RefCell<Vec<usize>>,
-    draft_metadata: Option<Rc<Allocation<'a>>>,
-    draft_offset: usize,
     /// Validated prefix identity computed once before Ready (including any `/rht128=<digest>`).
     identity: cuteafd_core::PrefixIdentity,
     /// Per rank: the prefix copy stream, fenced against that rank's engine stream (the
@@ -129,14 +129,9 @@ fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<Cute
 }
 
 impl<'e, 'a> MimoPrefix<'e, 'a> {
-    /// The family over `engine`'s buffers with a device arena of `slots(mark_bytes)` marks;
-    /// `partial` opts into V4.1-style partial reuse (approximate).
-    pub fn new(engine: &'e MimoEngine<'a>, slots: impl FnOnce(usize) -> usize, partial: bool) -> Result<Self> {
-        Self::new_with_draft(engine, slots, partial, false)
-    }
-
-    pub fn new_with_draft(engine: &'e MimoEngine<'a>, slots: impl FnOnce(usize) -> usize,
-        partial: bool, warm_draft: bool) -> Result<Self> {
+    /// The family over `engine`'s buffers with a device arena of `slots(mark_bytes)` marks, which hold the drafter's
+    /// rings if `rings`; `partial` opts into V4.1-style partial reuse (approximate).
+    pub fn new(engine: &'e MimoEngine<'a>, slots: impl FnOnce(usize) -> usize, partial: bool, rings: bool) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("prefix");
         let (mut full, mut states) = (Vec::new(), Vec::new());
         let mut offsets = vec![0usize; engine.ranks()];
@@ -149,7 +144,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
                     MimoAttention::Full => full.push((rank, buffer, record, engine.kv_page_bytes_on(rank, layer))),
                     MimoAttention::Sliding => {
                         states.push(RingState { rank, buffer, row: record, ring_rows: RING_ROWS, rows: window,
-                            offset: offsets[rank], draft: false });
+                            offset: offsets[rank] });
                         offsets[rank] += window * record;
                     }
                 }
@@ -160,7 +155,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             ensure!(rows <= HIDDEN_ROWS, "MTP catch-up of {rows} rows exceeds the {HIDDEN_ROWS}-row hidden ring");
             let row = engine.cfg.hidden * 2;
             states.push(RingState { rank: 0, buffer: mtp.hidden.buffer, row, ring_rows: HIDDEN_ROWS, rows,
-                offset: offsets[0], draft: false });
+                offset: offsets[0] });
             offsets[0] += rows * row;
         }
         // BMS pages: every rank's open-page segment follows its ring rows (RFC #402 C6), at the
@@ -173,23 +168,9 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
                 *offset = end;
             }
         }
-        let draft_offset = offsets[0];
-        let draft_metadata = if let Some(drafter) = engine.drafter.as_ref().filter(|_| warm_draft) {
-            // Leave room for speculative writes and the target mark's capture reach.
-            let rows = draft_mark_rows(window, engine.decode_rows());
-            let row = drafter.kv_cache.plane_record_bytes(drafter.cfg.kv_heads, drafter.cfg.head_dim);
-            for (rank, buffer) in drafter.context_rings() {
-                states.push(RingState { rank, buffer, row, ring_rows: super::dflash::RING,
-                    rows, offset: offsets[rank], draft: true });
-                offsets[rank] += super::dflash::RING * row;
-            }
-            offsets[0] += 8;
-            debug_assert_eq!((offsets[0] - draft_offset) as u64,
-                cuteafd_loader_mimo_v2::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
-                    drafter.cfg.layers as u64, drafter.cfg.kv_heads as u64, drafter.cfg.head_dim as u64, drafter.kv_cache)?);
-            Some(Rc::new(Allocation::dmabuf_exportable(Device { library: engine.library, id: engine.kv_layer_on(0, 0).1.device_id },
-                engine.rings * 8, Tag::drafter_workspace("mimo/prefix-draft-floors"))?))
-        } else { None };
+        let rings = engine.drafter.as_ref().filter(|_| rings);
+        let ring_offsets = offsets.clone();
+        for (rank, plane) in rings.map_or(Ok(Vec::new()), |drafter| drafter.ring_planes(0))? { offsets[rank] += plane.bytes; }
         let mark_bytes: usize = offsets.iter().sum();
         let slots = slots(mark_bytes);
         let arenas = if slots > 0 && mark_bytes > 0 {
@@ -201,37 +182,21 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             Vec::new()
         };
         ensure!(!partial || window % PAGE_ROWS == 0, "partial reuse replays a whole number of pages");
-        let draft_records = engine.drafter.as_ref().filter(|_| draft_metadata.is_some())
-            .map(|drafter| drafter.draft_records());
         let rht128_digest = engine.rht128_digest()?;
         let identity = cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(engine.kv_cache(), 
             &engine.cfg,
             engine.ranks(),
             engine.mtp.as_ref().map(|mtp| mtp.stages.len()),
-            draft_records,
+            rings.map(MimoDrafter::draft_records),
         ).with_rht128_digest(rht128_digest);
         Ok(Self { engine, full, bms_marks, states, rank_mark_bytes: offsets, mark_bytes, arenas, slots, partial,
             lineage: RefCell::new(vec![None; engine.rings]),
-            draft_slots: RefCell::new(if draft_metadata.is_some() { vec![None; engine.rings] } else { Vec::new() }),
-            draft_floors: RefCell::new(if draft_metadata.is_some() { vec![0; engine.rings] } else { Vec::new() }),
-            draft_metadata, draft_offset, identity, copies: copy_readers(engine)? })
+            rings, ring_offsets, identity, copies: copy_readers(engine)? })
     }
 
-    pub fn bind_drafter(&self, ring: i32, slot: Option<usize>) {
-        self.draft_slots.borrow_mut()[ring as usize] = slot;
-        self.draft_floors.borrow_mut()[ring as usize] = 0;
-    }
-
-    pub fn draft_from(&self, ring: i32) -> usize {
-        self.draft_floors.borrow()[ring as usize]
-    }
-
-    fn state_ring(&self, state: &RingState, ring: usize) -> Option<usize> {
-        if state.draft { self.draft_slots.borrow()[ring] } else { Some(ring) }
-    }
-
-    fn draft_metadata_offset(&self) -> usize {
-        self.states.iter().filter(|s| s.draft && s.rank == 0).map(|s| s.ring_rows * s.row).sum::<usize>() + self.draft_offset
+    /// What the drafter's rings of `placement` hold, for a snapshot of its first `len` rows.
+    fn ring_span(&self, placement: &MimoPlacement, len: usize) -> RingSpan {
+        self.rings?.context_span(placement.context?, len)
     }
 
     pub fn mark_bytes(&self) -> usize {
@@ -250,8 +215,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
     /// per-rank SWA/MTP mark arenas are registered on their actual devices;
     /// the live rings are captured into those arenas before host submission.
     pub fn host_owners(&self) -> Vec<Rc<Allocation<'a>>> {
-        self.engine.full_kv_owners().into_iter().chain(self.arenas.iter().cloned())
-            .chain(self.draft_metadata.iter().cloned()).collect()
+        self.engine.full_kv_owners().into_iter().chain(self.arenas.iter().cloned()).collect()
     }
 
     /// Component-only positional storage; no attention/model state is claimed.
@@ -264,8 +228,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         Ok(Self { engine, full: Vec::new(), bms_marks: Vec::new(), states: Vec::new(),
             rank_mark_bytes: vec![4096; engine.ranks()], mark_bytes: 4096 * engine.ranks(),
             arenas, slots: 1, partial: false, lineage: RefCell::new(vec![None; engine.rings]),
-            draft_slots: RefCell::new(vec![None; engine.rings]),
-            draft_floors: RefCell::new(vec![0; engine.rings]), draft_metadata: None, draft_offset: 0,
+            rings: None, ring_offsets: vec![0; engine.ranks()],
             identity: cuteafd_loader_mimo_v2::families::mimo_v2::config::mimo_prefix_identity(engine.kv_cache(), &engine.cfg, engine.ranks(), None, None),
             copies: copy_readers(engine)? })
     }
@@ -281,7 +244,6 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         for rank in 0..self.copies.ranks() {
             let mut targets = Vec::new();
             for state in self.states.iter().filter(|state| state.rank == rank) {
-                let Some(ring) = self.state_ring(state, ring) else { continue };
                 for (ring_row, _, rows) in runs(ring, state.ring_rows, state.rows, len) {
                     targets.push(view(state.buffer, ring_row * state.row, rows * state.row)?);
                 }
@@ -306,17 +268,25 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         unsafe { self.copies.copy_d2d(copies) }
     }
 
-    /// Copy every state's last rows before `len` between ring `ring` and mark `slot`.
-    fn move_mark(&self, slot: MarkSlot, ring: usize, len: usize, capture: bool) -> Result<()> {
+    /// Copy every state's last rows before `len` between ring `ring` and mark `slot`, and the drafter's rings of its slot
+    /// `context`.
+    fn move_mark(&self, slot: MarkSlot, ring: usize, context: Option<usize>, len: usize, capture: bool) -> Result<()> {
         ensure!(!self.arenas.is_empty(), "no mark arena");
         ensure!((slot.0 as usize) < self.slots, "mark slot {} of {}", slot.0, self.slots);
         let mut copies = Copies::new();
         for state in &self.states {
             let arena = self.arenas[state.rank].buffer;
             let base = slot.0 as usize * self.rank_mark_bytes[state.rank];
-            let Some(state_ring) = self.state_ring(state, ring) else { continue };
-            for (ring_view, mark_view) in state.mark_views(arena, base, state_ring, len)? {
+            for (ring_view, mark_view) in state.mark_views(arena, base, ring, len)? {
                 copies.push(if capture { (state.rank, mark_view, ring_view) } else { (state.rank, ring_view, mark_view) });
+            }
+        }
+        if let (Some(drafter), Some(context)) = (self.rings, context) {
+            let mut offsets = self.ring_offsets.clone();
+            for (rank, plane) in drafter.ring_planes(context)? {
+                let mark = view(self.arenas[rank].buffer, slot.0 as usize * self.rank_mark_bytes[rank] + offsets[rank], plane.bytes)?;
+                copies.push(if capture { (rank, mark, plane) } else { (rank, plane, mark) });
+                offsets[rank] += plane.bytes;
             }
         }
         self.submit(&copies)?;
@@ -338,10 +308,32 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         }
         Ok(())
     }
-}
 
-fn draft_mark_rows(window: usize, decode_rows: usize) -> usize {
-    super::dflash::RING - decode_rows - RING_ROWS.saturating_sub(decode_rows + window)
+    /// `placement` goes on at `len` from `mark`, whose rings hold the rows of `span`; without any its drafter starts cold.
+    fn restore_mark(&self, mark: Option<MarkSlot>, span: RingSpan, placement: &mut MimoPlacement, len: usize) -> Result<(), BoxError> {
+        if len.div_ceil(PAGE_ROWS) > placement.pages.len() {
+            return Err(format!("restore of {len} rows into {} pages", placement.pages.len()).into());
+        }
+        // A markless (partial) restore inside a BMS open page would read the ring's stale
+        // staging: only the mark carries the open page's rows (#1484 I3).
+        if !self.layout().open_page.restores_at(len, mark.is_some()) {
+            return Err(format!("MiMo BMS restore at {len} rows lies inside an open page without its mark").into());
+        }
+        let span = span.filter(|_| self.rings.is_some() && mark.is_some());
+        let copy = || -> Result<(), BoxError> {
+            match mark {
+                Some(slot) => Ok(self.move_mark(slot, placement.ring as usize, span.and(placement.context), len, false)?),
+                None if self.partial => Ok(self.empty_window(placement.ring as usize, len)?),
+                None => Err("MiMo restores exact snapshots with their positional mark".into()),
+            }
+        };
+        match (self.engine.drafter.as_ref(), placement.context) {
+            (Some(drafter), Some(context)) => drafter.restore_context(context, span, copy)?,
+            _ => copy()?,
+        }
+        placement.len = len;
+        Ok(())
+    }
 }
 
 /// The last `min(len, rows)` positions before `len` of ring `ring` as runs whose ring slots do
@@ -359,7 +351,7 @@ fn runs(ring: usize, ring_rows: usize, rows: usize, len: usize) -> Vec<(usize, u
     out
 }
 
-impl PrefixFamily for MimoPrefix<'_, '_> {
+impl PrefixFamily<RingSpan> for MimoPrefix<'_, '_> {
     type Placement = MimoPlacement;
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
@@ -389,13 +381,16 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
         self.set_lineage(placement, None)
     }
 
-    fn restore_with(&self, mark: Option<&cuteafd_engine::prefix::Mark>, _: Option<&()>, placement: &mut MimoPlacement,
+    fn capture_meta(&self, placement: &MimoPlacement, len: usize) -> Result<RingSpan, BoxError> { Ok(self.ring_span(placement, len)) }
+
+    fn restore_with(&self, mark: Option<&cuteafd_engine::prefix::Mark>, saved: Option<&RingSpan>, placement: &mut MimoPlacement,
         plan: &cuteafd_engine::prefix::RestorePlan, context: &cuteafd_engine::prefix::RestoreContext<'_>) -> Result<(), BoxError> {
-        match mark {
-            Some(cuteafd_engine::prefix::Mark::Slot(slot)) => self.restore(Some(*slot), placement, plan.resume())?,
-            None => self.restore(None, placement, plan.resume())?,
+        let slot = match mark {
+            Some(cuteafd_engine::prefix::Mark::Slot(slot)) => Some(*slot),
+            None => None,
             Some(cuteafd_engine::prefix::Mark::Pages(_)) => return Err("MiMo keeps its marks in an arena".into()),
-        }
+        };
+        self.restore_mark(slot, saved.copied().flatten(), placement, plan.resume())?;
         self.set_lineage(placement, context.approximate_from)
     }
 
@@ -405,7 +400,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
     }
 
     fn capture_reach(&self) -> usize {
-        let kept = self.states.iter().filter(|s| !s.draft).map(|s| s.rows).max().unwrap_or(0);
+        let kept = self.states.iter().map(|s| s.rows).max().unwrap_or(0);
         capture_reach(kept, self.engine.bms.is_some(), self.engine.decode_rows())
     }
 
@@ -427,54 +422,12 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
         if len > placement.len || placement.len - len > self.capture_reach() {
             return Err(format!("capture at {len} is out of reach of the committed {} rows", placement.len).into());
         }
-        self.move_mark(slot, placement.ring as usize, len, true)?;
-        if let Some(metadata) = &self.draft_metadata {
-            let ring = placement.ring as usize;
-            let rows = self.states.iter().find(|s| s.draft).map_or(0, |s| s.rows);
-            let floor = if self.draft_slots.borrow()[ring].is_some() {
-                self.draft_floors.borrow()[ring].max(len.saturating_sub(rows))
-            } else { len };
-            let source = view(metadata.buffer, ring * 8, 8)?;
-            // Only the copy stream reads the metadata words: a synchronous host write must not
-            // race a previous snapshot's queued read of them.
-            self.copies.synchronize(0)?;
-            self.engine.library.copy_h2d(source, &(floor as u64).to_le_bytes())?;
-            let target = view(self.arenas[0].buffer,
-                slot.0 as usize * self.rank_mark_bytes[0] + self.draft_metadata_offset(), 8)?;
-            self.submit(&vec![(0, target, source)])?;
-        }
-        Ok(())
+        let context = self.ring_span(placement, len).and(placement.context);
+        Ok(self.move_mark(slot, placement.ring as usize, context, len, true)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut MimoPlacement, len: usize) -> Result<(), BoxError> {
-        if len.div_ceil(PAGE_ROWS) > placement.pages.len() {
-            return Err(format!("restore of {len} rows into {} pages", placement.pages.len()).into());
-        }
-        // A markless (partial) restore inside a BMS open page would read the ring's stale
-        // staging: only the mark carries the open page's rows (#1484 I3).
-        if !self.layout().open_page.restores_at(len, mark.is_some()) {
-            return Err(format!("MiMo BMS restore at {len} rows lies inside an open page without its mark").into());
-        }
-        match mark {
-            Some(slot) => self.move_mark(slot, placement.ring as usize, len, false)?,
-            None if self.partial => self.empty_window(placement.ring as usize, len)?,
-            None => return Err("MiMo restores exact snapshots with their positional mark".into()),
-        }
-        let ring = placement.ring as usize;
-        if self.draft_metadata.is_some() { self.draft_floors.borrow_mut()[ring] = len; }
-        if let (Some(slot), Some(metadata)) = (mark, &self.draft_metadata) {
-            let source = view(self.arenas[0].buffer,
-                slot.0 as usize * self.rank_mark_bytes[0] + self.draft_metadata_offset(), 8)?;
-            let target = view(metadata.buffer, ring * 8, 8)?;
-            self.submit(&vec![(0, target, source)])?;
-            // The metadata words are written only by the copy stream.
-            self.copies.synchronize(0)?;
-            let mut bytes = [0u8; 8];
-            self.copies.copy_d2h(0, &mut bytes, target)?;
-            self.draft_floors.borrow_mut()[ring] = usize::try_from(u64::from_le_bytes(bytes))?;
-        }
-        placement.len = len;
-        Ok(())
+        self.restore_mark(mark, None, placement, len)
     }
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
@@ -518,7 +471,7 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_reach, draft_mark_rows, runs, RING_ROWS};
+    use super::{capture_reach, runs, RING_ROWS};
     use super::super::engine::DECODE_ROWS;
 
     /// Over BMS pages a capture lands only at the committed frontier: a capture lagging across
@@ -541,23 +494,6 @@ mod tests {
     }
 
     #[test]
-    fn draft_marks_exclude_speculative_and_target_reach_overwrites() {
-        let ring = super::super::dflash::RING;
-        for decode in [DECODE_ROWS, 128] {
-            for window in [64, 128, 192, 256] {
-                let rows = draft_mark_rows(window, decode);
-                let reach = RING_ROWS.saturating_sub(decode + window);
-                assert!(rows + decode + reach <= ring);
-                assert_eq!(runs(2, ring, rows, 4096).iter().map(|r| r.2).sum::<usize>(), rows);
-            }
-        }
-        // Every window the 128-row capacity admits (at most RING_ROWS - 128) keeps the m64 mark rows.
-        for window in [64, 128] { assert_eq!(draft_mark_rows(window, 128), draft_mark_rows(window, DECODE_ROWS)); }
-        assert_eq!(draft_mark_rows(128, DECODE_ROWS), 896);
-        assert_eq!(runs(3, ring, 896, 64), vec![(3 * ring, 0, 64)]);
-    }
-
-    #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA"]
     fn native_draft_marks_preserve_record_bytes_at_page_and_ring_frontiers() -> anyhow::Result<()> {
         use super::{RingState, view};
@@ -574,7 +510,7 @@ mod tests {
                     let ring = Allocation::new(device, 3 * ring_rows * row, crate::shared::memory::TEST)?;
                     let arena = Allocation::new(device, ring_rows * row + 32, crate::shared::memory::TEST)?;
                     let state = RingState { rank: 0, buffer: ring.buffer, row, ring_rows,
-                        rows: ring_rows - 128, offset: 16, draft: true };
+                        rows: ring_rows - 128, offset: 16 };
                     for len in [1, 63, 64, 65, ring_rows - 1, ring_rows, ring_rows + 1,
                         2 * ring_rows - 1, 2 * ring_rows + 1] {
                         let source: Vec<u8> = (0..ring.buffer.bytes).map(|i| ((i * 37 + len) % 251) as u8).collect();
@@ -654,17 +590,17 @@ mod rollback_tests {
     #[test]
     fn a_failed_restore_cannot_leave_a_bound_partial_placement() {
         let source = production();
-        let restore = body(source, "fn restore(&self, mark: Option<MarkSlot>");
+        let restore = body(source, "fn restore_mark(&self, mark: Option<MarkSlot>");
         let extent = restore.find("len.div_ceil(PAGE_ROWS) > placement.pages.len()")
             .expect("restore validates the destination extent");
         restore.find("MiMo restores exact snapshots with their positional mark")
             .expect("an exact restore requires its typed mark");
-        let write = restore.find("self.move_mark(slot, placement.ring as usize, len, false)?")
+        let write = restore.find("self.move_mark(slot, placement.ring as usize, span.and(placement.context), len, false)?")
             .expect("restore installs the ring state");
         assert!(extent < write, "restore must validate before writing state");
         assert!(!source.contains("fn discard("), "MiMo relies on the fresh cold placement");
         let serve = include_str!("serve.rs");
-        assert!(serve.contains("MimoPlacement { pages, ring, len: 0 }"),
+        assert!(serve.contains("MimoPlacement { pages, ring, context: slot, len: 0 }"),
             "the cold admission starts every request at zero rows");
     }
 

@@ -255,6 +255,8 @@ fn graph_prewarm_tables(rows: usize, table_stride: usize) -> StepTables {
 pub struct MimoPlacement {
     pub pages: Vec<u32>,
     pub ring: i32,
+    /// The sequence's slot in the DFlash drafter's rings, if it drafts.
+    pub context: Option<usize>,
     pub len: usize,
 }
 
@@ -307,7 +309,7 @@ impl Allocator {
             self.pages.release(&pages);
             anyhow::bail!("SWA rings exhausted");
         };
-        Ok(MimoPlacement { pages, ring, len: 0 })
+        Ok(MimoPlacement { pages, ring, context: None, len: 0 })
     }
 
     /// A second sequence starting as `source`'s first `len` rows: full pages shared, the
@@ -319,7 +321,7 @@ impl Allocator {
             self.pages.release(&fork.pages);
             anyhow::bail!("SWA rings exhausted");
         };
-        Ok((MimoPlacement { pages: fork.pages, ring, len: 0 }, fork.copy))
+        Ok((MimoPlacement { pages: fork.pages, ring, context: None, len: 0 }, fork.copy))
     }
 
     /// Returns a finished sequence's pages and ring.
@@ -3825,8 +3827,8 @@ mod tests {
         // before the terminal guard, so the same guard remains usable for the
         // corrected request. The test has no device or queue operands.
         let chunks = [(0, 64), (64, 64)];
-        let placements = [MimoPlacement { pages: vec![8, 9], ring: 0, len: 0 },
-            MimoPlacement { pages: vec![10, 11], ring: 1, len: 64 }];
+        let placements = [MimoPlacement { pages: vec![8, 9], ring: 0, context: None, len: 0 },
+            MimoPlacement { pages: vec![10, 11], ring: 1, context: None, len: 64 }];
         let segments = prefill_packing::plan(&chunks, &prefill_packing::Limits {
             rows: 128, chunk_rows: 128, max_context: 256, taps: None })?;
         let mut members = placements.iter().zip(segments).map(|(p, segment)| Ok(PackedMember {
@@ -4385,8 +4387,8 @@ mod tests {
     #[test]
     fn packed_attention_rejects_a_swapped_member_start() -> anyhow::Result<()> {
         use super::*;
-        let placements = [MimoPlacement { pages: vec![8, 9], ring: 2, len: 3 },
-            MimoPlacement { pages: vec![10, 11], ring: 4, len: 70 }];
+        let placements = [MimoPlacement { pages: vec![8, 9], ring: 2, context: None, len: 3 },
+            MimoPlacement { pages: vec![10, 11], ring: 4, context: None, len: 70 }];
         let chunks = [(3, 7), (70, 13)];
         let layout = crate::shared::prefill_packing::plan(&chunks, &crate::shared::prefill_packing::Limits {
             rows: 64, chunk_rows: 64, max_context: 128, taps: None })?;
@@ -4607,8 +4609,8 @@ mod tests {
     fn independent_tables_preserve_different_cached_frontiers_and_private_write_pages() {
         // Both own a shared read-only prefix page but append to distinct tail
         // pages/rings at different cached positions; no packed attention rows.
-        let a = MimoPlacement { pages: vec![3, 7], ring: 2, len: PAGE_ROWS };
-        let b = MimoPlacement { pages: vec![3, 9], ring: 7, len: PAGE_ROWS + 2 };
+        let a = MimoPlacement { pages: vec![3, 7], ring: 2, context: None, len: PAGE_ROWS };
+        let b = MimoPlacement { pages: vec![3, 9], ring: 7, context: None, len: PAGE_ROWS + 2 };
         let a_table = a.prefill_tables(3, 128).unwrap();
         let b_table = b.prefill_tables(1, 128).unwrap();
         assert_eq!(a_table.positions, [64, 65, 66]);
@@ -4716,7 +4718,7 @@ mod bms_route_tests {
     /// blocked the host. Hooked and forced BMS steps queue rank 1 behind rank 0's layer.
     #[test]
     fn bms_prefill_steps_queue_rank1_behind_rank0s_layer() -> anyhow::Result<()> {
-        let at = |len| MimoPlacement { pages: (0..64).collect(), ring: 1, len };
+        let at = |len| MimoPlacement { pages: (0..64).collect(), ring: 1, context: None, len };
         // 64..2816 (the hung step: seals before and after attention), 0..2752 (likewise), 0..64
         // (after only).
         for (len, rows) in [(64, 2752), (0, 2752), (0, 64)] {
@@ -4740,7 +4742,7 @@ mod bms_route_tests {
         let tag = kv.record_layout(MimoAttention::Full).program_tag();
         for width in 1..=64 {
             // A verify anchored at 64 with `width - 1` drafts (the clamp allows up to 63).
-            let placement = MimoPlacement { pages: vec![5, 9], ring: 2, len: 64 };
+            let placement = MimoPlacement { pages: vec![5, 9], ring: 2, context: None, len: 64 };
             let tables = verify_tables(&[(&placement, width)], 2, 1 << 20, true).unwrap();
             assert!(tables.decode && tables.seals.is_empty(), "verify seals after the host commit, never inside");
             assert_eq!(attention_program("full", tag, &tables, "m64"), "mimo_full_attention_kv_i4m_decode_m64");
@@ -4748,7 +4750,7 @@ mod bms_route_tests {
             assert_eq!(tables.slots, (0..width as i64).map(|row| 9 * PAGE_ROWS as i64 + row).collect::<Vec<_>>());
         }
         // Other records stage nothing, on the same route.
-        let placement = MimoPlacement { pages: vec![5], ring: 2, len: 3 };
+        let placement = MimoPlacement { pages: vec![5], ring: 2, context: None, len: 3 };
         let tables = verify_tables(&[(&placement, 4)], 1, 1 << 20, false).unwrap();
         assert!(tables.bms_slots.is_empty());
         assert_eq!(attention_program("full", "_kvint8", &tables, "m64"), "mimo_full_attention_kvint8_decode_m64");

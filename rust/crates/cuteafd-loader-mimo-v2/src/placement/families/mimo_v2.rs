@@ -34,7 +34,6 @@ pub fn reservation_group(name: &str) -> &str {
         "state.active_rings" => "state",
         "prefix.exact_mark_arena" => "marks",
         "prefix.dflash_context_marks" => "DFlash context marks",
-        "prefix.dflash_valid_floor_transfer" => "DFlash valid-floor transfer",
         _ => name,
     }
 }

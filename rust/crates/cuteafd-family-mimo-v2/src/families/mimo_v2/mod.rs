@@ -472,7 +472,7 @@ mod draft_storage_tests {
                         "open({extra:?}): {open_err:#}");
                     // Captured: parallel tests read the process-wide resolved settings.
                     let cap_res_err = cuteafd_bench::context::capture_resolved(||
-                        serve::resolve_serving_capacity(&mut parsed, 16, false)).0.unwrap_err();
+                        serve::resolve_serving_capacity(&mut parsed, 16)).0.unwrap_err();
                     assert_eq!(cap_res_err.downcast_ref::<BmsError>(), Some(&BmsError::DecodeRows(rows)),
                         "resolve_serving_capacity({extra:?}): {cap_res_err:#}");
                 }
@@ -502,7 +502,7 @@ mod draft_storage_tests {
         for (rows, sequences) in [(1usize, 1usize), (16, 16), (32, 16), (64, 16)] {
             let mut resolved = args(&["--decode-rows", &rows.to_string()]);
             let (result, facts) = cuteafd_bench::context::capture_resolved(||
-                serve::resolve_serving_capacity(&mut resolved, sequences, false));
+                serve::resolve_serving_capacity(&mut resolved, sequences));
             result.unwrap();
             assert_eq!(resolved.decode_budget().unwrap(), rows);
             assert_eq!(resolved.decode_capacity().unwrap(), MimoDecodeCapacity::M64);
@@ -512,7 +512,7 @@ mod draft_storage_tests {
         // A budget below the lane's members refuses rather than silently widening.
         let mut narrow = args(&["--decode-rows", "8"]);
         assert!(cuteafd_bench::context::capture_resolved(||
-            serve::resolve_serving_capacity(&mut narrow, 16, false)).0.is_err());
+            serve::resolve_serving_capacity(&mut narrow, 16)).0.is_err());
         // Startup records the budget on the engine; the serve loop schedules within it.
         assert!(include_str!("mod.rs").contains(concat!("engine.set_decode_budget(", "args.decode_budget()?)?;")));
         let serve = include_str!("serve.rs");
@@ -854,7 +854,7 @@ mod source_format_tests {
             &["max-context-tokens", "pool-tokens", "prefill-rows", "prefill-waves", "prefill-span-rows",
                 "onboard", "split-device", "embedding-placement"], || {
                 crate::commands::bench::fixture_prefix().resolve_entries(16);
-                serve::resolve_serving_capacity(&mut args, 16, false)?;
+                serve::resolve_serving_capacity(&mut args, 16)?;
                 serve::serving_queue_depth(None, 16);
                 let shape = admission::resolved_prefill_shape(4, 0, 0)?;
                 assert!(shape.unit_rows > 0);
@@ -1448,7 +1448,7 @@ impl Opened {
             self.weight_formats.output.values().any(|&format| format == MimoProjectionRepresentation::Bf16),
             self.weight_formats.any_fp8_output(),
             |name| programs.spec(name).ok().map(|spec| spec.capacity_rows))?;
-        let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.mimo_prefix_draft);
+        let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.keeps_draft());
         // Load only selected modules, then measure the admission baseline before tensors.
         // The configured bound remains a sanity cap, not a reserved GiB.
         let module_bound = cuteafd_loader_mimo_v2::families::mimo_v2::admission::tensor_bytes("MiMo module sanity bound", &[args.runtime_reserve_mib, 1 << 20])?;
@@ -2664,7 +2664,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
     ensure!(at > 0 && at < n, "--resume-at {at} must lie inside the {n} prefilled tokens");
     let chunk = args.prefill_chunk.unwrap_or(engine.prefill_rows).clamp(1, engine.prefill_rows);
     let embed = &tokens[..n];
-    let family = prefix::MimoPrefix::new(engine, |_| 2, false)?;
+    let family = prefix::MimoPrefix::new(engine, |_| 2, false, false)?;
     let mut allocator = engine::Allocator::new(engine.pages, engine.rings);
     // A: prefill [0, P), capture, continue in place.
     let mut a = allocator.admit(n)?;

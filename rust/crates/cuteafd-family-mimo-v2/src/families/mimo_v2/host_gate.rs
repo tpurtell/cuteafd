@@ -76,11 +76,11 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
     let devices = family.host_owners().iter().map(|owner| owner.buffer.device_id)
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(devices.len() == 2, "registered snapshot owners must cover both physical GPUs");
-    let inspector = prefix::MimoPrefix::new(engine, |_| 2, false)?;
+    let inspector = prefix::MimoPrefix::new(engine, |_| 2, false, false)?;
     let current = engine.library.cuda_get_device()?;
     for (round, &at) in args.gate_prefixes.iter().enumerate() {
         ensure!(at >= engine.cfg.window && at < n, "gate frontier must cover its mark and leave a suffix");
-        let make = |ring, pages| engine::MimoPlacement { ring, pages, len: 0 };
+        let make = |ring, pages| engine::MimoPlacement { ring, pages, context: None, len: 0 };
         let mut cold = cache.admit(&family, &[], capacity, false, |pages| make(0, pages))?.placement;
         let prefix = prefill_digest(engine, &mut cold, &tokens[..at], args.gate_chunk, true)?;
         let before_kv = kv_rows(engine, &cold, 0, at)?;

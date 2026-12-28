@@ -26,6 +26,7 @@ use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaRead
 use cuteafd_engine::prefix::{After, MarkArena, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use crate::shared::draft::length::DraftLength;
+use crate::shared::speculation::dflash::RingSpan;
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
 use crate::shared::prefill_pipeline::PrefillUnitObserver;
@@ -117,12 +118,12 @@ pub use crate::shared::prefix::{PrefixArgs, Toggle};
 use crate::shared::probe;
 
 
-pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_sequences: usize, prefix_draft: bool)
+pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_sequences: usize)
     -> Result<()> {
     engine_args.rings = cuteafd_core::concurrency::request_slots(max_sequences as u64, engine_args.rings as u64) as usize;
     engine_args.draft_sequences = engine_args.draft_sequences.max(max_sequences);
     engine_args.draft_context_slots = Some(serving_context_slots(
-        engine_args.draft_sequences, engine_args.rings, engine_args.draft_context_slots, prefix_draft));
+        engine_args.draft_sequences, engine_args.rings, engine_args.draft_context_slots));
     for (name, value) in [("max-sequences", max_sequences), ("rings", engine_args.rings),
         ("draft-sequences", engine_args.draft_sequences)] {
         cuteafd_bench::context::set_resolved(name, &value.to_string());
@@ -165,7 +166,9 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut engine_args = args.engine.clone();
-    resolve_serving_capacity(&mut engine_args, max_sequences, args.prefix.mimo_prefix_draft)?;
+    resolve_serving_capacity(&mut engine_args, max_sequences)?;
+    cuteafd_bench::context::set_resolved("prefix-draft",
+        if engine_args.draft.is_some() && args.prefix.keeps_draft() { "on" } else { "off" });
     let (worker_stats, max_sequences) = (stats.clone(), max_sequences);
     let draft = Policy { length: args.draft_length,
         decode_share: args.decode_share, chunk_s: args.prefill_chunk_s,
@@ -476,7 +479,7 @@ impl Reserving for Active<'_> {
 
 /// The prefix cache over `engine` (always present: with zero entries it is the page allocator).
 pub(super) fn prefix_cache<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, concurrency: usize)
-    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
+    -> Result<(MimoPrefix<'e, 'a>, MimoCache<'a>)> {
     let rows = 64;
     let args = args.with_scoring(rows, rows, engine.cfg.vocab_size)?;
     prefix_cache_with(engine, &args, concurrency, None, |layout| args.host_config(layout, engine.max_context, concurrency))
@@ -486,12 +489,12 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
     host_active: Option<bool>,
     host_config: impl FnOnce(cuteafd_engine::prefix::FamilyLayout)
         -> Result<Option<cuteafd_hostcache::config::Config>>)
-    -> Result<(MimoPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
+    -> Result<(MimoPrefix<'e, 'a>, MimoCache<'a>)> {
     let entries = args.prefix_cache_entries;
     let host_total = if host_active.is_none() {
         crate::shared::prefix::budget::host_memory().map_or(u64::MAX, |m| m.total)
     } else { 0 };
-    let family = MimoPrefix::new_with_draft(engine, |mark| {
+    let family = MimoPrefix::new(engine, |mark| {
         let active = host_active.unwrap_or_else(|| args.host_tier_active(
             cuteafd_core::prefix::HostCacheGeometry {
                 unit_rows: 64,
@@ -504,7 +507,7 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
         ));
         args.mark_rule_with_host(concurrency, active).slots(mark)
     },
-        args.prefix_partial == Toggle::On, args.mimo_prefix_draft)?;
+        args.prefix_partial == Toggle::On, args.keeps_draft())?;
     let layout = family.layout();
     // Serving consumes the quota resolved before loading; diagnostics may
     // resolve it here. Register all pools/mark arenas on their actual GPUs.
@@ -529,8 +532,10 @@ fn prefix_cache_with<'e, 'a>(engine: &'e MimoEngine<'a>, args: &PrefixArgs, conc
     Ok((family, cache))
 }
 
+pub(super) type MimoCache<'a> = PrefixCache<HostCopyEngine<'a>, RingSpan>;
+
 /// Gives a finished or failed sequence's pages, ring and drafter slot back.
-fn release(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, rings: &mut Vec<i32>,
+fn release(family: &MimoPrefix<'_, '_>, cache: &mut MimoCache<'_>, rings: &mut Vec<i32>,
     slots: &mut Vec<usize>, placement: &MimoPlacement, slot: Option<usize>) {
     if let Err(error) = cache.release(family, &placement.pages) {
         tracing::error!(%error, "releasing a MiMo sequence's pages");
@@ -753,11 +758,11 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             let slot = if probe::no_speculation(&ready.job().job.probe) {
                 None
             } else { free_slots.pop() };
-            if prefix.mimo_prefix_draft && engine.drafter.is_some() { family.bind_drafter(ring, slot); }
+            if let (Some(drafter), Some(slot)) = (engine.drafter.as_ref(), slot) { drafter.reset_context(slot); }
             cache.tick();
             let admit_started = Instant::now();
             // Lookup, fork of the retained pages and restore of the mark (byte-exact).
-            let build = |pages| MimoPlacement { pages, ring, len: 0 };
+            let build = |pages| MimoPlacement { pages, ring, context: slot, len: 0 };
             let admission = if cold { cache.admit_cold(family, ready.job().tokens.len(), initial_capacity, build) }
                 else { cache.admit_media(family, ready.job().keys.tokens(), ready.job().keys.spans(), initial_capacity, true, build) };
             let admitted = match admission {
@@ -958,7 +963,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>>, placement: &MimoPlacement| {
+                let retain_prompt = |cache: &mut MimoCache<'_>, placement: &MimoPlacement| {
                     if let Some(prompt) = &prompt {
                         let after = logits.as_deref().map_or_else(After::default, |l| After::from_logits(l, true));
                         cache.capture_session(session.clone());
@@ -971,7 +976,8 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 // Construction can fail after moving the request into its active
                 // state. Keep its event sender until that error is reported.
                 let admission_events = p.job.events.clone();
-                let draft_from = if prefix.mimo_prefix_draft && engine.drafter.is_some() { family.draft_from(p.placement.ring) } else { resume };
+                let context = slot.zip(engine.drafter.as_ref()).and_then(|(slot, drafter)| drafter.context_span(slot, p.placement.len));
+                let draft_from = context.map_or(resume, |(first, _)| first);
                 let admitted = (|| -> Result<Active<'_>> {
                     let loop_abort = loop_abort.guard(p.job.finish_detail.clone(), p.ticket.id());
                     let mut request = Active {
@@ -1046,7 +1052,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
         let prefill_waiting = !prefills.is_empty();
         let cycle = Instant::now();
         let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine,
-            prefix.mimo_prefix_draft, &mut lane, &mut active, &mut shared, selector, family, cache,
+            &mut lane, &mut active, &mut shared, selector, family, cache,
             &mut free_rings, &mut free_slots, &mut failures, &mut trace, cycle)))? else {
             crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
             continue;
@@ -1130,10 +1136,10 @@ impl LaneCommit for DraftContext<'_, '_> {
 /// One round of lane 0: draft, plan, verify, select, emit and commit. `None`
 /// when a non-terminal step failure released every active request.
 #[allow(clippy::too_many_arguments)]
-async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draft: bool,
+async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>,
     lane: &mut DecodeLane, active: &mut Vec<Active<'_>>,
     shared: &mut Option<DraftPolicy>, selector: &mut TokenSelector<'_>,
-    family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, free_rings: &mut Vec<i32>,
+    family: &MimoPrefix<'_, '_>, cache: &mut MimoCache<'_>, free_rings: &mut Vec<i32>,
     free_slots: &mut Vec<usize>, failures: &mut FailureRecipients,
     trace: &mut Option<crate::shared::speculation_trace::Trace>, cycle: Instant) -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
@@ -1356,15 +1362,11 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
             }
         }
         let committed = request.placement.len - start;
-        if let Some(slot) = request.slot.filter(|_| !finished || (prefix_draft && request.turn.is_some())) {
+        if let Some(slot) = request.slot.filter(|_| !finished || request.turn.is_some()) {
             context.extend((0..committed).map(|r| ContextRow { tap_row: offset + r, slot, position: start + r }));
         }
         offset += rows.len();
         let (proposed, accepted) = (rows.len() - 1, committed - 1);
-        if prefix_draft && request.counts[0] == 0 {
-            tracing::info!(position = start, valid_from = request.draft_from, drafted = proposed, accepted,
-                copy = false, neural_calls = request.counts[5], "first draft verification");
-        }
         request.counts[0] += 1;
         // A stop the next draft agreed with, or a cancellation, is not a miss.
         let censored = cancelled || history::finish_censored(finished, committed, rows, last);
@@ -1469,7 +1471,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &MimoEngine<'_>, prefix_draf
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    cache: &PrefixCache<impl cuteafd_hostcache::copy::CopyEngine>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
+    cache: &PrefixCache<impl cuteafd_hostcache::copy::CopyEngine, RingSpan>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, reserve: &Reserve, stalled: usize) {
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -1491,9 +1493,8 @@ pub(super) fn serving_queue_depth(explicit: Option<usize>, concurrency: usize) -
     depth
 }
 
-fn serving_context_slots(sequences: usize, rings: usize, explicit: Option<usize>, warm: bool) -> usize {
-    if warm { explicit.unwrap_or(sequences).max(sequences).max(rings) }
-    else { explicit.unwrap_or(sequences).max(rings) }
+fn serving_context_slots(sequences: usize, rings: usize, explicit: Option<usize>) -> usize {
+    explicit.unwrap_or(sequences).max(rings)
 }
 
 /// Always attach to an installed process-wide paired `GpuTurn` even if a
@@ -1571,11 +1572,11 @@ mod port_tests {
         assert_eq!(args.max_sequences, None);
         assert_eq!(args.http_queue_depth, None);
         assert_eq!(args.http_queue_wait_ms, 25_000);
-        assert!(!args.prefix.mimo_prefix_draft && !args.mimo_snapshot_wait);
+        assert!(!args.mimo_snapshot_wait);
         assert!(args.prefill_chunk_s.is_none());
         let enabled = Cli::parse_from(["serve", "--snapshot", "/model", "--native-lib", "/lib",
             "--max-sequences", "16", "--http-queue-depth", "32", "--http-queue-wait-ms", "1234",
-            "--mimo-prefix-draft", "--mimo-snapshot-wait",
+            "--mimo-snapshot-wait",
             "--host-cache-bytes", "0", "--prefill-chunk-s", "4"]);
         assert_eq!((enabled.serve.max_sequences, enabled.serve.http_queue_depth), (Some(16), Some(32)));
         assert_eq!(enabled.serve.prefix.host_cache_bytes, crate::shared::prefix::HostBudget::Bytes(0));
@@ -1594,16 +1595,15 @@ mod port_tests {
     }
 
     #[test]
-    fn flags_off_context_slots_match_legacy_explicit_policy() {
+    fn context_slots_cover_every_ring() {
         for sequences in [4, 16, 32] {
             for rings in [4, 16, 32] {
                 for explicit in [None, Some(1), Some(24), Some(64)] {
-                    assert_eq!(serving_context_slots(sequences, rings, explicit, false),
+                    assert_eq!(serving_context_slots(sequences, rings, explicit),
                         explicit.unwrap_or(sequences).max(rings));
                 }
             }
         }
-        assert_eq!(serving_context_slots(32, 16, Some(1), true), 32);
     }
 
     #[test]
@@ -1661,7 +1661,7 @@ mod port_tests {
         let reserve = Reserve::new(crate::shared::kv_reserve::ReserveArgs::default().config(4096).unwrap(), 64);
         let media = MediaAdmission::new(EmbeddingCache::new(0), crate::families::mimo_v2::media::Encoder::Off, 16);
 
-        let no_host: PrefixCache<StubCopyEngine> = PrefixCache::new(layout, prefix_cfg, None).unwrap();
+        let no_host: PrefixCache<StubCopyEngine, RingSpan> = PrefixCache::new(layout, prefix_cfg, None).unwrap();
         let stats = Mutex::new(serde_json::Value::Null);
         publish(&stats, 0, 0, 0, 0, &no_host, &media, None, &reserve, 0);
         let disabled = stats.lock().unwrap().clone();
@@ -1671,7 +1671,7 @@ mod port_tests {
         let host_cfg = HostConfig { bytes: 1 << 20, chunk_bytes: 1 << 20, ..HostConfig::default() };
         let expected_host_cfg = HostConfig { min_tokens: 64, ..host_cfg.clone() };
         let stub = StubCopyEngine::new(CopyModel::default(), 4096, host_cfg.bytes as usize);
-        let with_host = PrefixCache::new(layout, prefix_cfg, Some((host_cfg, stub))).unwrap();
+        let with_host: PrefixCache<StubCopyEngine, RingSpan> = PrefixCache::new(layout, prefix_cfg, Some((host_cfg, stub))).unwrap();
         publish(&stats, 0, 0, 0, 0, &with_host, &media, None, &reserve, 0);
         let enabled = stats.lock().unwrap().clone();
         assert!(enabled["prefix_cache"].is_object(), "{enabled}");
@@ -1733,7 +1733,7 @@ impl StepPrompt for Prefill<'_> {
 }
 
 fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
-    cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
+    cache: &mut MimoCache<'_>, selector: &mut TokenSelector<'_>, group: &mut [Prefill<'_>])
     -> Vec<Result<Chunk>> {
     let timer = Instant::now();
     for p in group.iter() {
@@ -1818,7 +1818,7 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
 }
 
 fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
-    cache: &mut PrefixCache<HostCopyEngine<'_>>, selector: &mut TokenSelector<'_>, p: &mut Prefill<'_>)
+    cache: &mut MimoCache<'_>, selector: &mut TokenSelector<'_>, p: &mut Prefill<'_>)
     -> Result<Chunk> {
     if p.done == p.tokens.len() {
         return Ok(Chunk::Done);
@@ -1871,7 +1871,7 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     complete_prefill_chunk(family, cache, p)
 }
 
-fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
+fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut MimoCache<'_>,
     p: &mut Prefill<'_>) -> Result<Chunk> {
     // Intermediate snapshot points this chunk reaches.
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
@@ -1992,7 +1992,7 @@ mod prefill_step_tests {
         crate::test_support::check_reported_prefill_steps(|job, tokens, resume, plan, lease| {
             let keys = MediaKeys::new(&tokens, 2, &[]).unwrap();
             let media = RequestMedia::new(Vec::new(), 1, tokens.len()).unwrap();
-            let placement = MimoPlacement { pages: Vec::new(), ring: 0, len: resume };
+            let placement = MimoPlacement { pages: Vec::new(), ring: 0, context: None, len: resume };
             Prefill { job, constraint: None, tokens, keys, media, done: resume, resume, plan, chunks: 0,
                 cancelled: false, placement, capacity: 0, lease, slot: None, logits: None, first: None,
                 started: Instant::now(), busy: 0.0, phases: [0.0; 2], ticket: console::Ticket::new(0, 0, None) }
@@ -2075,7 +2075,7 @@ mod constrained_spec_tests {
                 slot: Some(id as usize),
                 counts: [0; 6],
                 constraint,
-                placement: MimoPlacement { pages: vec![0], ring: id as i32, len: 4 },
+                placement: MimoPlacement { pages: vec![0], ring: id as i32, context: None, len: 4 },
                 draft_from: 0,
                 turn: None,
                 capacity: 256,

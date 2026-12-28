@@ -5668,7 +5668,7 @@ fn all_family_concurrency_defaults_match_explicit_logical_capacity() {
 }
 
 #[test]
-fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
+fn mimo_marks_are_planned_with_the_drafters_rings() {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
         for (mimo_draft_kv, plane_bytes) in [
             (cuteafd_core::WindowedPlaneKvLayout::Bf16, 2048),
@@ -5678,7 +5678,7 @@ fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
             let dir = tempfile::tempdir().unwrap();
             write_snapshot(dir.path(), &mimo_pro_config(), &mimo_pro_tensors(), Some(8));
             let mut options = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
-                concurrency: 16, mimo_draft_kv, ..Default::default()
+                concurrency: 16, mimo_draft_kv, prefix_draft: cuteafd_core::prefix::PrefixDraft::Off, ..Default::default()
             }), ..sparks(4) };
             let base = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
             assert!(!base.devices[0].items.iter().any(|i| i.group == "DFlash context marks"));
@@ -5695,26 +5695,19 @@ fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
             assert_eq!(handles(&base), 0);
             assert_eq!(handles(&disabled), 64 << 20);
             assert_eq!(disabled.devices[0].used_bytes() - base.devices[0].used_bytes(), handles(&disabled));
-            options.layout.as_mut().unwrap().mimo_prefix_draft = true;
+            options.layout.as_mut().unwrap().prefix_draft = Default::default();
             let marked = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
             let bytes = marked.devices[0].items.iter().find(|i| i.group == "DFlash context marks").unwrap().bytes;
-            let mark_bytes = 5 * 1024 * 2 * plane_bytes + 8;
+            let mark_bytes = 5 * 1024 * 2 * plane_bytes;
             let slots = cuteafd_core::prefix::mark_slots_with_host(16, 20, 1, u64::MAX, true);
             let expected_marks = cuteafd_core::remote_arena::dmabuf_aligned_export_bytes(
                 (mark_bytes * slots) as usize,
                 cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
             )
             .unwrap() as u64;
-            let expected_floors = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(
-                16 * 8,
-                cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
-            )
-            .unwrap() as u64;
             assert_eq!(bytes, expected_marks);
-            assert_eq!(marked.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, expected_floors);
             options.layout.as_mut().unwrap().draft_context_slots = Some(25);
             let overridden = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
-            assert_eq!(overridden.devices[0].items.iter().find(|i| i.group == "DFlash valid-floor transfer").unwrap().bytes, expected_floors);
             assert!(overridden.notes.iter().any(|note| note.contains("context slots 25")));
             std::fs::write(draft.join("config.json"), "{}").unwrap();
             let malformed = plan(dir.path(), &options).unwrap();
@@ -7524,7 +7517,7 @@ fn release_smoke_prefix_working_set_geometry_ceilings() -> anyhow::Result<()> {
             for rank in &mut geometry.ranks { rank.persistent_unit_bytes = units; }
             geometry.placement = KvPlacement::PartitionedContext;
         }
-        ensure!(!settings.get("MIMO_PREFIX_DRAFT").is_some_and(|v| v == "on"), "add bundled draft geometry before using this ceiling with draft prefix retention");
+        ensure!(!settings.get("PREFIX_DRAFT").is_some_and(|v| v == "on"), "add the drafter's rings before using this ceiling with marks that hold them");
         let mark: u64 = geometry.ranks.iter().map(|r| r.retained_mark_bytes).sum();
         let (lanes, budget) = if id == "deepseek_v41" { (0, u64::MAX) }
             else { (concurrency, number("PREFIX_CACHE_MARK_MIB", 2048)? * (1 << 20)) };
