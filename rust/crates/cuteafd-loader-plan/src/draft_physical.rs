@@ -53,6 +53,25 @@ struct RawDflash {
     output_multiplier: Option<f32>,
 }
 
+/// The checkpoint's names for the tensors that differ between DFlash2 layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftTensorNames {
+    /// `DFlash2DraftModel`: Qwen3 layer names.
+    Qwen3,
+    /// Native DFlash2 parameter names (`DFlash2DraftLfm3`).
+    Native,
+}
+
+impl DraftTensorNames {
+    /// `[q norm, k norm, attention output, MLP gate, MLP up, MLP down]` below `self_attn.` and `mlp.`.
+    fn stems(self) -> [&'static str; 6] {
+        match self {
+            Self::Qwen3 => ["q_norm", "k_norm", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            Self::Native => ["q_layernorm", "k_layernorm", "out_proj", "w1", "w3", "w2"],
+        }
+    }
+}
+
 /// The drafter geometry the kernels are written for, read from `config.json`.
 #[derive(Debug, Clone)]
 pub struct GlmDflashConfig {
@@ -88,6 +107,11 @@ pub struct GlmDflashConfig {
     pub head_logit_multiplier: Option<f32>,
     /// Block row r attends to block rows 0..=r only ([`crate::formats::dflash::block_causal`]).
     pub causal: bool,
+    pub names: DraftTensorNames,
+    /// The checkpoint rotates the pairs (2i, 2i + 1) of a head (`rope_is_neox_style: false`). The kernels rotate
+    /// (i, i + head_dim / 2), so the loader stores each head's even dimensions first, then the odd
+    /// ([`Self::rope_source`]): q.k and the head's RMS are the same sums in another order.
+    pub interleaved_rope: bool,
 }
 
 impl GlmDflashConfig {
@@ -155,7 +179,57 @@ impl GlmDflashConfig {
             post_selector_softcap,
             head_logit_multiplier: d.output_multiplier,
             causal,
+            names: DraftTensorNames::Qwen3,
+            interleaved_rope: false,
         })
+    }
+
+    pub fn read_native(snapshot: &Path, mask_token: u32) -> Result<Self> {
+        Self::from_native_value(&serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?, mask_token)
+    }
+
+    /// A native DFlash2 `config.json` (`DFlash2DraftLfm3`): the drafter's keys are at the root beside the layer's,
+    /// and the block is masked with a target token the config does not name (`mask_token`, the target's pad
+    /// token). Every context row is visible to the block; the ring keeps the last [`RING`].
+    pub fn from_native_value(value: &serde_json::Value, mask_token: u32) -> Result<Self> {
+        use serde_json::json;
+        ensure!(value["dflash_config"].is_null() && value["native_model_kwargs"].is_object(),
+            "not a native DFlash2 config.json");
+        let field = |name: &str| -> Result<&serde_json::Value> {
+            let v = &value[name];
+            ensure!(!v.is_null(), "native DFlash2 config.json lacks {name}");
+            ensure!(value["native_model_kwargs"][name].is_null() || value["native_model_kwargs"][name] == *v,
+                "native DFlash2 config.json disagrees with its native_model_kwargs on {name}");
+            Ok(v)
+        };
+        let block = field("block_size")?.as_u64().context("block_size")?;
+        ensure!(value["verified_anchor_tokens"] == 1 && value["prediction_tokens"].as_u64() == Some(block - 1),
+            "native DFlash2 blocks are one verified anchor and block_size - 1 predictions");
+        let interleaved_rope = match value["rope_is_neox_style"].as_bool() {
+            Some(neox) => !neox,
+            None => anyhow::bail!("native DFlash2 config.json lacks rope_is_neox_style"),
+        };
+        let mut own = serde_json::Map::new();
+        for name in ["block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k",
+            "target_layer_ids"] {
+            own.insert(name.into(), field(name)?.clone());
+        }
+        own.insert("mask_token_id".into(), mask_token.into());
+        let mut flat = serde_json::Map::new();
+        for name in ["hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+            "num_key_value_heads", "head_dim", "vocab_size", "rope_theta"] {
+            flat.insert(name.into(), field(name)?.clone());
+        }
+        flat.insert("rms_norm_eps".into(), field("norm_eps")?.clone());
+        flat.insert("sliding_window".into(), json!(RING));
+        flat.insert("dflash_config".into(), own.into());
+        Ok(Self { names: DraftTensorNames::Native, interleaved_rope, ..Self::from_value(&flat.into())? })
+    }
+
+    /// Where element `i` of a `head_dim`-wide head comes from in the checkpoint's q/k rows and norms.
+    pub fn rope_source(&self, i: usize) -> usize {
+        let half = self.head_dim / 2;
+        if !self.interleaved_rope { i } else if i < half { 2 * i } else { 2 * (i - half) + 1 }
     }
 
     /// Fail closed when the shared BF16 head path (`TargetProjection::Bf16` / `TargetHead::Bf16*`)
@@ -178,7 +252,8 @@ impl GlmDflashConfig {
             mask_token: cfg.mask_token, rank: cfg.selector_rank, taps: cfg.taps.clone(), vocab: cfg.vocab,
             window: 0, row_window: false, sample_from_anchor: cfg.drafts() == cfg.block, post_selector_softcap: None,
             head_logit_multiplier: None,
-            causal: cfg.kind == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2 }
+            causal: cfg.kind == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2,
+            names: DraftTensorNames::Qwen3, interleaved_rope: false }
     }
 
     /// Native BF16 body projections used by the shared GQA executor.
@@ -218,6 +293,7 @@ impl GlmDflashConfig {
 
     pub fn tensor_shapes(&self) -> Vec<(String, Vec<usize>)> {
         let (h, kv, inter) = (self.hidden, self.kv_width(), self.intermediate);
+        let [q_norm, k_norm, o, gate, up, down] = self.names.stems();
         let mut shapes = vec![
             ("fc.weight".into(), vec![h, self.taps.len() * h]),
             ("hidden_norm.weight".into(), vec![h]),
@@ -239,12 +315,12 @@ impl GlmDflashConfig {
                 (format!("{a}.q_proj.weight"), vec![self.heads * self.head_dim, h]),
                 (format!("{a}.k_proj.weight"), vec![kv, h]),
                 (format!("{a}.v_proj.weight"), vec![kv, h]),
-                (format!("{a}.q_norm.weight"), vec![self.head_dim]),
-                (format!("{a}.k_norm.weight"), vec![self.head_dim]),
-                (format!("{a}.o_proj.weight"), vec![h, self.heads * self.head_dim]),
-                (format!("{p}.mlp.gate_proj.weight"), vec![inter, h]),
-                (format!("{p}.mlp.up_proj.weight"), vec![inter, h]),
-                (format!("{p}.mlp.down_proj.weight"), vec![h, inter]),
+                (format!("{a}.{q_norm}.weight"), vec![self.head_dim]),
+                (format!("{a}.{k_norm}.weight"), vec![self.head_dim]),
+                (format!("{a}.{o}.weight"), vec![h, self.heads * self.head_dim]),
+                (format!("{p}.mlp.{gate}.weight"), vec![inter, h]),
+                (format!("{p}.mlp.{up}.weight"), vec![inter, h]),
+                (format!("{p}.mlp.{down}.weight"), vec![h, inter]),
             ]);
         }
         shapes
@@ -304,6 +380,7 @@ pub fn gqa_weight_recipe_with_kind<T, M>(
     ensure!(rank < ranks, "invalid DFlash recipe rank {rank}/{ranks}");
     let cfg = source.for_tp(ranks)?;
     let h = cfg.hidden;
+    let [q_norm, k_norm, o, gate, up, down] = cfg.names.stems();
     let mut layers = Vec::with_capacity(cfg.layers);
     for l in 0..cfg.layers {
         let p = format!("layers.{l}");
@@ -324,14 +401,14 @@ pub fn gqa_weight_recipe_with_kind<T, M>(
             qkv: matrix(&[(&format!("{a}.q_proj.weight"), source.heads * cfg.head_dim),
                 (&format!("{a}.k_proj.weight"), source.kv_width()),
                 (&format!("{a}.v_proj.weight"), source.kv_width())], h, Some(ShardAxis::Rows), GqaMatrixKind::Body)?,
-            q_norm: tensor(&format!("{a}.q_norm.weight"), &[cfg.head_dim])?,
-            k_norm: tensor(&format!("{a}.k_norm.weight"), &[cfg.head_dim])?,
-            o: matrix(&[(&format!("{a}.o_proj.weight"), h)], source.heads * cfg.head_dim,
+            q_norm: tensor(&format!("{a}.{q_norm}.weight"), &[cfg.head_dim])?,
+            k_norm: tensor(&format!("{a}.{k_norm}.weight"), &[cfg.head_dim])?,
+            o: matrix(&[(&format!("{a}.{o}.weight"), h)], source.heads * cfg.head_dim,
                 Some(ShardAxis::Columns), GqaMatrixKind::Body)?,
-            gate_up: matrix(&[(&format!("{p}.mlp.gate_proj.weight"), source.intermediate),
-                (&format!("{p}.mlp.up_proj.weight"), source.intermediate)], h,
+            gate_up: matrix(&[(&format!("{p}.mlp.{gate}.weight"), source.intermediate),
+                (&format!("{p}.mlp.{up}.weight"), source.intermediate)], h,
                 Some(ShardAxis::Rows), GqaMatrixKind::Body)?,
-            down: matrix(&[(&format!("{p}.mlp.down_proj.weight"), h)], source.intermediate,
+            down: matrix(&[(&format!("{p}.mlp.{down}.weight"), h)], source.intermediate,
                 Some(ShardAxis::Columns), GqaMatrixKind::Body)?,
         });
     }
@@ -812,7 +889,8 @@ mod arena_tests {
         use crate::{draft_representation::draft_weight_role, draft_representation::DraftWeightRole};
         let cfg = GlmDflashConfig { hidden:256,intermediate:256,layers:2,heads:2,kv_heads:1,head_dim:128,
             eps:1e-6,theta:10000.,block:8,group:16,mask_token:0,rank:256,taps:vec![0,1],vocab:32,
-            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None, head_logit_multiplier: None, causal: false };
+            window:2048,row_window:true,sample_from_anchor:false, post_selector_softcap: None, head_logit_multiplier: None, causal: false,
+            names: DraftTensorNames::Qwen3, interleaved_rope: false };
         let native = gqa_arena_requests(&cfg,GlmDraftRepresentation::Bf16Only,0,1)?
             .into_iter().collect::<std::collections::BTreeMap<_,_>>();
         let fp8 = gqa_arena_requests(&cfg,GlmDraftRepresentation::Fp8Only,0,1)?
@@ -831,6 +909,73 @@ mod arena_tests {
             assert!(!fp8.contains_key(&name));
             Ok(())
         })?;
+        Ok(())
+    }
+
+    /// `config.json` of LiquidAI/LFM3-1.7B-DFlash2 at 2e5428869729d8afd7824b06d88c531d06593a92.
+    fn lfm3_config_json() -> serde_json::Value {
+        let own = serde_json::json!({"hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 4,
+            "head_dim": 128, "intermediate_size": 6144, "num_hidden_layers": 5, "block_size": 16,
+            "target_layer_ids": [2, 6, 10, 18, 22], "max_position_embeddings": 128000, "rope_theta": 1000000.0,
+            "norm_eps": 1e-05, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 256,
+            "selector_top_k": 16, "vocab_size": 128000});
+        let mut config = own.clone();
+        for (name, value) in [("architectures", serde_json::json!(["DFlash2DraftLfm3"])),
+            ("model_type", "lfm3_dflash2_draft".into()), ("torch_dtype", "bfloat16".into()),
+            ("prediction_tokens", 15.into()), ("verified_anchor_tokens", 1.into()),
+            ("rope_is_neox_style", false.into()), ("trained_context_length", 32768.into()),
+            ("target_model", "LiquidAI/LFM3-1.7B".into()), ("native_model_kwargs", own)] {
+            config[name] = value;
+        }
+        config
+    }
+
+    #[test]
+    fn native_lfm3_config_maps_names_rope_and_bytes() -> Result<()> {
+        let cfg = GlmDflashConfig::from_native_value(&lfm3_config_json(), 124893)?;
+        assert_eq!((cfg.hidden, cfg.intermediate, cfg.layers, cfg.heads, cfg.kv_heads, cfg.head_dim),
+            (2048, 6144, 5, 16, 4, 128));
+        assert_eq!((cfg.block, cfg.drafts(), cfg.group, cfg.rank, cfg.vocab, cfg.window, cfg.mask_token),
+            (16, 15, 16, 256, 128000, RING, 124893));
+        assert_eq!((cfg.taps.as_slice(), cfg.eps, cfg.theta, cfg.causal), (&[2, 6, 10, 18, 22][..], 1e-5, 1e6, false));
+        assert_eq!((cfg.names, cfg.interleaved_rope), (DraftTensorNames::Native, true));
+        // Each head's even dimensions land in its first half, the odd ones in its second.
+        assert_eq!([0, 1, 63, 64, 65, 127].map(|i| cfg.rope_source(i)), [0, 2, 126, 1, 3, 127]);
+        let mut seen = (0..128).map(|i| cfg.rope_source(i)).collect::<Vec<_>>();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..128).collect::<Vec<_>>());
+        // The 81 tensors of model.safetensors, 338,797,824 parameters.
+        let shapes = cfg.tensor_shapes();
+        assert_eq!(shapes.len(), 81);
+        assert_eq!(shapes.iter().map(|(_, s)| s.iter().product::<usize>()).sum::<usize>(), 338_797_824);
+        for name in ["layers.4.self_attn.q_layernorm.weight", "layers.4.self_attn.k_layernorm.weight",
+            "layers.0.self_attn.out_proj.weight", "layers.0.mlp.w1.weight", "layers.0.mlp.w2.weight",
+            "layers.0.mlp.w3.weight"] {
+            assert!(shapes.iter().any(|(n, _)| n == name), "{name}");
+        }
+        let w2 = shapes.iter().find(|(n, _)| n == "layers.0.mlp.w2.weight").unwrap();
+        assert_eq!(w2.1, vec![2048, 6144]);
+        // Gate is w1 and up is w3 (lfm3-metal lfm.py: ffn_gate, ffn_up, ffn_down = w1, w3, w2).
+        gqa_weight_recipe(&cfg, 0, 1, |_, _| Ok(()), |parts, _, _| {
+            if parts[0].0.contains(".mlp.") && parts.len() == 2 {
+                assert!(parts[0].0.ends_with(".mlp.w1.weight") && parts[1].0.ends_with(".mlp.w3.weight"));
+            }
+            Ok(())
+        })?;
+        let bytes = |mode| -> Result<usize> {
+            Ok(gqa_arena_requests(&cfg, mode, 0, 1)?.into_iter().map(|(_, bytes)| bytes).sum())
+        };
+        assert_eq!(bytes(GlmDraftRepresentation::Bf16Only)?, 2 * 338_797_824);
+        // Load-time FP8: 273,154,048 matrix bytes and their scales; both codebooks, norms and base kernels stay BF16.
+        assert_eq!(bytes(GlmDraftRepresentation::Fp8Only)?, 273_154_048 + 273_154_048 / 128 * 4 + 2 * 65_643_776);
+        // No mask id of its own, and the two layouts are not read as each other.
+        assert!(GlmDflashConfig::from_value(&lfm3_config_json()).is_err());
+        let mut neox = lfm3_config_json();
+        neox["rope_is_neox_style"] = true.into();
+        assert!(!GlmDflashConfig::from_native_value(&neox, 124893)?.interleaved_rope);
+        let mut short = lfm3_config_json();
+        short["prediction_tokens"] = 7.into();
+        assert!(GlmDflashConfig::from_native_value(&short, 124893).is_err());
         Ok(())
     }
 
