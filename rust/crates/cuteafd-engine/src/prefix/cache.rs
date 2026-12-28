@@ -360,8 +360,8 @@ pub struct EvictableSnapshot {
     pub tokens: Vec<u32>,
     /// All physical pages owned by this snapshot.
     pub pages: Vec<u32>,
-    /// Physical pages of this snapshot with zero running-request references (may still be shared
-    /// with another retained inactive snapshot).
+    /// Physical pages (including pool-backed mark pages) of this snapshot with zero
+    /// running-request references (may still be shared with another retained inactive snapshot).
     pub snapshot_only_pages: Vec<u32>,
     /// Physical pages (including pool-backed mark pages) whose SOLE remaining reference holder in
     /// the pool is this snapshot (zero running-request refs AND zero other retained snapshot
@@ -1580,11 +1580,13 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         for &p in entry.pages.iter().chain(entry.mark_pages()) {
             *entry_refs.entry(p).or_default() += 1;
         }
+        let mut seen_snap_only = std::collections::BTreeSet::new();
         let snapshot_only_pages = entry
             .pages
             .iter()
+            .chain(entry.mark_pages())
             .copied()
-            .filter(|p| freeable.contains(p))
+            .filter(|&p| freeable.contains(&p) && seen_snap_only.insert(p))
             .collect();
         let mut seen_sole = std::collections::BTreeSet::new();
         let sole_owner_pages = entry
