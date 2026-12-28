@@ -72,12 +72,15 @@ const CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_uint = 1;
 /// `cudaMemcpyBatchAsync` from host memory can crash, hang, fail with error 719 or leave copies
 /// unwritten without an error. Seen on GB10 (libcuda 580.178.04 and 595.58.03) and RTX PRO 6000
 /// (595.91.07); device-to-host and device-to-device lists passed at every count. The exact
-/// condition is unknown. In our generated test lists it took a first copy shorter than later
-/// ones and 512 copies or more, and the longest of those lists that never failed had 256
-/// copies; but real push slots with a short first fragment and more than 512 copies have
-/// passed too. 16 keeps the short wave-path lists (1 to 10 copies) on the call they were
-/// qualified with; it is not a proven bound of the fault. The native library carries the same
-/// number (`CUTEAFD_H2D_BATCH_MAX_COPIES`).
+/// condition is unknown. With one batch at a time, our generated lists failed only with a first
+/// copy shorter than later ones and 512 copies or more; up to 256 copies they passed, and so did
+/// real push slots of more than 512. With other batches in flight much shorter lists can fail:
+/// in a replay of a GLM-5.4 push on RTX PRO 6000 (128 slots in flight, 4 streams) 3 of 52 passes
+/// hung or ended in error 719, each with a list of 77 copies as the oldest unfinished batch
+/// (#1459). The limit is 16 because lists of up to 16 copies passed (0 of 64 passes of that
+/// replay failed with this rule), not because 16 is proven safe. It also keeps the short
+/// wave-path lists (1 to 10 copies) on the call they were qualified with. The native library
+/// carries the same number (`CUTEAFD_H2D_BATCH_MAX_COPIES`).
 pub const HOST_TO_DEVICE_BATCH_MAX_COPIES: usize = 16;
 
 /// What a copy list moves between; the values are `cudaMemcpyKind`.
