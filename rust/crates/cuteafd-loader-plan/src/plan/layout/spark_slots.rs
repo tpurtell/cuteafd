@@ -65,7 +65,8 @@ fn native_catalog_group(tensors: &cuteafd_loader_placement::formats::fp8_experts
     let geom = shape.geometry()?;
     let view = tensors.for_layer_metadata(layer)?;
     let format = view.format();
-    let (package_family, package_geom) = match geom.spark_package_family(format == ExpertFormat::Mxfp4)
+    let of_layer = tensors.layer_package_family(layer)?;
+    let (package_family, package_geom) = match of_layer.or_else(|| geom.spark_package_family(format == ExpertFormat::Mxfp4))
     {
         Some(resolved) => (resolved, geom),
         None => cuteafd_core::ExpertGeometry::by_package_family(family)

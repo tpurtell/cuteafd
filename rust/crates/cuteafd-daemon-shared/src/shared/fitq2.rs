@@ -29,22 +29,22 @@ pub fn probe(path: &Path, ids: &[i32], family: &str) -> Result<Probe> {
 }
 
 /// Use the same rank's selection for both module loading and the pending-code charge.
-/// The launch order can differ from the physical CUDA ordinals.
-pub fn measure<'a>(library: &NativeLibrary, ids: &[i32], programs: &Programs<'_>, family: &str,
+/// The launch order can differ from the physical CUDA ordinals. `experts` names their format in the log.
+pub fn measure<'a>(library: &NativeLibrary, ids: &[i32], programs: &Programs<'_>, family: &str, experts: &str,
     selected: impl Fn(usize) -> &'a ProgramSet) -> Result<(RuntimeInventory, Cards)> {
     let split = ids.len() == 2;
     let inventory = RuntimeInventory::measure(library, ids, InventoryPhase::PreWeight, |id| {
         let rank = ids.iter().position(|&card| card == id).context("programs for a card that is not the launch's")?;
         let names = &selected(rank).names;
         let (loaded, skipped) = programs.load_matching(|name| names.iter().any(|wanted| wanted == name))?;
-        tracing::info!(device = id, loaded, skipped, family, "FITQ 2.0 programs loaded");
+        tracing::info!(device = id, loaded, skipped, family, experts, "programs loaded");
         if split { library.peer_exchange_initialize()?; }
         Ok(())
     })?;
     let policy = MemoryPolicy::current();
     let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard {
         physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes), free: gpu.free_bytes,
-        pending_code: pending_code(library, gpu.device, rank, split, family, "fitq2", selected(rank))?,
+        pending_code: pending_code(library, gpu.device, rank, split, family, experts, selected(rank))?,
     })).collect::<Result<_>>()?;
     Ok((inventory, Cards::Measured(cards)))
 }

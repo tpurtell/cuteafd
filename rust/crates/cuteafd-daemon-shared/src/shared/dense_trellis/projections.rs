@@ -1,9 +1,9 @@
-//! Runs the matrices of a family's launch list in the form its package stores them: encoded or BF16, one at a time or
+//! Runs the matrices of a family's launch list in the form its checkpoint stores them: encoded, FP8 or BF16, one at a time or
 //! several over one input, whole or as a GPU's half. The family names its matrices and says which ones its list uses.
 use super::{codebook, retain_partial, retain_partial_live, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
-use crate::shared::{memory::{device::{Allocation, Device}, Tag}, prefix::view};
+use crate::shared::{experts::rtx::combine::{ExchangeDtype, FusedCombine}, memory::{device::{Allocation, Device}, Tag}, prefix::view};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS}, DecodeStepHeaderDeviceRef as Header, draft_projection::DraftProjections, programs::Programs, Bf16F32Add, CuteafdDeviceBuffer as Buffer,
+use cuteafd_ffi::{dense_trellis::{A8Stack, A8StackBuffers, A8StackKey, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS}, DecodeStepHeaderDeviceRef as Header, draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule}, native_attention::Fp8Projections, programs::Programs, Bf16F32Add, CuteafdDeviceBuffer as Buffer,
     F32Bf16Narrow};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::{formats::trellis_core::ProjectionScratchLayout, plan::fitq_prefill::Policy};
@@ -13,6 +13,15 @@ use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, fmt::Debug};
 pub enum Loaded<'w, 'a> {
     Encoded(&'w CoreWeights<'a>),
     Bf16(Buffer),
+    Fp8(Fp8Matrix),
+}
+
+/// An E4M3 matrix and its FP32 block scales. A GPU that has only some of the inputs gets its part of the sum in FP32.
+#[derive(Debug, Clone, Copy)]
+pub struct Fp8Matrix {
+    pub weight: Buffer,
+    pub scales: Buffer,
+    pub output: ProjectionOutput,
 }
 
 /// The loaded weights of one card, by the family's own names for its matrices.
@@ -36,6 +45,8 @@ pub struct Plan<'p, M> {
     pub stacks: BTreeMap<(usize, M), A8StackKey>,
     /// Scratch that all encoded matrices share.
     pub scratch: Option<&'p ProjectionScratchLayout>,
+    /// Bytes of the scratch that all FP8 matrices share. 0 without one.
+    pub fp8_scratch: usize,
     /// The outputs of the widest such launch, side by side.
     pub joined_bytes: usize,
     pub prefill: Policy,
@@ -89,8 +100,62 @@ pub fn bind_encoded<'a>(programs: &'a Programs<'a>, family: &str, [k, n]: [usize
     Ok(projection)
 }
 
+/// The programs of the FP8 matrices, for whole products and for a GPU's part of one.
+struct Fp8<'a> {
+    /// One program for every prefill unit: its rows do not depend on how many others there are.
+    prefill: [Fp8Projections<'a>; 2],
+    decode: [Fp8Projections<'a>; 2],
+    scratch: Allocation<'a>,
+    /// Two GPUs: adds both parts in FP32 and rounds the sum once.
+    sum: Option<FusedCombine<'a>>,
+}
+
+const FP8_PREFILL_ROWS: usize = 4096;
+const FP8_OUTPUTS: [ProjectionOutput; 2] = [ProjectionOutput::Bf16, ProjectionOutput::F32];
+
+impl<'a> Fp8<'a> {
+    fn load(device: Device<'a>, programs: &'a Programs<'a>, family: &str, shapes: &[BTreeSet<(usize, usize)>; 2], scratch: usize, tag: Tag,
+        rows: usize, buckets: &[usize], gpus: usize) -> Result<Self> {
+        ensure!(rows <= FP8_PREFILL_ROWS, "{family} runs units of {rows} rows, and its FP8 programs take {FP8_PREFILL_ROWS}");
+        let decode_rows = buckets.iter().copied().max().with_context(|| format!("{family} has no decode rows"))?;
+        let shapes = shapes.each_ref().map(|shapes| Vec::from_iter(shapes.iter().copied()));
+        let load = |n: usize| -> Result<_> {
+            let (shapes, output) = (&shapes[n], FP8_OUTPUTS[n]);
+            let prefill = Fp8Projections::load_scheduled_base_only(programs, shapes, FP8_PREFILL_ROWS, output, ProjectionSchedule::Static)?;
+            let mut decode = Fp8Projections::load_decode_base_only(programs, shapes, decode_rows, output)?;
+            twins(family, "its FP8 matrices", decode.bind_live(programs))?;
+            for &(k, n) in shapes {
+                let needed = prefill.scratch_bytes(k, n)?.max(decode.scratch_bytes(k, n)?);
+                ensure!(needed <= scratch, "{family}'s plan has {scratch} bytes of scratch for an FP8 matrix that takes {needed}");
+            }
+            Ok((prefill, decode))
+        };
+        let ((whole, whole_decode), (part, part_decode)) = device.run(|| Ok((load(0)?, load(1)?)))?;
+        ensure!(gpus == 2 || shapes[1].is_empty(), "{family} has parts of FP8 matrices on one GPU");
+        Ok(Self { prefill: [whole, part], decode: [whole_decode, part_decode], scratch: Allocation::new(device, scratch, tag)?,
+            sum: (gpus == 2).then(|| device.run(|| FusedCombine::new(device.library, ExchangeDtype::F32))).transpose()? })
+    }
+
+    /// # Safety
+    /// As for [`Projections::launch`]; `output` has the type of `matrix.output`.
+    unsafe fn launch(&self, matrix: &Fp8Matrix, [k, n]: [usize; 2], live: Option<Live>, rows: usize, input: Buffer, output: Buffer,
+        stream: *mut c_void) -> Result<()> {
+        let which = usize::from(matrix.output == ProjectionOutput::F32);
+        // SAFETY: the caller's contract; the programs check the extents.
+        unsafe {
+            match live {
+                None => self.prefill[which].launch(input.ptr, matrix.weight.ptr, matrix.scales.ptr, output, self.scratch.buffer, rows, k, n, stream)?,
+                Some(live) => self.decode[which].launch_live(input.ptr, matrix.weight.ptr, matrix.scales.ptr, output, self.scratch.buffer, rows, k, n,
+                    live.all.live_rows_ptr(), stream)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Projections<'a, M> {
     bf16: DraftProjections<'a>,
+    fp8: Option<Fp8<'a>>,
     encoded: BTreeMap<Key, Projection<'a>>,
     /// Shared by all encoded matrices: they run one after the other on one stream.
     scratch: Option<ProjectionScratch<'a>>,
@@ -108,14 +173,15 @@ pub struct Projections<'a, M> {
 impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     /// The programs are loaded on `device`.
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, weights: &impl Matrices<'a, Matrix = M>, plan: Plan<'_, M>) -> Result<Self> {
-        let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, joined_bytes, prefill, decode, gpus,
+        let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, fp8_scratch, joined_bytes, prefill, decode, gpus,
             rows, buckets, optional_bf16_live } = plan;
         let twins = |what: &str, missing: Vec<String>| twins(family, what, missing);
-        let mut exact = BTreeSet::new();
+        let (mut exact, mut fp8) = (BTreeSet::new(), [BTreeSet::new(), BTreeSet::new()]);
         let mut encoded = BTreeMap::new();
         for ((layer, matrix), [k, n]) in matrices {
             let weights = match weights.matrix(layer, matrix)? {
                 Loaded::Bf16(_) => { exact.insert((k, n)); continue; }
+                Loaded::Fp8(found) => { fp8[usize::from(found.output == ProjectionOutput::F32)].insert((k, n)); continue; }
                 Loaded::Encoded(weights) => weights,
             };
             ensure!(weights.shape == [n, k], "layer {layer} {matrix:?} has {:?} instead of {:?}", weights.shape, [n, k]);
@@ -140,6 +206,8 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         let scratch = layout.map(|layout| ProjectionLayout { extents: layout.extents.clone(), rows: layout.rows }.allocate_packed(device, scratch_tag))
             .transpose()?;
         ensure!(scratch.is_some() || encoded.is_empty(), "{family}'s plan has no scratch for its encoded matrices");
+        let fp8 = (!fp8.iter().all(BTreeSet::is_empty)).then(|| Fp8::load(device, programs, family, &fp8, fp8_scratch, scratch_tag, rows, buckets, gpus)
+            .with_context(|| format!("{family}'s FP8 matrices"))).transpose()?;
         let mut stacks = BTreeMap::new();
         for key in stacked.values() {
             if stacks.contains_key(key) { continue; }
@@ -152,20 +220,21 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
         let joined = (!stacks.is_empty()).then(|| Allocation::new(device, joined_bytes, joined_tag)).transpose()?;
         let halves = (gpus == 2).then(|| device.run(|| Ok((device.library.f32_bf16_narrow()?, device.library.bf16_f32_add()?)))).transpose()?;
-        Ok(Self { bf16, encoded, scratch, stacked, stacks, joined, prefill, decode, halves })
+        Ok(Self { bf16, fp8, encoded, scratch, stacked, stacks, joined, prefill, decode, halves })
     }
 
     /// Rows up to which a 16-bit prefill gives a row the same bits whatever the rows of its unit: the smallest `exact_row_cap`
-    /// of the encoded matrices' programs, which pick their tiles by the rows of a launch above it. `None` with INT8
-    /// prefill, which rounds by the rows of a launch at every size.
+    /// of the encoded matrices' programs, which pick their tiles by the rows of a launch above it. The FP8 programs have the
+    /// same tiles for a whole unit. `None` with INT8 prefill, which rounds by the rows of a launch at every size.
     pub fn exact_prefill_rows(&self) -> Option<usize> {
         (!self.prefill.dense()).then(|| self.encoded.values().map(|projection| projection.program.exact_row_cap()).min().unwrap_or(usize::MAX))
     }
 
-    /// What it has allocated: the `scratch` of the encoded matrices and the `joined` outputs.
+    /// What it has allocated: the `scratch` of the encoded matrices, the `fp8_scratch` and the `joined` outputs.
     pub fn allocated(&self) -> impl Iterator<Item = (&'static str, Buffer)> + '_ {
+        let fp8 = self.fp8.iter().map(|fp8| ("fp8_scratch", fp8.scratch.raw_buffer()));
         let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values()).map(|owner| ("scratch", owner.raw_buffer()));
-        scratch.chain(self.joined.iter().map(|owner| ("joined", owner.raw_buffer())))
+        scratch.chain(fp8).chain(self.joined.iter().map(|owner| ("joined", owner.raw_buffer())))
     }
 
     /// The named parts of the scratch.
@@ -238,8 +307,9 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
     }
 
-    /// This GPU's half of a matrix split by its inputs, in BF16 (before the output transform when encoded),
-    /// for [`Self::join`]. `sum` takes the FP32 rows that an encoded matrix is rounded from.
+    /// This GPU's half of a matrix split by its inputs, for [`Self::join`]. An encoded matrix gives BF16 in `output`, before the
+    /// output transform and rounded from the FP32 rows in `sum`. A BF16 matrix gives BF16 in `output` and leaves `sum` alone. An
+    /// FP8 matrix gives the FP32 rows themselves, which have to stay in `sum` until the join. [`Self::half_of`] says where they are.
     ///
     /// # Safety
     /// As for [`Self::launch`].
@@ -247,10 +317,16 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     pub unsafe fn half(&self, weights: &impl Matrices<'a, Matrix = M>, shape: [usize; 2], layer: usize, matrix: M, live: Option<Live>,
         rows: usize, input: Buffer, sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
         let count = rows * shape[1];
-        ensure!(input.bytes >= rows * shape[0] * 2 && output.bytes >= count * 2, "layer {layer} {matrix:?}: {rows} rows do not fit");
+        ensure!(input.bytes >= rows * shape[0] * 2, "layer {layer} {matrix:?}: {rows} rows do not fit");
+        let written = |bytes: usize| { ensure!(output.bytes >= bytes, "layer {layer} {matrix:?}: {rows} rows do not fit"); Ok(Buffer { bytes, ..output }) };
         match weights.matrix(layer, matrix)? {
+            Loaded::Fp8(part) => {
+                ensure!(part.output == ProjectionOutput::F32 && sum.bytes >= count * 4, "layer {layer} {matrix:?}: {rows} rows do not fit, or it is whole");
+                // SAFETY: the caller's contract; the extents were checked.
+                unsafe { self.fp8()?.launch(&part, shape, live, rows, input, Buffer { bytes: count * 4, ..sum }, stream) }
+            }
             Loaded::Bf16(weight) => {
-                let output = Buffer { bytes: count * 2, ..output };
+                let output = written(count * 2)?;
                 let live_ptr = live
                     .filter(|_| self.bf16.has_live_shape(shape[0], shape[1]))
                     .map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
@@ -258,9 +334,10 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
                 Ok(unsafe { self.bf16.launch_live(input.ptr, weight.ptr, output, rows, shape[0], shape[1], live_ptr, stream)? })
             }
             Loaded::Encoded(weight) => {
+                let to = written(count * 2)?;
                 self.core(weight, shape, live, rows, input, sum, stream)?;
                 let (narrow, _) = self.halves.as_ref().context("a half on one GPU")?;
-                let (from, to) = (Buffer { bytes: count * 4, ..sum }, Buffer { bytes: count * 2, ..output });
+                let from = Buffer { bytes: count * 4, ..sum };
                 match live {
                     // SAFETY: the caller's contract; the count lies on the same device.
                     Some(live) => unsafe { retain_partial_live(narrow, from, to, rows, shape[1], live.all.live_rows_ptr(), stream) },
@@ -270,7 +347,18 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
     }
 
-    /// `output` from the [`Self::half`]s of GPU 0 and GPU 1, which are added up in `sum` (FP32).
+    fn fp8(&self) -> Result<&Fp8<'a>> { self.fp8.as_ref().context("no programs for an FP8 matrix") }
+
+    /// Where [`Self::half`] has left what the other GPU needs, and the bytes of a value: `half` was its `output`.
+    pub fn half_of(&self, weights: &impl Matrices<'a, Matrix = M>, layer: usize, matrix: M, sum: Buffer, half: Buffer) -> Result<(Buffer, usize)> {
+        Ok(match weights.matrix(layer, matrix)? {
+            Loaded::Encoded(_) | Loaded::Bf16(_) => (half, 2),
+            Loaded::Fp8(_) => (sum, 4),
+        })
+    }
+
+    /// `output` from the [`Self::half`]s of GPU 0 and GPU 1, which are added up in FP32 and rounded once. Those of an encoded or
+    /// BF16 matrix need `sum` for it; it can hold one of an FP8 matrix's halves.
     ///
     /// # Safety
     /// As for [`Self::launch`].
@@ -279,15 +367,25 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
         let count = rows * shape[1];
         let of = |buffer: Buffer, bytes: usize| { ensure!(buffer.bytes >= bytes, "layer {layer} {matrix:?}: {rows} rows do not fit"); Ok(Buffer { bytes, ..buffer }) };
-        let (narrow, add) = self.halves.as_ref().context("a half on one GPU")?;
-        let (a, b, sum, out) = (of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, of(output, count * 2)?);
         match weights.matrix(layer, matrix)? {
+            Loaded::Fp8(_) => {
+                let (parts, to) = ([of(halves[0], count * 4)?, of(halves[1], count * 4)?], of(output, count * 2)?);
+                let add = self.fp8()?.sum.as_ref().context("a half on one GPU")?;
+                // SAFETY: the caller's contract; the output is another buffer than the halves.
+                unsafe { add.sum(parts[0].ptr, parts[1].ptr, to.ptr.cast(), rows, shape[1], stream) }
+            }
             Loaded::Bf16(_) => {
+                let (narrow, add) = self.halves.as_ref().context("a half on one GPU")?;
+                let (a, b, sum, out) = (of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, of(output, count * 2)?);
                 // SAFETY: halves and sum live on stream's device; extents were checked above.
                 unsafe { add.launch(a, b, sum, count, stream)?; }
                 retain_partial(narrow, sum, out, count, stream)
             }
-            Loaded::Encoded(weight) => self.of(shape, weight)?.0.reduced(add, rows, a, b, sum, weight, out, stream),
+            Loaded::Encoded(weight) => {
+                let (_, add) = self.halves.as_ref().context("a half on one GPU")?;
+                self.of(shape, weight)?.0.reduced(add, rows, of(halves[0], count * 2)?, of(halves[1], count * 2)?, of(sum, count * 4)?, weight,
+                    of(output, count * 2)?, stream)
+            }
         }
     }
 
@@ -310,6 +408,22 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
                     .map_or(std::ptr::null(), |live| live.all.live_rows_ptr());
                 Ok(self.bf16.launch_live(input.ptr, weight.ptr, output, rows, k, n, count, stream)?)
             },
+            Loaded::Fp8(matrix) if matrix.output == ProjectionOutput::F32 => {
+                // A GPU's part of the shared expert, rounded as the part of an encoded one is.
+                let count = rows * n;
+                let sum = sum.filter(|sum| sum.bytes >= count * 4).context("no FP32 rows for a split matrix")?;
+                let sum = Buffer { bytes: count * 4, ..sum };
+                // SAFETY: the caller's contract; the extents were checked.
+                unsafe { self.fp8()?.launch(&matrix, shape, live, rows, input, sum, stream)?; }
+                let (narrow, _) = self.halves.as_ref().context("a split matrix on one GPU")?;
+                match live {
+                    // SAFETY: the count lies on the same device.
+                    Some(live) => unsafe { retain_partial_live(narrow, sum, output, rows, n, live.all.live_rows_ptr(), stream) },
+                    None => retain_partial(narrow, sum, output, count, stream),
+                }
+            }
+            // SAFETY: the caller's contract; the extents were checked.
+            Loaded::Fp8(matrix) => unsafe { self.fp8()?.launch(&matrix, shape, live, rows, input, output, stream) },
             Loaded::Encoded(weight) => {
                 let (projection, scratch) = self.of(shape, weight).with_context(|| format!("layer {layer} {matrix:?}"))?;
                 if weight.side == TrellisSide::Input {

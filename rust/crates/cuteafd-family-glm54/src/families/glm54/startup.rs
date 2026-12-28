@@ -232,7 +232,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
-    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, |_| &wanted)?;
+    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
     let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards, sparks, host }, spark_reply::requested())?;
     let transfer = planned.prepare_transfer(main, &ids)?;

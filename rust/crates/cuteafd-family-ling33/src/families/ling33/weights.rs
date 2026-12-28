@@ -4,18 +4,18 @@
 //! The dSpark drafter is a checkpoint of its own with a weight set of its own, in `draft.rs` (#1396).
 use super::layers::{Matrix, Weight};
 use crate::shared::{
-    dense_trellis::{projections::Matrices, CoreWeights},
+    dense_trellis::{projections::{self, Matrices}, CoreWeights},
     fitq2_staging::{stage_bf16_rows, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager},
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
     token_io::{EmbedSource, TokenEmbedding},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_ffi::{draft_projection::ProjectionOutput, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_io::formats::fitq2::{Bf16Rows, Kind, Manifest, Record};
 use cuteafd_loader_ling33::families::ling33::{
-    catalog::{core_split, layer_tensor, Operand, EMBEDDING, FINAL_NORM, HEAD, LAYERS},
-    dense::{DenseCard, CONV_W, INDEX_W_IKW, INV_FREQ, W_KC_T, W_VC_T},
+    catalog::{core_split, layer_tensor, scale_name, Catalog, Format, Operand, EMBEDDING, FINAL_NORM, FP8_BLOCK, HEAD, LAYERS},
+    dense::{DenseCard, Fp8Matrix, CONV_W, INDEX_W_IKW, INV_FREQ, W_KC_T, W_VC_T},
     launch::Launch,
     Ling33Config,
 };
@@ -40,14 +40,18 @@ pub struct Card<'p> {
     pub arena: &'p WeightArenaLayout,
     /// Its encoded matrices.
     pub staging: &'p [DenseProjectionStaging],
+    /// Its FP8 matrices, and the vendor's checkpoint that they are in. A FITQ package has a manifest instead.
+    pub fp8: &'p [Fp8Matrix],
+    pub official: Option<&'p Catalog>,
     pub gpu: usize,
     pub gpus: usize,
 }
 
 impl<'p> Card<'p> {
     pub fn of(launch: &'p Launch, gpu: usize) -> Self {
-        let DenseCard { arena, staging, .. } = &launch.dense.cards[gpu];
-        Self { cfg: &launch.catalog.cfg, view: &launch.view, arena, staging, gpu, gpus: launch.shape.gpus }
+        let DenseCard { arena, staging, fp8, .. } = &launch.dense.cards[gpu];
+        Self { cfg: &launch.catalog.cfg, view: &launch.view, arena, staging, fp8,
+            official: (launch.catalog.format == Format::Fp8).then_some(&*launch.catalog), gpu, gpus: launch.shape.gpus }
     }
 
     /// How the cards share an encoded matrix, by its stem.
@@ -124,14 +128,36 @@ pub enum Convert {
     Widen,
     /// Every BF16 `[rows, columns]` block of a head to `[columns, rows]`.
     Transpose([usize; 2]),
+    /// Bytes `from..to` of every row of `stride` bytes.
+    Columns { stride: usize, from: usize, to: usize },
 }
 
 impl Convert {
+    /// The most bytes that come of one, for the buffer.
     fn growth(self) -> usize { if self == Self::Widen { 2 } else { 1 } }
 
-    /// `input` is a whole number of values, or of heads.
-    fn apply(self, input: &[u8], out: &mut [u8]) {
+    /// The bytes that come of the first `stored`.
+    fn converted(self, stored: usize) -> usize {
         match self {
+            Self::Columns { stride, from, to } => stored / stride * (to - from) + (stored % stride).clamp(from, to) - from,
+            _ => stored * self.growth(),
+        }
+    }
+
+    /// `input` starts at stored byte `at` of a tensor and is a whole number of values, or of heads. Columns take any part.
+    fn apply(self, at: usize, input: &[u8], out: &mut [u8]) {
+        match self {
+            Self::Columns { stride, from, to } => {
+                let (mut read, mut written) = (0, 0);
+                while read < input.len() {
+                    let column = (at + read) % stride;
+                    let row = &input[read..input.len().min(read + stride - column)];
+                    let (first, last) = (from.max(column) - column, to.max(column) - column);
+                    let kept = &row[first.min(row.len())..last.min(row.len())];
+                    out[written..written + kept.len()].copy_from_slice(kept);
+                    (read, written) = (read + row.len(), written + kept.len());
+                }
+            }
             Self::Copy => out.copy_from_slice(input),
             Self::Widen => for (value, out) in input.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
                 out.copy_from_slice(&[0, 0, value[0], value[1]]);
@@ -182,16 +208,58 @@ fn decoded(record: &Record) -> bool { record.kind == Kind::Int8Row || record.kin
 
 fn manifest(view: &CheckpointView) -> Result<&Manifest> { view.fitq2().context("Ling-3.3 needs a FITQ 2.0 manifest") }
 
-/// What fills each region of `card` but the encoded matrices.
-pub fn fills(card: &Card) -> Result<BTreeMap<String, Fill>> {
-    let manifest = manifest(card.view)?;
-    let encoded = card.staging.iter().flat_map(DenseProjectionStaging::arena_regions).map(|(name, _)| name).collect::<BTreeSet<_>>();
-    ensure!(encoded.iter().all(|name| card.arena.view(name).is_some()), "Ling-3.3 card {}: an encoded matrix has no region", card.gpu);
-    card.arena.views().iter().filter(|(name, _)| !encoded.contains(*name))
-        .map(|(name, extent)| Ok((name.clone(), fill(card, manifest, name, extent.bytes())?))).collect()
+/// A stored tensor that is not encoded, or one that the host decodes to BF16.
+enum Found {
+    Exact { dtype: DType, shape: Vec<usize>, part: PhysicalPart },
+    Decoded([usize; 2]),
 }
 
-fn fill(card: &Card, manifest: &Manifest, region: &str, bytes: usize) -> Result<Fill> {
+fn find(card: &Card, name: &str) -> Result<Found> {
+    if let Some(catalog) = card.official {
+        let tensor = catalog.get(name)?;
+        let dtype = tensor.stored.device_dtype().with_context(|| format!("{name} is in FP8 and has a region of its own"))?;
+        return Ok(Found::Exact { dtype, shape: tensor.shape.clone(), part: catalog.part(card.view, name)? });
+    }
+    let record = manifest(card.view)?.records.get(name).with_context(|| format!("the package lacks {name}"))?;
+    if decoded(record) {
+        let &[rows, columns] = record.shape.as_slice() else { bail!("{name}: not a matrix") };
+        return Ok(Found::Decoded([rows, columns]));
+    }
+    ensure!(record.kind == Kind::Exact, "{name} is encoded and has no region of its own");
+    Ok(Found::Exact { dtype: record.parts["data"].dtype.clone(), shape: record.shape.clone(), part: PhysicalPart::from_record(record, "data")? })
+}
+
+/// An FP8 matrix and its scales as stored, or this card's columns of them.
+fn fp8_fills(card: &Card, matrix: &Fp8Matrix) -> Result<Vec<(String, Fill)>> {
+    let catalog = card.official.context("Ling-3.3 has FP8 matrices in the vendor's checkpoint only")?;
+    let [_, kept] = matrix.shape();
+    matrix.reads().into_iter().map(|(name, dtype, [_, columns], rows, whole)| {
+        let (value, block) = if dtype == DType::F32 { (4, FP8_BLOCK) } else { (1, 1) };
+        let stride = columns * value;
+        let first = matrix.columns.start / block * value;
+        let convert = if whole { Convert::Copy } else { Convert::Columns { stride, from: first, to: first + kept.div_ceil(block) * value } };
+        let source = Source { name: name.clone(), part: catalog.part(card.view, &name)?, stride, rows };
+        ensure!(source.part.byte_length % stride as u64 == 0 && source.rows.end as u64 * stride as u64 <= source.part.byte_length,
+            "{name}: rows {:?} of {stride} bytes are not in the checkpoint's {} bytes", source.rows, source.part.byte_length);
+        let (bytes, planned) = (convert.converted(source.bytes()), card.arena.view(&name).map(|view| view.bytes()));
+        ensure!(planned == Some(bytes), "{name}: {planned:?} bytes on card {} of {}, and {bytes} in the checkpoint", card.gpu, card.gpus);
+        Ok((name, Fill::Stored { sources: vec![source], convert }))
+    }).collect()
+}
+
+/// What fills each region of `card` but the encoded matrices.
+pub fn fills(card: &Card) -> Result<BTreeMap<String, Fill>> {
+    let mut out = BTreeMap::new();
+    for matrix in card.fp8 { out.extend(fp8_fills(card, matrix)?); }
+    let encoded = card.staging.iter().flat_map(DenseProjectionStaging::arena_regions).map(|(name, _)| name).collect::<BTreeSet<_>>();
+    ensure!(encoded.iter().all(|name| card.arena.view(name).is_some()), "Ling-3.3 card {}: an encoded matrix has no region", card.gpu);
+    for (name, extent) in card.arena.views().iter().filter(|(name, _)| !encoded.contains(*name)) {
+        if !out.contains_key(name) { out.insert(name.clone(), fill(card, name, extent.bytes())?); }
+    }
+    Ok(out)
+}
+
+fn fill(card: &Card, region: &str, bytes: usize) -> Result<Fill> {
     if region == INV_FREQ {
         ensure!(bytes == card.cfg.qk_rope_dim / 2 * 4, "{region}: {bytes} bytes for {} pairs", card.cfg.qk_rope_dim / 2);
         return Ok(Fill::InvFreq);
@@ -200,23 +268,21 @@ fn fill(card: &Card, manifest: &Manifest, region: &str, bytes: usize) -> Result<
     let mut convert = Convert::Copy;
     let mut sources = Vec::new();
     for name in names {
-        let record = manifest.records.get(&name).with_context(|| format!("{region}: the package lacks {name}"))?;
-        if decoded(record) {
-            let &[rows, columns] = record.shape.as_slice() else { bail!("{name}: not a matrix") };
-            ensure!(name == region && bytes == 2 * rows * columns, "{region}: {bytes} bytes for all rows of {name} in BF16");
-            return Ok(Fill::Rows);
-        }
-        ensure!(record.kind == Kind::Exact, "{name} is encoded and has no region of its own");
-        let part = PhysicalPart::from_record(record, "data")?;
-        let &[rows, ref row @ ..] = record.shape.as_slice() else { bail!("{name}: a scalar") };
+        let (dtype, shape, part) = match find(card, &name).with_context(|| region.to_owned())? {
+            Found::Decoded([rows, columns]) => {
+                ensure!(name == region && bytes == 2 * rows * columns, "{region}: {bytes} bytes for all rows of {name} in BF16");
+                return Ok(Fill::Rows);
+            }
+            Found::Exact { dtype, shape, part } => (dtype, shape, part),
+        };
+        let &[rows, ref row @ ..] = shape.as_slice() else { bail!("{name}: a scalar") };
         let stride = usize::try_from(part.byte_length)? / rows;
-        let dtype = &record.parts["data"].dtype;
         if region.ends_with(CONV_W) {
-            ensure!(*dtype == DType::Bf16, "{name}: expected BF16, found {dtype:?}");
+            ensure!(dtype == DType::Bf16, "{name}: expected BF16, found {dtype:?}");
             convert = Convert::Widen;
         } else if transposed {
-            let &[height, width] = row else { bail!("{name}: expected a matrix per head, found {:?}", record.shape) };
-            ensure!(*dtype == DType::Bf16, "{name}: expected BF16, found {dtype:?}");
+            let &[height, width] = row else { bail!("{name}: expected a matrix per head, found {shape:?}") };
+            ensure!(dtype == DType::Bf16, "{name}: expected BF16, found {dtype:?}");
             convert = Convert::Transpose([height, width]);
         }
         sources.push(Source { name, part, stride, rows: 0..rows });
@@ -293,9 +359,11 @@ impl Fitq2ArenaSink for Regions<'_> {
         if let Convert::Transpose([rows, columns]) = convert {
             ensure!(offset % (rows * columns * 2) == 0 && bytes.len() % (rows * columns * 2) == 0, "{tensor}: a read ends inside a head");
         }
-        let out = &mut self.scratch[..bytes.len() * convert.growth()];
-        convert.apply(bytes, out);
-        self.sink.write_view(region, (at + offset) * convert.growth(), out)
+        let (first, last) = (convert.converted(at + offset), convert.converted(at + offset + bytes.len()));
+        if first == last { return Ok(()); }
+        let out = &mut self.scratch[..last - first];
+        convert.apply(at + offset, bytes, out);
+        self.sink.write_view(region, first, out)
     }
 
     fn zero_view(&mut self, tensor: &str, _: usize, _: usize) -> Result<()> { bail!("{tensor}: a stored tensor has no padding") }
@@ -312,11 +380,11 @@ fn scratch_bytes(fills: &BTreeMap<String, Fill>) -> usize {
 
 /// Host memory of [`stage`]: its three steps run one after the other.
 pub fn mount_host_bytes(card: &Card) -> Result<u64> {
-    let (manifest, fills) = (manifest(card.view)?, fills(card)?);
+    let fills = fills(card)?;
     let mut most = exact_batch_peak_transient_bytes(&stored(&fills))? + scratch_bytes(&fills) as u64;
     if !card.staging.is_empty() { most = most.max(dense_batch_peak_transient_bytes(card.staging)?); }
     for name in fills.iter().filter(|(_, fill)| **fill == Fill::Rows).map(|(name, _)| name) {
-        let record = &manifest.records[name];
+        let record = &manifest(card.view)?.records[name];
         most = most.max(Bf16Rows::host_bytes(&record.kind, [record.shape[0], record.shape[1]])? as u64);
     }
     Ok(most)
@@ -346,6 +414,7 @@ pub struct Weights<'a> {
     cfg: Ling33Config,
     exact: BTreeMap<String, Allocation<'a>>,
     encoded: BTreeMap<String, CoreWeights<'a>>,
+    fp8: BTreeMap<String, ProjectionOutput>,
     embedding: Option<TokenEmbedding<'a>>,
 }
 
@@ -359,11 +428,11 @@ impl<'a> Weights<'a> {
         stage(card, admitted, &mut sink)?;
         // Refuses a region that is not covered completely.
         let exact = sink.into_allocations()?;
-        let (manifest, snapshot) = (manifest(card.view)?, card.view.snapshot());
+        let snapshot = card.view.snapshot();
         Self::bind(card, exact, |table| {
-            let record = manifest.records.get(EMBEDDING).context("the package has no embedding")?;
-            if decoded(record) { return TokenEmbedding::resident(Bf16Rows::open(snapshot, manifest, EMBEDDING)?, table); }
-            let part = PhysicalPart::from_record(record, "data")?;
+            let Found::Exact { part, .. } = find(card, EMBEDDING)? else {
+                return TokenEmbedding::resident(Bf16Rows::open(snapshot, manifest(card.view)?, EMBEDDING)?, table);
+            };
             TokenEmbedding::resident_shard(EmbedSource { path: snapshot.join(part.shard), offset: part.byte_offset, vocab: card.cfg.vocab,
                 hidden: card.cfg.hidden, snapshot: Some(snapshot.to_owned()), tensor_name: part.tensor_name }, table)
         })
@@ -373,7 +442,8 @@ impl<'a> Weights<'a> {
         embedding: impl FnOnce(Allocation<'a>) -> Result<TokenEmbedding<'a>>) -> Result<Self> {
         let encoded = take_dense_weights(card.staging, &mut exact)?;
         let embedding = exact.remove(EMBEDDING).map(embedding).transpose()?;
-        Ok(Self { cfg: card.cfg.clone(), exact, encoded, embedding })
+        let fp8 = card.fp8.iter().map(|matrix| (matrix.name.clone(), matrix.output())).collect();
+        Ok(Self { cfg: card.cfg.clone(), exact, encoded, fp8, embedding })
     }
 
     /// Identity and extent of the one allocation behind all of them.
@@ -394,7 +464,13 @@ impl<'a> Weights<'a> {
 
     pub fn head(&self) -> Result<Loaded<'_, 'a>> { self.named(HEAD) }
 
+    /// Whether it has matrices in FP8.
+    pub fn has_fp8(&self) -> bool { !self.fp8.is_empty() }
+
     fn named(&self, name: &str) -> Result<Loaded<'_, 'a>> {
+        if let Some(&output) = self.fp8.get(name) {
+            return Ok(Loaded::Fp8(projections::Fp8Matrix { weight: self.buffer(name)?, scales: self.buffer(&scale_name(name))?, output }));
+        }
         match self.encoded.get(name.strip_suffix(".weight").unwrap_or(name)) {
             Some(weights) => Ok(Loaded::Encoded(weights)),
             None => Ok(Loaded::Bf16(self.buffer(name)?)),

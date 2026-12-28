@@ -292,9 +292,9 @@ impl<'a> Engine<'a> {
         }).collect::<Result<Vec<_>>>()?;
         let halves = (gpus.len() == 2).then(|| {
             let library = gpus[0].stream.device.library;
-            // The halves go over in BF16.
-            PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * cfg.hidden * 2,
-                plan.decode_rows * cfg.hidden * 2)
+            // The halves go over in BF16, those of FP8 matrices in FP32.
+            let row = cfg.hidden * if gpus.iter().any(|gpu| gpu.weights.has_fp8()) { 4 } else { 2 };
+            PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * row, plan.decode_rows * row)
         }).transpose()?;
         Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, graphs: None, issued: Default::default(), gpus })
     }
@@ -601,12 +601,14 @@ impl<'a> Engine<'a> {
                 let turn = gpu.turns.next();
                 // On a Spark layer GPU 1's part is already final in this wave's Shared.
                 // Its stream orders both the push and local add before the wave can be reused.
-                let own = match join {
-                    Join::Experts { layer } if n == 1 && !host.on_card(layer) => buffer(Buf::Shared)?,
-                    _ => buffer(Buf::Half)?,
+                // The experts' parts are BF16. A matrix's are too, or FP32 in the reduction buffer for an FP8 core.
+                let (own, value) = match join {
+                    Join::Experts { layer } if n == 1 && !host.on_card(layer) => (buffer(Buf::Shared)?, 2),
+                    Join::Experts { .. } => (buffer(Buf::Half)?, 2),
+                    Join::Matrix { layer, matrix } => gpu.projections.half_of(&gpu.weights, layer, matrix, named(&gpu.step, "reduction")?, buffer(Buf::Half)?)?,
                 };
                 let values = rows * self.cfg.hidden;
-                let own = view(own, 0, values * 2)?;
+                let own = view(own, 0, values * value)?;
                 halves.push(n, turn, own.ptr, own.bytes)?;
                 halves.wait(n, turn)?;
                 let received = halves.recv_buffer(n, turn)?;
@@ -710,7 +712,7 @@ impl<'a> Engine<'a> {
     fn call(&self, gpu: &Gpu<'a>, frame: &Frame, layer: usize) -> Result<ExpertCall> {
         let n = gpu.rank.gpu;
         let buffer = |buf| self.buffer(n, frame.wave, buf);
-        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?,
+        Ok(ExpertCall { gpu: n, wave: frame.wave, layer, rows: frame.tables.live, input: buffer(Buf::Wire)?, bf16: Some(buffer(Buf::Input)?),
             route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?, scratch: buffer(Buf::RouterLogits)?,
             shared: buffer(Buf::Shared)?, out: buffer(if self.gpus.len() == 2 { Buf::Half } else { Buf::Delta })? })
     }

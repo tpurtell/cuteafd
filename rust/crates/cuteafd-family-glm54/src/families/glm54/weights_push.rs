@@ -172,6 +172,7 @@ impl<const N: usize> Fitq2Group<N> for Group<'_, N> {
             widths: catalog::CORE_WIDTHS,
             split: &split::<N>,
             selection: Some(selection),
+            headers: None,
         }
     }
 

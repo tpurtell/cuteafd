@@ -923,6 +923,13 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// As [`Self::with_execution_owners`] with what each rank may allocate at most, where its programs are on the Spark only.
+    pub fn with_execution_owner_bounds(mut self, owners: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>) -> Result<Self> {
+        ensure!(owners.len() == self.assignments.len(), "Spark execution owner count differs from admitted ranks");
+        self.execution_owners = Some(SparkExecutionOwners::UpperBound(owners));
+        Ok(self)
+    }
+
     /// Seal the resolved routed prefill of an EXL3 checkpoint's Spark ranks: always for FITQ, and int8 for any
     /// other codebook (#898). Every other selection keeps the wire bytes it had before the field existed, and
     /// its workers run exact.
@@ -1149,37 +1156,71 @@ impl SparkAdmission {
         sets: Vec<[super::memory::push_fitq2::RtxSet; N]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
         -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
-        use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush};
-        use super::memory::{push_fitq2_exact::CoordinatorWeights, push_fitq2_dense};
+        let experts = super::experts::rtx::push::CoordinatorExperts::fitq2_sets(sets);
+        let (core, exact, received) = self.push_fitq2(tile_order)?
+            .load_core_routed(peers, devices, layouts, contract, packed, dense_host_bytes, None, experts)?;
+        super::memory::push_fitq2_exact::CoordinatorWeights::committed(core, exact, received)
+    }
+
+    /// As [`Self::load_fitq2_core_routed`] for a checkpoint with FP8 experts, which `catalog` describes: every GPU's dense
+    /// arena, and its expert layers in one arena beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fp8_core_routed<'d, const N: usize>(self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; N],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+        contract: super::memory::push_fitq2_dense::DenseContract<'_>, dense_host_bytes: [usize; N],
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        experts: Option<super::experts::rtx::push::CoordinatorExperts>)
+        -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorFp8<'d>>> {
+        ensure!(catalog.fp8().is_some() && self.pushes(), "a push of FP8 experts requires an active FP8 Spark admission from SparkNest");
+        let (core, _, received) = self.load_core_routed(peers, devices, layouts, Some(contract), None, dense_host_bytes, Some(catalog), experts)?;
+        super::memory::push_fitq2_exact::CoordinatorFp8::committed(core, received)
+    }
+
+    /// One group of the Sparks and the GPUs. Returns each GPU's dense and packed exact arena and its expert sets.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn load_core_routed<'d, const N: usize>(self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; N],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+        contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
+        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; N]>,
+        dense_host_bytes: [usize; N],
+        catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
+        experts: Option<super::experts::rtx::push::CoordinatorExperts>)
+        -> Result<([Option<super::memory::weight_arena::ReadyArena<'d>>; N], [Option<super::memory::weight_arena::ReadyArena<'d>>; N],
+            Vec<Vec<super::experts::rtx::push::PushedExperts<'d>>>)> {
+        use super::experts::rtx::push::{CoordinatorPush, PushPolicy};
+        use super::memory::push_fitq2_dense;
         let sparks = self.assignments.len();
-        ensure!(sparks > 0 && sparks == peers.len() && self.engram_load.is_none(),
-            "mixed FITQ push requires one peer per admitted Spark and no remote tables");
+        ensure!(sparks > 0 && sparks == peers.len() && !self.selection.layers().is_empty()
+            && self.execution_owners.is_some() && self.engram_load.is_none(),
+            "a mixed push requires an active Spark admission");
         ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d|
             d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
-            "FITQ needs one or two distinct coordinator devices in one library");
-        let this = self.push_fitq2(tile_order)?;
-        let experts = CoordinatorExperts::fitq2_sets(sets);
-        let (push, streams, ranks) = CoordinatorPush::prepare_view(&this.push_view, None, N, experts)?;
+            "a mixed push needs one or two distinct coordinator devices in one library");
+        ensure!(PushPolicy::for_snapshot(self.push_view.snapshot())? == PushPolicy::Required,
+            "a mixed push requires SparkNest");
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, catalog, N, experts)?;
         let mut core = std::array::from_fn(|_| None);
         let mut exact = std::array::from_fn(|_| None);
         let has_exact = packed.is_some();
         enum Arenas<P, S> { Packed(P), Single(S) }
         let dense = match packed {
-            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&this.push_view, layouts, plans,
+            Some(plans) => Arenas::Packed(push_fitq2_dense::prepare_packed(&self.push_view, layouts, plans,
                 devices, contract, dense_host_bytes, &mut core, &mut exact)?),
-            None => Arenas::Single(push_fitq2_dense::prepare(&this.push_view, layouts, devices, contract,
+            None => Arenas::Single(push_fitq2_dense::prepare(&self.push_view, layouts, devices, contract,
                 dense_host_bytes, &mut core)?),
         };
-        let pending = this.start_group(peers, Some((streams, ranks)))?;
+        let pending = self.start_group(peers, Some((streams, ranks)))?;
         let received = load_while_admitting(Some(pending), || {
             let (received, ()) = match dense {
-                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
-                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(single)), || ()),
+                Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), catalog, sparks, Some(Ok(pair)), || ()),
+                Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), catalog, sparks, Some(Ok(single)), || ()),
             };
-            received?.context("FITQ group did not commit")
+            received?.context("the push group did not commit")
         })?;
         ensure!(exact.iter().all(|owner| owner.is_some() == has_exact), "missing delivered FITQ exact arena");
-        CoordinatorWeights::committed(core, exact, received)
+        Ok((core, exact, received))
     }
 
     fn start_group(mut self, peers: &[SocketAddr],

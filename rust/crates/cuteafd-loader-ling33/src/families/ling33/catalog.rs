@@ -1,24 +1,25 @@
-//! Every tensor of a Ling-3.3-flash FITQ 2.0 package, by name: what it is, its shape and how it is stored.
+//! Every tensor of a Ling-3.3-flash checkpoint, by name: what it is, its shape and how it is stored. The checkpoint is a
+//! FITQ 2.0 package or the vendor's own, in FP8 with block scales.
 //!
-//! [`Catalog::open`] checks the manifest against `config.json`. A tensor that is missing, unknown or stored in a
+//! [`Catalog::open`] checks the manifest or the headers against `config.json`. A tensor that is missing, unknown or stored in a
 //! form without a program is an error that names it. The placement, the engine, the experts and the vision tower
 //! take their tensors from here.
 use super::{Ling33Attention, Ling33Config};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::fitq2::Manifest;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice,
-    SlotPrograms, fitq2_routed_programs_of,
+    SlotPrograms, fitq2_routed_programs_of, PhysicalPart,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
-use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_plan::plan::fitq2::catalog as fitq;
 pub use fitq::{Stored, CORE_WIDTHS};
 pub(super) use fitq::Forms;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const LAYERS: &str = "model.layers.";
 pub const EMBEDDING: &str = "model.word_embeddings.weight";
@@ -49,7 +50,8 @@ pub enum Operand {
     Up,
     /// A routed expert's `gate` over its `up`, one matrix `[2 * 1280, 4096]` in one code, as FITQ writes them.
     GateUp,
-    /// `down` of the dense MLP, the shared expert, or a routed expert.
+    /// `down` of the dense MLP, the shared expert, or a routed expert. The vendor's checkpoint has `Gate` and `Up` of a
+    /// routed expert on their own.
     Down,
     Router,
     RouterBias,
@@ -96,11 +98,42 @@ pub enum Role {
     Vision,
 }
 
+/// Rows, and columns, that share a scale of an FP8 matrix. The last block may be smaller.
+pub const FP8_BLOCK: usize = 128;
+
+/// The tensor with the scales of an FP8 matrix.
+pub fn scale_name(matrix: &str) -> String {
+    format!("{matrix}_scale_inv")
+}
+
+pub fn scale_shape(shape: &[usize]) -> Vec<usize> {
+    shape.iter().map(|side| side.div_ceil(FP8_BLOCK)).collect()
+}
+
+/// Which of its two forms a checkpoint has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// A FITQ 2.0 package.
+    Fitq2,
+    /// The vendor's checkpoint in FP8.
+    Fp8,
+}
+
+impl Format {
+    pub fn of(view: &CheckpointView) -> Self {
+        if view.fitq2().is_some() { Self::Fitq2 } else { Self::Fp8 }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub cfg: Ling33Config,
-    /// By manifest record, which has the name of the official checkpoint (`.weight` included).
+    pub format: Format,
+    /// By manifest record, which has the name of the official checkpoint (`.weight` included). The scales of an FP8 matrix
+    /// belong to it and are no entry of their own.
     pub tensors: BTreeMap<String, Tensor>,
+    /// Where the vendor's checkpoint has each tensor, scales included. Empty for a package, whose manifest says it.
+    parts: BTreeMap<String, PhysicalPart>,
 }
 
 const COMMON_LAYER: [(Operand, &str); 4] = [
@@ -153,6 +186,11 @@ pub(super) const FFN: [(Operand, &str); 3] = [
 
 /// A routed expert's two records (`fitq/format/records.py`).
 const EXPERT: [(Operand, &str); 2] = [(Operand::GateUp, "gate_up"), (Operand::Down, "down")];
+
+/// A routed expert's matrix, by its name in a package or in the vendor's checkpoint.
+fn expert_operand(leaf: &str) -> Option<Operand> {
+    operand(&EXPERT, leaf).or_else(|| operand(&FFN, leaf))
+}
 
 fn leaf(table: &[(Operand, &'static str)], operand: Operand) -> Option<&'static str> {
     table.iter().find(|(o, _)| *o == operand).map(|(_, leaf)| *leaf)
@@ -268,7 +306,7 @@ pub fn role(cfg: &Ling33Config, name: &str) -> Option<Role> {
         if expert >= cfg.experts {
             return None;
         }
-        return Some(Role::Expert { layer, expert, operand: operand(&EXPERT, leaf)? });
+        return Some(Role::Expert { layer, expert, operand: expert_operand(leaf)? });
     }
     let op = operand(&COMMON_LAYER, rest)
         .or_else(|| match attn {
@@ -288,7 +326,9 @@ pub fn role(cfg: &Ling33Config, name: &str) -> Option<Role> {
 
 /// Name-only role classification (for `Family::classify` when only `ModelSpec` is available;
 /// `attention.g_proj.weight` maps to `Operand::G` here, which has the same `Component::Attention` as `HeadGate`).
+/// The scales of an FP8 matrix have its role.
 pub fn role_by_name(name: &str) -> Option<Role> {
+    let name = name.strip_suffix("_scale_inv").unwrap_or(name);
     if is_vision_tensor(name) {
         return Some(Role::Vision);
     }
@@ -302,7 +342,7 @@ pub fn role_by_name(name: &str) -> Option<Role> {
     let layer: usize = layer.parse().ok()?;
     if let Some(expert_rest) = rest.strip_prefix("mlp.experts.") {
         let (expert, leaf) = expert_rest.split_once('.')?;
-        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: operand(&EXPERT, leaf)? });
+        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: expert_operand(leaf)? });
     }
     let op = operand(&COMMON_LAYER, rest)
         .or_else(|| operand(&KDA_LAYER, rest))
@@ -413,7 +453,40 @@ pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
     out
 }
 
-/// How two cards share the dense FITQ matrix `stem`. `None` for a tensor that no FITQ dense program runs.
+/// Every tensor of the vendor's checkpoint, the scales aside. FP8 are KDA `q`, `k`, `v`, `f`, `g` and `o`, MLA `q_a`, `q_b`,
+/// `kv_a` and `dense`, and every FFN and expert. The rest is as a package leaves it.
+pub(super) fn official(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
+    let mut out = BTreeMap::new();
+    for (name, Expected { role, shape, forms }) in expected(cfg) {
+        match (role, forms) {
+            (Role::Expert { layer, expert, operand }, _) => {
+                let [n, k] = shape[..] else { unreachable!("{name} is a matrix") };
+                let matrices: &[(Operand, [usize; 2])] = if operand == Operand::GateUp {
+                    &[(Operand::Gate, [n / 2, k]), (Operand::Up, [n / 2, k])]
+                } else {
+                    &[(operand, [n, k])]
+                };
+                for &(operand, shape) in matrices {
+                    let leaf = leaf(&FFN, operand).expect("an FFN matrix");
+                    out.insert(
+                        expert_leaf(layer, expert, leaf),
+                        Expected { role: Role::Expert { layer, expert, operand }, shape: shape.into(), forms: Forms::Fp8 },
+                    );
+                }
+            }
+            (Role::Layer { .. }, Forms::Core) | (Role::Layer { operand: Operand::F | Operand::G | Operand::KvA, .. }, _) => {
+                out.insert(name, Expected { role, shape, forms: Forms::Fp8 });
+            }
+            (_, forms) => {
+                let forms = if forms == Forms::F32 { forms } else { Forms::Bf16 };
+                out.insert(name, Expected { role, shape, forms });
+            }
+        }
+    }
+    out
+}
+
+/// How two cards share the dense matrix `stem` that a FITQ or FP8 program runs. `None` for any other tensor.
 ///
 /// Under `AttentionPlacement::Layers` (Ling-3.3's TP2 layout), KDA heads and dense/shared FFNs split
 /// (`Output`/`Input`), while each Sparse MLA layer lives whole on its owning card (`CoreSplit::Whole`).
@@ -442,17 +515,105 @@ pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit
 impl Catalog {
     pub fn open(view: &CheckpointView) -> Result<Self> {
         let cfg = Ling33Config::from_hf(&view.config()?)?;
-        let manifest = view.fitq2().context(
-            "Ling-3.3-flash requires a FITQ 2.0 manifest in Phase 1 (official FP8 serving is Phase 2)",
-        )?;
-        Self::from_manifest(cfg, manifest)
+        match view.fitq2() {
+            Some(manifest) => Self::from_manifest(cfg, manifest),
+            None => Self::from_headers(cfg, &Checkpoint::open_view(view)?, false),
+        }
+    }
+
+    /// [`Self::open`] for a checkpoint whose headers are read already. If they were read for one role, it has no [`Self::part`]
+    /// of the tensors that the index lists and the role left out.
+    pub fn of(checkpoint: &Checkpoint) -> Result<Self> {
+        let cfg = Ling33Config::from_hf(&checkpoint.config)?;
+        match checkpoint.view.as_ref().and_then(CheckpointView::fitq2) {
+            Some(manifest) => Self::from_manifest(cfg, manifest),
+            None => Self::from_headers(cfg, checkpoint, true),
+        }
+    }
+
+    /// The vendor's checkpoint of a smaller model, which its configuration would refuse.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn small(cfg: Ling33Config, view: &CheckpointView) -> Result<Self> {
+        Self::from_headers(cfg, &Checkpoint::open_view(view)?, false)
+    }
+
+    /// The vendor's checkpoint. Its headers have to hold exactly the tensors of [`official`], with one scale per block.
+    /// `partial`: a tensor that only the index has is taken as expected.
+    fn from_headers(cfg: Ling33Config, checkpoint: &Checkpoint, partial: bool) -> Result<Self> {
+        let (mut tensors, mut parts, mut unread) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        let mut take = |name: &str, dtype: DType, shape: &[usize]| -> Result<()> {
+            let Ok(at) = checkpoint.tensors.binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name)) else {
+                if let Some(why) = checkpoint.unavailable_tensor(name) { bail!("{why}"); }
+                ensure!(partial && checkpoint.weight_map.contains_key(name), "the checkpoint lacks {name}");
+                unread.insert(name.to_owned());
+                return Ok(());
+            };
+            let tensor = &checkpoint.tensors[at];
+            ensure!(tensor.meta.dtype == dtype, "{name}: expected {dtype:?}, found {:?}", tensor.meta.dtype);
+            ensure!(tensor.meta.shape == shape, "{name}: expected {shape:?}, found {:?}", tensor.meta.shape);
+            let part = PhysicalPart {
+                shard: tensor.shard.clone(),
+                tensor_name: name.into(),
+                byte_offset: tensor.meta.byte_offset,
+                byte_length: tensor.meta.byte_length,
+            };
+            parts.insert(name.to_owned(), part);
+            Ok(())
+        };
+        for (name, Expected { role, shape, forms }) in official(&cfg) {
+            let stored = match forms {
+                Forms::Fp8 => {
+                    take(&name, DType::F8E4M3, &shape)?;
+                    take(&scale_name(&name), DType::F32, &scale_shape(&shape))?;
+                    Stored::Fp8
+                }
+                Forms::F32 => {
+                    take(&name, DType::F32, &shape)?;
+                    Stored::Exact(DType::F32)
+                }
+                _ => {
+                    take(&name, DType::Bf16, &shape)?;
+                    Stored::Exact(DType::Bf16)
+                }
+            };
+            tensors.insert(name, Tensor { role, shape, stored });
+        }
+        if let Some(name) = checkpoint.tensor_names().find(|name| !parts.contains_key(*name) && !unread.contains(*name)) {
+            bail!("{name} is not a tensor of Ling-3.3-flash");
+        }
+        Ok(Self { cfg, format: Format::Fp8, tensors, parts })
     }
 
     pub(super) fn from_manifest(cfg: Ling33Config, manifest: &Manifest) -> Result<Self> {
         let tensors = fitq::tensors(FAMILY, manifest, expected(&cfg), |name, record, forms| {
             fitq::stored(FAMILY, name, record, forms)
         })?;
-        Ok(Self { cfg, tensors })
+        Ok(Self { cfg, format: Format::Fitq2, tensors, parts: BTreeMap::new() })
+    }
+
+    /// Where the checkpoint has the bytes of an unencoded or FP8 tensor, or of the scales of an FP8 matrix.
+    pub fn part(&self, view: &CheckpointView, name: &str) -> Result<PhysicalPart> {
+        match view.fitq2() {
+            Some(manifest) => {
+                let record = manifest
+                    .records
+                    .get(name)
+                    .with_context(|| format!("{name}: exact tensor missing from FITQ 2.0 manifest"))?;
+                PhysicalPart::from_record(record, "data")
+            }
+            None => self.parts.get(name).cloned().with_context(|| format!("{name} is not a tensor of the checkpoint")),
+        }
+    }
+
+    /// [`Self::part`] and the type of a tensor of the vendor's checkpoint.
+    pub fn header(&self, name: &str) -> Option<(PhysicalPart, DType)> {
+        let part = self.parts.get(name)?.clone();
+        Some((part, match self.tensors.get(name).map(|tensor| &tensor.stored) {
+            Some(Stored::Exact(dtype)) => dtype.clone(),
+            Some(_) => DType::F8E4M3,
+            // The scales of an FP8 matrix.
+            None => DType::F32,
+        }))
     }
 
     pub fn get(&self, name: &str) -> Result<&Tensor> {
@@ -484,7 +645,7 @@ impl Catalog {
     }
 
     /// Refuse what `cards` cards can't run. Two cards split the inputs of KDA `o_proj` and FFN `down_proj`,
-    /// and only FITQ programs split inputs; MLA `dense` in BF16 is also refused on two cards to match T7's
+    /// and only FITQ and FP8 programs split inputs; MLA `dense` in BF16 is also refused on two cards to match T7's
     /// dense contract.
     pub fn check_cards(&self, cards: usize) -> Result<()> {
         ensure!(matches!(cards, 1 | 2), "Ling-3.3-flash runs on 1 or 2 cards, not on {cards}");
@@ -543,6 +704,10 @@ impl Catalog {
         view: &CheckpointView,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<usize> {
+        if self.format == Format::Fp8 {
+            // The host decodes nothing of the vendor's checkpoint.
+            return names.into_iter().try_fold(0, |none, name| self.get(name).map(|_| none));
+        }
         fitq::decoded_host_bytes(FAMILY, &self.tensors, view, names)
     }
 }

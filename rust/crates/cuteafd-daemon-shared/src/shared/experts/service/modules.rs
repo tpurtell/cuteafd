@@ -196,8 +196,13 @@ impl Fp8Group {
             let tensors = tensors.for_layer(layer)?;
             let layers = vec![layer];
             tensors.slice(config.world)?;
+            // One checkpoint may need two packages, which the process's geometry cannot tell apart.
+            let of_layer = tensors.layer_package_family(layer)?;
+            ensure!(of_layer.is_none() || config.fp8_package.is_none(),
+                "layer {layer} needs the package fp8-{}; one --fp8-package cannot serve a checkpoint with several", of_layer.unwrap_or_default());
+            let geometry_family = of_layer.or(geometry_family);
             let directory = config.fp8_package.clone().unwrap_or_else(||
-                fp8::package_directory(&config.library, config.world, tensors.format()));
+                fp8::package_directory_for(&config.library, config.world, tensors.format(), geometry_family));
             let (mut directory, slicing) = fp8::exact_layout(&directory, &tensors, config.world, config.rank);
             // Exact NVFP4 ingress: the admitted endpoints carry pre-quantized
             // W4A4 rows, so the worker runs the sibling that skips quantization.
@@ -750,6 +755,183 @@ mod tests {
         // Direct fallback into Fp8Group::plan without `ergo` recipe suffix must fail cleanly.
         config.fp8_package = Some(sandbox.path().join("missing/fp8-ergo/tp4"));
         assert!(super::Fp8Group::plan(&catalog, &config).is_err());
+        Ok(())
+    }
+
+    /// Stand-ins for Ling-3.3's FP8 packages on `world` Sparks, whose programs record `scratch` for the rows of `CAPACITIES`.
+    fn ling33_packages(packages: &std::path::Path, world: u32, widths: &[u32], scratch: impl Fn(u32) -> [u64; 8])
+        -> anyhow::Result<Vec<(cuteafd_ffi::native_library_lifetime_fixture::Fixture, cuteafd_ffi::NativeLibrary)>> {
+        let mut fixtures = Vec::new();
+        for (family, activation, limit) in [("ling33", 6u32, 0.0f32), ("ling33_post10", 2, 10.0)] {
+            for &width in widths {
+                let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+                let library = fixture.load()?;
+                fixture.configure_fp8(&library, &[7 | (1 << 8) | (activation << 16) | (1 << 24), 4096, width, 512, 8, 1280, world, 7, limit.to_bits(), 8,
+                    1, 16, 64, 128, 256, 1024, 2752, 4096, 1.0f32.to_bits(), 0], &scratch(width))?;
+                fixture.configure_fp8_segments(&library)?;
+                let directory = packages.join(format!("fp8-{family}/tp{world}-w{width}"));
+                std::fs::create_dir_all(&directory)?;
+                std::os::unix::fs::symlink(fixture.module_path(), directory.join("libcuteafd_fp8moe.so"))?;
+                fixtures.push((fixture, library));
+            }
+        }
+        Ok(fixtures)
+    }
+
+    fn ling33_config(library: std::path::PathBuf, snapshot: std::path::PathBuf, world: usize)
+        -> anyhow::Result<crate::shared::experts::service::NativeExpertServiceConfig> {
+        Ok(crate::shared::experts::service::NativeExpertServiceConfig {
+            attention: Default::default(), library, exl3_aot_dir: None, exl3_schedule: Default::default(),
+            fitq_programs: Default::default(), fp8_package: None, snapshot,
+            rank: 0, world, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 1 << 40,
+            max_frame_bytes: 64 << 20, rdma_endpoints: 1, declared_world: crate::shared::spark_topology::world(world)?,
+            native_spark_roles: crate::shared::experts::service::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
+            fitq_slot_class: None, encoder: None, audio_encoder: None, sidecars: None,
+        })
+    }
+
+    /// Ling-3.3-flash's own checkpoint (#1393): a rank of four has two widths and two activations, so four packages, picked
+    /// by layer. The process's geometry has no family for them. The class banks of Ling-3.2 are not for it.
+    #[test]
+    fn ling33_official_fp8_layers_pick_their_package_by_activation_and_width() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::formats::fp8_experts::Slicing;
+        let sandbox = tempfile::tempdir()?;
+        let snapshot = sandbox.path().join("snapshot");
+        std::fs::create_dir(&snapshot)?;
+        cuteafd_loader::plan::testing::write_ling33_official_snapshot(&snapshot);
+        let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        assert!(cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(&catalog).is_none());
+        assert!(!super::requires_programs(&catalog)?);
+
+        let packages = sandbox.path().join("lib/fp8");
+        let _fixtures = ling33_packages(&packages, 4, &[384, 256], |_| [1024, 1024, 4096, 4096, 4096, 8192, 8192, 16384])?;
+        let mut config = ling33_config(sandbox.path().join("lib/libnative.so"), snapshot, 4)?;
+        config.selected_layers = Some((22..72).collect());
+        let recipe = cuteafd_loader_placement::plan::experts_core::spark_serving_recipe("ling33:fp8 + ling33_post10:fp8", 1280, 4)?;
+        for rank in 0..4 {
+            config.rank = rank;
+            let groups = super::Fp8Group::plan_for_family(&catalog, &config, None)?;
+            assert_eq!(groups.len(), 4, "rank {rank}");
+            let mut held = Vec::new();
+            for group in &groups {
+                assert_eq!(group.slicing, Slicing::Blocks(128));
+                assert_eq!(group.scratch, 16384);
+                for &layer in &group.layers {
+                    let family = if layer < 64 { "ling33" } else { "ling33_post10" };
+                    let width = recipe.widths[recipe.rank_for_layer(rank, layer)];
+                    assert_eq!(group.directory, packages.join(format!("fp8-{family}/tp4-w{width}")), "layer {layer} of rank {rank}");
+                    held.push(layer);
+                }
+            }
+            held.sort_unstable();
+            assert_eq!(held, (22..72).collect::<Vec<_>>());
+        }
+        // One package by hand cannot serve both activations.
+        config.fp8_package = Some(packages.join("fp8-ling33/tp4"));
+        let refused = format!("{:#}", super::Fp8Group::plan_for_family(&catalog, &config, None).err().unwrap());
+        assert!(refused.contains("fp8-ling33;"), "{refused}");
+        // Nor does the clamped layers' package stand in for the other one.
+        config.fp8_package = None;
+        config.selected_layers = Some(vec![64]);
+        // In another place: the loader gives a path it has opened before the library it had then.
+        let wrong = sandbox.path().join("wrong/fp8");
+        std::fs::create_dir_all(&wrong)?;
+        for family in ["ling33", "ling33_post10"] { std::os::unix::fs::symlink(packages.join("fp8-ling33"), wrong.join(format!("fp8-{family}")))?; }
+        config.library = sandbox.path().join("wrong/libnative.so");
+        let refused = format!("{:#}", super::Fp8Group::plan_for_family(&catalog, &config, None).err().unwrap());
+        assert!(refused.contains("expert layer 64") && refused.contains("SiluFp32Once"), "{refused}");
+        Ok(())
+    }
+
+    /// #1393: what the plan charges a Spark for the vendor's Ling-3.3-flash is what the worker admits, term by term. The
+    /// worker loads before it allocates its workspace, so neither side adds the loader's buffers to the workspace.
+    #[test]
+    fn ling33_plan_charges_a_spark_what_the_worker_admits() -> anyhow::Result<()> {
+        use cuteafd_core::memory_layout::{spark_arena_driver_overhead_bytes, spark_worker_future_bytes};
+        use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, launch::{Bank, Launch, LaunchRequest}, routed::GEOMETRY, routed_fp8, programs::Purpose};
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+        let sandbox = tempfile::tempdir()?;
+        let snapshot = sandbox.path().join("snapshot");
+        std::fs::create_dir(&snapshot)?;
+        cuteafd_loader::plan::testing::write_ling33_official_snapshot(&snapshot);
+        let programs = cuteafd_loader::plan::testing::write_ling33_official_programs(&snapshot);
+        let experts = cuteafd_loader::read_expert_catalog(&snapshot)?;
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+        let catalog = std::sync::Arc::new(Catalog::open(&view)?);
+        // A pair takes its rows and its slice six times; the plan's bound covers the tables that come on top.
+        let scratch = |width: u32| routed_fp8::CAPACITIES.map(|rows| u64::from(rows) * 8 * (2 * 4096 + 6 * u64::from(width)));
+        for sparks in [4usize, 6] {
+            let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188], sparks, drafts: false,
+                decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8, kv_cache: cuteafd_core::MlaKvLayout::Fp8, kda_state: cuteafd_loader_ling33::families::ling33::cache::KdaState::F32,
+                prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
+            let Bank::Fp8(bank) = &launch.bank else { anyhow::bail!("not the FP8 experts") };
+            let recipe = bank.recipe.as_ref().unwrap();
+            let widths = Vec::from_iter(std::collections::BTreeSet::from_iter(recipe.widths.iter().map(|&width| width as u32)));
+            let root = sandbox.path().join(format!("lib{sparks}"));
+            let _fixtures = ling33_packages(&root.join("fp8"), sparks as u32, &widths, scratch)?;
+            let mut config = ling33_config(root.join("libnative.so"), snapshot.clone(), sparks)?;
+            let executions = launch.spark_executions()?;
+            config.model_admission = Some(crate::shared::spark_start::model(GEOMETRY, launch.shape.most_rows(), executions.clone())?);
+            let (order, charges) = (launch.order(), launch.spark_charges()?);
+            // All on the Sparks, what two cards leave, and the clamped layers alone.
+            for (held, packages) in [(0, 4), (18, 4), (60, 2)] {
+                config.selected_layers = Some({ let mut layers = order[held..].to_vec(); layers.sort_unstable(); layers });
+                for rank in 0..sparks {
+                    let case = format!("rank {rank} of {sparks}, {held} layers on the cards");
+                    config.rank = rank;
+                    let mut groups = super::Fp8Group::plan_for_family(&experts, &config, None)?;
+                    assert_eq!((groups.len(), bank.spark_packages(rank, &order[held..])?), (packages, packages), "{case}");
+                    for group in &mut groups {
+                        assert!(group.bf16_directory.is_none());
+                        group.modules = Some(super::Fp8Modules::load(&group.directory, None, &Default::default())?);
+                    }
+                    let admitted = super::super::backend::admit_fp8(&config, GEOMETRY, 0, &groups)?;
+                    let (peak, charge) = (&admitted.peak, charges[held][rank]);
+
+                    // Weights and the driver's page tables for them.
+                    assert_eq!(charge.experts, admitted.totals.resident as u64, "{case}");
+                    assert_eq!(peak.headroom as u64, spark_worker_future_bytes(None, charge.experts).unwrap(), "{case}");
+                    assert!(charge.runtime + spark_arena_driver_overhead_bytes(charge.experts) >= peak.headroom as u64, "{case}");
+                    // The largest projection's buffers while loading.
+                    let load = order[held..].iter().map(|&layer| bank.load(layer, sparks, rank)).collect::<anyhow::Result<Vec<_>>>()?;
+                    let largest = |of: fn(&routed_fp8::Fp8Load) -> u64| load.iter().map(of).max().unwrap();
+                    let (host, pinned) = (largest(|load| load.host), largest(|load| load.pinned));
+                    assert_eq!((host, pinned), (admitted.totals.host as u64, admitted.totals.pinned as u64), "{case}");
+                    // Requests, routes, outputs and pinned tables of every package; one scratch for each execution.
+                    let planned = bank.spark_workspace(&executions, packages)?;
+                    let scratch = |workspace: cuteafd_core::expert_geometry::SparkWorkspaceBytes| (workspace.pinned_bytes, workspace.device_bytes);
+                    let ((plan_pinned, plan_device), (pinned_tables, device)) = (scratch(planned), scratch(admitted.workspace));
+                    assert_eq!(plan_pinned, pinned_tables, "{case}");
+                    assert!(plan_device >= device && plan_device - device < 512 << 20, "{case}: {plan_device} for {device}");
+                    // The exchange, the row indices, the reply prefixes and the rings.
+                    let io = (peak.exchange + peak.row_indices + peak.endpoint_staging + peak.rings) as u64;
+                    assert_eq!(charge.owners, planned.total().unwrap() + io, "{case}");
+
+                    // Both peaks lie under the plan's, and the push path's as well: its ring is smaller than the mount's pinned buffer.
+                    let page_tables = spark_arena_driver_overhead_bytes(charge.experts);
+                    assert_eq!(charge.load, host + pinned, "{case}");
+                    let most = charge.experts + charge.runtime + page_tables + charge.owners.max(charge.load);
+                    assert!(peak.load_peak.max(peak.serve_peak) as u64 <= most, "{case}");
+                    assert!((cuteafd_ffi::push_ring::DEFAULT_SLOTS * cuteafd_ffi::push_ring::DEFAULT_SLOT_BYTES) as u64 <= pinned, "{case}");
+                    // A budget for serving and not for the mount's reader: only a push that SparkNest requires starts in it.
+                    if (sparks, held, rank) == (4, 18, 0) {
+                        assert!(peak.load_peak > peak.serve_peak, "{case}");
+                        config.device_budget = peak.serve_peak;
+                        for push in [false, true] {
+                            let error = admitted.check_budget(&config, push).unwrap_err().to_string();
+                            assert!(error.contains("exceed budget"), "{error}");
+                        }
+                        super::super::tests::sparknest_namespace(&snapshot)?;
+                        assert!(admitted.check_budget(&config, false).is_err());
+                        admitted.check_budget(&config, true)?;
+                        config.device_budget -= 1;
+                        assert!(admitted.check_budget(&config, true).is_err());
+                    }
+                    eprintln!("{case}: experts {} owners {} (workspace {} + {io}) host {host} pinned {pinned} load {}; worker load {} serve {}",
+                        charge.experts, charge.owners, planned.total().unwrap(), charge.load, peak.load_peak, peak.serve_peak);
+                }
+            }
+        }
         Ok(())
     }
 

@@ -183,7 +183,8 @@ pub(super) fn load<'d>(
         let pinned = delivery.routed.pinned_bytes();
         let tail = delivery.routed.tail_bytes();
         // The checked transport plan is gone. The live allocation sample
-        // already includes the retained plan and coverage metadata.
+        // already includes the retained plan and coverage metadata; the
+        // configured budget has to be charged for the coverage.
         let peak = super::spark_admission_budget_for_geometry(
             config,
             source.geometry,
@@ -196,7 +197,7 @@ pub(super) fn load<'d>(
         super::check_worker_peaks(
             config.rank,
             super::LoadPath::Push,
-            peak.load_peak,
+            peak.load_peak.checked_add(delivery.expected.heap_bytes()).context("FITQ Spark load peak overflow")?,
             peak.serve_peak,
             config.device_budget,
         )?;

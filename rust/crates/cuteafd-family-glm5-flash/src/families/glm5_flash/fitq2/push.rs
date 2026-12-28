@@ -178,6 +178,7 @@ fn planned<T, const N: usize>(
         widths: core::NATIVE_CORE_WIDTHS,
         selection: Some(&selection),
         split: &split,
+        headers: None,
     };
     let demand = push_fitq2_dense::host_demand(
         view,

@@ -222,7 +222,7 @@ pub fn write_stock_fitq2(
                 add_signs(&sign, k, 128, layer, false);
                 linear_extents(if draft { "fq6" } else { core_code(&name) }, [n, k], [128, 128], &sign)
             }
-            (Forms::Expert, _) => unreachable!("{name}"),
+            (Forms::Expert | Forms::Fp8, _) => unreachable!("{name}"),
         };
         records.push((name, layer, record));
     }
@@ -350,6 +350,7 @@ fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> b
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
             (Forms::Core, Role::Layer { layer, operand }) if layer >= cfg.layers && matches!(operand, Operand::KvB | Operand::IndexQ | Operand::IndexK | Operand::DraftInput) => exact("BF16"),
             (Forms::Expert | Forms::Core | Forms::Head, _) => linear(core_code(&name)),
+            (Forms::Fp8, _) => unreachable!("{name}"),
         };
         records.push((name, layer, record));
     }

@@ -304,7 +304,9 @@ mod policy_lockstep_tests {
                 LingModel::Flash32 => assert_eq!(line.unwrap(), "ling3"),
                 LingModel::Flash33 => {
                     assert_eq!(line.unwrap(), "ling33");
-                    assert!(opened.unwrap().contains("checkpoint view"));
+                    // The vendor's checkpoint is served, so what stops this one is that it has no headers.
+                    let error = opened.unwrap();
+                    assert!(error.starts_with("the checkpoint lacks "), "{error}");
                 }
                 LingModel::Drafter33 => {
                     assert_eq!(line.unwrap_err().to_string(), LING33_DRAFTER);
