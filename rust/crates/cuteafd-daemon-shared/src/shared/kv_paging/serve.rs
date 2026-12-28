@@ -33,7 +33,7 @@ use super::vault::{
     BackingVault, HostDdr5Vault, RemoteVaultCarrier, SparkRdmaVault, SparkVaultRegistry,
     VaultFetchReq, VaultHandle, VaultStoreReq,
 };
-use super::{BackingTier, KvPagingError, KvTierMode};
+use super::{BackingTier, KvPagingError, KvTierMode, TierHealth};
 use crate::shared::prefix::remote_copy::{ProducerReady, RemoteArenaCopyEngine};
 use crate::shared::prefix::HostCopyEngine;
 use cuteafd_core::prefix::SnapshotKind;
@@ -375,7 +375,9 @@ pub struct VaultedSnapshotMeta<M = ()> {
     pub session: Option<String>,
     pub family_meta: M,
     pub approximate_from: Option<usize>,
-    pub has_positional_mark: bool,
+    /// True whenever the family requires positional marks (`layout.mark_bytes > 0`), including
+    /// entries whose mark was dropped/reaped (pages alone cannot synthesize an exact restore).
+    pub requires_positional_mark: bool,
 }
 
 impl<M> From<SnapshotEntryMeta<M>> for VaultedSnapshotMeta<M> {
@@ -389,7 +391,7 @@ impl<M> From<SnapshotEntryMeta<M>> for VaultedSnapshotMeta<M> {
             session: entry.session,
             family_meta: entry.family_meta,
             approximate_from: entry.approximate_from,
-            has_positional_mark: entry.has_positional_mark,
+            requires_positional_mark: entry.requires_positional_mark,
         }
     }
 }
@@ -446,6 +448,9 @@ pub struct StepProgressReport<M = ()> {
     /// State slots previously parked in `pending_cleanup` after cancellation that are now proven
     /// drained and recyclable.
     pub released_state_slots: Vec<i32>,
+    /// Non-fatal incremental eviction error recorded without discarding released slots or
+    /// skipping active restore progression on this tick (Review #5381 I5/I9).
+    pub eviction_error: Option<String>,
 }
 
 impl<M> Default for StepProgressReport<M> {
@@ -455,6 +460,7 @@ impl<M> Default for StepProgressReport<M> {
             retried_unreleased_slots: 0,
             completions: Vec::new(),
             released_state_slots: Vec::new(),
+            eviction_error: None,
         }
     }
 }
@@ -488,6 +494,11 @@ pub struct KvTierServingStats {
     pub shutdown_completed: bool,
 }
 
+/// Maximum bounded retries for a detached [`super::UnreleasedVaultSlot`] whose
+/// `BackingVault::release_slot` keeps failing before abandoning it with an error log so
+/// housekeeping cannot spin forever (Review #5381 I16).
+const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
+
 /// Complete opted-in `#1521` Landing 1 serving runtime owned by the shared scheduler loop.
 pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Default = ()> {
     coordinator: KvTierCoordinator,
@@ -501,8 +512,13 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     meta: BTreeMap<u64, VaultedSnapshotMeta<M>>,
     active_eviction_meta: Option<VaultedSnapshotMeta<M>>,
     /// State slots whose restore cancellation is parked in `pending_cleanup`, paired with their
-    /// held card pages so each slot is released iff its exact pages appear in `released_pages`.
-    pending_slot_releases: BTreeMap<u64, (i32, Vec<u32>)>,
+    /// exact `(page, generation)` frames so reconciliation checks coordinator state directly
+    /// (immune to one-shot `poll_cleanup` consumption by evictions or tier failures!).
+    pending_slot_releases: BTreeMap<u64, (i32, Vec<(u32, u64)>)>,
+    /// State slots permanently unavailable due to unproven DMA quarantine (Review #5381 I17).
+    quarantined_state_slots: BTreeSet<i32>,
+    /// Bounded retry counter per detached unreleased vault slot `(tier, vault_id, slot, gen)`.
+    unreleased_slot_retries: BTreeMap<(BackingTier, u32, u32, u64), u32>,
     max_poll_rounds_per_step: usize,
     next_conversation_id: u64,
     next_step_id: u64,
@@ -558,6 +574,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             meta: BTreeMap::new(),
             active_eviction_meta: None,
             pending_slot_releases: BTreeMap::new(),
+            quarantined_state_slots: BTreeSet::new(),
+            unreleased_slot_retries: BTreeMap::new(),
             max_poll_rounds_per_step: 8,
             next_conversation_id: 1,
             next_step_id: 1,
@@ -599,17 +617,52 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         Arc::clone(&self.scheduler_wakeup)
     }
 
+    /// True if ANY KV tier work (including background housekeeping such as unreleased vault slot
+    /// retries) is pending.
     pub fn has_active_work(&self) -> bool {
-        !self.coordinator.active_restore_ids().is_empty()
-            || self.coordinator.active_eviction().is_some()
+        self.has_blocking_work()
             || self.coordinator.pending_cleanup_count() > 0
             || self.coordinator.unreleased_vault_slot_count() > 0
+    }
+
+    /// True ONLY for work that holds live GPU card pages or can unblock a waiting admission
+    /// (active restores, active eviction, or cleanup batches holding card pages). Excludes
+    /// detached `unreleased_vault_slots` so wedged vault slot release retries can never hang
+    /// `DeferredAdmission` or block clean scheduler shutdown (Review #5381 I16).
+    pub fn has_blocking_work(&self) -> bool {
+        !self.coordinator.active_restore_ids().is_empty()
+            || self.coordinator.active_eviction().is_some()
+            || self.coordinator.pending_cleanup_holding_card_pages_count() > 0
+            || self
+                .coordinator
+                .restoring_conversations()
+                .values()
+                .any(|c| matches!(c.state, RestoreState::Failed { .. }))
     }
 
     /// Number of scheduler state slots currently held in `pending_cleanup` awaiting proven DMA
     /// drain before being returned via [`StepProgressReport::released_state_slots`].
     pub fn pending_slot_release_count(&self) -> usize {
         self.pending_slot_releases.len()
+    }
+
+    /// Records a scheduler state slot as permanently quarantined after unproven DMA failure
+    /// (Review #5381 I17) so admission concurrency accounting never loses track of it.
+    pub fn record_quarantined_state_slot(&mut self, slot: i32) {
+        if slot >= 0 {
+            self.quarantined_state_slots.insert(slot);
+        }
+    }
+
+    /// Number of scheduler state slots permanently quarantined due to unproven DMA failures.
+    pub fn quarantined_state_slot_count(&self) -> usize {
+        self.quarantined_state_slots.len()
+    }
+
+    /// Total scheduler state slots currently unavailable to `free_slots` (both draining cleanup
+    /// slots and permanently quarantined slots).
+    pub fn unavailable_state_slot_count(&self) -> usize {
+        self.pending_slot_releases.len() + self.quarantined_state_slots.len()
     }
 
     pub fn stats_snapshot(&self) -> KvTierServingStats {
@@ -711,13 +764,77 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     fn prune_stale_meta(&mut self) {
+        // Review #5381 I10: retain metadata for BOTH live vaulted snapshots AND snapshots
+        // referenced by in-flight restoring conversations (e.g. during transient `release_slot`
+        // retry after `complete_restore_and_release_vault_slots` detached the snapshot from
+        // `vaulted`).
         let live: BTreeSet<u64> = self
             .coordinator
             .vaulted_snapshots()
             .keys()
             .copied()
+            .chain(
+                self.coordinator
+                    .restoring_conversations()
+                    .values()
+                    .map(|c| c.snapshot_id),
+            )
             .collect();
         self.meta.retain(|id, _| live.contains(id));
+    }
+
+    /// Reconciles `pending_slot_releases` directly against coordinator state (`pending_cleanup`
+    /// held frames + `FrameFenceTracker`) rather than one-shot `poll_cleanup` return values, so
+    /// cleanup drained by evictions or tier failures never leaks state slots (Review #5381 I8).
+    fn reconcile_pending_slot_releases(&mut self) -> Vec<i32> {
+        if self.pending_slot_releases.is_empty() {
+            return Vec::new();
+        }
+        let held_frames = self.coordinator.pending_cleanup_held_frames();
+        let mut released = Vec::new();
+        let entries = std::mem::take(&mut self.pending_slot_releases);
+        for (conv_id, (slot, frames)) in entries {
+            let still_in_cleanup = self.coordinator.has_pending_cleanup_for_conversation(conv_id)
+                || frames.iter().any(|f| held_frames.contains(f));
+            if still_in_cleanup {
+                self.pending_slot_releases.insert(conv_id, (slot, frames));
+            } else if !self.coordinator.fences().all_recyclable(&frames) {
+                if slot >= 0 {
+                    self.quarantined_state_slots.insert(slot);
+                }
+            } else if slot >= 0 {
+                released.push(slot);
+            }
+        }
+        released
+    }
+
+    /// Sweeps ALL conversations in `restoring_conversations()` that have transitioned to
+    /// `RestoreState::Failed` (including those failed by eviction-side or cleanup-side
+    /// `on_tier_failure` calls!) into `completions` via `finish_restore` (Review #5381 B1).
+    fn drain_failed_restores(&mut self, completions: &mut Vec<RestoreCompletion<M>>) {
+        let failed: Vec<(u64, u64, BackingTier, bool, String)> = self
+            .coordinator
+            .restoring_conversations()
+            .iter()
+            .filter_map(|(&conv_id, c)| match &c.state {
+                RestoreState::Failed { quiescent, reason } => {
+                    Some((conv_id, c.snapshot_id, c.tier, *quiescent, reason.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (conv_id, snapshot_id, tier, quiescent, reason) in failed {
+            if self.coordinator.finish_restore(conv_id).is_some() {
+                completions.push(RestoreCompletion::Failed {
+                    conversation_id: conv_id,
+                    snapshot_id,
+                    tier,
+                    quiescent,
+                    reason,
+                });
+            }
+        }
     }
 
     fn tier_has_free_capacity_for_unit(
@@ -871,28 +988,32 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         })
     }
 
-    /// **Zero-pressure fast path + pressure-triggered exclusive eviction:**
+    /// **Zero-pressure fast path + pressure-triggered exclusive eviction (per-half parity aware):**
     ///
     /// - Returns [`EvictStepResult::Sufficient`] immediately with **zero** vault ops whenever
-    ///   `cache.pool().free() >= needed_pages`.
+    ///   both halves of `cache.pool().free_halves()` satisfy `needed_halves`.
     /// - Under GPU KV pressure, vaults inactive `sole_owner_pages` snapshots Spark-first (or DDR5
     ///   fallback within `HOST_CACHE_BYTES`), preserving exact metadata (`After`, `MediaSpan`,
     ///   `PrefixIdentity`, `family_meta`), freeing GPU frames strictly after completion fences,
     ///   and cleanly dropping inactive card snapshots if all vaults are down or un-droppable.
-    pub fn ensure_free_pages<F: PrefixFamily<M>>(
+    pub fn ensure_free_halves<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
-        needed_pages: usize,
+        needed_halves: [usize; 2],
         keep: Option<EntryId>,
     ) -> Result<EvictStepResult, KvPagingError> {
+        let satisfied = |c: &PrefixCache<E, M>| {
+            let free = c.pool().free_halves();
+            free[0] >= needed_halves[0] && free[1] >= needed_halves[1]
+        };
         // Fast path: zero overhead and zero vault work when everything fits on GPU!
-        if cache.pool().free() >= needed_pages {
+        if satisfied(cache) {
             return Ok(EvictStepResult::Sufficient);
         }
 
-        while cache.pool().free() < needed_pages {
-            match self.evict_one_inactive_step(cache, family, keep)? {
+        while !satisfied(cache) {
+            match self.evict_one_inactive_step_in_bank(cache, family, None, keep)? {
                 SingleEvictProgress::Progressed => continue,
                 SingleEvictProgress::InProgress => {
                     self.sync_pending_flag(cache);
@@ -916,34 +1037,60 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         Ok(EvictStepResult::Sufficient)
     }
 
-    /// Vaults one inactive snapshot BEFORE `PrefixCache::capture_media` would silently drop the
-    /// oldest entry due to a full bank (`retained_bank_entries(kind) >= max_entries`). No-op when
-    /// the bank has room (`zero overhead` when everything fits!).
+    /// Convenience wrapper over [`Self::ensure_free_halves`] for `needed_pages` starting at
+    /// logical position 0 (correctly split per-half for parity pools via `pool().need_for`).
+    pub fn ensure_free_pages<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        needed_pages: usize,
+        keep: Option<EntryId>,
+    ) -> Result<EvictStepResult, KvPagingError> {
+        let need_halves = cache.pool().need_for(0..needed_pages).0;
+        self.ensure_free_halves(cache, family, need_halves, keep)
+    }
+
+    /// Vaults one inactive snapshot strictly from the `kind` bank (`Prompt` or `Turn`) BEFORE
+    /// `PrefixCache::capture_media` would silently drop the oldest entry in that bank due to
+    /// `retained_bank_entries(kind) >= max_entries`. No-op returning `EvictStepResult::Sufficient`
+    /// when the bank has room (`zero overhead` when everything fits!).
     pub fn ensure_capture_room<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
         kind: SnapshotKind,
-    ) -> Result<(), KvPagingError> {
+    ) -> Result<EvictStepResult, KvPagingError> {
         if cache.max_entries() == 0 || cache.retained_bank_entries(kind) < cache.max_entries() {
-            return Ok(());
+            return Ok(EvictStepResult::Sufficient);
         }
-        let _ = self.evict_one_inactive_step(cache, family, None)?;
+        // If an incremental eviction is already in progress for another bank, let it continue
+        // rather than colliding; otherwise strictly target the full `kind` bank (Review #5381 I4).
+        let res = match self.evict_one_inactive_step_in_bank(cache, family, Some(kind), None)? {
+            SingleEvictProgress::Progressed => EvictStepResult::Sufficient,
+            SingleEvictProgress::InProgress => EvictStepResult::InProgress,
+            SingleEvictProgress::NoVictim => EvictStepResult::NoEvictableVictim,
+            SingleEvictProgress::RolledBack(reason) => EvictStepResult::RolledBack { reason },
+        };
         self.sync_pending_flag(cache);
         self.refresh_accounting(cache);
-        Ok(())
+        Ok(res)
     }
 
-    fn evict_one_inactive_step<F: PrefixFamily<M>>(
+    fn evict_one_inactive_step_in_bank<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
+        bank: Option<SnapshotKind>,
         keep: Option<EntryId>,
     ) -> Result<SingleEvictProgress, KvPagingError> {
         let Some(target_tier) = self.choose_eviction_tier(cache) else {
             // Every backing tier is Down: drop the inactive card snapshot cleanly so GPU serving
             // never jams and running requests are never touched.
-            let Some(victim) = cache.freeing_victim_snapshot(keep) else {
+            let victim = match bank {
+                Some(kind) => cache.freeing_victim_snapshot_in_bank(kind, keep),
+                None => cache.freeing_victim_snapshot(keep),
+            };
+            let Some(victim) = victim else {
                 return Ok(SingleEvictProgress::NoVictim);
             };
             cache
@@ -953,7 +1100,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         };
 
         if self.coordinator.active_eviction().is_none() {
-            let Some(victim) = cache.freeing_victim_snapshot(keep) else {
+            let victim = match bank {
+                Some(kind) => cache.freeing_victim_snapshot_in_bank(kind, keep),
+                None => cache.freeing_victim_snapshot(keep),
+            };
+            let Some(victim) = victim else {
                 return Ok(SingleEvictProgress::NoVictim);
             };
             self.active_eviction_meta = cache
@@ -973,10 +1124,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .expect("selected fallback tier must exist")
         };
         let mut handle = DynVaultHandle(vault_box);
-        let outcome = coord.evict_inactive_snapshot_to_vault(
+        let outcome = coord.evict_inactive_snapshot_to_vault_in_bank(
             cache,
             family,
             &mut handle,
+            bank,
             keep,
             &leg_specs,
             |unit_pages, legs| mapper.build_store_reqs(target_tier, unit_pages, legs),
@@ -1026,6 +1178,31 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         &frames,
                         &[],
                     );
+                    return Ok(SingleEvictProgress::RolledBack(reason));
+                }
+                // If the vault transitioned to `TierHealth::Down` during a quiescent transport
+                // rollback (`CancelOutcome::DrainedClean`), propagate `handle_tier_failure` now
+                // so the failed tier is isolated and eviction continues cleanly on fallback/drop.
+                let mut vault_down: Option<(bool, String)> = None;
+                let _ = self.with_tier_vault(cache, target_tier, |_, v| {
+                    if let TierHealth::Down { quiescent, reason } = v.health() {
+                        vault_down = Some((*quiescent, reason.clone()));
+                    }
+                    Ok(())
+                });
+                if let Some((quiescent, down_reason)) = vault_down {
+                    let _ = self.handle_tier_failure(
+                        cache,
+                        family,
+                        target_tier,
+                        quiescent,
+                        &down_reason,
+                        &[],
+                        &[],
+                    );
+                    if quiescent {
+                        return Ok(SingleEvictProgress::Progressed);
+                    }
                 }
                 Ok(SingleEvictProgress::RolledBack(reason))
             }
@@ -1086,29 +1263,30 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 continue;
             }
             let exact_whole_prompt = resume == tokens.len();
-            if let Some(meta) = self.meta.get(&snapshot_id) {
-                if &meta.identity != identity {
-                    continue;
-                }
-                if mark_bytes > 0 && meta.has_positional_mark {
-                    // Positional mark families require a mark restore source; pages alone cannot
-                    // synthesize an exact positional mark.
-                    continue;
-                }
-                if exact_whole_prompt && !meta.after.serves(sampled) {
-                    continue;
-                }
-                if !spans_match_prefix(resume, &meta.media, media) {
-                    continue;
-                }
-                if let Some(check) = compatible {
-                    if !check(&meta.family_meta, resume) {
-                        continue;
-                    }
-                }
-            } else if exact_whole_prompt || !media.is_empty() || mark_bytes > 0 {
-                // Without metadata we cannot serve whole-prompt logits, media, or marks safely.
+            // Review #5381 I12: fail closed if metadata is missing — never serve a vaulted
+            // snapshot without verified PrefixIdentity, media spans, mark requirement, and family
+            // compatibility metadata.
+            let Some(meta) = self.meta.get(&snapshot_id) else {
                 continue;
+            };
+            if &meta.identity != identity {
+                continue;
+            }
+            // Review #5381 I7: reject any mark-bearing family snapshot (including entries whose
+            // mark was dropped/reaped) because pages alone cannot synthesize exact positional marks.
+            if mark_bytes > 0 || meta.requires_positional_mark {
+                continue;
+            }
+            if exact_whole_prompt && !meta.after.serves(sampled) {
+                continue;
+            }
+            if !spans_match_prefix(resume, &meta.media, media) {
+                continue;
+            }
+            if let Some(check) = compatible {
+                if !check(&meta.family_meta, resume) {
+                    continue;
+                }
             }
             let rank = (
                 resume,
@@ -1170,22 +1348,62 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return Ok(BeginRestoreOutcome::Waiting);
         };
 
-        // Ensure `admitted_pages` are physically free by vaulting inactive card snapshots first!
-        if cache.pool().free() < admitted_pages {
-            match self.ensure_free_pages(cache, family, admitted_pages, None)? {
-                EvictStepResult::Sufficient => {}
-                EvictStepResult::InProgress => return Ok(BeginRestoreOutcome::Waiting),
-                EvictStepResult::NoEvictableVictim | EvictStepResult::RolledBack { .. } => {
+        // Review #5381 I11/I13: pre-pin `snapshot_id` BEFORE calling `ensure_free_halves` so a
+        // full vault can NEVER LRU-drop the very snapshot we are making card room to restore!
+        if !self.coordinator.try_pin_vaulted_snapshot(snapshot_id) {
+            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+        }
+
+        // Ensure `admitted_pages` are physically free per-half by vaulting inactive card snapshots
+        // first! Always release our pre-pin on EVERY non-admitted path and right before
+        // `admit_returning_restore`.
+        let need_halves = cache.pool().need_for(0..admitted_pages).0;
+        let free_h = cache.pool().free_halves();
+        if free_h[0] < need_halves[0] || free_h[1] < need_halves[1] {
+            let evict_res = self.ensure_free_halves(cache, family, need_halves, None);
+            match evict_res {
+                Ok(EvictStepResult::Sufficient) => {}
+                Ok(EvictStepResult::InProgress) => {
+                    self.coordinator.unpin_vaulted_snapshot(snapshot_id);
+                    return Ok(BeginRestoreOutcome::Waiting);
+                }
+                Ok(EvictStepResult::NoEvictableVictim) => {
+                    self.coordinator.unpin_vaulted_snapshot(snapshot_id);
                     if !self.coordinator.vaulted_snapshots().contains_key(&snapshot_id) {
-                        return Err(KvPagingError::Rejected(format!(
-                            "vaulted snapshot {snapshot_id} is no longer available"
-                        )));
+                        return Ok(BeginRestoreOutcome::SnapshotUnavailable);
                     }
-                    if cache.pool().free() < admitted_pages {
+                    let now_h = cache.pool().free_halves();
+                    if now_h[0] < need_halves[0] || now_h[1] < need_halves[1] {
                         return Ok(BeginRestoreOutcome::Waiting);
                     }
                 }
+                Ok(EvictStepResult::RolledBack { .. }) => {
+                    self.coordinator.unpin_vaulted_snapshot(snapshot_id);
+                    if !self.coordinator.vaulted_snapshots().contains_key(&snapshot_id) {
+                        return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+                    }
+                    let now_h = cache.pool().free_halves();
+                    if now_h[0] < need_halves[0] || now_h[1] < need_halves[1] {
+                        // Eviction rolled back without freeing enough card halves for a vaulted
+                        // restore: signal `SnapshotUnavailable` so the scheduler falls through to
+                        // normal card/cold `reserve.admit` (which either defers under active work
+                        // or drops local card snapshots cleanly when idle) instead of spuriously
+                        // returning `PromptTooLong`.
+                        return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+                    }
+                }
+                Err(err) => {
+                    self.coordinator.unpin_vaulted_snapshot(snapshot_id);
+                    return Err(err);
+                }
             }
+        }
+        // Release our pre-pin right before `admit_returning_restore` (which takes the official pin).
+        self.coordinator.unpin_vaulted_snapshot(snapshot_id);
+        // If a tier failure during `ensure_free_halves` dropped `snapshot_id`, signal cleanly so
+        // the scheduler can fall back to cold prefill instead of failing a cold-servable request!
+        if !self.coordinator.vaulted_snapshots().contains_key(&snapshot_id) {
+            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
         }
 
         // Snapshot `Room` strictly BEFORE allocating destination card pages so `KvReserve::admit`
@@ -1255,22 +1473,58 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache: &mut PrefixCache<E, M>,
         family: &F,
     ) -> Result<CancelOutcome, KvPagingError> {
-        let Some(tier) = self
+        let tracked_frames: Vec<(u32, u64)> = card_pages
+            .iter()
+            .map(|&p| (p, u64::from(cache.pool().generation(p))))
+            .collect();
+
+        let conv_info = self
             .coordinator
             .restoring_conversations()
             .get(&conversation_id)
-            .map(|c| c.tier)
-        else {
-            // Already reaped/failed; release pages only if not quarantined.
-            let frames: Vec<(u32, u64)> = card_pages
-                .iter()
-                .map(|&p| (p, u64::from(cache.pool().generation(p))))
-                .collect();
-            if self.coordinator.fences().all_recyclable(&frames) {
+            .map(|c| (c.tier, c.state.clone()));
+
+        let tier = match conv_info {
+            None => {
+                // Already reaped/failed; release pages only if not quarantined.
+                if self.coordinator.fences().all_recyclable(&tracked_frames) {
+                    let _ = cache.release(family, &card_pages);
+                    return Ok(CancelOutcome::DrainedClean);
+                }
+                self.record_quarantined_state_slot(slot);
+                return Ok(CancelOutcome::Quarantined {
+                    frames: tracked_frames,
+                });
+            }
+            // Review #5381 B1: if an eviction/cleanup-side `on_tier_failure` already moved this
+            // conversation to `Failed` before the client disconnected, reap it cleanly here rather
+            // than calling `cancel_restore_with_cache` (which rejects non-Restoring entries!).
+            Some((_, RestoreState::Failed { quiescent, .. })) => {
+                let _ = self.coordinator.finish_restore(conversation_id);
+                if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
+                    let _ = cache.release(family, &card_pages);
+                    self.prune_stale_meta();
+                    self.sync_pending_flag(cache);
+                    self.refresh_accounting(cache);
+                    return Ok(CancelOutcome::DrainedClean);
+                }
+                self.record_quarantined_state_slot(slot);
+                self.prune_stale_meta();
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
+                return Ok(CancelOutcome::Quarantined {
+                    frames: tracked_frames,
+                });
+            }
+            Some((_, RestoreState::Ready)) => {
+                let _ = self.coordinator.finish_restore(conversation_id);
                 let _ = cache.release(family, &card_pages);
+                self.prune_stale_meta();
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
                 return Ok(CancelOutcome::DrainedClean);
             }
-            return Ok(CancelOutcome::Quarantined { frames });
+            Some((tier, RestoreState::Restoring)) => tier,
         };
 
         let max_poll_rounds = self.max_poll_rounds_per_step;
@@ -1283,28 +1537,55 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .ok_or_else(|| KvPagingError::InvalidConfig(format!("missing vault for {tier:?}")))?
         };
         let mut handle = DynVaultHandle(vault_box);
-        let tracked_pages = card_pages.clone();
-        let outcome = coord.cancel_restore_with_cache(
+        match coord.cancel_restore_with_cache(
             conversation_id,
             cache,
             family,
             card_pages,
             &mut handle,
             max_poll_rounds,
-        )?;
-        if matches!(outcome, CancelOutcome::PendingCleanup { .. }) && slot >= 0 {
-            self.pending_slot_releases
-                .insert(conversation_id, (slot, tracked_pages));
+        ) {
+            Ok(outcome) => {
+                match &outcome {
+                    CancelOutcome::PendingCleanup { .. } if slot >= 0 => {
+                        self.pending_slot_releases
+                            .insert(conversation_id, (slot, tracked_frames));
+                    }
+                    CancelOutcome::Quarantined { .. } => {
+                        self.record_quarantined_state_slot(slot);
+                    }
+                    _ => {}
+                }
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
+                Ok(outcome)
+            }
+            Err(err) => {
+                // Review #5381 I3/I17: `cancel_restore_with_cache` may have already parked the
+                // pages in `pending_cleanup` (e.g. on `tx.poll` error or dirty `family.drain()`).
+                // Track the slot cleanly so it either recovers on drain or accounts as quarantined!
+                let held_frames = self.coordinator.pending_cleanup_held_frames();
+                let parked = self.coordinator.has_pending_cleanup_for_conversation(conversation_id)
+                    || tracked_frames.iter().any(|f| held_frames.contains(f));
+                if parked && slot >= 0 {
+                    self.pending_slot_releases
+                        .insert(conversation_id, (slot, tracked_frames));
+                } else {
+                    self.record_quarantined_state_slot(slot);
+                }
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
+                Err(err)
+            }
         }
-        self.sync_pending_flag(cache);
-        self.refresh_accounting(cache);
-        Ok(outcome)
     }
 
     /// Executes one non-blocking progression pass across:
-    /// 1. Pending cleanup & `UnreleasedVaultSlot` retries on primary + fallback vaults
-    /// 2. Any in-progress incremental multi-unit eviction
+    /// 1. Pending cleanup & bounded `UnreleasedVaultSlot` retries on primary + fallback vaults
+    /// 2. Any in-progress incremental multi-unit eviction (never dropping already-released slots!)
     /// 3. All active returning-conversation restores (`max_restore_units_per_step` per conversation)
+    /// 4. Reconciliation of `pending_slot_releases` and sweep of any `Failed` restores (from
+    ///    eviction/cleanup/restore tier failures) so zero requests hang and zero slots leak!
     ///
     /// Never blocks active decode steps on the card!
     pub fn poll_and_step<F: PrefixFamily<M>>(
@@ -1313,6 +1594,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         family: &F,
     ) -> Result<StepProgressReport<M>, KvPagingError> {
         let mut report = StepProgressReport::default();
+
+        // Review #5381 B1 + I8: sweep any restores already failed by an earlier eviction/cleanup
+        // tier failure AND reconcile any slots whose cleanup already drained outside poll_and_step.
+        self.drain_failed_restores(&mut report.completions);
+        report
+            .released_state_slots
+            .extend(self.reconcile_pending_slot_releases());
 
         // 1. Poll cleanup & retry detached `UnreleasedVaultSlot`s on every attached tier.
         let tiers: Vec<BackingTier> = std::iter::once(self.primary.backing_tier())
@@ -1325,7 +1613,6 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             {
                 continue;
             }
-            let before_pending = self.coordinator.pending_cleanup_count();
             let coord = &mut self.coordinator;
             let vault_box: &mut dyn ServingVault<E, M> = if self.primary.backing_tier() == tier {
                 &mut *self.primary
@@ -1339,27 +1626,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 Ok(rep) => {
                     report.cleanup.drained_clean += rep.drained_clean;
                     report.cleanup.quarantined += rep.quarantined;
-                    report.cleanup.newly_quarantined_frames.extend(rep.newly_quarantined_frames.iter().copied());
-                    report.cleanup.released_pages.extend(rep.released_pages.iter().copied());
-                    if before_pending > 0 && !self.pending_slot_releases.is_empty() {
-                        let released_set: BTreeSet<u32> =
-                            rep.released_pages.iter().copied().collect();
-                        let quarantined_pages: BTreeSet<u32> = rep
-                            .newly_quarantined_frames
-                            .iter()
-                            .map(|&(p, _)| p)
-                            .collect();
-                        let entries = std::mem::take(&mut self.pending_slot_releases);
-                        for (conv_id, (slot, pages)) in entries {
-                            if !pages.is_empty() && pages.iter().all(|p| released_set.contains(p)) {
-                                report.released_state_slots.push(slot);
-                            } else if pages.iter().any(|p| quarantined_pages.contains(p)) {
-                                // Permanently quarantined: drop slot tracking without returning slot!
-                            } else {
-                                self.pending_slot_releases.insert(conv_id, (slot, pages));
-                            }
-                        }
-                    }
+                    report
+                        .cleanup
+                        .newly_quarantined_frames
+                        .extend(rep.newly_quarantined_frames.iter().copied());
+                    report
+                        .cleanup
+                        .released_pages
+                        .extend(rep.released_pages.iter().copied());
                 }
                 Err(KvPagingError::Transport { quiescent, reason }) => {
                     let _ = self.handle_tier_failure(cache, family, tier, quiescent, &reason, &[], &[]);
@@ -1369,27 +1643,67 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 }
             }
             // Retry any detached unreleased vault slots on this tier (skipping slots owned by an
-            // actively restoring conversation, which retries them inside step_restore_nonblocking).
-            let has_detached_unreleased = self
+            // actively restoring conversation, which retries them inside step_restore_nonblocking),
+            // bounding persistent release failures so housekeeping never spins forever (I16).
+            let detached_before: Vec<(u32, u32, u64)> = self
                 .coordinator
                 .unreleased_vault_slots()
                 .iter()
-                .any(|u| u.tier == tier && u.conversation_id.is_none());
-            if has_detached_unreleased {
+                .filter(|u| u.tier == tier && u.conversation_id.is_none())
+                .map(|u| (u.vault_id, u.slot, u.generation))
+                .collect();
+            if !detached_before.is_empty() {
                 let res = self.with_tier_vault(cache, tier, |coord, vault| {
                     coord.retry_unreleased_vault_slots(vault)
                 });
                 if let Ok(released) = res {
                     report.retried_unreleased_slots += released;
                 }
+                let still_detached: BTreeSet<(u32, u32, u64)> = self
+                    .coordinator
+                    .unreleased_vault_slots()
+                    .iter()
+                    .filter(|u| u.tier == tier && u.conversation_id.is_none())
+                    .map(|u| (u.vault_id, u.slot, u.generation))
+                    .collect();
+                for (vid, slot, gen) in detached_before {
+                    let key = (tier, vid, slot, gen);
+                    if !still_detached.contains(&(vid, slot, gen)) {
+                        self.unreleased_slot_retries.remove(&key);
+                    } else {
+                        let count = self.unreleased_slot_retries.entry(key).or_insert(0);
+                        *count += 1;
+                        if *count >= MAX_UNRELEASED_SLOT_RETRIES {
+                            tracing::error!(
+                                tier = tier.label(),
+                                vault_id = vid,
+                                slot,
+                                generation = gen,
+                                retries = *count,
+                                "abandoning permanently wedged detached unreleased vault slot after bounded retries"
+                            );
+                            self.coordinator
+                                .abandon_detached_unreleased_slot(tier, vid, slot, gen);
+                            self.unreleased_slot_retries.remove(&key);
+                        }
+                    }
+                }
             }
         }
         report.cleanup.remaining = self.coordinator.pending_cleanup_count();
 
         // 2. Advance any in-progress incremental multi-unit eviction by one bounded step.
+        // Review #5381 I5/I9: NEVER `?` out here — log and record any eviction error so already
+        // released state slots and step 3 active restores are NEVER lost on this tick!
         if self.coordinator.active_eviction().is_some() {
-            let _ = self.evict_one_inactive_step(cache, family, None)?;
+            if let Err(err) = self.evict_one_inactive_step_in_bank(cache, family, None, None) {
+                tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
+                report.eviction_error = Some(err.to_string());
+            }
         }
+
+        // Sweep any restores failed by cleanup/eviction tier failures BEFORE step 3.
+        self.drain_failed_restores(&mut report.completions);
 
         // 3. Advance all active returning-conversation restores non-blocking.
         let restore_ids = self.coordinator.active_restore_ids();
@@ -1471,7 +1785,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                             .get(&conv_id)
                             .map(|c| c.destination_frames.clone())
                             .unwrap_or_default();
-                        let failure_report = self.handle_tier_failure(
+                        let _ = self.handle_tier_failure(
                             cache,
                             family,
                             tier,
@@ -1480,25 +1794,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                             &dest_frames,
                             &[],
                         );
-                        let mut failed_ids = failure_report.failed_conversations;
-                        if !failed_ids.contains(&conv_id) {
-                            failed_ids.push(conv_id);
-                        }
-                        for failed_id in failed_ids {
-                            if let Some(conv) = self.coordinator.finish_restore(failed_id) {
-                                self.meta.remove(&conv.snapshot_id);
-                                report.completions.push(RestoreCompletion::Failed {
-                                    conversation_id: failed_id,
-                                    snapshot_id: conv.snapshot_id,
-                                    tier,
-                                    quiescent: false,
-                                    reason: reason.clone(),
-                                });
-                            }
-                        }
+                        self.drain_failed_restores(&mut report.completions);
                     } else {
                         let _ = self.coordinator.finish_restore(conv_id);
-                        self.meta.remove(&snapshot_id);
                         report.completions.push(RestoreCompletion::Failed {
                             conversation_id: conv_id,
                             snapshot_id,
@@ -1518,7 +1816,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         .get(&conv_id)
                         .map(|c| c.destination_frames.clone())
                         .unwrap_or_default();
-                    let failure_report = self.handle_tier_failure(
+                    let _ = self.handle_tier_failure(
                         cache,
                         family,
                         tier,
@@ -1527,20 +1825,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         &dest_frames,
                         &[],
                     );
-                    for failed_id in failure_report.failed_conversations {
-                        let snap = self
-                            .coordinator
-                            .finish_restore(failed_id)
-                            .map_or(snapshot_id, |c| c.snapshot_id);
-                        self.meta.remove(&snap);
-                        report.completions.push(RestoreCompletion::Failed {
-                            conversation_id: failed_id,
-                            snapshot_id: snap,
-                            tier,
-                            quiescent,
-                            reason: reason.clone(),
-                        });
-                    }
+                    self.drain_failed_restores(&mut report.completions);
                 }
                 Err(err) => {
                     // Preserve `Restoring` state when unreleased vault slots remain (transient
@@ -1568,7 +1853,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         });
                         let quiescent = matches!(cancel_out, Ok(CancelOutcome::DrainedClean));
                         let _ = self.coordinator.finish_restore(conv_id);
-                        self.meta.remove(&snapshot_id);
+                        // Review #5381 I12: do NOT call `self.meta.remove(&snapshot_id)` here!
+                        // On `DrainedClean`, `snapshot_id` remains live and unpinned in `vaulted`;
+                        // `prune_stale_meta()` below removes metadata iff the snapshot is gone.
                         report.completions.push(RestoreCompletion::Failed {
                             conversation_id: conv_id,
                             snapshot_id,
@@ -1581,6 +1868,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
         }
 
+        // Final sweep & state-slot reconciliation (catches anything drained/failed in steps 1-3!).
+        self.drain_failed_restores(&mut report.completions);
+        report
+            .released_state_slots
+            .extend(self.reconcile_pending_slot_releases());
+        report.cleanup.remaining = self.coordinator.pending_cleanup_count();
         self.prune_stale_meta();
         self.sync_pending_flag(cache);
         self.refresh_accounting(cache);
@@ -1629,6 +1922,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         affected_frames: &[(u32, u64)],
         affected_buffers: &[u64],
     ) -> TierFailureReport {
+        // Review #5381 B2: capture any active eviction frames on `tier` BEFORE `on_tier_failure`
+        // consumes `active_eviction`, so non-quiescent failure unlinks any retained snapshot
+        // referencing quarantined frames from `PrefixCache`.
+        let active_evict_pages: Vec<u32> = if !quiescent {
+            self.coordinator
+                .active_eviction()
+                .filter(|a| a.tier == tier)
+                .map(|a| a.unit_frames.iter().map(|&(p, _)| p).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let report = self
             .with_tier_vault(cache, tier, |coord, vault| {
                 Ok(coord.on_tier_failure(
@@ -1648,6 +1953,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 quarantined_frames: self.coordinator.fences().quarantined_frame_count(),
                 quarantined_buffers: self.coordinator.fences().quarantined_buffer_count(),
             });
+        if !quiescent {
+            let mut bad_pages: Vec<u32> = affected_frames.iter().map(|&(p, _)| p).collect();
+            bad_pages.extend(active_evict_pages);
+            cache.unlink_snapshots_referencing_pages(family, &bad_pages);
+        }
         self.prune_stale_meta();
         if quiescent {
             let coord = &mut self.coordinator;
@@ -1813,6 +2123,10 @@ pub enum BeginRestoreOutcome<P> {
         card_pages: Vec<u32>,
     },
     Waiting,
+    /// The matched vaulted snapshot is no longer available (e.g. already pinned by another restore
+    /// or dropped by a tier failure while making card room); caller should fall through cleanly to
+    /// normal card/cold admission rather than failing the request (Review #5381 I11/I13).
+    SnapshotUnavailable,
 }
 
 enum SingleEvictProgress {

@@ -3394,3 +3394,125 @@ fn freeing_victim_snapshot_includes_exclusive_mark_pages_and_excludes_shared_mar
     pc.clear(&fake).unwrap();
     assert_eq!(pc.pool().free(), pc.pool().capacity());
 }
+
+/// Review #5381 I2, I4, I7, B2:
+/// - `peek_device_hit_entry` respects `compatible` filter & `PrefixIdentity` and matches admission.
+/// - `snapshot_entry_meta` sets `requires_positional_mark = true` for mark families even after
+///   `drop_marks_for_test` reaps `entry.mark`.
+/// - `freeing_victim_snapshot_in_bank` selects strictly within the requested bank.
+/// - `unlink_snapshots_referencing_pages` removes entries referencing quarantined pages while
+///   keeping those pages permanently non-free.
+#[test]
+fn peek_compatible_identity_requires_mark_after_drop_bank_victim_and_unlink_quarantined() {
+    let fake = Fake::new(32, 4, 8);
+    let mut pc = cache(&fake, 8, 0);
+
+    // 1. Capture shallower (8 tok, Prompt) and deeper (12 tok, Turn) on the same prefix.
+    let shallow = seq(700, 2 * ROWS);
+    let deep = seq(700, 3 * ROWS);
+    let query = seq(700, 4 * ROWS);
+
+    let mut p1 = pc
+        .admit(&fake, &shallow, shallow.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l1 = fake.forward(&mut p1, &shallow).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Prompt, &shallow, &p1, After::from_logits(&l1, false))
+        .unwrap());
+    pc.release(&fake, &p1.pages).unwrap();
+
+    pc.tick();
+    let mut p2 = pc
+        .admit(&fake, &deep, deep.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l2 = fake.forward(&mut p2, &deep).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Turn, &deep, &p2, After::from_logits(&l2, false))
+        .unwrap());
+    pc.release(&fake, &p2.pages).unwrap();
+
+    // I2: Without filter, peek picks the deeper 12-tok Turn snapshot.
+    let id_ref = fake.record_format();
+    let (deep_id, deep_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+        .expect("unfiltered peek hits deep");
+    assert_eq!(deep_resume, 3 * ROWS);
+
+    // With a compatibility filter rejecting frontier == 12, peek MUST pick the shallower 8-tok
+    // compatible ancestor — matching `admit_native_compatible`!
+    let only_shallow = |_: &(), frontier: usize| frontier <= 2 * ROWS;
+    let (shallow_id, shallow_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, Some(&only_shallow), Some(&id_ref))
+        .expect("filtered peek must fall back to shallower compatible ancestor");
+    assert_eq!(shallow_resume, 2 * ROWS);
+    assert_ne!(shallow_id, deep_id);
+
+    // Mismatched PrefixIdentity MUST return None!
+    let foreign_id = cuteafd_core::PrefixIdentity::new("foreign_schema", fake.record_format().kv);
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&foreign_id))
+            .is_none(),
+        "mismatched PrefixIdentity must not peek a hit"
+    );
+
+    // Verify admission picks the exact same shallow resume under the filter.
+    let admitted = pc
+        .admit_native_compatible(
+            &fake,
+            &query,
+            &query,
+            &[],
+            query.len(),
+            true,
+            Some(&only_shallow),
+            |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 },
+        )
+        .unwrap();
+    assert_eq!(admitted.resume, shallow_resume);
+    pc.release(&fake, &admitted.placement.pages).unwrap();
+
+    // I4: Prompt is older than Turn, yet `freeing_victim_snapshot_in_bank(Turn)` MUST pick Turn!
+    let turn_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None).unwrap();
+    assert_eq!(turn_victim.id, deep_id);
+    assert_eq!(turn_victim.kind, SnapshotKind::Turn);
+    let prompt_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Prompt, None).unwrap();
+    assert_eq!(prompt_victim.id, shallow_id);
+    assert_eq!(prompt_victim.kind, SnapshotKind::Prompt);
+
+    // I7: Mark family with dropped marks (`drop_marks_for_test`) MUST still report
+    // `requires_positional_mark == true`!
+    assert!(pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark);
+    assert!(pc.drop_marks_for_test(&fake) >= 2);
+    assert!(
+        pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark,
+        "dropped mark on mark-bearing family must still set requires_positional_mark=true"
+    );
+
+    // B2: `unlink_snapshots_referencing_pages` removes all entries holding quarantined page while
+    // keeping that page permanently allocated (refs >= 1, not in free).
+    let quarantined_page = turn_victim.pages[0];
+    let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[quarantined_page]);
+    assert_eq!(unlinked, 2, "both shallow and deep shared page 0 and must be unlinked");
+    assert_eq!(pc.retained_entry_count(), 0);
+    assert!(
+        pc.pool().refs(quarantined_page) >= 1,
+        "quarantined page must NOT return to pool free list"
+    );
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+            .is_none(),
+        "unlinked quarantined snapshots must never match future lookups"
+    );
+}

@@ -810,3 +810,84 @@ fn the_largest_prompt_matches_every_admission_when_admission_is_not_monotonic() 
 fn every(a: [usize; 2], b: [usize; 4], c: [usize; 3], d: [usize; 3]) -> impl Iterator<Item = (usize, usize, usize, usize)> {
     a.into_iter().flat_map(move |a| b.into_iter().flat_map(move |b| c.into_iter().flat_map(move |c| d.into_iter().map(move |d| (a, b, c, d)))))
 }
+
+/// Review #5381 I1 + N1: `pending_top_up_halves` must share the exact planning loop with `round`
+/// and preserve per-half parity shortages, shared pages, draft credit, and refused candidates.
+#[test]
+fn pending_top_up_halves_matches_round_grants_across_parity_shared_draft_and_refused() {
+    struct TestLedger {
+        live: Vec<(Demand<'static>, bool)>,
+        room: Room,
+        granted_halves: [usize; 2],
+    }
+    impl Ledger for TestLedger {
+        fn room(&self) -> Room { self.room }
+        fn settled(&self) -> bool { true }
+        fn demands(&self) -> (Vec<Demand<'_>>, Vec<bool>) {
+            (
+                self.live.iter().map(|(d, _)| *d).collect(),
+                self.live.iter().map(|(_, s)| *s).collect(),
+            )
+        }
+        fn end(&mut self, index: usize) { self.live.remove(index); }
+        fn grow(&mut self, index: usize, pages: usize) -> bool {
+            let need = self.room.need(self.live[index].0.held, pages);
+            assert!(need[0] <= self.room.halves[0] && need[1] <= self.room.halves[1]);
+            self.room.halves = [self.room.halves[0] - need[0], self.room.halves[1] - need[1]];
+            if let Some(d) = &mut self.live[index].0.draft {
+                let target_draft = draft_pages(pages * ROWS, d).max(d.held);
+                let delta_d = target_draft - d.held;
+                if let Some(free_d) = &mut self.room.draft {
+                    assert!(delta_d <= *free_d);
+                    *free_d -= delta_d;
+                }
+                d.held = target_draft;
+            }
+            self.granted_halves[0] += need[0];
+            self.granted_halves[1] += need[1];
+            self.live[index].0.held = pages;
+            true
+        }
+        fn set_stalled(&mut self, index: usize, stalled: bool) { self.live[index].1 = stalled; }
+    }
+
+    // Parity pool where candidate A (even half) is refused, candidate B (odd half, with shared
+    // page + draft credit) succeeds: per-half estimate must report `[0, 1]`, NOT scalar `1` against
+    // `[10, 0]`!
+    let mut p = policy(64, 0, -1, 1 << 20);
+    let shared_pages: &'static [u32] = &[0, 1];
+    let a = Demand {
+        lease: p.lease(64, 100, 1, 8 * ROWS).unwrap(),
+        held: 2, // next page is index 2 -> even half [1, 0]
+        pages: shared_pages,
+        committed: 128,
+        produced: 64,
+        decoding: true,
+        draft: Some(DraftDemand { origin: 64, headroom: 1, held: 2 }),
+    };
+    let b = Demand {
+        lease: p.lease(128, 96, 1, 8 * ROWS).unwrap(),
+        held: 3, // next page is index 3 -> odd half [0, 1]
+        pages: shared_pages,
+        committed: 192,
+        produced: 64,
+        decoding: true,
+        draft: Some(DraftDemand { origin: 128, headroom: 1, held: 2 }),
+    };
+    let mut room = Room::parity([0, 1]);
+    room.draft = Some(2);
+    let est = p.pending_top_up_halves(room, &[a, b], 2);
+    assert_eq!(est, [0, 1]);
+    assert_eq!(p.pending_top_up_pages(room, &[a, b], 2), 1);
+
+    let mut ledger = TestLedger {
+        live: vec![(a, false), (b, false)],
+        room,
+        granted_halves: [0, 0],
+    };
+    p.round(&mut ledger);
+    assert_eq!(ledger.granted_halves, est);
+    assert_eq!(p.stats().top_up_pages as usize, est[0] + est[1]);
+    assert!(ledger.live[0].1, "A (needing even half) must stall");
+    assert!(!ledger.live[1].1, "B (needing odd half) must grow");
+}

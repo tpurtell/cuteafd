@@ -1552,6 +1552,7 @@ struct SchedulerGpuOwners<'a, P, M> {
     sidecar: bool,
     sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     clean_exit: bool,
+    quarantine_unproven_dma: bool,
     selector: Option<std::mem::ManuallyDrop<TokenSelector<'a>>>,
     cache: Option<std::mem::ManuallyDrop<PrefixCache<HostCopyEngine<'a>, M>>>,
     family: Option<std::mem::ManuallyDrop<P>>,
@@ -1568,6 +1569,7 @@ impl<'a, P, M> SchedulerGpuOwners<'a, P, M> {
             sidecar,
             sidecar_turn,
             clean_exit: false,
+            quarantine_unproven_dma: false,
             selector: None,
             cache: None,
             family: None,
@@ -1632,21 +1634,32 @@ impl<'a, P, M> SchedulerGpuOwners<'a, P, M> {
     fn mark_clean_exit(&mut self) {
         self.clean_exit = true;
     }
+
+    /// Permanently prevents freeing `selector`, `cache`, and `family` on drop when KV tier
+    /// shutdown ended with unproven in-flight DMA (applies to BOTH primary and sidecar schedulers,
+    /// Review #5381 I15).
+    fn quarantine_for_unproven_dma(&mut self) {
+        self.quarantine_unproven_dma = true;
+        self.clean_exit = false;
+    }
 }
 
 impl<P, M> Drop for SchedulerGpuOwners<'_, P, M> {
     fn drop(&mut self) {
-        let should_quarantine = self.sidecar
-            && (!self.clean_exit
-                || std::thread::panicking()
-                || self.library.is_quarantined_after_failed_drain()
-                || crate::shared::api::scoped_engine_health_failed());
+        let should_quarantine = self.quarantine_unproven_dma
+            || (self.sidecar
+                && (!self.clean_exit
+                    || std::thread::panicking()
+                    || self.library.is_quarantined_after_failed_drain()
+                    || crate::shared::api::scoped_engine_health_failed()));
         if should_quarantine {
             self.library.quarantine_module_after_failed_drain();
             tracing::error!(
+                sidecar = self.sidecar,
+                quarantine_unproven_dma = self.quarantine_unproven_dma,
                 clean_exit = self.clean_exit,
                 panicking = std::thread::panicking(),
-                "quarantining sidecar scheduler GPU owners (selector/cache/family) to protect shared CUDA context"
+                "quarantining scheduler GPU owners (selector/cache/family) to protect CUDA/DMA memory"
             );
             return;
         }
@@ -2093,6 +2106,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         engine.cancel(&pending.placement)
                     });
                 } else {
+                    tier.record_quarantined_state_slot(pending.slot);
                     tracing::error!(
                         conversation_id,
                         slot = pending.slot,
@@ -2107,6 +2121,9 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
 }
 
 /// Deterministic bounded teardown of `#1521` KV tiering on scheduler exit (clean or fault).
+/// Returns `Err` whenever shutdown ends non-quiescent (driver timeout OR remaining `pending_cleanup`)
+/// so the caller quarantines GPU owners and vault buffers rather than freeing memory under unproven
+/// DMA (Review #5381 I15).
 fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
     kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
     engine: &B,
@@ -2130,11 +2147,17 @@ fn shutdown_kv_tier<'a, 'g, B: Backend<'a>>(
     let report = tier
         .shutdown(cache, family, remaining)
         .map_err(|e| anyhow::anyhow!("kv_tier shutdown failed: {e}"))?;
-    if report.driver_timed_out_non_quiescent {
+    if report.driver_timed_out_non_quiescent || report.pending_cleanup_remaining > 0 {
         tracing::error!(
+            driver_timed_out = report.driver_timed_out_non_quiescent,
             pending_cleanup = report.pending_cleanup_remaining,
             unreleased_slots = report.unreleased_vault_slots_remaining,
-            "kv_tier ProgressDriverHandle shutdown timed out non-quiescent; affected frames quarantined"
+            "kv_tier shutdown ended non-quiescent; quarantining GPU owners and vault buffers"
+        );
+        anyhow::bail!(
+            "kv_tier shutdown non-quiescent (driver_timed_out={}, pending_cleanup_remaining={})",
+            report.driver_timed_out_non_quiescent,
+            report.pending_cleanup_remaining
         );
     }
     Ok(())
@@ -2289,7 +2312,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let elastic_idle_interval = engine.elastic_vmm_idle_poll_interval();
     let elastic_stop_signal = engine.elastic_sidecar_stop_signal();
     let mut accepted_events = AcceptedEvents::default();
-    let loop_result = {
+    let mut channel_closed = false;
+    let (loop_result, non_quiescent_kv_tier) = {
         let (family, cache, selector) = gpu_owners.parts_mut();
         let run_result = crate::shared::api::run_scheduler(|| {
     loop {
@@ -2340,20 +2364,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if closed { accepted_events.retire(&prompt.job.events); }
             closed
         });
-        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len()
-            + kv_tier.as_ref().map_or(0, |t| t.pending_slot_release_count()) < max_sequences {
-            let pending_tier_slots = kv_tier.as_ref().map_or(0, |t| t.pending_slot_release_count());
+        let unavailable_tier_slots = kv_tier.as_ref().map_or(0, |t| t.unavailable_state_slot_count());
+        let usable_slots = geometry.slots.saturating_sub(unavailable_tier_slots);
+        if usable_slots == 0
+            && kv_tier
+                .as_ref()
+                .is_some_and(|t| t.pending_slot_release_count() == 0 && t.quarantined_state_slot_count() > 0)
+        {
+            anyhow::bail!("all scheduler state slots permanently quarantined by unproven KV tier DMA");
+        }
+        let admit_cap = max_sequences.min(usable_slots);
+        while active.len() + stalled.len() + prefills.len() + in_flight_restores.len() < admit_cap {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty()
                 || !in_flight_restores.is_empty()
-                || kv_tier.as_ref().is_some_and(|t| t.has_active_work());
+                || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
             let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
                 |ready| {
                     let closed = ready.job().job.events.is_closed();
                     if closed { accepted_events.retire(&ready.job().job.events); }
                     closed
                 });
-            let remaining = max_sequences - active.len() - stalled.len() - prefills.len()
-                - in_flight_restores.len() - pending_tier_slots;
+            let remaining = admit_cap - active.len() - stalled.len() - prefills.len()
+                - in_flight_restores.len();
             let ready = match poll_admission(kv, &mut followers, &prefills, remaining) {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(ready) => ready,
@@ -2480,7 +2512,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         } else {
                             match receive.try_recv() {
                                 Ok(job) => job,
-                                Err(_) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    channel_closed = true;
+                                    break;
+                                }
                             }
                         };
                         accepted_events.track(&job.events);
@@ -2590,6 +2626,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }))
                 .collect();
 
+            let identity = family.record_format();
+            let filter_fn: Option<&dyn Fn(&B::Meta, usize) -> bool> =
+                engine.needs_snapshot_filter(request_neural).then_some(&compatible as &dyn Fn(&B::Meta, usize) -> bool);
             // Opt-in `#1521` KV tiering returning-conversation / vaulted-prefix restore path.
             // Completely skipped when `kv_tier` is `None` (`KV_TIER=off`, zero overhead).
             if let Some(tier) = kv_tier.as_mut() {
@@ -2598,9 +2637,6 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 } else {
                     peek_prompt(engine, cache, neural, ready.job())
                 };
-                let identity = family.record_format();
-                let filter_fn: Option<&dyn Fn(&B::Meta, usize) -> bool> =
-                    engine.needs_snapshot_filter(request_neural).then_some(&compatible as &dyn Fn(&B::Meta, usize) -> bool);
                 let vault_hit = if cold {
                     None
                 } else {
@@ -2657,13 +2693,13 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         |units| engine.placement(units, slot),
                     );
                     drop(active_demands);
-                    drop(holding);
                     match outcome {
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::Admitted {
                             conversation_id,
                             placement,
                             card_pages,
                         }) => {
+                            drop(holding);
                             in_flight_restores.insert(
                                 conversation_id,
                                 PendingVaultRestore {
@@ -2699,10 +2735,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             continue;
                         }
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::Waiting) => {
+                            drop(holding);
                             free_slots.push(slot);
                             let busy_now = busy
                                 || !in_flight_restores.is_empty()
-                                || tier.has_active_work();
+                                || tier.has_blocking_work();
                             match kv_waiter.defer_until_release(ready, busy_now, cache.pool().release_epoch()) {
                                 Ok(()) => break,
                                 Err(ready) => {
@@ -2715,10 +2752,21 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 }
                             }
                         }
+                        // Review #5381 I11/I13: snapshot disappeared (e.g. dropped by tier failure
+                        // while making card room) — return slot and fall through cleanly to normal
+                        // card/cold admission rather than failing a cold-servable request!
+                        Ok(crate::shared::kv_paging::BeginRestoreOutcome::SnapshotUnavailable) => {
+                            free_slots.push(slot);
+                            tracing::info!(
+                                snapshot_id = vhit.snapshot_id,
+                                "kv_tier vaulted snapshot became unavailable before restore; falling back to card/cold admission"
+                            );
+                        }
                         Err(crate::shared::kv_paging::KvPagingError::OversizedContext {
                             requested_tokens,
                             hot_card_tokens,
                         }) => {
+                            drop(holding);
                             free_slots.push(slot);
                             let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(
                                 requested_tokens,
@@ -2729,12 +2777,14 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             continue;
                         }
                         Err(err) => {
+                            // Non-capacity restore admission failure before anything was emitted:
+                            // fall through cleanly to normal card/cold prefill!
                             free_slots.push(slot);
-                            let _ = ready.job().job.events.send(Err(NativeFailure::Worker(format!(
-                                "KV tier restore admission failed: {err}"
-                            ))));
-                            accepted_events.retire(&ready.job().job.events);
-                            continue;
+                            tracing::warn!(
+                                snapshot_id = vhit.snapshot_id,
+                                error = %err,
+                                "kv_tier restore admission failed; falling back to card/cold admission"
+                            );
                         }
                     }
                 }
@@ -2758,21 +2808,32 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             drop(holding);
 
             // Under GPU KV pressure when KV tiering is active, vault inactive snapshots exclusively
-            // BEFORE `PrefixCache::admit_*` would otherwise drop them. Zero-pressure fast path
-            // (`pool.free() >= needed_pages`) returns immediately with zero vault operations!
+            // BEFORE `PrefixCache::admit_*` would otherwise drop them. Accounts for BOTH per-half
+            // parity needs (I1) AND pages shared from a device prefix hit (I6), protecting the
+            // exact compatible/identity-matched entry admission will select (I2)!
             if let Some(tier) = kv_tier.as_mut() {
-                let needed_pages = cache.pool().pages_for(extent.max(ready.job().tokens.len()));
-                if cache.pool().free() < needed_pages {
-                    let keep = (!cold)
-                        .then(|| {
-                            cache.peek_device_hit_entry(
-                                ready.job().keys.tokens(),
-                                ready.job().keys.spans(),
-                                true,
-                            )
-                        })
-                        .flatten();
-                    match tier.ensure_free_pages(cache, family, needed_pages, keep) {
+                let total_pages = cache.pool().pages_for(extent.max(ready.job().tokens.len()));
+                let device_hit = (!cold)
+                    .then(|| {
+                        cache.peek_device_hit_entry(
+                            ready.job().keys.tokens(),
+                            ready.job().keys.spans(),
+                            true,
+                            filter_fn,
+                            Some(&identity),
+                        )
+                    })
+                    .flatten();
+                let need_halves = match device_hit {
+                    Some((_, resume)) if resume > 0 => {
+                        let writable = family.write_frontier(resume);
+                        cache.pool().fork_need_writable(resume, total_pages, writable).0
+                    }
+                    _ => cache.pool().need_for(0..total_pages).0,
+                };
+                let free_h = cache.pool().free_halves();
+                if free_h[0] < need_halves[0] || free_h[1] < need_halves[1] {
+                    match tier.ensure_free_halves(cache, family, need_halves, device_hit.map(|(id, _)| id)) {
                         Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => {
                             match kv_waiter.defer_until_release(ready, true, cache.pool().release_epoch()) {
                                 Ok(()) => break,
@@ -3112,13 +3173,18 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
                             Ok(_sidecar) => {
-                                if let Some(tier) = kv_tier.as_mut() {
-                                    let _ = tier.ensure_capture_room(cache, family, SnapshotKind::Prompt);
-                                }
-                                cache.capture_session(session.clone());
-                                if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, prompt, &spans, placement,
-                                    After::from_logits(logits, true)) {
-                                    tracing::warn!("prompt snapshot not retained: {error:#}");
+                                let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
+                                    matches!(
+                                        tier.ensure_capture_room(cache, family, SnapshotKind::Prompt),
+                                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
+                                    )
+                                });
+                                if !capture_blocked {
+                                    cache.capture_session(session.clone());
+                                    if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, prompt, &spans, placement,
+                                        After::from_logits(logits, true)) {
+                                        tracing::warn!("prompt snapshot not retained: {error:#}");
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -3187,16 +3253,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 draft: family.draft_demand(&r.placement),
             }))
             .collect();
-        if let Some(tier) = kv_tier.as_mut() {
-            let growth_pages = reserve.pending_growth_pages(cache, family, &active, &stalled, &holding);
-            if growth_pages > cache.pool().free() {
-                let _ = tier.ensure_free_pages(cache, family, growth_pages, None);
-            }
-        }
         // Ended requests (early termination, the deadlock break, closed stalls) release their
-        // pages inside the round, before anything is granted.
-        let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
-        reserve.round(cache, family, &mut active, &mut stalled, &holding, |cache, mut request| {
+        // pages inside the round, before anything is granted. Reap closed stalls BEFORE the
+        // KV tiering growth estimate so departed clients never add phantom growth or hide free
+        // pages (Review #5381 N2).
+        let mut end_decoding = |cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, mut request: Active<'_, B::Placement, B::Draft>| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             let closed = request.job.events.is_closed();
             cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::KvPressure }, request.generated);
@@ -3204,11 +3265,35 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             accepted_events.retire(&request.job.events);
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
-        })?;
+        };
+        if kv_tier.is_some() {
+            Reserve::reap_closed_stalled(cache, &mut stalled, &mut end_decoding);
+        }
+        if let Some(tier) = kv_tier.as_mut() {
+            let growth_halves = reserve.pending_growth_halves(cache, family, &active, &stalled, &holding);
+            let free_h = cache.pool().free_halves();
+            if growth_halves[0] > free_h[0] || growth_halves[1] > free_h[1] {
+                let _ = tier.ensure_free_halves(cache, family, growth_halves, None);
+            }
+        }
+        let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
+        reserve.round(cache, family, &mut active, &mut stalled, &holding, &mut end_decoding)?;
         drop(holding);
         if active.is_empty() {
+            if channel_closed
+                && stalled.is_empty()
+                && prefills.is_empty()
+                && in_flight_restores.is_empty()
+                && media.is_empty()
+                && kv_waiter.len() == 0
+                && followers.is_empty()
+                && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work())
+            {
+                return Ok(());
+            }
             if let Some(wake) = kv_tier_wakeup.as_ref().filter(|_| {
-                !in_flight_restores.is_empty() || kv_tier.as_ref().is_some_and(|t| t.has_active_work())
+                !in_flight_restores.is_empty()
+                    || kv_tier.as_ref().is_some_and(|t| t.has_blocking_work())
             }) {
                 runtime.block_on(async {
                     tokio::select! {
@@ -3225,17 +3310,57 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         offer()?;
         let members = active.len() as u64;
         let prefill_waiting = !prefills.is_empty();
+        // Review #5381 B2: isolate any quarantined frame per-request rather than taking down the
+        // whole scheduler if an active request ever references a quarantined frame.
         let mut decode_step_fence = if let Some(tier) = kv_tier.as_mut() {
-            let frames: Vec<(u32, u64)> = active
-                .iter()
-                .flat_map(|a| a.placement.units().iter().copied())
-                .map(|p| (p, u64::from(cache.pool().generation(p))))
-                .collect();
-            (!frames.is_empty()).then(|| tier.pin_gpu_step(0, frames)).transpose()
-                .map_err(|e| anyhow::anyhow!("kv_tier decode step fence: {e}"))?
+            loop {
+                let frames: Vec<(u32, u64)> = active
+                    .iter()
+                    .flat_map(|a| a.placement.units().iter().copied())
+                    .map(|p| (p, u64::from(cache.pool().generation(p))))
+                    .collect();
+                if frames.is_empty() {
+                    break None;
+                }
+                match tier.pin_gpu_step(0, frames) {
+                    Ok(ev) => break Some(ev),
+                    Err(crate::shared::kv_paging::KvPagingError::FrameQuarantined { frame, frame_gen }) => {
+                        let mut removed_any = false;
+                        for idx in (0..active.len()).rev() {
+                            let references_bad = active[idx]
+                                .placement
+                                .units()
+                                .iter()
+                                .any(|&p| tier.coordinator().fences().is_quarantined(p, u64::from(cache.pool().generation(p))));
+                            if references_bad {
+                                let mut bad = active.remove(idx);
+                                if let Some(shared) = shared.as_mut() { shared.release(bad.ticket.id()); }
+                                let _ = bad.job.events.send(Err(NativeFailure::Worker(format!(
+                                    "KV tier frame ({frame}, gen={frame_gen}) permanently quarantined"
+                                ))));
+                                accepted_events.retire(&bad.job.events);
+                                crate::shared::serve::retire(&mut bad.ticket, bad.generated, &mut requests, &mut generated_total);
+                                let _ = engine.cancel(&bad.placement);
+                                tier.record_quarantined_state_slot(bad.placement.slot());
+                                removed_any = true;
+                            }
+                        }
+                        if !removed_any {
+                            anyhow::bail!("kv_tier decode step fence: frame ({frame}, gen={frame_gen}) quarantined");
+                        }
+                    }
+                    Err(err) => anyhow::bail!("kv_tier decode step fence: {err}"),
+                }
+            }
         } else {
             None
         };
+        if active.is_empty() {
+            if let (Some(tier), Some(event)) = (kv_tier.as_mut(), decode_step_fence.take()) {
+                tier.retire_gpu_step(event);
+            }
+            continue;
+        }
         let (cycle, finished) = {
             let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
             let cycle = Instant::now();
@@ -3285,17 +3410,24 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let rows = &request.keyed_history[..request.placement.len()];
                 let spans = request.placement.spans();
                 let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
-                if let Some(tier) = kv_tier.as_mut() {
-                    let _ = tier.ensure_capture_room(cache, family, SnapshotKind::Turn);
-                }
-                cache.capture_session(request.ticket.session());
-                match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
-                    After::from_logits(row, true)) {
-                    Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
-                    Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
-                    Err(error) => {
-                        cache.note_unmarked_turn(UnmarkedTurn::CaptureError, request.generated);
-                        tracing::warn!("turn snapshot not retained: {error:#}");
+                let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
+                    matches!(
+                        tier.ensure_capture_room(cache, family, SnapshotKind::Turn),
+                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
+                    )
+                });
+                if capture_blocked {
+                    cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated);
+                } else {
+                    cache.capture_session(request.ticket.session());
+                    match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
+                        After::from_logits(row, true)) {
+                        Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
+                        Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
+                        Err(error) => {
+                            cache.note_unmarked_turn(UnmarkedTurn::CaptureError, request.generated);
+                            tracing::warn!("turn snapshot not retained: {error:#}");
+                        }
                     }
                 }
                 if let Err(error) = request.keep_reply(&tokenizer) {
@@ -3340,7 +3472,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
     }
         });
-        let shutdown_result = engine.shutdown_elastic_vmm(cache, family);
+        // Review #5381 I14: quiesce & shut down KV tier DMA strictly BEFORE destroying the
+        // elastic VMM pool, and log any tier shutdown error before combining results.
         let kv_tier_shutdown = shutdown_kv_tier(
             kv_tier.as_mut(),
             engine,
@@ -3349,8 +3482,19 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             &mut in_flight_restores,
             &mut accepted_events,
         );
-        run_result.and(shutdown_result).and(kv_tier_shutdown)
+        if let Err(error) = &kv_tier_shutdown {
+            tracing::error!(error = %format!("{error:#}"), "kv_tier shutdown failed");
+        }
+        let non_quiescent_kv_tier = kv_tier_shutdown.is_err();
+        let shutdown_result = engine.shutdown_elastic_vmm(cache, family);
+        (run_result.and(shutdown_result).and(kv_tier_shutdown), non_quiescent_kv_tier)
     };
+    if non_quiescent_kv_tier {
+        // Review #5381 I15: unproven DMA may still target KV pages or vault buffers; prevent
+        // freeing GPU owners and vault memory on exit.
+        gpu_owners.quarantine_for_unproven_dma();
+        std::mem::forget(kv_tier);
+    }
     if let Err(error) = &loop_result {
         fail_in_flight(error, &mut accepted_events, media, receive);
     } else {
