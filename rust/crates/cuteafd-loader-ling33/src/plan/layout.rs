@@ -2,16 +2,17 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit, gather, plan_transfer, Cards, DraftFacts, FactsRequest, MeasuredCard, TooSmall},
+    admission::{admit, gather, plan_transfer, DraftFacts, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::Catalog,
     launch::{self, Launch, LaunchRequest},
-    placement::{spark_location, Ling33Inputs},
+    placement::Ling33Inputs,
     programs::Purpose,
     routed,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
+use cuteafd_core::memory_layout::MemoryLayout;
+use cuteafd_loader_plan::plan::fitq2::layout as fitq_layout;
 use cuteafd_loader_placement::placement::{executor_modes::LING33, Onboard, ResidentWeights};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, requested_prefill_waves, resolve_prefill, unsupported_prefill,
@@ -125,20 +126,7 @@ fn with_sparks(
         },
     )?;
 
-    let cards = match options.measured_cards(ID)? {
-        Some(sampled) => Cards::Measured(
-            sampled
-                .iter()
-                .map(|card| MeasuredCard {
-                    physical: card.physical_bytes,
-                    limit: card.logical_bytes,
-                    free: card.free_bytes,
-                    pending_code: card.pending_code(),
-                })
-                .collect(),
-        ),
-        None => Cards::Planned(options.rtx_bytes.clone()),
-    };
+    let cards = fitq_layout::cards(options, ID)?;
     let inputs = gather(&FactsRequest {
         checkpoint,
         launch: &launch,
@@ -190,24 +178,10 @@ fn fill(
     }
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
-    let widest = inputs.spark_experts[held]
-        .iter()
-        .map(|c| c.experts)
-        .max()
-        .unwrap_or(0);
-    let experts = if held > 0 {
-        inputs
-            .card_experts
-            .arenas
-            .iter()
-            .map(|arenas| arenas[held - 1].bytes() as u64)
-            .sum::<u64>()
-    } else {
-        0
-    } + inputs.spark_experts[held].iter().map(|c| c.experts).sum::<u64>();
+    let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), experts);
-    report.spark_rank_share = if experts > 0 { widest as f64 / experts as f64 } else { 0.0 };
+    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
+    report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
     on_cards.sort_unstable();
@@ -236,34 +210,15 @@ fn fill(
             notes.push(format!("Ling-3.3-flash dense stack fallback: {note}"));
         }
     }
-    let mut devices = Vec::new();
-    for (gpu, items) in placed.items.iter().enumerate() {
-        let mut items = items.clone();
-        items.extend(cuteafd_loader_placement::placement::reserve::gpu_item(ID));
-        notes.push(format!(
-            "rtx{gpu}: dense weights {:.2} GiB",
-            inputs.dense.cards[gpu].arena.bytes() as f64 / GIB
-        ));
-        devices.push(DeviceLayout {
-            kind: DeviceKind::Rtx,
-            index: gpu as u32,
-            capacity_bytes: inputs.budgets[gpu].physical_bytes.min(inputs.budgets[gpu].logical_bytes),
-            worker_budget_bytes: 0,
-            items,
-            kv_tokens: placed.pool_tokens,
-        });
-    }
-    for rank in 0..inputs.sparks {
-        let capacity = options.spark_capacity(rank);
-        devices.push(DeviceLayout {
-            kind: DeviceKind::Spark,
-            index: rank as u32,
-            capacity_bytes: capacity,
-            worker_budget_bytes: capacity,
-            items: admitted.solved.items(spark_location(rank))?,
-            kv_tokens: 0,
-        });
-    }
+    let devices = fitq_layout::devices(
+        ID,
+        &placed,
+        &admitted.solved,
+        &inputs.budgets,
+        (0..inputs.sparks).map(|rank| options.spark_capacity(rank)),
+        |gpu| inputs.dense.cards[gpu].arena.bytes(),
+        &mut notes,
+    )?;
     if inputs.sparks > 0 {
         let (ep, tp) = routed::ep_tp(inputs.sparks)?;
         notes.push(format!(
@@ -271,7 +226,7 @@ fn fill(
             inputs.routed.len() - held,
             inputs.routed.len(),
             inputs.sparks,
-            widest as f64 / GIB,
+            experts.widest as f64 / GIB,
             routed::SPARK_WORLDS
         ));
     }

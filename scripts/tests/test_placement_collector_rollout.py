@@ -43,10 +43,13 @@ def fleet(tmp_path, monkeypatch):
         shutil.copy(ROOT / name, repo / name)
     with (repo / rollout.COLLECTOR).open("a") as stream:
         stream.write("\n# prior collector\n")
+    (repo / rollout.NEST_KACHE).unlink()
     git("add", ".")
     git("commit", "-m", "Prior collector")
     capture("moa")
     shutil.copy(ROOT / rollout.COLLECTOR, repo / rollout.COLLECTOR)
+    shutil.copy(ROOT / rollout.NEST_KACHE, repo / rollout.NEST_KACHE)
+    git("add", rollout.NEST_KACHE)
     git("commit", "-am", "Refresh collector")
     with (repo / rollout.CONFIG).open("a") as stream:
         stream.write("\n# local settings\n")
@@ -59,11 +62,11 @@ def test_reproducible_minimal_delta_preserves_local_settings(fleet):
     assert rollout.package(*fleet)[0] == raw
     assert not plan["seed_ready"]
     assert plan["hosts"]["raptor"]["update"] == []
-    assert plan["hosts"]["moa"]["update"] == [rollout.COLLECTOR]
+    assert plan["hosts"]["moa"]["update"] == [rollout.NEST_KACHE, rollout.COLLECTOR]
     assert plan["hosts"]["raptor"]["preserve_config_sha256"] == gate.file_sha(fleet[0] / rollout.CONFIG)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         name = "files/" + rollout.COLLECTOR
-        assert archive.getnames() == ["ROLLOUT.json", name]
+        assert archive.getnames() == ["ROLLOUT.json", "files/" + rollout.NEST_KACHE, name]
         assert archive.extractfile(name).read() == (ROOT / rollout.COLLECTOR).read_bytes()
         assert json.load(archive.extractfile("ROLLOUT.json")) == plan
 

@@ -5,11 +5,12 @@ test or command on one Spark's GB10 GPU (SM121, --sm121-host).
 
   scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|glm54|mimo|qwen4|qwen35|step5|kimi|muse|muse_glimmer|minimax|ergo|ling3|ling33|lfm3|nemochonk \\
       --model HF_ID_OR_SNAPSHOT_DIR --arm A=WIP_INSTANCE:SLOT [--arm B=...] \\
-      [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1] [--repeats N] \\
+      [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1|gpu:N] [--repeats N] \\
       [--timeout SECONDS] [--preflight CMD] [--compare-logits A:B] \\
       [--native-test TEST_EXECUTABLE | --command] [--fixtures DIR [--fixtures-writable]] [--mount PATH] [--rdma] \\
-      [--sm121-host HOST [--memory-bytes N]] \\
-      [--spark-hosts H1,H2,... [--expert-layers 3,5-7] [--worker-env KEY=VALUE] [--arm-worker-env A:KEY=VALUE] [--worker-arg ARG]] \\
+      [--sm121-host HOST|sparks:1 [--memory-bytes N]] \\
+      [--sparks N|sparks:N|H1,H2,... | --spark-hosts H1,H2,...|sparks:N] \\
+      [--expert-layers 3,5-7] [--worker-env KEY=VALUE] [--arm-worker-env A:KEY=VALUE] [--worker-arg ARG] \\
       -- ARGS...
 
 Each arm runs its slot's `cuteafd`, `libcuteafd_native.so`, `PROGRAMS.json` and expert
@@ -32,25 +33,35 @@ Both raw modes run in the slot's sealed source tree, mounted read-only at
 /workspace/cuteafd (the working directory, PYTHONPATH with the reference packages,
 PYTHONDONTWRITEBYTECODE=1), with CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST set.
 
-SM121 (--sm121-host HOST, with --native-test or --command): the same raw modes on one
+SM121 (--sm121-host HOST|sparks:1, with --native-test or --command): the same raw modes on one
 Spark's GB10 GPU instead of raptor, from each arm's sealed Spark leg (the spark-expert
 slot `./wip.sh --role both|expert` seals) in HOST's own WIP root, where wip.sh seals a
 seed's leg and copies it to the serving Sparks. HOST is a build seed, kakapo or cassowary
-(approved for single-Spark kernel work; off the fabric), or a pool Spark when its lock is
-free. Locks: a seed's build umbrella (SEED: no build lease or seed encode shares the host),
-a pool Spark's serving lock (sparks for ostrich/dodo/emu/kiwi, rhea, moa). The container runs the slot's sealed dev image and
-aarch64 artifacts with the same source tree, mounts, environment and working directory
-as raptor, plus `--device nvidia.com/gpu=all`, the serving identity and a memory cap
-(--memory-bytes, else CUTEAFD_DEV_MEMORY, else 16g, swap equally), bounded by an
-in-container timeout. --native-test names an aarch64 test executable on HOST under its
+(approved for single-Spark kernel work; off the fabric), a pinned pool Spark when its lock
+is free, or `sparks:1` to acquire any free serving Spark from PeerSwarm's counted pool.
+Locks: a LAN build seed takes its build slot and one-slot GPU lock (`kakapo,kakapo-gpu` or
+`cassowary,cassowary-gpu`; `--exclusive` with `--spark-timing`); a pinned serving Spark
+takes its individual host lock (`ostrich`, `dodo`, `emu`, `kiwi`, `rhea`, `moa`) when
+defined in `peerswarm.toml` (falling back to the legacy `sparks` lock for
+`ostrich`/`dodo`/`emu`/`kiwi` on older configs); counted pool requests take `sparks:N`
+(e.g. `--sm121-host sparks:1`, `--sparks N`, `--sparks sparks:N`) or `gpu:N` (`--gpus gpu:N`)
+with concrete granted hosts/GPUs bound dynamically at grant. The container runs the slot's
+sealed dev image and aarch64 artifacts with the same source tree, mounts, environment and
+working directory as raptor, plus `--device nvidia.com/gpu=all`, the serving identity and
+a memory cap (--memory-bytes, else CUTEAFD_DEV_MEMORY, else 16g, swap equally), bounded by
+an in-container timeout. --native-test names an aarch64 test executable on HOST under its
 ~/Developer/cuteafd/peerswarm.state/caches/builds; a relative path resolves in the
 instance's Spark build tree (WIP_ROOT/build/expert/, e.g. native/cuteafd_native_selftest
-from the native CMake tree).
+from the native CMake tree) and requires a pinned `--sm121-host HOST` (`--sm121-host sparks:1`
+refuses relative paths before enqueueing because wip.sh does not distribute
+WIP_ROOT/build/expert across arbitrary pool Sparks).
 --mount and argument paths are HOST paths. Before enqueue and at grant, HOST must be a
 single GB10 (compute 12.1), the slot sealed and unchanged (REMOTE_CHECK, as for real
 experts), its dev image's toolchain label equal to the slot's dev-toolchain.py (a stale
 image is refused) and the executable an aarch64 ELF; a slot sealed on another host is
-refused with the host named. {out} is a fresh scratch under HOST's own
+refused with the host named. With `--sm121-host sparks:1`, the pre-enqueue probe on the
+build seed checks only the slot seal and `--native-test` ELF/sha256, deferring checkpoint,
+`--mount`, GPU, image, and container checks to the granted target Spark at grant. {out} is a fresh scratch under HOST's own
 ~/Developer/cuteafd/peerswarm.state/caches/builds/TASK/golden-sm121, copied back into ARM/rN/ and removed with the container (ours only,
 by label) on every exit, timeouts and signals included, before the locks go. Receipts and
 summary.md take the raptor layout; argv.json adds host, host_gpu, compute_cap, memory and
@@ -102,12 +113,15 @@ container limit is a separate bound. Workers are removed (logs kept) after every
 on failure, timeout and SIGTERM/SIGINT too, before the locks are released. The
 LAN-only build seeds are refused.
 
-Hardware: the locks (sparks for dodo/emu, gpu0, gpu1, rhea, moa, in that order) are
-taken once through the fair queue (scripts/hw/hwlock.py) and every arm and repeat runs
-back to back inside that one turn, in interleaved order (B,A on even repeats), so A/B
-pairs share conditions. Slots, images, Spark hosts and container names are checked
-before enqueue and again at grant; --preflight adds a shell check at both points, like
-hwlock's. Each container (golden-TASK-ARM) first checks it sees its GPUs (exit 86 when
+Hardware: locks are acquired once through PeerSwarm's fair queue (`peerswarm resource`,
+preferring counted pool locks `sparks:N` / `gpu:N` via `--sparks N` / `--gpus gpu:N` /
+`--sm121-host sparks:1`, with concrete granted hosts bound dynamically at grant; explicit
+pinned host lists remain supported for host-pinned checkpoints/repros) and every arm and
+repeat runs back to back inside that one turn, in interleaved order (B,A on even repeats),
+so A/B pairs share conditions. Slots, images, pinned Spark hosts and container names are
+checked before enqueue and again at grant (counted Spark pool hosts are checked at grant
+once PeerSwarm publishes the granted host list); --preflight adds a shell check at both
+points. Each container (golden-TASK-ARM) first checks it sees its GPUs (exit 86 when
 not), is removed on any exit before the locks are released, and runs under a per-arm
 timeout. --dry-run runs the checks and reports the lock set and workers' core-view
 arguments (if any), without taking locks or printing the full argv.
@@ -292,8 +306,22 @@ def parse_gpus(value):
     return gpus
 
 
-def locks_for(gpus):
-    return hwlock.canonical([f'gpu{g}' for g in gpus])
+def parse_gpu_spec(value):
+    """Parse `--gpus` accepting explicit indices (`0`, `1`, `0,1`) or counted pool `gpu:N`."""
+    stripped = str(value).strip()
+    if not stripped:
+        raise ValueError('--gpus takes raptor GPU indices 0 and/or 1, or counted pool gpu:1 / gpu:2')
+    if ':' in stripped:
+        try:
+            parsed = hwlock.parse_pool_spec(stripped)
+        except ValueError as error:
+            raise ValueError(f'--gpus: {error}') from None
+        if parsed is None or parsed[0] != 'gpu':
+            raise ValueError(f'--gpus: expected GPU indices (0, 1, 0,1) or gpu:1 / gpu:2, got {value!r}')
+        _, count = parsed
+        return dict(mode='pool', count=count, gpus=None, lock_spec=f'gpu:{count}')
+    gpus = parse_gpus(stripped)
+    return dict(mode='pinned', count=len(gpus), gpus=gpus, lock_spec=None)
 
 
 def schedule(arms, repeats, interleave=True):
@@ -477,9 +505,12 @@ def validate_spark_consistency(state, name, arm):
 
 
 def placeholder_values(state):
-    return dict(hub=str(state['hub']), fixtures=state.get('fixtures'), peers=state['sparks']['peers_csv'] if state.get('sparks') else None,
-                expert_layers=','.join(map(str, state['sparks']['layers'])) if state.get('sparks')
-                and state['sparks']['layers'] else None)
+    sparks = state.get('sparks')
+    peers = None
+    if sparks:
+        peers = sparks['peers_csv'] if sparks.get('hosts') is not None else sparks.get('preview_peers_csv')
+    return dict(hub=str(state['hub']), fixtures=state.get('fixtures'), peers=peers,
+                expert_layers=','.join(map(str, sparks['layers'])) if sparks and sparks['layers'] else None)
 
 
 def container_name(task, arm):
@@ -492,18 +523,49 @@ def worker_name(task, arm, rank):
 
 # --------------------------------------------------------------------------- Spark workers
 
-def parse_hosts(value):
+def parse_hosts(value, *, flag='--spark-hosts'):
     hosts = [h.strip() for h in value.split(',') if h.strip()]
     if not hosts:
-        raise ValueError('--spark-hosts names no host')
+        raise ValueError(f'{flag} names no host')
     if len(set(hosts)) != len(hosts):
-        raise ValueError(f'--spark-hosts repeats a host: {value}')
+        raise ValueError(f'{flag} repeats a host: {value}')
     for host in hosts:
         if host in REFUSED_HOSTS:
-            raise ValueError(f'--spark-hosts: {host} is refused ({REFUSED_HOSTS[host]})')
+            raise ValueError(f'{flag}: {host} is refused ({REFUSED_HOSTS[host]})')
         if host not in HOST_LOCKS:
-            raise ValueError(f'--spark-hosts: {host} is not a pool Spark ({", ".join(sorted(HOST_LOCKS))})')
+            raise ValueError(f'{flag}: {host} is not a pool Spark ({", ".join(sorted(HOST_LOCKS))})')
     return hosts
+
+
+def parse_spark_spec(value, *, flag='--sparks', allow_bare_count=True):
+    """Parse a Spark specification: counted (`N` or `sparks:N`) or pinned host CSV (`ostrich,emu`).
+
+    Fails closed on zero, negative, leading-zero, non-integer, out-of-range counts (> serving pool
+    size 6), wrong pool names, refused hosts, unknown hosts, or duplicates.
+    """
+    stripped = str(value).strip()
+    if not stripped:
+        raise ValueError(f'{flag} requires a Spark count (1..{len(HOST_LOCKS)}), sparks:N, or host list')
+    max_sparks = len(HOST_LOCKS)
+    if ':' in stripped:
+        pool, _, raw_count = stripped.partition(':')
+        if pool != 'sparks':
+            raise ValueError(f'{flag}: expected sparks:N (1..{max_sparks}) or serving Spark hosts, got {value!r}')
+        if not re.fullmatch(r'[1-9][0-9]*', raw_count):
+            raise ValueError(f'{flag}: invalid Spark pool count in {value!r} (must be 1..{max_sparks})')
+        count = int(raw_count)
+        if not 1 <= count <= max_sparks:
+            raise ValueError(f'{flag}: Spark count {count} exceeds serving pool size (1..{max_sparks})')
+        return dict(mode='pool', count=count, hosts=None, lock_spec=f'sparks:{count}')
+    if allow_bare_count and re.fullmatch(r'[+-]?[0-9]+', stripped):
+        if not re.fullmatch(r'[1-9][0-9]*', stripped):
+            raise ValueError(f'{flag}: invalid Spark count {value!r} (must be 1..{max_sparks})')
+        count = int(stripped)
+        if not 1 <= count <= max_sparks:
+            raise ValueError(f'{flag}: Spark count {count} exceeds serving pool size (1..{max_sparks})')
+        return dict(mode='pool', count=count, hosts=None, lock_spec=f'sparks:{count}')
+    hosts = parse_hosts(stripped, flag=flag)
+    return dict(mode='pinned', count=len(hosts), hosts=hosts, lock_spec=None)
 
 
 def parse_layers(value):
@@ -521,31 +583,126 @@ def parse_layers(value):
     return sorted(layers)
 
 
-def spark_lanes(config_path, hosts):
-    """Each host's lane-A fabric address from the configuration's SPARK_i_HOST/SPARK_i_LANE_A."""
+def _raw_spark_lane_map(config_path):
+    """Map every configured Spark host in `config_path` to its raw lane-A value, in rank order."""
     values = cards.config(config_path)
-    lanes = {}
+    indexed = []
     for key, host in values.items():
         match = re.fullmatch(r'SPARK_(\d+)_HOST', key)
         if match and values.get(f'SPARK_{match.group(1)}_LANE_A'):
-            lanes[host] = values[f'SPARK_{match.group(1)}_LANE_A']
-    missing = [h for h in hosts if h not in lanes]
+            indexed.append((int(match.group(1)), host, values[f'SPARK_{match.group(1)}_LANE_A']))
+    indexed.sort(key=lambda item: item[0])
+    return {host: addr for _, host, addr in indexed}
+
+
+def _validate_lane_addr(config_path, host, addr):
+    if not re.fullmatch(r'[0-9A-Fa-f.:]+', addr):
+        raise ValueError(f'{config_path}: lane address of {host} is not an IP: {addr}')
+    return addr
+
+
+def spark_lane_map(config_path, hosts=None):
+    """Map configured Spark hosts in `config_path` to validated lane-A fabric IPs, in rank order.
+
+    When `hosts` is given, validate only those requested hosts so unrelated broken rows do not
+    break pinned runs; when `hosts` is None, validate every configured row.
+    """
+    raw = _raw_spark_lane_map(config_path)
+    selected = None if hosts is None else set(hosts)
+    lanes = {}
+    for host, addr in raw.items():
+        if selected is not None and host not in selected:
+            continue
+        lanes[host] = _validate_lane_addr(config_path, host, addr)
+    return lanes
+
+
+def spark_lanes(config_path, hosts):
+    """Each requested host's validated lane-A fabric address from SPARK_i_HOST/SPARK_i_LANE_A."""
+    raw = _raw_spark_lane_map(config_path)
+    missing = [h for h in hosts if h not in raw]
     if missing:
         raise ValueError(f'{config_path} has no SPARK_i_HOST/SPARK_i_LANE_A for {", ".join(missing)}')
-    for host in hosts:
-        if not re.fullmatch(r'[0-9A-Fa-f.:]+', lanes[host]):
-            raise ValueError(f'{config_path}: lane address of {host} is not an IP: {lanes[host]}')
-    return [lanes[h] for h in hosts]
+    return [_validate_lane_addr(config_path, h, raw[h]) for h in hosts]
+
+
+def grantable_spark_pool_hosts():
+    """Return every Spark host the `sparks` pool may grant (from peerswarm.toml, else HOST_LOCKS)."""
+    members = hwlock.pool_members('sparks')
+    if members:
+        return list(members)
+    return list(HOST_LOCKS)
+
+
+def validate_spark_pool_config(config_path, count):
+    """Verify `config_path` defines valid lanes for EVERY grantable member of the `sparks` pool.
+
+    Because `sparks:N` may grant any pool member, partial configs must pin explicit hosts
+    (`--sparks h1,h2`) rather than failing after queueing. Returns preview lanes strictly for
+    pre-enqueue CPU-only Clap/`--check-headers` validation (never used for SSH or launches).
+    """
+    raw = _raw_spark_lane_map(config_path)
+    required_hosts = grantable_spark_pool_hosts()
+    if len(required_hosts) < count:
+        raise ValueError(
+            f'sparks:{count} exceeds configured sparks pool size ({len(required_hosts)}: '
+            f'{", ".join(required_hosts) or "none"})'
+        )
+    missing = [host for host in required_hosts if host not in raw]
+    if missing:
+        configured = [
+            host for host, addr in raw.items()
+            if host in HOST_LOCKS and re.fullmatch(r'[0-9A-Fa-f.:]+', addr)
+        ]
+        hint_hosts = ','.join(configured[:count]) if len(configured) >= count else ','.join(configured)
+        hint = (
+            f'; pin explicit hosts with --sparks {hint_hosts} or add the missing SPARK_i_HOST/SPARK_i_LANE_A rows'
+            if hint_hosts
+            else '; add SPARK_i_HOST/SPARK_i_LANE_A rows for all pool Sparks'
+        )
+        raise ValueError(
+            f'{config_path} is missing SPARK_i_HOST/SPARK_i_LANE_A lane(s) for grantable sparks pool member(s): '
+            f'{", ".join(missing)} (sparks:{count} may grant any pool member{hint})'
+        )
+    lanes = {host: _validate_lane_addr(config_path, host, raw[host]) for host in required_hosts}
+    return [lanes[host] for host in required_hosts[:count]]
 
 
 def build_seed(config_path):
-    """The WIP build seed (wip.sh's seed_host): the configured WIP_BUILD_SEED,
-    defaulting to kakapo as release-common.sh does."""
+    """Fallback WIP build seed for legacy slot lookup when `seed-host` is absent (e.g.
+    `spark_seed_layers` for older slots): returns the configured WIP_BUILD_SEED, defaulting
+    to kakapo as release-common.sh does. Automatic `wip.sh` builds now select a seed from
+    the fabric `sparks:1` pool and write the chosen host to the slot's `seed-host` record."""
     return cards.config(config_path).get('WIP_BUILD_SEED') or 'kakapo'
 
 
-def locks_for(gpus, hosts=()):
-    names = {f'gpu{g}' for g in gpus} | {HOST_LOCKS[h] for h in hosts}
+def _pinned_spark_lock(host, defined=None):
+    if defined is None:
+        defined = hwlock.defined_resources()
+    if host in defined:
+        return host
+    return HOST_LOCKS[host]
+
+
+def locks_for(gpus=(), hosts=(), *, spark_count=None, gpu_count=None):
+    names = set()
+    if gpu_count is not None:
+        if gpus:
+            raise ValueError('cannot combine concrete GPUs with counted gpu_count')
+        if isinstance(gpu_count, bool) or not isinstance(gpu_count, int) or not 1 <= gpu_count <= hwlock.POOL_LIMITS['gpu']:
+            raise ValueError(f'gpu_count out of range: {gpu_count!r}')
+        names.add(f'gpu:{gpu_count}')
+    else:
+        names.update(f'gpu{g}' for g in gpus)
+    if spark_count is not None:
+        if hosts:
+            raise ValueError('cannot combine pinned Spark hosts with counted spark_count')
+        if isinstance(spark_count, bool) or not isinstance(spark_count, int) or not 1 <= spark_count <= len(HOST_LOCKS):
+            raise ValueError(f'spark_count out of range: {spark_count!r}')
+        names.add(f'sparks:{spark_count}')
+    elif hosts:
+        defined = hwlock.defined_resources()
+        names.update(_pinned_spark_lock(h, defined) for h in hosts)
     return hwlock.canonical(sorted(names))
 
 
@@ -683,13 +840,16 @@ print(json.dumps({'root':str(p),'seal_sha256':hashlib.sha256(meta).hexdigest(),'
 def spark_seed_layers(state, coordinator):
     """The spark-expert image's sealed layer list, looked up once per slot on the
     build seed: older slots carry no base_image_layers, and their store-local ID
-    does not resolve on a Spark with another image store. '-' when the seed
-    cannot resolve it either; the host check then refuses an old slot."""
+    does not resolve on a Spark with another image store. Uses the slot's recorded
+    `seed-host` when present, falling back to `state['sparks']['seed']` (from
+    `build_seed()`) for legacy slots without `seed-host`. '-' when the seed cannot
+    resolve it either; the host check then refuses an old slot."""
     cache = state['sparks'].setdefault('seed_layers', {})
     root = spark_wip_root(coordinator)
     key = f"{coordinator['instance']}:{coordinator['slot']}:{root}"
     if key not in cache:
-        seed = state['sparks']['seed']
+        recorded = seed_record(coordinator)
+        seed = recorded if recorded in SM121_HOSTS else state['sparks']['seed']
         query = shlex.join(['python3', '-c', SEED_LAYERS, root, coordinator['slot'], coordinator['instance']])
         try:
             out = ssh(seed, query, timeout=120).stdout.strip()
@@ -738,13 +898,16 @@ def check_spark(host, arm, state, coordinator, at_grant=True, seed_layers='-'):
 
 
 def check_sparks(state, arm, coordinator, at_grant=True):
+    hosts = state['sparks'].get('hosts')
+    if not hosts:
+        raise ValueError('Spark pool hosts must be bound from the granted lease before checking workers')
     seed_layers = spark_seed_layers(state, coordinator)
     records = {host: check_spark(host, arm, state, coordinator, at_grant, seed_layers)
-               for host in state['sparks']['hosts']}
+               for host in hosts}
     first = next(iter(records.values()))
     for host, record in records.items():
         if record['packages'] != first['packages'] or record['artifact_manifest_sha256'] != first['artifact_manifest_sha256']:
-            raise ValueError(f'{host}: spark-expert slot differs from {state["sparks"]["hosts"][0]}\'s '
+            raise ValueError(f'{host}: spark-expert slot differs from {hosts[0]}\'s '
                              '(artifacts or package manifests)')
     return records
 
@@ -761,9 +924,11 @@ def timed_entrypoint(state):
 
 def worker_command(state, arm, rank, record):
     """The serving path's expertd-native for one rank, from the sealed spark-expert slot."""
+    sparks = state['sparks']
+    if not sparks.get('hosts'):
+        raise ValueError('Spark pool hosts must be bound from the granted lease before launching workers')
     root = Path(record['root'])
     art = root / 'workspace/.cuteafd-wip'
-    sparks = state['sparks']
     mounts = [(art / 'cuteafd', f'{SLOT_BIN}/cuteafd'), (art / 'libcuteafd_native.so', f'{SLOT_LIB}/libcuteafd_native.so')]
     if 'libcuteafd_kernels.so' in record['artifacts']:
         mounts.append((art / 'libcuteafd_kernels.so', f'{SLOT_LIB}/libcuteafd_kernels.so'))
@@ -822,9 +987,15 @@ SM121_SCRATCH = 'golden-sm121'  # under the Spark's REMOTE_BUILDS/TASK/; removed
 
 
 def sm121_locks(host):
+    if host == 'sparks:1':
+        return hwlock.canonical(['sparks:1'])
+    if ':' in str(host):
+        raise ValueError(f'--sm121-host accepts a single GB10 Spark hostname or sparks:1, got {host!r}')
     if host not in SM121_HOSTS:
-        raise ValueError(f'--sm121-host {host} is not a GB10 Spark ({", ".join(SM121_HOSTS)})')
-    return hwlock.canonical([host, f'{host}-gpu'] if host in hwlock.LAN_SEEDS else [HOST_LOCKS[host]])
+        raise ValueError(f'--sm121-host {host} is not a GB10 Spark ({", ".join(SM121_HOSTS)}) or sparks:1')
+    if host in hwlock.LAN_SEEDS:
+        return hwlock.canonical([host, f'{host}-gpu'])
+    return hwlock.canonical([_pinned_spark_lock(host)])
 
 
 def sm121_memory(memory_bytes):
@@ -890,6 +1061,78 @@ print(json.dumps(rec))
 ''')
 
 
+# Runs on a build seed host before enqueue for `--sm121-host sparks:1` (python3 -c, argv:
+# root slot instance native_test): verifies ONLY the sealed spark-expert slot seal/artifacts
+# and (when given) the absolute `--native-test` aarch64 ELF/sha256. Does NOT require the
+# checkpoint, --mount paths, GPU, Docker image, or container checks on the seed host; full
+# SM121_CHECK verifies all of those on the granted target Spark at grant.
+SM121_SEED_CHECK = remote_script(r'''import hashlib,json,os,pathlib,subprocess,sys
+root,slot,instance,test=sys.argv[1:5]
+home=pathlib.Path.home()
+def fail(m):
+    print(json.dumps({'error':m})); sys.exit(0)
+if root=='-':
+    try:
+        found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
+        root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
+    except OSError:
+        root=str(home/REMOTE_BUILDS/('wip-'+instance))
+p=pathlib.Path(root).expanduser()/'slots'/slot/'spark-expert'
+try:
+    meta=(p/'META.json').read_bytes()
+except OSError as e:
+    fail(f'no sealed spark-expert slot {instance}:{slot} under {root} ({e.strerror})')
+try:
+    fingerprint=(p/'FINGERPRINT').read_text().strip()
+except OSError:
+    fail('spark-expert FINGERPRINT missing')
+if hashlib.sha256(meta).hexdigest()!=fingerprint: fail('spark-expert META seal mismatch')
+try:
+    m=json.loads(meta)
+except ValueError:
+    fail('spark-expert META.json is not valid JSON')
+if not isinstance(m,dict) or (m.get('slot'),m.get('role'),m.get('wip_instance'))!=(slot,'spark-expert',instance): fail('spark-expert slot identity mismatch')
+art=p/'workspace/.cuteafd-wip'
+for rel,key in (('SOURCE_SHA256SUMS','source_manifest_sha256'),('workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS','artifact_manifest_sha256')):
+    try:
+        raw=(p/rel).read_bytes()
+    except OSError:
+        fail('slot lacks '+rel)
+    if hashlib.sha256(raw).hexdigest()!=m.get(key): fail(rel+' seal mismatch')
+listed={}
+for line in (art/'ARTIFACT_SHA256SUMS').read_text().splitlines():
+    if line.strip():
+        parts=line.split(None,1)
+        if len(parts)!=2: fail('malformed ARTIFACT_SHA256SUMS line')
+        d,n=parts; listed[n.strip().removeprefix('./')]=d
+for n in ('cuteafd','libcuteafd_native.so'):
+    if n not in listed: fail('ARTIFACT_SHA256SUMS does not list '+n)
+for n,d in listed.items():
+    h=hashlib.sha256()
+    try:
+        with open(art/n,'rb') as f:
+            while c:=f.read(1<<24): h.update(c)
+    except OSError:
+        fail(n+' missing from sealed slot')
+    if h.hexdigest()!=d: fail(n+' does not match ARTIFACT_SHA256SUMS')
+native=None
+if test!='-':
+    if not test.startswith('/'): fail('--native-test '+test+' must be an absolute path for --sm121-host sparks:1')
+    tree=(home/REMOTE_BUILDS).resolve()
+    exe=pathlib.Path(test).resolve()
+    if not exe.is_relative_to(tree): fail('--native-test '+test+' is outside '+str(tree)+' (a Spark build tree)')
+    if not exe.is_file() or not os.access(exe,os.X_OK): fail('--native-test '+str(exe)+' is not an executable file on this host')
+    with open(exe,'rb') as f: head=f.read(20)
+    if head[:4]!=b'\x7fELF' or int.from_bytes(head[18:20],'little')!=183: fail('--native-test '+str(exe)+' is not an aarch64 ELF (build it in the Spark dev image)')
+    h=hashlib.sha256()
+    with open(exe,'rb') as f:
+        while c:=f.read(1<<24): h.update(c)
+    native={'path':str(exe),'sha256':h.hexdigest()}
+print(json.dumps({'root':str(p),'seal_sha256':hashlib.sha256(meta).hexdigest(),'source_manifest_sha256':m['source_manifest_sha256'],
+  'artifact_manifest_sha256':m['artifact_manifest_sha256'],'artifacts':listed,'native_test':native}))
+''')
+
+
 def sm121_candidates(state):
     """Absolute host paths in ARGS and --mount values, stat'ed on the Spark."""
     values = list(state['sm121']['mounts'])
@@ -909,16 +1152,24 @@ def seed_record(arm):
         return None
 
 
-def check_sm121(state, name, arm):
+def check_sm121(state, name, arm, *, seed_only=False):
     """The arm's sealed Spark leg on --sm121-host, its image and the run inputs (raises
-    ValueError naming the host)."""
+    ValueError naming the host).
+
+    When `seed_only=True` (pre-enqueue build-seed probe for `--sm121-host sparks:1`),
+    verifies only the slot seal and `--native-test` ELF/sha256 on the seed host without
+    requiring checkpoints, `--mount` paths, GPU, image, or container checks there.
+    """
     sm = state['sm121']
     host = sm['host']
-    check_args = ['-', arm['slot'], arm['instance'], '-', '-', json.dumps([container_name(state['task'], name)]),
-                  '-', state['snapshot_container'], '-']
-    script = f'REMOTE_CHECK = {REMOTE_CHECK!r}\n' + SM121_CHECK
-    argv = ['python3', '-c', script, arm['slot'], arm['instance'], state['task'], sm['native_test'] or '-',
-            json.dumps(sm121_candidates(state)), json.dumps(check_args)]
+    if seed_only:
+        argv = ['python3', '-c', SM121_SEED_CHECK, '-', arm['slot'], arm['instance'], sm['native_test'] or '-']
+    else:
+        check_args = ['-', arm['slot'], arm['instance'], '-', '-', json.dumps([container_name(state['task'], name)]),
+                      '-', state['snapshot_container'], '-']
+        script = f'REMOTE_CHECK = {REMOTE_CHECK!r}\n' + SM121_CHECK
+        argv = ['python3', '-c', script, arm['slot'], arm['instance'], state['task'], sm['native_test'] or '-',
+                json.dumps(sm121_candidates(state)), json.dumps(check_args)]
     try:
         out = ssh(host, shlex.join(argv), timeout=600).stdout
         record = json.loads(out.strip().splitlines()[-1])
@@ -931,9 +1182,10 @@ def check_sm121(state, name, arm):
         if record['error'].startswith('no sealed spark-expert slot') and sealed_on and sealed_on != host:
             message += f' (wip.sh sealed this Spark leg on {sealed_on}: use --sm121-host {sealed_on})'
         raise ValueError(message)
-    for value in sm['mounts']:
-        if not record['stats'][value]['exists']:
-            raise ValueError(f'--mount {value!r} does not exist on {host}')
+    if not seed_only:
+        for value in sm['mounts']:
+            if not record['stats'][value]['exists']:
+                raise ValueError(f'--mount {value!r} does not exist on {host}')
     return record
 
 
@@ -1017,13 +1269,134 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden, *, cidfil
     return cmd, env
 
 
+def _local_sm121_slot_metadata(arm):
+    """Read local raptor slot directory metadata (`seed-host`, `spark-nest.json`, `coordinator/META.json`)."""
+    slot_dir = cuteafd_paths.builds_root(REPO) / f"wip-{arm['instance']}" / 'slots' / arm['slot']
+    if not slot_dir.is_dir():
+        return None
+    sealed_on = seed_record(arm)
+    nest_fingerprint = None
+    nest_path = slot_dir / 'spark-nest.json'
+    if nest_path.is_file():
+        try:
+            nest = json.loads(nest_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"arm {arm['instance']}:{arm['slot']}: unreadable {nest_path}: {error}") from None
+        fp = nest.get('fingerprint') if isinstance(nest, dict) else None
+        if isinstance(fp, str) and re.fullmatch(r'[0-9a-f]{64}', fp):
+            nest_fingerprint = fp
+    coord_source_sha = None
+    coord_meta = slot_dir / 'coordinator/META.json'
+    if coord_meta.is_file():
+        try:
+            meta = json.loads(coord_meta.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"arm {arm['instance']}:{arm['slot']}: unreadable {coord_meta}: {error}") from None
+        src_sha = meta.get('source_manifest_sha256') if isinstance(meta, dict) else None
+        if isinstance(src_sha, str) and re.fullmatch(r'[0-9a-f]{64}', src_sha):
+            coord_source_sha = src_sha
+    return dict(
+        slot_dir=str(slot_dir),
+        seed_host=sealed_on,
+        nest_fingerprint=nest_fingerprint,
+        coord_source_manifest_sha256=coord_source_sha,
+    )
+
+
+def _validate_sm121_pool_native_test(native_test):
+    if native_test is not None and not native_test.startswith('/'):
+        raise ValueError(
+            f'--sm121-host sparks:1 cannot use relative --native-test {native_test!r}: '
+            'wip.sh does not distribute WIP_ROOT/build/expert across arbitrary pool Sparks '
+            '(pass an absolute path present on every pool Spark, or pin the build seed host with --sm121-host HOST)'
+        )
+
+
+def preflight_sm121_deferred(state, arms):
+    """Pre-enqueue validation for `--sm121-host sparks:1` before the target Spark is granted.
+
+    Refuses relative `--native-test` paths up front (since `wip.sh` does not distribute
+    `WIP_ROOT/build/expert` across arbitrary pool Sparks) and validates each arm's local slot
+    record on raptor. When `seed-host` names a valid GB10 host, probes that sealing host with
+    `check_sm121(..., seed_only=True)` to verify ONLY the sealed Spark leg and `--native-test`
+    ELF/sha256 without requiring checkpoints or `--mount` paths to exist on the build seed.
+    Otherwise records local seal metadata (`spark-nest.json` / `coordinator/META.json`) and
+    marks remote host checks as explicitly deferred until grant.
+    """
+    _validate_sm121_pool_native_test(state['sm121'].get('native_test'))
+    records = {}
+    local_seals = {}
+    probed_hosts = {}
+    deferred_arms = []
+    for name, arm in arms.items():
+        meta = _local_sm121_slot_metadata(arm)
+        if meta is None:
+            expected_dir = cuteafd_paths.builds_root(REPO) / f"wip-{arm['instance']}" / 'slots' / arm['slot']
+            raise ValueError(
+                f"arm {name}: no local slot record for {arm['instance']}:{arm['slot']} at {expected_dir} "
+                '(cannot preflight --sm121-host sparks:1 before grant; build/seal with ./wip.sh or pass a pinned --sm121-host HOST)'
+            )
+        sealed_on = meta['seed_host']
+        if sealed_on:
+            if sealed_on not in SM121_HOSTS:
+                raise ValueError(
+                    f"arm {name}: invalid seed-host {sealed_on!r} recorded for {arm['instance']}:{arm['slot']}"
+                )
+            probe_state = {**state, 'sm121': {**state['sm121'], 'host': sealed_on}}
+            records[name] = check_sm121(probe_state, name, arm, seed_only=True)
+            probed_hosts[name] = sealed_on
+        else:
+            if not meta['nest_fingerprint'] and not meta['coord_source_manifest_sha256']:
+                raise ValueError(
+                    f"arm {name}: local slot directory {meta['slot_dir']} has no seed-host, spark-nest.json, "
+                    'or coordinator/META.json seal record'
+                )
+            local_seals[name] = meta
+            deferred_arms.append(name)
+    state['sm121']['probed_seed_hosts'] = probed_hosts
+    state['sm121']['local_seals'] = local_seals
+    state['sm121']['remote_preflight_deferred'] = bool(deferred_arms)
+    state['sm121']['pre_enqueue_checked'] = True
+    return records
+
+
 def preflight_sm121(state, arms):
     records = {name: check_sm121(state, name, arm) for name, arm in arms.items()}
-    previous = state.get('slots')
+    has_enqueued = 'slots' in state or bool(state['sm121'].get('pre_enqueue_checked'))
+    if not has_enqueued:
+        return records
+    previous = state.get('slots') or {}
+    local_seals = state['sm121'].get('local_seals') or {}
     for name, record in records.items():
-        if previous and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
-                previous[name]['seal_sha256'], previous[name]['artifacts'], (previous[name]['native_test'] or {}).get('sha256')):
+        prev_record = previous.get(name)
+        local_meta = local_seals.get(name)
+        if prev_record is None and local_meta is None:
+            raise ValueError(
+                f"arm {name}: missing enqueue-time SM121 seal record for {state['sm121']['host']}"
+            )
+        if prev_record is not None and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
+                prev_record['seal_sha256'], prev_record['artifacts'], (prev_record['native_test'] or {}).get('sha256')):
             raise ValueError(f"arm {name}: sealed Spark leg or --native-test on {state['sm121']['host']} changed since enqueue")
+        if local_meta is not None:
+            checked_any = False
+            if local_meta.get('nest_fingerprint'):
+                checked_any = True
+                if record['seal_sha256'] != local_meta['nest_fingerprint']:
+                    raise ValueError(
+                        f"arm {name}: sealed Spark leg on {state['sm121']['host']} changed since enqueue "
+                        '(seal_sha256 differs from local spark-nest.json fingerprint)'
+                    )
+            if local_meta.get('coord_source_manifest_sha256'):
+                checked_any = True
+                if record.get('source_manifest_sha256') != local_meta['coord_source_manifest_sha256']:
+                    raise ValueError(
+                        f"arm {name}: sealed Spark leg on {state['sm121']['host']} source manifest differs "
+                        'from local coordinator/META.json'
+                    )
+            if not checked_any:
+                raise ValueError(
+                    f"arm {name}: empty local enqueue-time SM121 seal record for {state['sm121']['host']}"
+                )
     return records
 
 
@@ -1042,19 +1415,156 @@ def copy_back(host, remote, local):
 
 
 def enclosing_lease_missing(state, env=None):
-    """Return concrete locks/hosts required by `state` that are missing from enclosing lease env.
+    """Return concrete or counted locks/hosts required by `state` that are missing from enclosing lease env.
 
     Accepts concrete Spark locks matching the requested Spark hosts as well as
-    legacy `sparks`; never infers full 4-Spark ownership from a partial grant.
+    legacy `sparks` and counted pool specs (`sparks:N`, `gpu:N`); never infers
+    full 4-Spark ownership from a partial grant.
     """
     held = hwlock.held_locks(env)
     if state.get('sm121'):
-        host = state['sm121']['host']
+        host = state['sm121'].get('host')
+        if host is None and state['sm121'].get('pool_spec') == 'sparks:1':
+            return hwlock.locks_cover_layout(held, spark_count=1)
         if host not in hwlock.LAN_SEEDS:
             return hwlock.locks_cover_layout(held, spark_hosts=(host,))
         return hwlock.locks_cover_layout(held, extra_locks=state['locks'])
-    spark_hosts = state['sparks']['hosts'] if state.get('sparks') else ()
-    return hwlock.locks_cover_layout(held, gpus=state.get('gpus') or (), spark_hosts=spark_hosts)
+    gpus = state.get('gpus') or ()
+    gpu_count = state.get('gpu_count') if not gpus else None
+    sparks = state.get('sparks')
+    spark_hosts = sparks['hosts'] if (sparks and sparks.get('hosts')) else ()
+    spark_count = sparks.get('requested_count') if (sparks and not sparks.get('hosts')) else None
+    return hwlock.locks_cover_layout(
+        held,
+        gpus=gpus,
+        gpu_count=gpu_count,
+        spark_hosts=spark_hosts,
+        spark_count=spark_count,
+    )
+
+
+def _refresh_spark_substitutions(state, arms):
+    sparks = state.get('sparks')
+    if not sparks:
+        return
+    values = placeholder_values(state)
+    container_path = state['snapshot_container']
+    for arm in arms.values():
+        run_args(state, arm)
+        for value in arm['env'].values():
+            substitute([value], container_path, **values)
+    sparks['resolved_args'] = substitute(sparks['args'], container_path, **values)
+    sparks['resolved_env'] = {
+        name: {k: substitute([v], container_path, **values)[0]
+               for k, v in {**sparks['env'], **sparks['arm_env'][name]}.items()}
+        for name in arms
+    }
+    sparks['core_view_args'] = {name: worker_core_view_args(state, name, arm) for name, arm in arms.items()}
+    for name, arm in arms.items():
+        validate_spark_consistency(state, name, arm)
+    if state['mode'] == 'golden':
+        for name, arm in arms.items():
+            validate_golden_arm_args(state, name, arm)
+
+
+def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False):
+    """Bind dynamic counted pool grants (`sparks:N`, `gpu:N`, `--sm121-host sparks:1`) to concrete resources.
+
+    When `grant` is provided (or `from_hold=True`), extracts concrete members strictly from the
+    `--ready-file` JSON via `hwlock.granted_spark_hosts` / `hwlock.granted_gpu_devices` and enforces
+    exact counts fail-closed. When running under an enclosing lease (`from_hold=False`, `grant=None`),
+    binds from `hwlock.leased_spark_hosts(env)` / `hwlock.leased_gpu_devices(env)` fail-closed.
+    """
+    state.setdefault('requested_locks', list(state['locks']))
+    deferred_gpus = bool(not state.get('sm121') and not state.get('gpus') and state.get('gpu_count'))
+    sparks = state.get('sparks')
+    deferred_sparks = bool(sparks and sparks.get('hosts') is None)
+    sm121 = state.get('sm121')
+    deferred_sm121 = bool(sm121 and sm121.get('host') is None)
+    needs_binding = deferred_gpus or deferred_sparks or deferred_sm121
+
+    if needs_binding and from_hold and grant is None:
+        raise ValueError(f'counted pool lock grant payload missing for {",".join(state["locks"])}')
+
+    # 1. Deferred GPUs (`--gpus gpu:N`).
+    if deferred_gpus:
+        need_gpus = int(state['gpu_count'])
+        if grant is not None:
+            devices = hwlock.granted_gpu_devices(grant, expected_count=need_gpus)
+        else:
+            leased = hwlock.leased_gpu_devices(env) or []
+            if len(leased) < need_gpus:
+                raise ValueError(
+                    f'enclosing lease exposes {len(leased)} GPU device(s) ({leased!r}), '
+                    f'fewer than required gpu:{need_gpus}'
+                )
+            devices = list(leased[:need_gpus])
+        if len(devices) != need_gpus or len(set(devices)) != need_gpus or any(g not in (0, 1) for g in devices):
+            raise ValueError(f'invalid granted GPU devices for gpu:{need_gpus}: {devices!r}')
+        state['gpus'] = sorted(devices)
+
+    # 2. Deferred Sparks (`--sparks N` / `--sparks sparks:N` / `--spark-hosts sparks:N`).
+    if deferred_sparks:
+        need_sparks = int(sparks['requested_count'])
+        if grant is not None:
+            granted_hosts = hwlock.granted_spark_hosts(grant, expected_count=need_sparks)
+        else:
+            leased_hosts = hwlock.leased_spark_hosts(env) or []
+            if len(leased_hosts) < need_sparks:
+                raise ValueError(
+                    f'enclosing lease exposes {len(leased_hosts)} Spark host(s) ({leased_hosts!r}), '
+                    f'fewer than required sparks:{need_sparks}'
+                )
+            granted_hosts = list(leased_hosts[:need_sparks])
+        validated = parse_hosts(','.join(granted_hosts), flag='--sparks')
+        if len(validated) != need_sparks:
+            raise ValueError(
+                f'expected {need_sparks} granted serving Spark host(s), got {len(validated)} ({validated!r})'
+            )
+        lanes = spark_lanes(sparks['config_path'], validated)
+        sparks['hosts'] = validated
+        sparks['lanes'] = lanes
+        sparks['peers_csv'] = ','.join(f"{lane}:{sparks['port']}" for lane in lanes)
+        _refresh_spark_substitutions(state, arms)
+
+    # 3. Deferred SM121 host (`--sm121-host sparks:1`).
+    if deferred_sm121:
+        if grant is not None:
+            granted_hosts = hwlock.granted_spark_hosts(grant, expected_count=1)
+        else:
+            leased_hosts = hwlock.leased_spark_hosts(env) or []
+            if len(leased_hosts) < 1:
+                raise ValueError('enclosing lease exposes no Spark host for --sm121-host sparks:1')
+            granted_hosts = list(leased_hosts[:1])
+        validated = parse_hosts(','.join(granted_hosts), flag='--sm121-host')
+        if len(validated) != 1:
+            raise ValueError(f'expected 1 granted Spark host for --sm121-host sparks:1, got {validated!r}')
+        sm121['host'] = validated[0]
+
+    # 4. Record concrete granted locks for provenance.
+    if grant is not None:
+        has_locks = isinstance(grant, dict) and any(k in grant for k in ('granted_locks', 'resources', 'locks'))
+        if needs_binding or has_locks:
+            concrete = hwlock._grant_concrete_locks(grant)
+            state['granted_locks'] = list(concrete)
+            state['locks'] = list(concrete)
+    else:
+        held = hwlock.held_locks(env)
+        if held:
+            state['granted_locks'] = list(held)
+            if any(':' in tok for tok in state['locks']):
+                # Provenance-only for an already-held enclosing lease (written to plan.json/summary.md,
+                # never passed to hwlock.hold/release): keep concrete bound hosts per Review #5344
+                # instead of collapsing a partial Spark subset to legacy `sparks` via _pinned_spark_lock.
+                if state.get('sm121'):
+                    host = state['sm121']['host']
+                    bound = [host, f'{host}-gpu'] if host in hwlock.LAN_SEEDS else [host]
+                    state['locks'] = hwlock.canonical(bound)
+                else:
+                    bound_hosts = list(state['sparks']['hosts']) if state.get('sparks') else []
+                    bound = [*(f'gpu{g}' for g in state['gpus']), *bound_hosts]
+                    state['locks'] = hwlock.canonical(bound)
+    return state
 
 
 def ensure_rtx_power_mode(state):
@@ -1142,7 +1652,9 @@ def timed_memory(hosts, limits, samples=None):
 
 def run_arm_sm121(state, name, repeat, arms):
     arm, record = arms[name], state['slots'][name]
-    host = state['sm121']['host']
+    host = state['sm121'].get('host')
+    if not host:
+        raise ValueError('SM121 host must be bound from the granted lease before running')
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
     remote_out = f"{record['scratch']}/{name}/r{repeat}"
@@ -1288,7 +1800,9 @@ def start_workers(state, arm, records, out_dir, *, worker_cids=None):
     post-failure diagnostics retain launched worker CIDs even if readiness fails.
     """
     cids_by_host = worker_cids if worker_cids is not None else {}
-    hosts = state['sparks']['hosts']
+    hosts = state['sparks'].get('hosts')
+    if not hosts:
+        raise ValueError('Spark pool hosts must be bound from the granted lease before starting workers')
     for rank, host in enumerate(hosts):
         print(f'golden-run: starting expert rank {rank} on {host}', flush=True)
         cid = start_worker(host, worker_command(state, arm, rank, records[host]))
@@ -1558,11 +2072,12 @@ def validate_golden_cli(state, arm, text):
         except (ValueError, TypeError):
             raise ValueError(f'sealed golden CLI: {flag} must be an integer') from None
 
+    gpu_count = len(state['gpus']) if state.get('gpus') else int(state.get('gpu_count') or 0)
     for flag in ('--device', '--split-device'):
         device = number(flag)
-        if device is not None and not 0 <= device < len(state['gpus']):
+        if device is not None and not 0 <= device < gpu_count:
             raise ValueError(f'{flag} must name a container-visible logical ordinal '
-                             f'0..{len(state["gpus"]) - 1}; the GPU selection option names physical GPUs')
+                             f'0..{gpu_count - 1}; the GPU selection option names physical GPUs')
     if state['family'] == 'qwen35' and has_flag(argv, '--exact-head-sweep'):
         flag = '--exact-head-sweep'
         if sum(has_flag([arg], flag) for arg in argv) != 1:
@@ -1578,7 +2093,7 @@ def validate_golden_cli(state, arm, text):
         if arm.get('env', {}).get('CUTEAFD_TARGET_HEAD', '').strip() != 'exact':
             raise ValueError(f'{flag} requires CUTEAFD_TARGET_HEAD=exact in the arm environment')
     count = number('--rtx-gpus')
-    if count is not None and not 1 <= count <= len(state['gpus']):
+    if count is not None and not 1 <= count <= gpu_count:
         raise ValueError('--rtx-gpus exceeds the container-visible GPU count')
     for flag in ('--prefill-rows', '--prefill-batch-tokens'):
         rows = number(flag)
@@ -1716,16 +2231,20 @@ def preflight(state, arms, at_grant=True):
             raise ValueError(f"container {container_name(state['task'], name)} already exists "
                              '(a previous run of this task left it; inspect and docker rm it)')
         if state.get('sparks'):
-            slot['sparks'] = check_sparks(state, name, slot, at_grant)
+            if state['sparks'].get('hosts'):
+                slot['sparks'] = check_sparks(state, name, slot, at_grant)
+            elif at_grant:
+                raise ValueError('counted Spark pool hosts must be bound from the lease before at-grant preflight')
         records[name] = slot
     previous = state.get('slots')
     if previous:
         for name, slot in records.items():
             if (slot['seal_sha256'], slot['artifacts']) != (previous[name]['seal_sha256'], previous[name]['artifacts']):
                 raise ValueError(f'arm {name}: sealed slot changed since enqueue')
+            prev_sparks = previous[name].get('sparks') or {}
             for host, record in (slot.get('sparks') or {}).items():
-                before = previous[name]['sparks'][host]
-                if (record['seal_sha256'], record['artifacts']) != (before['seal_sha256'], before['artifacts']):
+                before = prev_sparks.get(host)
+                if before and (record['seal_sha256'], record['artifacts']) != (before['seal_sha256'], before['artifacts']):
                     raise ValueError(f'arm {name}: sealed spark-expert slot on {host} changed since enqueue')
     return records
 
@@ -1806,8 +2325,12 @@ def coordinator_env(state, arm, slot, packages=None):
         env['CUTEAFD_GOLDEN_FIXTURES'] = state['fixtures']
     if state.get('sparks'):
         sparks = state['sparks']
-        env.update(CUTEAFD_GOLDEN_PEERS=sparks['peers_csv'], CUTEAFD_GOLDEN_SPARK_WORLD=str(len(sparks['hosts'])),
-                   CUTEAFD_GOLDEN_SPARK_HOSTS=','.join(sparks['hosts']))
+        if sparks.get('hosts') is not None:
+            env.update(CUTEAFD_GOLDEN_PEERS=sparks['peers_csv'], CUTEAFD_GOLDEN_SPARK_WORLD=str(len(sparks['hosts'])),
+                       CUTEAFD_GOLDEN_SPARK_HOSTS=','.join(sparks['hosts']))
+        else:
+            env.update(CUTEAFD_GOLDEN_PEERS=sparks['preview_peers_csv'],
+                       CUTEAFD_GOLDEN_SPARK_WORLD=str(sparks['requested_count']))
         if sparks['layers']:
             env['CUTEAFD_GOLDEN_EXPERT_LAYERS'] = ','.join(map(str, sparks['layers']))
         if packages is not None:
@@ -1829,6 +2352,10 @@ def coordinator_env(state, arm, slot, packages=None):
 
 def docker_command(state, name, arm, slot, out_dir, golden, packages=None, *, cidfile=None):
     gpus = state['gpus']
+    if not gpus:
+        raise ValueError('GPU pool devices must be bound from the granted lease before container launch')
+    if state.get('sparks') and not state['sparks'].get('hosts'):
+        raise ValueError('Spark pool hosts must be bound from the granted lease before container launch')
     mode = state['mode']
     mounts = coordinator_mounts(state, slot, packages=packages, fixtures_writable=bool(state.get('fixtures_writable')))
     cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name)]
@@ -2715,8 +3242,8 @@ def timing_plan(args, arms):
         if args.sm121_cuda_bytes or args.spark_timing_regex is not None:
             raise ValueError('timing options require --spark-timing BASE')
         return None
-    if not (args.spark_hosts or args.sm121_host) or base not in arms:
-        raise ValueError('--spark-timing needs a named base arm and --sm121-host or --spark-hosts')
+    if not (args.spark_hosts or getattr(args, 'sparks', None) or args.sm121_host) or base not in arms:
+        raise ValueError('--spark-timing needs a named base arm and --sm121-host, --sparks or --spark-hosts')
     if args.fixtures_writable or args.expect_kv_records:
         raise ValueError('Spark timing cannot modify fixtures or add arms to an expected KV manifest')
     if bool(args.sm121_host) != bool(args.sm121_cuda_bytes) or any(n <= 0 for n in args.sm121_cuda_bytes):
@@ -2770,8 +3297,12 @@ def timing_verdict(state, records, order):
 
 
 def write_summary(state, records, comparisons):
-    where = (f"SM121 host {state['sm121']['host']} ({next(iter(state['slots'].values()), {}).get('gpu', 'GB10')}), "
-             f"memory cap {state['sm121']['memory']}" if state.get('sm121') else f"GPUs {state['gpus']}")
+    if state.get('sm121'):
+        sm_host = state['sm121'].get('host') or f"{state['sm121'].get('pool_spec', 'sparks:1')} (not granted)"
+        where = (f"SM121 host {sm_host} ({next(iter(state['slots'].values()), {}).get('gpu', 'GB10')}), "
+                 f"memory cap {state['sm121']['memory']}")
+    else:
+        where = f"GPUs {state['gpus']}" if state.get('gpus') else f"GPUs gpu:{state.get('gpu_count', '?')} (not granted)"
     lines = [f"# golden-run {state['task']}", '',
              f"family `{state['family']}`, checkpoint `{state['snapshot']}`, {where}, locks "
              f"{','.join(state['locks'])}", '', f"golden args: `{shlex.join(state['golden'])}`", '',
@@ -2794,9 +3325,13 @@ def write_summary(state, records, comparisons):
         ]
     if state.get('sparks'):
         sparks = state['sparks']
-        lines += ['', f"Spark expert ranks: {', '.join(f'{r}={h}' for r, h in enumerate(sparks['hosts']))} "
-                  f"(port {sparks['port']}, peers `{sparks['peers_csv']}`), expert layers "
-                  f"{','.join(map(str, sparks['layers'])) or 'unspecified'}"]
+        if sparks.get('hosts'):
+            lines += ['', f"Spark expert ranks: {', '.join(f'{r}={h}' for r, h in enumerate(sparks['hosts']))} "
+                      f"(port {sparks['port']}, peers `{sparks['peers_csv']}`), expert layers "
+                      f"{','.join(map(str, sparks['layers'])) or 'unspecified'}"]
+        else:
+            lines += ['', f"Spark expert ranks: requested {sparks.get('pool_spec', 'sparks')} (not granted), "
+                      f"expert layers {','.join(map(str, sparks['layers'])) or 'unspecified'}"]
     if state['mode'] != 'golden':
         test = next((r for r in records if r.get('native_test')), None) if state.get('sm121') else state
         lines += ['', f"mode `{state['mode']}`" + (f", test `{test['native_test']}` sha256 "
@@ -2847,8 +3382,8 @@ def resolve_fixtures(args, task_root):
         raise ValueError('--fixtures takes an absolute directory')
     path = path.resolve()
     if args.fixtures_writable:
-        if args.spark_hosts:
-            raise ValueError('fixture generation runs GPU-only: drop --spark-hosts (the Sparks would idle)')
+        if args.spark_hosts or getattr(args, 'sparks', None):
+            raise ValueError('fixture generation runs GPU-only: drop --sparks / --spark-hosts (the Sparks would idle)')
         if not path.is_relative_to(task_root) or path.is_relative_to(task_root / 'golden') or path == task_root:
             raise ValueError(f'--fixtures-writable directory must be under {task_root}/ and outside golden/')
         subprocess.run([sys.executable, str(REPO / 'scripts/build/assert-build-filesystem.py'), str(task_root.parent)],
@@ -2929,8 +3464,14 @@ def build_state(args, arms):
     snapshot, container_path, extra = resolve_model(args.model)
     hub = hub_root()
     sparks = None
-    if args.spark_hosts:
-        hosts = parse_hosts(args.spark_hosts)
+    raw_sparks_arg = getattr(args, 'sparks', None)
+    if raw_sparks_arg and args.spark_hosts:
+        raise ValueError('use either --sparks or --spark-hosts, not both')
+    if raw_sparks_arg or args.spark_hosts:
+        if raw_sparks_arg:
+            spark_spec = parse_spark_spec(raw_sparks_arg, flag='--sparks', allow_bare_count=True)
+        else:
+            spark_spec = parse_spark_spec(args.spark_hosts, flag='--spark-hosts', allow_bare_count=False)
         if args.worker_ready_timeout < 1:
             raise ValueError('--worker-ready-timeout must be positive seconds')
         if not 1 <= args.expert_port <= 65535:
@@ -2941,7 +3482,17 @@ def build_state(args, arms):
                for token in args.worker_arg):
             raise ValueError('pass Spark memory policy through --config or golden arguments')
         config_path = args.config or str(REPO / 'cuteafd.config')
-        lanes = spark_lanes(config_path, hosts)
+        if spark_spec['mode'] == 'pinned':
+            hosts = spark_spec['hosts']
+            lanes = spark_lanes(config_path, hosts)
+            peers_csv = ','.join(f'{lane}:{args.expert_port}' for lane in lanes)
+            preview_peers_csv = peers_csv
+        else:
+            hosts = None
+            lanes = None
+            peers_csv = None
+            preview_lanes = validate_spark_pool_config(config_path, spark_spec['count'])
+            preview_peers_csv = ','.join(f'{lane}:{args.expert_port}' for lane in preview_lanes)
         policy = cards.config(args.config) if args.config else {}
         worker_env = {}
         for value in args.worker_env:
@@ -2955,14 +3506,17 @@ def build_state(args, arms):
             key, val = parse_env(setting)
             arm_worker_env[name][key] = val
         sparks = dict(hosts=hosts, lanes=lanes, port=args.expert_port,
+                      requested_count=spark_spec['count'], pool_spec=spark_spec['lock_spec'],
+                      config_path=config_path,
                       seed=build_seed(config_path),
-                      peers_csv=','.join(f'{lane}:{args.expert_port}' for lane in lanes),
+                      peers_csv=peers_csv, preview_peers_csv=preview_peers_csv,
                       layers=parse_layers(args.expert_layers) if args.expert_layers else [],
-                      env=worker_env, arm_env=arm_worker_env, args=list(args.worker_arg), config={key: policy[key] for key in spark_plan.SPARK_POLICY.values() if key in policy},
+                      env=worker_env, arm_env=arm_worker_env, args=list(args.worker_arg),
+                      config={key: policy[key] for key in spark_plan.SPARK_POLICY.values() if key in policy},
                       memory=args.worker_memory_bytes,
                       ready_timeout=args.worker_ready_timeout, poll_s=args.worker_poll)
     elif args.expert_layers or args.worker_env or args.arm_worker_env or args.worker_arg or args.worker_memory_bytes is not None:
-        raise ValueError('--expert-layers, --worker-env, --arm-worker-env, --worker-arg and --worker-memory-bytes need --spark-hosts')
+        raise ValueError('--expert-layers, --worker-env, --arm-worker-env, --worker-arg and --worker-memory-bytes need --sparks or --spark-hosts')
     mode = 'native-test' if args.native_test else 'command' if args.command else 'golden'
     if args.sm121_host:
         return build_sm121_state(args, arms, task_root, snapshot, container_path, hub, mode)
@@ -2986,18 +3540,32 @@ def build_state(args, arms):
     covered = [hub, Path(namespace_root()), snapshot] + ([Path(fixtures)] if fixtures else [])
     explicit = resolve_mounts(getattr(args, 'mount', ()), covered + [Path(p) for p in extra])
     extra_mounts = extra + explicit + path_mounts(golden, covered + [Path(p) for p in extra + explicit])
+    gpu_count = None
     if args.gpus:
-        resolved_gpus = parse_gpus(args.gpus)
+        gpu_spec = parse_gpu_spec(args.gpus)
+        if gpu_spec['mode'] == 'pinned':
+            resolved_gpus = gpu_spec['gpus']
+            gpu_count = len(resolved_gpus)
+        else:
+            resolved_gpus = []
+            gpu_count = gpu_spec['count']
     else:
         leased_gpus = hwlock.leased_gpu_devices()
         resolved_gpus = sorted({g for g in leased_gpus if g in (0, 1)}) if leased_gpus else parse_gpus('0,1')
-    state = dict(task=args.task, family=args.family, root=str(task_root / 'golden'), gpus=resolved_gpus, memory=args.memory_bytes,
+        gpu_count = len(resolved_gpus)
+    state = dict(task=args.task, family=args.family, root=str(task_root / 'golden'),
+                 gpus=resolved_gpus, gpu_count=gpu_count, memory=args.memory_bytes,
                  snapshot=str(snapshot), snapshot_container=container_path, hub=str(hub), timeout=args.timeout,
                  golden=golden, extra_mounts=extra_mounts,
                  mode=mode, native_test=native_test, native_test_sha256=native_digest, fixtures=fixtures,
                  fixtures_writable=bool(args.fixtures_writable), sparks=sparks,
                  rdma=bool(args.rdma), power_lock=bool(args.power_lock))
-    state['locks'] = locks_for(state['gpus'], sparks['hosts'] if sparks else ())
+    state['locks'] = locks_for(
+        state['gpus'],
+        sparks['hosts'] if (sparks and sparks['hosts'] is not None) else (),
+        spark_count=sparks['requested_count'] if (sparks and sparks['hosts'] is None) else None,
+        gpu_count=gpu_count if not state['gpus'] else None,
+    )
     state['vocab'] = args.vocab or (vocab_size(snapshot) if args.compare_logits else None)
     values = placeholder_values(state)
     for arm in arms.values():
@@ -3006,16 +3574,8 @@ def build_state(args, arms):
         for value in arm['env'].values():
             substitute([value], container_path, **values)
     if sparks:
-        sparks['resolved_args'] = substitute(sparks['args'], container_path, **values)
-        sparks['resolved_env'] = {
-            name: {k: substitute([v], container_path, **values)[0]
-                   for k, v in {**sparks['env'], **sparks['arm_env'][name]}.items()}
-            for name in arms
-        }
-        sparks['core_view_args'] = {name: worker_core_view_args(state, name, arm) for name, arm in arms.items()}
-        for name, arm in arms.items():
-            validate_spark_consistency(state, name, arm)
-    if mode == 'golden':
+        _refresh_spark_substitutions(state, arms)
+    elif mode == 'golden':
         for name, arm in arms.items():
             validate_golden_arm_args(state, name, arm)
     return state
@@ -3023,28 +3583,32 @@ def build_state(args, arms):
 
 def build_sm121_state(args, arms, task_root, snapshot, container_path, hub, mode):
     """--sm121-host: a raw mode on one Spark GPU from each arm's sealed Spark leg."""
-    host = args.sm121_host
-    locks = sm121_locks(host)
+    raw_host = args.sm121_host
+    locks = sm121_locks(raw_host)
     if mode == 'golden':
         raise ValueError('--sm121-host runs --native-test or --command (family goldens need the coordinator)')
-    raptor_only = ('gpus', 'spark_hosts', 'rdma', 'fixtures', 'expert_layers', 'worker_env', 'arm_worker_env',
+    raptor_only = ('gpus', 'sparks', 'spark_hosts', 'rdma', 'fixtures', 'expert_layers', 'worker_env', 'arm_worker_env',
                    'worker_arg', 'worker_memory_bytes', 'power_lock')
-    conflicts = ['--' + key.replace('_', '-') for key in raptor_only if getattr(args, key) not in (None, False, [])]
+    conflicts = ['--' + key.replace('_', '-') for key in raptor_only if getattr(args, key, None) not in (None, False, [])]
     if conflicts:
         raise ValueError(f'--sm121-host runs on one Spark GPU alone: drop {", ".join(conflicts)}')
     native_test = args.native_test
     if native_test is not None and (not native_test or '\n' in native_test):
         raise ValueError('--native-test needs a path (absolute on the Spark, or relative to its WIP build/expert tree)')
+    pool_spec = 'sparks:1' if raw_host == 'sparks:1' else None
+    bound_host = None if pool_spec else raw_host
+    if pool_spec == 'sparks:1':
+        _validate_sm121_pool_native_test(native_test)
     for value in args.mount:
         if not value.startswith('/') or '{' in value:
             raise ValueError(f'--mount {value!r} is not an absolute host path')
     golden = list(args.golden)
-    state = dict(task=args.task, family=args.family, root=str(task_root / 'golden'), gpus=[], memory=None,
+    state = dict(task=args.task, family=args.family, root=str(task_root / 'golden'), gpus=[], gpu_count=0, memory=None,
                  snapshot=str(snapshot), snapshot_container=container_path, hub=str(hub), timeout=args.timeout,
                  golden=golden, extra_mounts=[], mode=mode, native_test=native_test, native_test_sha256=None,
                  fixtures=None, fixtures_writable=False, sparks=None, rdma=False, locks=locks,
-                 sm121=dict(host=host, memory=sm121_memory(args.memory_bytes), native_test=native_test,
-                            mounts=list(dict.fromkeys(args.mount))))
+                 sm121=dict(host=bound_host, pool_spec=pool_spec, memory=sm121_memory(args.memory_bytes),
+                            native_test=native_test, mounts=list(dict.fromkeys(args.mount))))
     state['vocab'] = args.vocab or (vocab_size(snapshot) if args.compare_logits else None)
     for arm in arms.values():
         run_args(state, arm)
@@ -3074,20 +3638,21 @@ def main(argv=None):
     parser.add_argument('--arm-arg', action='append', default=[], metavar='ARM:TOKEN',
                         help='one extra argv token appended for that arm only (repeatable, in order)')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE', help='environment for every arm')
-    parser.add_argument('--gpus', help='raptor GPUs, locked gpu0 then gpu1 (default 0,1)')
+    parser.add_argument('--gpus', help='raptor GPUs: physical indices (0, 1, 0,1) or counted pool (gpu:1, gpu:2; default leased or 0,1)')
     parser.add_argument('--power-lock', action='store_true',
                         help='hold the shared reference-counted 425 W RTX power lock (scripts/hw/rtx_power_lock.py) across the raptor run')
     parser.add_argument('--spark-timing', metavar='BASE', help='timed Spark session with a duplicate of arm BASE')
     parser.add_argument('--spark-timing-regex', metavar='REGEX', help='capture one positive timing total per arm')
     parser.add_argument('--sm121-cuda-bytes', type=int, metavar='N', action='append', default=[],
                         help='CUDA budget in addition to the Docker cap, once per concurrent --sm121-host worker')
-    parser.add_argument('--sm121-host', metavar='HOST', help='run --native-test/--command on this Spark\'s GB10 GPU '
-                        '(SM121) from the arm\'s sealed Spark leg instead of raptor: kakapo or cassowary (their build '
-                        'lease and export turn), or a pool Spark (its serving lock)')
+    parser.add_argument('--sm121-host', metavar='HOST|sparks:1', help='run --native-test/--command on one Spark\'s GB10 GPU '
+                        '(SM121) from the arm\'s sealed Spark leg instead of raptor: sparks:1 (any free serving Spark), '
+                        'kakapo/cassowary (LAN build seed), or a pinned serving Spark')
     raw = parser.add_mutually_exclusive_group()
     raw.add_argument('--native-test', metavar='EXE', help='run this test executable (built in the coordinator dev '
-                     'image from the slot commit; with --sm121-host an aarch64 one on that host, relative to its '
-                     'Spark build tree) with ARGS instead of a golden subcommand')
+                     'image from the slot commit; with pinned --sm121-host HOST an aarch64 one on that host, '
+                     'absolute or relative to its Spark build tree; with --sm121-host sparks:1 an absolute path '
+                     'present on every pool Spark) with ARGS instead of a golden subcommand')
     raw.add_argument('--command', action='store_true', help='run ARGS verbatim in the slot source tree')
     parser.add_argument('--fixtures', metavar='DIR', help='fixture directory, mounted at its own path; {fixtures}')
     parser.add_argument('--fixtures-writable', action='store_true',
@@ -3096,7 +3661,11 @@ def main(argv=None):
                         help='mount an existing absolute host path read-only at the same path (repeatable)')
     parser.add_argument('--rdma', action='store_true',
                         help='host networking and /dev/infiniband without Sparks (same-host verbs loopback)')
-    parser.add_argument('--spark-hosts', metavar='H1,H2,...', help='start real expert workers, rank = position')
+    parser.add_argument('--sparks', metavar='N|sparks:N|H1,H2,...',
+                        help='start real expert workers: prefer a count (2, 4, sparks:2) to acquire counted pool locks '
+                             'and bind granted hosts dynamically, or explicit pinned hostnames (ostrich,emu)')
+    parser.add_argument('--spark-hosts', metavar='H1,H2,...|sparks:N',
+                        help='start real expert workers (explicit pinned hostnames in rank order, or sparks:N)')
     parser.add_argument('--expert-layers', metavar='LIST', help='expert layers the run exercises (e.g. 3 or 3,5-7); '
                         'CUTEAFD_GOLDEN_EXPERT_LAYERS and {expert_layers}')
     parser.add_argument('--expert-port', type=int, default=DEFAULT_EXPERT_PORT)
@@ -3167,7 +3736,7 @@ def main(argv=None):
             if len(container_name(args.task, name)) > 128:
                 raise ValueError('task and arm names make a container name over 128 characters')
         if state.get('sm121'):
-            state['slots'] = preflight_sm121(state, arms)
+            state['slots'] = preflight_sm121(state, arms) if state['sm121'].get('host') else preflight_sm121_deferred(state, arms)
         else:
             state['serving_args'] = serving_args()
             state['slots'] = preflight(state, arms, at_grant=False)
@@ -3196,6 +3765,15 @@ def main(argv=None):
                     view = core_view_arg([*state['sparks']['resolved_args'], *state['sparks']['core_view_args'][name]])
                     if view is not None:
                         print(f'# arm {name} worker argv: {shlex.join(["--core-view", view])}')
+        if state.get('sm121') and state['sm121'].get('host') is None:
+            probed = state['sm121'].get('probed_seed_hosts') or {}
+            if state['sm121'].get('remote_preflight_deferred'):
+                print('# SM121 preflight: local slot metadata verified; remote Spark host/ELF checks deferred until sparks:1 grant')
+            elif probed:
+                hosts_desc = ', '.join(f'{k}@{v}' for k, v in probed.items())
+                print(f'# SM121 preflight: verified sealed slot on seed host ({hosts_desc}); target Spark host checks deferred until sparks:1 grant')
+        elif state.get('sparks') and state['sparks'].get('hosts') is None:
+            print(f"# Spark worker preflight: coordinator slot verified; remote Spark worker checks deferred until {state['sparks']['pool_spec']} grant")
         print('golden-run: preflight pass')
         return 0
     root = Path(state['root'])
@@ -3217,14 +3795,21 @@ def main(argv=None):
     if held and missing:
         # As wip-cards and smoke (#2364): an inner ticket for the rest would wait
         # on locks the enclosing hold itself has, so it could never be granted.
-        print(f"golden-run: needs {','.join(state['locks'])}, but the enclosing hwlock holds "
-              f"{','.join(held)} (missing: {','.join(missing)}); rerun under hwlock.py --locks "
-              f"{','.join(hwlock.canonical([*held, *state['locks']]))}", file=sys.stderr)
+        suggested = list(dict.fromkeys([*held, *missing]))
+        try:
+            suggested_csv = ','.join(hwlock.canonical(suggested))
+        except ValueError:
+            suggested_csv = ','.join(state['locks'])
+        print(f"golden-run: needs {','.join(state['locks'])}, but the enclosing lease holds "
+              f"{','.join(held)} (missing: {','.join(missing)}); rerun under peerswarm resource exec --locks "
+              f"{suggested_csv}", file=sys.stderr)
         return 2
     records = []
     previous = {signum: signal.signal(signum, _interrupt) for signum in (signal.SIGTERM, signal.SIGHUP)}
 
-    def body(grant=None):
+    def body(grant=None, *, from_hold=False):
+        bind_granted_resources(state, arms, grant, from_hold=from_hold)
+        (root / 'plan.json').write_text(json.dumps(dict(state, order=order, arms=arms), indent=2, default=str) + '\n')
         # At grant: the slots are still what was checked at enqueue.
         state['slots'] = preflight_sm121(state, arms) if state.get('sm121') else preflight(state, arms)
         print(f"golden-run: locks {','.join(state['locks'])} held; {len(order)} runs", flush=True)
@@ -3262,7 +3847,7 @@ def main(argv=None):
                              preflight_timeout=args.preflight_timeout,
                              preflight_at_grant_only=args.preflight_at_grant,
                              exclusive=exclusive, max_run=turn_max_run(state, len(order), args)) as grant:
-                body(grant)
+                body(grant, from_hold=True)
     except hwlock.PreflightFailed as error:
         print(f'golden-run: {error}', file=sys.stderr)
         code = 78

@@ -21,8 +21,23 @@
 //! - **Real OS/condvar progress driver:** drives `#1519::drive()` and all engines sharing
 //!   `PortBudget` via `Condvar::wait_timeout` (never `wait_policy::Backoff`) under both
 //!   `HostWait::Block` and `HostWait::Spin`.
+//!
+//! ## Scope (`#1521` PR 1–3 Foundation vs Follow-Up Serving Integration)
+//!
+//! PRs 1–3 under `#1521` (`closes_item=false`) land the complete shared foundation: `PrefixCache`
+//! DMA pinning & exclusive victim selection, checked-`u64` RACT net-bundle admission, unified
+//! `BackingVault` (`HostDdr5Vault` + `#1519` `SparkRdmaVault`), atomic `MigrationTx`, Condvar
+//! `ProgressDriver`, `KvTierCoordinator` orchestration, declarative `FamilyPrefixCapabilities`
+//! daemon placement validation, and the full CPU unit gate (`design.md` §7.1). Opted-in live
+//! serving-loop hookup (driving `KvTierCoordinator` from family decode/prefill loops under
+//! explicit `KV_TIER=spark|host_ddr5`) is tracked in the follow-up serving-integration PR under
+//! `#1521`.
 
 pub mod admission;
+pub mod driver;
+pub mod manager;
+pub mod tx;
+pub mod vault;
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +49,25 @@ pub use admission::{
     FamilyKvTierSpec, NetBundleAdmission, RactAdmissionOutcome, RactPartitionRequest,
     SparkLeftoverInput, SPARK_EXPERT_PULL_EXPORT_RING_BYTES, SPARK_EXPERT_PULL_REG_OVERHEAD_BYTES,
     SPARSE_KV_PAGING_AREA,
+};
+pub use driver::{
+    DriverShutdownError, DriverStats, ProgressDriver, ProgressDriverHandle, ProgressParticipant,
+    WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT, MAX_DRIVER_TIMEOUT,
+};
+pub use manager::{
+    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
+    KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
+    RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
+    VaultedSnapshot, VaultedUnit,
+};
+pub use tx::{
+    BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,
+    MigrationDirection, MigrationTx, MigrationTxState, TransportRetireOutcome,
+};
+pub use vault::{
+    BackingVault, HostDdr5Vault, HostVaultFault, RemoteVaultCarrier, SparkPrefixVault,
+    SparkRdmaVault, SparkVaultRegistry, VaultComponentGeometry, VaultFetchReq, VaultHandle,
+    VaultStoreReq,
 };
 
 /// Operator-facing mode for `#1521` KV tiering.
@@ -64,7 +98,7 @@ impl KvTierMode {
     }
 }
 
-/// Physical backing tier behind `BackingVault`.
+/// Physical backing tier behind [`BackingVault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BackingTier {
     /// Default second home on Spark-attached clusters (`#1519` `KvVaultTransport`).

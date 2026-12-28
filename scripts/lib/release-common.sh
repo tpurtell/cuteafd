@@ -1793,6 +1793,7 @@ release_load_config() {
   PROFILE_EXPERT_ROUTE_WEIGHTS=
   ADDR=0.0.0.0:8000
   EXPERT_PORT=19441
+  RELEASE_WIP_BUILD_SEED_EXPLICIT=0
   WIP_BUILD_SEED=kakapo
   COORDINATOR_DOCKER_DEV=cuteafd-coordinator-dev
   COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator
@@ -1834,6 +1835,7 @@ release_load_config() {
       release_die "unquoted whitespace is not allowed for $key"
     fi
     printf -v "$key" '%s' "$value"
+    [[ "$key" != WIP_BUILD_SEED ]] || RELEASE_WIP_BUILD_SEED_EXPLICIT=1
     [[ "$key" != CONCURRENCY ]] || RELEASE_CONCURRENCY_EXPLICIT=1
     [[ "$key" != PREFILL_BATCH_TOKENS || -z "$value" ]] || RELEASE_PREFILL_EXPLICIT=1
     if [[ ( "$key" == SPARK_COUNT || "$key" == SPARK_HOSTS ) && -n "$value" ]]; then

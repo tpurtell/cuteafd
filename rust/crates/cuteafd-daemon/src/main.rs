@@ -271,7 +271,10 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         | Commands::TransportCapabilities(_) => None,
     };
     if let Some((family, prefix)) = local_only {
-        prefix.reject_spark_placement(&format!("family {family}"))?;
+        prefix.check_spark_placement(
+            shared::prefix::FamilyPrefixCapabilities::for_family(family),
+            &format!("family {family}"),
+        )?;
     }
     Ok(())
 }
@@ -849,7 +852,7 @@ mod media_defaults_tests {
                 .expect_err(&format!("{sub} must reject --host-cache-placement spark"));
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("only supported for DeepSeek V4.1")
+                msg.contains("supports_spark_kv_vault")
                     && msg.contains(&format!("family {expected_family}")),
                 "{sub}: expected family {expected_family} rejection, got {msg}"
             );

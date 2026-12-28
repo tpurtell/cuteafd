@@ -86,6 +86,14 @@ package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
 
 
+def cuda_image(compute):
+    image = bytearray(64)
+    image[:6] = b'\x7fELF\x02\x01'
+    struct.pack_into('<H', image, 18, 190)
+    struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
+    return image
+
+
 class PackageProfileTests(unittest.TestCase):
     def test_muse_uses_shared_tp_profiles_for_spark_and_rtx(self):
         for role in ('spark', 'coordinator'):
@@ -146,14 +154,6 @@ class PackageProfileTests(unittest.TestCase):
     # How many ranks share one export per width, from the layout contract.
     expected_rank_count = {'tp2-rank': 2, 'tp3-rank': 3}
 
-    @staticmethod
-    def cuda_image(compute):
-        image = bytearray(64)
-        image[:6] = b'\x7fELF\x02\x01'
-        struct.pack_into('<H', image, 18, 190)
-        struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
-        return image
-
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False,
@@ -200,7 +200,7 @@ class PackageProfileTests(unittest.TestCase):
         jobs = ModuleType('_export_jobs')
         jobs.export_jobs = lambda: 1
         jobs.export_slot = nullcontext
-        image = self.cuda_image(compute)
+        image = cuda_image(compute)
 
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
             expected_routing = (
@@ -1367,7 +1367,7 @@ class PackageProfileTests(unittest.TestCase):
     def test_all_coordinator_tier_pairs_preserve_decode_and_exceptions(self):
         # Standard tier covers every unique coordinator tier-pair branch (MCG with cooperative
         # prefill exception, MCG standard, MUL1-only, ernie55f K4 SiTU refusal/acceptance, and
-        # ergo K4 MUL1 refusal/acceptance); the exhaustive GEOMETRIES x C(4, 2) 90-fixture
+        # ergo K4 MUL1 refusal/acceptance); the exhaustive GEOMETRIES x C(4, 2)
         # Cartesian sweep lives in python/tests/test_package_v41_exl3_profiles_dev.py.
         representative_cases = [
             ('dsv4p', (2, 3)),
@@ -3009,7 +3009,7 @@ class PackageProfileTests(unittest.TestCase):
             for name, spec in manifest['files'].items():
                 path = out / name
                 if path.suffix == '.so':
-                    path.write_bytes(self.cuda_image(manifest['compute']))
+                    path.write_bytes(cuda_image(manifest['compute']))
                 elif path.name == 'v41_exl3.json':
                     meta = json.loads(path.read_text())
                     meta['compute'] = manifest['compute']

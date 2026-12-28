@@ -108,7 +108,35 @@ def main(argv=None):
                         help='per-host remote plan timeout in seconds (default 900)')
     parser.add_argument('--apply-timeout', type=int, default=1800,
                         help='per-host remote apply timeout in seconds (default 1800)')
+    parser.add_argument('--plan-nest-kache-gib', type=int, metavar='GIB',
+                        help='standalone read-only size plan for SparkNest aarch64 v3 kache entries '
+                             '(oldest first, protect the last 24 hours)')
+    parser.add_argument('--nest-kache-apply-reviewed', type=Path, metavar='FILE',
+                        help='apply a reviewed --plan-nest-kache-gib JSON file on raptor '
+                             '(operator approval required, expires in 60 minutes)')
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.plan_nest_kache_gib is not None or args.nest_kache_apply_reviewed is not None:
+        expected = '--plan-nest-kache-gib' if args.plan_nest_kache_gib is not None else '--nest-kache-apply-reviewed'
+        if argv[0].partition('=')[0] != expected or len(argv) != (1 if '=' in argv[0] else 2):
+            parser.error('SparkNest kache commands accept no other flags')
+        import json
+        from cache_gc_nest_kache import apply_reviewed, plan
+
+        try:
+            if args.nest_kache_apply_reviewed is None:
+                print(json.dumps(plan(args.plan_nest_kache_gib << 30), indent=2))
+            else:
+                root = args.root
+                if not _agent._nest_wip_authority(root):
+                    parser.error('requires the authoritative raptor checkout')
+                with open(root / 'cache-gc.lock', 'a') as guard:
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    apply_reviewed(json.loads(args.nest_kache_apply_reviewed.read_text()),
+                                   root / 'nest-kache-gc.jsonl', _agent)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return 0
 
     age_flags = sum(v is not None for v in (args.days, args.older_than_hours, args.older_than_days))
     if age_flags > 1:
