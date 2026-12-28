@@ -1011,6 +1011,17 @@ pub fn load_encoded<'d, const N: usize>(
     ranks: [EncodedRank<'_>; N],
     sets: Vec<[super::push_fitq2::RtxSet; N]>,
 ) -> Result<Vec<super::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    load_encoded_at(view, devices, ranks, sets, None)
+}
+
+/// [`load_encoded`] on push endpoint `socket` (None: the configured one).
+pub fn load_encoded_at<'d, const N: usize>(
+    view: &CheckpointView,
+    devices: [Device<'d>; N],
+    ranks: [EncodedRank<'_>; N],
+    sets: Vec<[super::push_fitq2::RtxSet; N]>,
+    socket: Option<String>,
+) -> Result<Vec<super::push_fitq2_exact::CoordinatorWeights<'d>>> {
     use crate::shared::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy};
     let policy = PushPolicy::for_snapshot(view.snapshot())?;
     ensure!(policy == PushPolicy::Required && matches!(N, 1 | 2), "expected a SparkNest FITQ rank group");
@@ -1020,7 +1031,8 @@ pub fn load_encoded<'d, const N: usize>(
         let budget = rank.demand(view)?.staging.bytes()?;
         dense.push(rank.recipe(view)?.prepare(rank.layout.clone(), device, out, budget)?);
     }
-    let push = CoordinatorPush::prepare_alone_view(view, None, N, CoordinatorExperts::fitq2_sets(sets))?;
+    let push = CoordinatorPush::prepare_alone_group(view.snapshot(), None, N, CoordinatorExperts::fitq2_sets(sets), socket,
+        Some(view.clone()))?;
     let (received, ()) = push.receive_sets_with(devices.to_vec(), None, 0, Some(Ok(dense.into_iter().unzip())), || ());
     let received = policy.committed(received)?.context("required FITQ group did not commit")?;
     super::push_fitq2_exact::CoordinatorWeights::committed(core, std::array::from_fn(|_| None), received)

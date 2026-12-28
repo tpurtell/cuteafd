@@ -28,9 +28,37 @@ pub fn handshake(
     sm: u32,
     plan_hash: [u8; 32],
 ) -> Result<EncoderHandshake> {
+    let fitq2 = catalog.fitq2();
     let headers = VisionRuntime::names()
         .iter()
         .map(|name| {
+            if let Some(stem) = name.strip_suffix(".weight") {
+                if let Some(matrix) = fitq2.and_then(|f| f.vision_fq6.get(stem)) {
+                    return Ok((
+                        name.clone(),
+                        serde_json::json!({
+                            "format": "fitq2_fq6",
+                            "marker": matrix.marker,
+                            "shape": matrix.shape,
+                            "streams": {
+                                "shard": matrix.streams_part.shard,
+                                "byte_offset": matrix.streams_part.byte_offset,
+                                "byte_length": matrix.streams_part.byte_length,
+                            },
+                            "s_row": {
+                                "shard": matrix.s_row_part.shard,
+                                "byte_offset": matrix.s_row_part.byte_offset,
+                                "byte_length": matrix.s_row_part.byte_length,
+                            },
+                            "in_signs": {
+                                "shard": matrix.in_signs_part.shard,
+                                "byte_offset": matrix.in_signs_part.byte_offset,
+                                "byte_length": matrix.in_signs_part.byte_length,
+                            },
+                        }),
+                    ));
+                }
+            }
             let m = &catalog.tensor(name)?.metadata;
             Ok((
                 name.clone(),
@@ -178,11 +206,16 @@ impl LocalEncoder {
                     let available_before = lib.cuda_memory_info()?.0;
                     crate::shared::vision::worker::require_allocatable(admitted as u64, available_before as u64)?;
                     let _scope = cuteafd_ffi::memory_ledger::scope("v41/vision");
+                    let programs = catalog
+                        .fitq2()
+                        .is_some_and(|fitq2| !fitq2.vision_fq6.is_empty())
+                        .then(|| super::v41_trellis_core::open_programs(&lib))
+                        .transpose()?;
                     let (mut runtime, records) = if defer {
                         let (runtime, records) = crate::shared::experts::rtx::dense::recording(||
-                            VisionRuntime::new(&lib, &catalog, CAPACITY, bytes))?;
+                            VisionRuntime::new_with_programs(&lib, &catalog, CAPACITY, bytes, programs.as_ref()))?;
                         (runtime, Some(crate::shared::vision::push::Contribution::send_records(records)?))
-                    } else { (VisionRuntime::new(&lib, &catalog, CAPACITY, bytes)?, None) };
+                    } else { (VisionRuntime::new_with_programs(&lib, &catalog, CAPACITY, bytes, programs.as_ref())?, None) };
                     // Cache reclamation changes raw CUDA free independently of
                     // allocations on GB10; retain the delta as telemetry only.
                     let free_after = lib.cuda_physical_memory_info()?.0;
@@ -665,5 +698,256 @@ mod tests {
         assert!(encoder.healthy.load(Ordering::Acquire));
         assert_eq!(encoder.next, 0);
         assert!(encoder.pending.is_empty());
+    }
+
+    #[test]
+    fn fitq2_dense_and_vision_push_recording_jobs_match_staging_contract() -> Result<()> {
+        use crate::families::deepseek_v41::v41_core_matrix::{CoreScratch, CoreSpec, Step};
+        use crate::families::deepseek_v41::v41_trellis_core::record_fitq2_dense_projection;
+        use crate::shared::experts::rtx::dense::{self, DenseLoad, Job, Operand, Rect, Step as DenseStep, STEP_BYTES};
+        use crate::shared::memory::device::{Allocation, Device};
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
+        use cuteafd_loader_deepseek::serving_capacity::v41_routes::{DecodePrograms, Rows};
+        use cuteafd_loader_io::formats::{
+            dense_trellis::TrellisSide,
+            exl3_storage::{Exl3Codebook, FITQ_Q4K6},
+            fitq2::{fq6_vision_payload_bytes, fq6_vision_suh_bytes, fq6_vision_tiles_bytes, FITQ2_FQ6_TILE_BYTES},
+        };
+        use cuteafd_loader_placement::formats::fitq2::{DenseProjectionStaging, DenseTileTransform, PhysicalPart};
+
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let lib = fixture.load()?;
+        let device = Device { library: &lib, id: 0 };
+        let stream = lib.cuda_stream_create()?;
+        let tag = crate::shared::memory::Tag::weights("v41/test-fitq2");
+        let fake_part = |name: &str, len: u64| PhysicalPart {
+            tensor_name: name.to_owned(),
+            shard: "model-00001-of-00001.safetensors".to_owned(),
+            byte_offset: 0,
+            byte_length: len,
+        };
+
+        // 1. Test dense FITQ 2.0 recording (plain8 & fq6, Output & Input) + CoreScratch sizing parity.
+        for (marker, transform, side, local_shape, global_shape) in [
+            (8u32, DenseTileTransform::Plain8LaneOrder, TrellisSide::Output, [256, 256], [256, 256]),
+            (FITQ_Q4K6 as u32, DenseTileTransform::Fq6StagedOrder, TrellisSide::Output, [256, 256], [256, 256]),
+            (8u32, DenseTileTransform::Plain8LaneOrder, TrellisSide::Input, [256, 128], [256, 256]),
+            (FITQ_Q4K6 as u32, DenseTileTransform::Fq6StagedOrder, TrellisSide::Input, [256, 128], [256, 256]),
+        ] {
+            let tbytes = if marker == 8 { 256 } else { 192 };
+            let tiles_bytes = (local_shape[0] / 16) * (local_shape[1] / 16) * tbytes;
+            let global_tiles_bytes = (global_shape[0] / 16) * (global_shape[1] / 16) * tbytes;
+            let row_scales_bytes = local_shape[0] * 4;
+            let payload_bytes = tiles_bytes + row_scales_bytes;
+            let in_signs_bytes = local_shape[1] * 2;
+            let out_signs_bytes = local_shape[0] * 2;
+            let staged = DenseProjectionStaging {
+                record_name: "layers.0.test.weight".into(),
+                stem: "layers.0.test".into(),
+                marker,
+                tile_transform: transform,
+                side,
+                rank: 0,
+                ranks: if side == TrellisSide::Input { 2 } else { 1 },
+                global_shape,
+                local_shape,
+                input_range: 0..local_shape[1],
+                output_bands: vec![0..local_shape[0]],
+                sign_in_record: "L0.in".into(),
+                weights_part: fake_part("layers.0.test.w", global_tiles_bytes as u64),
+                s_row_part: fake_part("layers.0.test.s_row", (global_shape[0] * 4) as u64),
+                out_signs_part: fake_part("layers.0.test.out_signs", (global_shape[0].div_ceil(32) * 4) as u64),
+                in_signs_part: fake_part("L0.in.bits", (global_shape[1].div_ceil(32) * 4) as u64),
+                tile_bytes: tbytes,
+                tiles_bytes,
+                row_scales_bytes,
+                payload_bytes,
+                input_signs_bytes: in_signs_bytes,
+                output_signs_bytes: out_signs_bytes,
+                resident_bytes: payload_bytes + in_signs_bytes + out_signs_bytes,
+                transient_staging_bytes: 0,
+            };
+            let (weights, records) = dense::recording(|| {
+                let loader = DenseLoad::mount(&lib);
+                record_fitq2_dense_projection(
+                    device,
+                    Path::new("/tmp"),
+                    &staged,
+                    &loader,
+                    stream,
+                    |_, bytes| Allocation::new(device, bytes, tag),
+                )
+            })?;
+            assert_eq!(weights.codebook, Exl3Codebook::FitqF32);
+            assert_eq!(weights.shape, local_shape);
+            assert_eq!(records.operands.len(), 1, "s_row must land as direct zero-copy operand");
+            assert!(records.steps.iter().all(|s| s.bytes() <= STEP_BYTES));
+            assert!(records.steps.iter().any(|s| matches!(s.jobs.first(), Some(Job::Fitq2DenseTiles { .. }))));
+            assert_eq!(
+                records.steps.iter().filter(|s| matches!(s.jobs.first(), Some(Job::Fitq2SignsF16 { .. }))).count(),
+                2,
+                "expected separate suh and svh Fitq2SignsF16 steps"
+            );
+            // CoreScratch::device_bytes_for must match owners::fitq2_owner_scratch_requests byte-for-byte.
+            let spec = CoreSpec::of("layers.0.test", &weights)?;
+            let layout = staged.core_weight_layout();
+            let rows = Rows::of(64, Step::Decode, DecodePrograms::Exact);
+            let runtime_bytes = CoreScratch::device_bytes_for(&lib, &[spec], rows)?;
+            let plan_bytes: u64 = owners::fitq2_owner_scratch_requests(&[&layout], 64, Step::Decode)?
+                .into_iter()
+                .sum();
+            assert_eq!(runtime_bytes as u64, plan_bytes);
+        }
+
+        // 2. Test native #1405 fq6 vision push contribution & media receipt validation.
+        let (k, n) = (128usize, 128usize);
+        let tiles_bytes = fq6_vision_tiles_bytes(k, n)?;
+        let payload_bytes = fq6_vision_payload_bytes(k, n)?;
+        let suh_bytes = fq6_vision_suh_bytes(k)?;
+        let payload_alloc = Allocation::new(device, payload_bytes, tag)?;
+        let suh_alloc = Allocation::new(device, suh_bytes, tag)?;
+        let (_, vision_records) = dense::recording(|| {
+            let loader = DenseLoad::mount(&lib);
+            let row_bytes = (n / 16) * FITQ2_FQ6_TILE_BYTES;
+            let streams_rect = Rect::from_fitq2_part(
+                Path::new("/tmp"),
+                &fake_part("vision.blocks.0.attn.wo.streams", tiles_bytes as u64),
+                row_bytes,
+                0..(k / 16),
+                0..row_bytes,
+            )?;
+            loader.step(
+                DenseStep {
+                    device: 0,
+                    rects: vec![streams_rect],
+                    jobs: vec![Job::Fitq2VisionFq6Tiles {
+                        dst: crate::shared::prefix::view(payload_alloc.buffer, 0, tiles_bytes)?,
+                    }],
+                },
+                stream,
+            )?;
+            let srow_rect = Rect::from_fitq2_part(
+                Path::new("/tmp"),
+                &fake_part("vision.blocks.0.attn.wo.s_row", (n * 4) as u64),
+                n * 4,
+                0..1,
+                0..(n * 4),
+            )?;
+            loader.operand(Operand {
+                device: 0,
+                buffer: crate::shared::prefix::view(payload_alloc.buffer, tiles_bytes, n * 4)?,
+                lands: vec![(srow_rect, 0)],
+                bytes: n * 4,
+            })?;
+            let sign_rect = Rect::from_fitq2_part(
+                Path::new("/tmp"),
+                &fake_part("VISION.0.in.bits", 16),
+                16,
+                0..1,
+                0..16,
+            )?;
+            loader.step(
+                DenseStep {
+                    device: 0,
+                    rects: vec![sign_rect],
+                    jobs: vec![Job::Fitq2SignsF16 {
+                        range: 0..k,
+                        total: k,
+                        dst: suh_alloc.buffer,
+                    }],
+                },
+                stream,
+            )?;
+            Ok(())
+        })?;
+        let sendable = crate::shared::vision::push::Contribution::send_records(vision_records)?;
+        let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+        let (_ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || { let _ = commit_rx.recv(); });
+        let (contribution, _owner) =
+            crate::shared::vision::push::Contribution::recorded(sendable, commit_tx, ack_rx, thread)?;
+        let rebuilt = contribution.records();
+        assert_eq!(rebuilt.operands.len(), 1);
+        assert_eq!(rebuilt.steps.len(), 2);
+        assert_eq!(rebuilt.media.len(), 1);
+        drop(contribution);
+        // SAFETY: local mock stream created above.
+        unsafe { lib.cuda_stream_destroy(stream)?; }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest or via env vars"]
+    fn real_v41_fitq2_snapshots_vision_handshake_and_sizing_parity() -> Result<()> {
+        let cases = [
+            (
+                "2.60bpw",
+                "CUTEAFD_V41_FITQ2_260_SNAPSHOT",
+                "/mnt/sparknest/hf-home/hub/models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw/snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1",
+            ),
+            (
+                "3.25bpw",
+                "CUTEAFD_V41_FITQ2_325_SNAPSHOT",
+                "/mnt/sparknest/hf-home/hub/models--AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw/snapshots/4deced772d8aba18858917de3540c6965f528b1a",
+            ),
+        ];
+        for (label, env_key, default_path) in cases {
+            let (root, explicit) = match std::env::var_os(env_key) {
+                Some(v) => (PathBuf::from(v), true),
+                None => (PathBuf::from(default_path), false),
+            };
+            if !root.is_dir() {
+                if explicit {
+                    anyhow::bail!("{label}: {env_key} points to missing directory {}", root.display());
+                }
+                eprintln!("SKIP [{label}]: snapshot {} not mounted on this host", root.display());
+                continue;
+            }
+            let full = cuteafd_loader_placement::read_official_v41_catalog(&root)?;
+            let role = vision_catalog(&root)?;
+
+            // Vision handshake must derive byte-identical EncoderId on full vs partial-shard role catalog.
+            let h_full = handshake(&full, "rev-fitq2", 121, [7u8; 32])?;
+            let h_role = handshake(&role, "rev-fitq2", 121, [7u8; 32])?;
+            assert_eq!(h_full, h_role, "{label}: full vs vision role handshake mismatch");
+
+            // VisionRuntime::device_bytes must equal arena + scratch to the exact byte.
+            let arena = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_catalog(&full)?;
+            let scratch = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::vision_scratch_bytes_for_catalog(&full)?;
+            assert_eq!(
+                VisionRuntime::device_bytes(&full, CAPACITY)? as u64,
+                arena.bytes() as u64 + scratch,
+                "{label}: VisionRuntime::device_bytes disagrees with planner"
+            );
+            assert_eq!(
+                VisionRuntime::device_bytes(&role, CAPACITY)?,
+                VisionRuntime::device_bytes(&full, CAPACITY)?,
+                "{label}: role vs full vision device_bytes mismatch"
+            );
+
+            // Grouped wo_a must omit MUL1 WO_A_TABLE_BYTES on FITQ 2.0.
+            let wo_a = crate::families::deepseek_v41::v41_trellis_core::grouped_wo_a_bytes(
+                &full,
+                "layers.0.attn.wo_a",
+            )?;
+            let mut sum_slices = 0usize;
+            for s in 0..8 {
+                sum_slices += crate::families::deepseek_v41::v41_trellis_core::module_bytes_from_catalog(
+                    &full,
+                    &format!("layers.0.attn.wo_a.slice.{s}"),
+                    cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole,
+                    0,
+                    1,
+                )?;
+            }
+            assert_eq!(wo_a, sum_slices, "{label}: FITQ 2.0 wo_a must not add WO_A_TABLE_BYTES");
+            eprintln!(
+                "RUNTIME AUDIT PASS [{label}]: encoder_id={:?} vision_device={} B wo_a_l0={} B",
+                h_full.encoder_id,
+                VisionRuntime::device_bytes(&full, CAPACITY)?,
+                wo_a,
+            );
+        }
+        Ok(())
     }
 }

@@ -1786,6 +1786,8 @@ pub struct SparkLink<'a> {
     /// Whether bootstrap reserves per-row `u32` cold-route mask bytes in each staging slot
     /// (`RouteStaging::with_masks`, #1520 §5.4). Default `false` keeps v10 links bit-identical.
     masked_routes: bool,
+    /// Optional `#1520` Step 3 lock-free route observer attached before bootstrap (`None` in `off`/`static`).
+    route_observer: Option<std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>>,
     /// The bootstrap request without its (all-zero) hidden payload, and that
     /// payload's length: a reset re-opens the sessions with it before the
     /// exchange restarts, as bootstrap does.
@@ -1959,7 +1961,20 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, masked_routes: false, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, masked_routes: false, route_observer: None, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+    }
+
+    /// Attach a lock-free `#1520` Step 3 [`WaveRouteObserver`] before [`Self::bootstrap`].
+    pub fn set_route_observer(
+        &mut self,
+        observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
+    ) -> Result<()> {
+        ensure!(
+            self.exchange.is_none() && self.bootstrap.is_none(),
+            "route observer must be set before Spark bootstrap"
+        );
+        self.route_observer = Some(observer);
+        Ok(())
     }
 
     /// Opt in to masked decode route staging (`RouteStaging::with_masks`, #1520 §5.4)
@@ -2120,8 +2135,16 @@ impl<'a> SparkLink<'a> {
             })();
             if let Err(error) = check { self.transport = Some(transport); return Err(error); }
         }
-        self.exchange = Some(crate::shared::spark_waves::Waves::start(intake.library, geometry, transport, grouping,
-            arenas, self.timing, storage)?);
+        self.exchange = Some(crate::shared::spark_waves::Waves::start_with_observer(
+            intake.library,
+            geometry,
+            transport,
+            grouping,
+            arenas,
+            self.timing,
+            storage,
+            self.route_observer.clone(),
+        )?);
         Ok(())
     }
 
@@ -3460,7 +3483,10 @@ mod tests {
                     SparkWaveStaging::Standalone { slot_bytes: masked_staging.max(256) as u64 }
                 );
 
-                // Registered egress: `endpoint_with_masks` accepts full-capacity masked staging cleanly.
+                // Registered egress: `endpoint_with_masks` selects `SparkWaveStaging::Registered`
+                // with zero-copy slot bytes strictly exceeding masked staging (`compact_wire_bytes_for
+                // >= align16(96 + 40*R + 12*R*K) + R*W > align16(4*R + 8*R*K) + R*W`), and
+                // `validate_admitted_bootstrap` accepts it cleanly.
                 let reg_masked_link = PreparedSparkLink::endpoint_with_masks(
                     "test.decode.reg",
                     0,
@@ -3472,9 +3498,67 @@ mod tests {
                     Default::default(),
                     Lifetime::TARGET,
                 )?;
+                let reg_bytes = registered_egress_bytes(&shape)?;
+                assert!(
+                    reg_bytes > masked_staging.max(256),
+                    "registered egress ({reg_bytes}) must exceed masked staging ({masked_staging})"
+                );
+                assert_eq!(
+                    reg_masked_link.geometry().waves.staging,
+                    SparkWaveStaging::Registered { slot_bytes: reg_bytes as u64 }
+                );
+                assert_eq!(reg_masked_link.geometry().unused_egress_bytes, None);
                 SparkLink::validate_admitted_bootstrap(&reg_masked_link, &shape, masked_staging, true)?;
             }
         }
+        // Non-16B-aligned FP8-K32 wire rows (`hidden = 768` -> `792 % 16 == 8`) must be rejected
+        // fail-closed by BOTH `endpoint_with_masks` AND `bootstrap_staging_bytes(..., true)`.
+        let mut unaligned_geom = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+        unaligned_geom.hidden = 768;
+        let unaligned_row_bytes = SparkIngress::Fp8K32.request_row_bytes(768);
+        assert_eq!(unaligned_row_bytes % 16, 8);
+        let unaligned_owners = SparkEndpointOwners {
+            ranks: 2,
+            geometry: unaligned_geom,
+            endpoint: SparkEndpoint {
+                ring_depth: None,
+                capacity: 64,
+                ingress: SparkIngress::Fp8K32,
+                partial_reply_bytes: None,
+            },
+            rings,
+        };
+        assert!(PreparedSparkLink::endpoint_with_masks(
+            "test.unaligned",
+            0,
+            unaligned_owners,
+            1,
+            false,
+            true,
+            SparkIntakeCandidates::Probed,
+            Default::default(),
+            Lifetime::TARGET,
+        ).is_err());
+        let unaligned_req = ExpertProtocolV2Request::new(
+            1, 1, 0, 768, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            vec![ExpertProtocolV2RowDescriptor {
+                row_id: 0,
+                source_kind: ExpertV2SourceKind::Decode,
+                source_request_id: 1,
+                token_position: 0,
+                route_offset: 0,
+                route_count: unaligned_geom.topk,
+            }],
+            (0..unaligned_geom.topk).map(|e| ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: e,
+                gate_weight: 0.0,
+            }).collect(),
+            vec![0; unaligned_row_bytes],
+        )?;
+        let unaligned_shape = SparkSessionShape::from_request(&unaligned_req)?;
+        assert!(bootstrap_staging_bytes(&unaligned_shape, false).is_ok());
+        assert!(bootstrap_staging_bytes(&unaligned_shape, true).is_err());
         Ok(())
     }
 

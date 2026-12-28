@@ -2,7 +2,6 @@
 use crate::shared::fp8_linear;
 use crate::shared::memory::device::Device;
 use crate::shared::speculation::dflash::*;
-use crate::shared::speculation::weights;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_daemon_shared::shared::speculation::dflash::physical_tests::{
@@ -302,7 +301,7 @@ fn installed_tp2_dflash_physical_layout_equals_both_rank_receipts() -> Result<()
                             assert_eq!(actual[name].category, cuteafd_core::memory_layout::Category::Workspace);
                         }
                     }
-                    assert!(matches!(peer.head_ops, DraftHeadOps::Peer));
+                    assert!(peer.is_peer());
                     assert!(peer.workspace.borrow().as_ref().unwrap().head.is_none());
                     assert!(layouts[1].owners().iter().all(|owner| !owner.id.starts_with("head.")));
                     assert!(layouts[0].resident_weights().0 > layouts[1].resident_weights().0);
@@ -581,13 +580,545 @@ fn mla_drafter_launches_are_pinned() -> Result<()> {
     same_as_pin(&found, include_str!("mla_draft_launches.txt"), "mla-draft-launches.txt")
 }
 
+/// DFlash2 MLA behind [`DraftSteps`]: packed variable depths compact target-head and selector
+/// row counts across both BF16 and FP8 FC representations and both ring formats, and 1D rotary
+/// shifts land in staged `context_positions`/`native_positions` without moving ring rows.
+#[test]
+fn mla_dflash2_packed_depths_and_rotary_across_fc_precisions() -> Result<()> {
+    with_mla_fixture(false, false, true, |fixture, library, drafter, _, _| {
+        assert_eq!(drafter.score_source(), cuteafd_core::HeadScore::CandidateProbability);
+        assert!(!drafter.token_only() && !drafter.is_peer());
+        fixture.accept_program_launches(library)?;
+        fixture.accept_fp8_linear(library)?;
+        drafter.prepare_workspace()?;
+        drafter.set_selector_readback(true, true);
+        for slot in 0..2 { drafter.reset_context(slot, 0)?; }
+        let rows_s0 = (0..69).map(|p| ContextRow { tap_row: p, slot: 0, position: p }).collect::<Vec<_>>();
+        let rotary_s0 = (0..69).map(|p| [(p + 17) as i64; 3]).collect::<Vec<_>>();
+        // 1D rotary drafters refuse non-uniform 3-axis rotary positions.
+        let mut bad_rotary = rotary_s0.clone();
+        bad_rotary[0] = [17, 17, 18];
+        assert!(drafter.update_rotary(&rows_s0, &bad_rotary).is_err());
+        drafter.update_rotary(&rows_s0, &rotary_s0)?;
+        assert_eq!(drafter.mla_frontier(0)?, (0, 69), "rotary shift must not move ring frontier");
+        // Verify staged 1D rotary context positions on device.
+        let ctx_pos_buf = drafter.replay_write_ranges().into_iter()
+            .find(|(name, _)| name == "drafter/context_positions").context("context_positions missing")?.1;
+        let mut raw_ctx_pos = vec![0u8; 69 * 8];
+        let ctx_pos_len = raw_ctx_pos.len();
+        library.copy_d2h_quiescent(&mut raw_ctx_pos, CuteafdDeviceBuffer { bytes: ctx_pos_len, ..ctx_pos_buf })?;
+        let staged_ctx: Vec<i64> = raw_ctx_pos.chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(staged_ctx, (0..69).map(|p| (p + 17) as i64).collect::<Vec<_>>());
+
+        let rows_s1 = (0..13).map(|p| ContextRow { tap_row: p, slot: 1, position: p }).collect::<Vec<_>>();
+        drafter.update(&rows_s1)?;
+
+        let seqs = [
+            DraftSeq { slot: 0, anchor: 3, position: 69, valid_from: 0 },
+            DraftSeq { slot: 1, anchor: 7, position: 13, valid_from: 0 },
+        ];
+        let vocab = drafter.cfg.vocab;
+        let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
+            // SAFETY: admitted draft workspace owns every output byte.
+            unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
+        };
+        // Packed depths `[2, 5]` must pass 7 rows (not 16) to the target head.
+        let head_rows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let recorded_rows = head_rows.clone();
+        let head = TargetHead::Launch(Box::new(move |_: *const c_void, output: *mut f32, rows: usize, stream| {
+            recorded_rows.set(rows);
+            let bytes = rows * vocab * 4;
+            // SAFETY: admitted logits buffer covers `rows * vocab` F32 values.
+            unsafe { library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+        }));
+        let packed = drafter.draft_device_with_depths(&seqs, &[2, 5], &input, head)?;
+        assert_eq!(head_rows.get(), 7, "packed MLA depths must compact target head to sum(depths)");
+        assert_eq!(packed.len(), 2);
+        assert_eq!((packed[0].tokens.len(), packed[0].features.len(), packed[0].confidence.len()), (2, 2, 2));
+        assert_eq!((packed[1].tokens.len(), packed[1].features.len(), packed[1].confidence.len()), (5, 5, 5));
+
+        // Rotary draft shifts land in staged `native_positions` while preserving frontiers.
+        let full_rows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let full_recorded = full_rows.clone();
+        let full_head = TargetHead::Launch(Box::new(move |_: *const c_void, output: *mut f32, rows: usize, stream| {
+            full_recorded.set(rows);
+            let bytes = rows * vocab * 4;
+            // SAFETY: admitted logits buffer covers `rows * vocab` F32 values.
+            unsafe { library.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+        }));
+        let shifted = drafter.draft_device_with_rotary(&seqs, &[17, -3], &input, full_head)?;
+        assert_eq!(full_rows.get(), 16);
+        assert_eq!((shifted[0].tokens.len(), shifted[1].tokens.len()), (7, 7));
+        let pos_buf = drafter.replay_write_ranges().into_iter()
+            .find(|(name, _)| name == "drafter/step/native_positions").context("native_positions missing")?.1;
+        let mut raw_pos = vec![0u8; 16 * 8];
+        let pos_len = raw_pos.len();
+        library.copy_d2h_quiescent(&mut raw_pos, CuteafdDeviceBuffer { bytes: pos_len, ..pos_buf })?;
+        let staged_pos: Vec<i64> = raw_pos.chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect();
+        let expected_pos: Vec<i64> = (69..77).map(|p| p + 17).chain((13..21).map(|p| p - 3)).collect();
+        assert_eq!(staged_pos, expected_pos);
+        assert_eq!((drafter.mla_frontier(0)?, drafter.mla_frontier(1)?), ((0, 69), (0, 13)));
+        Ok(())
+    })
+}
+
+/// CausalDflash2 (96 heads, `CausalSliding1024`, `selector_top_k = 32`, `kimik31` namespace)
+/// behind [`DraftSteps`] in both BF16 and complete-FP8 weight modes, full and packed depths.
+#[test]
+fn mla_causal_dflash2_h96_runs_update_full_and_packed_drafts() -> Result<()> {
+    use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.quiet_events(&library, true)?;
+    fixture.configure_memory(&library, 1, 96usize << 30)?;
+    let device = Device { library: &library, id: 1 };
+    let root = tempfile::tempdir_in(fixture.directory())?;
+    let snapshot = root.path();
+    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&serde_json::json!({
+        "architectures": ["DFlash2DraftModel"], "hidden_size": 7168,
+        "intermediate_size": 128, "num_hidden_layers": 2, "num_attention_heads": 96,
+        "num_key_value_heads": 96, "q_lora_rank": 1536, "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+        "rms_norm_eps": 1e-5, "vocab_size": 256, "draft_vocab_size": 256,
+        "max_position_embeddings": 65536, "num_target_layers": 93,
+        "layer_types": ["sliding_attention", "sliding_attention"], "sliding_window": 1024,
+        "use_sliding_window": true, "is_causal": true, "mla_use_nope": false, "rope_interleave": true,
+        "attention_bias": false, "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+            "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+            "mscale": 1.0, "mscale_all_dim": 1.0},
+        "dflash_config": {"attention_mode": "mla", "block_size": 5, "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
+            "target_layer_ids": [0, 1], "mask_token_id": 0, "aux_hidden_stream": "attn_res"}
+    }))?)?;
+    let cfg = MlaDflashConfig::read(snapshot)?;
+    assert_eq!(cfg.kind, cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2);
+    write_safetensors(&snapshot.join("model.safetensors"), &cfg.tensor_shapes().iter()
+        .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+    let cache = cuteafd_core::MlaKvLayout::Fp8;
+    for (complete, representation) in [(false, GlmDraftRepresentation::Bf16Only), (true, GlmDraftRepresentation::Fp8Only)] {
+        let layout = if complete {
+            cfg.complete_fp8_runtime_layout(GlmDraftCapacity::new(2, 2, 8)?, 8192, 16384, library.sm_count()?, 0, cache)?
+        } else {
+            cfg.runtime_layout(representation, GlmDraftCapacity::new(2, 2, 8)?, 8192, 16384, library.sm_count()?,
+                fp8_linear::Fp8Rows::W8a16.code() as u8, cache)?
+        };
+        let p = layout.program();
+        let shapes = [(7168, 256), (128, 7168), (14336, 7168), (7168, 1792)].into_iter().collect::<std::collections::BTreeSet<_>>();
+        let mut entries = shapes.into_iter().map(|(k, n)| serde_json::json!({
+            "name": format!("draft_bf16_k{k}_n{n}"), "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+            "scalars": [{"name": "rows", "type": "int32"}], "scratch_bytes_at_capacity": {},
+            "capacity_rows": TAP_ROWS, "geometry": {"width": k, "outputs": n,
+                "output_dtype": "torch.bfloat16", "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]}
+        })).collect::<Vec<_>>();
+        for (index, suffix, pointers, scalars) in [
+            (0, "producer", vec!["x", "kv_slots", "positions", "inv_freq", "w_qkv_a", "q_a_norm", "kv_a_norm",
+                "w_q_b", "w_uk", "kv_cache", "query", "q_resid", "scratch"], "fi"),
+            (1, "attention_causal_w1024", vec!["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"], "iilif"),
+            (2, "output", vec!["attn", "w_uv", "w_o", "out", "scratch"], "i"),
+        ] {
+            let mut geometry = serde_json::json!({"name": "mla_block_draft", "heads": 96, "hidden": 7168,
+                "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_dim": 128, "qk_rope_dim": 64,
+                "v_head_dim": 128, "page_rows": 64, "norm_eps": 1e-5, "window_size": 1024, "kv_cache": cache.label()});
+            match index {
+                0 => { geometry["rotary_style"] = "interleaved".into(); geometry["rotary_dim"] = 64.into(); }
+                1 => {
+                    for (key, value) in [("max_context", p.context), ("num_splits", p.splits),
+                        ("chunks_per_split", p.chunks_per_split), ("partial_output_bytes", p.partial_output_bytes),
+                        ("partial_lse_bytes", p.partial_lse_bytes), ("scratch_bytes", p.scratch[1])] { geometry[key] = value.into(); }
+                    geometry["noncausal_block"] = false.into();
+                }
+                _ => geometry["output_gate"] = false.into(),
+            }
+            let (suffix, pointers) = if complete && index != 1 {
+                geometry["weight_dtype"] = "fp8".into();
+                geometry["projection_scale_k"] = 128.into();
+                geometry["batched_scale_k"] = 64.into();
+                if index == 0 {
+                    ("producer_fp8_weights_causal_h96", vec!["x", "kv_slots", "positions", "inv_freq", "w_qkv_a", "s_qkv_a",
+                        "q_a_norm", "kv_a_norm", "w_q_b", "s_q_b", "w_uk", "s_uk", "kv_cache", "query", "q_resid", "scratch"])
+                } else { ("output_fp8_weights_causal_h96", vec!["attn", "w_uv", "s_uv", "w_o", "s_o", "out", "scratch"]) }
+            } else if index != 1 {
+                (if index == 0 { "producer_causal_h96" } else { "output_causal_h96" }, pointers)
+            } else { (suffix, pointers) };
+            let cache_suffix = if index == 2 { "" } else { cache.program_suffix() };
+            entries.push(serde_json::json!({"name": format!("kimik31_mla_draft_{suffix}{cache_suffix}_m64"),
+                "pointers": pointers.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+                "scalars": scalars.bytes().enumerate().map(|(i, kind)| serde_json::json!({"name": format!("s{i}"),
+                    "type": match kind { b'i' => "int32", b'l' => "int64", _ => "float32" }})).collect::<Vec<_>>(),
+                "capacity_rows": 64, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": p.scratch[index]}}));
+        }
+        fixture.register_programs(&library, &entries)?;
+        let manifest = snapshot.join("programs.json");
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries}))?)?;
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let planned = WeightArenaLayout::new("kimik31/draft/1", layout.weight_arena_requests())?;
+        let arena = DeviceWeightArena::new(device, planned, crate::shared::memory::TEST_ARENA)?;
+        let stream = Stream::new(device)?;
+        let drafter = device.run(|| DflashDrafter::load_mla_with(&library, &programs,
+            TargetProjection::Native, "kimik31", snapshot, stream.raw, layout.clone(), representation,
+            fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16, None,
+            |_, name, bytes| arena.view(name, bytes)))?;
+        assert_eq!(drafter.score_source(), cuteafd_core::HeadScore::CandidateProbability);
+        assert!(!drafter.token_only() && !drafter.is_peer());
+        device.run(|| -> Result<()> {
+            fixture.accept_program_launches(&library)?;
+            fixture.accept_fp8_linear(&library)?;
+            drafter.prepare_workspace()?;
+            drafter.reset_context(0, 0)?;
+            let rows = (0..69).map(|p| ContextRow { tap_row: p, slot: 0, position: p }).collect::<Vec<_>>();
+            drafter.update(&rows)?;
+            let seq = [DraftSeq { slot: 0, anchor: 0, position: 69, valid_from: 0 }];
+            let vocab = drafter.cfg.vocab;
+            let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
+                // SAFETY: admitted draft workspace owns every output byte.
+                unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
+            };
+            let head_rows = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let lib = &library;
+            let make_head = |recorded: std::rc::Rc<std::cell::Cell<usize>>| TargetHead::Launch(Box::new(
+                move |_: *const c_void, output: *mut f32, rows: usize, stream| {
+                    recorded.set(rows);
+                    let bytes = rows * vocab * 4;
+                    // SAFETY: admitted logits cover `rows * vocab` F32 values.
+                    unsafe { lib.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+                }));
+            let full = drafter.draft_device_with(&seq, &input, make_head(head_rows.clone()))?;
+            assert_eq!((head_rows.get(), full[0].tokens.len()), (8, 7));
+            let packed = drafter.draft_device_with_depths(&seq, &[3], &input, make_head(head_rows.clone()))?;
+            assert_eq!((head_rows.get(), packed[0].tokens.len()), (3, 3));
+            Ok(())
+        })?;
+        drop(arena);
+        stream.drain()?;
+        drop(drafter);
+        fixture.finish_ordered_uploads(&library)?;
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
+    }
+    Ok(())
+}
+
+/// DFlash2 MLA Kimi two-GPU context split behind [`DraftSteps`]: verifies `check_context`,
+/// `write_context_slots` (producer + scatter), `check_layer` (`ContextOwner::preflight`), and
+/// `mla_layer` (producer on GPU 1, partials on GPU 0 and GPU 1, LSE combine and output on GPU 1).
+#[test]
+fn mla_kimi_context_split_runs_update_and_draft_across_both_gpus() -> Result<()> {
+    use crate::shared::{
+        memory::{device::Stream, weight_arena::DeviceWeightArena},
+        peer_split::{PeerExchange, RankDevice},
+    };
+    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.quiet_events(&library, true)?;
+    for id in 0..2 { fixture.configure_memory(&library, id, 96usize << 30)?; }
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    let streams = [Rc::new(Stream::new(devices[0])?), Rc::new(Stream::new(devices[1])?)];
+    let peer = Rc::new(devices[0].run(|| PeerExchange::new_abortable(&library,
+        [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }), 1, 1 << 20, 1 << 20))?);
+    let lead = Stream::new(devices[1])?;
+    let root = tempfile::tempdir_in(fixture.directory())?;
+    let snapshot = root.path();
+    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&serde_json::json!({
+        "architectures": ["DFlash2DraftModel"], "hidden_size": 7168,
+        "intermediate_size": 128, "num_hidden_layers": 2, "num_attention_heads": 64,
+        "num_key_value_heads": 64, "q_lora_rank": 1536, "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
+        "rms_norm_eps": 1e-5, "vocab_size": 256, "draft_vocab_size": 256,
+        "max_position_embeddings": 65536, "num_target_layers": 93,
+        "layer_types": ["sliding_attention", "full_attention"], "sliding_window": 4096,
+        "use_sliding_window": true, "is_causal": false, "mla_use_output_gate": false,
+        "attention_bias": false, "hidden_act": "silu", "fc_norm": false,
+        "rope_parameters": {"rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+            "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+            "mscale": 1.0, "mscale_all_dim": 1.0},
+        "dflash_config": {"attention_mode": "mla", "block_size": 8, "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [0, 1], "mask_token_id": 0}
+    }))?)?;
+    let cfg = MlaDflashConfig::read(snapshot)?;
+    write_safetensors(&snapshot.join("model.safetensors"), &cfg.tensor_shapes().iter()
+        .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+    let cache = cuteafd_core::MlaKvLayout::Fp8;
+    let layout = cfg.runtime_layout(GlmDraftRepresentation::Fp8Only, GlmDraftCapacity::new(2, 1, 8)?,
+        8192, 16384, devices[1].run(|| library.sm_count())?, fp8_linear::Fp8Rows::W8a16.code() as u8, cache)?
+        .with_context_split(true)?;
+    let p = layout.program();
+    let mut entries = Vec::new();
+    for (index, suffix, pointers, scalars, window) in [
+        (0, "producer", vec!["x", "kv_slots", "positions", "inv_freq", "w_qkv_a", "q_a_norm", "kv_a_norm",
+            "w_q_b", "w_uk", "kv_cache", "query", "q_resid", "scratch"], "fi", None),
+        (1, "attention_full", vec!["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"], "iilif", None),
+        (1, "attention_w4096", vec!["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"], "iilif", Some(4096)),
+        (2, "output", vec!["attn", "w_uv", "w_o", "out", "scratch"], "i", None),
+    ] {
+        let mut geometry = serde_json::json!({"name": "mla_block_draft", "heads": 64, "hidden": 7168,
+            "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_dim": 128, "qk_rope_dim": 64,
+            "v_head_dim": 128, "page_rows": 64, "norm_eps": 1e-5, "window_size": window, "kv_cache": cache.label()});
+        match index {
+            0 => { geometry["rotary_style"] = "interleaved".into(); geometry["rotary_dim"] = 64.into(); }
+            1 => {
+                for (key, value) in [("max_context", p.context), ("num_splits", p.splits),
+                    ("chunks_per_split", p.chunks_per_split), ("partial_output_bytes", p.partial_output_bytes),
+                    ("partial_lse_bytes", p.partial_lse_bytes), ("scratch_bytes", p.scratch[1])] { geometry[key] = value.into(); }
+                geometry["noncausal_block"] = true.into();
+            }
+            _ => geometry["output_gate"] = false.into(),
+        }
+        let cache_suffix = if index == 2 { "" } else { cache.program_suffix() };
+        entries.push(serde_json::json!({"name": format!("kimik3_mla_draft_{suffix}{cache_suffix}_m64"),
+            "pointers": pointers.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            "scalars": scalars.bytes().enumerate().map(|(i, kind)| serde_json::json!({"name": format!("s{i}"),
+                "type": match kind { b'i' => "int32", b'l' => "int64", _ => "float32" }})).collect::<Vec<_>>(),
+            "capacity_rows": 64, "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": p.scratch[index]}}));
+    }
+    let partial_scratch = cuteafd_ffi::mla_draft::MlaDraftPartial::scratch_bytes(64)?;
+    let partial_pointers: Vec<_> =
+        ["query", "kv_cache", "page_table", "visible_intervals", "cu_seqlens_q", "attn", "lse", "scratch"]
+            .iter().map(|name| serde_json::json!({"name": name})).collect();
+    let partial_scalars: Vec<_> = ["int32", "int64", "int32", "float32"].iter().enumerate()
+        .map(|(i, kind)| serde_json::json!({"name": format!("s{i}"), "type": kind})).collect();
+    for (suffix, window) in [("full", None), ("w4096", Some(4096u64))] {
+        entries.push(serde_json::json!({
+            "name": format!("kimik3_mla_draft_partial_{suffix}{}_m64", cache.program_suffix()),
+            "pointers": partial_pointers,
+            "scalars": partial_scalars,
+            "capacity_rows": 64,
+            "geometry": {"name": "mla_block_draft", "heads": 64, "hidden": 7168, "q_lora_rank": 1536,
+                "kv_lora_rank": 512, "qk_nope_dim": 128, "qk_rope_dim": 64, "v_head_dim": 128, "page_rows": 64,
+                "norm_eps": 1e-5, "window_size": window, "kv_cache": cache.label(), "explicit_intervals": true,
+                "runtime_attention_scale": true, "runtime_splits": true, "lse_base": 2, "num_splits": 16,
+                "max_rows": 64, "max_context": p.context},
+            "scratch_bytes_at_capacity": {"scratch": partial_scratch}
+        }));
+    }
+    let combine_pointers: Vec<_> = ["o0", "l0", "o1", "l1", "sink", "out"]
+        .iter().map(|name| serde_json::json!({"name": name})).collect();
+    entries.push(serde_json::json!({
+        "name": "kimik3_mla_draft_lse_combine2",
+        "pointers": combine_pointers,
+        "scalars": [{"name": "rows", "type": "int32"}],
+        "capacity_rows": 64,
+        "geometry": {"heads": 64, "has_sink": false},
+        "scratch_bytes_at_capacity": {}
+    }));
+    // Indices: 0 producer, 1 attn_full, 2 attn_w4096, 3 output, 4 partial_full, 5 partial_w4096, 6 combine.
+    fixture.register_programs(&library, &entries)?;
+    let manifest = snapshot.join("programs.json");
+    std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries}))?)?;
+    let programs = library.programs()?.with_manifest(&manifest)?;
+    let split = context_split::ContextOwner::allocate(&programs, &layout, streams.clone(), peer.clone(), lead.raw)?;
+    let planned = WeightArenaLayout::new("kimi/draft/1", layout.weight_arena_requests())?;
+    let arena = DeviceWeightArena::new(devices[1], planned, crate::shared::memory::TEST_ARENA)?;
+    let drafter = devices[1].run(|| DflashDrafter::load_mla_with(&library, &programs,
+        TargetProjection::Native, "kimik3", snapshot, lead.raw, layout.clone(), GlmDraftRepresentation::Fp8Only,
+        fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16, Some(split),
+        |_, name, bytes| arena.view(name, bytes)))?;
+    devices[1].run(|| -> Result<()> {
+        fixture.accept_program_launches(&library)?;
+        fixture.accept_fp8_linear(&library)?;
+        drafter.prepare_workspace()?;
+        drafter.reset_context(0, 0)?;
+        let rows = (0..69).map(|pos| ContextRow { tap_row: pos, slot: 0, position: pos }).collect::<Vec<_>>();
+        let vocab = drafter.cfg.vocab;
+        let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
+            // SAFETY: admitted draft workspace owns every output byte.
+            unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
+        };
+        let lib = &library;
+        let head = TargetHead::Launch(Box::new(move |_: *const c_void, output: *mut f32, rows: usize, stream| {
+            let bytes = rows * vocab * 4;
+            // SAFETY: admitted logits buffer covers `rows * vocab` F32 values.
+            unsafe { lib.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+        }));
+        fixture.record_program_launches(&library)?;
+        drafter.update(&rows)?;
+        let drafts = drafter.draft_device_with(&[DraftSeq { slot: 0, anchor: 0, position: 69, valid_from: 0 }], &input, head)?;
+        assert_eq!((drafts.len(), drafts[0].tokens.len()), (1, 7));
+        let launches = fixture.program_launches(&library)?;
+        // Context update: 2 layers x (64 + 5) producer launches on GPU 1.
+        assert_eq!(launches[..4].iter().map(|l| (l.index, l.device, l.scalars[1])).collect::<Vec<_>>(),
+            [(0, 1, 64), (0, 1, 5), (0, 1, 64), (0, 1, 5)]);
+        // Draft round: for each of 2 layers -> producer on GPU 1, partial on GPU 0, partial on GPU 1, combine on GPU 1, output on GPU 1.
+        let draft_seq: Vec<(u32, i32)> = launches[4..].iter().map(|l| (l.index, l.device)).collect();
+        assert_eq!(draft_seq, [
+            (0, 1), (5, 0), (5, 1), (6, 1), (3, 1),
+            (0, 1), (4, 0), (4, 1), (6, 1), (3, 1),
+        ]);
+        let receipts = drafter.allocation_receipts(CoordinatorDevices::new(&[0, 1])?, "draft")?;
+        assert!(receipts.iter().any(|r| r.allocation.id.contains("context.0.")));
+        assert!(receipts.iter().any(|r| r.allocation.id.contains("context.1.")));
+        Ok(())
+    })?;
+    drop(arena);
+    lead.drain()?;
+    drop(drafter);
+    drop(peer);
+    drop(streams);
+    fixture.finish_ordered_uploads(&library)?;
+    assert_eq!(fixture.mapped_bytes(&library)?, 0);
+    Ok(())
+}
+
+/// Mistral Large 4 TP2 (`load_ml4_tp2_with`, 32 heads/rank, `ml4_draft2_*`) behind [`DraftSteps`]:
+/// verifies lead/peer contracts, split rotary refusal, two-GPU update and draft launches, and
+/// exact receipts on both ranks.
+#[test]
+fn ml4_tp2_runs_update_draft_and_enforces_lead_peer_and_split_contracts() -> Result<()> {
+    use crate::shared::{
+        memory::{device::Stream, weight_arena::DeviceWeightArena},
+        peer_split::{PeerExchange, RankDevice},
+    };
+    use cuteafd_loader_glm5::families::mistral_large4::{Ml4Config, dspark::Ml4DsparkConfig};
+    use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.quiet_events(&library, true)?;
+    for id in 0..2 { fixture.configure_memory(&library, id, 96usize << 30)?; }
+    let devices = [0, 1].map(|id| Device { library: &library, id });
+    let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+    let exchange = Rc::new(devices[0].run(|| PeerExchange::new_abortable(&library,
+        [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }), 1, 1 << 20, 1 << 20))?);
+    let root = tempfile::tempdir_in(fixture.directory())?;
+    let mut target = Ml4Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader/src/families/mistral_large4/official-config.json"))?)?;
+    target.vocab_size = 256;
+    target.dense_intermediate = 128;
+    let dspark = Ml4DsparkConfig { layers: 2, depth: 3, taps: vec![1, 18, 36, 54, 71], window: 2048, markov_rank: 512 };
+    let whole_cfg = cuteafd_loader_glm5::families::mistral_large4::dspark::ml4_dflash(&dspark, &target)?;
+    let tp2_cfg = cuteafd_loader_glm5::families::mistral_large4::dspark::ml4_dflash_tp2(&dspark, &target)?;
+    let path = root.path().join("model.safetensors");
+    write_safetensors(&path, &whole_cfg.tensor_shapes().iter()
+        .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+    let source = crate::shared::speculation::weights::Source::open(root.path())?;
+    let cap = GlmDraftCapacity::new(2, 2, 3)?;
+    let sms = devices[0].run(|| library.sm_count())?;
+    let lead_layout = tp2_cfg.ml4_tp2_runtime_layout(0, cap, 8192, 16384, sms, cuteafd_core::MlaKvLayout::Fp8)?;
+    let peer_layout = tp2_cfg.ml4_tp2_runtime_layout(1, cap, 8192, 16384, sms, cuteafd_core::MlaKvLayout::Fp8)?;
+    let p = lead_layout.program();
+    let mut entries = [(6144, 128), (64, 6144)].into_iter().map(|(k, n)| serde_json::json!({
+        "name": format!("draft_bf16_k{k}_n{n}"), "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+        "scalars": [{"name": "rows", "type": "int32"}], "scratch_bytes_at_capacity": {},
+        "capacity_rows": TAP_ROWS, "geometry": {"width": k, "outputs": n,
+            "output_dtype": "torch.bfloat16", "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]}
+    })).collect::<Vec<_>>();
+    entries.push(serde_json::json!({"name": "ml4_draft_context_fc", "capacity_rows": 2048,
+        "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+        "scalars": [{"name": "rows", "type": "int32"}], "geometry": {"width": 30720, "outputs": 6144,
+            "output_dtype": "torch.bfloat16", "skinny_rows": 0, "exact_row_cap": i32::MAX}}));
+    for (index, suffix, pointers, scalars) in [
+        (0, "producer", vec!["x", "kv_slots", "positions", "cos_sin", "unit_s", "unit_b", "w_q", "w_kv_a",
+            "kv_a_norm", "w_uk", "kv_cache", "query", "scratch"], "i"),
+        (1, "attention", vec!["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"], "iilif"),
+        (2, "output", vec!["attn", "w_uv", "w_o", "out", "scratch"], "i"),
+    ] {
+        let mut geometry = serde_json::json!({"name": "ml4_draft2", "heads": 32, "hidden": 6144,
+            "q_lora_rank": 0, "kv_lora_rank": 512, "qk_nope_dim": 64, "qk_rope_dim": 64,
+            "v_head_dim": 128, "page_rows": 64, "window_size": 2048, "norm_eps": 1e-5, "kv_cache": "fp8"});
+        if index == 1 {
+            for (key, value) in [("max_context", p.context), ("num_splits", p.splits),
+                ("chunks_per_split", p.chunks_per_split), ("partial_output_bytes", p.partial_output_bytes),
+                ("partial_lse_bytes", p.partial_lse_bytes), ("scratch_bytes", p.scratch[1])] { geometry[key] = value.into(); }
+            geometry["noncausal_block"] = true.into();
+            geometry["block_window"] = true.into();
+        }
+        if index == 2 { geometry["output_gate"] = false.into(); }
+        entries.push(serde_json::json!({"name": format!("ml4_draft2_{suffix}_m64"), "capacity_rows": 64,
+            "pointers": pointers.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            "scalars": scalars.bytes().enumerate().map(|(i, kind)| serde_json::json!({"name": format!("s{i}"),
+                "type": match kind { b'i' => "int32", b'l' => "int64", _ => "float32" }})).collect::<Vec<_>>(),
+            "geometry": geometry, "scratch_bytes_at_capacity": {"scratch": p.scratch[index]}}));
+    }
+    fixture.register_programs(&library, &entries)?;
+    let manifest = root.path().join("programs.json");
+    std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": entries}))?)?;
+    let programs = library.programs()?.with_manifest(&manifest)?;
+    let lead_arena = DeviceWeightArena::new(devices[0],
+        WeightArenaLayout::new("glm/draft/0", lead_layout.immutable_arena_requests())?, crate::shared::memory::TEST_ARENA)?;
+    let peer_arena = DeviceWeightArena::new(devices[1],
+        WeightArenaLayout::new("glm/draft/1", peer_layout.immutable_arena_requests())?, crate::shared::memory::TEST_ARENA)?;
+    let drafter = devices[0].run(|| DflashDrafter::load_ml4_tp2_with(&library, &programs, TargetProjection::Native,
+        tp2_cfg, &target, target.logit_softcap as f32, [lead_layout.clone(), peer_layout.clone()],
+        &|name, shape| source.rect(name, shape), exchange.clone(),
+        |physical, name, bytes| if physical == 0 { lead_arena.view(name, bytes) } else { peer_arena.view(name, bytes) }))?;
+    assert!(drafter.is_head_split() && !drafter.is_peer() && drafter.token_only());
+    assert_eq!(drafter.score_source(), cuteafd_core::HeadScore::None);
+    let peer_ref = &drafter.head_split.as_ref().context("ML4 TP2 head_split missing")?.peer;
+    assert!(peer_ref.is_peer() && !peer_ref.token_only());
+    assert_eq!(peer_ref.score_source(), cuteafd_core::HeadScore::None);
+
+    devices[0].run(|| -> Result<()> {
+        fixture.accept_program_launches(&library)?;
+        drafter.prepare_workspace()?;
+        for slot in 0..2 { drafter.reset_context(slot, 0)?; }
+        let rows = (0..69).map(|pos| ContextRow { tap_row: pos, slot: 0, position: pos }).collect::<Vec<_>>();
+        let rotary = vec![[0i64; 3]; 69];
+        assert!(drafter.update_rotary(&rows, &rotary).unwrap_err().to_string().contains("split over two cards"));
+        let seqs = [
+            DraftSeq { slot: 0, anchor: 1, position: 69, valid_from: 0 },
+            DraftSeq { slot: 1, anchor: 2, position: 5, valid_from: 0 },
+        ];
+        let vocab = drafter.cfg.vocab;
+        let input = |_: &[u32], output: CuteafdDeviceBuffer, stream| {
+            // SAFETY: admitted draft workspace owns every output byte.
+            unsafe { library.cuda_zero_bytes_async(output, output.bytes, stream) }
+        };
+        let lib = &library;
+        let make_head = || TargetHead::Launch(Box::new(move |_: *const c_void, output: *mut f32, rows: usize, stream| {
+            let bytes = rows * vocab * 4;
+            // SAFETY: admitted logits buffer covers `rows * vocab` F32 values.
+            unsafe { lib.cuda_zero_bytes_async(CuteafdDeviceBuffer { ptr: output.cast(), bytes, ..Default::default() }, bytes, stream) }
+        }));
+        assert!(drafter.draft_device_with_rotary(&seqs, &[0, 0], &input, make_head()).unwrap_err()
+            .to_string().contains("split over two cards"));
+        drafter.update(&(0..5).map(|pos| ContextRow { tap_row: pos, slot: 1, position: pos }).collect::<Vec<_>>())?;
+        fixture.record_program_launches(&library)?;
+        drafter.update(&rows)?;
+        let drafts = drafter.draft_device_with(&seqs, &input, make_head())?;
+        assert_eq!(drafts.len(), 2);
+        for d in &drafts {
+            assert_eq!((d.tokens.len(), d.features.len(), d.confidence.len()), (3, 0, 0));
+        }
+        let launches = fixture.program_launches(&library)?;
+        // Both GPU 0 and GPU 1 execute context_fc (2), ml4_draft2 producer/attention/output (3/4/5) and half FFN (0/1).
+        assert!(launches.iter().any(|l| l.device == 0 && l.index == 2));
+        assert!(launches.iter().any(|l| l.device == 1 && l.index == 2));
+        for prog in [0, 1, 3, 4, 5] {
+            assert!(launches.iter().any(|l| l.device == 0 && l.index == prog), "GPU 0 missing program {prog}");
+            assert!(launches.iter().any(|l| l.device == 1 && l.index == prog), "GPU 1 missing program {prog}");
+        }
+        let receipts = drafter.allocation_receipts(CoordinatorDevices::new(&[0, 1])?, "draft")?;
+        assert!(receipts.iter().any(|r| r.allocation.id == "draft.head.embedding"));
+        assert!(receipts.iter().any(|r| r.allocation.id == "draft.mask_rows"));
+        assert!(receipts.iter().any(|r| r.allocation.id == "draft.markov_workspace"));
+        assert!(!receipts.iter().any(|r| r.allocation.id.starts_with("draft.peer.head.")));
+        assert!(!receipts.iter().any(|r| r.allocation.id == "draft.peer.mask_rows"));
+        assert!(!receipts.iter().any(|r| r.allocation.id == "draft.peer.markov_workspace"));
+        Ok(())
+    })?;
+    drop((lead_arena, peer_arena));
+    for stream in &streams { stream.drain()?; }
+    drop(drafter);
+    drop(exchange);
+    fixture.finish_ordered_uploads(&library)?;
+    assert_eq!(fixture.mapped_bytes(&library)?, 0);
+    Ok(())
+}
+
 /// Loads the synthetic Mistral Large 4 drafter and checks its arena. With `real` it is on memory that exists, has two
 /// sequences in a batch and goes to `verify`.
 fn with_ml4_drafter<T: Default>(real: bool, verify: impl FnOnce(&cuteafd_ffi::native_library_lifetime_fixture::Fixture, &NativeLibrary,
     &DflashDrafter<'_>) -> Result<T>) -> Result<T> {
     use cuteafd_loader_glm5::{families::mistral_large4::Ml4Config, families::mistral_large4::dspark::Ml4DsparkConfig};
     use cuteafd_loader_placement::{plan::testing::t, plan::testing::write_safetensors, serving_capacity::WeightArenaLayout};
-    use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
     use crate::shared::memory::{device::Stream, weight_arena::DeviceWeightArena};
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;

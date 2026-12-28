@@ -21,31 +21,13 @@ impl DflashDrafter<'_> {
             ("context_positions", &self.context_positions)] {
             owner.inventory(&mut inventory, name)?;
         }
-        for (name, owner) in [("mask_rows", &self.mask_rows), ("markov_workspace", &self.markov_workspace)] {
-            if let Some(owner) = owner { owner.inventory(&mut inventory, name)?; }
-        }
         if let Some(owner) = &self.fp8_workspace {
             let mut scratch = Inventory::new(devices, prefix, lifetime, Category::Workspace, "draft owners");
             owner.inventory(&mut scratch, "fp8_workspace")?;
             inventory.receipts.extend(scratch.receipts);
         }
         inventory.host("mask_row", &self.mask_row)?;
-        for (name, owner) in self.steps.iter().flat_map(|steps| steps.owners()) { owner.inventory(&mut inventory, &name)?; }
-        match &self.head_ops {
-            DraftHeadOps::Peer => {}
-            DraftHeadOps::Steps => {}
-            DraftHeadOps::Selector { projection, predecessor, successor } => {
-                projection.allocation_receipts(&mut inventory, "head.projection")?;
-                predecessor.inventory(&mut inventory, "head.predecessor")?;
-                successor.inventory(&mut inventory, "head.successor")?;
-            }
-            DraftHeadOps::RnnMarkov { embedding, joint_w, joint_b, output, norms, .. } => {
-                for (name, owner) in [("embedding", embedding), ("joint_w", joint_w), ("joint_b", joint_b),
-                    ("output", output), ("norms", norms)] {
-                    owner.inventory(&mut inventory, &format!("head.{name}"))?;
-                }
-            }
-        }
+        self.steps.allocation_receipts(&mut inventory)?;
         for (index, layer) in self.layers.iter().enumerate() {
             let prefix = format!("layer.{index}");
             for (name, owner) in [("input_norm", &layer.input_norm), ("post_norm", &layer.post_norm)] {
@@ -53,12 +35,6 @@ impl DflashDrafter<'_> {
             }
             layer.gate_up.allocation_receipts(&mut inventory, &format!("{prefix}.gate_up"))?;
             layer.down.allocation_receipts(&mut inventory, &format!("{prefix}.down"))?;
-            if let LayerBody::Dflash { attn_conv, attn_base, mlp_conv, mlp_base } = &layer.body {
-                attn_conv.allocation_receipts(&mut inventory, &format!("{prefix}.attn_conv"))?;
-                mlp_conv.allocation_receipts(&mut inventory, &format!("{prefix}.mlp_conv"))?;
-                attn_base.inventory(&mut inventory, &format!("{prefix}.attn_base"))?;
-                mlp_base.inventory(&mut inventory, &format!("{prefix}.mlp_base"))?;
-            }
             match &layer.attention {
                 DraftAttention::Gqa(attention) => {
                     attention.qkv.allocation_receipts(&mut inventory, &format!("{prefix}.qkv"))?;

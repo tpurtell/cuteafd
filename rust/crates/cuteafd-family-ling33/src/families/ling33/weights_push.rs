@@ -1,17 +1,17 @@
 //! The dense weights of all cards in one push group. The same [`fills`] as through the mount, so the same bytes.
 use super::weights::{fills, transpose, write_inv_freq, Card, Convert, Fill, Weights};
 use crate::shared::{
-    experts::{fp8::Fp8Layer, rtx::push::{load_fitq2_alone, CoordinatorExperts}},
+    experts::{fp8::Fp8Layer, rtx::push::{fitq2_group::{self, Fitq2Group, Selector}, CoordinatorExperts}},
     memory::{
-        device::Device,
+        device::{Allocation, Device},
         push_fitq2::RtxSet,
-        push_fitq2_dense::{self, DenseContract, DenseHostDemand, Initializer, Selection, Slice},
-        weight_arena::{DeviceWeightArena, ReadyArena},
+        push_fitq2_dense::{DenseContract, Initializer, Selection, Slice},
+        weight_arena::ReadyArena,
     },
     placement::SparkAdmission,
     token_io::TokenEmbedding,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_ling33::families::ling33::{catalog::CORE_WIDTHS, launch::Launch};
 use cuteafd_loader_placement::{
@@ -90,7 +90,6 @@ pub struct Group<'p, const N: usize> {
 }
 
 type Headers<'p> = dyn Fn(&str) -> Option<(PhysicalPart, DType)> + 'p;
-type Selector<'c> = dyn Fn(&CheckpointView, usize, &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> + 'c;
 
 impl<'p, const N: usize> Group<'p, N> {
     pub fn of(launch: &'p Launch) -> Result<Self> {
@@ -104,7 +103,44 @@ impl<'p, const N: usize> Group<'p, N> {
         Self { cards, expected, tile_order: None, headers }
     }
 
-    pub(super) fn selection(&self, view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> {
+    /// Pushes everything. `admitted` are the host bytes of [`Fitq2Group::demand`] in the plan, `sets` the experts of the cards.
+    pub fn deliver_sets<'d>(&self, peers: Peers, devices: [Device<'d>; N], admitted: [usize; N], sets: Sets<N>) -> Result<Vec<Delivered<'d>>> {
+        match sets {
+            Sets::Fitq(sets) => {
+                let peers = match peers {
+                    Peers::Sparks { admission, peers } => fitq2_group::Peers::Sparks { admission, peers,
+                        tile_order: self.tile_order.context("Ling-3.3 pushes FITQ experts of another package")? },
+                    Peers::None => fitq2_group::Peers::None,
+                };
+                Ok(self.deliver(peers, devices, admitted, sets)?.into_iter()
+                    .map(|card| Delivered { weights: card.weights, routed: Routed::Fitq(card.routed) }).collect())
+            }
+            Sets::Fp8(experts) => self.deliver_fp8(peers, devices, admitted, experts),
+        }
+    }
+
+    /// As [`Fitq2Group::deliver`] for the vendor's checkpoint, whose experts land as they are stored.
+    fn deliver_fp8<'d>(&self, peers: Peers, devices: [Device<'d>; N], admitted: [usize; N], experts: Option<CoordinatorExperts>)
+        -> Result<Vec<Delivered<'d>>> {
+        let Peers::Sparks { admission, peers } = peers else { bail!("Ling-3.3's FP8 checkpoint is pushed with Sparks only") };
+        let catalog = read_expert_catalog_view_with_families(self.view(), cuteafd_loader_ling33::FAMILIES)?;
+        let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| self.selection(view, rank, staging);
+        let owners = admission.load_fp8_core_routed(peers, devices, self.layouts(), self.contract(&selection), admitted, &catalog, experts)?;
+        ensure!(owners.len() == N, "Ling-3.3 push group: {} of {N} cards", owners.len());
+        owners.into_iter().enumerate().map(|(rank, owners)| {
+            ensure!(owners.core.allocation().device.id == devices[rank].id, "Ling-3.3 push group: card {rank} received another card's weights");
+            let views = fitq2_group::committed_views(rank, self.layout(rank), &owners.core)?;
+            Ok(Delivered { weights: self.bind(rank, views)?, routed: Routed::Fp8(owners.experts) })
+        }).collect()
+    }
+}
+
+impl<const N: usize> Fitq2Group<N> for Group<'_, N> {
+    type Weights<'d> = Weights<'d>;
+    fn view(&self) -> &CheckpointView { self.cards[0].view }
+    fn layout(&self, rank: usize) -> &WeightArenaLayout { self.cards[rank].arena }
+
+    fn selection(&self, view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> {
         let card = &self.cards[rank];
         ensure!((card.gpu, card.gpus) == (rank, N) && card.view.snapshot() == view.snapshot()
             && card.view.fingerprint() == view.fingerprint(), "Ling-3.3 push group: card {rank} belongs to another launch");
@@ -112,58 +148,22 @@ impl<'p, const N: usize> Group<'p, N> {
         select(card)
     }
 
-    pub(super) fn contract<'c>(&'c self, selection: &'c Selector<'c>) -> DenseContract<'c> {
+    fn contract<'c>(&'c self, selection: &'c Selector<'c>) -> DenseContract<'c> {
         DenseContract { expected: &self.expected, widths: CORE_WIDTHS, split: &|stem| Card::split(N, stem), selection: Some(selection),
             headers: self.headers.as_deref() }
     }
 
-    pub fn layouts(&self) -> [WeightArenaLayout; N] { self.cards.map(|card| card.arena.clone()) }
-
-    /// Host memory of every card's receiver, without its ring.
-    pub fn demand(&self) -> Result<[DenseHostDemand; N]> {
-        push_fitq2_dense::host_demand(self.cards[0].view, &self.layouts(),
-            Some(&self.contract(&|view, rank, staging| self.selection(view, rank, staging))))
-    }
-
-    /// Pushes everything. `admitted` are the host bytes of [`Self::demand`] in the plan, `sets` the experts of the cards.
-    pub fn deliver<'d>(&self, peers: Peers, devices: [Device<'d>; N], admitted: [usize; N], sets: Sets<N>)
-        -> Result<Vec<Delivered<'d>>> {
-        let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| self.selection(view, rank, staging);
-        let contract = self.contract(&selection);
-        let sets = match sets {
-            Sets::Fitq(sets) => sets,
-            Sets::Fp8(experts) => {
-                let Peers::Sparks { admission, peers } = peers else { anyhow::bail!("Ling-3.3's FP8 checkpoint is pushed with Sparks only") };
-                let catalog = read_expert_catalog_view_with_families(self.cards[0].view, cuteafd_loader_ling33::FAMILIES)?;
-                let owners = admission.load_fp8_core_routed(peers, devices, self.layouts(), contract, admitted, &catalog, experts)?;
-                return self.adopted(devices, owners.into_iter().map(|owners| (owners.core, Routed::Fp8(owners.experts))).collect());
-            }
-        };
-        let count = sets.len();
-        let owners = match peers {
-            Peers::Sparks { admission, peers } => admission.load_fitq2_core_routed(peers, devices, self.layouts(), Some(contract), None, admitted, sets,
-                self.tile_order.context("Ling-3.3 pushes FITQ experts of another package")?)?,
-            Peers::None => load_fitq2_alone(self.cards[0].view, devices, self.layouts(), contract, admitted, sets)?,
-        };
-        ensure!(owners.iter().all(|owners| owners.exact.is_none() && owners.routed.len() == count),
-            "Ling-3.3 push group: a card received other experts than planned");
-        self.adopted(devices, owners.into_iter().map(|owners| (owners.core, Routed::Fitq(owners.routed))).collect())
-    }
-
-    fn adopted<'d>(&self, devices: [Device<'d>; N], owners: Vec<(DeviceWeightArena<'d>, Routed<'d>)>) -> Result<Vec<Delivered<'d>>> {
-        ensure!(owners.len() == N, "Ling-3.3 push group: {} of {N} cards", owners.len());
-        owners.into_iter().enumerate().map(|(rank, (core, routed))| {
-            ensure!(core.allocation().device.id == devices[rank].id, "Ling-3.3 push group: card {rank} received another card's weights");
-            Ok(Delivered { weights: adopt(&self.cards[rank], &core)?, routed })
-        }).collect()
+    fn bind<'d>(&self, rank: usize, views: BTreeMap<String, Allocation<'d>>) -> Result<Weights<'d>> {
+        bind(&self.cards[rank], views)
     }
 }
 
-/// Each view keeps the arena alive.
-pub(super) fn adopt<'d>(card: &Card, arena: &DeviceWeightArena<'d>) -> Result<Weights<'d>> {
-    ensure!(arena.layout() == card.arena, "Ling-3.3 push group: card {}'s arena differs from its plan", card.gpu);
-    let exact = card.arena.views().iter().map(|(name, extent)| Ok((name.clone(), arena.view(name, extent.bytes())?)))
-        .collect::<Result<_>>()?;
+#[cfg(test)]
+pub(super) fn adopt<'d>(card: &Card, arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'d>) -> Result<Weights<'d>> {
+    bind(card, fitq2_group::committed_views(card.gpu, card.arena, arena)?)
+}
+
+fn bind<'d>(card: &Card, exact: BTreeMap<String, Allocation<'d>>) -> Result<Weights<'d>> {
     Weights::bind(card, exact, |table| TokenEmbedding::pushed_bf16(card.cfg.vocab, card.cfg.hidden, table))
         .with_context(|| format!("card {}", card.gpu))
 }

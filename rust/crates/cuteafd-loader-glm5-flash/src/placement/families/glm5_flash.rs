@@ -229,6 +229,8 @@ pub fn context_workspace_rows(cfg: &GlmNextConfig, extent: u64, rows: u64, decod
     out.extend((0..lanes).map(|_| ("commit blocks", 3 * 3 * context_commit_units(rows) * 8)));
     // The staging view's identity pool-page map (the prefill index expansion reads it).
     out.push(("staging pool map", extent.div_ceil(256) * 4));
+    // lse_combine2 still requires a device pointer when the sink is disabled.
+    out.push(("disabled sink", 0));
     out
 }
 
@@ -309,6 +311,12 @@ pub struct GlmfInputs<'a> {
     pub drafter_bridge: Option<MovableDemands>,
     pub requested_pool: Option<u64>,
     pub onboard: Onboard,
+    /// `#1520` Step 2b static partial-layer expert cache boundary (`off` default = v10 identical).
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Optional diagnostic test-only expert ranking permutation per layer (`layer_id -> perm of 0..E`).
+    pub expert_static_ranking: Option<std::sync::Arc<std::collections::BTreeMap<usize, Vec<usize>>>>,
+    /// Optional diagnostic cap on static partial expert cache bytes (`None` = use full physical card slack).
+    pub expert_static_budget_bytes: Option<u64>,
 }
 
 /// One drafter's exact device request lists on each candidate GPU: the resident
@@ -2408,10 +2416,12 @@ pub mod tests {
             (32768, 32896, 4096));
         assert_eq!(buffers.lanes, 1);
         let workspace = context_workspace(&cfg, 1 << 20, 4096, 3, context);
+        let (sink, workspace) = workspace.split_last().unwrap();
+        assert_eq!(*sink, ("disabled sink", 0));
         assert_eq!(workspace.len(), 11);
         assert_eq!(workspace[workspace.len() - 2].1, 3 * 3 * 9 * 8);
         assert_eq!(workspace.last().unwrap().1, (1 << 20) / 256 * 4);
-        assert_eq!(buffers.workspace_bytes, workspace.iter().map(|&(_, bytes)| bytes.max(256)).sum::<u64>());
+        assert_eq!(buffers.workspace_bytes, 256 + workspace.iter().map(|&(_, bytes)| bytes.max(256)).sum::<u64>());
         let demands = buffers.demands().unwrap();
         for gpu in 0..2 {
             let bytes = |group: &str| demands.iter().find(|d| d.gpu == gpu && d.group == group).unwrap().bytes;
@@ -2536,6 +2546,9 @@ pub mod fixture {
                 half: [Bytes2 { resident: 1 << 30, staging: 0 }; 2], tp2: ranks == 2, whole_supported: true, spark_ok: true }).collect(),
             expert_workspace: 128 << 20, tp2_workspace: [128 << 20; 2], drafter_bytes: 3 << 30, drafter_weights: ResidentWeights(2 << 30),
             drafter_scratch: vec![0; ranks], drafter_requests: None, drafter_bridge: None, requested_pool: None, onboard: default_onboard(),
+            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_static_ranking: None,
+            expert_static_budget_bytes: None,
 
         }
     }

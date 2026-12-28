@@ -312,6 +312,15 @@ mod tests {
                 }
             }
         }
+        // Non-16-byte-aligned wire rows (e.g. hidden=768 FP8-K32 = 792B) must be rejected fail-closed
+        // when masked routes are enabled while unmasked staging stays unchanged.
+        for unaligned in [8usize, 24, 40, 768 + 768 / 32] {
+            assert!(RouteStaging::new(1, 8, unaligned).is_ok());
+            assert!(
+                RouteStaging::with_masks(1, 8, unaligned).is_err(),
+                "masked staging must reject unaligned wire row_bytes={unaligned}"
+            );
+        }
         Ok(())
     }
 }

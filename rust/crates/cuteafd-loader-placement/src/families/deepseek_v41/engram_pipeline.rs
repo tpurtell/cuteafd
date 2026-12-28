@@ -281,8 +281,13 @@ impl EngramPipeline {
             tracing::warn!(%error, "cannot admit mapped table preload; keeping all tables mapped");
             0
         });
-        let placement = crate::placement::shared_helpers::engram_mapped_placement(
-            &headers, shape, budget, preload_cap)?;
+        let placement = crate::placement::shared_helpers::engram_mapped_placement_for_checkpoint(
+            &headers,
+            catalog.selected_view().and_then(|view| view.fitq2()),
+            shape,
+            budget,
+            preload_cap,
+        )?;
         // SAFETY: forwarded immutable checkpoint contract.
         unsafe { Self::new_admitted(library, catalog, token_map, shape, placement) }
     }

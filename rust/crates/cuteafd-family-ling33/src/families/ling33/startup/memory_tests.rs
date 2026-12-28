@@ -9,6 +9,7 @@ use crate::families::ling33::{experts::tests::install_card_programs, owners::Own
 use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena}, memory_report::ready, token_io::TokenSelector};
 use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+use cuteafd_loader_ling33::families::ling33::admission::MeasuredCard;
 use cuteafd_loader_placement::{formats::fitq2::{rank_arena_layout, RoutedLayerStaging}, placement::{planner::{Allocation, CoordinatorDevices, Domain, Location, Phase}, ResidentWeights}, plan::checkpoint::CoreView, serving_capacity::WeightArenaLayout, V41Exl3Layer};
 use rustix::fs::{setxattr, XattrFlags};
 use std::{collections::BTreeSet, path::Path, sync::{Mutex, Weak}};

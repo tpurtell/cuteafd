@@ -979,8 +979,8 @@ def _export_exl3(extra, output, compute=None):
                                       width, experts, rows, bits, "auto", topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
             elif (hasattr(package, "mul1_a8_export")
-                  and package.mul1_a8_export(geometry, codebook, bits, compact, width, rows)):
-                # V4.1's MUL1 K2.5 / K3 prefill siblings (#898).
+                  and package.mul1_a8_export(geometry, codebook, bits, compact, width, rows,
+                                             **({"role": role} if "role" in inspect.signature(package.mul1_a8_export).parameters else {}))):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
                                       topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))

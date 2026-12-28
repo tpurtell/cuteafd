@@ -3512,6 +3512,57 @@ impl NativeLibrary {
         Ok(())
     }
 
+    /// Split `[rows, topk]` canonical `u32` route IDs against a `ceil(experts / 64)`-word
+    /// `u64` residency bitset (`cuteafd_split_routes_by_bitset`, #1520): writes resident IDs
+    /// (cold -> `-1`) into `rtx_ids` (`i32[rows * topk]`) and per-row cold bitmasks into
+    /// `cold_masks` (`u32[rows]`).
+    ///
+    /// # Safety
+    /// Every pointer is live aligned device memory of its documented shape on `stream`'s device,
+    /// and output buffers are disjoint from inputs and from each other.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn split_routes_by_bitset(
+        &self,
+        route_ids: *const c_void,
+        resident_bitset: *const c_void,
+        rtx_ids: *mut c_void,
+        cold_masks: *mut c_void,
+        rows: usize,
+        topk: usize,
+        experts: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        type Split = unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            *mut c_void,
+        ) -> i32;
+        let split = *unsafe { self.lib.get::<Split>(b"cuteafd_split_routes_by_bitset") }?;
+        let status = unsafe {
+            split(
+                route_ids,
+                resident_bitset,
+                rtx_ids,
+                cold_masks,
+                i32::try_from(rows)?,
+                i32::try_from(topk)?,
+                i32::try_from(experts)?,
+                stream,
+            )
+        };
+        if status != 0 {
+            return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!(
+                "split_routes_by_bitset failed with {status}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Zero-waste `*live_rows_ptr` variant of [`Self::router_select`]: masks padded rows
     /// `row >= *live_rows_ptr` to `ids = UINT32_MAX, routing = 0.0f` before reading logits/bias.
     ///

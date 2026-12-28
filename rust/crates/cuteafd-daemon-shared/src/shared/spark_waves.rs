@@ -1003,8 +1003,13 @@ pub enum Stop {
     Cancelled,
 }
 
+/// Where the expert pull (#1518) sees jobs, posts and landings; `None` while it is off.
+fn pull_stamps() -> Option<&'static super::experts::pull::Stamps> { super::experts::pull_attach::stamps() }
+
 pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
     timing: bool) -> (Result<Stop>, Option<u32>) {
+    // What an earlier worker left outstanding will never land.
+    if let Some(stamps) = pull_stamps() { stamps.restart(super::experts::pull::now_ns()); }
     let mut queued = VecDeque::<Job>::new();
     let mut inflight = VecDeque::<Inflight<B::Wave>>::new();
     let mut highest: Option<u32> = None;
@@ -1034,7 +1039,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
                 // Nothing outstanding: block until the engine sends.
                 match inbox.recv() {
-                    Ok(Command::Wave(job)) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
+                    Ok(Command::Wave(job)) => {
+                        if let Some(stamps) = pull_stamps() { stamps.queued(); }
+                        highest = Some(job.sequence); queued.push_back(job); progressed = true;
+                    }
                     Ok(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
                     Ok(Command::Census(reply)) => answer_census(backend, true, reply),
                     Err(_) => {
@@ -1046,7 +1054,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
             }
             loop {
                 match inbox.try_recv() {
-                    Ok(Command::Wave(job)) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
+                    Ok(Command::Wave(job)) => {
+                        if let Some(stamps) = pull_stamps() { stamps.queued(); }
+                        highest = Some(job.sequence); queued.push_back(job); progressed = true;
+                    }
                     // Outstanding waves are given up by the caller (`finish_worker`).
                     Ok(Command::Cancel) => return Ok(Stop::Cancelled),
                     Ok(Command::Census(reply)) => answer_census(backend, queued.is_empty() && inflight.is_empty(), reply),
@@ -1075,6 +1086,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     let mut times = WaveTimes { staged: job.sent.elapsed().as_secs_f64(), ..Default::default() };
                     Pace::add(&mut pace.staging, job.sent.max(last_landed).elapsed().as_secs_f64());
                     let started = Instant::now();
+                    if let Some(stamps) = pull_stamps() { stamps.posting(super::experts::pull::now_ns()); }
                     let wave = backend.post(job)?;
                     info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
                     times.posted = started.elapsed().as_secs_f64();
@@ -1090,6 +1102,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     Pace::add(&mut pace.round_trip, done.times.received);
                     last_landed = Instant::now();
                     backend.publish(done.info.sequence);
+                    if let Some(stamps) = pull_stamps() { stamps.landed(super::experts::pull::now_ns()); }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,
@@ -1406,6 +1419,8 @@ struct Native<T: Transport> {
     receiving: Vec<(usize, Vec<PullEntry>, Vec<T::Frame>)>,
     /// Landed waves' frames, oldest first, until their reduce was consumed.
     retained: VecDeque<Retained<T::Frame>>,
+    /// Optional `#1520` Step 3 lock-free route observer (present only when `EXPERT_SWAP_BOUNDARY=on`).
+    route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
 }
 
 impl<T: Transport> Native<T> {
@@ -1525,6 +1540,20 @@ impl<T: Transport> Backend for Native<T> {
         let slices = (self.placed && self.landing != 0).then(|| vec![cuteafd_transport::LandingSlice {
             offset: job.slice.0, bytes: payload_bytes }; self.ranks]);
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
+        // Record masked decode route telemetry AFTER RDMA dispatch (zero critical-path latency,
+        // borrowing `request.route_masks` directly with zero per-wave allocation!).
+        if let (Some(observer), Some(masks)) = (&self.route_observer, request.route_masks.as_deref()) {
+            let rows = request.header.row_count as usize;
+            if rows > 0 && request.routes.len() % rows == 0 {
+                let topk = request.routes.len() / rows;
+                observer.record_masked_wave(
+                    request.header.layer_id as usize,
+                    topk,
+                    &request.routes,
+                    masks,
+                );
+            }
+        }
         if self.timing {
             tracing::info!(target: "cuteafd::timing", sequence = job.sequence, slot = job.slot,
                 rows = job.rows, request_id = request.header.request_id, layer_id = request.header.layer_id,
@@ -1840,6 +1869,16 @@ impl<'a> Waves<'a> {
     pub fn start<T: Transport>(library: &'a NativeLibrary, intake: Intake, transport: T,
         grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
         arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>) -> Result<Self> {
+        Self::start_with_observer(library, intake, transport, grouping, arenas, timing, storage, None)
+    }
+
+    /// Like [`Self::start`], attaching an optional lock-free `#1520` Step 3 [`WaveRouteObserver`]
+    /// invoked strictly after `transport.dispatch()` (`None` in `off` and `static` modes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_observer<T: Transport>(library: &'a NativeLibrary, intake: Intake, transport: T,
+        grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
+        arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>,
+        route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
         let slots = intake.geometry.slots();
         let range_bytes = intake.geometry.reserve_rows() * intake.row_bytes;
@@ -1874,7 +1913,8 @@ impl<'a> Waves<'a> {
             unstaged_rows: bytes::Bytes::from(vec![0u8; if in_place { arenas.first().map_or(0, StagingArena::bytes) } else { 0 }]),
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
-            receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() };
+            receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
+            route_observer };
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
@@ -2618,6 +2658,7 @@ pub mod test_support {
                 placed: true,
                 receiving: vec![(0, Vec::new(), Vec::new())],
                 retained: VecDeque::new(),
+                route_observer: None,
             };
             let (jobs, inbox) = mpsc::channel();
             let worker = std::thread::Builder::new()

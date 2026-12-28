@@ -5,8 +5,8 @@ use cuteafd_loader_placement::placement::graph_reserve::{self, Resolved};
 
 const GIB: u64 = 1 << 30;
 
-/// One GPU and two with every expert on them, and one GPU whose layer 2 has its experts on Sparks.
-const LAUNCHES: [(usize, &[usize]); 3] = [(1, &[]), (2, &[]), (1, &[2])];
+/// One and two GPUs, each with and without layer 2 on Sparks.
+const LAUNCHES: [(usize, &[usize]); 4] = [(1, &[]), (2, &[]), (1, &[2]), (2, &[2])];
 
 fn setup(gpus: usize, sparks: &'static [usize]) -> Setup { Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks, kv: cuteafd_core::MlaKvLayout::Fp8 } }
 

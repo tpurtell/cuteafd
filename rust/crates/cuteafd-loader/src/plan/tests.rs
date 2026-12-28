@@ -4712,6 +4712,9 @@ fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
             experts: glmf::expert_costs(&catalog, true).unwrap(),
             expert_workspace: 0, tp2_workspace: [glmf::expert_workspace(&catalog, Some(&path), 4096, 2).unwrap(); 2],
             drafter_bytes: 0, drafter_weights: placement::ResidentWeights::default(), drafter_scratch: vec![0; 2], drafter_requests: None, drafter_bridge: None, requested_pool: Some(2 << 20), onboard,
+            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_static_ranking: None,
+            expert_static_budget_bytes: None,
         };
         let mut process = glmf::admission::ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
         process.target(&checkpoint, &input).unwrap();
@@ -6367,14 +6370,14 @@ fn v41_exl3_plans_name_the_packages_they_lack() {
     let stated = programs["families"]["dense_trellis_k6"].as_object_mut().unwrap().remove("v41_programs").unwrap();
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
     let text = refusal();
-    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: v41_h128_ingress_bf16, v41_mul1_decode_k3_s1_i1280_o32768_bf16")
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 dense programs: v41_h128_ingress_bf16, v41_mul1_decode_k3_s1_i1280_o32768_bf16")
         && !text.contains("_k4_"), "{text}");
     programs["families"]["dense_trellis_k6"]["v41_programs"] = stated;
     programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
         .retain(|policy| policy["input_features"] != 1280 || policy["output_features"] != 32768);
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
     let text = refusal();
-    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: 1280x32768 K")
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 dense programs: 1280x32768 K")
         && text.contains("1280x32768 K5 mul1") && text.contains("1280x32768 K3 mul1") && !text.contains("5120x1280 K"), "{text}");
     for package in ["exl3-v41_dspark-k34-mul1", "exl3-v41-k2p53-mul1"] {
         std::fs::remove_dir_all(share.join("exl3").join(package)).unwrap();

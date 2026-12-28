@@ -304,7 +304,7 @@ fn with_engine(k31: bool, view: cuteafd_loader_placement::plan::checkpoint::Core
                 expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
                 devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
                 native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Auto,
-                rows: 256, waves: 1, prefill_rows: Some(256), slots: 4, marks: 0, max_context: CONTEXT,
+                rows: 256, waves: 1, prefill_rows: Some(256), slots: 4, marks: crate::families::kimi_k3::startup::Marks::Fixed(0), max_context: CONTEXT,
                 context: cuteafd_loader_placement::placement::planner::Context::pinned(CONTEXT as u64), pool_tokens: Some(4 * CONTEXT as u64),
                 graphs: true, decode_graphs: true, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 8, decode_rows: 64, prefix: None,
                 prove_serve_admission: false,

@@ -38,9 +38,39 @@ impl Drop for OwnerThread {
     }
 }
 
-/// Address-only operand descriptors of [`Records`], movable between threads.
+#[derive(Clone, Copy)]
+struct SentBuf {
+    ptr: usize,
+    bytes: usize,
+    device_id: i32,
+    flags: u64,
+}
+impl SentBuf {
+    fn from_buf(buf: CuteafdDeviceBuffer) -> Self {
+        Self { ptr: buf.ptr as usize, bytes: buf.bytes, device_id: buf.device_id, flags: buf.flags }
+    }
+    fn into_buf(self) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer { ptr: self.ptr as *mut _, bytes: self.bytes, device_id: self.device_id, flags: self.flags }
+    }
+}
+
+enum SentJob {
+    Fitq2VisionFq6Tiles { dst: SentBuf },
+    Fitq2SignsF16 { range: std::ops::Range<usize>, total: usize, dst: SentBuf },
+}
+
+struct SentStep {
+    device: i32,
+    rects: Vec<Rect>,
+    jobs: Vec<SentJob>,
+}
+
+/// Address-only operand and staged-media descriptors of [`Records`], movable between threads.
 #[allow(clippy::type_complexity)]
-pub struct SentRecords(Vec<(i32, usize, usize, u64, usize, Vec<(Rect, usize)>)>);
+pub struct SentRecords {
+    operands: Vec<(i32, SentBuf, usize, Vec<(Rect, usize)>)>,
+    steps: Vec<SentStep>,
+}
 
 /// Per-device evidence shared by a deferred tower and its dense receiver.
 /// Reading, cloning or planning records does not publish their destinations.
@@ -120,19 +150,39 @@ impl Contribution {
     /// [`Records`] as plain addresses: a family media thread's recorded owners
     /// cross to the startup thread (one process, one primary context per device).
     pub fn send_records(records: Records) -> Result<SentRecords> {
-        ensure!(records.steps.is_empty() && records.finishes.is_empty() && records.peer_copies.is_empty(),
-            "sent media records carry only direct operands");
-        Ok(SentRecords(records.operands.into_iter().map(|operand| (operand.device, operand.buffer.ptr as usize,
-            operand.buffer.bytes, operand.buffer.flags, operand.bytes, operand.lands)).collect()))
+        ensure!(records.finishes.is_empty() && records.peer_copies.is_empty(),
+            "sent media records carry only direct operands and media steps");
+        let operands = records.operands.into_iter()
+            .map(|operand| (operand.device, SentBuf::from_buf(operand.buffer), operand.bytes, operand.lands))
+            .collect();
+        let steps = records.steps.into_iter().map(|step| -> Result<SentStep> {
+            let jobs = step.jobs.into_iter().map(|job| match job {
+                Job::Fitq2VisionFq6Tiles { dst } => Ok(SentJob::Fitq2VisionFq6Tiles { dst: SentBuf::from_buf(dst) }),
+                Job::Fitq2SignsF16 { range, total, dst } => Ok(SentJob::Fitq2SignsF16 { range, total, dst: SentBuf::from_buf(dst) }),
+                _ => anyhow::bail!("sent media records support only Fitq2VisionFq6Tiles and Fitq2SignsF16 steps"),
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(SentStep { device: step.device, rects: step.rects, jobs })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(SentRecords { operands, steps })
     }
     /// A family-owned media thread's recorded owners (its own mount-mode loader
     /// under the shared recorder, payload unread) with the same commit protocol:
     /// `commit` releases the owner only after the family group has committed.
     pub fn recorded(records: SentRecords, commit: mpsc::Sender<bool>,
         acknowledgement: mpsc::Receiver<super::Result<()>>, thread: JoinHandle<()>) -> Result<(Self, Arc<OwnerThread>)> {
-        let mut records = Records { operands: records.0.into_iter().map(|(device, ptr, buffer_bytes, flags, bytes, lands)|
-            Operand { device, buffer: CuteafdDeviceBuffer { ptr: ptr as *mut _, bytes: buffer_bytes, device_id: device, flags },
-                lands, bytes }).collect(), ..Default::default() };
+        let mut records = Records {
+            operands: records.operands.into_iter().map(|(device, buf, bytes, lands)|
+                Operand { device, buffer: buf.into_buf(), lands, bytes }).collect(),
+            steps: records.steps.into_iter().map(|step| Step {
+                device: step.device,
+                rects: step.rects,
+                jobs: step.jobs.into_iter().map(|job| match job {
+                    SentJob::Fitq2VisionFq6Tiles { dst } => Job::Fitq2VisionFq6Tiles { dst: dst.into_buf() },
+                    SentJob::Fitq2SignsF16 { range, total, dst } => Job::Fitq2SignsF16 { range, total, dst: dst.into_buf() },
+                }).collect(),
+            }).collect(),
+            ..Default::default()
+        };
         records.media = check_destinations(&records, Vec::new())?;
         let owner = Arc::new(OwnerThread::new(thread, commit.clone()));
         Ok((Self { records, completions: vec![Completion { commit, acknowledgement, _owner: owner.clone() }] }, owner))
@@ -184,7 +234,11 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
     for step in &records.steps {
         for job in &step.jobs {
             match job {
-                Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } | Job::FitqVision { dst, .. } => add(dst, dst.bytes)?,
+                Job::Widen { dst, .. }
+                | Job::NarrowF32Bf16 { dst, .. }
+                | Job::FitqVision { dst, .. }
+                | Job::Fitq2VisionFq6Tiles { dst }
+                | Job::Fitq2SignsF16 { dst, .. } => add(dst, dst.bytes)?,
                 _ => anyhow::bail!("unexpected media transform"),
             }
         }

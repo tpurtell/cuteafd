@@ -1,7 +1,7 @@
 use super::*;
 use clap::Parser;
 use cuteafd_loader_ling33::families::ling33::testing;
-use cuteafd_loader_placement::{placement::planner::{Location, Phase}, plan::checkpoint::CoreView};
+use cuteafd_loader_placement::{placement::planner::{Location, Phase}, plan::{checkpoint::CoreView, fitq_decode::Decode}};
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]

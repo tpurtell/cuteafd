@@ -95,8 +95,9 @@ impl<'c> DenseSource<'c> {
 
     /// Stage the core, decode `kv_b` and the Engram projections on the card and the vocabulary on the host. `loaded` is
     /// the embedding of a package that stores it as BF16, which the plain loader has filled. It is returned as it is.
+    /// `pushed` is this card's part of [`Self::push`] if the target arena was pushed too. It is freed here.
     pub(in crate::families::hy4_flash) fn finish<'a>(&self, device: Device<'a>, rank: usize, arena: &DeviceWeightArena<'a>, programs: &'a Programs<'a>,
-        loaded: Option<TokenEmbedding<'a>>, pushed: Option<&CheckpointView>)
+        loaded: Option<TokenEmbedding<'a>>, pushed: Option<PushedRecords<'a>>)
         -> Result<(Hy4NativeCore<'a>, Option<TokenEmbedding<'a>>)> {
         let card = &self.dense.cards[rank];
         let staged = if pushed.is_some() {
@@ -105,19 +106,21 @@ impl<'c> DenseSource<'c> {
             stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?.0
         };
         let core = load_core(device, programs, staged, card, self.dense.rows, self.dense.modes)?;
+        let delivered = pushed.is_some();
         for matrix in &card.staging.decoded {
-            self.decode(device, arena, programs, matrix, pushed)
+            self.decode(device, arena, programs, matrix, pushed.as_ref())
                 .with_context(|| format!("decoding {} to BF16", matrix.source.record_name))?;
         }
+        drop(pushed);
         let mut embedding = loaded;
         for name in &self.dense.host_rows {
             // The second card has no embedding.
             let Some(bytes) = arena.layout().view(name).map(|view| view.bytes()) else { continue };
-            if pushed.is_some() && name != EMBEDDING { continue; }
+            if delivered && name != EMBEDDING { continue; }
             let rows = Bf16Rows::open(self.snapshot, self.manifest, name)?;
             let target = arena.view(name, bytes)?;
             if name == EMBEDDING {
-                embedding = Some(if pushed.is_some() { TokenEmbedding::resident(rows, target)? } else { TokenEmbedding::decoded(rows, target)? });
+                embedding = Some(if delivered { TokenEmbedding::resident(rows, target)? } else { TokenEmbedding::decoded(rows, target)? });
             } else {
                 // Two cards have half of the head's outputs each. The catalog admits 120832 outputs only, whose halves
                 // are whole blocks of 128, as the arena splits them.
@@ -130,8 +133,19 @@ impl<'c> DenseSource<'c> {
         Ok((core, embedding))
     }
 
-    /// Decode one matrix to its place in the arena. Its records and scratch are freed on return.
-    fn decode<'a>(&self, device: Device<'a>, arena: &DeviceWeightArena<'a>, programs: &Programs<'_>, matrix: &DecodedMatrix, pushed: Option<&CheckpointView>)
+    /// The records of the matrices that the cards decode, in one push group: what [`Self::finish`] takes for each card.
+    pub(in crate::families::hy4_flash) fn push<'a>(&self, view: &CheckpointView, devices: &[Device<'a>]) -> Result<Vec<PushedRecords<'a>>> {
+        self.push_from(view, devices, None)
+    }
+
+    fn push_from<'a>(&self, view: &CheckpointView, devices: &[Device<'a>], socket: Option<String>) -> Result<Vec<PushedRecords<'a>>> {
+        let mut arenas = super::push::decoded(devices, view, self.dense, socket)?.into_iter();
+        Ok(devices.iter().map(|_| PushedRecords(arenas.next())).collect())
+    }
+
+    /// Decode one matrix to its place in the arena. Its scratch is freed on return, and so are its records unless they were
+    /// pushed with the others.
+    fn decode<'a>(&self, device: Device<'a>, arena: &DeviceWeightArena<'a>, programs: &Programs<'_>, matrix: &DecodedMatrix, pushed: Option<&PushedRecords<'a>>)
         -> Result<()> {
         let source = &matrix.source;
         let [n, k] = source.local_shape;
@@ -143,14 +157,11 @@ impl<'c> DenseSource<'c> {
         let bytes = arena.layout().view(&matrix.view).with_context(|| format!("no arena view {}", matrix.view))?.bytes();
         let target = arena.view(&matrix.view, bytes)?;
         let plans = std::slice::from_ref(source);
-        let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
         let records;
-        let weights = if let Some(checkpoint) = pushed {
-            let rank = super::push::transient(&layout, source);
-            records = crate::shared::memory::push_fitq2_dense::load_encoded(checkpoint, [device], [rank], vec![])?
-                .pop().context("missing pushed Hy4 projection")?.core;
-            adopted(&records, plans)?
+        let weights = if let Some(pushed) = pushed {
+            adopted(pushed.0.as_ref().context("missing pushed Hy4 projections")?, plans)?
         } else {
+            let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
             records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
             stage_dense_projections_to_device_arena(device, self.snapshot, &records, plans)?.0
         };
@@ -158,6 +169,9 @@ impl<'c> DenseSource<'c> {
             HY4_FLASH_NATIVE_TAGS, view(target.buffer, matrix.offset, n * k * 2)?)
     }
 }
+
+/// One card's part of [`DenseSource::push`]; empty if the package stores the matrices in plain numbers.
+pub(in crate::families::hy4_flash) struct PushedRecords<'a>(Option<DeviceWeightArena<'a>>);
 
 fn adopted<'a>(arena: &DeviceWeightArena<'a>, plans: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging])
     -> Result<BTreeMap<String, CoreWeights<'a>>> {

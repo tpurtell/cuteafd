@@ -174,18 +174,37 @@ impl ProcessOwners {
     }
 
     pub fn spark_link(&mut self, i: &GlmfInputs<'_>, bf16: bool) -> Result<(), p::Refusal> {
+        self.spark_link_with_masks(i, bf16, false)
+    }
+
+    /// Like [`Self::spark_link`], opting into masked decode route staging (`PreparedSparkLink::endpoint_with_masks`,
+    /// `#1520` §5.4) when `masked_routes` is `true`. Default `false` stays bit-identical to v10.
+    pub fn spark_link_with_masks(
+        &mut self,
+        i: &GlmfInputs<'_>,
+        bf16: bool,
+        masked_routes: bool,
+    ) -> Result<(), p::Refusal> {
         if i.spark_ranks == 0 { return Ok(()); }
         let geometry = cuteafd_core::ExpertGeometry { hidden: i.cfg.hidden as u32, experts: i.cfg.experts as u32,
             topk: i.cfg.topk as u32, intermediate: i.cfg.moe_intermediate as u32, layers: i.cfg.layers as u32,
             activation: cuteafd_core::ExpertActivation::SiluClamp10 };
-        self.links.push(PreparedSparkLink::endpoint("glmf.spark", 0, SparkEndpointOwners {
+        let owners = SparkEndpointOwners {
             ranks: i.spark_ranks, geometry, endpoint: cuteafd_core::SparkEndpoint {
                 capacity: u32::try_from(i.prefill_rows.max(i.decode_rows)).map_err(|_| p::Refusal::Overflow("Flash wire rows"))?,
                 ingress: if bf16 { cuteafd_core::SparkIngress::Bf16 } else { cuteafd_core::SparkIngress::Fp8K32 },
                 ring_depth: None, partial_reply_bytes: None }, rings: cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(i.spark_ranks)
-                    .map_err(|error| p::Refusal::InvalidFact(error.to_string()))? },
-            i.prefill_lanes as usize, true, true, SparkIntakeCandidates::Probed,
-            i.spark_reply_format, p::Lifetime::TARGET)?);
+                    .map_err(|error| p::Refusal::InvalidFact(error.to_string()))? };
+        let link = if masked_routes {
+            PreparedSparkLink::endpoint_with_masks("glmf.spark", 0, owners,
+                i.prefill_lanes as usize, true, true, SparkIntakeCandidates::Probed,
+                i.spark_reply_format, p::Lifetime::TARGET)?
+        } else {
+            PreparedSparkLink::endpoint("glmf.spark", 0, owners,
+                i.prefill_lanes as usize, true, true, SparkIntakeCandidates::Probed,
+                i.spark_reply_format, p::Lifetime::TARGET)?
+        };
+        self.links.push(link);
         Ok(())
     }
 }
@@ -250,8 +269,57 @@ pub struct PreparedGlmf<'a> {
     encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
 }
 
+/// Additional admitted owners and geometry for `#1520` Step 3 online step-boundary expert
+/// swapping (`EXPERT_SWAP_BOUNDARY=on`). `None` when running in `EXPERT_SWAP_BOUNDARY=static`.
+#[derive(Debug, Clone)]
+pub struct OnlineExpertCacheAdmission {
+    pub spark_world: usize,
+    pub k_stage: usize,
+    pub staging_slots: usize,
+    pub max_expert_pull_bytes: u64,
+    pub pull_slot_stride_bytes: u64,
+    pub pull_area_logical_bytes: u64,
+    pub pull_area_raw_bytes: u64,
+    pub lane_meta_stage_bytes: u64,
+    pub pull_words_bytes: u64,
+    pub spark_export_arena_bytes: u64,
+    pub spark_export_reg_bytes: u64,
+    /// Per partial layer: `(fc1_code_marker, fc2_code_marker)` for every expert `0..E`.
+    pub expert_codes: std::collections::BTreeMap<usize, Vec<(u32, u32)>>,
+}
+
+/// Admitted `#1520` Step 2b/Step 3 partial-layer expert cache on GPU 0 (1×RTX + N×Sparks).
+///
+/// Every RTX-resident layer (whole-pinned `0..P` plus partial-cached remote layers `P..L`) lives
+/// in one unified `DeviceWeightArena` (`arena_layout`) and shares one `Exl3Tp2` execution lane,
+/// with exact named split/bitset (and, when `online.is_some()`, `#1518` pull/staging/Spark-export)
+/// owners reconciled in `solved` (`other_bytes == 0`).
+#[derive(Debug, Clone)]
+pub struct StaticExpertCacheAdmission {
+    pub plan: cuteafd_core::expert_cache::StartupFillPlan,
+    /// All RTX-resident layers in ascending `layer_id` order (whole-pinned + partial-cached).
+    pub rtx_layers: Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+    /// Ascending backbone layer IDs that have partial/static residency on GPU 0 (subset of `spark_layers`).
+    pub partial_layer_ids: Vec<usize>,
+    /// Unified single-card weight arena layout covering all `rtx_layers`.
+    pub arena_layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+    /// Stride in bytes of each partial layer's `u64` residency bitset inside `glmf.expert_cache.0.bitsets`.
+    pub bitset_stride_bytes: usize,
+    /// Exact admitted GPU 0 allocation bytes for the static split & metadata buffers.
+    pub bitset_bytes: u64,
+    pub split_rtx_ids_bytes: u64,
+    pub split_cold_masks_bytes: u64,
+    pub split_hot_shared_bytes: u64,
+    /// Step 3 online swapping owners & code metadata (`None` in `EXPERT_SWAP_BOUNDARY=static`).
+    pub online: Option<OnlineExpertCacheAdmission>,
+    /// Reference whole-layer onboarding arena bytes from `EXPERT_SWAP_BOUNDARY=off` discovery (for logging/A/B audit).
+    pub reference_off_onboard_layers: usize,
+    pub reference_off_arena_bytes: u64,
+}
+
 pub struct AdmittedGlmf {
     pub fitq2_workspace: Option<cuteafd_loader_placement::formats::fitq2::RtxWorkspace>,
+    pub static_expert_cache: Option<StaticExpertCacheAdmission>,
     pub placement: Placement,
     pub graphs: GlmfGraphs,
     pub working: GlmfWorkingSet,
@@ -1116,7 +1184,7 @@ impl PreparedGlmf<'_> {
         tracing::debug!(target: "cuteafd::planner", complete_solve_us = self.started.elapsed().as_micros() as u64,
             graph_reserve = ?graphs.charges(),
             "Flash recipe preparation, search and exact reconciliation completed");
-        Ok(AdmittedGlmf { fitq2_workspace: None, placement, graphs, working, solved,
+        Ok(AdmittedGlmf { fitq2_workspace: None, static_expert_cache: None, placement, graphs, working, solved,
             mount_load: self.mount_load, encoder })
     }
 }

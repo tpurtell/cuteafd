@@ -1023,7 +1023,7 @@ mod tests {
             };
             let table = match encoding {
                 EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm)?,
-                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm)?,
+                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm, FITQ2_FQ6_UNIT_BITS)?,
                 _ => unreachable!(),
             };
 
@@ -1032,6 +1032,12 @@ mod tests {
             for pass in 0..2 {
                 let view = staging.gather(&table, &[&batch], 0)?;
                 assert_eq!(view.encoding, encoding);
+                let expected_scalar = match encoding {
+                    EngramEncoding::Int8Row => 1.0f32.to_bits(),
+                    EngramEncoding::PackedRowFq6 => FITQ2_FQ6_UNIT_BITS,
+                    _ => unreachable!(),
+                };
+                assert_eq!(view.global_scale.to_bits(), expected_scalar);
                 assert_eq!(view.rows, tokens.len());
                 assert_eq!(view.weights.len(), tokens.len() * 24 * w_bytes);
                 assert_eq!(view.scales.len(), tokens.len() * 24 * s_bytes);

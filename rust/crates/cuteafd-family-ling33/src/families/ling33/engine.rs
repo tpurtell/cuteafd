@@ -608,7 +608,8 @@ impl<'a> Engine<'a> {
                     Join::Matrix { layer, matrix } => gpu.projections.half_of(&gpu.weights, layer, matrix, named(&gpu.step, "reduction")?, buffer(Buf::Half)?)?,
                 };
                 let values = rows * self.cfg.hidden;
-                halves.push(n, turn, own.ptr, values * value)?;
+                let own = view(own, 0, values * value)?;
+                halves.push(n, turn, own.ptr, own.bytes)?;
                 halves.wait(n, turn)?;
                 let received = halves.recv_buffer(n, turn)?;
                 let parts = if n == 0 { [own, received] } else { [received, own] };

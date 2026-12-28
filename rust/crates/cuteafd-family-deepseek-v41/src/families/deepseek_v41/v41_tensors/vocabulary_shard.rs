@@ -151,7 +151,193 @@ impl<'a> VocabularyShard<'a> {
             });
         }
         let _ = bytes;
+        if catalog.fitq2().is_some_and(|fitq2| fitq2.head_input_rotated) {
+            return Self::load_fitq2_input_rotated(library, catalog, tokens, arena, super::fp8_head());
+        }
         Self::load_recipe(library, super::rect(catalog, "head.weight", Some(tokens))?, arena, super::fp8_head())
+    }
+
+    fn load_fitq2_input_rotated(
+        library: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        tokens: Range<usize>,
+        arena: Option<&DeviceWeightArena<'a>>,
+        mode: super::Fp8Head,
+    ) -> Result<Self> {
+        use crate::shared::experts::rtx::dense::{DenseLoad, Job, Rect, Step as DenseStep, STEP_BYTES};
+        use cuteafd_loader_io::formats::fitq2::{Kind, RotatedRows, DECODE_ROWS};
+        use cuteafd_loader_placement::formats::fitq2::PhysicalPart;
+        use std::sync::Arc;
+
+        let manifest = catalog
+            .fitq2_manifest()
+            .context("V4.1 FITQ 2.0 input-rotated head requires full catalog manifest")?;
+        let record = manifest
+            .records
+            .get("head.weight")
+            .context("missing FITQ 2.0 head.weight record")?;
+        let encoding = record
+            .kind
+            .encoding()
+            .context("FITQ 2.0 head.weight is not an input-rotated record")?;
+        ensure!(
+            encoding.rot_out == 1 && record.shape == [Self::VOCAB, 5120],
+            "unexpected FITQ 2.0 head.weight geometry/rotation"
+        );
+        let decoder = Arc::new(RotatedRows::new(encoding, [Self::VOCAB, 5120])?);
+        let row_step = decoder.row_step();
+        ensure!(
+            tokens.start % row_step == 0 && tokens.end % row_step == 0,
+            "FITQ 2.0 head shard range {tokens:?} not aligned to row_step {row_step}"
+        );
+        let signs_rec = manifest
+            .records
+            .get(encoding.sign_in)
+            .with_context(|| format!("missing FITQ 2.0 head sign_in {}", encoding.sign_in))?;
+        ensure!(
+            signs_rec.kind == Kind::Signs && signs_rec.shape == [5120],
+            "invalid FITQ 2.0 head input signs"
+        );
+        let sign_part = PhysicalPart::from_record(signs_rec, "bits")?;
+        let scale_part = PhysicalPart::from_record(record, "s_row")?;
+        let data_part = PhysicalPart::from_record(record, decoder.field())?;
+        let sign_len = usize::try_from(sign_part.byte_length)?;
+        let sign_rect = Rect::from_fitq2_part(catalog.snapshot(), &sign_part, sign_len, 0..1, 0..sign_len)?;
+
+        let device_id = library.cuda_get_device()?;
+        let dense = DenseLoad::mount(library);
+        let rows = tokens.len();
+        let bytes = rows * Self::ROW_BYTES;
+        let transient_bf16 = matches!(mode, super::Fp8Head::Packed | super::Fp8Head::All);
+        let allocation = if transient_bf16 {
+            DeviceAllocation::new(library, bytes, Tag::staging("v41/head.bf16"))?
+        } else {
+            super::allocation(library, arena, "head.bf16", bytes)?
+        };
+
+        let per_row_encoded = if let Some(tile) = decoder.tile_bytes() {
+            5120 * tile / 256 + 4
+        } else {
+            5120 + 4
+        };
+        let step_rows = (STEP_BYTES.saturating_sub(sign_len) / per_row_encoded)
+            .min(DECODE_ROWS)
+            / row_step
+            * row_step;
+        ensure!(step_rows > 0, "FITQ 2.0 head block exceeds STEP_BYTES");
+
+        let stream = library.cuda_stream_create()?;
+        let staged = (|| -> Result<()> {
+            for start in (tokens.start..tokens.end).step_by(step_rows) {
+                let end = (start + step_rows).min(tokens.end);
+                let scale_rect = Rect::from_fitq2_part(
+                    catalog.snapshot(),
+                    &scale_part,
+                    Self::VOCAB * 4,
+                    0..1,
+                    (start * 4)..(end * 4),
+                )?;
+                let data_rect = if let Some(tile) = decoder.tile_bytes() {
+                    Rect::from_fitq2_part(
+                        catalog.snapshot(),
+                        &data_part,
+                        (Self::VOCAB / 16) * tile,
+                        0..(5120 / 16),
+                        (start / 16 * tile)..(end / 16 * tile),
+                    )?
+                } else {
+                    Rect::from_fitq2_part(
+                        catalog.snapshot(),
+                        &data_part,
+                        5120,
+                        start..end,
+                        0..5120,
+                    )?
+                };
+                let rel = start - tokens.start;
+                let dst = crate::shared::prefix::view(
+                    allocation.buffer,
+                    rel * Self::ROW_BYTES,
+                    (end - start) * Self::ROW_BYTES,
+                )?;
+                dense.step(
+                    DenseStep {
+                        device: device_id,
+                        rects: vec![scale_rect, sign_rect.clone(), data_rect],
+                        jobs: vec![Job::FitqVision {
+                            decoder: decoder.clone(),
+                            rows: start..end,
+                            sign_bytes: sign_len,
+                            dst,
+                        }],
+                    },
+                    stream,
+                )?;
+            }
+            Ok(())
+        })();
+        // SAFETY: local load stream drained before destroying on both success and failure.
+        let sync = unsafe { library.cuda_stream_synchronize(stream) };
+        let destroy = unsafe { library.cuda_stream_destroy(stream) };
+        staged.and(sync).and(destroy)?;
+
+        let mut packed = None;
+        let mut pending = None;
+        let (allocation, fp8) = match mode {
+            super::Fp8Head::Off => (Some(allocation), None),
+            super::Fp8Head::Packed => {
+                if crate::shared::experts::rtx::dense::is_recording() {
+                    packed = Some(crate::shared::packed_head::PackedHead::allocate_with(
+                        library,
+                        rows,
+                        5120,
+                        |name, bytes| {
+                            weight_allocation(
+                                Device { library, id: device_id },
+                                arena,
+                                &format!("head.{name}"),
+                                bytes,
+                                ArenaTag::weights("v41/target"),
+                            )
+                        },
+                    )?);
+                    pending = Some(allocation);
+                } else {
+                    packed = Some(super::pack_packed_in(library, allocation, rows, arena)?);
+                }
+                (None, None)
+            }
+            super::Fp8Head::All | super::Fp8Head::Draft => {
+                ensure!(
+                    !crate::shared::experts::rtx::dense::is_recording(),
+                    "FITQ 2.0 input-rotated FP8 head packing loads through the mount (use packed head for push)"
+                );
+                let (source, fp8_weight) = super::pack_fp8_in(library, allocation, rows, arena)?;
+                (source, Some(fp8_weight))
+            }
+            super::Fp8Head::Exl3 => anyhow::bail!("input-rotated FITQ 2.0 head cannot use Fp8Head::Exl3"),
+        };
+        let (exceptions, row_exceptions) = packed.as_ref().map_or((0, 0), |head| head.exceptions());
+        tracing::info!(
+            device_id,
+            rows = tokens.len(),
+            bf16_bytes = allocation.as_ref().map_or(0, |a| a.buffer.bytes),
+            fp8_bytes = fp8.as_ref().map_or(0, |w| w.bytes()),
+            packed12_bytes = packed.as_ref().map_or(0, |h| h.bytes()),
+            exceptions,
+            row_exceptions,
+            "V4.1 FITQ 2.0 input-rotated vocabulary residency"
+        );
+        Ok(Self {
+            allocation,
+            device_id,
+            tokens,
+            fp8,
+            packed,
+            trellis: None,
+            programs: None,
+            pending: std::cell::RefCell::new(pending),
+        })
     }
 
     pub fn load_recipe(library: &'a NativeLibrary, whole: crate::shared::experts::rtx::dense::Rect,

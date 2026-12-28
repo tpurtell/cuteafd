@@ -451,18 +451,21 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or not meta.get('objects')))):
                 raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
             if meta['capacity'] > 128:
-                check_mul1_qualification_fc2(meta, directory)
+                check_mul1_fc2(meta, directory)
         a8_decode = 'a8_decode' in meta
         if (a8_decode or schedule == A8_DECODE_SCHEDULE) and not a8_decode_contract(manifest, variant, meta):
             raise ValueError(f'EXL3 invalid FITQ INT8 decode contract: {directory}')
         if a8_decode:
             a8_decode_capacities.setdefault(directory.split('/', 1)[0], set()).add(meta['capacity'])
+        native_a8 = mul1_a8_export(
+            manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
+            meta['intermediate'], meta['capacity'], role=manifest['role'])
+        if native_a8 and manifest['geometry'] == 'glmf' and not qualify:
+            check_mul1_fc2(meta, directory)
         mul1_a8 = a8 and meta.get('codebook') == 'mul1'
         if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
                 meta['a8_form'] != MUL1_A8_FORM or 'fitq_ws_a8' in meta
-                or (not qualify and (manifest['geometry'] not in MUL1_K2P5_GEOMETRIES
-                                    or not mul1_k2p5('mul1', meta['bits'])
-                                    or meta['intermediate'] not in MUL1_K2P5_WS_WIDTHS))
+                or (not qualify and not native_a8)
                 or manifest['role'] not in FITQ_WS_A8_ROLES
                 or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                 or not meta.get('warp_specialized')
@@ -478,9 +481,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or not (meta.get('fitq_ws_a8') or {}).get('zero_initialized')
                 or not meta['fitq_ws_a8'].get('exclusive_owner')))):
             raise ValueError(f'EXL3 invalid FITQ WS A8 contract: {directory}')
-        if (qualify and meta['capacity'] > 128) or mul1_a8_export(
-                manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
-                meta['intermediate'], meta['capacity']):
+        if (qualify and meta['capacity'] > 128) or native_a8:
             mul1_twins.setdefault('a8' if a8 else 'a16', set()).add((directory.split('/', 1)[0], meta['capacity']))
         # SM121 FITQ WS A16 cores that finalize the exact top-k sum in FC2 (#647)
         # ship without a sum object; every other export ships core and sum.
@@ -1599,7 +1600,7 @@ def check_mul1_a8_qualification(geometry, role, codebook, bits, capacities):
         raise ValueError('MUL1 A8 qualification requires native SM120 coordinator prefill profiles')
 
 
-def check_mul1_qualification_fc2(meta: dict, directory: str) -> None:
+def check_mul1_fc2(meta: dict, directory: str) -> None:
     # Both arms reuse rotation_gate for one FP16 row per token/expert route.
     # Packed route table padding does not contribute to the FC2 extent.
     rows, hidden = meta['capacity'] * meta['top_k'], meta['hidden']
@@ -1609,26 +1610,23 @@ def check_mul1_qualification_fc2(meta: dict, directory: str) -> None:
         if (not isinstance(spec, dict) or spec.get('allocation') != 'rotation_gate'
                 or spec.get('dtype') != 'torch.float16' or spec.get('zero_on_create') is not False
                 or spec.get('shape') != [rows, hidden] or spec.get('bytes') != rows * hidden * 2):
-            raise ValueError(f'EXL3 MUL1 A8 qualification requires FP16 FC2 rows in rotation_gate: {directory}/{name}')
+            raise ValueError(f'EXL3 MUL1 A8 requires FP16 FC2 rows in rotation_gate: {directory}/{name}')
     objects = meta['objects']
     if (not isinstance(objects, list) or len(objects) != 2
             or not all(isinstance(obj, dict) and isinstance(obj.get('pointer_slots'), list) for obj in objects)):
-        raise ValueError(f'EXL3 MUL1 A8 qualification requires FC2 core and sum pointers: {directory}')
+        raise ValueError(f'EXL3 MUL1 A8 requires FC2 core and sum pointers: {directory}')
     core, reduction = objects
     slots = set(core['pointer_slots']) | set(core.get('scalar_slots', ()))
     if ('fc2' not in core['pointer_slots'] or not {'fc2_ptr', 'output_ptr'} <= set(reduction['pointer_slots'])
             or slots & {'output_ptr', 'down_svh_ptr', 'accum_shift'}):
-        raise ValueError(f'EXL3 MUL1 A8 qualification requires a separate FC2 sum: {directory}')
+        raise ValueError(f'EXL3 MUL1 A8 requires a separate FC2 sum: {directory}')
 
 
-def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int) -> bool:
-    """Whether a capacity gets the MUL1 int8 prefill sibling `m<c>-a8` (#898).
-
-    DeepSeek V4.1's routed K2.5 / K3 experts only, at the widths SparkInfer has the kernel for, on the
-    coordinator and on Sparks, above the decode capacities. V4.1's drafter (`v41_dspark`) prefills more than
-    128 rows at a time but stays exact, so its package never gets one.
-    Additive: the A16 export of the same capacity is unchanged.
-    """
+def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int, *, role: str) -> bool:
+    """Native routed INT8 prefill siblings. GLM Flash is opt-in on RTX only (#912)."""
+    if geometry == 'glmf':
+        return (role == 'coordinator' and codebook == 'mul1' and tuple(bits) == (3, 4)
+                and not compact and width in (1024, 2048) and capacity > 128)
     return (geometry in MUL1_K2P5_GEOMETRIES and mul1_k2p5(codebook, bits) and not compact
             and width in MUL1_K2P5_WS_WIDTHS and capacity > 128)
 
@@ -2598,7 +2596,7 @@ def build(args: argparse.Namespace) -> None:
                         args.role, default_options, geometry=geometry, width=width,
                         capacity=capacity, bits=args.bits)))
                 elif (qualify and capacity > 128) or mul1_a8_export(
-                        geometry, codebook, args.bits, compact, width, capacity):
+                        geometry, codebook, args.bits, compact, width, capacity, role=args.role):
                     exports.append((MUL1_A8_QUALIFICATION if qualify else 'a8', mul1_a8_options(
                         default_options, geometry=geometry, role=args.role, width=width, capacity=capacity)))
                 for schedule, run_options in exports:

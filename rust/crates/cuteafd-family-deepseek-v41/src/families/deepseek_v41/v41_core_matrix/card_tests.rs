@@ -58,7 +58,7 @@ impl<'a> Card<'a> {
     /// The counters of an owner between two launches.
     fn counters_are_zero(&self, shared: &CoreScratch<'_>) -> Result<()> {
         let mut regions = vec![shared.counters()?];
-        if shared.fused_decode_counters_bytes > 0 { regions.push(shared.fused_decode_counters()?); }
+        if shared.fused_decode_counters_bytes() > 0 { regions.push(shared.fused_decode_counters()?); }
         for region in regions {
             ensure!(self.read(region, 0, region.bytes)?.iter().all(|&byte| byte == 0), "a launch left counters behind");
         }

@@ -926,10 +926,12 @@ impl<'a> Hy4RankWeights<'a> {
         })?;
         dense.release();
         if let Some(source) = &fitq2 {
+            let view = checkpoint.view.as_ref().filter(|_| delivered);
+            let mut records = view.map(|view| source.push(view, devices)).transpose()?.map(Vec::into_iter);
             for rank in &mut ranks {
                 let loaded = rank.embedding.take();
-                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs, loaded,
-                    checkpoint.view.as_ref().filter(|_| delivered))?;
+                let pushed = records.as_mut().map(|cards| cards.next().context("missing pushed Hy4 records")).transpose()?;
+                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs, loaded, pushed)?;
             }
             return Ok(ranks);
         }

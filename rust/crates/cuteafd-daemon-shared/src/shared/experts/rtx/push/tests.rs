@@ -1101,10 +1101,10 @@ fn scales_first_shard_uploads_land_without_transform_staging() -> Result<()> {
     Ok(())
 }
 
-/// SparkNest's side of one coordinator-only group: plans, streams and commits it. `before_commit` runs once every
-/// rank has its bytes.
+/// SparkNest's side of one coordinator-only group: plans, streams and commits it. `before_slot` runs before each slot
+/// of a rank, `before_commit` once every rank has its bytes. An error of either ends the group there.
 fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_socket: String, hub_root: std::path::PathBuf, gpus: u32,
-    before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
+    mut before_slot: impl FnMut(u32, usize) -> Result<()>, before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
     let listener = std::sync::Arc::new(listener);
     let accept = { let listener = listener.clone(); let hub_socket = hub_socket.clone();
         move || crate::shared::memory::push_testing::accept_within(&listener, &hub_socket, Duration::from_secs(120)) };
@@ -1150,6 +1150,7 @@ fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_sock
         let mut index = 0usize;
         let mut packer = slot::Packer::new(vec![0; *slot_bytes as usize]);
         let mut send = |bytes: Vec<u8>| -> Result<()> {
+            before_slot(*rank, index)?;
             let at = index % *slots as usize;
             ring.write_all_at(&bytes, at as u64 * u64::from(*slot_bytes))?;
             conn.send_event(&Event::Filled { slot: at as u32, len: bytes.len() as u32 })?;
@@ -1182,6 +1183,19 @@ fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_sock
     Ok(())
 }
 
+/// An endpoint that serves one group of `gpus` cards without Sparks from the package at `snapshot`. See [`serve_alone`].
+#[cfg(feature = "test-support")]
+pub fn serve_group(snapshot: &std::path::Path, gpus: u32, before_slot: impl FnMut(u32, usize) -> Result<()> + Send + 'static)
+    -> Result<(String, std::thread::JoinHandle<Result<()>>)> {
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+    static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let socket = format!("@cuteafd-alone-{}-{}", std::process::id(), NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let listener = crate::shared::memory::push_testing::bind(&socket)?;
+    let hub_socket = socket.clone();
+    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, root, gpus, before_slot, || Ok(())));
+    Ok((socket, hub))
+}
+
 /// Push a layout without Sparks through [`load_fitq2_alone`] and compare every arena with mounted staging. `bind` gets
 /// each rank's dense arena.
 #[cfg(feature = "test-support")]
@@ -1196,12 +1210,7 @@ pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     let devices = std::array::from_fn(|rank| Device { library: &library, id: rank as i32 });
-    let (root, _) = cuteafd_loader_placement::push_load::namespace(view.snapshot())?;
-    static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let socket = format!("@cuteafd-alone-{}-{}", std::process::id(), NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let listener = crate::shared::memory::push_testing::bind(&socket)?;
-    let hub_socket = socket.clone();
-    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, root, N as u32, || Ok(())));
+    let (socket, hub) = serve_group(view.snapshot(), N as u32, |_, _| Ok(()))?;
     let delivered = load_fitq2_alone_at(view, devices, layouts, contract, budgets, sets, Some(socket))?;
     hub.join().map_err(|_| anyhow::anyhow!("fake hub panicked"))??;
     anyhow::ensure!(delivered.len() == N, "{} of {N} ranks", delivered.len());
@@ -1360,7 +1369,7 @@ fn coordinator_ranks_alone_push_dense_records_exactly() -> Result<()> {
     let hub_root = root.path().to_path_buf();
     let hub_socket = socket.clone();
     // Withhold group Done until both rank finishes and the replica-byte check.
-    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, hub_root, 2, || {
+    let hub = std::thread::spawn(move || serve_alone(listener, hub_socket, hub_root, 2, |_, _| Ok(()), || {
         commit_allowed.recv_timeout(Duration::from_secs(60))?;
         Ok(())
     }));

@@ -6,8 +6,9 @@ use cuteafd_ffi::dense_trellis::{package_a8_stack, validate_fitq_abi, validate_p
     validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
 use anyhow::anyhow;
 use cuteafd_loader_io::formats::exl3_storage::core_width;
-use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
+use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, dense_staging_arena_layout};
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_placement::plan::{fitq_programs::Int8Programs, fitq_prefill::{self, Policy}};
 
 use super::*;
@@ -50,6 +51,8 @@ pub struct DenseCard {
     pub scratch: Option<ProjectionScratchLayout>,
     /// The most card memory that decoding one matrix takes ([`decode_buffers`]), free again after loading.
     pub load_bytes: usize,
+    /// The part of `load_bytes` beside the matrix's records, for the matrix that needs the most of it.
+    pub decode_bytes: usize,
     /// None unless the core decodes in INT8.
     pub pairs: Vec<DensePair>,
 }
@@ -120,6 +123,23 @@ impl std::fmt::Display for ProgramKey {
     }
 }
 
+impl DenseCard {
+    /// The records of all matrices the card decodes, and the arena they arrive in together from a push group. `None`: the
+    /// card decodes none.
+    pub fn pushed_records(&self) -> Result<Option<(WeightArenaLayout, Vec<DenseProjectionStaging>)>> {
+        let sources: Vec<_> = self.staging.decoded.iter().map(|matrix| matrix.source.clone()).collect();
+        if sources.is_empty() { return Ok(None); }
+        Ok(Some((dense_staging_arena_layout("hy4_flash/decoded", &sources)?, sources)))
+    }
+
+    /// What `load_bytes` is for a mounted package: the card holds the records of all its matrices while it decodes them
+    /// one after the other.
+    pub fn pushed_load_bytes(&self) -> Result<usize> {
+        let records = self.pushed_records()?.map_or(0, |(arena, _)| arena.bytes());
+        records.checked_add(self.decode_bytes).context("Hy4-flash decode buffers overflow")
+    }
+}
+
 /// The card buffers of decoding one matrix, besides its scratch: its records, the identity and the transposed result.
 pub fn decode_buffers(source: &DenseProjectionStaging) -> [usize; 5] {
     let [n, k] = source.local_shape;
@@ -145,7 +165,7 @@ impl DensePrograms {
             let staging = catalog.dense_rank(manifest, modes, gpus, gpu)?;
             let matrices = staging.native.iter().map(|source| (source, false))
                 .chain(staging.decoded.iter().map(|matrix| (&matrix.source, true)));
-            let (mut scratch, mut load_bytes) = (None::<ProjectionScratchLayout>, 0);
+            let (mut scratch, mut load_bytes, mut decode_bytes) = (None::<ProjectionScratchLayout>, 0, 0);
             for (source, decoded) in matrices {
                 let key = ProgramKey::new(source);
                 let layout = match found.entry((key, decoded)) {
@@ -170,8 +190,10 @@ impl DensePrograms {
                 };
                 let Some(layout) = layout else { continue };
                 if decoded {
-                    let bytes = decode_buffers(source).iter().sum::<usize>() + layout.packed_bytes()?;
-                    load_bytes = load_bytes.max(bytes);
+                    let [payload, input_signs, output_signs, work @ ..] = decode_buffers(source);
+                    let work = work.iter().sum::<usize>() + layout.packed_bytes()?;
+                    decode_bytes = decode_bytes.max(work);
+                    load_bytes = load_bytes.max(payload + input_signs + output_signs + work);
                 } else if let Some(scratch) = &mut scratch {
                     scratch.merge(layout)?;
                 } else {
@@ -202,7 +224,7 @@ impl DensePrograms {
                         "no usable INT8 decode program for {} K{} N{:?} in one launch: {error:#}", key.codebook(), key.input(), key.widths()) });
                 }
             }
-            cards.push(DenseCard { staging, scratch, load_bytes, pairs });
+            cards.push(DenseCard { staging, scratch, load_bytes, decode_bytes, pairs });
         }
         refuse(&refusals, "cannot run on the installed programs").map_err(|error| {
             let markers = catalog.core.values().chain(catalog.decoded.values()).map(|matrix| matrix.bits);

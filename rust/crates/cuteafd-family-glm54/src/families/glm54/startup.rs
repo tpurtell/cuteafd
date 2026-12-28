@@ -15,10 +15,9 @@ use super::{
 use crate::shared::{
     draft::report,
     experts::rtx::push,
-    inventory::{pending_code, InventoryPhase, RuntimeInventory},
+    fitq2, inventory::RuntimeInventory,
     memory::{budget, device::Device},
     memory_report,
-    peer_split::probed_device,
     placement::load_while_admitting,
     prefix::{budget::HostBudget, PrefixArgs},
     qwen::{scheduler::Prompt, Encoder},
@@ -29,18 +28,17 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::media::MediaPreparer;
-use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
-use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}};
+use cuteafd_bench::context::ResolvedSettings;
+use cuteafd_core::spark_reply::{self, SparkReplyFormats};
 use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, NativeLibrary};
 use cuteafd_loader_glm54::{families::glm54::{
-    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
+    admission::{self, Cards, FactsRequest, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
     programs::Purpose, routed, Catalog, Launch}, plan::ID};
-use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
-    plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
+    plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_prefill},
     serving_capacity::{prefill_waves::PrefillPlan, spark_memory},
 };
 use cuteafd_transport::worker_selection::ModelAdmission;
@@ -106,16 +104,9 @@ impl Planned {
         Ok(Self { launch, inputs, admitted, prefill })
     }
 
-    fn layers(&self, on_cards: bool) -> Vec<usize> {
-        let (cards, sparks) = self.inputs.routed.split_at(self.admitted.placement.onboard_layers);
-        let mut layers = if on_cards { cards } else { sparks }.to_vec();
-        layers.sort_unstable();
-        layers
-    }
-
     /// Physical layers whose experts are on the cards.
-    pub fn on_cards(&self) -> Vec<usize> { self.layers(true) }
-    pub fn on_sparks(&self) -> Vec<usize> { self.layers(false) }
+    pub fn on_cards(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, true) }
+    pub fn on_sparks(&self) -> Vec<usize> { fitq2::layers(&self.inputs.routed, self.admitted.placement.onboard_layers, false) }
 
     fn prepare_transfer(&mut self, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
         Ok(policy.plan(|| {
@@ -162,11 +153,7 @@ impl Planned {
     /// Says what this launch runs, and records it for the server's reports.
     pub fn publish(&self, args: &EngineArgs) {
         let (shape, placement) = (&self.launch.shape, &self.admitted.placement);
-        for (phase, Decode { core, routed }) in self.launch.activations() {
-            let bits = |policy: Policy| if policy.is_int8() { "INT8" } else { "16 bits, as asked for" };
-            tracing::info!(phase, core = %core, experts = %routed, "GLM-5.4 activations in {phase}: dense core {}, routed experts {}; LM head 16 bits",
-                bits(core), bits(routed));
-        }
+        fitq2::publish_activations("GLM-5.4", self.launch.activations());
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.catalog.cfg.kv_cache, decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows, prefill_waves = shape.waves,
             decode_graphs = args.decode_graphs, drafts = ?self.drafts(), "GLM-5.4 launch");
@@ -186,9 +173,6 @@ impl Planned {
             None => ResolvedSettings::default().value("draft-fp8", "unused"),
         };
         draft.value("draft-context-slots", args.context_slots()).publish();
-        for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.launch.activations()) {
-            set_resolved_with_default(name, &runs.to_string(), &Policy::Int8.to_string());
-        }
     }
 
     /// What the coordinator asks of every Spark.
@@ -243,28 +227,14 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     if let Err(other) = cuteafd_core::set_expert_geometry(routed::GEOMETRY) {
         ensure!(other == routed::GEOMETRY, "this process already runs experts of {other:?}");
     }
-    let host = mapped_preload::host_memory_before_process()?;
-    // SAFETY: the build's own library. It is dropped after everything that was made with it.
-    let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
+    let fitq2::Probe { host, library, sms } = fitq2::probe(&args.native_lib, &ids, "GLM-5.4")?;
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
-    let sms = devices.iter().map(|device| device.run(|| Ok(u32::try_from(library.sm_count()?)?))).collect::<Result<Vec<_>>>()?;
-    if let [first, second] = ids[..] {
-        ensure!(probed_device(&library, first, Some(second))? == Some(second), "GLM-5.4 on two cards needs peer access between cards {first} and {second}");
-    }
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
-    let inventory = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
-        let (loaded, skipped) = programs.load_matching(|name| wanted.names.iter().any(|wanted| wanted == name))?;
-        tracing::info!(device = id, loaded, skipped, "GLM-5.4 programs loaded");
-        if ids.len() == 2 { library.peer_exchange_initialize()?; }
-        Ok(())
-    })?;
-    let policy = MemoryPolicy::current();
-    let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
-        free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted)? })).collect::<Result<_>>()?;
+    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
-    let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards: Cards::Measured(cards), sparks, host }, spark_reply::requested())?;
+    let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards, sparks, host }, spark_reply::requested())?;
     let transfer = planned.prepare_transfer(main, &ids)?;
     let solved = &planned.admitted.solved;
     planned.publish(args);
@@ -328,26 +298,12 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
 
 /// What a memory report needs to know of this launch.
 fn record(args: &EngineArgs, inventory: &RuntimeInventory, planned: &Planned) -> Result<()> {
-    use memory_report::ready::hash_file;
-    let (shape, solved) = (&planned.launch.shape, &planned.admitted.solved);
-    inventory.record(ID, &inventory.gpus.iter().map(|gpu| gpu.free_bytes).collect::<Vec<_>>());
-    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({ "memory_reconciliation_provenance": {
-        "schema_version": 1,
-        "family": ID,
-        "source_commit": cuteafd_core::build_identity().commit(),
-        "source_dirty": cuteafd_core::build_identity().dirty(),
-        "toolchain": crate::shared::BUILD_TOOLCHAIN,
-        "native_sha256": hash_file(&args.native_lib)?,
-        "programs_sha256": hash_file(&args.manifest)?,
-        "layout": format!("{} RTX/{} Sparks; context/{}; C{}; pool/{}", shape.gpus, planned.launch.bank.sparks, solved.served_context(), shape.sequences, solved.pool_tokens),
-        "devices": inventory.gpus,
-        "spark_world": planned.launch.bank.sparks,
-        "onboard_layers": planned.admitted.placement.onboard_layers,
-        "prefill": solved.decisions.prefill,
-        "kv_cache": planned.launch.catalog.cfg.kv_cache.to_string(),
-        "graph_basis": { "basis": "bytes", "enabled": args.decode_graphs, "reserve_policy": planned.inputs.graph_reserve },
-    }}));
-    Ok(())
+    fitq2::record(inventory, ID, &args.native_lib, &args.manifest, &planned.admitted.solved,
+        (planned.launch.shape.gpus, planned.launch.shape.sequences, planned.launch.bank.sparks), |data| {
+            data["onboard_layers"] = serde_json::json!(planned.admitted.placement.onboard_layers);
+            data["kv_cache"] = serde_json::json!(planned.launch.catalog.cfg.kv_cache.to_string());
+            data["graph_basis"] = serde_json::json!({ "basis": "bytes", "enabled": args.decode_graphs, "reserve_policy": planned.inputs.graph_reserve });
+        })
 }
 
 #[cfg(test)]

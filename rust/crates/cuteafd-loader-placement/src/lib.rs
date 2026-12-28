@@ -26,6 +26,7 @@ pub use families::deepseek_v41::engram_prefetch::{
 };
 pub use families::deepseek_v41::engram_staging::{EngramBatchStaging, EngramGatherView};
 pub use families::deepseek_v41::v41_catalog::{
+    fitq2::{V41Fitq2Catalog, V41Fitq2VisionMatrix},
     fp8_catalog_with_checkpoint, read_official_v41_catalog, read_official_v41_engram_catalog,
     read_official_v41_role_catalog, read_official_v41_spark_catalog, OfficialV41Catalog,
     V41CoordinatorTensorReader, V41StorageBudget, V41Tensor, V41TensorPlacement,

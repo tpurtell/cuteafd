@@ -142,6 +142,9 @@ pub fn expert_cost(
         matches!(world, 1 | 2) && rank < world && layer < 40,
         "invalid V4.1 RTX expert selection"
     );
+    if catalog.fitq2().is_some() {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED);
+    }
     if let Some(exl3) = catalog.exl3() {
         let resident = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank)?.device_arena_layout()?.1;
         return Ok(Bytes2 { resident: resident as u64, staging: 0 });
@@ -183,7 +186,11 @@ pub fn dense_precision(prefill: Request) -> Precision {
 /// Keep the checkpoint qualification gate ahead of both planner and worker selection.
 pub fn launch_prefill(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: Request, decode: u32, sparks: usize)
     -> anyhow::Result<Request> {
-    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.exl3().map(|e| e.codebook()))?;
+    let codebook = catalog
+        .fitq2()
+        .map(|_| cuteafd_loader_io::Exl3Codebook::FitqF32)
+        .or_else(|| catalog.exl3().map(|e| e.codebook()));
+    request.check_checkpoint(catalog.snapshot(), "deepseek_v41", codebook)?;
     layout_prefill(request, decode, sparks)
 }
 
@@ -259,6 +266,9 @@ fn expert_workspace(
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
+    if catalog.fitq2().is_some() {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED);
+    }
     let shape = catalog.routed_experts();
     ensure!(
         shape.layers == 40 && shape.hidden == 5120,
@@ -371,6 +381,9 @@ pub fn draft_runtime(catalog: &cuteafd_loader_placement::OfficialV41Catalog, nat
     programs: &std::path::Path, rows: u64, decode_rows: u64, requests: u64, lanes: u64, ranks: usize,
     head: resident::Fp8Head, tp2: bool) -> anyhow::Result<Vec<Demand>> {
     use anyhow::Context;
+    if catalog.fitq2().is_some() {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
+    }
     let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
     if catalog.exl3().is_some() {
         let arenas = exl3_draft_arenas(catalog, programs, owners::draft_capacity(requests, lanes, width)?, tp2)?;

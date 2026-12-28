@@ -39,7 +39,22 @@ pub const OWNER_LANE_META: &str = "experts/lane-meta";
 pub const OWNER_SPLIT_WORK: &str = "experts/split-work";
 pub const OWNER_EXEC_WORKSPACE: &str = "experts/exec-workspace";
 pub const OWNER_LANE_META_STAGE: &str = "experts/lane-meta-stage";
+pub const OWNER_PULL_AREA: &str = "experts/pull-area";
+pub const OWNER_PULL_WORDS: &str = "experts/pull-words";
 pub const OWNER_SPARK_RESIDENT: &str = "experts/resident";
+
+/// Default per-pool staging slack slots reserved for lossless online step-boundary swaps (`#1520` §2.3).
+pub const DEFAULT_ONLINE_K_STAGE: usize = 2;
+/// Default concurrent `#1518` pull staging slots in the card's registered `experts/pull-area`.
+pub const DEFAULT_PULL_STAGING_SLOTS: usize = 4;
+/// Spark-side `#1518` expert export ring arena size (`pull_ring::ARENA` = 8 MiB).
+pub const EXPERT_EXPORT_RING_ARENA_BYTES: u64 = 8 << 20;
+/// Registered host status words per Spark rank (`pull_link::RANK_WORDS = HEAD_WORDS + 3 = 79`).
+pub const PULL_STATUS_RANK_WORDS: usize = 79;
+/// Alignment granularity (bytes) for each staging slot inside `experts/pull-area`.
+pub const PULL_STAGING_SLOT_ALIGN_BYTES: u64 = 4096;
+/// Non-blocking step-event and host metadata staging ring depth for online step-boundary swaps.
+pub const ONLINE_STEP_EVENT_RING: usize = 8;
 
 /// High-priority tier (looped layers on GLM-5.4, encoder layers on DeepSeek V4.1).
 pub const PRIORITY_TIER_HIGH: u8 = 0;
@@ -107,8 +122,6 @@ pub enum ExpertCacheError {
     Overflow(&'static str),
     #[error("invalid expert cache specification: {0}")]
     Invalid(String),
-    #[error("EXPERT_SWAP_BOUNDARY=on is not enabled in Step 2 static startup fill (waits for Step 1 replay gate)")]
-    OnlineModeNotEnabled,
 }
 
 /// Planar projection kind within a routed expert (`#1520` §2.2).
@@ -298,6 +311,57 @@ pub fn align_up_u64(value: u64, align: u64) -> Option<u64> {
     } else {
         value.checked_add(align - rem)
     }
+}
+
+/// Checked logical byte size for the card's `#1518` expert pull staging area (`experts/pull-area`):
+/// `slots` non-overlapping slots, each 4 KiB-aligned to cover `max_expert_pull_bytes`.
+pub fn online_pull_area_logical_bytes(
+    max_expert_pull_bytes: u64,
+    slots: usize,
+) -> Result<(u64, u64), ExpertCacheError> {
+    if max_expert_pull_bytes == 0 || slots == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "online pull area requires nonzero max_expert_pull_bytes and slots".into(),
+        ));
+    }
+    let slot_stride = align_up_u64(max_expert_pull_bytes, PULL_STAGING_SLOT_ALIGN_BYTES)
+        .ok_or(ExpertCacheError::Overflow("online pull slot stride"))?;
+    let total = slot_stride
+        .checked_mul(slots as u64)
+        .ok_or(ExpertCacheError::Overflow("online pull area logical bytes"))?;
+    Ok((slot_stride, total))
+}
+
+/// Raw physical `cudaMalloc` byte size for `experts/pull-area` matching
+/// `Allocation::dmabuf_exportable` (`align_up(logical_bytes, page_bytes) + page_bytes`).
+pub fn online_pull_area_raw_bytes(
+    logical_bytes: u64,
+    page_bytes: u64,
+) -> Result<u64, ExpertCacheError> {
+    if logical_bytes == 0 || page_bytes == 0 || !page_bytes.is_power_of_two() {
+        return Err(ExpertCacheError::Invalid(format!(
+            "invalid online pull area dma-buf parameters (logical={logical_bytes}, page={page_bytes})"
+        )));
+    }
+    let aligned = align_up_u64(logical_bytes, page_bytes)
+        .ok_or(ExpertCacheError::Overflow("online pull area aligned bytes"))?;
+    aligned
+        .checked_add(page_bytes)
+        .ok_or(ExpertCacheError::Overflow("online pull area raw dma-buf bytes"))
+}
+
+/// Exact pinned host bytes for the `#1518` pull status-word ring (`pull_attach.rs`).
+pub fn online_pull_words_bytes(spark_ranks: usize) -> Result<u64, ExpertCacheError> {
+    if spark_ranks == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "online pull status words require spark_ranks > 0".into(),
+        ));
+    }
+    let raw = (spark_ranks as u64)
+        .checked_mul(PULL_STATUS_RANK_WORDS as u64)
+        .and_then(|v| v.checked_mul(8))
+        .ok_or(ExpertCacheError::Overflow("online pull status words"))?;
+    align_up_u64(raw, 4096).ok_or(ExpertCacheError::Overflow("online pull status words alignment"))
 }
 
 /// Planned residency outcome for one routed layer.
@@ -527,11 +591,10 @@ fn checked_card_total(
 ///
 /// Pure checked-`u64` arithmetic:
 /// - `Off`: returns whole-pinned `P` intact with zero `S` usage (100% bit-identical v10).
-/// - `Static`: keeps whole-pinned `P` immutable, fills remaining remote layers `L - P` in
+/// - `Static` / `On`: keeps whole-pinned `P` immutable, fills remaining remote layers `L - P` in
 ///   `(priority_tier, layer_id)` ascending order under `budget.cache_bytes` and
 ///   `per_layer_local_cap <= 511`, marks `skip_spark_wave = (resident_count == E)` in both
 ///   `P` and `S`, and charges `exec_workspace_bytes` when `P == 0 && S > 0`.
-/// - `On`: rejected fail-closed in Step 2 (waits for Step 1 replay gate).
 pub fn plan_deterministic_startup_fill(
     layers: &[StartupLayerSpec],
     budget: &StartupFillBudget,
@@ -550,10 +613,6 @@ pub fn plan_deterministic_startup_fill(
             )));
         }
         validate_layer_spec(layer)?;
-    }
-
-    if budget.boundary == ExpertSwapBoundary::On {
-        return Err(ExpertCacheError::OnlineModeNotEnabled);
     }
 
     let pinned_layer_count = layers.iter().filter(|l| l.pinned_whole).count();
@@ -825,7 +884,337 @@ pub fn plan_deterministic_startup_fill(
     ledger.verify_reconciled()?;
 
     Ok(StartupFillPlan {
-        boundary: ExpertSwapBoundary::Static,
+        boundary: budget.boundary,
+        pinned_layer_count,
+        cached_remote_layer_count,
+        cached_expert_count,
+        fill_order,
+        layers: out_layers,
+        planar_pools,
+        ledger,
+    })
+}
+
+/// Balanced deterministic startup fill across all `L - P` Spark-backed remote layers
+/// (`#1520` Step 2b & Step 3): fills remote layers round-robin in `(priority_tier, layer_id)` order so
+/// every remote layer gets an even share of the card budget `S` (matching Gate-0 / `static_even`
+/// parallel RTX+Spark overlap across all remote layers).
+///
+/// When `expert_order` is `None`, experts within each layer fill in canonical deterministic
+/// `0..E` order (`STATIC-BLIND`). When `Some(map)` is supplied (diagnostic held-out ranking
+/// test override), every remote layer present in `map` must provide a complete permutation of
+/// `0..E` (rejected fail-closed otherwise). Resident IDs in each output [`LayerStartupFill`] are
+/// always sorted ascending for `build_resident_bitset` and `plan_fitq2_static_startup_fill`.
+pub fn plan_balanced_static_startup_fill(
+    layers: &[StartupLayerSpec],
+    budget: &StartupFillBudget,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+) -> Result<StartupFillPlan, ExpertCacheError> {
+    if budget.arena_alignment_bytes == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "arena_alignment_bytes must be > 0".into(),
+        ));
+    }
+    let mut layer_ids = BTreeSet::new();
+    for layer in layers {
+        if !layer_ids.insert(layer.layer_id) {
+            return Err(ExpertCacheError::Invalid(format!(
+                "duplicate layer_id {}",
+                layer.layer_id
+            )));
+        }
+        validate_layer_spec(layer)?;
+    }
+
+    if budget.boundary == ExpertSwapBoundary::Off {
+        return plan_deterministic_startup_fill(layers, budget);
+    }
+
+    if budget.per_layer_local_cap == 0 || budget.per_layer_local_cap > V1_MAX_LOCAL_SLOTS_PER_LAYER
+    {
+        return Err(ExpertCacheError::Invalid(format!(
+            "v1 per_layer_local_cap {} must be in 1..={V1_MAX_LOCAL_SLOTS_PER_LAYER}",
+            budget.per_layer_local_cap
+        )));
+    }
+    if budget.decode_lanes == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "decode_lanes must be > 0 for static expert cache".into(),
+        ));
+    }
+
+    let pinned_layer_count = layers.iter().filter(|l| l.pinned_whole).count();
+    let mut out_layers = Vec::with_capacity(layers.len());
+    let mut remote_indices = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        if layer.pinned_whole {
+            let total = layer.experts.len();
+            let resident_experts: Vec<usize> = (0..total).collect();
+            let resident_bitset = build_resident_bitset(total, &resident_experts)?;
+            out_layers.push(LayerStartupFill {
+                layer_id: layer.layer_id,
+                priority_tier: layer.priority_tier,
+                total_experts: total,
+                pinned_whole: true,
+                spark_backed: false,
+                resident_experts,
+                resident_count: total,
+                resident_bitset,
+                skip_spark_wave: true,
+                planar_pool_counts: BTreeMap::new(),
+                planar_pool_bytes: BTreeMap::new(),
+                rotation_bytes: 0,
+                lane_meta_bytes: 0,
+            });
+        } else {
+            remote_indices.push(idx);
+        }
+    }
+
+    remote_indices.sort_by_key(|&idx| (layers[idx].priority_tier, layers[idx].layer_id));
+    let fill_order: Vec<usize> = remote_indices.iter().map(|&idx| layers[idx].layer_id).collect();
+
+    struct RemoteState {
+        spec_idx: usize,
+        per_layer_meta: u64,
+        order: Vec<usize>,
+        cursor: usize,
+        started: bool,
+        resident: Vec<usize>,
+        pool_counts: BTreeMap<PlanarPoolKey, usize>,
+        pool_bytes: BTreeMap<PlanarPoolKey, u64>,
+    }
+
+    let mut states = Vec::with_capacity(remote_indices.len());
+    for &idx in &remote_indices {
+        let layer = &layers[idx];
+        let total = layer.experts.len();
+        let per_layer_meta = lane_meta_table_bytes(total)
+            .and_then(|b| b.checked_mul(budget.decode_lanes as u64))
+            .ok_or(ExpertCacheError::Overflow("lane_meta_bytes"))?;
+        let order = if let Some(custom) = expert_order.and_then(|m| m.get(&layer.layer_id)) {
+            if custom.len() != total {
+                return Err(ExpertCacheError::Invalid(format!(
+                    "layer {} custom expert ranking has {} entries, expected {total}",
+                    layer.layer_id,
+                    custom.len()
+                )));
+            }
+            let mut seen = vec![false; total];
+            for &eid in custom {
+                if eid >= total || seen[eid] {
+                    return Err(ExpertCacheError::Invalid(format!(
+                        "layer {} custom expert ranking is not a permutation of 0..{total} (invalid/duplicate {eid})",
+                        layer.layer_id
+                    )));
+                }
+                seen[eid] = true;
+            }
+            custom.clone()
+        } else {
+            (0..total).collect()
+        };
+        states.push(RemoteState {
+            spec_idx: idx,
+            per_layer_meta,
+            order,
+            cursor: 0,
+            started: false,
+            resident: Vec::new(),
+            pool_counts: BTreeMap::new(),
+            pool_bytes: BTreeMap::new(),
+        });
+    }
+
+    let mut raw_arena_bytes = 0u64;
+    let mut rotations_bytes = 0u64;
+    let mut lane_meta_bytes = 0u64;
+    let mut split_work_charged = 0u64;
+    let mut exec_workspace_charged = 0u64;
+    let mut cached_expert_count = 0usize;
+    let mut planar_pools = BTreeMap::<PlanarPoolKey, PlanarPoolBudget>::new();
+
+    loop {
+        let mut added_any = false;
+        for st_idx in 0..states.len() {
+            let layer = &layers[states[st_idx].spec_idx];
+            if states[st_idx].resident.len() >= budget.per_layer_local_cap {
+                continue;
+            }
+            while states[st_idx].cursor < states[st_idx].order.len() {
+                let eid = states[st_idx].order[states[st_idx].cursor];
+                states[st_idx].cursor += 1;
+                let expert = &layer.experts[eid];
+                let pool_cap_hit = expert.projections.iter().any(|p| {
+                    let key = PlanarPoolKey {
+                        projection: p.projection,
+                        code_marker: p.code_marker,
+                    };
+                    states[st_idx].pool_counts.get(&key).copied().unwrap_or(0)
+                        >= budget.per_layer_local_cap
+                });
+                if pool_cap_hit {
+                    continue;
+                }
+                let expert_slot_bytes = expert.projections.iter().try_fold(0u64, |acc, p| {
+                    acc.checked_add(p.slot_bytes)
+                        .ok_or(ExpertCacheError::Overflow("expert slot_bytes"))
+                })?;
+                let open_fixed = if states[st_idx].started {
+                    0
+                } else {
+                    layer.per_layer_fixed_bytes
+                };
+                let open_rot = if states[st_idx].started {
+                    0
+                } else {
+                    layer.rotation_bytes
+                };
+                let open_meta = if states[st_idx].started {
+                    0
+                } else {
+                    states[st_idx].per_layer_meta
+                };
+                let next_raw_arena = raw_arena_bytes
+                    .checked_add(open_fixed)
+                    .and_then(|v| v.checked_add(expert_slot_bytes))
+                    .ok_or(ExpertCacheError::Overflow("cache_arena_raw_bytes"))?;
+                let next_rot = rotations_bytes
+                    .checked_add(open_rot)
+                    .ok_or(ExpertCacheError::Overflow("rotations_bytes"))?;
+                let next_meta = lane_meta_bytes
+                    .checked_add(open_meta)
+                    .ok_or(ExpertCacheError::Overflow("lane_meta_bytes"))?;
+                let any_partial_after = states.iter().enumerate().any(|(i, s)| {
+                    let l_total = layers[s.spec_idx].experts.len();
+                    let next_cnt = if i == st_idx {
+                        s.resident.len() + 1
+                    } else {
+                        s.resident.len()
+                    };
+                    next_cnt > 0 && next_cnt < l_total
+                });
+                let next_split = if any_partial_after {
+                    budget.split_work_bytes
+                } else {
+                    0
+                };
+                let next_exec = if pinned_layer_count == 0 {
+                    budget.exec_workspace_bytes
+                } else {
+                    0
+                };
+                let (_, next_total) = checked_card_total(
+                    next_raw_arena,
+                    budget.arena_alignment_bytes,
+                    next_rot,
+                    next_meta,
+                    next_split,
+                    next_exec,
+                )?;
+                if next_total > budget.cache_bytes {
+                    // Try smaller mixed-code experts in this layer if any remain.
+                    continue;
+                }
+
+                raw_arena_bytes = next_raw_arena;
+                rotations_bytes = next_rot;
+                lane_meta_bytes = next_meta;
+                split_work_charged = next_split;
+                exec_workspace_charged = next_exec;
+                states[st_idx].started = true;
+                states[st_idx].resident.push(expert.expert_id);
+                cached_expert_count += 1;
+                added_any = true;
+
+                for p in &expert.projections {
+                    let key = PlanarPoolKey {
+                        projection: p.projection,
+                        code_marker: p.code_marker,
+                    };
+                    *states[st_idx].pool_counts.entry(key).or_default() += 1;
+                    let entry_bytes = states[st_idx].pool_bytes.entry(key).or_default();
+                    *entry_bytes = entry_bytes
+                        .checked_add(p.slot_bytes)
+                        .ok_or(ExpertCacheError::Overflow("layer_pool_bytes"))?;
+                    let global_pool = planar_pools.entry(key).or_default();
+                    global_pool.slot_count += 1;
+                    global_pool.raw_bytes = global_pool
+                        .raw_bytes
+                        .checked_add(p.slot_bytes)
+                        .ok_or(ExpertCacheError::Overflow("global_pool_bytes"))?;
+                }
+                // One expert per layer per round.
+                break;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    let mut cached_remote_layer_count = 0usize;
+    for mut st in states {
+        let layer = &layers[st.spec_idx];
+        let total = layer.experts.len();
+        if st.started {
+            cached_remote_layer_count += 1;
+        }
+        st.resident.sort_unstable();
+        let resident_count = st.resident.len();
+        let resident_bitset = build_resident_bitset(total, &st.resident)?;
+        out_layers.push(LayerStartupFill {
+            layer_id: layer.layer_id,
+            priority_tier: layer.priority_tier,
+            total_experts: total,
+            pinned_whole: false,
+            spark_backed: true,
+            resident_experts: st.resident,
+            resident_count,
+            resident_bitset,
+            skip_spark_wave: resident_count == total,
+            planar_pool_counts: st.pool_counts,
+            planar_pool_bytes: st.pool_bytes,
+            rotation_bytes: if st.started { layer.rotation_bytes } else { 0 },
+            lane_meta_bytes: if st.started { st.per_layer_meta } else { 0 },
+        });
+    }
+
+    out_layers.sort_by_key(|l| l.layer_id);
+
+    let (cache_arena_bytes, total_card_bytes) = checked_card_total(
+        raw_arena_bytes,
+        budget.arena_alignment_bytes,
+        rotations_bytes,
+        lane_meta_bytes,
+        split_work_charged,
+        exec_workspace_charged,
+    )?;
+    let cache_arena_alignment_bytes = cache_arena_bytes
+        .checked_sub(raw_arena_bytes)
+        .ok_or(ExpertCacheError::Overflow("cache_arena_alignment_bytes"))?;
+    let charges_exec_workspace = pinned_layer_count == 0 && cached_expert_count > 0;
+    let ledger = StartupCacheLedger {
+        cache_arena_raw_bytes: raw_arena_bytes,
+        cache_arena_alignment_bytes,
+        cache_arena_bytes,
+        rotations_bytes,
+        lane_meta_bytes,
+        split_work_bytes: split_work_charged,
+        exec_workspace_bytes: if charges_exec_workspace {
+            exec_workspace_charged
+        } else {
+            0
+        },
+        charges_exec_workspace,
+        host_lane_meta_stage_bytes: lane_meta_bytes,
+        total_card_bytes,
+        other_bytes: 0,
+    };
+    ledger.verify_reconciled()?;
+
+    Ok(StartupFillPlan {
+        boundary: budget.boundary,
         pinned_layer_count,
         cached_remote_layer_count,
         cached_expert_count,
@@ -893,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_is_bit_identical_to_v10_and_on_mode_fails_closed_in_step2() {
+    fn off_mode_is_bit_identical_to_v10_and_on_mode_plans_startup_fill() {
         let layers = vec![
             uniform_layer(3, PRIORITY_TIER_STANDARD, true, 4, 4, 4, 1024, 512),
             uniform_layer(4, PRIORITY_TIER_STANDARD, false, 4, 4, 4, 1024, 512),
@@ -922,10 +1311,18 @@ mod tests {
         assert_eq!(off.layer(4).unwrap().resident_count, 0);
 
         budget.boundary = ExpertSwapBoundary::On;
-        assert_eq!(
-            plan_deterministic_startup_fill(&layers, &budget).unwrap_err(),
-            ExpertCacheError::OnlineModeNotEnabled
-        );
+        let on = plan_deterministic_startup_fill(&layers, &budget).unwrap();
+        assert_eq!(on.boundary, ExpertSwapBoundary::On);
+        assert_eq!(on.cached_expert_count, 4);
+        assert_eq!(on.ledger.other_bytes, 0);
+
+        let (stride, logical) = online_pull_area_logical_bytes(10_000, DEFAULT_PULL_STAGING_SLOTS).unwrap();
+        assert_eq!(stride, 12_288);
+        assert_eq!(logical, 12_288 * DEFAULT_PULL_STAGING_SLOTS as u64);
+        assert_eq!(online_pull_area_raw_bytes(logical, 4096).unwrap(), logical + 4096);
+        assert_eq!(online_pull_words_bytes(2).unwrap(), 4096);
+        assert!(online_pull_area_logical_bytes(0, 4).is_err());
+        assert!(online_pull_words_bytes(0).is_err());
     }
 
     #[test]
@@ -1132,5 +1529,58 @@ mod tests {
         let roundtrip: StartupFillPlan =
             serde_json::from_str(&json).expect("StartupFillPlan must deserialize from JSON");
         assert_eq!(roundtrip, plan);
+    }
+
+    #[test]
+    fn balanced_static_fill_spreads_experts_evenly_and_honors_custom_ranking() {
+        let layers: Vec<StartupLayerSpec> = (3..7)
+            .map(|id| uniform_layer(id, PRIORITY_TIER_STANDARD, false, 8, 4, 4, 1 << 20, 4096))
+            .collect();
+        // Each expert = 3 MiB; budget fits ~12 experts across 4 layers (3 per layer).
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: (37 << 20),
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 256 << 10,
+            decode_lanes: 1,
+            split_work_bytes: 64 << 10,
+        };
+        let blind = plan_balanced_static_startup_fill(&layers, &budget, None).unwrap();
+        assert_eq!(blind.cached_remote_layer_count, 4);
+        assert_eq!(blind.cached_expert_count, 12);
+        assert!(blind.ledger.charges_exec_workspace);
+        assert_eq!(blind.ledger.other_bytes, 0);
+        for id in 3..7 {
+            let l = blind.layer(id).unwrap();
+            assert_eq!(l.resident_experts, vec![0, 1, 2]);
+            assert!(l.is_partial());
+            assert!(!l.skip_spark_wave);
+        }
+
+        // Custom reversed ranking selects [5, 6, 7] (sorted ascending in resident_experts).
+        let mut ranking = BTreeMap::new();
+        for id in 3..7 {
+            ranking.insert(id, vec![7, 6, 5, 4, 3, 2, 1, 0]);
+        }
+        let ranked = plan_balanced_static_startup_fill(&layers, &budget, Some(&ranking)).unwrap();
+        for id in 3..7 {
+            assert_eq!(ranked.layer(id).unwrap().resident_experts, vec![5, 6, 7]);
+        }
+
+        // Invalid custom ranking (duplicate / wrong len) fails closed.
+        let mut bad = BTreeMap::new();
+        bad.insert(3, vec![0, 0, 2, 3, 4, 5, 6, 7]);
+        assert!(plan_balanced_static_startup_fill(&layers, &budget, Some(&bad)).is_err());
+
+        // Online mode builds the same balanced startup fill with `boundary == On`.
+        let on_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::On,
+            ..budget
+        };
+        let on_plan = plan_balanced_static_startup_fill(&layers, &on_budget, None).unwrap();
+        assert_eq!(on_plan.boundary, ExpertSwapBoundary::On);
+        assert_eq!(on_plan.cached_expert_count, blind.cached_expert_count);
+        assert_eq!(on_plan.ledger, blind.ledger);
     }
 }

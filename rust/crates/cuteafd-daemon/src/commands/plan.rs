@@ -135,6 +135,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 host_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Host),
                 force_gpu_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Gpu),
                 onboard: args.rtx_expert_layers,
+                expert_swap_boundary: args.expert_swap_boundary,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 prefill_rows: args.prefill_rows,
@@ -999,6 +1000,12 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         }
     }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
+    if !args.explicit_settings.contains("expert_swap_boundary") {
+        if let Some(value) = get("EXPERT_SWAP_BOUNDARY") {
+            let parsed: cuteafd_core::expert_cache::ExpertSwapBoundary = value.parse()?;
+            args.expert_swap_boundary = parsed;
+        }
+    }
     Ok(())
 }
 
@@ -6235,6 +6242,7 @@ mod tests {
             draft_head: crate::shared::speculation::dflash::DraftHead::Exact,
             drafter_gib: 0.0,
             rtx_expert_layers: None,
+            expert_swap_boundary: Default::default(),
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),
@@ -9939,5 +9947,45 @@ mod tests {
         post_args.card_memory_sample_label = Some("/host/post.log".into());
         let err = options(&post_args).unwrap_err().to_string();
         assert!(err.contains("PostLoad") && err.contains("/host/post.log"), "{err}");
+    }
+
+    #[test]
+    fn plan_options_threads_expert_swap_boundary_and_rejects_unsupported_families() {
+        use clap::Parser;
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_loader_placement::plan::testing::{write_v41_exl3_hub, V41_EXL3_MAX};
+
+        // CLI `--expert-swap-boundary static` and `on` both thread into `LayoutOptions`.
+        for (flag, expected) in [
+            ("static", ExpertSwapBoundary::Static),
+            ("on", ExpertSwapBoundary::On),
+        ] {
+            let cli = crate::cli::Cli::try_parse_from([
+                "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+                "--expert-swap-boundary", flag,
+            ]).unwrap();
+            let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+            let opts = options(&parsed).unwrap();
+            assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
+        }
+
+        // Non-GLM-Flash family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
+        // rather than silently planning `off`.
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let mut v41_args = args(&snapshot, 2, false);
+            v41_args.rtx = 1;
+            v41_args.expert_swap_boundary = mode;
+            let v41_opts = options(&v41_args).unwrap();
+            let report = cuteafd_loader::plan::plan(&snapshot, &v41_opts).unwrap();
+            assert!(!report.placement_supported, "V4.1 must refuse {mode} boundary in plan");
+            let needle = format!("EXPERT_SWAP_BOUNDARY={mode}");
+            assert!(
+                report.hints.iter().any(|h| h.what.contains(&needle)),
+                "expected {needle} refusal hint, got: {:?}",
+                report.hints
+            );
+        }
     }
 }

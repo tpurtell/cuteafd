@@ -270,7 +270,7 @@ class PackageProfileTests(unittest.TestCase):
             if 'codebook' in options:
                 self.assertIn(options['codebook'], ('mul1', 'fitq'))
                 meta['codebook'] = options['codebook']
-            if qualify_mul1_a8 and capacity > 128:
+            if (qualify_mul1_a8 or (geometry, role, codebook) == ('glmf', 'coordinator', 'mul1')) and capacity > 128:
                 rows, hidden = capacity * topk, options['hidden']
                 route_rows = dict(allocation='rotation_gate', shape=[rows, hidden], bytes=rows * hidden * 2,
                                   dtype='torch.float16', zero_on_create=False)
@@ -3498,7 +3498,17 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(manifest))
             package.verify(out)
 
-    def test_only_v41s_routed_mul1_package_ever_gets_int8_siblings(self):
+    def test_glmf_mul1_rtx_ships_fc2_int8_prefill_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'coordinator', (3, 4), geometry='glmf', capacities=(1, 128, 256, 1024, 2048, 2752, 4096),
+                codebook='mul1')
+            self.assertNotIn('mul1_a8_qualification', manifest)
+            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                             {f'rtx-tp{tp}/m{c}-a8' for tp in (1, 2) for c in (256, 1024, 2048, 2752, 4096)})
+            package.verify(out)
+
+    def test_routed_mul1_int8_sibling_scope(self):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).
         with tempfile.TemporaryDirectory() as root:
             _, manifest, calls, _ = self.build_fixture(
@@ -3506,18 +3516,17 @@ class PackageProfileTests(unittest.TestCase):
             self.assertFalse(any('activations' in c.kwargs for c in calls))
             self.assertFalse(any('activations' in v for v in manifest['variants']))
         for width in (384, 768, 1152, 2304):
-            self.assertTrue(package.mul1_a8_export('v41', 'mul1', (25, 3), False, width, 256))
+            self.assertTrue(package.mul1_a8_export('v41', 'mul1', (25, 3), False, width, 256, role='coordinator'))
         for case in (('v41', 'mul1', (25, 3), False, 2304, 128), ('v41', 'mul1', (25, 3), True, 384, 256),
                      ('v41', 'mul1', (25, 3), False, 640, 256), ('v41', 'mul1', (3, 4), False, 2304, 256),
                      ('v41_dspark', 'mul1', (3, 4), False, 2304, 256), ('glmf', 'mul1', (4, 6), False, 2048, 256),
                      ('qwen4moe', 'fitq', (25, 3), False, 512, 256)):
-            self.assertFalse(package.mul1_a8_export(*case), case)
-        # EXL3_PREFILL=auto runs int8 for every MUL1 package that has siblings (AUTO_INT8 in fitq_prefill.rs). Another
-        # geometry needs its own fidelity check first, and AUTO_INT8 a way to leave it out until then.
+            self.assertFalse(package.mul1_a8_export(*case, role='coordinator'), case)
         tiers = [(low, high) for low in (package.MUL1_K2P5, 2, 3, 4, 5, 6) for high in (3, 4, 5, 6)]
         widths = {spec[1] // ranks for spec in package.GEOMETRIES.values() for ranks in range(1, 9)} | {384, 768, 1152, 2304}
-        self.assertEqual({geometry for geometry in package.GEOMETRIES for bits in tiers for width in widths
-                          if package.mul1_a8_export(geometry, 'mul1', bits, False, width, 4096)}, {'v41'})
+        for role, expected in [('coordinator', {'v41', 'glmf'}), ('spark', {'v41'})]:
+            self.assertEqual({geometry for geometry in package.GEOMETRIES for bits in tiers for width in widths
+                              if package.mul1_a8_export(geometry, 'mul1', bits, False, width, 4096, role=role)}, expected)
 
     def test_v41_dspark_mul1_k34_is_coordinator_only_with_rtx_ws_prefill(self):
         self.assertEqual(package.GEOMETRIES['v41_dspark'], (5120, 2304, 128, 3))

@@ -22,6 +22,7 @@ pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod pacer;
+pub mod port_budget;
 pub mod window;
 
 pub use cuteafd_core::remote_arena::{
@@ -34,7 +35,8 @@ pub use cuteafd_core::remote_arena::{
     RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant,
     RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
     RemoteRowLocation, ResolvedEngramPlacement, ResolvedHostCachePlacement, StripeSlice,
-    ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
+    ENGRAM_FP8_ROW_BYTES, ENGRAM_FQ6_ROW_BYTES, ENGRAM_INT8ROW_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+    ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
     OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
     OWNER_REMOTE_ARENA_REPLY_REF,
     OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH, REMOTE_ARENA_DEFAULT_QPS,

@@ -33,7 +33,8 @@ PATHS = "scripts/lib/cuteafd_paths.py"
 # The observed checkout may predate the manifest pin. Never import its
 # collector to decide which files to observe. The packer checks this list
 # against the reviewed collector before accepting any host observations.
-FILES = sorted([COLLECTOR, PATHS, "scripts/build/placement-parity-archives.json",
+NEST_KACHE = "scripts/lib/cache_gc_nest_kache.py"
+FILES = sorted([NEST_KACHE, COLLECTOR, PATHS, "scripts/build/placement-parity-archives.json",
                 "scripts/dev/cache-gc", "scripts/dev/prune-placement-inputs",
                 "scripts/lib/cache_gc_host_agent.py", "scripts/lib/cache_gc_multihost.py"])
 CONFIG = "peerswarm.toml"
@@ -50,6 +51,11 @@ def inventory(root):
     files = {}
     for name in [*FILES, CONFIG]:
         path = root / name
+        if name == NEST_KACHE:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue  # The packer verifies absence against the observed commit.
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError(f"indirect or non-file path {path}")
         with path.open("rb") as stream:
@@ -59,7 +65,7 @@ def inventory(root):
     return dict(host=socket.gethostname().split(".")[0], head=head.decode().strip(), files=files)
 
 
-def snapshot(root, commit, gate):
+def snapshot(root, commit, gate, *, baseline=False):
     gate.require(re.fullmatch("[0-9a-f]{40}", commit), "expected full commit")
     gate.require(git(root, "cat-file", "-t", commit) == b"commit\n", f"expected commit {commit}")
     data = {}
@@ -70,7 +76,8 @@ def snapshot(root, commit, gate):
         gate.require(kind == "blob" and mode in ("100644", "100755"), f"unexpected mode for {name}")
         data[name] = git(root, "cat-file", "blob", oid)
         modes[name] = int(mode, 8) & 0o777
-    gate.require(sorted(data) == FILES, f"incomplete collector at {commit}")
+    required = [name for name in FILES if not (baseline and name == NEST_KACHE and name not in data)]
+    gate.require(sorted(data) == required, f"incomplete collector at {commit}")
     return data, modes, {name: gate.digest(raw) for name, raw in data.items()}
 
 
@@ -135,13 +142,13 @@ def package(root, target, directory, builds=None):
         gate.require(row["host"] == host, f"wrong inventory for {host}")
         head = row["head"]
         if head not in baselines:
-            _, old_modes, old = snapshot(root, head, gate)
+            _, old_modes, old = snapshot(root, head, gate, baseline=True)
             baselines[head] = (old_modes, old)
         old_modes, old = baselines[head]
         files = row["files"]
-        gate.require(all(files[name] == old[name] for name in FILES), f"{host}: modified collector")
+        gate.require({k: v for k, v in files.items() if k != CONFIG} == old, f"{host}: modified collector")
         gate.require(re.fullmatch("[0-9a-f]{64}", files[CONFIG]), f"{host}: invalid configuration digest")
-        changed = [name for name in FILES if old[name] != expected[name] or old_modes[name] != modes[name]]
+        changed = [name for name in FILES if old.get(name) != expected[name] or old_modes[name] != modes[name]]
         plans[host] = dict(head=head, preserve_config_sha256=files[CONFIG], update=changed)
         payload.update(changed)
     manifest = dict(schema=1, target=target, seed_ready=False, hosts=plans, files=expected,

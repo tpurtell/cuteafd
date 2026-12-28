@@ -68,6 +68,19 @@ impl<'v> RoutedDelivery<'v> {
         budget: usize,
     ) -> Result<Self> {
         let layers = rank_layers(view, shard, layers, workspace)?;
+        Self::prepare_plans(view, device, package, layers, workspace, budget)
+    }
+
+    /// Like [`Self::prepare`], using preplanned [`RoutedLayerStaging`] descriptors (supporting
+    /// partial-residency `#1520` static expert cache layers alongside whole-pinned layers).
+    pub fn prepare_plans(
+        view: &'v CheckpointView,
+        device: i32,
+        package: &Path,
+        layers: Vec<(usize, RoutedLayerStaging)>,
+        workspace: RtxWorkspace,
+        budget: usize,
+    ) -> Result<Self> {
         let first = &layers.first().context("empty GLM Flash delivery")?.1;
         let check = RtxRoutedPreflight::check(
             view, ExpertGeometry::GLM5_FLASH, [first.rank, first.world], device,
@@ -113,7 +126,22 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
-        let plans = rank_layers(view, shard, &layers, workspace)?
+        let plans = rank_layers(view, shard, &layers, workspace)?;
+        Self::load_glmf_fitq2_plans(device, view, package, shard, plans, workspace, budget)
+    }
+
+    /// Like [`Self::load_glmf_fitq2`], loading preplanned whole or partial-residency
+    /// [`RoutedLayerStaging`] descriptors into one unified device arena (`#1520` Step 2b).
+    pub fn load_glmf_fitq2_plans(
+        device: Device<'a>,
+        view: &CheckpointView,
+        package: &Path,
+        shard: RtxShard,
+        layers: Vec<(usize, RoutedLayerStaging)>,
+        workspace: RtxWorkspace,
+        budget: usize,
+    ) -> Result<Self> {
+        let plans = layers
             .into_iter()
             .map(|(id, plan)| (V41Exl3Layer::Backbone(id), plan))
             .collect();

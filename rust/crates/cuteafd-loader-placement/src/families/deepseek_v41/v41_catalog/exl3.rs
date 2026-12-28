@@ -178,7 +178,15 @@ fn exl3_config(config: &serde_json::Value, companion: Option<&Companion>) -> Res
 /// [`with_engram_source`]).
 pub fn open_v41_catalog(snapshot: &Path, engram: Option<&Path>) -> Result<OfficialV41Catalog> {
     let view = with_engram_source(CheckpointView::select(snapshot, CoreView::Original)?, engram)?;
-    if !is_v41_exl3(&view.config()?) { return read_official_v41_role_catalog(snapshot, "full catalog", |_| true); }
+    let config = view.config()?;
+    if fitq2::is_v41_fitq2(&config) {
+        return fitq2::open_fitq2_catalog(view);
+    }
+    if !is_v41_exl3(&config) {
+        let mut catalog = read_official_v41_role_catalog(snapshot, "full catalog", |_| true)?;
+        catalog.set_selected_source(view);
+        return Ok(catalog);
+    }
     read_v41_exl3_catalog(&Checkpoint::open_view_for_role(&view, "full catalog", |_| true)?)
 }
 
@@ -216,7 +224,7 @@ pub(super) fn open_native_role(snapshot: &Path, role: &str, needed: impl Fn(&str
     Ok(OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
         reader: Default::default(), exl3_arena_bytes: Default::default(),
         format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: v41_routed_shape(&config), config: Some(config),
-        tensors, exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None })
+        tensors, exl3: None, exl3_core: Default::default(), fitq2: None, nvfp4: None, fp8: None })
 }
 
 /// The one place that admits routed-expert storage: codebook, widths and the package tiers of the
@@ -361,7 +369,7 @@ fn catalog(view: CheckpointView, config: OfficialV41Config, tensors: Vec<V41Tens
     OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
         reader: Default::default(), exl3_arena_bytes: Default::default(),
         format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: manifest.experts, config: Some(config),
-        tensors, exl3: Some(manifest), exl3_core: core, nvfp4: None, fp8: None }
+        tensors, exl3: Some(manifest), exl3_core: core, fitq2: None, nvfp4: None, fp8: None }
 }
 
 #[cfg(test)]
@@ -429,6 +437,20 @@ mod tests {
             assert_eq!(spark.exl3().unwrap().decoder_tiers(), tiers);
             assert!(read_official_v41_engram_catalog(&snapshot).unwrap_err().to_string().contains("ENGRAM_PLACEMENT=spark"));
         }
+    }
+
+    #[test]
+    fn open_v41_catalog_retains_selected_view_for_non_exl3_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = open_v41_catalog(dir.path(), None)?;
+        let view = catalog
+            .selected_view()
+            .context("non-EXL3 open_v41_catalog must retain selected CheckpointView")?;
+        assert_eq!(view.snapshot(), dir.path());
+        assert!(view.companion().is_none());
+        assert_eq!(catalog.engram_row_bytes()?, 264);
+        Ok(())
     }
 
     #[test]

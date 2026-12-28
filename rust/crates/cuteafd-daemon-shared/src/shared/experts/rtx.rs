@@ -229,6 +229,14 @@ pub trait RtxExpertLayer {
         unsafe { self.enqueue(layer, rows, input, routes, stream, abort) }
     }
 
+    /// Fixed FITQ 2.0 device buffers for `#1520` Step 3 online step-boundary expert swapping.
+    fn fitq2_swap_target(
+        &self,
+        _layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        Ok(None)
+    }
+
 }
 
 /// Launches every program `experts` binds for steps of up to `rows` rows: the [`RtxExpertLayer::prime_steps`] of one layer

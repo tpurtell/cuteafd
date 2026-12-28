@@ -139,7 +139,7 @@ def exl3_variants(package, geometry, args):
                     and package.fitq_ws_a8_export(role, profile, codebook, False, default)):
                 variants.append(("-a8", package.fitq_ws_a8_options(
                     role, default, geometry=geometry, width=width, capacity=rows, bits=bits)))
-            elif package.mul1_a8_export(geometry, codebook, bits, False, width, rows):
+            elif package.mul1_a8_export(geometry, codebook, bits, False, width, rows, role=role):
                 variants.append(("-a8", package.mul1_a8_options(
                     default, geometry=geometry, role=role, width=width, capacity=rows)))
             for suffix, kwargs in variants:

@@ -1176,6 +1176,18 @@ extern "C" cuteafd_status_t cuteafd_cuda_engram_dequant_bf16_async(
     const uint8_t*, const uint8_t*, uint16_t*, int, void*) {
   return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA engram dequant is unavailable in this build");
 }
+extern "C" cuteafd_status_t cuteafd_cuda_engram_nvfp4_dequant_bf16_async(
+    const uint8_t*, const uint8_t*, float, uint16_t*, int, void*) {
+  return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA NVFP4 engram dequant is unavailable in this build");
+}
+extern "C" cuteafd_status_t cuteafd_cuda_engram_int8row_dequant_bf16_async(
+    const uint8_t*, const uint16_t*, const uint8_t*, uint16_t*, int, void*) {
+  return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA int8row engram dequant is unavailable in this build");
+}
+extern "C" cuteafd_status_t cuteafd_cuda_engram_fq6_dequant_bf16_async(
+    const uint32_t*, const uint16_t*, float, const uint8_t*, uint16_t*, int, void*) {
+  return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA fq6 engram dequant is unavailable in this build");
+}
 extern "C" cuteafd_status_t cuteafd_cuda_engram_gate_bf16_async(
     const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*,
     const uint8_t*, uint16_t*, int, void*) {

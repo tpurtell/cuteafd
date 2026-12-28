@@ -546,6 +546,12 @@ impl Fixture {
         Ok(())
     }
 
+    /// The bytes allocated on `device` and not freed yet.
+    pub fn device_bytes(&self, library: &NativeLibrary, device: i32) -> Result<usize> {
+        // SAFETY: this export of the CPU-only fixture sums its own allocation records.
+        Ok(unsafe { library.lib.get::<unsafe extern "C" fn(i32) -> usize>(b"fixture_device_bytes")?(device) })
+    }
+
     /// The device whose live allocation holds `ptr`, and the bytes from `ptr` to that allocation's end.
     pub fn device_extent(&self, library: &NativeLibrary, ptr: usize) -> Result<Option<(i32, usize)>> {
         let mut bytes = 0;

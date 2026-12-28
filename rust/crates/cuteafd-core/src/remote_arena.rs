@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+mod bank_page;
+pub use bank_page::{KvBankPage, KvVaultLayout};
+
 /// Strict Spark arena transparent huge page backing size (2 MiB; no 4 KiB fallback, RFC I4).
 pub const REMOTE_ARENA_THP_BYTES: usize = 2 * 1024 * 1024;
 /// Virtual stripe unit across Spark ranks (2 MiB, RFC §4a, N3).
@@ -40,6 +43,8 @@ pub const OWNER_REMOTE_ARENA_ENGRAM: &str = "remote-arena/engram";
 /// Named owner label for the Spark reply-wire reference table arena (#573, `MemoryKind::Tables`):
 /// the rank's canonical BF16 direction table, served `REMOTE_READ`-only once at startup.
 pub const OWNER_REMOTE_ARENA_REPLY_REF: &str = "remote-arena/reply-ref";
+/// Named owner label for the Spark staging ring of the expert pull (#1518, `MemoryKind::Experts`).
+pub const OWNER_REMOTE_ARENA_EXPERT_EXPORT: &str = "remote-arena/expert-export";
 /// Named owner label for NIC/kernel `ib_umem` + MTT registration overhead (`MemoryKind::Transport`).
 pub const OWNER_REMOTE_ARENA_REGISTRATION: &str = "remote-arena/registration";
 /// Named owner label for V4.1 coordinator pinned Engram RowCache (data + metadata, RFC §2, I6).
@@ -50,6 +55,10 @@ pub const OWNER_V41_ENGRAM_UNCACHED_SCRATCH: &str = "v41/engram-uncached-scratch
 pub const ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN: usize = 1024;
 /// Packed `[weight|scale]` byte width of one V4.1 FP8 Engram row (256 weight + 8 scale).
 pub const ENGRAM_FP8_ROW_BYTES: usize = 264;
+/// Packed `[weight|scale]` byte width of one V4.1 FITQ 2.0 `int8row` Engram row (256 U8 + 2 F16 scale).
+pub const ENGRAM_INT8ROW_ROW_BYTES: usize = 258;
+/// Packed `[weight|scale]` byte width of one V4.1 FITQ 2.0 `packedrow (fq6)` Engram row (192 stream + 2 F16 scale).
+pub const ENGRAM_FQ6_ROW_BYTES: usize = 194;
 /// Packed `[weight|scale]` byte width of one V4.1 NVFP4 Engram row (128 weight + 16 scale).
 pub const ENGRAM_NVFP4_ROW_BYTES: usize = 144;
 /// Row-interleaved byte width of one Hy4 Flash FP8 Engram row (96 E4M3 + 4 F32 scale).
@@ -61,12 +70,14 @@ pub const ENGRAM_QWEN4_FP8_ROW_BYTES: usize = 160;
 /// Single-plane byte width of one Qwen4 Flash Next BF16 PLE row.
 pub const ENGRAM_QWEN4_BF16_ROW_BYTES: usize = 320;
 
-/// Supported Remote Engram / PLE row widths across all enabled families (Item #954).
+/// Supported Remote Engram / PLE row widths across all enabled families (Item #954, #1535).
 pub const SUPPORTED_ENGRAM_ROW_BYTES: &[usize] = &[
     ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
     ENGRAM_QWEN4_MOE_FP8_ROW_BYTES,
     ENGRAM_NVFP4_ROW_BYTES,
     ENGRAM_QWEN4_FP8_ROW_BYTES,
+    ENGRAM_FQ6_ROW_BYTES,
+    ENGRAM_INT8ROW_ROW_BYTES,
     ENGRAM_FP8_ROW_BYTES,
     ENGRAM_QWEN4_BF16_ROW_BYTES,
 ];
@@ -79,6 +90,8 @@ pub const fn is_supported_engram_row_bytes(row_bytes: usize) -> bool {
             | ENGRAM_QWEN4_MOE_FP8_ROW_BYTES
             | ENGRAM_NVFP4_ROW_BYTES
             | ENGRAM_QWEN4_FP8_ROW_BYTES
+            | ENGRAM_FQ6_ROW_BYTES
+            | ENGRAM_INT8ROW_ROW_BYTES
             | ENGRAM_FP8_ROW_BYTES
             | ENGRAM_QWEN4_BF16_ROW_BYTES
     )
@@ -92,6 +105,9 @@ pub enum RemoteArenaOwner {
     Engram,
     /// Spark-derived reply-wire reference table (#573), read once by the coordinator.
     ReplyRef,
+    /// The staging ring the expert pull reads from and writes its orders to (#1518). Only
+    /// sent by a coordinator that pulls experts.
+    ExpertExport,
 }
 
 impl RemoteArenaOwner {
@@ -100,6 +116,7 @@ impl RemoteArenaOwner {
             Self::Kv => OWNER_REMOTE_ARENA_KV,
             Self::Engram => OWNER_REMOTE_ARENA_ENGRAM,
             Self::ReplyRef => OWNER_REMOTE_ARENA_REPLY_REF,
+            Self::ExpertExport => OWNER_REMOTE_ARENA_EXPERT_EXPORT,
         }
     }
 
@@ -107,6 +124,7 @@ impl RemoteArenaOwner {
         match self {
             Self::Kv => MemoryKind::Prefix,
             Self::Engram | Self::ReplyRef => MemoryKind::Tables,
+            Self::ExpertExport => MemoryKind::Experts,
         }
     }
 
@@ -308,6 +326,8 @@ pub enum RemoteArenaContractError {
         rank: usize,
         rank_arena_bytes: u64,
     },
+    #[error("invalid RemoteArena bank page: {0}")]
+    InvalidBankPage(&'static str),
     #[error("RemoteArena arithmetic overflow")]
     Overflow,
     #[error("invalid RemoteArena Engram column layout: {detail}")]
@@ -333,10 +353,17 @@ pub fn stripe_location(
     flat_offset: u64,
     num_ranks: usize,
 ) -> Result<(usize, u64, u64), RemoteArenaContractError> {
+    stripe_location_with_size(flat_offset, num_ranks, REMOTE_ARENA_STRIPE_BYTES as u64)
+}
+
+fn stripe_location_with_size(
+    flat_offset: u64,
+    num_ranks: usize,
+    stripe: u64,
+) -> Result<(usize, u64, u64), RemoteArenaContractError> {
     if num_ranks == 0 {
         return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
     }
-    let stripe = REMOTE_ARENA_STRIPE_BYTES as u64;
     let ranks = num_ranks as u64;
     let stripe_index = flat_offset / stripe;
     let offset_in_stripe = flat_offset % stripe;
@@ -519,6 +546,9 @@ pub struct RemoteArenaAccounting {
     pub kv_bytes: u64,
     pub engram_bytes: u64,
     pub reply_ref_bytes: u64,
+    /// Absent in what a build without the expert pull writes.
+    #[serde(default)]
+    pub expert_export_bytes: u64,
     pub registration_bytes: u64,
 }
 
@@ -532,6 +562,7 @@ impl RemoteArenaAccounting {
             RemoteArenaOwner::Kv => accounting.kv_bytes = arena_bytes,
             RemoteArenaOwner::Engram => accounting.engram_bytes = arena_bytes,
             RemoteArenaOwner::ReplyRef => accounting.reply_ref_bytes = arena_bytes,
+            RemoteArenaOwner::ExpertExport => accounting.expert_export_bytes = arena_bytes,
         }
         accounting
     }
@@ -544,6 +575,7 @@ impl RemoteArenaAccounting {
         self.kv_bytes
             .saturating_add(self.engram_bytes)
             .saturating_add(self.reply_ref_bytes)
+            .saturating_add(self.expert_export_bytes)
             .saturating_add(self.registration_bytes)
     }
 
@@ -562,6 +594,13 @@ impl RemoteArenaAccounting {
                 self.reply_ref_bytes,
             ));
         }
+        if self.expert_export_bytes > 0 {
+            entries.push((
+                OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                MemoryKind::Experts,
+                self.expert_export_bytes,
+            ));
+        }
         if self.registration_bytes > 0 {
             entries.push((
                 OWNER_REMOTE_ARENA_REGISTRATION,
@@ -576,6 +615,9 @@ impl RemoteArenaAccounting {
         self.kv_bytes = self.kv_bytes.saturating_add(other.kv_bytes);
         self.engram_bytes = self.engram_bytes.saturating_add(other.engram_bytes);
         self.reply_ref_bytes = self.reply_ref_bytes.saturating_add(other.reply_ref_bytes);
+        self.expert_export_bytes = self
+            .expert_export_bytes
+            .saturating_add(other.expert_export_bytes);
         self.registration_bytes = self.registration_bytes.saturating_add(other.registration_bytes);
     }
 }
@@ -849,7 +891,8 @@ pub struct RemoteRowLocation {
 
 /// Deterministic column-to-Spark rank byte map covering all Engram layers (RFC §4b).
 ///
-/// Supports both FP8 (`264 B/row = 256 weight + 8 scale`) and NVFP4 (`144 B/row = 128 weight + 16 scale`)
+/// Supports FP8 (`264 B/row = 256 weight + 8 scale`), FITQ 2.0 `int8row` (`258 B/row = 256 U8 + 2 F16`),
+/// FITQ 2.0 `packedrow (fq6)` (`194 B/row = 192 stream + 2 F16`), and NVFP4 (`144 B/row = 128 weight + 16 scale`)
 /// packed `[weight|scale]` rows. Columns are assigned greedily by byte length (LPT, tie-broken
 /// deterministically by `(layer, column)`) to the least-loaded Spark rank, and every rank receives
 /// the same 2 MiB THP-aligned [`Self::per_rank_arena_bytes`] grant for two-phase admission.
@@ -865,7 +908,8 @@ pub struct EngramColumnMap {
 
 impl EngramColumnMap {
     /// Builds the official DeepSeek V4.1 column map over layers 1 and 14 (`engram.rs:64-75`)
-    /// for `row_bytes` (`ENGRAM_FP8_ROW_BYTES = 264` or `ENGRAM_NVFP4_ROW_BYTES = 144`).
+    /// for `row_bytes` (`ENGRAM_FP8_ROW_BYTES = 264`, `ENGRAM_INT8ROW_ROW_BYTES = 258`,
+    /// `ENGRAM_FQ6_ROW_BYTES = 194`, or `ENGRAM_NVFP4_ROW_BYTES = 144`).
     pub fn for_v41(row_bytes: usize, num_ranks: usize) -> Result<Self, RemoteArenaContractError> {
         let primes = crate::engram_column_primes();
         let layer_slices: [&[u64]; 2] = [&primes[0][..], &primes[1][..]];
@@ -1602,6 +1646,15 @@ mod tests {
         );
         let sum: u64 = entries.iter().map(|(_, _, b)| *b).sum();
         assert_eq!(sum, acc.total_bytes());
+        let export = RemoteArenaAccounting::for_arena(RemoteArenaOwner::ExpertExport, 8 << 20, 8192);
+        assert_eq!(
+            export.named_entries(),
+            vec![
+                (OWNER_REMOTE_ARENA_EXPERT_EXPORT, MemoryKind::Experts, 8 << 20),
+                (OWNER_REMOTE_ARENA_REGISTRATION, MemoryKind::Transport, 8192),
+            ]
+        );
+        assert_eq!(export.total_bytes(), (8 << 20) + 8192);
     }
 
     #[test]
@@ -1681,6 +1734,14 @@ mod tests {
             (
                 ENGRAM_FP8_ROW_BYTES,
                 (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 264,
+            ),
+            (
+                ENGRAM_INT8ROW_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 258,
+            ),
+            (
+                ENGRAM_FQ6_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 194,
             ),
             (
                 ENGRAM_NVFP4_ROW_BYTES,
@@ -1830,7 +1891,12 @@ mod tests {
     #[test]
     fn hostcache_first_spark_admission_grants_both_when_both_fit() {
         let kv_quota = 32u64 << 30; // 32 GiB bounded HostCache auto cap
-        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+        for row_bytes in [
+            ENGRAM_FP8_ROW_BYTES,
+            ENGRAM_INT8ROW_ROW_BYTES,
+            ENGRAM_FQ6_ROW_BYTES,
+            ENGRAM_NVFP4_ROW_BYTES,
+        ] {
             let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
             let engram_acc = map.per_rank_accounting(4096).unwrap();
             // 40 GiB leftover per rank easily fits 5.334 GiB KV + 31.502 GiB FP8 (or 17.2 GiB NVFP4) Engram.
@@ -2025,12 +2091,12 @@ mod tests {
 
     #[test]
     fn supported_engram_row_bytes_accepts_all_family_widths_and_rejects_others() {
-        for width in [100usize, 128, 144, 160, 264, 320] {
+        for width in [100usize, 128, 144, 160, 194, 258, 264, 320] {
             assert!(is_supported_engram_row_bytes(width), "width {width} should be supported");
             assert!(SUPPORTED_ENGRAM_ROW_BYTES.contains(&width));
         }
-        assert_eq!(SUPPORTED_ENGRAM_ROW_BYTES.len(), 6);
-        for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 256, 263, 265, 319, 321, 512] {
+        assert_eq!(SUPPORTED_ENGRAM_ROW_BYTES.len(), 8);
+        for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 193, 195, 256, 257, 259, 263, 265, 319, 321, 512] {
             assert!(!is_supported_engram_row_bytes(invalid), "width {invalid} must be rejected");
         }
     }

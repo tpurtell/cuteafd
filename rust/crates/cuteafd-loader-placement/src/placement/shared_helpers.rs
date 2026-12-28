@@ -162,29 +162,224 @@ pub fn v41_resident_bytes(hidden: u64, stored: u64, experts: u64, nvfp4: bool) -
         .context("expert resident count overflow")
 }
 
+fn is_engram_embed_header(header: &cuteafd_loader_io::SafetensorsTensorMetadata) -> bool {
+    header.name.contains(".engram.embed.") && matches!(header.shape.len(), 1 | 2)
+}
+
+fn is_engram_scale_header(header: &cuteafd_loader_io::SafetensorsTensorMetadata) -> bool {
+    header.name.ends_with(".scale") || header.name.ends_with(".scales")
+}
+
+fn engram_tensor_row_bytes(header: &cuteafd_loader_io::SafetensorsTensorMetadata) -> Result<usize> {
+    let (rows, row_elems) = match header.shape.as_slice() {
+        &[rows] => (rows, 1usize),
+        &[rows, cols] => (rows, cols),
+        other => anyhow::bail!(
+            "V4.1 Engram header `{}` requires 1-D or 2-D shape, found {other:?}",
+            header.name
+        ),
+    };
+    ensure!(
+        rows > 0 && row_elems > 0,
+        "V4.1 Engram header `{}` has empty dimension {:?}",
+        header.name,
+        header.shape
+    );
+    let elem_bytes = match &header.dtype {
+        cuteafd_core::DType::F8E4M3
+        | cuteafd_core::DType::F8E5M2
+        | cuteafd_core::DType::F8E8M0
+        | cuteafd_core::DType::I8
+        | cuteafd_core::DType::U8 => Some(1usize),
+        cuteafd_core::DType::Bf16
+        | cuteafd_core::DType::F16
+        | cuteafd_core::DType::I16 => Some(2usize),
+        cuteafd_core::DType::F32 | cuteafd_core::DType::I32 => Some(4usize),
+        cuteafd_core::DType::I64 => Some(8usize),
+        cuteafd_core::DType::Unknown(s) => match s.as_str() {
+            "U16" => Some(2usize),
+            "U32" => Some(4usize),
+            "U64" | "F64" => Some(8usize),
+            _ => None,
+        },
+        cuteafd_core::DType::F4 => None,
+    };
+    let row_bytes = match elem_bytes {
+        Some(eb) => {
+            let expected = row_elems
+                .checked_mul(eb)
+                .context("V4.1 Engram row byte width overflow")?;
+            if header.byte_length > 0 {
+                let total = (rows as u64)
+                    .checked_mul(expected as u64)
+                    .context("V4.1 Engram tensor byte length overflow")?;
+                ensure!(
+                    header.byte_length == total,
+                    "V4.1 Engram header `{}` byte_length {} != shape {:?} * {} B ({total})",
+                    header.name,
+                    header.byte_length,
+                    header.shape,
+                    eb
+                );
+            }
+            expected
+        }
+        None => {
+            ensure!(
+                header.byte_length > 0 && header.byte_length % (rows as u64) == 0,
+                "V4.1 Engram header `{}` has unknown dtype {:?} and non-divisible byte_length {}",
+                header.name,
+                header.dtype,
+                header.byte_length
+            );
+            usize::try_from(header.byte_length / (rows as u64))
+                .context("V4.1 Engram row byte width overflow")?
+        }
+    };
+    ensure!(row_bytes > 0, "V4.1 Engram header `{}` row width is zero", header.name);
+    Ok(row_bytes)
+}
+
+/// Extracts the packed Engram `[weight|scale]` row width in bytes from V4.1 checkpoint tensor
+/// headers: `264` (FP8 / StridedPLE), `258` (FITQ 2.0 `int8row`), `194` (FITQ 2.0 `packedrow fq6`),
+/// or `144` (NVFP4). Handles both 2-D weight/stream/scale planes and 1-D `F16 [R]` FITQ 2.0 scales.
 pub fn engram_row_bytes_from_headers(
     headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
 ) -> Result<usize> {
     let table_headers = headers
         .iter()
         .copied()
-        .filter(|h| h.name.contains(".engram.embed.") && h.shape.len() == 2)
+        .filter(|h| is_engram_embed_header(h))
         .collect::<Vec<_>>();
-    let first = table_headers
-        .first()
-        .context("V4.1 host contract requires Engram headers")?;
-    let stem = first.name.split_once(".engram.embed.").unwrap().0;
-    let row_bytes = if first.name.contains(".engram.embed.strided_") {
-        first.shape[1]
-    } else {
-        table_headers
+    ensure!(!table_headers.is_empty(), "V4.1 host contract requires Engram headers");
+
+    let mut stems = Vec::new();
+    for h in &table_headers {
+        let stem = h.name.split_once(".engram.embed.").unwrap().0;
+        if !stems.contains(&stem) {
+            stems.push(stem);
+        }
+    }
+
+    let mut expected_width = None;
+    for stem in stems {
+        let prefix = format!("{stem}.engram.embed.");
+        let stem_headers: Vec<_> = table_headers
             .iter()
-            .filter(|h| h.name.starts_with(&format!("{stem}.engram.embed.")))
-            .map(|h| h.shape[1])
-            .sum::<usize>()
-    };
-    ensure!(row_bytes > 0, "V4.1 Engram row width is zero");
-    Ok(row_bytes)
+            .copied()
+            .filter(|h| h.name.starts_with(&prefix))
+            .collect();
+        let has_strided = stem_headers
+            .iter()
+            .any(|h| h.name.contains(".engram.embed.strided_"));
+        let width = if has_strided {
+            let mut strided_width = None;
+            for h in stem_headers
+                .iter()
+                .filter(|h| h.name.contains(".engram.embed.strided_"))
+            {
+                let part_width = engram_tensor_row_bytes(h)?;
+                if let Some(prev) = strided_width {
+                    ensure!(
+                        prev == part_width,
+                        "V4.1 strided Engram layer `{stem}` parts disagree on row width ({prev} vs {part_width})"
+                    );
+                } else {
+                    strided_width = Some(part_width);
+                }
+            }
+            strided_width.context("V4.1 strided Engram has no parts")?
+        } else {
+            let mut sum = 0usize;
+            for h in &stem_headers {
+                sum = sum
+                    .checked_add(engram_tensor_row_bytes(h)?)
+                    .context("V4.1 Engram row width overflow")?;
+            }
+            sum
+        };
+        ensure!(width > 0, "V4.1 Engram row width is zero for layer `{stem}`");
+        if let Some(prev) = expected_width {
+            ensure!(
+                prev == width,
+                "V4.1 Engram layers disagree on row width ({prev} vs {width} on `{stem}`)"
+            );
+        } else {
+            expected_width = Some(width);
+        }
+    }
+    expected_width.context("V4.1 host contract requires Engram headers")
+}
+
+/// Extracts the packed Engram `[weight|scale]` row width (`258` `int8row` or `194` `packedrow fq6`)
+/// directly from a validated FITQ 2.0 manifest, independent of physical safetensors part names.
+pub fn engram_row_bytes_from_fitq2_manifest(
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+) -> Result<usize> {
+    use cuteafd_loader_io::formats::fitq2::{Kind, FITQ2_FQ6_MARKER, FITQ2_FQ6_UNIT_BITS};
+    let mut expected_width = None;
+    for (name, record) in &manifest.records {
+        if !name.contains(".engram.embed.") {
+            continue;
+        }
+        let &[rows, cols] = record.shape.as_slice() else {
+            anyhow::bail!("{name}: V4.1 FITQ 2.0 Engram record requires 2-D shape");
+        };
+        ensure!(
+            rows > 0 && cols == 256,
+            "{name}: V4.1 FITQ 2.0 Engram record requires positive rows and width 256, found [{rows}, {cols}]"
+        );
+        let scale = record
+            .parts
+            .get("scale")
+            .with_context(|| format!("{name}: missing FITQ 2.0 Engram scale part"))?;
+        let scale_width = engram_tensor_row_bytes(scale)?;
+        let (encoding, data_field) = match &record.kind {
+            Kind::Int8Row => (crate::EngramEncoding::Int8Row, "u8"),
+            Kind::PackedRow { marker, unit_bits } => {
+                ensure!(
+                    *marker == FITQ2_FQ6_MARKER && *unit_bits == FITQ2_FQ6_UNIT_BITS,
+                    "{name}: unsupported FITQ 2.0 Engram packedrow (marker={marker}, unit=0x{unit_bits:08x})"
+                );
+                (crate::EngramEncoding::PackedRowFq6, "streams")
+            }
+            other => anyhow::bail!("{name}: unsupported FITQ 2.0 Engram record kind {other:?}"),
+        };
+        let data = record
+            .parts
+            .get(data_field)
+            .with_context(|| format!("{name}: missing FITQ 2.0 Engram {data_field} part"))?;
+        let data_width = engram_tensor_row_bytes(data)?;
+        ensure!(
+            data_width == encoding.weight_bytes() && scale_width == encoding.scale_bytes(),
+            "{name}: FITQ 2.0 Engram part widths ({data_width}, {scale_width}) != expected ({}, {})",
+            encoding.weight_bytes(),
+            encoding.scale_bytes()
+        );
+        let width = encoding.row_bytes();
+        if let Some(prev) = expected_width {
+            ensure!(
+                prev == width,
+                "V4.1 FITQ 2.0 Engram layers disagree on row width ({prev} vs {width} on `{name}`)"
+            );
+        } else {
+            expected_width = Some(width);
+        }
+    }
+    expected_width.context("V4.1 FITQ 2.0 manifest has no Engram table records")
+}
+
+/// Resolves the packed Engram `[weight|scale]` row width using a validated FITQ 2.0 manifest when
+/// present (independent of physical safetensors part names), falling back to checkpoint headers
+/// only for non-FITQ checkpoints.
+pub fn engram_row_bytes_for_checkpoint(
+    headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+    fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+) -> Result<usize> {
+    match fitq2_manifest {
+        Some(manifest) => engram_row_bytes_from_fitq2_manifest(manifest),
+        None => engram_row_bytes_from_headers(headers),
+    }
 }
 
 pub fn engram_mapped_placement(
@@ -197,12 +392,15 @@ pub fn engram_mapped_placement(
     let table_headers = headers
         .iter()
         .copied()
-        .filter(|h| h.name.contains(".engram.embed.") && h.shape.len() == 2)
+        .filter(|h| is_engram_embed_header(h))
         .collect::<Vec<_>>();
-    let scales = table_headers.iter().filter(|h| h.name.ends_with(".scale")).count();
+    let scales = table_headers
+        .iter()
+        .filter(|h| is_engram_scale_header(h))
+        .count();
     let scale_bytes = table_headers
         .iter()
-        .filter(|h| h.name.ends_with(".scale"))
+        .filter(|h| is_engram_scale_header(h))
         .map(|h| h.byte_length)
         .sum();
     let table_bytes = table_headers.iter().map(|h| h.byte_length).sum();
@@ -214,4 +412,215 @@ pub fn engram_mapped_placement(
         shape.preload_budget(host_budget, row_bytes),
     )
     .admit_tables(table_bytes))
+}
+
+/// Computes `MappedPlacement` for V4.1 Engram tables directly from a validated FITQ 2.0 manifest
+/// (works identically whether physical safetensors part keys are standard or opaque).
+pub fn engram_mapped_placement_from_fitq2_manifest(
+    manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+    shape: crate::EngramStagingShape,
+    host_budget: u64,
+    preload_cap: u64,
+) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
+    let row_bytes = engram_row_bytes_from_fitq2_manifest(manifest)?;
+    let mut tables = 0usize;
+    let mut scales = 0usize;
+    let mut scale_bytes = 0u64;
+    let mut table_bytes = 0u64;
+    for (name, record) in &manifest.records {
+        if !name.contains(".engram.embed.") {
+            continue;
+        }
+        for (field, meta) in &record.parts {
+            tables += 1;
+            table_bytes = table_bytes
+                .checked_add(meta.byte_length)
+                .context("FITQ 2.0 Engram table_bytes overflow")?;
+            if field == "scale" {
+                scales += 1;
+                scale_bytes = scale_bytes
+                    .checked_add(meta.byte_length)
+                    .context("FITQ 2.0 Engram scale_bytes overflow")?;
+            }
+        }
+    }
+    Ok(cuteafd_loader_io::formats::mapped_preload::MappedPlacement::resolve(
+        tables,
+        scales,
+        scale_bytes,
+        preload_cap,
+        shape.preload_budget(host_budget, row_bytes),
+    )
+    .admit_tables(table_bytes))
+}
+
+/// Computes `MappedPlacement` for V4.1 Engram tables using a validated FITQ 2.0 manifest when
+/// present (independent of physical safetensors part names), falling back to checkpoint headers
+/// only for non-FITQ checkpoints.
+pub fn engram_mapped_placement_for_checkpoint(
+    headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+    fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+    shape: crate::EngramStagingShape,
+    host_budget: u64,
+    preload_cap: u64,
+) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
+    match fitq2_manifest {
+        Some(manifest) => {
+            engram_mapped_placement_from_fitq2_manifest(manifest, shape, host_budget, preload_cap)
+        }
+        None => engram_mapped_placement(headers, shape, host_budget, preload_cap),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_core::{DType, ENGRAM_ROWS};
+    use cuteafd_loader_io::formats::fitq2::{
+        Kind, Manifest, Record, FITQ2_FQ6_MARKER, FITQ2_FQ6_UNIT_BITS,
+    };
+    use cuteafd_loader_io::SafetensorsTensorMetadata;
+    use std::collections::BTreeMap;
+
+    fn meta(name: &str, dtype: DType, shape: Vec<usize>, byte_length: u64) -> SafetensorsTensorMetadata {
+        SafetensorsTensorMetadata {
+            name: name.into(),
+            dtype,
+            shape,
+            byte_offset: 0,
+            byte_length,
+        }
+    }
+
+    #[test]
+    fn engram_row_bytes_and_mapped_placement_cover_fp8_strided_nvfp4_int8row_and_fq6() -> Result<()> {
+        let r0 = ENGRAM_ROWS[0];
+        let r1 = ENGRAM_ROWS[1];
+        let shape = crate::EngramStagingShape::new(2752, 3, 1)?;
+        let budget = 256u64 << 30;
+
+        // 1. FITQ 2.0 int8row (AdrienBrault 3.25bpw): U8 [R, 256] + 1-D F16 [R] -> 258 B/row.
+        let int8_headers = vec![
+            meta("layers.1.engram.embed.weight.q", DType::U8, vec![r0 as usize, 256], r0 * 256),
+            meta("layers.1.engram.embed.weight.scales", DType::F16, vec![r0 as usize], r0 * 2),
+            meta("layers.14.engram.embed.weight.q", DType::U8, vec![r1 as usize, 256], r1 * 256),
+            meta("layers.14.engram.embed.weight.scales", DType::F16, vec![r1 as usize], r1 * 2),
+        ];
+        let int8_refs: Vec<_> = int8_headers.iter().collect();
+        assert_eq!(engram_row_bytes_from_headers(&int8_refs)?, 258);
+        let int8_mp = engram_mapped_placement(&int8_refs, shape, budget, 0)?;
+        assert_eq!(int8_mp.mapped, 4);
+        assert_eq!(int8_mp.scale_bytes, (r0 + r1) * 2);
+        assert_eq!(int8_mp.table_bytes, (r0 + r1) * 258);
+        assert_eq!(int8_mp.host_budget_bytes, shape.preload_budget(budget, 258));
+
+        // 2. FITQ 2.0 packedrow fq6 (Morrowmake 2.60bpw): U32 [R, 48] + 1-D F16 [R] -> 194 B/row.
+        let fq6_headers = vec![
+            meta("layers.1.engram.embed.weight.streams", DType::Unknown("U32".into()), vec![r0 as usize, 48], r0 * 192),
+            meta("layers.1.engram.embed.weight.scales", DType::F16, vec![r0 as usize], r0 * 2),
+            meta("layers.14.engram.embed.weight.streams", DType::Unknown("U32".into()), vec![r1 as usize, 48], r1 * 192),
+            meta("layers.14.engram.embed.weight.scales", DType::F16, vec![r1 as usize], r1 * 2),
+        ];
+        let fq6_refs: Vec<_> = fq6_headers.iter().collect();
+        assert_eq!(engram_row_bytes_from_headers(&fq6_refs)?, 194);
+        let fq6_mp = engram_mapped_placement(&fq6_refs, shape, budget, 0)?;
+        assert_eq!(fq6_mp.mapped, 4);
+        assert_eq!(fq6_mp.scale_bytes, (r0 + r1) * 2);
+        assert_eq!(fq6_mp.table_bytes, (r0 + r1) * 194);
+        assert_eq!(fq6_mp.host_budget_bytes, shape.preload_budget(budget, 194));
+
+        // 3. Official FP8 (264), StridedPLE (264), and NVFP4 (144) remain exact.
+        let fp8_headers = vec![
+            meta("layers.1.engram.embed.weight", DType::F8E4M3, vec![r0 as usize, 256], r0 * 256),
+            meta("layers.1.engram.embed.scale", DType::F8E8M0, vec![r0 as usize, 8], r0 * 8),
+        ];
+        assert_eq!(engram_row_bytes_from_headers(&fp8_headers.iter().collect::<Vec<_>>())?, 264);
+        let strided_headers = vec![
+            meta("layers.1.engram.embed.strided_0", DType::U8, vec![1024, 264], 1024 * 264),
+            meta("layers.1.engram.embed.strided_1", DType::U8, vec![2048, 264], 2048 * 264),
+        ];
+        assert_eq!(engram_row_bytes_from_headers(&strided_headers.iter().collect::<Vec<_>>())?, 264);
+        let nvfp4_headers = vec![
+            meta("layers.1.engram.embed.weight", DType::U8, vec![r0 as usize, 128], r0 * 128),
+            meta("layers.1.engram.embed.scale", DType::F8E4M3, vec![r0 as usize, 16], r0 * 16),
+        ];
+        assert_eq!(engram_row_bytes_from_headers(&nvfp4_headers.iter().collect::<Vec<_>>())?, 144);
+
+        // 4. Cross-layer width disagreement and byte_length corruption fail closed.
+        let mixed = vec![
+            meta("layers.1.engram.embed.weight.q", DType::U8, vec![r0 as usize, 256], r0 * 256),
+            meta("layers.1.engram.embed.weight.scales", DType::F16, vec![r0 as usize], r0 * 2),
+            meta("layers.14.engram.embed.weight.streams", DType::Unknown("U32".into()), vec![r1 as usize, 48], r1 * 192),
+            meta("layers.14.engram.embed.weight.scales", DType::F16, vec![r1 as usize], r1 * 2),
+        ];
+        assert!(engram_row_bytes_from_headers(&mixed.iter().collect::<Vec<_>>()).is_err());
+        let corrupt_len = vec![
+            meta("layers.1.engram.embed.weight.streams", DType::Unknown("U32".into()), vec![r0 as usize, 48], r0 * 48),
+            meta("layers.1.engram.embed.weight.scales", DType::F16, vec![r0 as usize], r0 * 2),
+        ];
+        assert!(engram_row_bytes_from_headers(&corrupt_len.iter().collect::<Vec<_>>()).is_err());
+
+        // 5. Manifest-driven helpers work even when physical part names are opaque (`p0`, `p1`).
+        for (kind, field, dtype, data_shape, data_w, expected_w) in [
+            (Kind::Int8Row, "u8", DType::U8, vec![r0 as usize, 256], 256u64, 258usize),
+            (
+                Kind::PackedRow { marker: FITQ2_FQ6_MARKER, unit_bits: FITQ2_FQ6_UNIT_BITS },
+                "streams",
+                DType::Unknown("U32".into()),
+                vec![r0 as usize, 48],
+                192u64,
+                194usize,
+            ),
+        ] {
+            let mut records = BTreeMap::new();
+            for (idx, (layer, rows)) in [(1i64, r0), (14i64, r1)].into_iter().enumerate() {
+                let mut parts = BTreeMap::new();
+                let mut shp = data_shape.clone();
+                shp[0] = rows as usize;
+                parts.insert(field.into(), meta(&format!("opaque_d{idx}"), dtype.clone(), shp, rows * data_w));
+                parts.insert("scale".into(), meta(&format!("opaque_s{idx}"), DType::F16, vec![rows as usize], rows * 2));
+                records.insert(
+                    format!("layers.{layer}.engram.embed.weight"),
+                    Record {
+                        kind: kind.clone(),
+                        shape: vec![rows as usize, 256],
+                        layer,
+                        role: "table".into(),
+                        shard: format!("shard{idx}.safetensors"),
+                        parts,
+                    },
+                );
+            }
+            let manifest = Manifest {
+                records,
+                shards: vec![],
+                a8: cuteafd_loader_io::formats::fitq2::A8Block::Default,
+                weights_sha256: "test".into(),
+                addendum: None,
+            };
+            assert_eq!(engram_row_bytes_from_fitq2_manifest(&manifest)?, expected_w);
+            let opaque_headers: Vec<_> = manifest
+                .records
+                .values()
+                .flat_map(|r| r.parts.values())
+                .collect();
+            assert!(engram_row_bytes_for_checkpoint(&opaque_headers, None).is_err());
+            assert_eq!(
+                engram_row_bytes_for_checkpoint(&opaque_headers, Some(&manifest))?,
+                expected_w
+            );
+            let mp = engram_mapped_placement_for_checkpoint(
+                &opaque_headers,
+                Some(&manifest),
+                shape,
+                budget,
+                0,
+            )?;
+            assert_eq!(mp.mapped, 4);
+            assert_eq!(mp.scale_bytes, (r0 + r1) * 2);
+            assert_eq!(mp.table_bytes, (r0 + r1) * expected_w as u64);
+            assert_eq!(mp.host_budget_bytes, shape.preload_budget(budget, expected_w));
+        }
+        Ok(())
+    }
 }

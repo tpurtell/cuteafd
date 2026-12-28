@@ -445,7 +445,11 @@ mod tests {
             };
             let mut tbl = match encoding {
                 EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm)?,
-                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm)?,
+                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(
+                    wm,
+                    sm,
+                    cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS,
+                )?,
                 _ => unreachable!(),
             };
             tbl.set_cache_shares([4096, 1024])?;

@@ -1007,6 +1007,12 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
             gate.verify(policy, ATTEMPT, reports)
         old.clear()
         old.update(saved)
+    # Only old collector bundles can omit the SparkNest module.
+    old.pop(gate.GC_NEST_KACHE)
+    with pytest.raises(ValueError, match='unprotected GC'):
+        gate.verify(policy, ATTEMPT, reports)
+    old.update(gate.PRE_1560_GC_FILES)
+    gate.verify(policy, ATTEMPT, reports)
     # Deployed pre-#1478 (post-#1491) baseline keeps all pre-#1478 SHAs together.
     old.update(gate.PRE_1478_GC_FILES)
     gate.verify(policy, ATTEMPT, reports)
@@ -1054,6 +1060,7 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     file_sha = gate.file_sha
     pre_1138 = {**gate.PRE_1491_GC_FILES, gate.GC_AGENT: gate.PRE_1138_GC_AGENT_SHA,
                 gate.GC_MULTIHOST: gate.PRE_1138_GC_MULTIHOST_SHA}
+    (Path(next(iter(reports[0]['checkouts']))) / gate.GC_NEST_KACHE).unlink()
     with monkeypatch.context() as patch:
         patch.setattr(gate, 'socket', SimpleNamespace(gethostname=lambda: host))
         patch.setattr(gate, 'file_sha', lambda p: next(

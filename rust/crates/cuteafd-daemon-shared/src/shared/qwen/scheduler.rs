@@ -283,7 +283,7 @@ pub trait Backend<'a> {
 use cuteafd_engine::media::{MediaAdmission, MediaPoll, MediaReady, MediaWaiter};
 use crate::shared::probe;
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
-use cuteafd_engine::prefix::{AdmissionPoll, After, PointPlan, PrefixCache, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{AdmissionPoll, After, PointPlan, PrefixCache, PrefixFamily, SnapshotKind, UnmarkedTurn};
 use crate::shared::draft::history::{self, Policy, Proposal};
 use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, PrefillQueue};
 use anyhow::Context;
@@ -2570,7 +2570,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
         reserve.round(cache, family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-            if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
+            let closed = request.job.events.is_closed();
+            cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::KvPressure }, request.generated);
+            if !closed { let _ = request.finish(InferenceFinishReason::Length); }
             accepted_events.retire(&request.job.events);
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
@@ -2590,6 +2592,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             // Re-check cancellation after waiting for the paired GPU turn so
             // disconnected clients launch zero unnecessary decode work.
             if active.iter().all(|a| a.job.events.is_closed()) {
+                for request in &active { cache.note_unmarked_turn(UnmarkedTurn::StreamClosed, request.generated); }
                 (cycle, vec![true; active.len()])
             } else {
                 let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
@@ -2626,9 +2629,14 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let spans = request.placement.spans();
                 let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                 cache.capture_session(request.ticket.session());
-                if let Err(error) = cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
+                match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
                     After::from_logits(row, true)) {
-                    tracing::warn!("turn snapshot not retained: {error:#}");
+                    Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
+                    Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
+                    Err(error) => {
+                        cache.note_unmarked_turn(UnmarkedTurn::CaptureError, request.generated);
+                        tracing::warn!("turn snapshot not retained: {error:#}");
+                    }
                 }
                 if let Err(error) = request.keep_reply(&tokenizer) {
                     tracing::warn!("reply tokens not kept: {error:#}");
@@ -2893,6 +2901,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         Err(reason) => {
             tracing::warn!(%reason, "elastic sidecar evicted mid-decode; returning fail-closed 503");
             for request in active.drain(..) {
+                cache.note_unmarked_turn(UnmarkedTurn::Evicted, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::ElasticUnavailable(reason.clone())));
                 free_slots.push(request.placement.slot());
@@ -2935,6 +2944,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         Err(error) => {
             tracing::warn!("decode step failed: {error:#}");
             for request in active.drain(..) {
+                cache.note_unmarked_turn(UnmarkedTurn::DecodeError, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
                 accepted_events.retire(&request.job.events);
@@ -2955,6 +2965,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let finished: Vec<bool> = active.iter_mut().zip(&sequences).zip(&starts).enumerate()
         .map(|(index, ((request, rows), &start))| {
         if let Some(error) = poisoned[index].take() {
+            cache.note_unmarked_turn(UnmarkedTurn::SelectionError, request.generated);
             let _ = request.job.events.send(Err(NativeFailure::Worker(error)));
             accepted_events.retire(&request.job.events);
             outcomes[index] = history::outcome(request.ticket.id(), rows.len(), 1, true);
@@ -2983,14 +2994,24 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                         // A normal finish (the client took the last chunk): the row that
                         // produced the last token follows the turn snapshot. A loop abort
                         // must not retain the looping turn.
-                        request.turn = logits.row_host(engine.library(), offset + j).ok();
+                        match logits.row_host(engine.library(), offset + j) {
+                            Ok(row) => request.turn = Some(row),
+                            Err(error) => {
+                                cache.note_unmarked_turn(UnmarkedTurn::LogitsError, request.generated);
+                                tracing::warn!("turn logits unavailable: {error:#}");
+                            }
+                        }
+                    } else if done && caching {
+                        cache.note_unmarked_turn(if request.looped { UnmarkedTurn::LoopAbort } else { UnmarkedTurn::ColdProbe }, request.generated);
                     }
                     if done || rows.get(j + 1) != Some(&token) {
                         break;
                     }
                 }
                 Err(error) => {
+                    let closed = request.job.events.is_closed();
                     let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                    cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::EmitError }, request.generated);
                     accepted_events.retire(&request.job.events);
                     finished = true;
                     cancelled = true;
@@ -4071,6 +4092,66 @@ mod probed_decode_tests {
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
             ticket: console::Ticket::new(slot as u64, 0, None), loop_abort, looped: false }, receive)
+    }
+
+    #[test]
+    fn token_eos_retains_the_committed_turn_only_for_a_live_receiver() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library,
+            head: head.buffer, stream: stream.raw, profile: RefCell::new([0.0; 2]), served: Cell::new(0),
+            eager: Cell::new(0), packed: RefCell::default(), sealer: None, rounds: RefCell::default(),
+            poison: Cell::new(None) };
+        let geometry = engine.geometry();
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 2, mark_slots: 0, keep_logits: true, min_tokens: 0 }, None)?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let (a, mut live) = request(&dir, 0, None);
+        let (b, disconnected) = request(&dir, 1, None);
+        let mut active = vec![a, b];
+        for a in &mut active {
+            let slot = a.placement.slot;
+            a.placement = cache.admit_cold(&family, 4, 64, |pages| Placed { len: 4, slot, pages })?.placement;
+            a.output = Output::TokenIds;
+            a.job.stop_token_ids = vec![5 + slot as u32]; // fixture argmax at row five
+            assert!(!a.emit(1)?);
+        }
+        drop(disconnected);
+        let lanes = crate::shared::serve::lanes::LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            stats: VerifyStats::new(geometry.decode_rows) };
+        let (mut free, mut trace, mut accepted, mut policy) = (Vec::new(), None, AcceptedEvents::default(), None);
+        let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+            Drafts::None, &mut lane, &mut active, &mut policy, &mut selector,
+            &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), true)))?
+            .context("fixture round failed")?;
+        assert_eq!(finished, [true, true]);
+        assert!(matches!(live.try_recv()?.unwrap(), InferenceChunk::Token { token_id: 1 }));
+        assert!(matches!(live.try_recv()?.unwrap(), InferenceChunk::Token { token_id: 5 }));
+        assert!(matches!(live.try_recv()?.unwrap(), InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop }));
+        drop(live);
+        assert!(active[1].turn.is_none());
+        cache.note_unmarked_turn(UnmarkedTurn::StreamClosed, 0);
+        assert_eq!(serde_json::to_value(cache.stats().turns_without_mark)?, serde_json::json!({"stream_closed": 1}));
+        let a = &active[0];
+        let logits = a.turn.as_ref().context("normal EOS lost its turn")?;
+        assert_eq!(logits, &row(0, 5));
+        let rows = &a.keyed_history[..a.placement.len()];
+        assert_eq!(rows, &[1; 5]);
+        assert!(cache.capture(&family, SnapshotKind::Turn, rows, &a.placement, After::from_logits(logits, true))?);
+        for a in &active { cache.release(&family, &a.placement.pages)?; }
+        let next = cache.admit(&family, &[1, 1, 1, 1, 1, 5, 3], 64, false, |pages| Placed { len: 0, slot: 0, pages })?;
+        assert_eq!(next.resume, 5);
+        cache.release(&family, &next.placement.pages)?;
+        Ok(())
     }
 
     #[test]

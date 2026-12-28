@@ -2,7 +2,7 @@
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, device::Device,
     weight_arena::{DeviceWeightArena, weight_allocation}};
-use super::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
+use super::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -254,6 +254,9 @@ impl<'a> NativeRtxTensors<'a> {
         placement: crate::shared::memory::EmbedPlacement, arena: Option<&DeviceWeightArena<'a>>) -> Result<Self> {
         let names = ["embed.weight".to_owned()];
         let bytes = Self::plan(catalog, &names)?;
+        if catalog.fitq2().is_some_and(|fitq2| fitq2.embed_int8row) {
+            return Self::load_fitq2_int8row_embedding(library, catalog, bytes, placement, arena);
+        }
         if placement == crate::shared::memory::EmbedPlacement::Gpu {
             tracing::info!(?placement, device_bytes=bytes, pinned_bytes=0, "V4.1 embedding placement (single residency, RTX0 only)");
             return Self::load_in(library, catalog, &names, bytes, 16 << 20, arena);
@@ -269,6 +272,133 @@ impl<'a> NativeRtxTensors<'a> {
         let alias = library.cuda_host_buffer_device_alias(storage.buffer)?;
         tracing::info!(?placement, device_bytes=0, pinned_bytes=bytes, "V4.1 embedding placement (single residency, shared target/dSpark)");
         Ok(Self { tensors: BTreeMap::new(), resident_bytes: 0, mapped_embedding: Some((storage, alias, landing)) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+            resident_bytes: 0,
+            mapped_embedding: None,
+        }
+    }
+
+    fn load_fitq2_int8row_host_embedding(
+        library: &'a NativeLibrary,
+        snapshot: &std::path::Path,
+        manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+        record_name: &str,
+        expected_shape: [usize; 2],
+        bytes: usize,
+        placement: crate::shared::memory::EmbedPlacement,
+    ) -> Result<Self> {
+        use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+        // Pinned-host embedding has zero device bytes to push via SparkNest, so when a dense
+        // push `Recorder` is active we decode directly from the mount without emitting device
+        // records and mark the host landing ready immediately.
+        let mut storage = HostAllocation::new(library, bytes, Tag::embedding("v41/embedding"))?;
+        let landing = crate::shared::memory::HostLanding::new(&mut storage);
+        let reader = Bf16Rows::open(snapshot, manifest, record_name)?;
+        ensure!(
+            reader.shape() == expected_shape,
+            "unexpected FITQ 2.0 {record_name} shape {:?}",
+            reader.shape()
+        );
+        reader.read_into(0..expected_shape[0], storage.bytes_mut())?;
+        landing.ready.store(true, std::sync::atomic::Ordering::Release);
+        let alias = library.cuda_host_buffer_device_alias(storage.buffer)?;
+        tracing::info!(
+            ?placement,
+            device_bytes = 0,
+            pinned_bytes = bytes,
+            "V4.1 FITQ 2.0 int8row embedding placement (pinned host)"
+        );
+        Ok(Self {
+            tensors: BTreeMap::new(),
+            resident_bytes: 0,
+            mapped_embedding: Some((storage, alias, landing)),
+        })
+    }
+
+    fn load_fitq2_int8row_embedding(
+        library: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        bytes: usize,
+        placement: crate::shared::memory::EmbedPlacement,
+        arena: Option<&DeviceWeightArena<'a>>,
+    ) -> Result<Self> {
+        use crate::shared::experts::rtx::dense::{DenseLoad, Job, Rect, Step as DenseStep};
+        use cuteafd_loader_io::formats::fitq2::DECODE_ROWS;
+        use cuteafd_loader_placement::formats::fitq2::PhysicalPart;
+
+        const VOCAB: usize = 129280;
+        const COLS: usize = 5120;
+        ensure!(bytes == VOCAB * COLS * 2, "unexpected FITQ 2.0 embed.weight BF16 byte count {bytes}");
+        let manifest = catalog
+            .fitq2_manifest()
+            .context("V4.1 FITQ 2.0 int8row embedding load requires full catalog manifest")?;
+        if placement == crate::shared::memory::EmbedPlacement::Gpu {
+            let record = manifest
+                .records
+                .get("embed.weight")
+                .context("missing FITQ 2.0 embed.weight record")?;
+            let scales = PhysicalPart::from_record(record, "scale")?;
+            let u8_part = PhysicalPart::from_record(record, "u8")?;
+            let device = library.cuda_get_device()?;
+            let allocation = DeviceAllocation::from_allocation(weight_allocation(
+                Device { library, id: device },
+                arena,
+                "embed.weight",
+                bytes,
+                ArenaTag::weights("v41/target"),
+            )?);
+            let dense = DenseLoad::mount(library);
+            let stream = library.cuda_stream_create()?;
+            let staged = (|| -> Result<()> {
+                for start in (0..VOCAB).step_by(DECODE_ROWS) {
+                    let end = (start + DECODE_ROWS).min(VOCAB);
+                    let scale_rect = Rect::from_fitq2_part(catalog.snapshot(), &scales, 2, start..end, 0..2)?;
+                    let u8_rect = Rect::from_fitq2_part(catalog.snapshot(), &u8_part, COLS, start..end, 0..COLS)?;
+                    let dst = crate::shared::prefix::view(
+                        allocation.buffer,
+                        start * COLS * 2,
+                        (end - start) * COLS * 2,
+                    )?;
+                    dense.step(
+                        DenseStep {
+                            device,
+                            rects: vec![scale_rect, u8_rect],
+                            jobs: vec![Job::Fitq2Int8Rows {
+                                rows: start..end,
+                                cols: COLS,
+                                dst,
+                            }],
+                        },
+                        stream,
+                    )?;
+                }
+                Ok(())
+            })();
+            // SAFETY: stream created locally; drain before destroying on both success and failure.
+            let sync = unsafe { library.cuda_stream_synchronize(stream) };
+            let destroy = unsafe { library.cuda_stream_destroy(stream) };
+            staged.and(sync).and(destroy)?;
+            tracing::info!(?placement, device_bytes = bytes, pinned_bytes = 0, "V4.1 FITQ 2.0 int8row embedding placement (RTX GPU)");
+            return Ok(Self {
+                tensors: BTreeMap::from([("embed.weight".to_owned(), allocation)]),
+                resident_bytes: bytes,
+                mapped_embedding: None,
+            });
+        }
+        Self::load_fitq2_int8row_host_embedding(
+            library,
+            catalog.snapshot(),
+            manifest,
+            "embed.weight",
+            [VOCAB, COLS],
+            bytes,
+            placement,
+        )
     }
 
     pub fn plan(catalog: &OfficialV41Catalog, names: &[String]) -> Result<usize> {
@@ -582,7 +712,7 @@ pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>
         } else {
             Tag::workspace("v41/target-head-projection")
         };
-        let shared = CoreScratch::new(library, &[matrix("head", weights)?], owner_rows(rows, Step::Decode), tag)?;
+        let shared = CoreScratch::new_for(library, &[CoreSpec::of("head", weights)?], owner_rows(rows, Step::Decode), tag)?;
         return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(CoreMatrix::new(programs, "head", weights, &shared)?) }));
     }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };
@@ -852,6 +982,109 @@ mod host_embedding_tests {
         landing.ready.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(table.get("embed.weight")?.ptr, alias.ptr);
         assert_eq!(table.resident_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_int8row_host_embedding_decodes_cleanly_while_push_recording_is_active() -> Result<()> {
+        use cuteafd_core::DType;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::{
+            formats::fitq2::{Kind, Manifest, Record},
+            SafetensorsTensorMetadata,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let rows = 4usize;
+        let cols = 16usize;
+        let shard = "model-00001-of-00001.safetensors";
+        // Scale 1.0 in F16 (0x3c00) per row, bias-128 int8row values (+2 -> 130, -4 -> 124).
+        let mut raw = Vec::new();
+        let u8_offset = 0u64;
+        for r in 0..rows {
+            for c in 0..cols {
+                let q: i16 = if (r + c) % 2 == 0 { 2 } else { -4 };
+                raw.push((q + 128) as u8);
+            }
+        }
+        let scale_offset = raw.len() as u64;
+        for _ in 0..rows {
+            raw.extend_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        std::fs::write(dir.path().join(shard), &raw)?;
+
+        let manifest = Manifest {
+            shards: vec![shard.into()],
+            a8: cuteafd_loader_io::formats::fitq2::A8Block::Default,
+            weights_sha256: String::new(),
+            addendum: None,
+            records: BTreeMap::from([(
+                "embed.weight".into(),
+                Record {
+                    kind: Kind::Int8Row,
+                    shape: vec![rows, cols],
+                    shard: shard.into(),
+                    layer: 0,
+                    role: "embedding".into(),
+                    parts: BTreeMap::from([
+                        (
+                            "u8".into(),
+                            SafetensorsTensorMetadata {
+                                name: "embed.weight.u8".into(),
+                                dtype: DType::U8,
+                                shape: vec![rows, cols],
+                                byte_offset: u8_offset,
+                                byte_length: (rows * cols) as u64,
+                            },
+                        ),
+                        (
+                            "scale".into(),
+                            SafetensorsTensorMetadata {
+                                name: "embed.weight.scale".into(),
+                                dtype: DType::F16,
+                                shape: vec![rows],
+                                byte_offset: scale_offset,
+                                byte_length: (rows * 2) as u64,
+                            },
+                        ),
+                    ]),
+                },
+            )]),
+        };
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        let (table, records) = crate::shared::experts::rtx::dense::recording(|| {
+            assert!(crate::shared::experts::rtx::dense::is_recording());
+            NativeRtxTensors::load_fitq2_int8row_host_embedding(
+                &library,
+                dir.path(),
+                &manifest,
+                "embed.weight",
+                [rows, cols],
+                rows * cols * 2,
+                crate::shared::memory::EmbedPlacement::Host,
+            )
+        })?;
+        assert!(
+            records.operands.is_empty() && records.steps.is_empty() && records.finishes.is_empty(),
+            "pinned host FITQ 2.0 int8row embedding must not emit device push records"
+        );
+        assert_eq!(table.resident_bytes(), 0);
+        let alias = table.get("embed.weight")?;
+        assert_eq!(alias.bytes, rows * cols * 2);
+        // Verify decoded BF16 values directly from the pinned host backing.
+        let (storage, _, landing) = table.mapped_embedding.as_ref().expect("host embedding");
+        assert!(landing.ready.load(std::sync::atomic::Ordering::Acquire));
+        let decoded: Vec<u16> = storage
+            .bytes()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        // BF16(2.0) = 0x4000, BF16(-4.0) = 0xc080.
+        assert_eq!(decoded[0], 0x4000);
+        assert_eq!(decoded[1], 0xc080);
         Ok(())
     }
 }

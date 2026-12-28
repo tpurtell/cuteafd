@@ -804,6 +804,36 @@ struct HostState<D: RemoteArenaResponderDriver> {
     kv: OwnerSlot<CommittedKvSlot<D>>,
     engram: OwnerSlot<CommittedEngramSlot<D>>,
     reply_ref: OwnerSlot<CommittedReplyRefSlot<D>>,
+    /// The expert pull's ring (#1518): allocated and connected like `kv`.
+    expert_export: OwnerSlot<CommittedKvSlot<D>>,
+    /// Released expert-export arenas the worker had pinned: MR gone, memory still mapped.
+    retired_expert_export: Vec<ThpHostArena>,
+}
+
+impl<T> OwnerSlot<T> {
+    /// `Empty -> InProgress`, or what stands against it.
+    fn reserve(&mut self) -> Result<(), &'static str> {
+        match self {
+            Self::Empty => {
+                *self = Self::InProgress;
+                Ok(())
+            }
+            Self::InProgress => Err("handshake already in progress"),
+            Self::Committed(_) => Err("already committed"),
+        }
+    }
+}
+
+impl<D: RemoteArenaResponderDriver> HostState<D> {
+    /// The slot of an owner whose arena the handshake allocates and connects with one
+    /// read/write QP set: `kv`, or the expert pull's ring.
+    fn fresh(&mut self, owner: RemoteArenaOwner) -> &mut OwnerSlot<CommittedKvSlot<D>> {
+        if owner == RemoteArenaOwner::ExpertExport {
+            &mut self.expert_export
+        } else {
+            &mut self.kv
+        }
+    }
 }
 
 /// RAII reservation clearing `OwnerSlot::InProgress` back to `OwnerSlot::Empty` on any early
@@ -835,9 +865,10 @@ impl<D: RemoteArenaResponderDriver> Drop for OwnerReservationGuard<'_, D> {
         }
         let mut guard = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
         match self.owner {
-            RemoteArenaOwner::Kv => {
-                if matches!(guard.kv, OwnerSlot::InProgress) {
-                    guard.kv = OwnerSlot::Empty;
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+                let slot = guard.fresh(self.owner);
+                if matches!(slot, OwnerSlot::InProgress) {
+                    *slot = OwnerSlot::Empty;
                 }
             }
             RemoteArenaOwner::Engram => {
@@ -863,9 +894,44 @@ pub struct SparkRemoteArenaHost<D: RemoteArenaResponderDriver> {
     state: Mutex<HostState<D>>,
     next_mr_generation: AtomicU64,
     timeout: Duration,
+    /// Counts up when the expert-export arena is committed and when it is released.
+    expert_export_generation: AtomicU64,
+    expert_export_pinned: std::sync::atomic::AtomicBool,
 }
 
 impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
+    /// Changes whenever the expert pull's arena is committed or released: one atomic load.
+    pub fn expert_export_generation(&self) -> u64 {
+        self.expert_export_generation.load(Ordering::Acquire)
+    }
+
+    /// The committed expert-export arena's address and length, for the worker that fills it.
+    /// From now on a release destroys the QP set and the network card's registration but
+    /// keeps the memory mapped until [`Self::unpin_expert_export`].
+    pub fn pin_expert_export(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let OwnerSlot::Committed(slot) = &state.expert_export else {
+            return None;
+        };
+        self.expert_export_pinned.store(true, Ordering::Release);
+        Some((slot._arena.ptr(), slot._arena.bytes()))
+    }
+
+    /// The worker has stopped using every released expert-export arena: unmaps them.
+    ///
+    /// # Safety
+    /// Nothing may read or write a released arena any more, in this process or through a
+    /// device: every CUDA stream that copies into one has been synchronized and every CUDA
+    /// registration of one (`cudaHostRegister`) has been given up. A caller whose teardown
+    /// of either failed must never call this again.
+    pub unsafe fn unpin_expert_export(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(state.expert_export, OwnerSlot::Committed(_)) {
+            self.expert_export_pinned.store(false, Ordering::Release);
+        }
+        state.retired_expert_export.clear();
+    }
+
     pub fn new(
         rank: usize,
         worker_session_id: u64,
@@ -882,9 +948,13 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 kv: OwnerSlot::Empty,
                 engram: OwnerSlot::Empty,
                 reply_ref: OwnerSlot::Empty,
+                expert_export: OwnerSlot::Empty,
+                retired_expert_export: Vec::new(),
             }),
             next_mr_generation: AtomicU64::new(0),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+            expert_export_generation: AtomicU64::new(0),
+            expert_export_pinned: Default::default(),
         }
     }
 
@@ -1162,20 +1232,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let reservation_guard = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
-                RemoteArenaOwner::Kv => match &guard.kv {
-                    OwnerSlot::Empty => {
-                        guard.kv = OwnerSlot::InProgress;
-                        Ok(())
-                    }
-                    OwnerSlot::InProgress => Err(format!(
-                        "owner {owner:?} handshake already in progress on rank {}",
-                        self.rank
-                    )),
-                    OwnerSlot::Committed(_) => Err(format!(
-                        "owner {owner:?} already committed on rank {}",
-                        self.rank
-                    )),
-                },
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => guard
+                    .fresh(owner)
+                    .reserve()
+                    .map_err(|what| format!("owner {owner:?} {what} on rank {}", self.rank)),
                 RemoteArenaOwner::Engram => match &guard.engram {
                     OwnerSlot::Empty => {
                         guard.engram = OwnerSlot::InProgress;
@@ -1251,8 +1311,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         // Stage the THP arena + MR according to owner: KV allocates fresh 2 MiB THP; Engram adopts
         // its already-prepopulated `ThpHostArena` (SparkNest bulk push or Spark-local mount read).
         let staged_arena = match owner {
-            RemoteArenaOwner::Kv => StagedRemoteArena::allocate_with_system(
-                RemoteArenaOwner::Kv,
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => StagedRemoteArena::allocate_with_system(
+                owner,
                 arena_len,
                 self.driver.thp_system(),
                 Arc::clone(&endpoint.registrar),
@@ -1358,7 +1418,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 
         let qp_build: Result<(StagedQps<D::QpSet>, ReadyQpSets), RemoteArenaError> = (|| {
             match owner {
-                RemoteArenaOwner::Kv => {
+                // The expert pull's ring uses the `kv` descriptors: one read/write set.
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
                     let req_qps = qp_sets.kv.as_deref().filter(|q| !q.is_empty()).ok_or_else(
                         || RemoteArenaError::InvalidArgument("missing kv QP descriptors".into()),
                     )?;
@@ -1516,11 +1577,15 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     match staged_qps {
                         StagedQps::Kv(kv_qps) => {
-                            debug_assert!(matches!(guard.kv, OwnerSlot::InProgress));
-                            guard.kv = OwnerSlot::Committed(CommittedKvSlot {
+                            let slot = guard.fresh(owner);
+                            debug_assert!(matches!(slot, OwnerSlot::InProgress));
+                            *slot = OwnerSlot::Committed(CommittedKvSlot {
                                 _kv_qps: kv_qps,
                                 _arena: committed,
                             });
+                            if owner == RemoteArenaOwner::ExpertExport {
+                                self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                            }
                         }
                         StagedQps::EngramServing { decode, prefill } => {
                             debug_assert!(matches!(guard.engram, OwnerSlot::InProgress));
@@ -1645,7 +1710,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 actual: expected_rank,
             });
         }
-        if discard_prepopulated && owner == RemoteArenaOwner::Kv {
+        if discard_prepopulated && matches!(owner, RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport) {
             let detail = format!(
                 "RemoteArenaRelease discard_prepopulated=true is forbidden for owner {:?} on rank {}",
                 owner, self.rank
@@ -1674,12 +1739,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let lookup = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match owner {
-                RemoteArenaOwner::Kv => match &guard.kv {
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => match guard.fresh(owner) {
                     OwnerSlot::Empty => ReleaseSlotLookup::Empty(None),
                     OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
-                    OwnerSlot::Committed(_) => {
+                    committed => {
                         let OwnerSlot::Committed(slot) =
-                            std::mem::replace(&mut guard.kv, OwnerSlot::InProgress)
+                            std::mem::replace(committed, OwnerSlot::InProgress)
                         else {
                             unreachable!();
                         };
@@ -1796,7 +1861,23 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena }) => {
                 // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
                 drop(_kv_qps);
-                _arena.release()
+                if owner != RemoteArenaOwner::ExpertExport {
+                    _arena.release()
+                } else {
+                    let released = if self.expert_export_pinned.load(Ordering::Acquire) {
+                        // The worker still copies into it with CUDA: it unmaps when the worker
+                        // has stopped (`unpin_expert_export`).
+                        _arena.release_returning_arena().map(|arena| {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.retired_expert_export.extend(arena);
+                        })
+                    } else {
+                        _arena.release()
+                    };
+                    // Only now: the worker unpins when it sees this, and must find the arena.
+                    self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                    released
+                }
             }
             TakenSlot::Engram(CommittedEngramSlot {
                 _decode_qps,
@@ -2305,7 +2386,20 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
         let staged = self.start_cluster_phase1(peers, RemoteArenaOwner::Kv, per_rank_bytes)?;
-        self.commit_kv_phase2(staged, engine_config)
+        self.commit_kv_phase2(staged, SingleSet::Kv, engine_config)
+    }
+
+    /// Two-phase `remote-arena/expert-export` attachment (#1518): each Spark allocates the
+    /// expert pull's ring and connects one read/write QP set, exactly as for `kv`.
+    pub fn attach_expert_export(
+        &self,
+        peers: &[SparkControlPeer],
+        per_rank_bytes: usize,
+        engine_config: EngineConfig,
+    ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
+        let staged =
+            self.start_cluster_phase1(peers, RemoteArenaOwner::ExpertExport, per_rank_bytes)?;
+        self.commit_kv_phase2(staged, SingleSet::ExpertExport, engine_config)
     }
 
     /// Two-phase `remote-arena/engram` cluster attachment across `peers`.
@@ -2702,7 +2796,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut req_qps = RequestedQpSets::default();
 
         let prep: Result<(), RemoteArenaError> = (|| match owner {
-            RemoteArenaOwner::Kv => {
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
                 let (b, wire) = self
                     .driver
                     .create_initiator_set(self.qps_per_set, self.window_per_qp)?;
@@ -2919,10 +3013,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     fn commit_kv_phase2(
         &self,
         staged: Vec<StagedStartRank<D::Backend>>,
+        set: SingleSet,
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
         Ok(self
-            .commit_single_set_phase2(staged, SingleSet::Kv, engine_config)?
+            .commit_single_set_phase2(staged, set, engine_config)?
             .into_iter()
             .map(|c| AttachedKvRank {
                 rank: c.peer.rank,
@@ -3341,6 +3436,7 @@ struct StagedStartRank<B> {
 enum SingleSet {
     Kv,
     ReplyRef,
+    ExpertExport,
 }
 
 impl SingleSet {
@@ -3348,6 +3444,7 @@ impl SingleSet {
         match self {
             Self::Kv => RemoteArenaOwner::Kv,
             Self::ReplyRef => RemoteArenaOwner::ReplyRef,
+            Self::ExpertExport => RemoteArenaOwner::ExpertExport,
         }
     }
 
@@ -3355,6 +3452,7 @@ impl SingleSet {
         match self {
             Self::Kv => "kv",
             Self::ReplyRef => "reply_ref",
+            Self::ExpertExport => "expert_export",
         }
     }
 }
@@ -3362,7 +3460,9 @@ impl SingleSet {
 impl<B> StagedStartRank<B> {
     fn single_set(&mut self, set: SingleSet) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
         match set {
-            SingleSet::Kv => (self.remote_qps.kv.as_deref(), self.kv_backend.as_mut()),
+            SingleSet::Kv | SingleSet::ExpertExport => {
+                (self.remote_qps.kv.as_deref(), self.kv_backend.as_mut())
+            }
             SingleSet::ReplyRef => (
                 self.remote_qps.reply_ref.as_deref(),
                 self.reply_ref_backend.as_mut(),
@@ -3372,7 +3472,7 @@ impl<B> StagedStartRank<B> {
 
     fn take_single_backend(&mut self, set: SingleSet) -> Option<B> {
         match set {
-            SingleSet::Kv => self.kv_backend.take(),
+            SingleSet::Kv | SingleSet::ExpertExport => self.kv_backend.take(),
             SingleSet::ReplyRef => self.reply_ref_backend.take(),
         }
     }
@@ -4502,6 +4602,81 @@ mod tests {
         assert!(
             !peek_is_remote_arena_control_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap()
         );
+    }
+
+    #[test]
+    fn expert_export_attaches_like_kv_and_a_pinned_arena_outlives_its_release() {
+        let _guard = thp_lifecycle_test_guard();
+        let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+        let fabric = MockControlFabric::new();
+        let server = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0,
+            1000,
+            fabric.responder_driver(0, false),
+            None,
+        )));
+        let host = &server.host;
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver())
+            .with_timeout(Duration::from_secs(30));
+        let peers = vec![SparkControlPeer {
+            rank: 0,
+            addr: server.addr,
+            worker_session_id: 1000,
+        }];
+        let bytes = 4 * REMOTE_ARENA_THP_BYTES;
+        assert_eq!((host.expert_export_generation(), host.pin_expert_export()), (0, None));
+
+        let attached = client
+            .attach_expert_export(&peers, bytes, EngineConfig::default())
+            .expect("the ring attaches");
+        assert_eq!((attached.len(), attached[0].arena_bytes), (1, bytes as u64));
+        assert_eq!(host.expert_export_generation(), 1);
+        assert!(!host.has_committed_kv(), "kv is its own owner");
+        let (ptr, len) = host.pin_expert_export().expect("committed");
+        assert_eq!(len, bytes);
+        let err = client
+            .attach_expert_export(&peers, bytes, EngineConfig::default())
+            .err()
+            .expect("a second ring is refused while one is committed");
+        assert!(matches!(err, RemoteArenaControlError::TwoPhaseAborted { owner: RemoteArenaOwner::ExpertExport, .. }));
+        // kv attaches beside it and is released on its own.
+        let kv = client
+            .attach_kv(&peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
+            .expect("kv beside the ring");
+        drop(kv);
+        client
+            .release_owner(&peers, RemoteArenaOwner::Kv, "test")
+            .expect("kv release");
+        assert_eq!(host.expert_export_generation(), 1);
+
+        // The worker still copies into the ring: a release keeps the memory mapped.
+        drop(attached);
+        client
+            .release_owner(&peers, RemoteArenaOwner::ExpertExport, "test")
+            .expect("ring release");
+        assert_eq!(host.expert_export_generation(), 2);
+        assert!(host.pin_expert_export().is_none());
+        // The QP set and the network card's registration are gone before the memory goes.
+        assert_eq!((fabric.live_responder_qp_sets(), fabric.live_remote_mr_count()), (0, 0));
+        assert!(memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1) >= pinned_before + bytes);
+        // SAFETY: the retired arena is still mapped until `unpin_expert_export`.
+        unsafe { (ptr as *mut u8).write_volatile(7) };
+
+        // A new attach gets a new arena while the old one is still retired.
+        let again = client
+            .attach_expert_export(&peers, bytes, EngineConfig::default())
+            .expect("the ring attaches again");
+        assert_eq!(host.expert_export_generation(), 3);
+        // SAFETY: the test never registered the arenas with CUDA and reads none after this.
+        unsafe { host.unpin_expert_export() };
+        assert!(host.pin_expert_export().is_some(), "only the retired arena went");
+        drop(again);
+        client
+            .release_owner(&peers, RemoteArenaOwner::ExpertExport, "test")
+            .expect("second release");
+        // SAFETY: as above.
+        unsafe { host.unpin_expert_export() };
+        assert_eq!(memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1), pinned_before);
     }
 
     #[test]

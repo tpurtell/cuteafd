@@ -211,14 +211,17 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
             assert_eq!([1, 80, 128, 256].map(|rows| bank.programs.slot_kernel(rows)),
                 [decode, decode, SlotKernel::A16Decode, SlotKernel::A8Prefill]);
         }
-        // Prefill in decode batches of over 128 rows would run decode in INT8.
-        let wide = RoutedRequest { decode_rows: 129, sparks: 2, ..launch(&programs) };
-        for request in [wide, RoutedRequest { rows: 128, sparks: 2, ..launch(&programs) }] {
-            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
-            assert_eq!((bank.programs.prefill, bank.spark_prefill, bank.missing_card_a8),
-                (Policy::Exact, Policy::Exact, None));
+        let wide = RoutedRequest { decode_rows: 128, sparks: 2, ..launch(&programs) };
+        let bank = RoutedBank::open(&package.view, &package.catalog, &wide)?;
+        assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Int8));
+        // With no prefill capacity above m128, neither rank needs INT8 prefill programs.
+        let short = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { rows: 128, ..wide })?;
+        assert_eq!((short.programs.prefill, short.spark_prefill, short.missing_card_a8),
+            (Policy::Exact, Policy::Exact, None));
+        for prefill in [Request::Auto, Request::Int8, Request::Exact] {
+            let error = refusal(package, RoutedRequest { prefill, decode_rows: 129, ..wide });
+            assert!(error.contains("DECODE_ROWS=129") && error.contains("split-K") && error.contains("128"), "{error}");
         }
-        assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
     }
     Ok(())
 }
@@ -254,8 +257,7 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
         }
         for (sparks, decode_rows) in [(0, 129), (2, 129)] {
             let error = refusal(package, RoutedRequest { sparks, decode_rows, ..int8(&programs) });
-            assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stops at 128 rows")
-                && error.contains("EXL3_DECODE=exact"), "{error}");
+            assert!(error.contains("DECODE_ROWS=129") && error.contains("split-K") && error.contains("128"), "{error}");
         }
         // A build whose class H packages hold class H's own program: as before #1193.
         let layouts = dir.path().join("exl3").join(package_name(routed));
@@ -314,17 +316,20 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
             assert_eq!(whole.spark_programs(), RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false });
             assert_eq!(whole.spark_exports()?, [1, 16, 64, 256, 1024, 2048, 2752, 4096]);
             whole.check_spark_layers(41)?;
+            assert_eq!(whole.cards_only_reason(Onboard::Auto, 41)?, None);
             for capacity in [64, 16, 1] {
                 for rank in 0..sparks {
                     std::fs::remove_dir_all(whole.spark_dir(rank).join(format!("m{capacity}-a8-decode")))?;
                     let bank = open(&request)?;
                     assert_eq!(bank.programs, whole.programs, "the cards run what they did");
                     bank.check_spark_layers(0)?;
-                    let error = format!("{:#}", bank.check_spark_layers(7).unwrap_err());
+                    let why = bank.cards_only_reason(Onboard::Auto, 41)?.context("expected a local solve")?;
+                    assert!(why.contains("-a8-decode") && why.contains("every expert layer"), "{why}");
+                    let error = format!("{:#}", bank.cards_only_reason(Onboard::Layers(34), 41).unwrap_err());
                     for part in ["7 expert layers are on Sparks", "only some of the INT8 decode programs", "-a8-decode",
                         "Rebuild the Sparks' package exl3-hy4f-k", "CUTEAFD_FITQ_A8_DECODE", "RTX_EXPERT_LAYERS=all",
                         "EXL3_DECODE=core:int8,rtx:exact"] { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
-                    // The plan still sizes a Spark before it knows whether one is used.
+                    // The offline workspace bound remains available without installed decode programs.
                     let executions = executions(&whole, 4096, 1);
                     bank.spark_workspace(rank, &executions)?;
                 }
@@ -337,6 +342,7 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
             let remote = open(&request)?;
             assert!(!remote.sparks_installed);
             remote.check_spark_layers(41)?;
+            assert_eq!(remote.cards_only_reason(Onboard::Auto, 41)?, None);
         }
     }
     Ok(())

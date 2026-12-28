@@ -8,7 +8,6 @@ use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, mla_draft::{MlaDraftCombine, Ml
     MlaDraftPartial, MlaDraftPartialBatch, MlaDraftWindow}, peer_exchange::PeerPlane, programs::Programs};
 use cuteafd_loader_plan::{formats::dflash::MlaDraftCacheBatch, formats::dflash::MlaDraftRuntimeLayout};
 use std::{collections::BTreeMap, ffi::c_void, rc::Rc};
-use crate::shared::memory::Tag;
 
 pub struct ContextOwner<'a> {
     buffers: [BTreeMap<String, Allocation<'a>>; 2],
@@ -196,7 +195,8 @@ impl<'a> ContextOwner<'a> {
     }
 
     pub(super) fn preflight(&self, index: usize, layer: &MlaAttention<'a>, workspace: &MlaWorkspace<'a>,
-        metadata: &MlaDraftCacheBatch, window: Option<usize>, cache_pages: usize, scale: f32) -> Result<()> {
+        metadata: &MlaDraftCacheBatch, window: Option<usize>, cache_pages: usize, scale: f32,
+        active_splits: usize) -> Result<()> {
         let rows = metadata.positions.len();
         let shards = metadata.context_shards(window, cache_pages)?;
         for rank in 0..2 {
@@ -204,7 +204,7 @@ impl<'a> ContextOwner<'a> {
             let query = if rank == 0 { self.buffer(0, "query")? } else { workspace.query.buffer };
             self.partial[rank][usize::from(window.is_some())].check(MlaDraftPartialBatch {
                 rows, page_table_width: shards[rank].page_table_width,
-                cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program()?.splits(),
+                cache_pages: cache.bytes / (64 * self.record), active_splits,
                 attention_scale: scale, query, cache, page_table: self.buffer(rank, "page_table")?,
                 intervals: self.buffer(rank, "intervals")?, query_offsets: self.buffer(rank, "query_offsets")?,
                 attention: self.buffer(rank, "partial")?, lse: self.buffer(rank, "lse")?,
@@ -224,7 +224,7 @@ impl<'a> ContextOwner<'a> {
 
     pub(super) fn attend(&self, index: usize, layer: &MlaAttention<'a>, workspace: &MlaWorkspace<'a>,
         metadata: &MlaDraftCacheBatch, window: Option<usize>, cache_pages: usize,
-        scale: f32, timing: &DraftTiming) -> Result<()> {
+        scale: f32, active_splits: usize, timing: &DraftTiming) -> Result<()> {
         let rows = metadata.positions.len();
         let shards = metadata.context_shards(window, cache_pages)?;
         self.checked(|| {
@@ -244,7 +244,7 @@ impl<'a> ContextOwner<'a> {
                 let cache = self.cache(index, layer.cache.buffer, rank)?;
                 let query = if rank == 0 { peer_query } else { workspace.query.buffer };
                 let batch = MlaDraftPartialBatch { rows, page_table_width: shards[rank].page_table_width,
-                    cache_pages: cache.bytes / (64 * self.record), active_splits: layer.program()?.splits(),
+                    cache_pages: cache.bytes / (64 * self.record), active_splits,
                     attention_scale: scale, query, cache, page_table: self.buffer(rank, "page_table")?,
                     intervals: self.buffer(rank, "intervals")?, query_offsets: self.buffer(rank, "query_offsets")?,
                     attention: self.buffer(rank, "partial")?, lse: self.buffer(rank, "lse")?,

@@ -84,6 +84,32 @@ impl OfficialV41Config {
         ))
     }
 
+    /// Strict contract for a standalone FITQ 2.0 V4.1 checkpoint: every architecture, text, and
+    /// vision field must agree with the embedded official V4.1 config, while `quantization_config`
+    /// must satisfy `fitq2::check_config`. Rejects `engram_storage` (FITQ 2.0 Engram tables are
+    /// declared in `fitq_manifest.json`, not `config.engram_storage`).
+    pub fn from_fitq2_json(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 <= MAX_CONFIG_BYTES,
+            "V4.1 config exceeds one MiB"
+        );
+        let mut actual: Value =
+            serde_json::from_slice(bytes).context("parsing FITQ 2.0 V4.1 config")?;
+        cuteafd_loader_io::formats::fitq2::check_config(&actual)?;
+        ensure!(
+            actual.get("engram_storage").is_none(),
+            "FITQ 2.0 V4.1 checkpoint must not declare config.engram_storage"
+        );
+        let expected: Value =
+            serde_json::from_str(OFFICIAL_CONFIG).expect("embedded official config");
+        actual["quantization_config"] = expected["quantization_config"].clone();
+        validate_fields("config", &expected, &actual)?;
+        Ok(Self(
+            serde_json::from_value(actual).context("decoding FITQ 2.0 V4.1 config")?,
+            None,
+        ))
+    }
+
     pub fn strided_engram(&self) -> bool { self.1.is_some() }
 
     /// This configuration with the Engram table storage of `source`.
@@ -394,5 +420,50 @@ mod tests {
         assert!(error
             .to_string()
             .contains("config.text_config.candidate_source_layer_id"));
+    }
+
+    #[test]
+    fn fitq2_config_accepts_2_0_and_2_0_dev_and_rejects_geometry_or_tile_order_drift() {
+        for version in ["2.0", "2.0-dev"] {
+            let mut value: Value = serde_json::from_str(OFFICIAL_CONFIG).unwrap();
+            value["quantization_config"] = serde_json::json!({
+                "quant_method": "fitq",
+                "version": version,
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            });
+            let cfg = OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(!cfg.strided_engram());
+            assert_eq!(cfg.text().hidden_size, 5120);
+            assert_eq!(cfg.vision().num_hidden_layers, 32);
+        }
+        let mut bad_tile: Value = serde_json::from_str(OFFICIAL_CONFIG).unwrap();
+        bad_tile["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "output_major",
+            "manifest": "fitq_manifest.json",
+        });
+        assert!(OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&bad_tile).unwrap()).is_err());
+
+        let mut bad_geom: Value = serde_json::from_str(OFFICIAL_CONFIG).unwrap();
+        bad_geom["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        });
+        bad_geom["text_config"]["hidden_size"] = serde_json::json!(4096);
+        assert!(OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&bad_geom).unwrap()).is_err());
+
+        let mut bad_engram: Value = serde_json::from_str(OFFICIAL_CONFIG).unwrap();
+        bad_engram["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        });
+        bad_engram["engram_storage"] = serde_json::json!({});
+        assert!(OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&bad_engram).unwrap()).is_err());
     }
 }
