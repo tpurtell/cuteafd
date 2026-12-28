@@ -128,21 +128,31 @@ def defined_resources(root: Path | None = None) -> frozenset[str]:
 
 
 def pool_members(pool_name: str, root: Path | None = None) -> tuple[str, ...]:
-    """Return configured member names for `[resources.pools.<pool_name>]` from `peerswarm.toml`."""
+    """Return configured member names for `[resources.pools.<pool_name>]` from `peerswarm.toml`.
+
+    Returns `()` only when `peerswarm.toml` does not exist or `[resources.pools.<pool_name>]`
+    is unconfigured. Raises `ValueError` fail-closed on unreadable or malformed `peerswarm.toml`.
+    """
     cfg_path = (root or repo_root()) / 'peerswarm.toml'
+    if not cfg_path.is_file():
+        return ()
     try:
         data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return ()
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(f'invalid peerswarm.toml at {cfg_path}: {error}') from error
     resources = data.get('resources') if isinstance(data, Mapping) else None
     pools = resources.get('pools') if isinstance(resources, Mapping) else None
     entry = pools.get(pool_name) if isinstance(pools, Mapping) else None
+    if entry is None:
+        return ()
     if not isinstance(entry, Mapping):
-        return ()
+        raise ValueError(f'invalid [resources.pools.{pool_name}] table in {cfg_path}')
     raw = entry.get('members')
-    if not isinstance(raw, list):
+    if raw is None:
         return ()
-    return tuple(str(m).strip() for m in raw if isinstance(m, str) and m.strip())
+    if not isinstance(raw, list) or not all(isinstance(m, str) and m.strip() for m in raw):
+        raise ValueError(f'invalid [resources.pools.{pool_name}].members in {cfg_path}: {raw!r}')
+    return tuple(m.strip() for m in raw)
 
 
 def parse_pool_spec(token: str) -> tuple[str, int] | None:

@@ -812,6 +812,48 @@ def test_golden_run_sm121_sparks_1_preflight_rejects_missing_slot_and_checks_loc
     assert rc_mismatch == 2
     assert 'spark-nest.json fingerprint' in capsys.readouterr().err
 
+    # 3. Review #5347 F2: at-grant preflight_sm121 fails closed if any arm is missing from both
+    #    previous (`slots`) and `local_seals` once enqueue preflight has run!
+    fake_state = {
+        'sm121': {'host': 'rhea', 'pre_enqueue_checked': True, 'local_seals': {}},
+        'slots': {},
+    }
+    with pytest.raises(ValueError, match='missing enqueue-time SM121 seal record'):
+        gr.preflight_sm121(fake_state, {'a': {'instance': 'inst2', 'slot': 'nest1'}})
+
+
+def test_pool_members_fails_closed_on_malformed_peerswarm_toml(tmp_path):
+    """Review #5347 F1: pool_members() raises ValueError on malformed/unreadable peerswarm.toml
+    and returns () only when peerswarm.toml is absent or the pool is genuinely unconfigured."""
+    ps = _load_mod('ps_1559_pool_members', 'scripts/hw/peerswarm_resource.py')
+
+    # Missing file -> ()
+    empty_dir = tmp_path / 'no-toml'
+    empty_dir.mkdir()
+    assert ps.pool_members('sparks', root=empty_dir) == ()
+
+    # Valid file without [resources.pools.sparks] -> ()
+    unconf_dir = tmp_path / 'unconfigured'
+    unconf_dir.mkdir()
+    (unconf_dir / 'peerswarm.toml').write_text('[resources]\norder = ["gpu0"]\n', encoding='utf-8')
+    assert ps.pool_members('sparks', root=unconf_dir) == ()
+
+    # Malformed TOML -> MUST raise ValueError (never silently fall back to ())!
+    broken_dir = tmp_path / 'broken-toml'
+    broken_dir.mkdir()
+    (broken_dir / 'peerswarm.toml').write_text('[resources.pools.sparks\nmembers = ["moa"\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid peerswarm.toml'):
+        ps.pool_members('sparks', root=broken_dir)
+
+    # Malformed members list (non-string entry) -> MUST raise ValueError!
+    bad_members_dir = tmp_path / 'bad-members'
+    bad_members_dir.mkdir()
+    (bad_members_dir / 'peerswarm.toml').write_text(
+        '[resources.pools.sparks]\nmembers = [123]\n', encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='invalid \\[resources\\.pools\\.sparks\\]\\.members'):
+        ps.pool_members('sparks', root=bad_members_dir)
+
 
 def test_golden_run_partial_config_rejected_for_counted_pool_but_accepted_for_pinned(tmp_path, monkeypatch, capsys):
     """Review #5344 F2: a partial 2-Spark config rejects `--sparks 2` before enqueue (listing
