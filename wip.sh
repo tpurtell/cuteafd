@@ -707,6 +707,7 @@ wip_clone_created_nest_archive=""
 wip_build_sealed=0
 
 wip_rollback_failed_clone() {
+  local skip_remote="${1:-0}"
   (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )) || return 0
   wip_clone_created_slot=0
   if [[ -n "${state_dir:-}" && "${state_dir:-}" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
@@ -736,6 +737,13 @@ wip_rollback_failed_clone() {
     host="${wip_clone_created_remote_hosts[$idx]}"
     rroot="${wip_clone_created_remote_roots[$idx]}"
     [[ -n "$host" && -n "$rroot" && "$rroot" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
+    if ((skip_remote != 0)) ||
+       { [[ -n "${wip_build_resource_dir:-}" ]] &&
+         { [[ -f "$wip_build_resource_dir/expired" || -f "$wip_build_resource_dir/lost" || -f "$wip_build_resource_dir/exit-code" ]] ||
+           { [[ -n "${wip_build_resource_pid:-}" ]] && ! kill -0 "$wip_build_resource_pid" 2>/dev/null; }; }; }; then
+      echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (lease expired/released; deferring remote clone cleanup to leased GC)" >&2
+      continue
+    fi
     if [[ -z "${wip_generation:-}" ]]; then
       echo "WIP: skipped remote rollback of $host:$rroot/slots/$slot (wip_generation is unset)" >&2
       continue
@@ -778,13 +786,16 @@ ROLLBACK
 }
 
 wip_cleanup_transport_images() {
-  local after_expiry="${1:-0}" host
+  local after_expiry="${1:-0}" expired_seed="${2:-}" host
   [[ -n "${wip_transport_image:-}" ]] || return 0
   for host in "${wip_transport_hosts[@]}"; do
-    # Never contact an ungranted or expired/released LAN seed to clean a tag:
-    # on --max-run expiry the seed lease is released first to stay within
-    # --stop-grace (avoiding SQLite fencing), so any transport alias left on
-    # that LAN seed is intentionally left for GC rather than running unleased SSH.
+    # Never contact an ungranted or expired/released LAN seed (or the expired
+    # seed host itself) to clean a tag: on --max-run expiry the seed lease is
+    # released first so any transport alias left there is deferred to leased GC
+    # rather than running unleased SSH.
+    if ((after_expiry != 0)) && [[ -n "$expired_seed" && "$host" == "$expired_seed" ]]; then
+      continue
+    fi
     if release_is_lan_seed "$host"; then
       if ((after_expiry != 0)) ||
          [[ "${wip_granted_seed:-}" != "$host" || -z "${wip_build_resource_pid:-}" ]] ||
@@ -801,9 +812,14 @@ wip_cleanup_transport_images() {
 wip_build_resource_release() {
   local exit_code=$? mode="${1:-exit}"
   [[ "$mode" == explicit ]] || trap '' TERM
-  local holder_expired=0 holder_rc=0 already_reported=0
+  local holder_expired=0 holder_rc=0 already_reported=0 expired_seed="${wip_granted_seed:-}"
   if [[ -n "${wip_build_resource_dir:-}" ]]; then
-    [[ ! -f "$wip_build_resource_dir/expired" ]] || { holder_expired=1; already_reported=1; }
+    if [[ -f "$wip_build_resource_dir/expired" ]]; then
+      holder_expired=1
+      already_reported=1
+    elif [[ -f "$wip_build_resource_dir/exit-code" ]] && [[ "$(<"$wip_build_resource_dir/exit-code")" == 124 ]]; then
+      holder_expired=1
+    fi
   fi
   if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
     rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
@@ -814,7 +830,7 @@ wip_build_resource_release() {
   # before any slow remote cleanup runs.
   if ((holder_expired == 0)); then
     if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
-      wip_rollback_failed_clone
+      wip_rollback_failed_clone 0
     fi
     wip_cleanup_transport_images 0
   fi
@@ -842,12 +858,14 @@ wip_build_resource_release() {
   [[ -z "${wip_build_resource_dir:-}" ]] || rm -rf "$wip_build_resource_dir"
   unset wip_build_resource_dir wip_granted_seed
   if ((holder_expired)); then
-    # Expiry is always a build failure (exit 124); roll back any unsealed
-    # --from-slot clone even if the interrupted foreground step exited 0.
+    # Expiry is always a build failure (exit 124): roll back any unsealed local
+    # --from-slot clone (keeping generation/seal guards) while skipping remote
+    # SSH/delete on the now-released seed (deferring remote clone cleanup to
+    # leased GC).
     if [[ "$mode" != explicit ]] && (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
-      wip_rollback_failed_clone
+      wip_rollback_failed_clone 1
     fi
-    wip_cleanup_transport_images 1
+    wip_cleanup_transport_images 1 "$expired_seed"
     exit 124
   fi
 }
@@ -971,9 +989,24 @@ def _pump_stderr(pipe):
 stderr_thread = threading.Thread(target=_pump_stderr, args=(proc.stderr,), daemon=True)
 stderr_thread.start()
 
+granted_path = state_dir / "granted"
 active_path = state_dir / "active"
 notified = False
-active_since = None
+grant_since = None
+
+# Reserve a bounded drain window inside `--max-run` so build-process.py --pipe/--channel
+# finishes draining remote compilers BEFORE `peerswarm resource hold` hits its hard
+# `--max-run` deadline (pinned PeerSwarm releases immediately at `--max-run` with no
+# advance warning; newer PeerSwarm enters stop-grace and fences if caller doesn't release).
+if max_run_s > 70:
+    drain_reserve_s = 35.0
+elif max_run_s >= 4:
+    drain_reserve_s = float(min(35, max_run_s // 2))
+elif max_run_s >= 2:
+    drain_reserve_s = 1.0
+else:
+    drain_reserve_s = 0.0
+soft_deadline_s = max(0.0, max_run_s - drain_reserve_s)
 
 def _is_build_supervisor(pid):
     try:
@@ -1112,20 +1145,22 @@ def _notify_parent(reason_code):
     _signal_parent_and_descendants()
 
 # Monitor peerswarm resource hold:
-# - Live peerswarm holds the lease during --stop-grace after printing `--max-run ... exceeded`
-#   and waits for the caller to tear down and send SIGTERM (fencing the resource if we do not).
-# - Notify wip.sh immediately on that overrun signal (or local deadline fallback) so wip.sh
-#   tears down its active build and sends SIGTERM back here -> forwarded to peerswarm for a
-#   clean, unfenced release!
+# - Start soft-drain BEFORE hard `--max-run` (`grant_since + max_run_s - drain_reserve_s`)
+#   so `build-process.py --pipe`/`--channel` finishes draining remote compilers while the
+#   SQLite lease is still held (works identically on pinned PeerSwarm 947c759, which releases
+#   immediately at `--max-run` with no advance warning, AND newer PeerSwarm with stop-grace).
+# - Also watch stderr for `--max-run ... exceeded` and direct child exit as fallbacks.
 while True:
     wake_event.clear()
     rc = proc.poll()
     if rc is not None:
         break
+    if grant_since is None and granted_path.exists():
+        grant_since = time.monotonic()
     if not releasing and not notified and active_path.exists():
-        if active_since is None:
-            active_since = time.monotonic()
-        if overran_event.is_set() or (time.monotonic() - active_since) >= (max_run_s + 0.5):
+        if grant_since is None:
+            grant_since = time.monotonic()
+        if overran_event.is_set() or (time.monotonic() - grant_since) >= soft_deadline_s:
             _notify_parent(124)
     wake_event.wait(0.05)
 
