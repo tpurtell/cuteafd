@@ -62,6 +62,73 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
     }).collect()
 }
 
+/// Check preplanned `#1572` unified whole-pinned + partial-cached layers on single GPU 0 against
+/// the admitted `workspace_rows` and `budget`.
+pub fn check_card_partial(
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
+    device: i32,
+    budget: usize,
+) -> Result<CardExperts> {
+    ensure!(
+        bank.cards == 1 && !cache.rtx_layers.is_empty(),
+        "Hy4-flash partial expert cache requires 1 coordinator GPU and nonempty RTX layers"
+    );
+    let planned = [
+        usize::try_from(cache.card_workspace[0])?,
+        usize::try_from(cache.card_workspace[1])?,
+    ];
+    let layers = cache.rtx_layers.clone();
+    let check = RtxRoutedPreflight::check(
+        view,
+        GEOMETRY,
+        [0, 1],
+        device,
+        bank.card_dir(),
+        cache.workspace_rows,
+        bank.programs,
+        bank.tile_order,
+        &layers,
+        budget,
+    )?;
+    ensure!(
+        check.workspace.requests == planned,
+        "card 0 partial cache binds a workspace of {:?} bytes, and the plan counted {planned:?}",
+        check.workspace.requests
+    );
+    Ok(CardExperts { layers, check })
+}
+
+/// Mount the checked `#1572` unified whole-pinned + partial-cached layers on single GPU 0.
+pub fn mount_card_partial<'a>(
+    device: Device<'a>,
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    card: CardExperts,
+    workspace_rows: usize,
+) -> Result<Exl3Tp2<'a>> {
+    ensure!(bank.cards == 1, "Hy4-flash partial expert cache requires 1 coordinator GPU");
+    let CardExperts { layers, check } = card;
+    let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
+    check.verify_mount(0, workspace_rows, bank.programs, &ids)?;
+    let plans = layers
+        .into_iter()
+        .map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan))
+        .collect();
+    let weights = Exl3Tp2Weights::load_fitq2(
+        device,
+        GEOMETRY,
+        view,
+        check.package()?,
+        RtxShard::Whole,
+        plans,
+        check.workspace,
+        check.required_budget_bytes,
+    )?;
+    weights.execution()
+}
+
 fn shard(cards: usize, rank: usize) -> RtxShard {
     if cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } }
 }
@@ -118,4 +185,4 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::families::hy4_flash) mod tests;

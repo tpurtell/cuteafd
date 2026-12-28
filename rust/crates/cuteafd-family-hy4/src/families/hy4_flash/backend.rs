@@ -663,6 +663,11 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            !(speculative && self.engine.borrow().has_online_expert_cache()),
+            "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance"
+        );
         self.decode(sequences, speculative, pool, true)
     }
 
@@ -735,19 +740,23 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
                 "Hy4 accept receipt differs"
             );
         }
-        let engine = self.engine.borrow();
-        for request in verified {
-            let Some((kept, after)) = request.kept else { continue; };
-            if speculative {
-                engine.commit_verified(request.placement, request.start, request.first_row, request.rows, kept)?;
-            }
-            if request.neural {
+        {
+            let engine = self.engine.borrow();
+            for request in verified {
+                let Some((kept, after)) = request.kept else { continue; };
                 if speculative {
-                    engine.accept_draft(request.history, request.first_row + kept - 1, request.placement.len)?;
+                    engine.commit_verified(request.placement, request.start, request.first_row, request.rows, kept)?;
                 }
-                request.seq.anchor = Some(after);
+                if request.neural {
+                    if speculative {
+                        engine.accept_draft(request.history, request.first_row + kept - 1, request.placement.len)?;
+                    }
+                    request.seq.anchor = Some(after);
+                }
             }
         }
+        // Step-boundary online expert cache tick (`#1520` / `#1572`, non-blocking).
+        self.engine.borrow_mut().tick_online_expert_cache()?;
         Ok(())
     }
 

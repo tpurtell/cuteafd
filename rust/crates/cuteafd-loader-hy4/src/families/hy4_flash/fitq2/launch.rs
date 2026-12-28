@@ -156,7 +156,14 @@ impl Launch {
         let layers = self.catalog.cfg.routed_layers();
         let staged = if onboard == 0 { self.bank.spark_layers(&self.view, &self.catalog, 0, &layers)? }
             else { self.bank.card_layers(&self.view, &self.catalog, 0, &layers[..onboard])? };
-        let mut accounting = resident_accounting(&[], &self.dense.cards[0].staging.native, &plans(&staged))?;
+        self.accounting_for(target, &staged)
+    }
+
+    /// [`Self::accounting`] for an explicit staged routed layer set (including unified
+    /// `#1572` whole-pinned + partial-cached RTX expert layers).
+    pub fn accounting_for(&self, target: &CoordinatorWeights, staged: &[(usize, RoutedLayerStaging)])
+        -> Result<ResidentAccounting> {
+        let mut accounting = resident_accounting(&[], &self.dense.cards[0].staging.native, &plans(staged))?;
         // Everything the arena holds in plain numbers: exact tensors, and matrices decoded while loading.
         let plain = (target.arena.payload_bytes() as u64).checked_sub(accounting.dense_matrix_bytes.total()?)
             .context("the target arena is smaller than its encoded matrices")?;

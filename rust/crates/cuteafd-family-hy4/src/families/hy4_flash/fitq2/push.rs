@@ -63,7 +63,7 @@ pub(super) fn decoded<'d>(devices: &[Device<'d>], view: &CheckpointView, dense: 
     Ok(owners.into_iter().map(|owner| owner.core).collect())
 }
 
-fn price(view: &CheckpointView, dense: &DensePrograms, targets: &[CoordinatorWeights],
+pub(in crate::families::hy4_flash) fn price(view: &CheckpointView, dense: &DensePrograms, targets: &[CoordinatorWeights],
     layers: &[Vec<&RoutedLayerStaging>]) -> Result<u64> {
     ensure!(dense.cards.len() == targets.len() && (layers.is_empty() || layers.len() == targets.len()), "Hy4 receiver ranks");
     let mut group = 0usize;

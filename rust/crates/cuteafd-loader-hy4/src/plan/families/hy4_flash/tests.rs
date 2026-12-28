@@ -1964,3 +1964,454 @@ fn hy4_flash_planner_engram_placement_and_warm_matrix() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// `#1572` Hy4.1-flash (`hy4_flash`) FITQ 2.0 expert paging (`EXPERT_SWAP_BOUNDARY=off|static|on`):
+/// - Default `off` identity (zero behavior change, zero `[UNQUALIFIED_WORK]` warnings).
+/// - `static` and `on` plan + direct admission across Spark worlds `[1, 2, 4]`, `P == 0` vs `P > 0`,
+///   exact `other_bytes == 0` owner accounting (including latent `routed_expert_hidden = 1536` split
+///   sizing and 512-expert 8-word bitsets), and `[UNQUALIFIED_WORK]` emission citing `#1573`.
+/// - Spark Remote Engram (`ENGRAM_PLACEMENT=spark`) interaction with `on` (`expert_export` and
+///   `expert_export_reg` deducted from leftover and preserved alongside Engram items, plus
+///   `re_admit_with_spark_engram` preservation of `partial_expert_cache`).
+/// - Tight Spark VRAM fallback (`PartialCacheFallback::SparkCapacityShortfall`) and `Onboard::Auto`
+///   `P_min` stepping.
+/// - Fail-closed refusals on EXL3 / non-FITQ2 checkpoints, TP2, 0 Sparks, 3 Sparks,
+///   `RTX_EXPERT_LAYERS=all`, `on` + DFly2 (`static` + DFly2 allowed).
+#[test]
+fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{
+        admission::{self, Coordinator, ExpertSwapOptions, Experts, FactsRequest},
+        fitq2::{
+            dense::DenseRows,
+            fixture,
+            launch::{Launch, LaunchRequest},
+            Catalog,
+        },
+        records::KvFormats,
+    };
+    use crate::placement::families::hy4_flash::{self as hy4_place, PartialCacheFallback};
+    use cuteafd_core::{
+        expert_cache::{
+            ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+            OWNER_PULL_WORDS, OWNER_SPLIT_WORK,
+        },
+        memory_layout::DeviceKind,
+        remote_arena::{
+            EngramPlacementMode, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+            OWNER_REMOTE_ARENA_REGISTRATION,
+        },
+        MlaKvLayout, SparkReplyFormat,
+    };
+    use cuteafd_loader_placement::{
+        plan::{fitq_decode, fitq_prefill},
+        placement::{
+            planner::{Location, Operation, PrefillShape},
+            Onboard, OnboardSetting,
+        },
+        serving_capacity::decode_graph_buckets::BucketsMode,
+    };
+    use cuteafd_loader_plan::plan::MediaMode;
+    use std::sync::Arc;
+
+    let fitq_dir = tempfile::tempdir()?;
+    let installed = fixture::install(fitq_dir.path(), |_| None);
+    let fitq_input = PlanInput::open_view_with_families(&installed.view, crate::FAMILIES)?;
+
+    let make_plan_opts = |rtx: usize,
+                          sparks: usize,
+                          boundary: ExpertSwapBoundary,
+                          onboard: Option<OnboardSetting>,
+                          dfly2: bool,
+                          engram: EngramPlacementMode,
+                          spark_bytes: u64,
+                          pool_tokens: Option<u64>| {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![96u64 << 30; rtx];
+        layout.host_memory = Some((512u64 << 30, 400u64 << 30));
+        layout.workspace_manifest = Some(installed.programs.clone());
+        layout.hy4_flash_kv = KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 };
+        layout.spark_bytes = spark_bytes;
+        layout.onboard = onboard;
+        layout.hy4_dfly2 = dfly2;
+        layout.engram_placement = engram;
+        layout.expert_swap_boundary = boundary;
+        layout.pool_tokens = pool_tokens;
+        PlanOptions {
+            coordinator_budget_bytes: 96u64 << 30,
+            placement: ExpertPlacement::from_spark_ranks(sparks),
+            draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
+            vision: MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+
+    // 1) Default `off` identity: zero [UNQUALIFIED_WORK] expert_swap warnings and zero expert_cache owners.
+    let default_off = fitq_input.plan(&make_plan_opts(
+        1,
+        2,
+        ExpertSwapBoundary::Off,
+        Some(OnboardSetting::Layers(0)),
+        false,
+        EngramPlacementMode::Local,
+        120 << 30,
+        Some(512 * 1024),
+    ))?;
+    assert!(default_off.fits && default_off.placement_supported, "{:?}", default_off.hints);
+    assert!(default_off
+        .unqualified_work_warnings
+        .iter()
+        .all(|w| w.area != "expert_swap_boundary"));
+    let off_mem = default_off.memory_layout.as_ref().expect("off memory layout");
+    assert!(off_mem.notes.iter().all(|n| !n.contains("EXPERT_SWAP_BOUNDARY=")));
+    for dev in &off_mem.devices {
+        assert!(dev.items.iter().all(|i| i.group != OWNER_LANE_META && i.group != OWNER_SPLIT_WORK && i.group != OWNER_PULL_AREA));
+    }
+
+    // 2) `static` and `on` plan across valid Spark worlds [1, 2, 4] with `other_bytes == 0` and `#1573` warning.
+    for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        for sparks in [1usize, 2, 4] {
+            let report = fitq_input.plan(&make_plan_opts(
+                1,
+                sparks,
+                mode,
+                Some(OnboardSetting::Layers(0)),
+                false,
+                EngramPlacementMode::Local,
+                120 << 30,
+                Some(512 * 1024),
+            ))?;
+            assert!(
+                report.fits && report.placement_supported && report.native_serving_admitted,
+                "mode={mode} sparks={sparks}: {:?}",
+                report.hints
+            );
+            let warn = report
+                .unqualified_work_warnings
+                .iter()
+                .find(|w| w.area == "expert_swap_boundary")
+                .with_context(|| format!("mode={mode} sparks={sparks} missing [UNQUALIFIED_WORK] warning"))?;
+            assert_eq!(warn.family, "hy4_flash");
+            assert!(warn.detail.contains("#1573"), "warning must cite #1573: {}", warn.detail);
+            let mem = report.memory_layout.as_ref().expect("memory layout");
+            assert!(
+                mem.notes.iter().any(|n| n.contains(&format!("EXPERT_SWAP_BOUNDARY={mode}"))),
+                "mode={mode} sparks={sparks} missing active note: {:?}",
+                mem.notes
+            );
+            let fitq2_report = report.fitq2.as_ref().expect("fitq2 report");
+            assert!(fitq2_report.resident_accounting.as_ref().expect("resident_accounting").total_resident_bytes > 0);
+            for dev in &mem.devices {
+                assert!(
+                    dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")),
+                    "mode={mode} sparks={sparks} device {} has other_bytes != 0: {:?}",
+                    dev.name(),
+                    dev.items
+                );
+            }
+            let host = report.host_ledger.as_ref().expect("host ledger");
+            assert!(host.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+
+            let rtx0 = mem.devices.iter().find(|d| d.kind == DeviceKind::Rtx && d.index == 0).unwrap();
+            assert!(rtx0.items.iter().any(|i| i.group == OWNER_LANE_META && i.bytes > 0));
+            assert!(rtx0.items.iter().any(|i| i.group == OWNER_SPLIT_WORK && i.bytes > 0));
+            let has_pull_area = rtx0.items.iter().any(|i| i.group == OWNER_PULL_AREA && i.bytes > 0);
+            assert_eq!(has_pull_area, mode.is_online(), "mode={mode} sparks={sparks} pull_area mismatch");
+
+            let spark_devs: Vec<_> = mem.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+            assert_eq!(spark_devs.len(), sparks);
+            for dev in &spark_devs {
+                let has_export = dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT && i.bytes > 0);
+                let has_reg = dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0);
+                assert_eq!(has_export, mode.is_online(), "mode={mode} sparks={sparks} spark export mismatch");
+                assert_eq!(has_reg, mode.is_online(), "mode={mode} sparks={sparks} spark reg mismatch");
+            }
+            assert_eq!(
+                host.items.iter().any(|i| i.group == OWNER_LANE_META_STAGE && i.bytes > 0),
+                mode.is_online()
+            );
+            assert_eq!(
+                host.items.iter().any(|i| i.group == OWNER_PULL_WORDS && i.bytes > 0),
+                mode.is_online()
+            );
+        }
+    }
+
+    // 3) `on` + `ENGRAM_PLACEMENT=spark` on a FITQ 2.0 package with its own FP8 Engram tables
+    //    preserves BOTH Spark expert_export_reg (Exact) AND Engram items.
+    let own_engram_dir = tempfile::tempdir()?;
+    let _ = fixture::package_with_source(own_engram_dir.path(), |_| None, false);
+    let own_engram_view = fixture::with_own_tables(own_engram_dir.path());
+    let own_engram_input = PlanInput::open_view_with_families(&own_engram_view, crate::FAMILIES)?;
+    let on_engram = own_engram_input.plan(&make_plan_opts(
+        1,
+        2,
+        ExpertSwapBoundary::On,
+        Some(OnboardSetting::Layers(0)),
+        false,
+        EngramPlacementMode::Spark,
+        120 << 30,
+        Some(512 * 1024),
+    ))?;
+    assert!(on_engram.fits && on_engram.placement_supported, "{:?}", on_engram.hints);
+    let spark0 = on_engram
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+        .unwrap();
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT && i.bytes > 0));
+    assert!(spark0.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_ENGRAM && i.bytes > 0));
+    let reg_items: Vec<_> = spark0
+        .items
+        .iter()
+        .filter(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0)
+        .collect();
+    assert_eq!(
+        reg_items.len(),
+        2,
+        "Spark 0 must retain BOTH expert_export_reg (Exact) and Engram registration (Formula): {:?}",
+        spark0.items
+    );
+
+    // 4) `static` + DFly2 is allowed; `on` + DFly2 fails closed.
+    let static_dfly = fitq_input.plan(&make_plan_opts(
+        1,
+        2,
+        ExpertSwapBoundary::Static,
+        Some(OnboardSetting::Layers(0)),
+        true,
+        EngramPlacementMode::Local,
+        120 << 30,
+        Some(512 * 1024),
+    ))?;
+    assert!(static_dfly.fits && static_dfly.placement_supported, "{:?}", static_dfly.hints);
+    let on_dfly = fitq_input.plan(&make_plan_opts(
+        1,
+        2,
+        ExpertSwapBoundary::On,
+        Some(OnboardSetting::Layers(0)),
+        true,
+        EngramPlacementMode::Local,
+        120 << 30,
+        Some(512 * 1024),
+    ))?;
+    assert!(
+        !on_dfly.placement_supported && on_dfly.hints.iter().any(|h| h.what.contains("DFly2")),
+        "on + DFly2 must fail closed: {:?}",
+        on_dfly.hints
+    );
+
+    // 5) Fail-closed refusals: TP2, 0 Sparks, 3 Sparks, RTX_EXPERT_LAYERS=all / 41, and EXL3 checkpoint.
+    for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let tp2 = fitq_input.plan(&make_plan_opts(
+            2, 2, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
+        ))?;
+        assert!(!tp2.placement_supported && tp2.hints.iter().any(|h| h.what.contains("1 coordinator GPU")), "mode={mode} TP2: {:?}", tp2.hints);
+
+        let no_sparks = fitq_input.plan(&make_plan_opts(
+            1, 0, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
+        ))?;
+        assert!(!no_sparks.placement_supported && no_sparks.hints.iter().any(|h| h.what.contains("Sparks")), "mode={mode} 0 sparks: {:?}", no_sparks.hints);
+
+        let three_sparks = fitq_input.plan(&make_plan_opts(
+            1, 3, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
+        ))?;
+        assert!(!three_sparks.placement_supported, "mode={mode} 3 sparks must fail closed: {:?}", three_sparks.hints);
+
+        for all_onboard in [OnboardSetting::All, OnboardSetting::Layers(41)] {
+            let all = fitq_input.plan(&make_plan_opts(
+                1, 2, mode, Some(all_onboard), false, EngramPlacementMode::Local, 120 << 30, None,
+            ))?;
+            assert!(!all.placement_supported, "mode={mode} {all_onboard:?} must fail closed: {:?}", all.hints);
+        }
+    }
+
+    // EXL3 / non-FITQ2 checkpoint must fail closed cleanly for both `static` and `on`!
+    let (exl3_dir, exl3_manifest) = concurrency_matrix_snapshot();
+    let exl3_view = CheckpointView::select(exl3_dir.path(), CoreView::Original)?;
+    let exl3_input = PlanInput::open_view_with_families(&exl3_view, crate::FAMILIES)?;
+    for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![96u64 << 30];
+        layout.host_memory = Some((512u64 << 30, 400u64 << 30));
+        layout.workspace_manifest = Some(exl3_manifest.clone());
+        layout.expert_swap_boundary = mode;
+        let report = exl3_input.plan(&PlanOptions {
+            coordinator_budget_bytes: 96u64 << 30,
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            draft_ownership: Some(DraftOwnership::None),
+            vision: MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        })?;
+        assert!(
+            !report.placement_supported && report.hints.iter().any(|h| h.what.contains("FITQ 2.0")),
+            "EXL3 checkpoint must fail closed for {mode}: {:?}",
+            report.hints
+        );
+    }
+
+    // 6) Direct `admission::admit_with_boundary` contract checks:
+    //    - latent `routed_expert_hidden = 1536` sizing (`split_hot_shared_bytes == 64 * 1536 * 2`),
+    //    - `P == 0` decode-sized workspace vs `P == 2` full prefill workspace,
+    //    - `re_admit_with_spark_engram` preserves `partial_expert_cache`,
+    //    - tight Spark VRAM fallback (`SparkCapacityShortfall`).
+    let checkpoint = fitq_input.checkpoint();
+    let model = Model::open(checkpoint)?;
+    let catalog: Arc<Catalog> = model.fitq2.clone().expect("FITQ 2.0 catalog");
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let decode_rows = hy4_place::DECODE_ROWS;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let launch = Launch::open(checkpoint, catalog, &LaunchRequest {
+        programs: &installed.programs,
+        gpus: 1,
+        attention: AttentionPlacement::Heads,
+        sparks: 2,
+        rows: DenseRows { prefill: 2048, decode: decode_rows as usize },
+        prefill: fitq_prefill::Request::Auto,
+        decode: fitq_decode::Request::default(),
+        buckets: BucketsMode::Off,
+        prefill_reply: SparkReplyFormat::Bf16,
+    })?;
+
+    let gather_inputs = |spark_bytes: u64, pool_tokens: Option<u64>| {
+        admission::gather(&FactsRequest {
+            checkpoint,
+            experts: Experts::Fitq2(&launch),
+            cfg: &model.cfg,
+            model_core: &model.core,
+            kv_format: MlaKvLayout::Fp8,
+            swa_format: MlaKvLayout::Fp8,
+            manifest_path: Some(&installed.programs),
+            coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30] },
+            attention: AttentionPlacement::Heads,
+            spark_ranks: 2,
+            spark_bytes: vec![spark_bytes; 2],
+            prefill,
+            dfly2: false,
+            tp2_dflash: false,
+            decode_rows,
+            context_tokens: 0,
+            pool_tokens,
+            target_pool_tokens: None,
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes: None,
+            prefix_entries: 64,
+            prefix_mark_budget: 2 << 30,
+            prefix_slots: None,
+            replies,
+            decode_graphs: true,
+            decode_graph_buckets: BucketsMode::Off,
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+        })
+    };
+
+    let base_inputs = gather_inputs(120 << 30, Some(512 * 1024))?;
+    let req0 = hy4_place::request(base_inputs.context, Some(512 * 1024), Onboard::Layers(0), prefill, Operation::Serving, None, replies);
+    let plain_off = base_inputs.admit(req0.clone())?;
+    let (_, boundary_off) = admission::admit_with_boundary(
+        Experts::Fitq2(&launch),
+        base_inputs.clone(),
+        Onboard::Layers(0),
+        Some(512 * 1024),
+        replies,
+        &ExpertSwapOptions::default(),
+    )?;
+    assert_eq!(boundary_off.placement.pool_tokens, plain_off.placement.pool_tokens);
+    assert_eq!(boundary_off.onboard, plain_off.onboard);
+    assert!(boundary_off.partial_expert_cache.is_none());
+    assert!(boundary_off.partial_cache_fallback.is_none());
+
+    // `P == 0` -> decode-sized workspace (`64`), latent `split_hot_shared = 64 * 1536 * 2`, 512-expert 8-word bitsets.
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let (admitted_inputs, adm) = admission::admit_with_boundary(
+            Experts::Fitq2(&launch),
+            base_inputs.clone(),
+            Onboard::Layers(0),
+            Some(512 * 1024),
+            replies,
+            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None },
+        )?;
+        let cache = adm.partial_expert_cache.as_ref().expect("partial_expert_cache");
+        assert_eq!(adm.onboard, 0);
+        assert_eq!(cache.workspace_rows, decode_rows as usize);
+        assert_eq!(cache.partial_layer_ids.len(), 41);
+        assert_eq!(cache.rtx_layers.len(), 41);
+        assert_eq!(cache.split.bitset_stride_bytes, 8 * 8, "512 experts -> 8 u64 words");
+        assert_eq!(
+            cache.split.split_hot_shared_bytes,
+            (decode_rows as u64) * (model.cfg.routed_expert_hidden as u64) * 2,
+            "split_hot_shared must size for routed_expert_hidden=1536, not hidden=3072"
+        );
+        assert_eq!(cache.online.is_some(), boundary.is_online());
+        if boundary.is_online() {
+            let gpu0_allocs = adm.solved.items(Location::coordinator(0))?;
+            assert!(gpu0_allocs.iter().any(|i| i.group == OWNER_PULL_AREA && i.bytes > 0));
+            // `re_admit_with_spark_engram` preserves `partial_expert_cache` and locks pool/onboard.
+            let (eng_inputs, eng_adm) = admission::re_admit_with_spark_engram(&admitted_inputs, &adm, req0.clone())?;
+            assert!(eng_inputs.engram_scratch_bytes > 0);
+            assert!(eng_adm.partial_expert_cache.is_some());
+            assert_eq!(eng_adm.onboard, adm.onboard);
+            assert_eq!(eng_adm.placement.pool_tokens, adm.placement.pool_tokens);
+        }
+    }
+
+    // `P == 2` -> full prefill workspace (`2048`), 2 whole-pinned + 39 partial layers.
+    let (_, adm_p2) = admission::admit_with_boundary(
+        Experts::Fitq2(&launch),
+        base_inputs.clone(),
+        Onboard::Layers(2),
+        Some(512 * 1024),
+        replies,
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None },
+    )?;
+    let cache_p2 = adm_p2.partial_expert_cache.as_ref().expect("P=2 partial_expert_cache");
+    assert_eq!(adm_p2.onboard, 2);
+    assert_eq!(cache_p2.workspace_rows, 2048);
+    assert_eq!(cache_p2.partial_layer_ids.len(), 39);
+    assert_eq!(cache_p2.rtx_layers.len(), 41);
+    assert!(cache_p2.online.is_some());
+
+    // Tight Spark VRAM (just 1 KiB above plain 2-Spark peak, NOT enough for `on` expert_export) ->
+    // falls back cleanly to `PartialCacheFallback::SparkCapacityShortfall` without failing `off` admission!
+    let pass1_spark_need: u64 = plain_off
+        .solved
+        .phases
+        .iter()
+        .filter(|pb| pb.budget == "spark0")
+        .map(|pb| pb.owned + pb.opaque)
+        .max()
+        .unwrap();
+    let spark_reserve = cuteafd_loader_placement::placement::reserve::spark();
+    let tight_spark_total = pass1_spark_need + spark_reserve + 1024;
+    let tight_inputs = gather_inputs(tight_spark_total, Some(512 * 1024))?;
+    let (_, tight_on) = admission::admit_with_boundary(
+        Experts::Fitq2(&launch),
+        tight_inputs,
+        Onboard::Layers(0),
+        Some(512 * 1024),
+        replies,
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None },
+    )?;
+    assert!(
+        tight_on.partial_expert_cache.is_none(),
+        "tight Spark VRAM ({tight_spark_total}) should not fit online export"
+    );
+    assert!(
+        matches!(
+            tight_on.partial_cache_fallback,
+            Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+        ),
+        "tight Spark VRAM must fall back with SparkCapacityShortfall, got: {:?}",
+        tight_on.partial_cache_fallback
+    );
+    Ok(())
+}

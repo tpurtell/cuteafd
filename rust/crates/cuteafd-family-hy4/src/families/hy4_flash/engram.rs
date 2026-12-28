@@ -710,6 +710,7 @@ mod tests {
             fused_mul1_head: false,
             target_prefill: None,
             fitq2: None,
+            partial_expert_cache: None,
         })
     }
 

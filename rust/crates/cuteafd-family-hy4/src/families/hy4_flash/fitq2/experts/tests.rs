@@ -51,7 +51,7 @@ impl Package {
 }
 
 /// The experts' programs beside `root/PROGRAMS.json`, as an export writes them.
-pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, routed: Fitq2RoutedPrograms, sparks: bool, rows: usize) {
+pub(in crate::families::hy4_flash) fn write_expert_programs(root: &Path, routed: Fitq2RoutedPrograms, sparks: bool, rows: usize) {
     let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("Hy4-flash has slot programs only") };
     let package = root.join("exl3").join(package_name(routed));
     let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
