@@ -1528,6 +1528,26 @@ struct DecodeLane {
 /// halves are ordered on the device ahead of the next step, so the commit is
 /// ready as soon as it is enqueued. A failed enqueue is fatal to the
 /// scheduler, and the engine's teardown drains every rank before release.
+/// What a verify round leaves of the requests that go on or whose turn is retained: a turn snapshot holds the KDA state
+/// and the drafter's context at the kept length, so a finished request commits its last rows to both as well.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Kept {
+    /// KDA slot, first verified row and kept rows.
+    commits: Vec<(i32, usize, usize)>,
+    context: Vec<ContextRow>,
+    requests: Vec<usize>,
+}
+
+impl Kept {
+    /// `rows` verified rows of request `index` from verify row `offset` on, at the places from `start` on.
+    fn keep(&mut self, index: usize, kda: i32, ring: Option<usize>, offset: usize, start: usize, rows: usize) {
+        self.commits.push((kda, offset, rows));
+        self.requests.push(index);
+        self.context.extend(ring.into_iter().flat_map(|slot|
+            (0..rows).map(move |r| ContextRow { tap_row: offset + r, slot, position: start + r })));
+    }
+}
+
 struct Commit<'r, 'e, 'a, 'q> {
     engine: &'e GlmfEngine<'a>,
     drafter: Option<&'e super::dspark::Drafter<'a>>,
@@ -1702,9 +1722,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     };
     let timer = Instant::now();
     let mut offset = 0;
-    let mut context = Vec::new();
-    let mut commits = Vec::new();
-    let mut kept = Vec::new();
+    let mut round = Kept::default();
     let caching = cache.enabled();
     let before: Vec<usize> = active.iter().map(|a| a.history.len()).collect();
     // Per request: rows executed, accepted inputs and whether verification stopped short of a miss.
@@ -1738,15 +1756,8 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         let committed = request.placement.len - start;
         verified[i] = (rows.len(), committed, history::finish_censored(finished, committed, rows,
             request.history.last().copied()));
-        // A turn snapshot captures the KDA state at the kept length: commit it too.
         if !finished || request.turn.is_some() {
-            commits.push((request.placement.slot, offset, committed));
-            kept.push(i);
-        }
-        if !finished {
-            if let Some(slot) = request.slot {
-                context.extend((0..committed).map(|r| ContextRow { tap_row: offset + r, slot, position: start + r }));
-            }
+            round.keep(i, request.placement.slot, request.slot, offset, start, committed);
         }
         offset += rows.len();
         let (drafted, accepted) = (rows.len() - 1, committed - 1);
@@ -1767,7 +1778,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         engine.seal_committed(&active.iter().zip(&starts).map(|(a, &start)| (&a.placement, start)).collect::<Vec<_>>())?;
     }
     let timer = Instant::now();
-    lanes::commit(&mut Commit { engine, drafter, spec, commits: &commits, context: &context, kept: &kept,
+    lanes::commit(&mut Commit { engine, drafter, spec, commits: &round.commits, context: &round.context, kept: &round.requests,
         active: &mut *active }).await?;
     if let Some(nextn) = nextn {
         // Only a successful refresh consumed the previous shifted suffix.
@@ -2213,7 +2224,7 @@ mod lane_tests {
 
 #[cfg(test)]
 mod ring_tests {
-    use super::{draft_capacity, take_ring};
+    use super::{draft_capacity, take_ring, ContextRow, Kept};
 
     #[test]
     fn rings_default_to_one_per_sequence_with_the_draft_batch_within_them() {
@@ -2225,6 +2236,18 @@ mod ring_tests {
         // Explicit rings stay as given.
         assert_eq!(draft_capacity(16, 16, Some(20)), (Some(20), 16));
         assert_eq!(draft_capacity(4, 16, Some(2)), (Some(2), 16));
+    }
+
+    #[test]
+    fn a_retained_turn_leaves_its_last_rows_to_the_ring_and_the_recurrent_state() {
+        let row = |tap_row, slot, position| ContextRow { tap_row, slot, position };
+        let mut round = Kept::default();
+        // Request 0 goes on after 2 of its 4 rows, request 2 ended after 3 and keeps its turn, request 3 has no ring.
+        round.keep(0, 5, Some(1), 0, 100, 2);
+        round.keep(2, 7, Some(0), 6, 2047, 3);
+        round.keep(3, 4, None, 9, 30, 1);
+        assert_eq!(round, Kept { commits: vec![(5, 0, 2), (7, 6, 3), (4, 9, 1)], requests: vec![0, 2, 3],
+            context: vec![row(0, 1, 100), row(1, 1, 101), row(6, 0, 2047), row(7, 0, 2048), row(8, 0, 2049)] });
     }
 
     #[test]
