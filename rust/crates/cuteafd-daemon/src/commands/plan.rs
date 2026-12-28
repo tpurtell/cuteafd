@@ -75,6 +75,10 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
             .to_string(),
         });
     }
+    args.expert_swap_boundary.validate_step2().map_err(|error| PlanError::InvalidOption {
+        option: "--expert-swap-boundary",
+        reason: error.to_string(),
+    })?;
     let mut options = PlanOptions {
         lfm3_kv: args.kv.lfm3,
         fp8_prefill: args.fp8_prefill.clone(),
@@ -135,6 +139,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 host_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Host),
                 force_gpu_embedding: args.embedding_placement == Some(crate::shared::token_io::EmbedPlacement::Gpu),
                 onboard: args.rtx_expert_layers,
+                expert_swap_boundary: args.expert_swap_boundary,
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 prefill_rows: args.prefill_rows,
@@ -9947,5 +9952,44 @@ mod tests {
         post_args.card_memory_sample_label = Some("/host/post.log".into());
         let err = options(&post_args).unwrap_err().to_string();
         assert!(err.contains("PostLoad") && err.contains("/host/post.log"), "{err}");
+    }
+
+    #[test]
+    fn plan_options_threads_expert_swap_boundary_and_rejects_unsupported_families() {
+        use clap::Parser;
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_loader_placement::plan::testing::{write_v41_exl3_hub, V41_EXL3_MAX};
+
+        // CLI `--expert-swap-boundary static` threads into `LayoutOptions`.
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+            "--expert-swap-boundary", "static",
+        ]).unwrap();
+        let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+        let opts = options(&parsed).unwrap();
+        assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, ExpertSwapBoundary::Static);
+
+        // `on` fails closed cleanly even without `--layout`.
+        let mut on_args = parsed.clone();
+        on_args.layout = false;
+        on_args.expert_swap_boundary = ExpertSwapBoundary::On;
+        let on_err = options(&on_args).unwrap_err().to_string();
+        assert!(on_err.contains("online swapping is not yet enabled"), "{on_err}");
+
+        // Non-GLM-Flash family (DeepSeek V4.1) refuses `EXPERT_SWAP_BOUNDARY=static` fail-closed
+        // rather than silently planning `off`.
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        let mut v41_args = args(&snapshot, 2, false);
+        v41_args.rtx = 1;
+        v41_args.expert_swap_boundary = ExpertSwapBoundary::Static;
+        let v41_opts = options(&v41_args).unwrap();
+        let report = cuteafd_loader::plan::plan(&snapshot, &v41_opts).unwrap();
+        assert!(!report.placement_supported, "V4.1 must refuse static boundary in plan");
+        assert!(
+            report.hints.iter().any(|h| h.what.contains("EXPERT_SWAP_BOUNDARY=static")),
+            "expected static boundary refusal hint, got: {:?}",
+            report.hints
+        );
     }
 }

@@ -2741,7 +2741,9 @@ impl<'a> GlmfEngine<'a> {
             usize::try_from(cache.split_hot_shared_bytes)?,
             Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
         )?;
-        let trace = if std::env::var_os("CUTEAFD_EXPERT_STATIC_TRACE").is_some() {
+        let trace = if std::env::var_os("CUTEAFD_EXPERT_STATIC_TRACE")
+            .is_some_and(|value| value == "1")
+        {
             Some(RefCell::new(StaticPartialTrace::new(self.library)?))
         } else {
             None

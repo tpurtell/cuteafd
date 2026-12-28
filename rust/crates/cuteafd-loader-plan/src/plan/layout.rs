@@ -270,6 +270,8 @@ pub struct LayoutOptions {
     pub workspace_manifest: Option<std::path::PathBuf>,
     /// Per-GPU budget for resident weights (`--coordinator-weight-budget-gib`).
     pub weight_budget_bytes: u64,
+    /// Opt-in `#1520` expert residency boundary (`EXPERT_SWAP_BOUNDARY=off|static`, default `off`).
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
 }
 
 impl LayoutOptions {
@@ -530,6 +532,7 @@ impl Default for LayoutOptions {
             glmf_kda_fp32_partials: false,
             workspace_manifest: None,
             weight_budget_bytes: u64::MAX,
+            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
         }
     }
 }
