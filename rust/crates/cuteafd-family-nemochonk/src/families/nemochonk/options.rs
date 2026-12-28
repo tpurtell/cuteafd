@@ -42,7 +42,8 @@ pub struct Args {
     /// Core View (`original`, `k8-compact`, `k6-compact`, or `fp8-compact`).
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original", value_parser = parse_core_view)]
     pub core_view: CoreView,
-    /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
+    /// `EXL3_PREFILL`: `auto` prefills the routed experts of a FITQ 2.0 checkpoint in INT8 on RTX and Sparks where the
+    /// build has the programs. Use `exact` for 16 bits, or force `rtx:int8`. The dense core prefills at 16 bits.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
     /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and the experts on RTX and Sparks.
@@ -233,8 +234,8 @@ pub fn resolve_for_checkpoint(
 
 /// Resolve NemoChonk launch options against a selected [`CheckpointView`], supporting
 /// plain MXFP4, Multi-Core (`cuteafd-mc.json`), and native FITQ 2.0 checkpoints (per-matrix
-/// core codes, `CORE_VIEW != original` refused, three-state `a8_block_size` and
-/// `#31367` Spark A16 auto / forced-A8 refusal).
+/// core codes, `CORE_VIEW != original` refused, three-state `a8_block_size`, and INT8 prefill of the routed experts
+/// where the request names it: `serve::checked` resolves `auto` against the installed bank).
 pub fn resolve_for_checkpoint_view(
     args: &Args,
     cfg: &NemoChonkConfig,
@@ -1146,53 +1147,35 @@ pub(super) mod tests {
                 );
             }
 
-            // Forced A8 MUST fail closed across all three a8_block_size states (#31367),
-            // with exact diagnostic separation: WholeToken (Some(None)) and Block(64) fail
-            // at require_a8 ("A8 requires a8_block_size=128"), while Default (None) and
-            // Block(128) pass require_a8 and hit NemoChonk's downstream ungated / dense-core
-            // refusal.
-            for bad_prefill in [
+            // A named INT8 needs 128-wide activation blocks (`null` and 64 refuse it). With them the routed experts
+            // take it, on the cards and on Sparks, and the dense core refuses it.
+            for named in [
                 "int8",
                 "core:int8,rtx:exact",
                 "core:exact,sparks:int8",
                 "core:exact,rtx:int8",
             ] {
-                let err = resolve_for_checkpoint_view(
-                    &parse(&["--host-cache-bytes", "0", "--exl3-prefill", bad_prefill]),
+                let result = resolve_for_checkpoint_view(
+                    &parse(&["--host-cache-bytes", "0", "--exl3-prefill", named]),
                     &cfg,
                     &view,
                     true,
                     2,
                     &fitq2_backend,
-                )
-                .unwrap_err();
-                let OptionError::Exl3Prefill(inner) = err else {
-                    panic!(
-                        "core={core_code} a8={a8_opt:?} {bad_prefill}: expected Exl3Prefill refusal, got {err:?}"
-                    );
+                );
+                let label = format!("core={core_code} a8={a8_opt:?} {named}");
+                let refusal = |result: Result<Resolved, OptionError>| match result {
+                    Err(OptionError::Exl3Prefill(inner)) => inner.to_string(),
+                    other => panic!("{label}: expected Exl3Prefill refusal, got {other:?}"),
                 };
-                let msg = inner.to_string();
                 if matches!(a8_opt, Some(None) | Some(Some(64))) {
-                    assert!(
-                        msg.contains("A8 requires a8_block_size=128"),
-                        "core={core_code} a8={a8_opt:?} {bad_prefill}: expected require_a8 diagnostic, got: {msg}"
-                    );
+                    let msg = refusal(result);
+                    assert!(msg.contains("A8 requires a8_block_size=128"), "{label}: {msg}");
+                } else if named == "core:int8,rtx:exact" {
+                    let msg = refusal(result);
+                    assert!(msg.contains("needs an int8 dense core"), "{label}: {msg}");
                 } else {
-                    assert!(
-                        !msg.contains("a8_block_size=128"),
-                        "core={core_code} a8={a8_opt:?} {bad_prefill}: should pass require_a8, got: {msg}"
-                    );
-                    if bad_prefill == "core:int8,rtx:exact" {
-                        assert!(
-                            msg.contains("needs an int8 dense core"),
-                            "core={core_code} a8={a8_opt:?} {bad_prefill}: expected dense-core refusal, got: {msg}"
-                        );
-                    } else {
-                        assert!(
-                            msg.contains("ungated FITQ") && msg.contains("A16 only"),
-                            "core={core_code} a8={a8_opt:?} {bad_prefill}: expected ungated A16-only refusal, got: {msg}"
-                        );
-                    }
+                    assert_eq!(result.unwrap().routed_prefill, fitq_prefill::Policy::Int8, "{label}");
                 }
             }
         }

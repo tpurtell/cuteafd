@@ -105,7 +105,7 @@ impl RoutedBank {
         let spark_prefill = if sparks == 0 { Policy::Exact } else {
             // A Spark without local layouts here checks its own INT8 programs when it loads.
             let spark_ships_a8 = !sparks_installed || bank_ships_a8(prefill, spark_dirs(), &capacities)?;
-            prefill.routed_for_spark_slots(true, spark_ships_a8)?
+            prefill.routed_for_spark_slots(spark_ships_a8)?
         };
 
         // The cards' layout is checked even when the Sparks hold every layer: it fixes the tile order.
@@ -184,7 +184,7 @@ impl RoutedBank {
         let capacities = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(self.rows)?;
         let spark_dirs = (0..self.sparks).map(|rank| self.spark_dir(rank));
         let ships = !self.sparks_installed || bank_ships_a8(prefill, spark_dirs, &capacities)?;
-        prefill.routed_for_spark_slots(true, ships)
+        prefill.routed_for_spark_slots(ships)
     }
 
     /// The programs of every card.

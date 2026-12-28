@@ -149,6 +149,7 @@ pub(super) struct Runtime<'r, 'a> {
     pub onboard_layers: usize,
     /// Whether routed experts run on the cards (onboarded layers, or the drafter's EXL3 experts) and on Sparks.
     pub rtx_experts: bool,
+    pub rtx_trunk_experts: bool,
     pub spark_experts: bool,
     pub vision_placement: Option<EncoderPlacement>,
     pub media_encoder: crate::shared::qwen::Encoder,
@@ -510,7 +511,7 @@ pub(super) fn plan_fitq2_spark_admission(
         width,
         &model.executions,
         &catalog.routed_backend(),
-        programs.decode,
+        programs,
     )?;
     let mut per_rank_plans = Vec::with_capacity(world);
     for rank in 0..world {
@@ -1053,8 +1054,10 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
-    // The preloaded modules are the ones the routed executions bind: INT8 decode programs where the launch resolved them.
+    // The preloaded modules are the ones the routed executions bind: INT8 decode programs where the launch resolved
+    // them, and the trunk's INT8 prefill programs in place of its 16-bit ones. The drafter binds no prefill program.
     let rtx_selection = rtx_selection(&resolved);
+    let trunk_prefill = Exl3Prefill::from(resolved.routed_prefill);
     let mut trunk_fitq2_plan = None;
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
@@ -1244,20 +1247,22 @@ pub(super) fn with_runtime<T>(
             if let Some(rows) = preload_plan.trunk_exl3_rows {
                 let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
                 if ranks == 1 && rank == 0 {
-                    preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules(
+                    preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules_with_prefill(
                         devices[0],
                         pkg,
                         rows,
                         geom,
                         rtx_selection,
+                        trunk_prefill,
                     )?);
                 } else if ranks == 2 {
-                    preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules(
+                    preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules_with_prefill(
                         devices[rank],
                         pkg,
                         rows,
                         geom,
                         rtx_selection,
+                        trunk_prefill,
                     )?);
                 }
             }
@@ -1912,6 +1917,7 @@ pub(super) fn with_runtime<T>(
         prefix: &prefix,
         onboard_layers: placed.onboard_layers,
         rtx_experts: placed.onboard_layers > 0 || (drafting && mtp_is_exl3),
+        rtx_trunk_experts: placed.onboard_layers > 0,
         spark_experts: !peers.is_empty() && placed.onboard_layers < trunk_sublayers.len(),
         vision_placement,
         media_encoder: media.encoder,
@@ -1957,6 +1963,7 @@ pub(super) fn serve(
             host_prefix: runtime.adapter.shape().host_prefix_bytes > 0,
             fitq_decode: runtime.resolved.fitq_decode,
             rtx_experts: runtime.rtx_experts,
+            rtx_trunk_experts: runtime.rtx_trunk_experts,
             spark_experts: runtime.spark_experts,
         };
         let ready_media = ReadyMedia {
@@ -5227,7 +5234,7 @@ mod tests {
             let installed = resolve_fitq2_spark_exl3_workspaces(
                 &cfg, &catalog, *codebook, tiers, 2, &executions, resolved.fitq_prefill, resolved.fitq_decode, &manifest,
             )?.context("missing SM121 TP2 layouts")?;
-            let offline = workspace::spark_exl3_workspace(&cfg, geometry.intermediate / 2, &executions, &backend, programs.decode)?;
+            let offline = workspace::spark_exl3_workspace(&cfg, geometry.intermediate / 2, &executions, &backend, programs)?;
             assert_eq!(installed, [offline; 2]);
             let endpoint = SparkEndpoint { capacity: executions.capacity(), ingress: SparkIngress::Bf16,
                 ring_depth: None, partial_reply_bytes: None };
@@ -5328,7 +5335,7 @@ mod tests {
         let (expected_device, expected_pinned) = (339_411_872u64, 665_600u64);
         let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3, Policy::Exact)?;
         let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
-        let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend, Policy::Exact)?;
+        let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend, Policy::Exact.into())?;
         assert_eq!(
             (expected_ws.device_bytes, expected_ws.pinned_bytes),
             (expected_device, expected_pinned),
@@ -5569,6 +5576,121 @@ mod tests {
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("RtxSelectionPolicy::").count(), 0);
         assert_eq!(startup.matches("                        rtx_selection,\n").count(), 3);
+        Ok(())
+    }
+
+    /// `EXL3_PREFILL=rtx:int8` reaches the cards: the trunk's preload, its routed workspace and the bank check before
+    /// the mount take the `m<capacity>-a8` programs in place of the 16-bit prefill programs, which such a launch does
+    /// not read at all, for a class M and a class X package. The drafter binds decode programs only and is the same
+    /// under both. A missing INT8 prefill program, or a 16-bit one under its name, stops startup.
+    #[test]
+    fn fitq2_startup_int8_prefill_selects_the_int8_prefill_programs_and_no_16_bit_ones() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            add_synthetic_nemochonk_fitq2_a8_prefill_exports, nano_params_json,
+            write_fitq2_nemochonk_snapshot_with_sha, write_synthetic_nemochonk_fitq2_program_bank,
+            Fitq2BankFixtureOpts, Fitq2FixtureOpts,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use sha2::{Digest, Sha256};
+
+        const PREFILL: [u32; 5] = [256, 1024, 2048, 2752, 4096];
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        for (codes, class) in [(vec!["fq2p5", "fq3p5"], SlotClass::M), (vec!["fq5", "fq5p5"], SlotClass::X)] {
+            let snap_dir = tempfile::tempdir()?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(snap_dir.path(), &nano_params_json(),
+                &Fitq2FixtureOpts { routed_codes: codes, ..Default::default() }, &sha);
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let geom = recipe::geometry(&cfg);
+            let moe_layers = cfg.moe_blocks().len();
+            for ranks in [1usize, 2] {
+                let label = format!("class {class:?}, {ranks} RTX");
+                let cat = fitq2::Fitq2Catalog::open(&cfg, &view, ranks)?;
+                assert_eq!(cat.routed.class, class, "{label}");
+                let bank_dir = tempfile::tempdir()?;
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank_dir.path(), &cfg, &cat,
+                    &Fitq2BankFixtureOpts { rtx_worlds: vec![ranks], ..Default::default() });
+                add_synthetic_nemochonk_fitq2_a8_prefill_exports(bank_dir.path(), &cfg, &cat);
+                let resolve = |prefill: &str| -> Result<Resolved> {
+                    let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--vision", "off",
+                        "--exl3-decode", "exact", "--exl3-prefill", prefill])?.args;
+                    Ok(options::resolve_for_checkpoint_view(&args, &cfg, &view, cat.has_mtp, 0, &cat.routed_backend())?)
+                };
+                let (exact, int8) = (resolve("exact")?, resolve("rtx:int8")?);
+                assert_eq!((exact.routed_prefill, int8.routed_prefill), (Policy::Exact, Policy::Int8), "{label}");
+
+                // 1. The trunk's preload names one directory for each capacity: the INT8 one above 128 rows.
+                assert_eq!((Exl3Prefill::from(exact.routed_prefill), Exl3Prefill::from(int8.routed_prefill)),
+                    (Exl3Prefill::A16, Exl3Prefill::A8), "{label}");
+                let programs = routed_programs(&int8);
+                assert_eq!((programs.prefill, programs.decode), (Policy::Int8, Policy::Exact), "{label}");
+                for capacity in PREFILL {
+                    assert_eq!((programs.export(capacity), routed_programs(&exact).export(capacity)),
+                        (format!("m{capacity}-a8"), format!("m{capacity}")), "{label}");
+                }
+                assert_eq!(programs.export(64), "m64", "{label}");
+
+                // 2. The routed workspaces: smaller for the trunk, and the drafter's does not change.
+                let trunk_pkg = fitq2::fitq2_layout_directory(&manifest, None, &cfg,
+                    cat.routed_manifest.decoder_tiers(), &format!("rtx-tp{ranks}"))?;
+                let mtp_pkg = fitq2::fitq2_layout_directory(&manifest, None, &cfg,
+                    cat.routed_manifest.draft_decoder_tiers(), "rtx-tp1")?;
+                let plan = |resolved: &Resolved| {
+                    plan_fitq2_routed_startup(resolved, geom, ranks, Some(&trunk_pkg), 4096, Some(&mtp_pkg))
+                };
+                let (exact_plan, int8_plan) = (plan(&exact)?, plan(&int8)?);
+                let (_, trunk_ws, trunk_int8) = int8_plan.trunk.expect("the trunk's startup plan");
+                let (_, _, trunk_exact) = exact_plan.trunk.expect("the trunk's startup plan at 16 bits");
+                assert_eq!(trunk_ws.policy.prefill, Policy::Int8, "{label}");
+                assert!(trunk_int8.scratch < trunk_exact.scratch, "{label}: {} >= {}", trunk_int8.scratch, trunk_exact.scratch);
+                let (_, _, mtp_int8) = int8_plan.mtp.expect("the drafter's startup plan");
+                let (_, _, mtp_exact) = exact_plan.mtp.expect("the drafter's startup plan at 16 bits");
+                assert_eq!(mtp_int8, mtp_exact, "{label}");
+
+                // 3. The bank check before the mount, with every expert layer and the drafter on the cards.
+                let gate = |resolved: &Resolved| {
+                    let request = fitq2_program_bank_request(&manifest, ranks, 0, moe_layers, true, resolved);
+                    assert_eq!(request.fitq_prefill, resolved.fitq_prefill);
+                    gate_fitq2_native_before_mount(&cfg, &cat, &request, Fitq2RoutedPlacementCheck {
+                        has_legacy_expert_catalog: false,
+                        drafting: true,
+                        mtp_is_exl3: true,
+                    })
+                };
+                gate(&int8)?;
+                gate(&exact)?;
+
+                // 4. A missing m2752-a8 stops the workspace planning and the bank check; 16 bits passes.
+                let m2752 = trunk_pkg.join("m2752-a8");
+                let aside = bank_dir.path().join("m2752-a8.aside");
+                std::fs::rename(&m2752, &aside)?;
+                assert!(plan(&int8).is_err() && gate(&int8).is_err(), "{label}: missing m2752-a8");
+                plan(&exact)?;
+                gate(&exact)?;
+                // 5. So does a 16-bit program under its name.
+                std::fs::create_dir_all(m2752.join("routes"))?;
+                for file in ["libcuteafd_exl3.so", "trellis_lut.bin", "routes/v41_exl3_routes.json", "routes/libv41_exl3_routes.so"] {
+                    std::fs::copy(aside.join(file), m2752.join(file))?;
+                }
+                std::fs::copy(trunk_pkg.join("m2752/v41_exl3.json"), m2752.join("v41_exl3.json"))?;
+                let refused = format!("{:#}", gate(&int8).expect_err("a 16-bit m2752-a8"));
+                assert!(refused.contains("is not an int8 prefill program"), "{label}: {refused}");
+                std::fs::remove_dir_all(&m2752)?;
+                std::fs::rename(&aside, &m2752)?;
+
+                // 6. An INT8 launch reads no 16-bit prefill program: without them it plans and passes the bank check.
+                for capacity in PREFILL {
+                    std::fs::remove_dir_all(trunk_pkg.join(format!("m{capacity}")))?;
+                }
+                plan(&int8)?;
+                gate(&int8)?;
+                assert!(plan(&exact).is_err() && gate(&exact).is_err(), "{label}: 16 bits without its prefill programs");
+            }
+        }
+        // The trunk's two preloads take the resolved prefill; the drafter's binds decode programs only.
+        let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
+        assert_eq!(startup.matches("_with_prefill(").count(), 2);
+        assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 2);
         Ok(())
     }
 }

@@ -685,11 +685,16 @@ impl Manifest {
                 ensure!(contract.broadcast_suh != contract.shared_fc1_rotation,
                     "FITQ WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
                      PerExpertGU");
-                // Separate rows are the RTX coordinator's programs, the shared row the Spark
-                // workers' (#830; SM120 only as a loopback build).
+                // Three forms. Separate rows with a separate sum are the RTX coordinator's programs. A Spark's core
+                // finalizes the BF16 sums itself: over the shared row for gated experts (#830; SM120 only as a
+                // loopback build), over separate rows for ungated ones, whose kernel has no shared row (#1477).
                 if contract.shared_fc1_rotation {
                     ensure!(matches!(self.compute, Some([12, 0 | 1])) && self.output_dtype == "bf16",
                         "FITQ WS A8 with a shared FC1 row requires the Spark BF16 contract");
+                } else if self.compute == Some([12, 1]) {
+                    ensure!(!self.is_gated() && self.output_dtype == "bf16" && contract.in_kernel_finalize,
+                        "FITQ WS A8 with separate FC1 rows on a Spark requires ungated experts and BF16 sums \
+                         finalized in the core");
                 } else {
                     ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
                         && !contract.in_kernel_finalize,
@@ -4547,8 +4552,30 @@ mod tests {
             spark["fitq_ws_a8"][key] = value;
         }
         assert!(check(spark.clone())?.fitq_ws_a8()?.unwrap().shared_fc1_rotation);
-        spark["activation"] = "clamped_relu2".into();
-        assert!(check(spark).is_err(), "ungated experts have no Spark INT8 prefill");
+        // Ungated experts have one projection: the Spark program keeps separate rows, and still finalizes in the core.
+        let mut ungated = spark.clone();
+        ungated["activation"] = "clamped_relu2".into();
+        assert!(check(ungated.clone()).is_err(), "ungated experts have no shared FC1 row");
+        ungated["fitq_ws_a8"]["shared_fc1_rotation"] = false.into();
+        ungated["fitq_ws_a8"]["broadcast_suh"] = true.into();
+        let contract = check(ungated.clone())?.fitq_ws_a8()?.unwrap().clone();
+        assert!(contract.in_kernel_finalize && contract.broadcast_suh && !contract.shared_fc1_rotation);
+        // No other program takes that form: gated experts on a Spark, FP32 sums, or a separate sum.
+        let refused: [(&str, fn(&mut serde_json::Value)); 4] = [
+            ("gated", |m| { m.as_object_mut().unwrap().remove("activation"); }),
+            ("FP32 sums", |m| m["output_dtype"] = "fp32".into()),
+            ("a separate sum", |m| {
+                m["fitq_ws_a8"]["in_kernel_finalize"] = false.into();
+                m["fitq_ws_a8"]["sum_input"] = serde_json::json!({"buffer": "workspace",
+                    "offset_bytes": super::super::fitq_ws_a8::SUM_INPUT_OFFSET});
+            }),
+            ("SM120", |m| m["compute"] = serde_json::json!([12, 0])),
+        ];
+        for (what, edit) in refused {
+            let mut manifest = ungated.clone();
+            edit(&mut manifest);
+            assert!(check(manifest).is_err(), "{what}");
+        }
         Ok(())
     }
 

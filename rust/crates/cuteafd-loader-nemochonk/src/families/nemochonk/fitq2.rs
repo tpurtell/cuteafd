@@ -13,8 +13,8 @@
 //!   rotation per C11 `#1033`) and `U32` sign bitsets validated on every linear record.
 //! - Optional `cuteafd.json` `reply_ref` keyed strictly by trunk decoder `block_idx`
 //!   (`0..cfg.blocks.len()`, excluding MTP, rejecting consolidated sublayer indices; `#31478`).
-//! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`) exposed for `#31367`
-//!   Spark A16 auto / forced-A8 refusal.
+//! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`): INT8 prefill and decode need 128-wide
+//!   activation blocks (`#31367`, `#1477`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1552,7 +1552,8 @@ fn verify_fitq2_routed_compute_and_output_dtype(
 /// - `hidden == expert_latent_dim`, `experts == num_experts`, `top_k == num_experts_per_tok`
 /// - optional exact `intermediate` and exact `compute` (`[12, 0]` RTX FP32 output / `[12, 1]` Spark BF16 output)
 /// - `bits == tiers` in kernel order
-/// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
+/// - `#31367` + `a8_block_size` enforcement: a 16-bit program unless `requested` names INT8 for the routed
+///   experts and the manifest's capacity is a prefill one.
 pub fn verify_fitq2_routed_manifest(
     manifest: &Value,
     cfg: &NemoChonkConfig,
@@ -1671,10 +1672,33 @@ pub fn verify_fitq2_routed_manifest_for(
     } else {
         fitq_prefill::check_a8_form(manifest)?;
         let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+        // Without a capacity to place the export, only a 16-bit program passes.
+        let expect_a8 = expected_capacity.or(manifest_cap).is_some_and(|cap| policy.routed_a8(cap));
         ensure!(
-            !is_a8,
-            "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+            is_a8 == expect_a8,
+            "NemoChonk FITQ 2.0 routed manifest {} an int8 prefill program ({}={requested})",
+            if is_a8 { "is" } else { "is not" },
+            fitq_prefill::KEY
         );
+        if is_a8 {
+            // Ungated experts have one projection: the kernel has no shared FC1 row for them, on the cards or on
+            // a Spark. The engine's manifest check holds the rest of the `fitq_ws_a8` record.
+            let contract = manifest
+                .get("fitq_ws_a8")
+                .filter(|record| record.is_object())
+                .context("NemoChonk FITQ 2.0 int8 prefill manifest lacks its fitq_ws_a8 record")?;
+            ensure!(
+                contract.get("shared_fc1_rotation").is_none_or(|shared| shared == false)
+                    && contract["broadcast_suh"] == true,
+                "NemoChonk FITQ 2.0 int8 prefill reads one SUH row for every expert and has no shared FC1 row"
+            );
+            if let Some(compute) = expected_compute {
+                ensure!(
+                    contract["in_kernel_finalize"] == (compute == [12, 1]),
+                    "NemoChonk FITQ 2.0 int8 prefill finalizes its sums in the core on a Spark and after it on a card"
+                );
+            }
+        }
     }
     let act = manifest
         .get("activation")
@@ -2687,6 +2711,55 @@ impl Fitq2Catalog {
             (a, b) => a.or(b),
         };
         Ok(fitq_decode::Decision { decode: Decode { core, routed }, why_exact })
+    }
+
+    /// Resolve `EXL3_PREFILL` before sizing, for the planner and a directly started server, after
+    /// [`Self::resolve_decode`]. The request this returns is the one every later check takes: its routed part names
+    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core 16 bits (NemoChonk has no INT8 one).
+    /// `auto` runs INT8 where the installed bank holds the `m<capacity>-a8` programs of this launch (`rows`: the
+    /// most rows one expert batch has): in the cards' layout, and in the Sparks' when this build holds them. A
+    /// separate SM121 build checks the sealed mode on each worker. A layout with only some of the programs is
+    /// refused. Without an installed bank `auto` stays at 16 bits and an explicit `int8` is taken as asked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_prefill(
+        &self,
+        cfg: &NemoChonkConfig,
+        request: fitq_prefill::Request,
+        manifest_path: Option<&Path>,
+        gpus: usize,
+        sparks: usize,
+        rows: usize,
+        decode: fitq_decode::Decode,
+    ) -> Result<fitq_prefill::Request> {
+        use cuteafd_loader_plan::plan::fitq_bank::{bank_ships_a8, package_root_beside};
+        use fitq_prefill::{Mode, Policy, Request};
+        let asked = |request| {
+            crate::placement::families::nemochonk::check_fitq2_prefill(request, &self.routed_backend(), Some(self.a8_block))
+        };
+        // Explicit choices are checked as asked: the activation blocks, and the dense core.
+        asked(request)?;
+        let request = request.for_a8_block(self.a8_block)?;
+        let programs = RoutedPrograms { prefill: Policy::Int8, decode: decode.routed, c6_decode: false };
+        let geometry = crate::placement::families::nemochonk::geometry(cfg);
+        let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), rows.max(1))?;
+        let policy = match manifest_path {
+            // A launch that binds no prefill capacity needs no program.
+            Some(path) if request.routed() != Request::Exact && capacities.iter().any(|&c| Policy::Int8.routed_a8(c)) => {
+                let family = crate::plan::families::nemochonk::exl3_package_family(cfg)
+                    .context("unknown NemoChonk routed geometry")?;
+                let trunk = package_root_beside(
+                    path,
+                    &Exl3Codebook::FitqF32.package_name(family, self.routed_manifest.decoder_tiers()),
+                )?;
+                // The Sparks' layouts count where this build holds them.
+                let local = sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)?;
+                let layouts = std::iter::once(format!("rtx-tp{gpus}"))
+                    .chain((0..if local { sparks } else { 0 }).map(|rank| format!("tp{sparks}-rank{rank}")));
+                request.routed_for_spark_slots(bank_ships_a8(request, layouts.map(|layout| trunk.join(layout)), &capacities)?)?
+            }
+            _ => asked(request)?,
+        };
+        Ok(Request::of(Mode::Exact, if policy == Policy::Int8 { Mode::Int8 } else { Mode::Exact }))
     }
 
     fn check_dense_decode_bank(

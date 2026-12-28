@@ -396,16 +396,26 @@ fn nemochonk_ungated_clamped_relu2_fitq2_slot_manifest_and_residency_contract() 
     Exl3Execution::validate_artifact(&spark_m256)?;
     Exl3Execution::validate_planned_residency(&spark_m256, &residency, geom)?;
 
-    // 2. SM120 coordinator FITQ Q WS A8 with broadcast_suh=true is accepted; a Spark's shared_fc1_rotation=true is refused!
+    // 2. INT8 prefill reads one SUH row for every expert, on a card (FP32 sums, finalized after the kernel) and on a
+    //    Spark (BF16 sums, finalized in the kernel). A shared FC1 row is for gated experts only.
     let a8_ok = tmp.path().join("rtx/m256-a8");
     write_manifest(&a8_ok, [12, 0], 256, SlotKernel::A8Prefill)?;
     Exl3Execution::validate_artifact(&a8_ok)?;
     Exl3Execution::validate_planned_residency(&a8_ok, &residency, geom)?;
 
-    let a8_shared = tmp.path().join("spark/m256-a8-bad");
-    let shared = write_manifest(&a8_shared, [12, 1], 256, SlotKernel::A8Prefill)?;
-    assert_eq!(shared["fitq_ws_a8"]["shared_fc1_rotation"], true);
-    let err = Exl3Execution::validate_artifact(&a8_shared).unwrap_err().to_string();
+    let a8_spark = tmp.path().join("spark/m256-a8");
+    let spark = write_manifest(&a8_spark, [12, 1], 256, SlotKernel::A8Prefill)?;
+    let contract = &spark["fitq_ws_a8"];
+    assert_eq!((&contract["broadcast_suh"], &contract["shared_fc1_rotation"], &contract["in_kernel_finalize"]),
+        (&true.into(), &false.into(), &true.into()));
+    Exl3Execution::validate_artifact(&a8_spark)?;
+    Exl3Execution::validate_planned_residency(&a8_spark, &residency, geom)?;
+
+    let mut shared = spark;
+    shared["fitq_ws_a8"]["broadcast_suh"] = false.into();
+    shared["fitq_ws_a8"]["shared_fc1_rotation"] = true.into();
+    std::fs::write(a8_spark.join("v41_exl3.json"), serde_json::to_vec(&shared)?)?;
+    let err = Exl3Execution::validate_artifact(&a8_spark).unwrap_err().to_string();
     assert!(err.contains("ungated FITQ WS A8 does not support shared_fc1_rotation"), "{err}");
 
     // 3. Wrong swiglu_limit (null instead of 16.0) fails planned residency check cleanly.

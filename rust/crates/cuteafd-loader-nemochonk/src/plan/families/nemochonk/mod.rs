@@ -1197,7 +1197,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
-                        how: "NemoChonk ungated clamped_relu2 FITQ 2.0 routed experts and dense core run A16 only; set EXL3_PREFILL=auto or exact.".into(),
+                        how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. The dense core prefills at 16 bits.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));
@@ -1328,7 +1328,7 @@ impl Family for NemoChonk {
                     decode_rows: outcome.decode_rows,
                     prefill_rows: outcome.prefill_rows,
                     prefill_waves: outcome.prefill_waves,
-                    fitq_prefill: effective_prefill,
+                    fitq_prefill: outcome.fitq_prefill,
                     fitq_decode: effective_decode,
                 },
             ),

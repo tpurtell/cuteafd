@@ -153,10 +153,9 @@ pub fn check_spark_reply_backend(
     Ok(())
 }
 
-/// Resolve and validate `EXL3_PREFILL` for NemoChonk (#31367):
-/// - `auto` selects Spark A16 (`Policy::Exact`) for ungated NemoChonk experts.
-/// - `int8` / `rtx:int8` / `sparks:int8` is refused wherever routed A8 is unsupported
-///   (including all ungated NemoChonk experts).
+/// Resolve and validate `EXL3_PREFILL` for NemoChonk checkpoints without a FITQ 2.0 `a8_block_size` (#31367):
+/// - `auto` selects A16 (`Policy::Exact`).
+/// - `int8` / `rtx:int8` / `sparks:int8` is refused for MXFP4, MCG and MUL1 experts, which have no INT8 programs.
 /// - `core:int8` is refused because NemoChonk has no dense INT8 core path.
 /// - `exact` is always `Policy::Exact`.
 pub fn check_exl3_prefill(
@@ -166,16 +165,16 @@ pub fn check_exl3_prefill(
     check_fitq2_prefill(request, routed, None)
 }
 
-/// Resolve and validate `EXL3_PREFILL` for native FITQ 2.0 NemoChonk checkpoints (#31367),
-/// enforcing the checks in this exact order:
+/// Validate `EXL3_PREFILL` for native FITQ 2.0 NemoChonk checkpoints (#31367, #1477) and name what the routed
+/// experts run, on the cards and on Sparks alike. The checks, in this order:
 /// 1. Three-state FITQ 2.0 `a8_block_size` contract (`A8Block::require_a8`): whenever any
 ///    part (`core` or `routed`) asks for `Int8`, `Default` (omitted) and `Block(128)` pass
 ///    the block-size check while `WholeToken` (`null`) and `Block(n != 128)` fail closed
 ///    immediately with `"A8 requires a8_block_size=128"`.
-/// 2. Routed A16-only / ungated check (`routed_for_spark_slots(gated = false, ...)` for FITQ 2.0,
-///    `routed_for_spark_tiers(..., is_gated = false, ...)` for MCG / MUL1):
-///    `auto` / `exact` resolve to `Policy::Exact` (A16), whereas routed `int8` fails closed
-///    because NemoChonk's ungated clamped-ReLU^2 routed experts run A16 only.
+/// 2. Routed experts: a FITQ 2.0 slot package runs INT8 prefill where the request names it. An automatic part
+///    stays at 16 bits until `Fitq2Catalog::resolve_prefill` has found the installed programs and names INT8, as
+///    `check_fitq2_decode` does for decode. MCG and MUL1 experts (`routed_for_spark_tiers(..., is_gated = false,
+///    ...)`) run A16 only and refuse `int8`.
 /// 3. Dense-core check: explicit `core:int8` fails closed on every NemoChonk checkpoint
 ///    (plain, MC, and native FITQ 2.0 alike) because NemoChonk has no INT8 dense core.
 pub fn check_fitq2_prefill(
@@ -192,7 +191,13 @@ pub fn check_fitq2_prefill(
     }
     let policy = match routed {
         RoutedBackend::Mxfp4 => request.routed_for(None, false)?,
-        RoutedBackend::Exl3 { codebook, .. } if codebook.is_fitq() => request.routed_for_spark_slots(false, false)?,
+        RoutedBackend::Exl3 { codebook, .. } if codebook.is_fitq() => {
+            if request.routed() == fitq_prefill::Request::Int8 {
+                fitq_prefill::Policy::Int8
+            } else {
+                fitq_prefill::Policy::Exact
+            }
+        }
         RoutedBackend::Exl3 { codebook, tiers, .. } => {
             request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)?
         }
@@ -429,7 +434,8 @@ pub struct Settings {
     pub rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     /// Exact manifest-measured MTP expert workspace (`scratch`, `output`; `output == 0` for single-buffer EXL3).
     pub mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
-    /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
+    /// `EXL3_PREFILL` request: for a FITQ 2.0 checkpoint the resolved one (`Fitq2Catalog::resolve_prefill`), whose
+    /// routed part names INT8 or 16 bits. An automatic part prefills at 16 bits.
     pub fitq_prefill: fitq_prefill::Request,
     /// `EXL3_DECODE` selection (resolved before sizing RTX and Spark workspaces).
     pub fitq_decode: fitq_decode::Decode,
@@ -1125,7 +1131,12 @@ pub fn contract(
     }
 
     // Validate EXL3_PREFILL + FITQ 2.0 a8_block_size contract (#31367) before pricing Spark or RTX experts.
-    let _ = check_fitq2_prefill(s.fitq_prefill, &inv.routed_backend, inv.a8_block).map_err(refusal)?;
+    let routed_prefill = check_fitq2_prefill(s.fitq_prefill, &inv.routed_backend, inv.a8_block).map_err(refusal)?;
+    let routed_programs = fitq_decode::RoutedPrograms {
+        prefill: routed_prefill,
+        decode: s.fitq_decode.routed,
+        c6_decode: false,
+    };
     if inv.sparks > 0 {
         check_spark_reply_backend(cfg, &inv.routed_backend, s.replies)
             .map_err(|error| invalid(error.to_string()))?;
@@ -1204,7 +1215,7 @@ pub fn contract(
                         expert_width,
                         rows.max(s.decode_rows),
                         &inv.routed_backend,
-                        s.fitq_decode.routed,
+                        routed_programs,
                     )
                     .map_err(refusal)?
                 }
@@ -1295,7 +1306,7 @@ pub fn contract(
                                 .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
                         )
                         .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend, s.fitq_decode.routed).map_err(refusal)?
+                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend, routed_programs).map_err(refusal)?
                     }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
@@ -2163,22 +2174,22 @@ mod tests {
             }
         }
 
-        // 4. `Default` and `Block(128)` PASS `require_a8()` and reach NemoChonk's downstream
-        //    refusals (ungated routed A16-only for routed int8; no int8 dense core for core:int8).
+        // 4. `Default` and `Block(128)` PASS `require_a8()`: the routed experts of a slot package run INT8 where
+        //    the request names it, and `core:int8` reaches the dense-core refusal.
         for ok_a8 in [A8Block::Default, A8Block::Block(128)] {
-            for req in [fitq_prefill::Request::Int8, req_routed_int8, req_both_int8] {
-                let err = check_fitq2_prefill(req, &fitq2_routed, Some(ok_a8))
-                    .expect_err(&format!("{ok_a8:?} {req} must fail on ungated routed A8"));
-                let msg = err.to_string();
-                assert!(
-                    !msg.contains("a8_block_size=128"),
-                    "{ok_a8:?} {req}: should pass require_a8, got: {msg}"
-                );
-                assert!(
-                    msg.contains("ungated FITQ") && msg.contains("A16 only"),
-                    "{ok_a8:?} {req}: expected ungated A16-only diagnostic, got: {msg}"
+            for req in [fitq_prefill::Request::Int8, req_routed_int8] {
+                assert_eq!(
+                    check_fitq2_prefill(req, &fitq2_routed, Some(ok_a8)).unwrap(),
+                    fitq_prefill::Policy::Int8,
+                    "{ok_a8:?} {req}"
                 );
             }
+            let both = check_fitq2_prefill(req_both_int8, &fitq2_routed, Some(ok_a8)).unwrap_err().to_string();
+            assert!(both.contains("needs an int8 dense core"), "{ok_a8:?} {req_both_int8}: {both}");
+            // MCG and MUL1 experts have no INT8 prefill program.
+            let mul1 = RoutedBackend::Exl3 { codebook: Exl3Codebook::Mul1, tiers: vec![4, 5] };
+            let refused = check_fitq2_prefill(req_routed_int8, &mul1, Some(ok_a8)).unwrap_err().to_string();
+            assert!(refused.contains("A16 only"), "{refused}");
             let core_err = check_fitq2_prefill(req_core_int8, &fitq2_routed, Some(ok_a8))
                 .expect_err(&format!("{ok_a8:?} core:int8 must fail on dense core"));
             let core_msg = core_err.to_string();

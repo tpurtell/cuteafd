@@ -109,6 +109,14 @@ pub(super) fn checked(
                     .unwrap_or(fitq_decode::Request::AUTO)
             };
             resolved.fitq_decode = decision.decode;
+            // The same bank decides the prefill of the routed experts: `auto` names INT8 where its programs are.
+            let rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
+            resolved.fitq_prefill = catalog.resolve_prefill(
+                cfg, args.engine.fitq_prefill, path, resolved.devices.len(), args.peers.len(), rows, decision.decode,
+            )?;
+            resolved.routed_prefill = cuteafd_loader_nemochonk::placement::families::nemochonk::check_fitq2_prefill(
+                resolved.fitq_prefill, &backend, Some(catalog.a8_block),
+            )?;
             (default, true, backend, resolved)
         } else {
             let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
@@ -386,7 +394,7 @@ mod tests {
             Fitq2FixtureOpts,
         },
     };
-    use cuteafd_loader_placement::plan::checkpoint::CoreView;
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_prefill};
     use sha2::{Digest, Sha256};
 
     #[derive(clap::Parser)]
@@ -465,17 +473,18 @@ mod tests {
             "expected uneven Spark world refusal, got {err_3s:#}"
         );
 
-        // Forced --exl3-prefill int8 fails closed (#31367)!
-        let args_a8 = parse_serve(
-            flash_dir.path(),
-            &[
-                "--peers",
-                "127.0.0.1:19000,127.0.0.1:19001",
-                "--exl3-prefill",
-                "int8",
-            ],
-        );
-        assert!(checked(&args_a8, &flash_input, &flash_cfg).is_err());
+        // Without an installed bank `auto` prefills at 16 bits and a named INT8 is taken as asked, for the routed
+        // experts on the cards and on Sparks. NemoChonk has no INT8 dense core.
+        let prefill = |value: &str| {
+            let args = parse_serve(flash_dir.path(), &["--peers", "127.0.0.1:19000,127.0.0.1:19001", "--exl3-prefill", value]);
+            checked(&args, &flash_input, &flash_cfg).map(|(resolved, _)| (resolved.fitq_prefill.to_string(), resolved.routed_prefill))
+        };
+        assert_eq!(prefill("auto").unwrap(), ("exact".into(), fitq_prefill::Policy::Exact));
+        for named in ["int8", "rtx:int8"] {
+            assert_eq!(prefill(named).unwrap(), ("core:exact,rtx:int8".into(), fitq_prefill::Policy::Int8), "{named}");
+        }
+        let core = prefill("core:int8").unwrap_err().to_string();
+        assert!(core.contains("needs an int8 dense core"), "{core}");
 
         // 2. Nano FITQ 2.0 (`plain8` core) on 1x RTX & 2x RTX (0 Sparks) + 4 Sparks passes cleanly.
         let nano_dir = tempfile::tempdir().unwrap();
@@ -572,8 +581,29 @@ mod tests {
             assert_eq!(auto(&manifest, launch), "int8", "{launch:?}");
         }
         let mut exact = parse_serve(flash_dir.path(), &["--exl3-decode", "exact"]);
-        exact.manifest = manifest;
+        exact.manifest = manifest.clone();
         assert_eq!(checked(&exact, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
+
+        // Automatic prefill checks that bank too: INT8 for the routed experts once it holds the `m<capacity>-a8`
+        // programs, in the cards' layout and in the Sparks'. `exact` stays at 16 bits.
+        let prefill = |launch: &[&str]| {
+            let mut args = parse_serve(flash_dir.path(), launch);
+            args.manifest = manifest.clone();
+            let (resolved, _) = checked(&args, &flash_input, &flash_cfg).unwrap_or_else(|e| panic!("{launch:?}: {e:#}"));
+            assert_eq!(resolved.routed_prefill == fitq_prefill::Policy::Int8, resolved.fitq_prefill.to_string() != "exact");
+            resolved.fitq_prefill.to_string()
+        };
+        for launch in LAUNCHES {
+            assert_eq!(prefill(launch), "exact", "{launch:?}");
+        }
+        cuteafd_loader_nemochonk::plan::families::nemochonk::tests::add_synthetic_nemochonk_fitq2_a8_prefill_exports(
+            bank.path(), &flash_cfg, &catalog,
+        );
+        for launch in LAUNCHES {
+            assert_eq!(prefill(launch), "core:exact,rtx:int8", "{launch:?}");
+            let exact = [launch, &["--exl3-prefill", "exact"]].concat();
+            assert_eq!(prefill(&exact), "exact", "{launch:?}");
+        }
 
         // An explicit choice is taken as asked.
         for (label, dir, input, cfg, args, expected) in [

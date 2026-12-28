@@ -1362,7 +1362,7 @@ pub fn resolve_prefill_policy(
             true,
             spark_reply,
         )?;
-        Some(request.routed_for_spark_slots(true, spark_ships_a8)?)
+        Some(request.routed_for_spark_slots(spark_ships_a8)?)
     } else {
         None
     };

@@ -106,8 +106,9 @@ pub(super) fn uniform_single_suh(name: &str, table: &[u16], hidden: usize) -> Re
     if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
         anyhow::bail!(
             "FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
-             from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
-             package); prefill it A16 with EXL3_PREFILL=exact"
+             from {name} row 0: the checkpoint stores per-expert gate / up input scales (the experts of this layer \
+             name different sign_in records, or it is a research PerExpertGU package); prefill it A16 with \
+             EXL3_PREFILL=exact"
         );
     }
     Ok(())
@@ -325,7 +326,8 @@ pub(super) fn accum_shift(intermediate: usize, top_k: usize, effective: f64) -> 
     ensure!(budget > 0.0, "FITQ WS A8 top_k {top_k} exceeds the 32-bit budget");
     let mut shift = (budget / worst).log2().floor() as i32;
     while worst * 2f64.powi(shift) + routes > limit { shift -= 1; }
-    ensure!(shift >= MIN_ACCUM_SHIFT, "FITQ WS A8 accum_shift {shift} below the lossless range for B_eff {effective}");
+    ensure!(shift >= MIN_ACCUM_SHIFT, "FITQ WS A8 accum_shift {shift} below the lossless range for B_eff {effective}; \
+        prefill it A16 with EXL3_PREFILL=exact");
     Ok(shift.min(MAX_ACCUM_SHIFT))
 }
 

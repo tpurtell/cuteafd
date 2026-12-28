@@ -3256,7 +3256,7 @@ mod mc_mul1_tests {
         assert_eq!(cat_ws, expected_exact);
 
         // 2. Offline pre-export fallback also skips segments and charges ONE BF16 input buffer + routes.
-        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions, &backend, fitq_prefill::Policy::Exact).unwrap();
+        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions, &backend, cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(fitq_prefill::Policy::Exact)).unwrap();
         assert_eq!(offline.pinned_bytes, expected_exact.pinned_bytes);
 
         // 3. BudgetedPlanInput with workspace_manifest uses the exact package owners in placement.
@@ -4921,6 +4921,54 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
     }
 }
 
+/// Add the INT8 prefill exports (`m<capacity>-a8` above 128 rows) to every layout of a bank that
+/// [`write_synthetic_nemochonk_fitq2_program_bank`] wrote: the 16-bit export of the capacity with INT8 activations,
+/// the INT8 prefill kernel's `fitq2_slots` record, its buffers and its `fitq_ws_a8` record.
+#[cfg(any(test, feature = "test-support"))]
+pub fn add_synthetic_nemochonk_fitq2_a8_prefill_exports(
+    kit_root: &Path,
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+) {
+    use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+    use cuteafd_loader_io::Exl3Codebook;
+
+    let family = super::exl3_package_family(cfg).expect("Nano or Flash geometry for bank fixture");
+    let mut classes = vec![catalog.routed.class];
+    if catalog.has_mtp && catalog.mtp_routed_is_fitq2 && draft_slot_class(catalog) != catalog.routed.class {
+        classes.push(draft_slot_class(catalog));
+    }
+    for class in classes {
+        let pkg = kit_root.join("share/exl3").join(Exl3Codebook::FitqF32.package_name(family, class.menu()));
+        let Ok(layouts) = std::fs::read_dir(&pkg) else { continue };
+        for layout in layouts {
+            let layout = layout.unwrap().path();
+            let spark = !layout.file_name().unwrap().to_str().unwrap().starts_with("rtx-");
+            for capacity in cuteafd_core::EXL3_CAPACITIES.into_iter().filter(|&capacity| capacity > 128) {
+                let (base, dir) = (layout.join(format!("m{capacity}")), layout.join(format!("m{capacity}-a8")));
+                std::fs::create_dir_all(dir.join("routes")).unwrap();
+                for file in ["libcuteafd_exl3.so", "trellis_lut.bin", "routes/v41_exl3_routes.json", "routes/libv41_exl3_routes.so"] {
+                    std::fs::copy(base.join(file), dir.join(file)).unwrap();
+                }
+                let mut doc: Value = serde_json::from_slice(&std::fs::read(base.join("v41_exl3.json")).unwrap()).unwrap();
+                let width = doc["intermediate"].as_u64().unwrap();
+                let tile_order = doc["fitq2_slots"]["tile_order"].as_str().unwrap().to_owned();
+                doc["activations"] = json!("a8");
+                doc["fitq2_slots"] = slot_record(class, SlotKernel::A8Prefill, &tile_order);
+                let [buffers, contract] =
+                    crate::families::nemochonk::workspace::a8_prefill_export_records(cfg, width, capacity, spark).unwrap();
+                doc["buffers"] = buffers;
+                doc["fitq_ws_a8"] = contract;
+                // The core writes the token sums itself, with the layer's `down_svh` and the certified shift.
+                let core = &mut doc["objects"][0];
+                core["pointer_slots"].as_array_mut().unwrap().extend([json!("down_svh_ptr"), json!("output_ptr")]);
+                core["scalar_slots"].as_array_mut().unwrap().push(json!("accum_shift"));
+                std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            }
+        }
+    }
+}
+
 /// The slot class of the MTP drafter's package (the trunk's unless its codes need another).
 #[cfg(any(test, feature = "test-support"))]
 fn draft_slot_class(
@@ -6098,7 +6146,7 @@ mod fitq2_native_tests {
             );
         }
 
-        // 6. `#31367` Spark A16 auto / forced-A8 refusal + three-state `a8_block_size` enforcement!
+        // 6. Three-state `a8_block_size`: a named INT8 prefill needs 128-wide blocks; `auto` stays at 16 bits here.
         let backend = class_m_backend();
         for (a8_opt, expected_a8) in [
             (None, A8Block::Default),
@@ -6116,56 +6164,31 @@ mod fitq2_native_tests {
             let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
             assert_eq!(cat.a8_block, expected_a8);
 
-            // Auto and Exact ALWAYS resolve to Policy::Exact (A16) across all three a8_block_size states!
+            // `auto` and `exact` are 16 bits here in every a8_block_size state: the installed bank, not this check,
+            // turns `auto` into INT8 (`Fitq2Catalog::resolve_prefill`).
             for ok_req in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
                 assert_eq!(
                     recipe::check_fitq2_prefill(ok_req, &backend, Some(expected_a8)).unwrap(),
                     fitq_prefill::Policy::Exact
                 );
             }
-            // Every forced-A8 request MUST fail closed across all three a8_block_size states,
-            // with exact diagnostic separation between require_a8 and downstream NemoChonk refusals!
-            for bad_req in [
+            // A named INT8 needs 128-wide activation blocks; then the routed experts take it and the core refuses.
+            let parts = |core, routed| fitq_prefill::Request::Parts { core, routed };
+            for request in [
                 fitq_prefill::Request::Int8,
-                fitq_prefill::Request::Parts {
-                    core: fitq_prefill::Mode::Exact,
-                    routed: fitq_prefill::Mode::Int8,
-                },
-                fitq_prefill::Request::Parts {
-                    core: fitq_prefill::Mode::Int8,
-                    routed: fitq_prefill::Mode::Exact,
-                },
-                fitq_prefill::Request::Parts {
-                    core: fitq_prefill::Mode::Int8,
-                    routed: fitq_prefill::Mode::Int8,
-                },
+                parts(fitq_prefill::Mode::Exact, fitq_prefill::Mode::Int8),
+                parts(fitq_prefill::Mode::Int8, fitq_prefill::Mode::Exact),
+                parts(fitq_prefill::Mode::Int8, fitq_prefill::Mode::Int8),
             ] {
-                let err = recipe::check_fitq2_prefill(bad_req, &backend, Some(expected_a8))
-                    .expect_err(&format!(
-                        "forced A8 {bad_req:?} with a8_block={expected_a8:?} must be refused"
-                    ));
-                let msg = err.to_string();
+                let result = recipe::check_fitq2_prefill(request, &backend, Some(expected_a8));
                 if matches!(expected_a8, A8Block::WholeToken | A8Block::Block(64)) {
-                    assert!(
-                        msg.contains("A8 requires a8_block_size=128"),
-                        "{expected_a8:?} {bad_req:?}: expected require_a8 failure, got: {msg}"
-                    );
+                    let msg = result.unwrap_err().to_string();
+                    assert!(msg.contains("A8 requires a8_block_size=128"), "{expected_a8:?} {request:?}: {msg}");
+                } else if request.core() != fitq_prefill::Request::Int8 || request == fitq_prefill::Request::Int8 {
+                    assert_eq!(result.unwrap(), fitq_prefill::Policy::Int8, "{expected_a8:?}");
                 } else {
-                    assert!(
-                        !msg.contains("a8_block_size=128"),
-                        "{expected_a8:?} {bad_req:?}: should pass require_a8, got: {msg}"
-                    );
-                    if bad_req.routed() == fitq_prefill::Request::Int8 {
-                        assert!(
-                            msg.contains("ungated FITQ") && msg.contains("A16 only"),
-                            "{expected_a8:?} {bad_req:?}: expected ungated A16-only refusal, got: {msg}"
-                        );
-                    } else {
-                        assert!(
-                            msg.contains("needs an int8 dense core"),
-                            "{expected_a8:?} {bad_req:?}: expected dense-core refusal, got: {msg}"
-                        );
-                    }
+                    let msg = result.unwrap_err().to_string();
+                    assert!(msg.contains("needs an int8 dense core"), "{expected_a8:?} {request:?}: {msg}");
                 }
             }
         }
@@ -8652,7 +8675,7 @@ mod fitq2_native_tests {
                     )
                     .unwrap();
                     let offline =
-                        workspace::spark_exl3_workspace(cfg, width as u32, &exec, &backend, fitq_prefill::Policy::Exact).unwrap();
+                        workspace::spark_exl3_workspace(cfg, width as u32, &exec, &backend, cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(fitq_prefill::Policy::Exact)).unwrap();
                     let exact = workspace::spark_exl3_workspace_from_manifests(
                         cfg,
                         &manifests,
@@ -8683,7 +8706,7 @@ mod fitq2_native_tests {
                             )
                             .unwrap();
                             let offline =
-                                workspace::spark_exl3_workspace(cfg, width as u32, &exec, &backend, fitq_prefill::Policy::Exact).unwrap();
+                                workspace::spark_exl3_workspace(cfg, width as u32, &exec, &backend, cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(fitq_prefill::Policy::Exact)).unwrap();
                             let exact = workspace::spark_exl3_workspace_from_manifests(
                                 cfg,
                                 &manifests,
@@ -8771,7 +8794,7 @@ mod fitq2_native_tests {
                             width as u64,
                             max_rows,
                             &mul1_backend,
-                            Policy::Exact,
+                            cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(Policy::Exact),
                         )
                         .unwrap();
                         assert_eq!(
@@ -8842,7 +8865,7 @@ mod fitq2_native_tests {
         .unwrap()
         .expect("installed SM120 slot package");
         let two_tier = workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, 2752,
-            &mul1_backend, Policy::Exact).unwrap();
+            &mul1_backend, cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(Policy::Exact)).unwrap();
         let sentinel_bytes =
             cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64;
         // 8 retained capacities for m2752: m1, m16, m80, m128, m256, m1024, m2048, m2752. The wider
@@ -8855,7 +8878,7 @@ mod fitq2_native_tests {
                 slot_tiers, 1, rows, fitq_prefill::Request::Auto, Decode::EXACT, Some(A8Block::Default),
                 Some(&programs_json)).unwrap().unwrap();
             let offline = workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, rows,
-                &slot_backend, Policy::Exact).unwrap();
+                &slot_backend, cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::from(Policy::Exact)).unwrap();
             assert_eq!(offline, installed, "{rows} rows");
         }
     }
@@ -8957,7 +8980,7 @@ mod fitq2_native_tests {
                         let executions =
                             recipe::spark_executions_for(cfg, &backend, 64, unit, waves, decode.routed).unwrap();
                         let offline = workspace::spark_exl3_workspace(cfg, width as u32, &executions, &backend,
-                            decode.routed).unwrap();
+                            fitq_decode::RoutedPrograms { decode: decode.routed, ..fitq_prefill::Policy::Exact.into() }).unwrap();
                         assert_eq!(installed(cfg, sparks, &executions, decode).unwrap().expect("installed Spark layouts"),
                             vec![offline; sparks], "{family} tp{sparks} unit={unit} {decode}");
                         offline
@@ -9004,7 +9027,7 @@ mod fitq2_native_tests {
                                 Exl3Codebook::FitqF32, tiers, gpus, rows, fitq_prefill::Request::Auto, decode,
                                 Some(A8Block::Default), Some(&programs_json)).unwrap().expect("installed card layout");
                             let offline = workspace::rtx_exl3_workspace_parts_for_backend(cfg, width as u64, rows,
-                                &backend, decode.routed).unwrap();
+                                &backend, fitq_decode::RoutedPrograms { decode: decode.routed, ..fitq_prefill::Policy::Exact.into() }).unwrap();
                             assert_eq!(installed, offline, "{label} {decode}");
                             if gpus == 1 && rows <= 128 {
                                 assert_eq!(workspace::mtp_exl3_workspace_parts(cfg, tiers, rows, decode.routed).unwrap(),
@@ -9263,6 +9286,141 @@ mod fitq2_native_tests {
                 assert!(warning.detail.contains("on the cards (RTX)"), "{}", warning.detail);
                 assert!(warning.cell.contains(&format!("layout={gpus}xRTX+{sparks}xSpark"))
                     && warning.cell.contains("exl3-decode=int8"), "{}", warning.cell);
+            }
+        }
+    }
+
+    /// `EXL3_PREFILL=auto` prefills the routed experts in INT8 where the installed bank holds the `m<capacity>-a8`
+    /// programs of the launch, on the cards and on Sparks: the plan then prices the workspace of those programs, which
+    /// is smaller than the 16-bit one, verifies them in the bank, and warns for each place that nothing has run them
+    /// on hardware. Without the programs `auto` stays at 16 bits and a named INT8 is refused, as is half a bank.
+    #[test]
+    fn nemochonk_fitq2_routed_int8_prefill_follows_the_installed_bank_with_its_workspace_and_a_warning() {
+        use crate::families::nemochonk::fitq2::{verify_fitq2_program_bank, Fitq2ProgramBankRequest};
+        use cuteafd_loader_io::{formats::fitq2::slots::SlotClass, Exl3Codebook};
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+        const TRUNK: &str = "onboarded RTX routed-expert scratch";
+        let owner = |report: &PlanReport, device: &str, group: &str| -> u64 {
+            let layout = report.memory_layout.as_ref().expect("memory_layout");
+            let device = layout.devices.iter().find(|d| d.name() == device).expect("a device");
+            device.items.iter().filter(|item| item.group == group).map(|item| item.bytes).sum()
+        };
+        let areas = |report: &PlanReport| -> Vec<&'static str> {
+            report.unqualified_work_warnings.iter().map(|w| w.area)
+                .filter(|area| area.starts_with("fitq2_slot_int8_prefill")).collect()
+        };
+        let rtx_int8: fitq_prefill::Request = "rtx:int8".parse().unwrap();
+        // What a launch resolves to: nothing automatic is left in it.
+        let int8 = fitq_prefill::Request::of(fitq_prefill::Mode::Exact, fitq_prefill::Mode::Int8);
+        for (params, codes, class, layouts) in [
+            (flash_params_json(), vec!["fq2p5", "fq3p5"], SlotClass::M, &[(2usize, 0usize), (1, 2)][..]),
+            (nano_params_json(), vec!["fq5", "fq5p5"], SlotClass::X, &[(1, 0), (1, 2)]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(dir.path(), &params, &Fitq2FixtureOpts { routed_codes: codes, ..Default::default() });
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+            let moe = cfg.moe_blocks().len();
+            for &(gpus, sparks) in layouts {
+                let label = format!("class {class:?}, {gpus} RTX + {sparks} Sparks");
+                let cat = Fitq2Catalog::open(&cfg, &view, gpus).unwrap();
+                assert_eq!(cat.routed, slots(class), "{label}");
+                let bank = tempfile::tempdir().unwrap();
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &cfg, &cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![gpus],
+                        spark_worlds: if sparks > 0 { vec![sparks] } else { Vec::new() },
+                        ..Default::default()
+                    });
+                let resolve = |request, rows| cat.resolve_prefill(&cfg, request, Some(&manifest), gpus, sparks, rows,
+                    fitq_decode::Decode::EXACT);
+                let plan = |request: fitq_prefill::Request| {
+                    let mut opts = plan_options(gpus, sparks, 16, 64);
+                    opts.vision = MediaMode::Off;
+                    opts.fitq_decode = fitq_decode::Request::EXACT;
+                    opts.fitq_prefill = request;
+                    let layout = opts.layout.as_mut().unwrap();
+                    layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+                    layout.native_mtp_layers = 3;
+                    layout.prefill_rows = 2752;
+                    layout.decode_graphs = false;
+                    layout.host_cache_bytes = Some(0);
+                    layout.workspace_manifest = Some(manifest.clone());
+                    layout.fitq_decode = fitq_decode::Request::EXACT;
+                    layout.fitq_prefill = request;
+                    input.plan(&opts).unwrap()
+                };
+
+                // A bank without the programs: `auto` is 16 bits, and a named INT8 has nothing to run.
+                assert_eq!(resolve(fitq_prefill::Request::Auto, 2752).unwrap(), fitq_prefill::Request::Exact, "{label}");
+                let none = resolve(rtx_int8, 2752).unwrap_err().to_string();
+                assert!(none.contains("the FITQ 2.0 slot package this layout runs has none"), "{label}: {none}");
+                let before = plan(fitq_prefill::Request::Auto);
+                assert!(before.executable(), "{label}: {:?}", before.hints);
+                assert!(areas(&before).is_empty(), "{label}");
+
+                add_synthetic_nemochonk_fitq2_a8_prefill_exports(bank.path(), &cfg, &cat);
+                for request in [fitq_prefill::Request::Auto, fitq_prefill::Request::Int8, rtx_int8] {
+                    assert_eq!(resolve(request, 2752).unwrap(), int8, "{label} {request}");
+                }
+                assert_eq!(resolve(fitq_prefill::Request::Exact, 2752).unwrap(), fitq_prefill::Request::Exact, "{label}");
+                // A launch of decode rows only binds no prefill program.
+                assert_eq!(resolve(fitq_prefill::Request::Auto, 64).unwrap(), fitq_prefill::Request::Exact, "{label}");
+                assert!(resolve("core:int8".parse().unwrap(), 2752).unwrap_err().to_string().contains("needs an int8 dense core"));
+
+                let (automatic, exact) = (plan(fitq_prefill::Request::Auto), plan(fitq_prefill::Request::Exact));
+                for report in [&automatic, &exact] {
+                    assert!(report.executable(), "{label}: {:?}", report.hints);
+                }
+                assert_eq!(plan(rtx_int8).memory_layout, automatic.memory_layout, "{label}");
+                let onboarded = automatic.onboard_layers.expect("solved onboard_layers");
+                let installed = |request| workspace::rtx_exl3_workspace_from_fitq2_if_installed(&cfg, Exl3Codebook::FitqF32,
+                    cat.routed_manifest.decoder_tiers(), gpus, 2752, request, fitq_decode::Decode::EXACT,
+                    Some(cat.a8_block), Some(&manifest)).unwrap().expect("installed card layout").scratch;
+                assert!(installed(int8) < installed(fitq_prefill::Request::Exact), "{label}");
+                if onboarded > 0 && exact.onboard_layers == Some(onboarded) {
+                    for card in 0..gpus {
+                        let card = format!("rtx{card}");
+                        assert_eq!(owner(&automatic, &card, TRUNK), installed(int8), "{label}: {card}");
+                        assert_eq!(owner(&exact, &card, TRUNK), installed(fitq_prefill::Request::Exact), "{label}: {card}");
+                    }
+                }
+
+                // One warning for each place the experts prefill, and none at 16 bits.
+                let mut wanted = Vec::new();
+                if onboarded > 0 {
+                    wanted.push("fitq2_slot_int8_prefill_rtx");
+                }
+                if sparks > 0 && onboarded < moe {
+                    wanted.push("fitq2_slot_int8_prefill_sparks");
+                }
+                assert!(!wanted.is_empty(), "{label}");
+                assert_eq!(areas(&automatic), wanted, "{label}");
+                assert!(areas(&exact).is_empty(), "{label}");
+                let warning = automatic.unqualified_work_warnings.iter().find(|w| w.area == wanted[0]).unwrap();
+                assert!(warning.cell.contains("exl3-prefill=core:exact,rtx:int8"), "{}", warning.cell);
+
+                // The bank holds the programs this launch binds, in the cards' layout and in each Spark's.
+                let request = |fitq_prefill| Fitq2ProgramBankRequest {
+                    manifest_path: &manifest, rtx_gpus: gpus, sparks, onboard_layers: onboarded, mtp: true,
+                    decode_rows: 64, prefill_rows: 2752, prefill_waves: 3, fitq_prefill,
+                    fitq_decode: fitq_decode::Decode::EXACT,
+                };
+                for fitq_prefill in [int8, fitq_prefill::Request::Exact] {
+                    let report = verify_fitq2_program_bank(&cfg, &cat, &request(fitq_prefill))
+                        .unwrap_or_else(|e| panic!("{label} {fitq_prefill}: {e:#}"));
+                    assert_eq!(report.spark_bank_verified_locally, sparks > 0, "{label}");
+                }
+
+                // Half a bank is refused, for `auto` too: it would prefill in 16 bits unnoticed.
+                let family = crate::plan::families::nemochonk::exl3_package_family(&cfg).unwrap();
+                let package = bank.path().join("share/exl3").join(Exl3Codebook::FitqF32.package_name(family, class.menu()));
+                let gone = if sparks > 0 { format!("tp{sparks}-rank{}/m2752-a8", sparks - 1) } else { format!("rtx-tp{gpus}/m2752-a8") };
+                std::fs::remove_dir_all(package.join(&gone)).unwrap();
+                let half = resolve(fitq_prefill::Request::Auto, 2752).unwrap_err().to_string();
+                assert!(half.contains("m2752-a8"), "{label}: {half}");
+                assert_eq!(resolve(fitq_prefill::Request::Exact, 2752).unwrap(), fitq_prefill::Request::Exact, "{label}");
             }
         }
     }

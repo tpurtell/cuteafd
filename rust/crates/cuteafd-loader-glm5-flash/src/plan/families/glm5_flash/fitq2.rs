@@ -144,7 +144,7 @@ impl Routing {
         let Some(a8) = self.spark_a8 else {
             return rtx.context("missing FITQ routed program bank");
         };
-        let spark = request.routed_for_spark_slots(true, a8)?;
+        let spark = request.routed_for_spark_slots(a8)?;
         Ok(if rtx == Some(Policy::Exact) { Policy::Exact } else { spark })
     }
 

@@ -402,7 +402,8 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
-    let decode = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
+    // What the routed experts decode and prefill in: a FITQ 2.0 checkpoint's automatic parts follow the installed bank.
+    let (decode, fitq_prefill) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
         let view = input.checkpoint().view.as_ref().context(
             "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
         )?;
@@ -413,12 +414,17 @@ fn solve(
         )?;
         let decode = decision.decode;
         report.exl3_decode = Some(decision);
-        decode
+        let prefill = catalog.resolve_prefill(
+            cfg, opts.fitq_prefill, super::decode_manifest(Some(opts)).filter(|path| path.is_file()),
+            gpus, sparks, usize::try_from(shape.rows.max(decode_rows))?, decode,
+        )?;
+        (decode, prefill)
     } else {
-        recipe::check_fitq2_decode(
+        let decode = recipe::check_fitq2_decode(
             opts.fitq_decode, &input.checkpoint().snapshot, &inv.routed_backend,
             false, inv.a8_block, usize::try_from(decode_rows)?, sparks,
-        )?
+        )?;
+        (decode, opts.fitq_prefill)
     };
     let kv = opts.nemochonk_kv;
 
@@ -515,7 +521,7 @@ fn solve(
                 tiers,
                 sparks,
                 &executions,
-                opts.fitq_prefill,
+                fitq_prefill,
                 decode,
                 inv.a8_block,
                 opts.workspace_manifest.as_deref(),
@@ -526,7 +532,7 @@ fn solve(
                 cfg,
                 sparks,
                 &executions,
-                opts.fitq_prefill,
+                fitq_prefill,
                 opts.workspace_manifest.as_deref(),
             )?
         }
@@ -557,7 +563,7 @@ fn solve(
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
-        fitq_prefill: opts.fitq_prefill,
+        fitq_prefill,
         fitq_decode: decode,
         trellis_scratch: None,
         head_trellis_scratch: None,
@@ -691,12 +697,13 @@ fn solve(
         prefill_rows: prefill.unit_rows,
         prefill_waves: prefill.waves,
         replies: opts.spark_reply_formats,
-        fitq_prefill: opts.fitq_prefill,
+        fitq_prefill,
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
         fitq_decode: decode,
         rtx_experts: onboarded > 0 || (mtp && inv.mtp_expert_backend.is_exl3()),
+        rtx_trunk_experts: onboarded > 0,
         spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
@@ -804,6 +811,8 @@ pub(super) struct Fitq2SolveOutcome {
     pub prefill_rows: u64,
     pub prefill_waves: u64,
     pub decode_rows: usize,
+    /// The resolved `EXL3_PREFILL`: its routed part names INT8 or 16 bits.
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     pub mtp: bool,
     pub encoder: Option<EncoderPlacement>,
     pub capability: std::result::Result<(), recipe::ServingRefusal>,
@@ -981,6 +990,11 @@ pub(super) fn solve_fitq2(
         ctx.options.vision
     };
     let media_cache_bytes = opts.media_cache_bytes.unwrap_or((8u64 << 30).min(total / 20));
+    // `auto` prefills in INT8 where the installed bank holds the programs of this launch's expert batches.
+    let effective_prefill = catalog.resolve_prefill(
+        cfg, effective_prefill, super::decode_manifest(Some(opts)).filter(|path| path.is_file()),
+        gpus, sparks, usize::try_from(shape.rows.max(decode_rows))?, effective_decode,
+    )?;
     let spark_exl3_workspaces = if sparks > 0 {
         let executions = recipe::spark_executions_for(
             cfg,
@@ -1208,6 +1222,7 @@ pub(super) fn solve_fitq2(
         host_prefix: host_prefix.is_some(),
         fitq_decode: effective_decode,
         rtx_experts: onboarded > 0 || (mtp && catalog.mtp_routed_is_fitq2),
+        rtx_trunk_experts: onboarded > 0,
         spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
     Ok(Fitq2SolveOutcome {
@@ -1220,6 +1235,7 @@ pub(super) fn solve_fitq2(
             notes,
         },
         onboard_layers: onboarded,
+        fitq_prefill: effective_prefill,
         prefill_rows: shape.rows,
         prefill_waves: shape.waves,
         decode_rows: usize::try_from(decode_rows)?,

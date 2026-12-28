@@ -55,8 +55,19 @@ Sparks and prompts with images take the same path but have not been measured. `P
 - `int8` requires both parts. All three INT8 selections support up to 128 decode rows
   in stripes of at most 64.
 
-The experts prefill at 16 bits by default. With routed INT8 decode and `PREFILL_ROWS=64`,
-the Sparks prefill in INT8.
+The routed experts of a FITQ 2.0 checkpoint prefill in INT8 under `EXL3_PREFILL=auto`, on the RTX cards and on
+Sparks, when the build has the INT8 prefill programs (`m<capacity>-a8`, for prefill steps above 128 rows) and the
+package has 128-wide activation blocks. Otherwise `auto` prefills at 16 bits; a build with only some of the programs
+is refused. `EXL3_PREFILL=exact` prefills at 16 bits and `EXL3_PREFILL=rtx:int8` asks for INT8 or refuses the launch.
+An INT8 launch does not load the 16-bit prefill programs. The dense core and the MTP drafter prefill at 16 bits, and
+`core:int8` is refused. The planner counts the smaller INT8 workspace (see
+[FITQ INT8 prefill](../options.md#fitq-int8-prefill)). The INT8 prefill programs have not run NemoChonk's experts on
+hardware yet, so a launch that uses them warns until one run on the cards and one on Sparks have passed. With routed
+INT8 decode and `PREFILL_ROWS=64`, every prefill step runs the INT8 decode programs.
+
+At load, an INT8 prefill launch checks each expert layer: every expert must have the same input signs (one `sign_in`
+record for the layer), and the layer's scales must fit the 32-bit sums. A layer that fails stops the start with a
+message that names it; `EXL3_PREFILL=exact` runs such a package.
 
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).

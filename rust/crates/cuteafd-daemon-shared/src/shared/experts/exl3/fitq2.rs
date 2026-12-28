@@ -1117,6 +1117,134 @@ mod tests {
         Ok(())
     }
 
+    /// The INT8 prefill bind checks a layer's rows on the device: one SUH row for every expert, and the FC2 scales
+    /// behind the accumulator shift. Both read what the loader put there, after a mount and after a push. This fixture
+    /// puts a queued upload on the device when its stream is drained and at no other time, so rows that a loader had
+    /// only queued would read as they were before.
+    #[test]
+    fn int8_prefill_checks_read_the_rows_that_a_mount_and_a_push_loaded() -> Result<()> {
+        use super::super::fitq_ws_a8;
+        use crate::shared::{
+            experts::rtx::exl3::fitq2::target_tag,
+            memory::{
+                DeviceAllocation, TEST,
+                device::Stream,
+                push_fitq2::{RoutedPush, RtxSet},
+                weight_arena::{ExpectedCoverage, LoadingArena},
+            },
+        };
+        use cuteafd_loader_placement::push_load::{builder::{Builder, test_helpers::land}, namespace};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let (hidden, top_k) = (256usize, 2usize);
+
+        // The fixture itself: a device synchronize lands nothing, a drain of the stream does.
+        let queued = vec![0x5au8; 4096];
+        let table = DeviceAllocation::new(&library, queued.len(), TEST)?;
+        library.copy_h2d(table.buffer, &vec![0; queued.len()])?;
+        let stream = Stream::new(device)?;
+        // SAFETY: `queued` and `table` outlive the drain below.
+        device.run(|| unsafe { library.copy_h2d_async(table.buffer, &queued, stream.raw) })?;
+        let mut seen = vec![0xffu8; queued.len()];
+        library.cuda_device_synchronize()?;
+        library.copy_d2h_quiescent(&mut seen, table.buffer)?;
+        assert!(seen.iter().all(|&byte| byte == 0), "the fixture landed an upload before its stream was drained");
+        stream.drain()?;
+        library.copy_d2h_quiescent(&mut seen, table.buffer)?;
+        assert_eq!(seen, queued);
+        drop((stream, table));
+
+        // One ungated layer of two experts. `ragged`: the second expert names its own input signs.
+        for ragged in [false, true] {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let d = dir.path();
+            let second = if ragged { "L1.e1.in" } else { "L1.in" };
+            let mut signs = vec![("L1.in", 256usize, 1i64, 0usize), ("L1.e0.d", 256, 1, 0), ("L1.e1.d", 256, 1, 0)];
+            if ragged { signs.push((second, 256, 1, 0)); }
+            let linears = vec![
+                lin("layers.1.experts.0.up_proj.weight", 1, "up", [256, 256], "fq2p5", "L1.in", 0),
+                lin("layers.1.experts.0.down_proj.weight", 1, "down", [256, 256], "fq2p5", "L1.e0.d", 0),
+                lin("layers.1.experts.1.up_proj.weight", 1, "up", [256, 256], "fq3p5", second, 0),
+                lin("layers.1.experts.1.down_proj.weight", 1, "down", [256, 256], "fq3p5", "L1.e1.d", 0),
+            ];
+            generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+            let view = CheckpointView::select(d, CoreView::Original)?;
+            let plan = plan_routed_layer_staging(&view, "layers.1", 2, 0, false, true, ExpertTileOrder::InputMajor)?;
+            let residency = || residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &plan);
+
+            // What a load has to put on the device: the rows of the two experts differ only in the ragged checkpoint.
+            let mut oracle = HostArenaSink::new(plan.arena_layout("host")?);
+            stage_routed_layer(d, &plan, &mut oracle)?;
+            oracle.verify_complete()?;
+            let rows: Vec<u16> = oracle.view_bytes("up_suh")?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            assert!(rows.iter().all(|&half| half == 0x3c00 || half == 0xbc00));
+            assert_eq!(fitq_ws_a8::uniform_single_suh("up", &rows, hidden).is_err(), ragged);
+
+            // The two checks of the bind, and the shift that the bound gives.
+            let check = |weights: &Exl3Weights<'_>, how: &str| -> Result<(f64, i32)> {
+                match weights.fitq_ws_a8_one_suh(&library, hidden, false, false) {
+                    Ok(()) => ensure!(!ragged, "{how}: experts with different sign_in records bound INT8 prefill"),
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        ensure!(ragged && error.contains("up SUH row 1 differs from up row 0")
+                            && error.contains("sign_in") && error.contains("EXL3_PREFILL=exact"), "{how}: {error}");
+                    }
+                }
+                let bound = weights.fitq_ws_a8_bound(&library, hidden).with_context(|| how.to_owned())?;
+                ensure!(bound > 0.0, "{how}: the FC2 scales read as not loaded");
+                Ok((bound, fitq_ws_a8::accum_shift(plan.local_intermediate, top_k, bound)?))
+            };
+
+            // Mount: the weights exist once every upload of the layer is on the device.
+            let bytes = rank_arena_layout(device.id, "fitq2", &[&plan])?.bytes();
+            let mounted = mount_fitq2_layers(device, &view, vec![(plan.clone(), residency()?)], 4096, bytes + 4096)?;
+            let by_mount = check(&mounted[0], "mount")?;
+            drop(mounted);
+
+            // Push: the ring's copies land in a loading arena, which is no arena to bind before they are complete.
+            let layers = [&plan];
+            let push = RoutedPush::new(&layers, 0)?;
+            let (device_bytes, tail) = (push.device_bytes(), push.tail_bytes());
+            let set = RtxSet::new(d, vec![plan.clone()].into(), device_bytes, tail, push.pinned_bytes())?;
+            crate::shared::placement::fitq2_fixture::mark_namespace(d)?;
+            let (root, _) = namespace(d)?;
+            let mut builder = Builder::new(&root, vec![(device_bytes + tail) as u64]);
+            push.append(&mut builder, d)?;
+            let checked = builder.finish()?;
+            let image = land(&checked, &root).pop().context("no rank")?;
+            let loading = || LoadingArena::new(device, set.named_layout(device.id)?,
+                ExpectedCoverage::from_plan(&checked, 0)?, target_tag());
+            let early = loading()?.done().err().context("a rank without its rows was done")?;
+            assert!(early.to_string().contains("rank Done before all planned bytes completed"), "{early:#}");
+            let mut arena = loading()?;
+            let stream = Stream::new(device)?;
+            // SAFETY: `image` and the arena outlive the drain below.
+            device.run(|| unsafe { library.copy_h2d_async(arena.destination(0, device_bytes)?, &image[..device_bytes], stream.raw) })?;
+            // As the ring consumer: a fragment counts once its copy has completed.
+            stream.drain()?;
+            for entry in &checked.plan.entries {
+                let pattern = &checked.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs() {
+                    let at = entry.dst_base + dst;
+                    if at < device_bytes as u64 {
+                        arena.copied(at, pattern.run as u64)?;
+                    } else {
+                        arena.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                    }
+                }
+            }
+            let ready = set.initialize(arena.done()?)?;
+            let budget = ready.allocation_buffer().bytes;
+            let pushed = load_fitq2_layers(device, &view, "fitq2", target_tag(), vec![(plan.clone(), residency()?)],
+                0, budget, Some(ready))?;
+            assert_eq!(check(&pushed[0], "push")?, by_mount, "ragged={ragged}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn verify_fitq2_ep_expert_block_and_mtp_layer_contract_fail_closed() -> Result<()> {
         use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_ep;

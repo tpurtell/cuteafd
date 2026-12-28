@@ -945,9 +945,11 @@ impl<'a> MtpExpertsBackend<'a> {
         tile_order: ExpertTileOrder,
     ) -> Result<RtxWorkspace> {
         let policy = policy.into();
+        // The drafter decodes only: it binds no prefill capacity, in 16 bits or INT8.
         ensure!(
-            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
-            "NemoChonk native FITQ 2.0 MTP routed experts run A16 prefill only (got {})",
+            !policy.c6_decode && max_rows <= fitq_prefill::ROUTED_DECODE_ROWS as usize,
+            "NemoChonk native FITQ 2.0 MTP routed experts bind decode programs of at most {} rows (got {max_rows} rows, {})",
+            fitq_prefill::ROUTED_DECODE_ROWS,
             policy.label()
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
@@ -1011,8 +1013,10 @@ impl<'a> MtpExpertsBackend<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
-            "NemoChonk native FITQ 2.0 MTP routed experts run A16 prefill only (got {})",
+            !policy.c6_decode && workspace.rows <= fitq_prefill::ROUTED_DECODE_ROWS as usize,
+            "NemoChonk native FITQ 2.0 MTP routed experts bind decode programs of at most {} rows (got {} rows, {})",
+            fitq_prefill::ROUTED_DECODE_ROWS,
+            workspace.rows,
             policy.label()
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
@@ -1293,8 +1297,8 @@ impl<'a> RoutedExperts<'a> {
         );
         let policy = policy.into();
         ensure!(
-            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
-            "NemoChonk native FITQ 2.0 trunk routed experts run A16 prefill only (got {})",
+            !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 trunk routed experts have no C6 decode program (got {})",
             policy.label()
         );
         let requests = fitq2_rtx_workspace_requests(geometry, package, tp, max_rows, policy, tile_order)?;
@@ -1335,8 +1339,8 @@ impl<'a> RoutedExperts<'a> {
         );
         let policy = workspace.policy;
         ensure!(
-            policy.prefill == fitq_prefill::Policy::Exact && !policy.c6_decode,
-            "NemoChonk native FITQ 2.0 trunk routed experts run A16 prefill only (got {})",
+            !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 trunk routed experts have no C6 decode program (got {})",
             policy.label()
         );
 
@@ -2161,28 +2165,44 @@ mod tests {
                         fitq_prefill::Policy::Exact
                     );
                 }
-                let err = validate_fitq2_routed_manifest(
-                    &valid,
-                    cfg,
-                    tiers,
-                    a8,
-                    fitq_prefill::Request::Int8,
-                )
-                .expect_err("forced A8 must fail closed");
-                let msg = err.to_string();
+                // A named INT8 needs 128-wide activation blocks. A decode capacity stays a 16-bit program under it.
+                let int8 = validate_fitq2_routed_manifest(&valid, cfg, tiers, a8, fitq_prefill::Request::Int8);
                 if matches!(a8, Some(A8Block::WholeToken | A8Block::Block(64))) {
-                    assert!(
-                        msg.contains("A8 requires a8_block_size=128"),
-                        "a8={a8:?}: expected require_a8 diagnostic, got: {msg}"
-                    );
+                    let msg = int8.unwrap_err().to_string();
+                    assert!(msg.contains("A8 requires a8_block_size=128"), "a8={a8:?}: {msg}");
                 } else {
-                    assert!(
-                        !msg.contains("a8_block_size=128")
-                            && msg.contains("ungated FITQ")
-                            && msg.contains("A16 only"),
-                        "a8={a8:?}: expected ungated A16-only refusal after passing require_a8, got: {msg}"
-                    );
+                    assert_eq!(int8.unwrap(), fitq_prefill::Policy::Int8, "a8={a8:?}");
                 }
+            }
+
+            // A prefill capacity is the INT8 program exactly where the request names INT8: on a card with FP32 sums,
+            // on a Spark with BF16 sums, and with one SUH row for every expert on both.
+            let rtx_int8 = fitq_prefill::Request::of(fitq_prefill::Mode::Exact, fitq_prefill::Mode::Int8);
+            for (compute, output) in [([12, 0], "fp32"), ([12, 1], "bf16")] {
+                let prefill = |kernel| {
+                    let mut manifest = slot_export_manifest(
+                        recipe::geometry(cfg), 1, 1, SlotClass::M, kernel, ExpertTileOrder::InputMajor, compute, output, 256,
+                    );
+                    manifest["input_format"] = json!("bf16");
+                    manifest
+                };
+                let (a16, a8) = (prefill(SlotKernel::A16Prefill), prefill(SlotKernel::A8Prefill));
+                let check = |manifest, request| validate_fitq2_routed_manifest(manifest, cfg, tiers, Some(A8Block::Default), request);
+                for request in [fitq_prefill::Request::Int8, rtx_int8] {
+                    assert_eq!(check(&a8, request).unwrap(), fitq_prefill::Policy::Int8, "{compute:?}");
+                    let msg = check(&a16, request).unwrap_err().to_string();
+                    assert!(msg.contains("is not an int8 prefill program"), "{compute:?}: {msg}");
+                }
+                for request in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
+                    assert_eq!(check(&a16, request).unwrap(), fitq_prefill::Policy::Exact, "{compute:?}");
+                    let msg = check(&a8, request).unwrap_err().to_string();
+                    assert!(msg.contains("is an int8 prefill program"), "{compute:?}: {msg}");
+                }
+                let mut shared = a8.clone();
+                shared["fitq_ws_a8"]["broadcast_suh"] = json!(false);
+                shared["fitq_ws_a8"]["shared_fc1_rotation"] = json!(true);
+                let msg = check(&shared, rtx_int8).unwrap_err().to_string();
+                assert!(msg.contains("no shared FC1 row"), "{compute:?}: {msg}");
             }
 
             // FP16 fitq_abi=2 fails closed on FITQ 2.0 (FP32 s_row required).
@@ -2227,7 +2247,7 @@ mod tests {
                 .is_err()
             );
 
-            // A8 manifest fails closed (#31367 A16-only routed contract).
+            // A decode capacity has no INT8 prefill program, and `auto` names none here.
             let mut a8_manifest = valid.clone();
             a8_manifest["activations"] = json!("a8");
             assert!(

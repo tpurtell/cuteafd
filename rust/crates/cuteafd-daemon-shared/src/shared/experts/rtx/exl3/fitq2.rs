@@ -710,9 +710,10 @@ pub mod fixture {
                 "exclusive_owner": true,
                 "prefill_only": true,
                 "prerotate": true,
-                // An export records the one form of its FC1 rows: two per token, or one for both matrices.
-                "broadcast_suh": !spark,
-                "shared_fc1_rotation": spark
+                // An export records the one form of its FC1 rows: its own row per matrix, or on a Spark one row for
+                // the gate and the up matrix. Ungated experts have one matrix and no shared row.
+                "broadcast_suh": !(spark && gated),
+                "shared_fc1_rotation": spark && gated
             }));
         } else {
             let rot_bytes = routes * hidden * 2;

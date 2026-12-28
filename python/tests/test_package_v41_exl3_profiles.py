@@ -347,11 +347,13 @@ class PackageProfileTests(unittest.TestCase):
             if path == 'a8_prefill':
                 meta['buffers'] = dict(workspace=dict(
                     bytes=8192, dtype='torch.int32', allocation='workspace', zero_on_create=True))
+                # A Spark's core finalizes the sum itself, with a shared FC1 row (gated experts) or without.
+                finalize = output_dtype == 'bf16'
                 meta['fitq_ws_a8'] = dict(
                     schedule='fused', accum_bits=32, workspace_words=2048, tok_exp_off=4096, prerotate=True, prefill_only=True,
-                    zero_initialized=True, exclusive_owner=True, in_kernel_finalize=shared_fc1_rotation,
+                    zero_initialized=True, exclusive_owner=True, in_kernel_finalize=finalize,
                     activated_stride_bytes=(width + width // 16 + 15) // 16 * 16,
-                    sum_input=dict(buffer='fc2', offset_bytes=0) if shared_fc1_rotation else dict(
+                    sum_input=dict(buffer='fc2', offset_bytes=0) if finalize else dict(
                         buffer='workspace', offset_bytes=1536),
                     **({'shared_fc1_rotation': True} if shared_fc1_rotation else {'broadcast_suh': True}))
             if prefill:
@@ -2374,7 +2376,7 @@ class PackageProfileTests(unittest.TestCase):
                     names = [] if int8_only else [f'm{c}' for c in capacities]
                     c6 = role == 'coordinator' and gated and slot_class != 'X' and not int8_only
                     names += [f'm{c}-c6' for c in (1, 16, 80)] if c6 else []
-                    names += [f'm{c}-a8' for c in prefill] if gated else []
+                    names += [f'm{c}-a8' for c in prefill]
                     names += [f'm{c}-a8-decode' for c in (1, 16, 64)] if a8_decode or int8_only else []
                     found = {}
                     for v in manifest['variants']:
@@ -2386,6 +2388,16 @@ class PackageProfileTests(unittest.TestCase):
                     self.assertEqual({len({tuple(v['tile']) for v in manifest['variants'] if v['directory'].startswith(l + '/')
                                            and v['capacity'] in (*decode, 64)}) for l in found}, {1}, 'one decode tile')
                     self.assertTrue(all(v['bits'] == list(menu) for v in manifest['variants']))
+                    # The INT8 prefill's form: the cards sum apart; a Spark's core finalizes, over one shared FC1 row for
+                    # gated experts and over separate rows for ungated ones.
+                    forms = set()
+                    for v in manifest['variants']:
+                        if v.get('schedule') == 'a8':
+                            record = json.loads((out / v['directory'] / 'v41_exl3.json').read_text())['fitq_ws_a8']
+                            forms.add((record['in_kernel_finalize'], bool(record.get('shared_fc1_rotation')),
+                                       bool(record.get('broadcast_suh')), v['output_dtype']))
+                    self.assertEqual(forms, {(False, False, True, 'fp32')} if role == 'coordinator' else
+                                     {(True, True, False, 'bf16')} if gated else {(True, False, True, 'bf16')})
 
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', package.FITQ_SLOT_CLASSES['M'],
@@ -2486,6 +2498,37 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(signed))
             with self.assertRaisesRegex(ValueError, 'does not hold the programs of its capacities'):
                 package.verify(out)
+
+    def test_spark_int8_prefill_shares_the_fc1_row_for_gated_experts_only(self):
+        # The kernel refuses the shared row for ungated experts, and the engine runs a Spark's gated experts on it alone.
+        for geometry, shared in (('nemochonk_nano', False), ('nemochonk_flash', False), ('qwen4moe', True)):
+            for slot_class in package.FITQ_SLOT_CLASSES:
+                exports = package.slot_exports(geometry, 'spark', 1024, slot_class, (64, 256, 4096))
+                int8 = [options for _, schedule, options in exports if schedule == 'a8']
+                self.assertEqual([o['path'] for o in int8], ['a8_prefill'] * 2)
+                self.assertEqual([o.get('shared_fc1_rotation', False) for o in int8], [shared] * 2)
+                self.assertTrue(all(o['ws_dynamic_tiles'] for o in int8))
+                cards = package.slot_exports(geometry, 'coordinator', 1024, slot_class, (64, 256, 4096))
+                self.assertFalse(any('shared_fc1_rotation' in options for *_, options in cards))
+                self.assertEqual(sum(schedule == 'a8' for _, schedule, _ in cards), 2)
+        for geometry, wrong in (('nemochonk_nano', dict(shared_fc1_rotation=True, broadcast_suh=False)),
+                                ('qwen4moe', dict(shared_fc1_rotation=False, broadcast_suh=True))):
+            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), 'spark', package.FITQ_SLOT_CLASSES['X'], geometry=geometry, capacities=(16, 256),
+                    codebook='fitq')
+                directory = next(v['directory'] for v in manifest['variants'] if v.get('schedule') == 'a8')
+                with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                    package.verify(out)
+                    path = out / directory / 'v41_exl3.json'
+                    meta = json.loads(path.read_text())
+                    meta['fitq_ws_a8'].update(wrong)
+                    path.write_text(json.dumps(meta))
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, r'invalid FITQ 2.0 slot program \(fitq_ws_a8\)'):
+                        package.verify(out)
 
     def test_only_glm_leaves_the_16_bit_slot_programs_out(self):
         capacities = (1, 16, 64, 80, 128, 256, 1024, 2752, 4096)

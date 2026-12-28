@@ -176,11 +176,12 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                     or meta.get('direct') is not False
                     or meta.get('input_format', 'bf16') != 'bf16'
                     or meta.get('row_addresses', False)
+                    # Only the FITQ 2.0 slot programs run these experts in INT8 on a Spark (`check_slot_variant`).
                     or (manifest['role'] == 'spark' and meta.get('activations', 'a16') != 'a16'
-                        and meta.get('a8_decode') is not True)):
+                        and slot_class is None)):
                 raise ValueError(
                     'NemoChonk EXL3 variant must preserve ungated packed clamped_relu2(16.0) BF16-input FP16-FC2 '
-                    f'contract (and A16-only prefill on Spark): {directory}'
+                    f'contract (INT8 on a Spark in FITQ 2.0 slot programs only): {directory}'
                 )
         elif meta_fc2 != 'fp16' or meta.get('activation') == 'relu2':
             raise ValueError(f'non-Ergo EXL3 variant cannot carry Ergo relu2/bf16 fc2_dtype: {directory}')
@@ -1297,7 +1298,7 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     """(capacity, schedule, export options) of every program a slot package holds for one rank width (#1053).
 
     Every capacity has a 16-bit program: the generic decode kernel up to 128 rows, the warp-specialized prefill kernel
-    above. Gated experts also have INT8 prefill programs. INT8 decode is selected independently for the
+    above, which also has an INT8 prefill program. INT8 decode is selected independently for the
     coordinator and Spark packages (#1057, #1105). All decode programs of a layout use one
     tile, so that all of them reduce alike.
 
@@ -1324,9 +1325,10 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         tiling = ({'ws_dynamic_tiles': True} if role == 'coordinator'
                   else ws_tiling_options(geometry, role, '', width, capacity, (), 'fitq', None))
         exports.append((capacity, None, {**shared, **tiling, 'path': 'a16_prefill'}))
-        if not ungated:
-            exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
-                                             **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
+        # The Sparks' gated programs share one FC1 row between gate and up. Ungated experts have one projection, and
+        # the kernel refuses the shared row for them.
+        exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
+                                         **({'shared_fc1_rotation': True} if role == 'spark' and not ungated else {})}))
     if (a8_decode or int8_only) and geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ()):
         exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
@@ -1385,13 +1387,16 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
     if int8_prefill:
         # As the engine's `fitq_ws_a8::Contract::validate`: the core reduces into the workspace, after its counters,
         # or (Spark) finalizes into the FC2 rows. 16-byte rows of packed INT8 and one FP16 scale for every 16 values.
+        # Three forms: the cards' separate FC1 rows with a separate sum, the Sparks' shared FC1 row of gated experts,
+        # and the Sparks' separate rows of ungated experts; both Spark forms finalize in the core.
         workspace = (meta.get('buffers') or {}).get('workspace', {})
         words, tokens = contract.get('workspace_words'), contract.get('tok_exp_off')
+        shared_row = bool(options.get('shared_fc1_rotation'))
         wanted = dict(schedule='fused', accum_bits=32, prerotate=True, prefill_only=True, zero_initialized=True,
                       exclusive_owner=True, in_kernel_finalize=spark, activated_stride_bytes=(width + width // 16 + 15) & ~15,
                       sum_input=dict(buffer='fc2', offset_bytes=0) if spark else dict(buffer='workspace', offset_bytes=1536))
         if (any(contract.get(key) != value for key, value in wanted.items())
-                or (bool(contract.get('shared_fc1_rotation')), bool(contract.get('broadcast_suh'))) != (spark, not spark)
+                or (bool(contract.get('shared_fc1_rotation')), bool(contract.get('broadcast_suh'))) != (shared_row, not shared_row)
                 or not isinstance(words, int) or not isinstance(tokens, int) or not 1536 <= tokens < words * 4
                 or (workspace.get('bytes'), workspace.get('dtype'), workspace.get('allocation'),
                     workspace.get('zero_on_create')) != (words * 4, 'torch.int32', 'workspace', True)):
