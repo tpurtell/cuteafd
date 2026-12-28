@@ -5073,7 +5073,28 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
         host_cfg.bytes = 64 * 1024; // holds 12 pages of 5,120 B each
         host_cfg.chunk_bytes = 64 * 1024;
         let args = make_prefix_args(8, KvTierModeArg::HostDdr5);
-        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)));
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+        // Review #5407 I1/I2: quota is admitted once (second admission fails closed) and
+        // `has_vault()` stays `false` until `CudaPrefixHostVault` actually attaches!
+        let mut prepared = prepared;
+        {
+            let (_, ref mut eng) = prepared.as_mut().expect("prepared host copy engine");
+            assert!(
+                !eng.has_vault(),
+                "has_vault() must remain false before CudaPrefixHostVault attaches"
+            );
+            assert!(
+                eng.retain_zero_byte_host_cache(),
+                "retain_zero_byte_host_cache() keeps 0-byte HostCache alive for attach"
+            );
+            assert!(
+                eng.as_cuda_mut()
+                    .unwrap()
+                    .set_exclusive_vault_quota_bytes(32 * 1024)
+                    .is_err(),
+                "second exclusive quota admission must fail closed"
+            );
+        }
         let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
             family.layout(),
             PrefixConfig { entries: 8, mark_slots: 0, keep_logits: true, min_tokens: 64 },
@@ -5081,6 +5102,10 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
         )?;
         // SlabPool MUST remain disabled (no dual non-exclusive host caching!).
         assert!(cache.host_config().is_none_or(|c| c.bytes == 0));
+        assert!(
+            !cache.host_engine().expect("engine retained").has_vault(),
+            "has_vault() still false before build_shared_kv_tier_runtime"
+        );
 
         // Capture [UNQUALIFIED_WORK] tracing event on enable!
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5088,6 +5113,10 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
             build_shared_kv_tier_runtime(&args, &family, &mut cache)
         })?
         .expect("supported family must construct CudaPrefixHostVault KvTierRuntime");
+        assert!(
+            cache.host_engine().expect("engine retained").has_vault(),
+            "has_vault() becomes true once CudaPrefixHostVault is attached"
+        );
 
         let captured = events.lock().unwrap();
         let uw: Vec<_> = captured
@@ -5329,6 +5358,70 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
             events.lock().unwrap().iter().all(|e| e.target != UNQUALIFIED_WORK_TARGET),
             "fail-closed rejections must emit ZERO [UNQUALIFIED_WORK] warnings"
         );
+    }
+
+    // 4. Review #5407 I6: `CudaPrefixHostVault::release_slot` MUST fail closed while a seal/fetch
+    //    ticket is still pending on `(vault_id, slot, generation)`, and succeed once terminal.
+    {
+        let spec = CoreFamilyKvTierSpec::supported_host_ddr5(
+            "hy4",
+            KvTierPageKind::MlaPagedKv,
+            PAGE_ROWS as u16,
+            false,
+            false,
+        );
+        let family = CudaAllocFamily::new(&library, false, 4, spec)?;
+        let engine = HostCopyEngine::registered(&library, &family.buffers())?;
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = 64 * 1024;
+        host_cfg.chunk_bytes = 64 * 1024;
+        let args = make_prefix_args(4, KvTierModeArg::HostDdr5);
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 64 },
+            prepared,
+        )?;
+        let mapper = PrefixFamilyPageMapper::from_family(&family)?;
+        let components = mapper.component_specs();
+        let page_bytes = mapper.page_bytes();
+        let mut vault = {
+            let cuda = cache.host_engine_mut().unwrap().as_cuda_mut().unwrap();
+            let quota = cuda.exclusive_vault_quota_bytes().unwrap();
+            let v = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota)?;
+            cuda.mark_vault_attached()?;
+            v
+        };
+        let segs = family.page_segments(0);
+        let mut pending_check = Ok(());
+        vault.access_vault(&mut cache, &mut |bv| {
+            let (slot, gen) = bv.reserve_slot(0).expect("reserve slot");
+            let ticket = bv
+                .submit_seal(&VaultStoreReq {
+                    vault_id: 0,
+                    slot,
+                    generation: gen,
+                    device_id: 0,
+                    bank_ranges: vec![segs[0]],
+                    producer_ready_token: 0,
+                })
+                .expect("submit seal");
+            // While ticket has not been driven/polled to terminal, release_slot MUST refuse!
+            let refused = bv.release_slot(0, slot, gen);
+            if refused.is_ok() {
+                pending_check = Err(anyhow::anyhow!(
+                    "release_slot succeeded while async seal ticket was still pending"
+                ));
+                return;
+            }
+            bv.drive().expect("drive seal");
+            assert_eq!(bv.poll_ticket(ticket), VaultStatus::Sealed);
+            // Once terminal, release_slot succeeds cleanly!
+            if let Err(err) = bv.release_slot(0, slot, gen) {
+                pending_check = Err(anyhow::anyhow!("release_slot failed after completion: {err}"));
+            }
+        })?;
+        pending_check?;
     }
 
     Ok(())

@@ -409,14 +409,10 @@ impl PrefixArgs {
     pub fn check_kv_tier(
         &self,
         capabilities: FamilyPrefixCapabilities,
+        family: &str,
         context: &str,
     ) -> Result<()> {
-        let family_hint = context
-            .strip_prefix("family ")
-            .unwrap_or(context)
-            .split_whitespace()
-            .next()
-            .and_then(cuteafd_core::prefix::family_kv_tier_descriptor)
+        let family_hint = cuteafd_core::prefix::family_kv_tier_descriptor(family)
             .map(|d| format!("; detail: {}", d.summary_reason))
             .unwrap_or_default();
         match self.kv_tier.into_mode() {
@@ -993,7 +989,7 @@ mod tests {
         );
         assert!(default_cli
             .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54", "family glm54")
             .is_ok());
 
         let spark_cli = Cli::parse_from(["serve", "--kv-tier", "spark"]);
@@ -1001,21 +997,25 @@ mod tests {
             spark_cli.prefix.kv_tier.into_mode(),
             crate::shared::kv_paging::KvTierMode::Spark
         );
+        let spark_err = spark_cli
+            .prefix
+            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54", "daemon startup")
+            .unwrap_err();
+        assert!(
+            spark_err.to_string().contains("detail:") && spark_err.to_string().contains("glm54"),
+            "explicit family parameter must supply detail hint regardless of free-form context: {spark_err:#}"
+        );
         assert!(spark_cli
             .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+            .check_kv_tier(FamilyPrefixCapabilities::SPARK_KV_VAULT, "deepseek_v41", "family deepseek_v41")
             .is_err());
         assert!(spark_cli
             .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::SPARK_KV_VAULT, "deepseek_v41")
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54", "family glm54")
             .is_err());
         assert!(spark_cli
             .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
-            .is_err());
-        assert!(spark_cli
-            .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54")
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54", "family glm54")
             .is_ok());
 
         for spelling in ["host-ddr5", "host_ddr5"] {
@@ -1026,15 +1026,15 @@ mod tests {
             );
             assert!(ddr5_cli
                 .prefix
-                .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54")
+                .check_kv_tier(FamilyPrefixCapabilities::LOCAL_ONLY, "glm54", "family glm54")
                 .is_err());
             assert!(ddr5_cli
                 .prefix
-                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
+                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54", "family glm54")
                 .is_ok());
             assert!(ddr5_cli
                 .prefix
-                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54")
+                .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_SPARK, "glm54", "family glm54")
                 .is_ok());
         }
 
@@ -1043,7 +1043,7 @@ mod tests {
             Cli::parse_from(["serve", "--kv-tier", "host-ddr5", "--host-cache-bytes", "0"]);
         let err = ddr5_zero
             .prefix
-            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
+            .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54", "family glm54")
             .unwrap_err();
         assert!(err.to_string().contains("HOST_CACHE_BYTES"), "{err:#}");
 

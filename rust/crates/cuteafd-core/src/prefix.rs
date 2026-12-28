@@ -1550,12 +1550,22 @@ impl FamilyKvTierSpec {
         parity_pool: bool,
         has_draft_state: bool,
     ) -> Self {
-        let native_unit_rows = if page_rows > u16::MAX as usize {
-            u16::MAX
-        } else {
-            page_rows as u16
-        };
-        if !has_positional_marks && !has_draft_state && native_unit_rows > 0 {
+        assert!(
+            page_rows <= u16::MAX as usize,
+            "test fixture page_rows must fit in u16"
+        );
+        let native_unit_rows = page_rows as u16;
+        if native_unit_rows == 0 {
+            Self::unsupported(
+                family,
+                KvTierPageKind::StandardPagedKv,
+                true,
+                has_positional_marks,
+                parity_pool,
+                has_draft_state,
+                "test fixture has zero page_rows unsupported by whole-page KV tiering (#1521)",
+            )
+        } else if !has_positional_marks && !has_draft_state {
             Self::supported_host_ddr5(
                 family,
                 KvTierPageKind::StandardPagedKv,
@@ -1661,7 +1671,7 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
     },
     FamilyKvTierDescriptor {
         family: "glm5",
-        page_kind: KvTierPageKind::MlaPagedKv,
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
         uses_shared_scheduler: false,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: false,

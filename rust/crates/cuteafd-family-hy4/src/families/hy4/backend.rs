@@ -339,7 +339,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             })
             .transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
-        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host);
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
         let layout = self.family.layout();
         let cache = PrefixCache::new(
             layout,

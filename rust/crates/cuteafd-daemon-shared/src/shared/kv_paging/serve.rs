@@ -2736,8 +2736,14 @@ impl CudaVaultSession<'_, '_> {
                 if let Some(t) = self.state.tickets.get_mut(&id) {
                     if t.is_seal {
                         if let Some(pool) = self.state.pools.get_mut(t.vault_id as usize) {
-                            if let Some(entry) = pool.sealed_gen.get_mut(t.slot as usize) {
-                                *entry = Some(t.generation);
+                            if pool
+                                .slots
+                                .validate_reserved(t.vault_id, t.slot, t.generation)
+                                .is_ok()
+                            {
+                                if let Some(entry) = pool.sealed_gen.get_mut(t.slot as usize) {
+                                    *entry = Some(t.generation);
+                                }
                             }
                         }
                     }
@@ -2838,6 +2844,16 @@ impl BackingVault for CudaVaultSession<'_, '_> {
         slot: u32,
         generation: u64,
     ) -> Result<(), KvPagingError> {
+        if self.state.tickets.values().any(|t| {
+            t.terminal.is_none()
+                && t.vault_id == vault_id
+                && t.slot == slot
+                && t.generation == generation
+        }) {
+            return Err(KvPagingError::Rejected(format!(
+                "cannot release vault {vault_id} slot {slot} generation {generation} while an async CUDA copy ticket is still pending"
+            )));
+        }
         let pool = self
             .state
             .pools
@@ -3172,6 +3188,7 @@ where
             }
             let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
                 .map_err(|e| anyhow::anyhow!("family '{}' HostDdr5 KV vault init failed: {e}", spec.family))?;
+            cuda.mark_vault_attached()?;
 
             let runtime = KvTierRuntime::new(
                 KvTierConfig {

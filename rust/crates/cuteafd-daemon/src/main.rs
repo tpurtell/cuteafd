@@ -276,7 +276,7 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         let caps = shared::prefix::FamilyPrefixCapabilities::for_family(family);
         let context = format!("family {family}");
         prefix.check_spark_placement(caps, &context)?;
-        prefix.check_kv_tier(caps, &context)?;
+        prefix.check_kv_tier(caps, family, &context)?;
     }
     Ok(())
 }

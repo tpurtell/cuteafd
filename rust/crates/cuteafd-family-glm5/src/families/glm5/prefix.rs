@@ -338,7 +338,7 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
         let layout = self.device.layout();
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "glm5",
-            cuteafd_engine::prefix::KvTierPageKind::MlaPagedKv,
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
             false,
             layout.mark_bytes > 0,
             layout.page_owners == PageOwners::Parity,

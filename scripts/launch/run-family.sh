@@ -1859,8 +1859,9 @@ v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_host_cache_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
-v41_kv_tier="$(get KV_TIER off)"
-case "$v41_kv_tier" in off|spark|host-ddr5|host_ddr5) ;; *) release_die "KV_TIER must be off, spark, or host-ddr5" ;; esac
+v41_kv_tier="$(release_kv_tier_normalize "$(get KV_TIER off)")"
+[[ "$v41_kv_tier" != spark || "$SPARK_COUNT" -gt 0 ]] ||
+  release_die "KV_TIER=spark requires at least one Spark peer"
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -4143,8 +4144,8 @@ case $family in
     [[ "$family" != nemochonk ]] || host_cache_default=0
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
-    family_kv_tier="$(get KV_TIER off)"
-    case "$family_kv_tier" in off|spark|host-ddr5|host_ddr5) ;; *) release_die "KV_TIER must be off, spark, or host-ddr5" ;; esac
+    family_kv_tier="$(release_kv_tier_normalize "$(get KV_TIER off)")"
+    [[ "$family_kv_tier" != spark ]] || release_die "KV_TIER=spark is only supported for DeepSeek V4.1"
     [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.

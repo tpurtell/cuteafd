@@ -85,7 +85,16 @@ impl<'a> HostCopyEngine<'a> {
     pub fn has_vault(&self) -> bool {
         match self {
             Self::Remote(engine) => engine.has_vault(),
-            Self::Cuda(engine) => engine.exclusive_vault_quota_bytes().is_some(),
+            Self::Cuda(engine) => engine.is_vault_attached(),
+        }
+    }
+
+    pub fn retain_zero_byte_host_cache(&self) -> bool {
+        match self {
+            Self::Remote(engine) => engine.has_vault(),
+            Self::Cuda(engine) => {
+                engine.is_vault_attached() || engine.exclusive_vault_quota_bytes().is_some()
+            }
         }
     }
 
@@ -98,17 +107,17 @@ impl<'a> HostCopyEngine<'a> {
     pub fn prepare_for_kv_tier(
         kv_tier: crate::shared::prefix::KvTierModeArg,
         host: Option<(cuteafd_hostcache::config::Config, Self)>,
-    ) -> Option<(cuteafd_hostcache::config::Config, Self)> {
+    ) -> Result<Option<(cuteafd_hostcache::config::Config, Self)>> {
         if kv_tier.into_mode() != crate::shared::kv_paging::KvTierMode::HostDdr5 {
-            return host;
+            return Ok(host);
         }
         match host {
             Some((mut config, Self::Cuda(mut engine))) if config.bytes > 0 => {
-                engine.set_exclusive_vault_quota_bytes(config.bytes);
+                engine.set_exclusive_vault_quota_bytes(config.bytes)?;
                 config.bytes = 0;
-                Some((config, Self::Cuda(engine)))
+                Ok(Some((config, Self::Cuda(engine))))
             }
-            other => other,
+            other => Ok(other),
         }
     }
 
@@ -268,6 +277,10 @@ impl CopyEngine for HostCopyEngine<'_> {
 
     fn has_vault(&self) -> bool {
         self.has_vault()
+    }
+
+    fn retain_zero_byte_host_cache(&self) -> bool {
+        self.retain_zero_byte_host_cache()
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {
