@@ -399,6 +399,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             expert_workspace: if ranks == 1 { available.unwrap_or(0) } else { 0 },
             tp2_workspace: if ranks == 2 { [available.unwrap_or(0); 2] } else { [0; 2] },
             drafter_bytes: draft, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge, requested_pool: options.pool_tokens.filter(|&n| n > 0), onboard,
+            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_static_ranking: None,
+            expert_static_budget_bytes: None,
 
              };
         let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;

@@ -83,6 +83,24 @@ impl Rank {
         )
     }
 
+    pub(super) fn delivery_plans<'v>(
+        &self,
+        view: &'v CheckpointView,
+        device: i32,
+        package: &Path,
+        layers: Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+        workspace: RtxWorkspace,
+    ) -> Result<glmf_fitq2::RoutedDelivery<'v>> {
+        glmf_fitq2::RoutedDelivery::prepare_plans(
+            view,
+            device,
+            package,
+            layers,
+            workspace,
+            self.budget,
+        )
+    }
+
     pub(super) fn bind<'a>(
         &self,
         weights: Exl3Tp2Weights<'a>,
@@ -131,10 +149,70 @@ pub(super) fn prepare(
     p::CoordinatorDevices::new(devices)?;
     let placement = &admitted.placement;
     let tp = devices.len();
-    let layers = &admitted.working.rtx_layers;
     let workspace = admitted
         .fitq2_workspace
         .context("no admitted FITQ RTX workspace")?;
+    if let Some(cache) = &admitted.static_expert_cache {
+        ensure!(
+            tp == 1 && !cache.rtx_layers.is_empty() && placement.tp2.is_none(),
+            "FITQ static expert cache requires single-card coordinator and nonempty RTX layers"
+        );
+        let package = requests(package, 1, workspace.rows, workspace.policy)?;
+        ensure!(
+            workspace == package.workspace,
+            "FITQ static package workspace changed after admission"
+        );
+        let device = devices[0];
+        let location = p::Location::coordinator(0);
+        let mut expected: BTreeMap<_, _> = package
+            .owners
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    format!("glmf.fitq2.workspace.0.{name}"),
+                    (Category::Workspace, *bytes as u64),
+                )
+            })
+            .collect();
+        let ledger = admitted.solved.facts.allocations.iter().filter(|a| {
+            a.location == location
+                && (a.category == Category::Experts || a.group == "FITQ RTX workspace")
+        });
+        let arena = ledger
+            .clone()
+            .find(|a| a.category == Category::Experts && a.view.is_none())
+            .context("missing FITQ static RTX arena")?;
+        ensure!(
+            arena
+                .id
+                .starts_with(&format!("experts.fitq2.gpu.{device}."))
+                && arena.bytes == cache.arena_layout.bytes() as u64,
+            "FITQ static RTX arena device or size differs from admission"
+        );
+        expected.insert(arena.id.clone(), (Category::Experts, arena.bytes));
+        let budget = expected
+            .values()
+            .try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+            .context("FITQ static rank overflow")?;
+        if placement.onboard_layers > 0 {
+            ensure!(
+                placement
+                    .expert_ranges
+                    .first()
+                    .is_some_and(|range| range.peak_bytes == budget),
+                "FITQ static RTX peak differs from placement"
+            );
+        }
+        let spec = Rank {
+            shard: RtxShard::Whole,
+            budget: budget.try_into()?,
+            location,
+            owners: expected,
+        };
+        spec.verify(ledger.cloned())?;
+        return Ok((workspace, vec![spec]));
+    }
+    let layers = &admitted.working.rtx_layers;
     let home = if tp == 1 {
         ExpertHome::RtxWhole { gpu: 0 }
     } else {
@@ -242,15 +320,27 @@ pub fn load_routed<'a>(
         .zip(ranks)
         .enumerate()
         .map(|(rank, (device, spec))| {
-            let weights = Exl3Tp2Weights::load_glmf_fitq2(
-                device,
-                view,
-                package,
-                spec.shard,
-                admitted.working.rtx_layers.clone(),
-                workspace,
-                spec.budget,
-            )?;
+            let weights = if let Some(cache) = &admitted.static_expert_cache {
+                Exl3Tp2Weights::load_glmf_fitq2_plans(
+                    device,
+                    view,
+                    package,
+                    spec.shard,
+                    cache.rtx_layers.clone(),
+                    workspace,
+                    spec.budget,
+                )?
+            } else {
+                Exl3Tp2Weights::load_glmf_fitq2(
+                    device,
+                    view,
+                    package,
+                    spec.shard,
+                    admitted.working.rtx_layers.clone(),
+                    workspace,
+                    spec.budget,
+                )?
+            };
             spec.bind(weights, mapping, rank)
         })
         .collect()

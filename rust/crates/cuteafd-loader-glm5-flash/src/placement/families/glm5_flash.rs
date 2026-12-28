@@ -309,6 +309,12 @@ pub struct GlmfInputs<'a> {
     pub drafter_bridge: Option<MovableDemands>,
     pub requested_pool: Option<u64>,
     pub onboard: Onboard,
+    /// `#1520` Step 2b static partial-layer expert cache boundary (`off` default = v10 identical).
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Optional diagnostic test-only expert ranking permutation per layer (`layer_id -> perm of 0..E`).
+    pub expert_static_ranking: Option<std::sync::Arc<std::collections::BTreeMap<usize, Vec<usize>>>>,
+    /// Optional diagnostic cap on static partial expert cache bytes (`None` = use full physical card slack).
+    pub expert_static_budget_bytes: Option<u64>,
 }
 
 /// One drafter's exact device request lists on each candidate GPU: the resident
@@ -2536,6 +2542,9 @@ pub mod fixture {
                 half: [Bytes2 { resident: 1 << 30, staging: 0 }; 2], tp2: ranks == 2, whole_supported: true, spark_ok: true }).collect(),
             expert_workspace: 128 << 20, tp2_workspace: [128 << 20; 2], drafter_bytes: 3 << 30, drafter_weights: ResidentWeights(2 << 30),
             drafter_scratch: vec![0; ranks], drafter_requests: None, drafter_bridge: None, requested_pool: None, onboard: default_onboard(),
+            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_static_ranking: None,
+            expert_static_budget_bytes: None,
 
         }
     }

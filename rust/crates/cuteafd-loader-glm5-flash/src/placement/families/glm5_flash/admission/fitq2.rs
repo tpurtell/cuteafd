@@ -17,7 +17,7 @@ use cuteafd_loader_placement::{
     plan::fitq_prefill::Policy,
     serving_capacity::WeightArenaLayout,
 };
-pub use spark::{admit_workers, pinned_prefix};
+pub use spark::{admit_workers, admit_workers_with_decode_rtx, pinned_prefix};
 pub(crate) use spark::plan_workers;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -66,10 +66,28 @@ struct Prefix {
     receivers: Vec<RoutedReceiver>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StaticSplitOwners {
+    pub(super) bitset_bytes: u64,
+    pub(super) split_rtx_ids_bytes: u64,
+    pub(super) split_cold_masks_bytes: u64,
+    pub(super) split_hot_shared_bytes: u64,
+}
+
+pub(super) struct StaticExpertOverride {
+    /// Unified RTX arena layout covering whole-pinned + partial-cached layers (`None` during dry-run).
+    pub(super) arena_layout: Option<WeightArenaLayout>,
+    pub(super) staging: u64,
+    pub(super) receiver: Option<RoutedReceiver>,
+    pub(super) split: StaticSplitOwners,
+    pub(super) workspace_rows: usize,
+}
+
 struct Routed {
     spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
     prefixes: BTreeMap<usize, Prefix>,
     requests: Vec<(String, usize)>,
+    static_split: Option<StaticSplitOwners>,
 }
 
 /// Build the same physical TP shard for a planner inventory, an onboard
@@ -100,7 +118,23 @@ pub(crate) fn routed_arena(
 }
 
 impl Routed {
-    fn new(view: &CheckpointView, input: &mut GlmfInputs<'_>, rtx: Rtx<'_>, push: Option<&dyn PushPricing>) -> Result<Self> {
+    #[cfg(test)]
+    fn new(
+        view: &CheckpointView,
+        input: &mut GlmfInputs<'_>,
+        rtx: Rtx<'_>,
+        push: Option<&dyn PushPricing>,
+    ) -> Result<Self> {
+        Self::new_with_static(view, input, rtx, push, None)
+    }
+
+    fn new_with_static(
+        view: &CheckpointView,
+        input: &mut GlmfInputs<'_>,
+        rtx: Rtx<'_>,
+        push: Option<&dyn PushPricing>,
+        static_override: Option<StaticExpertOverride>,
+    ) -> Result<Self> {
         let ranks = input.gpus.len();
         ensure!(
             rtx.devices.len() == ranks
@@ -136,6 +170,39 @@ impl Routed {
         let first = if automatic { 0 } else { count };
         let mut prefixes: BTreeMap<_, _> =
             (first..=count).map(|n| (n, Prefix::default())).collect();
+
+        if let Some(ov) = static_override {
+            ensure!(
+                ranks == 1 && !automatic,
+                "GLM Flash static expert cache override requires 1 coordinator GPU and resolved P"
+            );
+            let mut names = std::collections::BTreeSet::new();
+            for (name, bytes) in &rtx.requests {
+                ensure!(
+                    !name.is_empty() && *bytes > 0 && names.insert(name.as_str()),
+                    "invalid or duplicate FITQ workspace request {name}"
+                );
+            }
+            ensure!(
+                names.len() > 1 && names.contains("output"),
+                "missing FITQ workspace request for static partial cache"
+            );
+            let prefix = prefixes.get_mut(&count).context("missing FITQ static prefix")?;
+            prefix.staging = ov.staging;
+            if let Some(layout) = ov.arena_layout {
+                prefix.layouts.push(layout);
+            }
+            if let Some(receiver) = ov.receiver {
+                prefix.receivers.push(receiver);
+            }
+            return Ok(Self {
+                spark: Rc::default(),
+                prefixes,
+                requests: rtx.requests,
+                static_split: Some(ov.split),
+            });
+        }
+
         if count == 0 {
             ensure!(
                 rtx.requests.is_empty(),
@@ -145,6 +212,7 @@ impl Routed {
                 spark: Rc::default(),
                 prefixes,
                 requests: vec![],
+                static_split: None,
             });
         }
         let mut names = std::collections::BTreeSet::new();
@@ -222,6 +290,7 @@ impl Routed {
             spark: Rc::default(),
             prefixes,
             requests: rtx.requests,
+            static_split: None,
         })
     }
 }
@@ -264,7 +333,11 @@ impl<'a> Profile<'a> {
             // Each alternative here selects only the embedding home, every card still receives. If the split with the
             // Sparks is open, every candidate is charged for the most layers the cards may take.
             let (count, prefix) = routed.prefixes.last_key_value().context("missing FITQ push prefix")?;
-            let experts = if *count == 0 { vec![RoutedReceiver::default(); ranks] } else { prefix.receivers.clone() };
+            let experts = if *count == 0 && prefix.receivers.is_empty() {
+                vec![RoutedReceiver::default(); ranks]
+            } else {
+                prefix.receivers.clone()
+            };
             homes.iter().map(|plans| price.receivers(input.attention.mode, plans, &experts))
                 .collect::<Result<Vec<_>>>()
         }).transpose()?;
@@ -292,6 +365,57 @@ impl<'a> Profile<'a> {
             for worker in workers {
                 worker.add(contract, activation);
             }
+        }
+        if let Some(split) = self.routed.static_split {
+            let mut arena_bytes = 0u64;
+            if let Some(layout) = self.routed.prefixes.get(&count).and_then(|p| p.layouts.get(rank)) {
+                add_arena(
+                    contract,
+                    layout,
+                    rank,
+                    p::Lifetime::RESIDENT,
+                    activation,
+                    cuteafd_core::memory_layout::MemoryKind::Experts,
+                )?;
+                arena_bytes = layout.bytes() as u64;
+            }
+            let mut workspace = 0u64;
+            for (name, bytes) in &self.routed.requests {
+                let bytes = *bytes as u64;
+                workspace = workspace
+                    .checked_add(bytes)
+                    .ok_or(p::Refusal::Overflow("FITQ workspace"))?;
+                add_demand(
+                    contract,
+                    &Demand::new(
+                        rank as u8,
+                        Category::Workspace,
+                        "FITQ RTX workspace",
+                        bytes,
+                        Basis::Exact,
+                    ),
+                    &[bytes],
+                    format!("glmf.fitq2.workspace.{rank}.{name}"),
+                    activation.clone(),
+                )?;
+            }
+            for (suffix, group, bytes) in [
+                ("bitsets", cuteafd_core::expert_cache::OWNER_LANE_META, split.bitset_bytes),
+                ("split_rtx_ids", cuteafd_core::expert_cache::OWNER_SPLIT_WORK, split.split_rtx_ids_bytes),
+                ("split_cold_masks", cuteafd_core::expert_cache::OWNER_SPLIT_WORK, split.split_cold_masks_bytes),
+                ("split_hot_shared", cuteafd_core::expert_cache::OWNER_SPLIT_WORK, split.split_hot_shared_bytes),
+            ] {
+                add_demand(
+                    contract,
+                    &Demand::new(rank as u8, Category::Workspace, group, bytes, Basis::Exact),
+                    &[bytes],
+                    format!("glmf.expert_cache.{rank}.{suffix}"),
+                    activation.clone(),
+                )?;
+            }
+            return workspace
+                .checked_add(arena_bytes)
+                .ok_or(p::Refusal::Overflow("FITQ static expert cache budget"));
         }
         if count == 0 {
             return Ok(0);
@@ -548,12 +672,26 @@ pub fn check_decode_codes(view: &CheckpointView, decode: Policy, installed: &[us
 
 fn admit_target<'a>(
     view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    process: ProcessOwners,
+    spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
+    push: Option<&dyn PushPricing>,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
+    admit_target_with_static(view, input, sms, rtx, process, spark, push, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_target_with_static<'a>(
+    view: &'a CheckpointView,
     mut input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
     mut process: ProcessOwners,
     spark: Rc<BTreeMap<usize, Vec<spark::Rank>>>,
     push: Option<&dyn PushPricing>,
+    static_override: Option<StaticExpertOverride>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
     let ranks = input.gpus.len();
     let mut cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -596,11 +734,20 @@ fn admit_target<'a>(
         check_decode_codes(view, rtx.policy.decode, &rtx.int8_codes)?;
     }
     let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
+    let has_static_override = static_override.is_some();
+    let workspace_rows = static_override
+        .as_ref()
+        .map_or_else(
+            || {
+                usize::try_from(crate::serving_capacity::glmf_expert_rows(
+                    input.prefill_rows,
+                    input.decode_rows,
+                ))
+            },
+            |ov| Ok(ov.workspace_rows),
+        )?;
     let workspace = cuteafd_loader_placement::formats::fitq2::RtxWorkspace {
-        rows: usize::try_from(crate::serving_capacity::glmf_expert_rows(
-            input.prefill_rows,
-            input.decode_rows,
-        ))?,
+        rows: workspace_rows,
         policy: routed_policy,
         requests: rtx.requests.iter().try_fold(
             [0usize; 2],
@@ -618,7 +765,7 @@ fn admit_target<'a>(
         spark.is_empty() == (input.spark_ranks == 0) && process.spark_candidates.is_empty(),
         "conflicting Spark inventory"
     );
-    let mut routed = Routed::new(view, &mut input, rtx, push)?;
+    let mut routed = Routed::new_with_static(view, &mut input, rtx, push, static_override)?;
     routed.spark = spark;
     let routed = Rc::new(routed);
     let primary = Profile::new(view, &input, routed.clone(), push)?;
@@ -653,7 +800,8 @@ fn admit_target<'a>(
         ));
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
-    admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
+    admitted.fitq2_workspace =
+        (!admitted.working.rtx_layers.is_empty() || has_static_override).then_some(workspace);
     let placement = &admitted.placement;
     let home = usize::from(embedding_home(placement));
     let profile = profiles
@@ -1973,6 +2121,90 @@ pub fn plan_static_startup_fill(
     }
     let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;
     let plan = plan_deterministic_startup_fill(&specs, budget)?;
+    let prefixes: BTreeMap<usize, String> = layer_specs_input
+        .into_iter()
+        .map(|(id, prefix, _, _)| (id, prefix))
+        .collect();
+    let staged =
+        plan_fitq2_static_startup_fill(view, &plan, &prefixes, world, rank, a8, tile_order)?;
+    Ok((plan, staged))
+}
+
+/// Balanced deterministic `#1520` Step 2b startup fill helper for GLM-5-Flash.
+///
+/// Spreads `budget.cache_bytes` evenly across all `L - P` non-pinned routed layers
+/// (round-robin in bottom-up order) so every remote layer gets parallel RTX+Spark overlap,
+/// optionally honoring a validated custom per-layer expert permutation `expert_order`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_balanced_static_startup_fill(
+    view: &CheckpointView,
+    routed_layer_ids: &[usize],
+    pinned_layers: usize,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    world: usize,
+    rank: usize,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+)> {
+    use cuteafd_core::expert_cache::{
+        PRIORITY_TIER_STANDARD, plan_balanced_static_startup_fill as plan_balanced_core,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_fitq2_static_startup_fill,
+        placement::expert_cache::fitq2_startup_layer_specs,
+    };
+
+    ensure!(
+        pinned_layers <= routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill pinned_layers {pinned_layers} > routed layers {}",
+        routed_layer_ids.len()
+    );
+    let mut sorted_ids = routed_layer_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+    ensure!(
+        sorted_ids.len() == routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill routed_layer_ids must be distinct"
+    );
+
+    let mut long_layers = std::collections::BTreeSet::new();
+    let mut short_layers = std::collections::BTreeSet::new();
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    for name in manifest.records.keys() {
+        for (head, set) in [
+            ("model.language_model.layers.", &mut long_layers),
+            ("model.layers.", &mut short_layers),
+        ] {
+            if let Some((id_str, tail)) = name.strip_prefix(head).and_then(|rest| rest.split_once('.')) {
+                if tail.starts_with("mlp.experts.") {
+                    if let Ok(id) = id_str.parse::<usize>() {
+                        set.insert(id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut layer_specs_input = Vec::with_capacity(sorted_ids.len());
+    for (idx, &layer_id) in sorted_ids.iter().enumerate() {
+        let prefix = if long_layers.contains(&layer_id) {
+            format!("model.language_model.layers.{layer_id}.mlp")
+        } else if short_layers.contains(&layer_id) {
+            format!("model.layers.{layer_id}.mlp")
+        } else {
+            bail!(
+                "GLM-5-Flash FITQ 2.0 manifest has no expert records for layer {layer_id} under either \
+                 `model.language_model.layers.{layer_id}.mlp.experts.` or `model.layers.{layer_id}.mlp.experts.`"
+            );
+        };
+        layer_specs_input.push((layer_id, prefix, PRIORITY_TIER_STANDARD, idx < pinned_layers));
+    }
+    let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;
+    let plan = plan_balanced_core(&specs, budget, expert_order)?;
     let prefixes: BTreeMap<usize, String> = layer_specs_input
         .into_iter()
         .map(|(id, prefix, _, _)| (id, prefix))

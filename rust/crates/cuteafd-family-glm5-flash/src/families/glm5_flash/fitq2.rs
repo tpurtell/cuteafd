@@ -76,22 +76,31 @@ fn rtx_requests(
     package: &std::path::Path,
     policy: RoutedPrograms,
 ) -> Result<(Vec<(String, usize)>, Vec<usize>)> {
+    let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
+        input.prefill_rows,
+        input.decode_rows,
+    );
+    rtx_requests_for_rows(view, input, package, policy, usize::try_from(rows)?)
+}
+
+fn rtx_requests_for_rows(
+    view: &CheckpointView,
+    input: &GlmfInputs<'_>,
+    package: &std::path::Path,
+    policy: RoutedPrograms,
+    rows_usize: usize,
+) -> Result<(Vec<(String, usize)>, Vec<usize>)> {
     use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::{
         formats::fitq2::Fitq2RoutedPrograms, placement::rtx_onboard::routed_capacity_manifest,
         plan::fitq_prefill::Policy,
     };
-    let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
-        input.prefill_rows,
-        input.decode_rows,
-    );
     let programs = routed_programs(view)?;
     if programs.is_some_and(|programs| programs.abi().is_paired()) {
         check_decode_codes(view, policy.decode, &[])?;
     }
     let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
-    let rows_usize = usize::try_from(rows)?;
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
     let mut int8_codes = Vec::new();
     if let Some(programs) = programs {
@@ -227,7 +236,9 @@ fn solve_split<'a>(
     Option<crate::shared::placement::SparkAdmission>,
 )> {
     use crate::shared::placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission};
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{admit_rtx_push, admit_workers};
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
+        admit_rtx_push, admit_workers_with_decode_rtx,
+    };
     use cuteafd_transport::worker_selection::ModelAdmission;
     if let SparkBank::Installed(packages) = bank {
         ensure!(packages.len() == input.spark_ranks, "missing per-rank FITQ Spark package");
@@ -251,21 +262,31 @@ fn solve_split<'a>(
         };
         return Ok((admitted, plans, None));
     }
-    let (requests, int8_codes) = if !needs_rtx {
+    let (requests, int8_codes, decode_rtx) = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
         // The Sparks hold every layer, and their programs answer for the codes.
         let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
-        (Vec::new(), codes.into_values().flatten().collect())
+        (Vec::new(), codes.into_values().flatten().collect(), None)
     } else {
-        rtx_requests(
-            view,
-            &input,
-            rtx_package.context("missing RTX package")?,
-            policy,
-        )?
+        let package = rtx_package.context("missing RTX package")?;
+        let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
+        let decode_rtx = if input.expert_swap_boundary.is_static() {
+            let decode_rows = usize::try_from(input.decode_rows)?;
+            let (d_requests, d_int8_codes) =
+                rtx_requests_for_rows(view, &input, package, policy, decode_rows)?;
+            Some(Rtx {
+                devices,
+                requests: d_requests,
+                int8_codes: d_int8_codes,
+                policy,
+            })
+        } else {
+            None
+        };
+        (requests, int8_codes, decode_rtx)
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let executions = spark_executions(&input, programs)?;
@@ -282,7 +303,7 @@ fn solve_split<'a>(
             Some(spark_workspace(routed, input.spark_ranks, &executions, programs)?)
         }
     };
-    admit_workers(
+    admit_workers_with_decode_rtx(
         view,
         input,
         sms,
@@ -292,6 +313,7 @@ fn solve_split<'a>(
             int8_codes,
             policy,
         },
+        decode_rtx,
         process,
         push.map(|price| price as _),
         |link| {
@@ -418,9 +440,14 @@ pub fn load_target<'a>(
         )?;
         (admitted, plans, Some(workers))
     };
+    let has_rtx = !admitted.working.rtx_layers.is_empty()
+        || admitted
+            .static_expert_cache
+            .as_ref()
+            .is_some_and(|c| !c.rtx_layers.is_empty());
     ensure!(
         workers.is_some() == !admitted.working.spark_layers.is_empty()
-            && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
+            && admitted.fitq2_workspace.is_some() == has_rtx,
         "inconsistent FITQ execution owners"
     );
     let (routed, target) = mount_selected(view, &admitted, devices, rtx_package, &plans)?;
@@ -434,7 +461,12 @@ fn mount_selected<'a>(
     package: Option<&std::path::Path>,
     plans: &[DenseRank<'_>],
 ) -> Result<(Vec<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>, Vec<DenseWeights<'a>>)> {
-    let routed = if admitted.working.rtx_layers.is_empty() {
+    let has_rtx = !admitted.working.rtx_layers.is_empty()
+        || admitted
+            .static_expert_cache
+            .as_ref()
+            .is_some_and(|c| !c.rtx_layers.is_empty());
+    let routed = if !has_rtx {
         Vec::new()
     } else {
         load_routed(view, admitted, devices, package.context("missing RTX package")?)?

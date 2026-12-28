@@ -190,7 +190,31 @@ pub fn admit_workers<'a, T>(
         &[u64],
     ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
-    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } = solve(view, input, sms, rtx, process, push, quote)?;
+    admit_workers_with_decode_rtx(view, input, sms, rtx, None, process, push, quote, bind)
+}
+
+/// Like [`admit_workers`], supplying an optional decode-sized `decode_rtx` workspace (`rows = decode_rows`)
+/// used when `EXPERT_SWAP_BOUNDARY=static` resolves `P == 0` (so RTX only runs decode/verify partial
+/// layers and prefill stays 100% unmasked on Sparks).
+#[allow(clippy::too_many_arguments)]
+pub fn admit_workers_with_decode_rtx<'a, T>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    decode_rtx: Option<Rtx<'_>>,
+    process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
+    quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
+    bind: impl FnOnce(
+        &GlmfWorkingSet,
+        SparkEndpointOwners,
+        &[Vec<RoutedLayerStaging>],
+        &[u64],
+    ) -> Result<(T, Vec<SparkAssignment>, Vec<SparkWorkspaceBytes>)>,
+) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, Option<T>)> {
+    let Solved { admitted, plans, candidates, ranks, endpoints, owners, caps } =
+        solve(view, input, sms, rtx, decode_rtx, process, push, quote)?;
     if admitted.working.spark_layers.is_empty() {
         return Ok((admitted, plans, None));
     }
@@ -223,7 +247,7 @@ pub(crate) fn plan_workers(
     push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
 ) -> Result<AdmittedGlmf> {
-    Ok(solve(view, input, sms, rtx, process, push, quote)?.admitted)
+    Ok(solve(view, input, sms, rtx, None, process, push, quote)?.admitted)
 }
 
 /// The solved split. `ranks` holds each Spark's staged layers of the selected suffix.
@@ -237,15 +261,26 @@ struct Solved<'a> {
     caps: Vec<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve<'a>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
     sms: usize,
     rtx: Rtx<'_>,
+    decode_rtx: Option<Rtx<'_>>,
     mut process: ProcessOwners,
     push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
 ) -> Result<Solved<'a>> {
+    input.expert_swap_boundary.validate_step2()?;
+    let static_mode = input.expert_swap_boundary.is_static();
+    if static_mode {
+        ensure!(
+            input.gpus.len() == 1,
+            "EXPERT_SWAP_BOUNDARY=static Step 2b currently supports 1 coordinator GPU with Sparks (got {} GPUs)",
+            input.gpus.len()
+        );
+    }
     let first = match input.onboard {
         Onboard::Auto => 0,
         Onboard::Layers(_) => pinned_prefix(&input)?,
@@ -263,7 +298,7 @@ fn solve<'a>(
         !working.spark_layers.is_empty(),
         "missing FITQ Spark suffix"
     );
-    process.spark_link(&input, false)?;
+    process.spark_link_with_masks(&input, false, static_mode)?;
     let endpoints = process
         .links
         .first()
@@ -277,6 +312,12 @@ fn solve<'a>(
     );
     let caps = process.spark_rank_caps[..world].to_vec();
     let programs = routed_programs(view)?.context("missing FITQ Spark routed layers")?;
+    if static_mode {
+        ensure!(
+            programs.abi() == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots,
+            "EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 slot-ABI checkpoint"
+        );
+    }
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.staging_policy().routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
@@ -353,7 +394,420 @@ fn solve<'a>(
         );
     }
     let candidates = Rc::new(candidates);
+    if static_mode {
+        return solve_static_partial(
+            view,
+            input,
+            sms,
+            rtx,
+            decode_rtx,
+            process,
+            push,
+            candidates,
+            ranks,
+            working,
+            endpoints,
+            owners,
+            caps,
+            first,
+            programs,
+        );
+    }
     let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), push)?;
+    let count = admitted.working.rtx_layers.len();
+    let expected = candidates
+        .get(&count)
+        .context("missing solved FITQ Spark split")?;
+    if admitted.working.spark_layers.is_empty() {
+        ensure!(expected.is_empty(), "unexpected idle Spark owners");
+        ranks.clear();
+        return Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps });
+    }
+    let start = count.checked_sub(first).context("invalid FITQ prefix")?;
+    ensure!(
+        working.spark_layers.get(start..) == Some(admitted.working.spark_layers.as_slice()),
+        "invalid solved FITQ Spark suffix"
+    );
+    for layers in &mut ranks {
+        layers.drain(..start);
+    }
+    Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_static_partial<'a>(
+    view: &'a CheckpointView,
+    input: GlmfInputs<'_>,
+    sms: usize,
+    rtx: Rtx<'_>,
+    decode_rtx: Option<Rtx<'_>>,
+    process: ProcessOwners,
+    push: Option<&dyn PushPricing>,
+    candidates: Rc<BTreeMap<usize, Vec<Rank>>>,
+    mut ranks: Vec<Vec<RoutedLayerStaging>>,
+    working: GlmfWorkingSet,
+    endpoints: SparkEndpointOwners,
+    owners: Vec<SparkWorkspaceBytes>,
+    caps: Vec<u64>,
+    first: usize,
+    programs: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms,
+) -> Result<Solved<'a>> {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER, resident_bitset_words,
+    };
+
+    let routed_ids: Vec<usize> = (0..input.layers)
+        .filter(|&layer| !input.cfg.dense[layer])
+        .collect();
+    let world = owners.len();
+
+    // Pass 1: reference discovery solve under `Off` to lock the exact target KV pool (`pool_tokens*`)
+    // and capture the reference whole-layer onboarding arena bytes for matched A/B audit.
+    let mut discovery_input = input.clone();
+    discovery_input.expert_swap_boundary = ExpertSwapBoundary::Off;
+    let discovery_rtx = if input.onboard == Onboard::Layers(0) {
+        Rtx {
+            requests: Vec::new(),
+            ..rtx.clone()
+        }
+    } else {
+        rtx.clone()
+    };
+    let (pass1, pass1_plans) = admit_target(
+        view,
+        discovery_input,
+        sms,
+        discovery_rtx,
+        process.clone(),
+        candidates.clone(),
+        push,
+    )?;
+    let target_pool_tokens = pass1.placement.pool_tokens;
+    let ref_off_onboard_layers = pass1.working.rtx_layers.len();
+    let ref_off_arena_bytes: u64 = pass1
+        .solved
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| {
+            a.location == p::Location::coordinator(0)
+                && a.category == Category::Experts
+                && a.view.is_none()
+        })
+        .map(|a| a.bytes)
+        .sum();
+
+    if pass1.working.spark_layers.is_empty() {
+        ranks.clear();
+        return Ok(Solved {
+            admitted: pass1,
+            plans: pass1_plans,
+            candidates,
+            ranks,
+            endpoints,
+            owners,
+            caps,
+        });
+    }
+
+    // Choose pinned whole layers `P`: `P_min` under Auto (smallest `p` fitting Spark caps; 0 on 2x128G Sparks),
+    // or exact user pin under `Onboard::Layers(p)`.
+    let pinned_p = match input.onboard {
+        Onboard::Layers(p) => p,
+        Onboard::Auto => {
+            let reserve = cuteafd_core::memory_policy::MemoryPolicy::current()
+                .spark_reserve
+                .unwrap_or(cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES);
+            let spark_fits = |p: usize| -> bool {
+                candidates.get(&p).is_some_and(|ranks_c| {
+                    ranks_c.len() == world
+                        && ranks_c.iter().enumerate().all(|(idx, r)| {
+                            let need = r
+                                .resident
+                                .saturating_add(r.staging)
+                                .saturating_add(r.workspace.total().unwrap_or(u64::MAX))
+                                .saturating_add(r.io.host_exchange)
+                                .saturating_add(r.io.row_indices)
+                                .saturating_add(r.io.mapped_rings)
+                                .saturating_add(r.io.endpoint_staging)
+                                .saturating_add(reserve);
+                            need <= caps[idx]
+                        })
+                })
+            };
+            (0..routed_ids.len())
+                .find(|&p| spark_fits(p))
+                .unwrap_or(pass1.working.rtx_layers.len())
+        }
+    };
+    ensure!(
+        pinned_p < routed_ids.len(),
+        "EXPERT_SWAP_BOUNDARY=static requires at least one Spark-backed remote layer"
+    );
+
+    // When `P == 0`, RTX executes ONLY decode/verify partial layers (prefill stays 100% unmasked on Sparks),
+    // so we bind the decode-sized RTX workspace (`decode_rows`) instead of full prefill workspace.
+    let (active_rtx, workspace_rows) = if pinned_p == 0 {
+        (
+            decode_rtx.unwrap_or(rtx),
+            usize::try_from(input.decode_rows)?,
+        )
+    } else {
+        (
+            rtx,
+            usize::try_from(crate::serving_capacity::glmf_expert_rows(
+                input.prefill_rows,
+                input.decode_rows,
+            ))?,
+        )
+    };
+
+    let remote_count = routed_ids.len() - pinned_p;
+    let bitset_stride_bytes = resident_bitset_words(input.cfg.experts)
+        .checked_mul(8)
+        .context("static expert bitset stride overflow")?;
+    let bitset_bytes = ((remote_count
+        .checked_mul(bitset_stride_bytes)
+        .context("static expert bitset table overflow")?) as u64)
+        .max(256);
+    let split_rtx_ids_bytes = ((usize::try_from(input.decode_rows)?
+        .checked_mul(input.cfg.topk)
+        .and_then(|v| v.checked_mul(4))
+        .context("static split rtx_ids overflow")?) as u64)
+        .max(256);
+    let split_cold_masks_bytes = ((usize::try_from(input.decode_rows)?
+        .checked_mul(4)
+        .context("static split cold_masks overflow")?) as u64)
+        .max(256);
+    let split_hot_shared_bytes = ((usize::try_from(input.decode_rows)?
+        .checked_mul(input.cfg.hidden)
+        .and_then(|v| v.checked_mul(2))
+        .context("static split hot_shared overflow")?) as u64)
+        .max(256);
+    let split = StaticSplitOwners {
+        bitset_bytes,
+        split_rtx_ids_bytes,
+        split_cold_masks_bytes,
+        split_hot_shared_bytes,
+    };
+
+    // Plan whole-pinned prefix `0..pinned_p` once if `pinned_p > 0`.
+    let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
+        let (_, rtx_inventory) = routed_slices(view, 1, false, active_rtx.policy.staging_policy().routed())?;
+        let mut rtx_routed = plan_routed_staging_abi(
+            view,
+            1,
+            0,
+            false,
+            active_rtx.policy.staging_policy().routed(),
+            ExpertTileOrder::InputMajor,
+            programs.abi(),
+        )?;
+        let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs)?
+            .context("missing GLM Flash FITQ whole RTX layers")?;
+        let names: Vec<String> = whole_refs[..pinned_p]
+            .iter()
+            .map(|l| l.layer_prefix.clone())
+            .collect();
+        routed_ids[..pinned_p]
+            .iter()
+            .copied()
+            .zip(names)
+            .map(|(id, name)| {
+                let staged = rtx_routed
+                    .remove(&name)
+                    .with_context(|| format!("missing whole RTX layer {name}"))?;
+                Ok((id, staged))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    // Pass 1b: exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` to measure true GPU 0 slack
+    // across all phases (after backbone, drafter, KV pool, graphs, RTX workspace, and split buffers).
+    let whole_refs: Vec<&RoutedLayerStaging> = whole_staged.iter().map(|(_, l)| l).collect();
+    let dry_arena = if whole_refs.is_empty() {
+        None
+    } else {
+        Some(routed_arena(&whole_refs, input.cfg.experts, false, 1, 0, active_rtx.devices[0])?)
+    };
+    let dry_staging = whole_refs
+        .iter()
+        .map(|l| l.transient_expert_staging_bytes)
+        .max()
+        .unwrap_or(0);
+    let dry_receiver = if whole_refs.is_empty() {
+        push.map(|_| RoutedReceiver::default())
+    } else {
+        push.map(|price| price.routed(&whole_refs)).transpose()?
+    };
+    let mut dry_input = input.clone();
+    dry_input.onboard = Onboard::Layers(pinned_p);
+    let lock_pass1_pool = input.requested_pool.is_some() || ref_off_onboard_layers > pinned_p;
+    if lock_pass1_pool {
+        dry_input.requested_pool = Some(target_pool_tokens);
+    }
+    let (dry_admitted, _) = admit_target_with_static(
+        view,
+        dry_input,
+        sms,
+        active_rtx.clone(),
+        process.clone(),
+        candidates.clone(),
+        push,
+        Some(StaticExpertOverride {
+            arena_layout: dry_arena,
+            staging: dry_staging,
+            receiver: dry_receiver,
+            split,
+            workspace_rows,
+        }),
+    )?;
+    let target_pool_tokens = dry_admitted.placement.pool_tokens;
+
+    let mut slack = dry_admitted
+        .solved
+        .phases
+        .iter()
+        .filter(|pb| pb.budget == "rtx0")
+        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+        .min()
+        .unwrap_or(0);
+    if let Some(limit) = input.resident_weight_limit {
+        let current_rw: u64 = dry_admitted
+            .solved
+            .facts
+            .resident_weights
+            .iter()
+            .filter(|rw| rw.location == p::Location::coordinator(0))
+            .map(|rw| rw.weights.0)
+            .sum();
+        slack = slack.min(limit.0.saturating_sub(current_rw));
+    }
+    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
+    let mut cache_budget = slack.saturating_mul(995) / 1000;
+    if let Some(cap_bytes) = input.expert_static_budget_bytes {
+        cache_budget = cache_budget.min(cap_bytes);
+    }
+
+    // Pass 2: converge balanced partial static startup fill + exact unified arena admission (`other_bytes == 0`).
+    let mut final_attempt: Option<(AdmittedGlmf, Vec<DenseRank<'a>>)> = None;
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..6 {
+        if cache_budget == 0 {
+            break;
+        }
+        let fill_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: cache_budget,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let (plan, partial_staged) = plan_balanced_static_startup_fill(
+            view,
+            &routed_ids,
+            pinned_p,
+            &fill_budget,
+            1,
+            0,
+            active_rtx.policy.staging_policy().routed(),
+            ExpertTileOrder::InputMajor,
+            input.expert_static_ranking.as_deref(),
+        )?;
+        if partial_staged.is_empty() {
+            break;
+        }
+        let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+        let mut all_rtx_layers = whole_staged.clone();
+        all_rtx_layers.extend(partial_staged);
+        all_rtx_layers.sort_by_key(|(id, _)| *id);
+        let all_refs: Vec<&RoutedLayerStaging> = all_rtx_layers.iter().map(|(_, l)| l).collect();
+        let arena_layout =
+            routed_arena(&all_refs, input.cfg.experts, false, 1, 0, active_rtx.devices[0])?;
+        let staging = all_refs
+            .iter()
+            .map(|l| l.transient_expert_staging_bytes)
+            .max()
+            .unwrap_or(0);
+        let receiver = push.map(|price| price.routed(&all_refs)).transpose()?;
+
+        let mut pass2_input = input.clone();
+        pass2_input.onboard = Onboard::Layers(pinned_p);
+        pass2_input.requested_pool = Some(target_pool_tokens);
+        match admit_target_with_static(
+            view,
+            pass2_input,
+            sms,
+            active_rtx.clone(),
+            process.clone(),
+            candidates.clone(),
+            push,
+            Some(StaticExpertOverride {
+                arena_layout: Some(arena_layout.clone()),
+                staging,
+                receiver,
+                split,
+                workspace_rows,
+            }),
+        ) {
+            Ok((mut admitted, plans)) if admitted.placement.pool_tokens == target_pool_tokens => {
+                tracing::info!(
+                    pinned_layers = pinned_p,
+                    partial_layers = partial_layer_ids.len(),
+                    cached_experts = plan.cached_expert_count,
+                    arena_bytes = arena_layout.bytes(),
+                    ref_off_onboard_layers,
+                    ref_off_arena_bytes,
+                    pool_tokens = admitted.placement.pool_tokens,
+                    attempt,
+                    "GLM Flash EXPERT_SWAP_BOUNDARY=static admitted unified RTX partial expert arena"
+                );
+                admitted.static_expert_cache = Some(StaticExpertCacheAdmission {
+                    plan,
+                    rtx_layers: all_rtx_layers,
+                    partial_layer_ids,
+                    arena_layout,
+                    bitset_stride_bytes,
+                    bitset_bytes,
+                    split_rtx_ids_bytes,
+                    split_cold_masks_bytes,
+                    split_hot_shared_bytes,
+                    reference_off_onboard_layers: ref_off_onboard_layers,
+                    reference_off_arena_bytes: ref_off_arena_bytes,
+                });
+                final_attempt = Some((admitted, plans));
+                break;
+            }
+            Ok((admitted, _)) => {
+                last_error = Some(anyhow::anyhow!(
+                    "static expert cache pass2 pool_tokens {} < target {}",
+                    admitted.placement.pool_tokens,
+                    target_pool_tokens
+                ));
+                cache_budget = cache_budget.saturating_mul(97) / 100;
+            }
+            Err(err) => {
+                last_error = Some(err);
+                cache_budget = cache_budget.saturating_mul(96) / 100;
+            }
+        }
+    }
+
+    let (admitted, plans) = match final_attempt {
+        Some(pair) => pair,
+        None => {
+            if let Some(err) = last_error {
+                return Err(err).context("GLM Flash EXPERT_SWAP_BOUNDARY=static admission failed to converge");
+            }
+            // Zero partial experts fit in leftover VRAM: fall back cleanly to Pass 1 whole-layer admission.
+            (pass1, pass1_plans)
+        }
+    };
+
     let count = admitted.working.rtx_layers.len();
     let expected = candidates
         .get(&count)

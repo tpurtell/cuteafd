@@ -323,6 +323,7 @@ impl PreparedSparkLink {
                 Refusal::Overflow("Spark request staging")
             }
             other @ (cuteafd_core::RouteStagingError::Zero(_)
+            | cuteafd_core::RouteStagingError::UnalignedWireRowBytes(_)
             | cuteafd_core::RouteStagingError::ProtocolOverflow(_)) => {
                 Refusal::InvalidFact(other.to_string())
             }

@@ -2384,6 +2384,71 @@ pub fn verify_fitq2_ep_expert_block(
     let expected_end = expected_start
         .checked_add(block_len)
         .context("FITQ 2.0 EP expert block end overflow")?;
+    if let Some(ref selected) = plan.resident_experts {
+        ensure!(
+            ep_groups == 1 && ep_rank == 0,
+            "{}: partial-residency FITQ 2.0 plan requires single EP group (got rank {ep_rank}/{ep_groups})",
+            plan.layer_prefix
+        );
+        let expected_set: BTreeSet<usize> = selected.iter().copied().collect();
+        ensure!(
+            !expected_set.is_empty()
+                && expected_set.len() == selected.len()
+                && expected_set.iter().all(|&e| e < total_experts),
+            "{}: partial-residency FITQ 2.0 resident_experts {:?} invalid for total_experts {total_experts}",
+            plan.layer_prefix,
+            selected
+        );
+        let expected_projections = expected_set
+            .len()
+            .checked_mul(if plan.gated { 3 } else { 2 })
+            .context("FITQ 2.0 partial projection count overflow")?;
+        ensure!(
+            plan.projections.len() == expected_projections,
+            "{}: partial-residency FITQ 2.0 plan has {} projections, expected {expected_projections}",
+            plan.layer_prefix,
+            plan.projections.len()
+        );
+        let expected_prefix = format!("{}.experts.", plan.layer_prefix);
+        let mut seen_globals = BTreeSet::new();
+        let mut seen_roles = BTreeSet::new();
+        for proj in &plan.projections {
+            let global = parse_fitq2_projection_global_expert(
+                &plan.layer_prefix,
+                &expected_prefix,
+                &proj.record_name,
+            )?;
+            ensure!(
+                expected_set.contains(&global) && proj.expert == global,
+                "{}: partial-residency FITQ 2.0 projection {} global={global} local={} outside resident_experts",
+                plan.layer_prefix,
+                proj.record_name,
+                proj.expert
+            );
+            ensure!(
+                plan.gated || proj.kind != RoutedProjectionKind::Gate,
+                "{}: ungated FITQ 2.0 projection {} cannot declare Gate role",
+                plan.layer_prefix,
+                proj.record_name
+            );
+            ensure!(
+                seen_roles.insert((proj.expert, proj.kind)),
+                "{}: duplicate partial-residency FITQ 2.0 projection ({}, {:?})",
+                plan.layer_prefix,
+                proj.expert,
+                proj.kind
+            );
+            seen_globals.insert(global);
+        }
+        ensure!(
+            seen_globals == expected_set,
+            "{}: partial-residency FITQ 2.0 projections cover {:?}, expected {:?}",
+            plan.layer_prefix,
+            seen_globals,
+            expected_set
+        );
+        return Ok(seen_globals);
+    }
     let expected_projections = block_len
         .checked_mul(if plan.gated { 3 } else { 2 })
         .context("FITQ 2.0 projection count overflow")?;

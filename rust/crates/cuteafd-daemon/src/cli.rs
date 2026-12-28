@@ -4,6 +4,16 @@ use std::path::PathBuf;
 pub(crate) use crate::families::deepseek_v41::v41_cli::{EngramPlacementArg, NativeServeArgs};
 pub(crate) use crate::shared::cli::*;
 
+fn parse_plan_expert_swap_boundary(
+    text: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    let mode: cuteafd_core::expert_cache::ExpertSwapBoundary = text
+        .parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())?;
+    mode.validate_step2().map_err(|err| err.to_string())?;
+    Ok(mode)
+}
+
 pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatches) -> anyhow::Result<()> {
     let explicit = matches.subcommand().is_some_and(|(_, sub)|
         sub.try_contains_id("tp2_dflash").is_ok_and(|present| present)
@@ -546,6 +556,10 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b): `off` (default) or `static`;
+    /// `on` is rejected until Step 3 online swapping lands; unknown values fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
+    pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Removed whole-layer GPU1 placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = reject_peer_expert_ranges)]
     pub(crate) deprecated_peer_expert_ranges: bool,

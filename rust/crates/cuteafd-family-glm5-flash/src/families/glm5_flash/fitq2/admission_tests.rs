@@ -2836,3 +2836,121 @@ fn glmf_two_cards_allocate_the_exchange_the_plan_charges() -> Result<()> {
     }
     Ok(())
 }
+
+/// `#1520` Step 2b: `EXPERT_SWAP_BOUNDARY=static` end-to-end admission on 1 card + 2 Sparks
+/// (mount & push, balanced partial fill across remote layers, decode-sized workspace at P=0,
+/// exact `glmf.expert_cache.0.*` owners, `routed::prepare`, and custom ranking permutation).
+#[test]
+fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<()> {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::placement::Onboard;
+    if receipt_child("glmf_fitq2_expert_swap_boundary_static_admission_and_push_group")? { return Ok(()); }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH)
+        .map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::on(1)?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    push::mark_namespace(view.snapshot())?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let world = 2usize;
+    let spark_cap = 110u64 << 30;
+    let routed_layers: Vec<usize> = (0..cfg.layers).filter(|&l| !cfg.dense[l]).collect();
+    assert!(!routed_layers.is_empty());
+
+    let mut args = kit.launch(world, &["--exl3-prefill", "exact", "--expert-swap-boundary", "static"]);
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    args.prefill_rows = 256;
+    let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+
+    // Build an explicit reversed ranking permutation per layer to test custom ordering too.
+    let mut custom_ranking = std::collections::BTreeMap::new();
+    for &layer in &routed_layers {
+        custom_ranking.insert(layer, (0..cfg.experts).rev().collect::<Vec<_>>());
+    }
+    let custom_ranking = std::sync::Arc::new(custom_ranking);
+
+    let make_input = |boundary: ExpertSwapBoundary, ranking: Option<std::sync::Arc<std::collections::BTreeMap<usize, Vec<usize>>>>| -> Result<(GlmfInputs<'_>, ProcessOwners)> {
+        let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = world;
+        input.prefill_lanes = 1;
+        input.prefill_rows = 256;
+        input.decode_rows = args.program_decode_rows() as u64;
+        input.onboard = Onboard::Layers(0);
+        input.requested_pool = Some(262_144);
+        input.speculation = false;
+        input.drafter_bytes = 0;
+        input.drafter_weights.0 = 0;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        input.expert_swap_boundary = boundary;
+        input.expert_static_ranking = ranking;
+        // Budget enough for partial residency (~half of experts) across all 4 routed fixture layers.
+        input.expert_static_budget_bytes = Some(128 << 20);
+        let process = ProcessOwners::new(HOST, 8 << 30)
+            .with_spark_capacities(vec![spark_cap; world]);
+        Ok((input, process))
+    };
+
+    // Baseline Off admission at P=0.
+    let mut off_args = kit.launch(world, &["--exl3-prefill", "exact"]);
+    off_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    off_args.prefill_rows = 256;
+    let (off_input, off_process) = make_input(ExpertSwapBoundary::Off, None)?;
+    let (off_admitted, _) = runtime::prepare_tp2(&off_args, view, off_input, 188, off_process)?;
+    assert!(off_admitted.static_expert_cache.is_none());
+
+    // Static mount (blind default 0..N) AND static push (custom reversed ranking).
+    for (push_required, ranking) in [(false, None), (true, Some(custom_ranking.clone()))] {
+        let (static_input, mut process) = make_input(ExpertSwapBoundary::Static, ranking.clone())?;
+        process.push_required = push_required;
+        let (admitted, pending) = runtime::prepare_tp2(&args, view, static_input, 188, process)?;
+        assert_eq!(pending.push.is_some(), push_required);
+        assert!(pending.workers.is_some());
+        // Exact KV pool parity with Off!
+        assert_eq!(admitted.placement.pool_tokens, off_admitted.placement.pool_tokens);
+        // P=0: all routed layers stay backed by Sparks, and RTX workspace is decode-sized (64 rows).
+        assert!(admitted.working.rtx_layers.is_empty());
+        assert_eq!(admitted.working.spark_layers, routed_layers);
+        let ws = admitted.fitq2_workspace.context("missing static decode workspace")?;
+        assert_eq!(ws.rows, args.program_decode_rows());
+
+        let cache = admitted.static_expert_cache.as_ref().context("missing StaticExpertCacheAdmission")?;
+        assert_eq!(cache.partial_layer_ids, routed_layers);
+        assert_eq!(cache.rtx_layers.len(), routed_layers.len());
+        assert!(cache.plan.cached_expert_count > 0);
+        // Every partial layer is partial and respects custom vs deterministic ordering.
+        for &(layer_id, ref staging) in &cache.rtx_layers {
+            assert!(staging.is_partial_residency(), "layer {layer_id} expected partial");
+            let mask = staging.resident_bitset();
+            let resident: Vec<usize> = (0..cfg.experts)
+                .filter(|&e| ((mask[e / 64] >> (e % 64)) & 1) != 0)
+                .collect();
+            assert!(!resident.is_empty() && resident.len() < cfg.experts);
+            if ranking.is_some() {
+                // Reversed permutation chooses high expert IDs `(E - k)..E`.
+                let expected: Vec<usize> = ((cfg.experts - resident.len())..cfg.experts).collect();
+                assert_eq!(resident, expected, "layer {layer_id} custom ranking mismatch");
+            } else {
+                // Default deterministic order chooses `0..k`.
+                let expected: Vec<usize> = (0..resident.len()).collect();
+                assert_eq!(resident, expected, "layer {layer_id} deterministic ranking mismatch");
+            }
+        }
+        // All 4 `glmf.expert_cache.0.*` workspace owners must be accounted for in the ledger.
+        for suffix in ["bitsets", "split_rtx_ids", "split_cold_masks", "split_hot_shared"] {
+            let id = format!("glmf.expert_cache.0.{suffix}");
+            assert!(
+                admitted.solved.facts.allocations.iter().any(|a| a.id == id && a.bytes >= 256),
+                "missing admitted allocation {id}"
+            );
+        }
+        // `routed::prepare` must validate the unified arena + decode workspace cleanly.
+        let rtx_pkg = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::InstalledExperts::find(
+            view, &args.native_lib, 1, world, true,
+        )?.rtx;
+        let (prepared_ws, ranks) = super::routed::prepare(&admitted, &[0], &rtx_pkg)?;
+        assert_eq!(prepared_ws, ws);
+        assert_eq!(ranks.len(), 1);
+    }
+    Ok(())
+}
