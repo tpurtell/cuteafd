@@ -68,14 +68,46 @@ impl Fp8Call {
         (send, build)
     }
 
+    /// Like [`Self::spark_wave`], attaching per-row `u32[rows]` cold-route masks
+    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4) for decode waves.
+    pub fn spark_wave_masked(
+        &self,
+        id: u64,
+        hidden: usize,
+        topk: usize,
+        cold_masks: Buffer,
+        origins: Option<Arc<ReplyOrigins>>,
+    ) -> (WaveSend, BuildRequest) {
+        let (mut send, build) = self.spark_wave(id, hidden, topk, origins);
+        send.cold_masks = Some(cold_masks);
+        (send, build)
+    }
+
     /// # Safety
     /// The ticket belongs to this call on GPU 0. Its BF16 shared and output rows stay live on
     /// `stream` through the reduction.
     pub unsafe fn land(&self, waves: &mut Waves<'_>, ticket: WaveTicket, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.land_with_shared(waves, ticket, self.shared, stream) }
+    }
+
+    /// Like [`Self::land`], reducing Spark replies with `shared_or_hot` (e.g. `bf16(rtx_hot + shared)`
+    /// for `#1520` partial-layer decode overlap) into `self.out`.
+    ///
+    /// # Safety
+    /// The ticket belongs to this call on GPU 0. `shared_or_hot` and `self.out` hold at least
+    /// `self.rows` BF16 hidden rows and stay live on `stream` through the reduction.
+    pub unsafe fn land_with_shared(
+        &self,
+        waves: &mut Waves<'_>,
+        ticket: WaveTicket,
+        shared_or_hot: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
         let slot = ticket.slot();
         waves.land(ticket, stream)?;
         // SAFETY: the reply has landed on this stream and the caller owns both buffers.
-        unsafe { waves.reduce(slot, self.shared.ptr.cast(), self.out.ptr.cast(), self.rows, stream) }
+        unsafe { waves.reduce(slot, shared_or_hot.ptr.cast(), self.out.ptr.cast(), self.rows, stream) }
     }
 }
 
@@ -126,6 +158,37 @@ impl<'a> Cards<'a> {
                         pair.enqueue_prefill(call.gpu, call.layer, call.wave - 1, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
                     }
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                Self::Nothing => Ok(()),
+            }
+        }
+    }
+
+    /// Execute hot experts on one GPU using pre-split `rtx_ids` (`-1` for cold routes) and combine
+    /// the FP32 RTX sum with `call.shared` into `hot_plus_shared` (BF16).
+    ///
+    /// # Safety
+    /// The call's buffers, `rtx_ids`, and `hot_plus_shared` are live on the rank's stream with
+    /// initialized inputs and routes, and the caller stops and drains on failure.
+    pub unsafe fn enqueue_masked(
+        &mut self,
+        call: &Fp8Call,
+        rtx_ids: Buffer,
+        hot_plus_shared: Buffer,
+        phase: UsagePhase,
+        hidden: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let (rows, input) = (call.rows, ExpertInput::Fp8K32(call.input.ptr));
+        let routes = Routes { ids: rtx_ids.ptr, weights: call.route_weights.ptr };
+        // SAFETY: caller guarantees live rank stream, buffers, and failure handling.
+        unsafe {
+            match self {
+                Self::One { experts, combine } => {
+                    experts.enqueue_phase(phase, call.layer, rows, input, routes, stream, &mut || ())?;
+                    combine.partial(experts.output().cast(), call.shared.ptr.cast(), hot_plus_shared.ptr, rows, hidden, stream)
+                }
+                Self::Two(_) => anyhow::bail!("masked partial expert execution requires a single coordinator GPU"),
                 #[cfg(any(test, feature = "test-support"))]
                 Self::Nothing => Ok(()),
             }

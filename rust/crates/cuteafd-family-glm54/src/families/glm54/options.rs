@@ -17,6 +17,13 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::{draft_representation, plan::{decode_rows::{DecodeRowsRequest, DecodeRowsSetting}, resolve_decode_rows, Family}};
 use std::{net::SocketAddr, path::PathBuf};
 
+fn parse_expert_swap_boundary(
+    text: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    text.parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct EngineArgs {
     #[command(flatten)]
@@ -58,6 +65,21 @@ pub struct EngineArgs {
     /// Expert layers on the cards: `auto`, a number, or `all`.
     #[arg(long, env = "RTX_EXPERT_LAYERS", default_value = "auto")]
     pub rtx_expert_layers: OnboardSetting,
+    /// Partial-layer expert cache swap boundary (`#1520` / `#1567`): `off` (default, v10 whole-layer
+    /// placement), `static` (balanced static partial startup fill prioritizing looped layers,
+    /// overlapped with masked Spark decode waves; prefill stays unmasked on Sparks), or `on`
+    /// (step-boundary lossless online expert swapping over `#1518` pull; non-speculative only until
+    /// Step 4 residency-independent combine preserves strict bitwise `spec == decode` invariance).
+    /// Unknown values fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
+    pub expert_static_budget_bytes: Option<u64>,
+    /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying a per-layer
+    /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
+    pub expert_static_ranking_json: Option<PathBuf>,
     /// Requests that decode at once.
     #[arg(long, default_value_t = 16)]
     pub max_sequences: usize,
@@ -117,6 +139,34 @@ impl EngineArgs {
         ensure!(gpus == 1 || placed == executor_modes::GLM54.attention, "GLM-5.4 on two cards splits the context \
             (ATTENTION_PLACEMENT=context); it has no programs for {placed}");
         routed::check_sparks(self.peers.len())?;
+        if self.expert_swap_boundary.is_enabled() {
+            let mode = self.expert_swap_boundary;
+            ensure!(
+                self.split_device.is_none(),
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} supports 1 coordinator GPU (drop --split-device)"
+            );
+            ensure!(
+                !self.peers.is_empty(),
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (2 or 4 Sparks)"
+            );
+            ensure!(
+                !matches!(self.rtx_expert_layers, OnboardSetting::All),
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
+            );
+            if mode.is_online() {
+                ensure!(
+                    self.draft.is_none(),
+                    "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
+                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
+                     invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
+                );
+            }
+        } else {
+            ensure!(
+                self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),
+                "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+            );
+        }
         launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
@@ -156,5 +206,24 @@ impl EngineArgs {
 
     pub fn mark_budget(&self) -> Result<u64> {
         (self.prefix.prefix_cache_mark_mib as u64).checked_mul(1 << 20).context("--prefix-cache-mark-mib is too large")
+    }
+
+    /// Optional diagnostic per-layer expert preference permutation loaded from JSON when configured.
+    pub fn load_expert_static_ranking(&self) -> Result<Option<std::collections::BTreeMap<usize, Vec<usize>>>> {
+        let Some(path) = &self.expert_static_ranking_json else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+        let parsed: std::collections::BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in parsed {
+            let layer_id: usize = k
+                .parse()
+                .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
+            out.insert(layer_id, v);
+        }
+        Ok(Some(out))
     }
 }

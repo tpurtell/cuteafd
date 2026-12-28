@@ -227,6 +227,9 @@ impl<'a, M> Backend<'a, M> {
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
         crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
+        let repack_drained = self.engine.lead().stream.device.run(|| host.drain_online_repack_shutdown());
+        if repack_drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
+        crate::shared::decode_graph::fatal_drain(repack_drained, "GLM-5.4 online repack");
         // Deregister all Spark RDMA MRs (including prefill RequestPlanes over `gpu.waves`)
         // before `spark` drops and before `engine` can free `gpu.waves`.
         let released = spark.as_mut().map_or(Ok(()), |spark| {
@@ -347,10 +350,20 @@ impl<'a, M> Backend<'a, M> {
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
             job.warm_up = check;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
-            let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
-            self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
-            if let Some(pair) = host.pair() { pair.finish_checks()?; }
-            self.logits(rows)
+            let lead_stream = self.engine.lead().stream.raw;
+            let online_step = host.begin_online_expert_step(lead_stream)?;
+            let run_res = (|| -> Result<DeviceLogits> {
+                let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
+                self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
+                if let Some(pair) = host.pair() { pair.finish_checks()?; }
+                self.logits(rows)
+            })();
+            if let Err(err) = host.end_online_expert_step(online_step, lead_stream) {
+                if run_res.is_ok() {
+                    return Err(err);
+                }
+            }
+            run_res
         })
     }
 
@@ -494,6 +507,11 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        ensure!(
+            !(speculative && self.host.borrow().has_online_expert_cache()),
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance"
+        );
         ensure!(!speculative || self.drafts(), "GLM-5.4 has no drafter");
         self.decode(sequences, pool).map(Some)
     }
@@ -503,6 +521,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             placement.len += tokens.len();
             self.window.borrow_mut().commit(placement.slot, placement.len)?;
         }
+        self.host.borrow_mut().tick_online_expert_cache()?;
         Ok(Some(logits))
     }
     fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.lead().bms.is_some().then_some(self) }
@@ -572,6 +591,8 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         for seq in verified {
             if let Some((_, next)) = seq.neural_kept() { (seq.seq.ready, seq.seq.anchor) = (true, Some(next)); }
         }
+        // Step-boundary online expert cache tick (`#1520` Step 3 / `#1567`): zero-stall, no-op in `off`/`static`.
+        self.host.borrow_mut().tick_online_expert_cache()?;
         Ok(())
     }
 }
