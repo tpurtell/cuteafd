@@ -3624,7 +3624,7 @@ fi
 # SPECULATOR=off serves without it.
 if [[ "$family" == ergo && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 # Ling-3.3 drafts with its own pinned dSpark checkpoint on every layout (#1396). The plan resolves auto the same way
-# (AUTO_SPECULATOR in rust/crates/cuteafd-loader-ling33/src/families/ling33/draft.rs).
+# (resolve_speculator in rust/crates/cuteafd-daemon/src/commands/plan.rs).
 if [[ "$family" == ling33 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
   speculator=dspark
   echo "note: Ling-3.3 drafts with dSpark (inclusionAI/Ling-3.3-flash-dspark); SPECULATOR=off disables it" >&2

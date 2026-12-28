@@ -2667,8 +2667,10 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                         && model == "RadixArk/Qwen3.8-27B-DSpark")
                         .then_some("85ef153be924f17ce4bf62726954eeaa4a73e854")
                 });
-            args.drafter_snapshot = Some(resolve_snapshot_at_revision(model, Some(&hf_home), revision)?
-                .snapshot_path.with_context(|| format!("required speculator {model} is not downloaded; use --no-speculator only when serving without it"))?);
+            let missing = || format!("drafter {model} is unavailable; run `nest hf download {model}{}` or set SPECULATOR=off",
+                revision.map(|r| format!(" --revision {r}")).unwrap_or_default());
+            args.drafter_snapshot = Some(resolve_snapshot_at_revision(model, Some(&hf_home), revision).with_context(missing)?
+                .snapshot_path.with_context(missing)?);
         }
     }
     if let Some(mode) = cfg.get("VISION") { args.vision = mode.parse().map_err(anyhow::Error::msg)?; }
@@ -6588,7 +6590,7 @@ mod tests {
             input.hf_home = Some(home.path().into());
             // Without the checkpoint there is no plan, and no quiet start without a drafter.
             let missing = format!("{:#}", file_args(input, target.path()).unwrap_err());
-            assert!(missing.contains(MODEL), "{missing}");
+            assert!(missing.contains(&format!("run `nest hf download {MODEL} --revision {REVISION}` or set SPECULATOR=off")), "{missing}");
             assert_default_dspark_is_pinned(target.path(), home.path(), MODEL, REVISION);
         }
     }
