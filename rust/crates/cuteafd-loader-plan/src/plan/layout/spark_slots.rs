@@ -531,7 +531,6 @@ fn exl3_manifest_owner_bytes(
     epilogue: Exl3Epilogue,
     segment_width: Option<u32>,
     extent: cuteafd_core::OwnerExtent,
-    decoded_rows: bool,
 ) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let bf16_input = geometry.exl3_bf16_input();
     let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
@@ -557,12 +556,8 @@ fn exl3_manifest_owner_bytes(
         let tables = u64::from(rows)
             .checked_mul(16 + 8 * u64::from(geometry.topk))
             .context("EXL3 merged-wave tables overflow")?;
-        let decoded = if decoded_rows {
-            u64::from(rows).checked_mul(hidden * 2).context("EXL3 decoded plane overflow")?
-        } else { 0 };
         let io = input_io.checked_add(route_io)
             .and_then(|v| v.checked_add(tables))
-            .and_then(|v| v.checked_add(decoded))
             .context("EXL3 merged-wave I/O overflow")?;
         let pinned_staging = pinned_routes
             .checked_add(u64::from(extent.staging_rows) * 16)
@@ -575,30 +570,27 @@ fn exl3_manifest_owner_bytes(
 /// Merge a calibrated EXL3 prefill owner's waves into `bytes`: the segment
 /// arena shares backing storage with singleton scratch (`max` plus conservative
 /// capacity-private headroom), `inputs[0]` aliases the staged plane, and wave
-/// tables / optional FITQ decoded plane / pinned descriptors add once.
+/// tables and pinned descriptors add once.
 pub fn exl3_merge_calibrated_waves(
     bytes: &mut cuteafd_core::OwnerBytes,
     geometry: cuteafd_core::ExpertGeometry,
     width: u32,
     extent: cuteafd_core::OwnerExtent,
-    decoded_rows: bool,
 ) -> Option<()> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some(()) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
         geometry.hidden, width, geometry.topk, geometry.experts);
     let seg_arena = segment.layout(rows)?.1;
-    let private_head: u64 = if decoded_rows { 64 << 20 } else { 64 << 10 };
+    let private_head: u64 = 64 << 10;
     bytes.scratch = bytes.scratch
         .max(seg_arena.checked_add(private_head)?)
         .checked_add(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
     let staged_row = exl3_staged_row_bytes(geometry);
     let extra_rows = u64::from(staged.saturating_sub(extent.capacity));
     let tables = u64::from(rows).checked_mul(16 + 8 * u64::from(geometry.topk))?;
-    let decoded = if decoded_rows { u64::from(rows).checked_mul(u64::from(geometry.hidden) * 2)? } else { 0 };
     bytes.io = bytes.io
         .checked_add(extra_rows.checked_mul(staged_row)?)?
-        .checked_add(tables)?
-        .checked_add(decoded)?;
+        .checked_add(tables)?;
     bytes.pinned_staging = bytes.pinned_staging.checked_add(u64::from(extent.staging_rows) * 16)?;
     Some(())
 }
@@ -625,11 +617,13 @@ fn exl3_owner_bytes_from_manifests(
 ) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let tiers = manifests.iter().filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
         .map(|bits| bits as usize).collect::<Vec<_>>();
-    let segment_width = (exl3_tiers_have_segments(&tiers)
+    // Slot manifests advertise a class menu, while offline sizing can omit bits entirely.
+    // Neither the menu nor the checkpoint's selected tiers determine segment support.
+    let fitq = manifests.iter().any(|m| m["codebook"] == "fitq" || !m["fitq2_slots"].is_null());
+    let segment_width = (!fitq && exl3_tiers_have_segments(&tiers)
         && exl3_has_segments(geometry, width, compact.then_some(world), world))
         .then_some(width);
-    let decoded_rows = manifests.first().is_some_and(|m| m["codebook"] == "fitq");
-    exl3_manifest_owner_bytes(manifests, geometry, Exl3Epilogue::Sum, segment_width, extent, decoded_rows)
+    exl3_manifest_owner_bytes(manifests, geometry, Exl3Epilogue::Sum, segment_width, extent)
 }
 
 pub fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
@@ -771,14 +765,6 @@ pub fn charge_package_owners(device: &mut DeviceLayout, executions: &cuteafd_cor
 /// Packed routes stage per queued unit.
 pub fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, extent: cuteafd_core::OwnerExtent,
     segment_width: Option<u32>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    exl3_owner_bytes_for(family, geometry, extent, segment_width, false)
-}
-
-/// [`exl3_owner_bytes`] for a checkpoint whose merged waves read BF16 rows decoded
-/// from the staged FP8 K32 rows (FITQ, #659): the decode plane of the widest wave.
-pub fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry,
-    extent: cuteafd_core::OwnerExtent, segment_width: Option<u32>, decoded_rows: bool)
-    -> anyhow::Result<cuteafd_core::OwnerBytes> {
     const DECODE_SET: u64 = 51 * (1 << 20);
     const DECODE_SET_128: u64 = 76 * (1 << 20);
     let hidden = u64::from(geometry.hidden);
@@ -793,7 +779,7 @@ pub fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io: u64::from(extent.capacity) * row,
         pinned_staging: u64::from(extent.staging_rows) * topk * 8 };
     if let Some(width) = segment_width {
-        exl3_merge_calibrated_waves(&mut bytes, geometry, width, extent, decoded_rows)
+        exl3_merge_calibrated_waves(&mut bytes, geometry, width, extent)
             .context("EXL3 merged-wave extent overflow")?;
     }
     Ok(bytes)
@@ -822,8 +808,7 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
     }
     if geometry.exl3_bf16_input() {
         // Non-FP32-reply BF16-ingress layouts (Qwen4 MoE) run ordinary scalar-row
-        // exports; `Exl3Worker::segments_directory_for_input` skips K32-wire and
-        // FITQ-decoded segment programs.
+        // exports without segment programs.
         return false;
     }
     geometry.hidden % 512 == 0
@@ -840,7 +825,7 @@ pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
 /// [`exl3_segment_width`] of the package `catalog` runs.
 fn exl3_catalog_segment_width(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
-    if catalog.exl3().is_some_and(|exl3| !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
+    if catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq() || !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
     exl3_segment_width(geometry, world)
 }
 
@@ -872,21 +857,12 @@ pub fn exl3_staged_row_bytes(geometry: cuteafd_core::ExpertGeometry) -> u64 {
 /// `singleton + exl3_wave_bytes`.
 pub fn exl3_wave_bytes(geometry: cuteafd_core::ExpertGeometry, width: u32,
     extent: cuteafd_core::OwnerExtent) -> Option<(u64, u64)> {
-    exl3_wave_bytes_for(geometry, width, extent, false)
-}
-
-/// [`exl3_wave_bytes`], plus a FITQ program's BF16 decode plane of the widest
-/// wave (FITQ merged waves read rows decoded per member). The shared A16 arena
-/// is charged for both FITQ programs; the A8 arena is smaller.
-pub fn exl3_wave_bytes_for(geometry: cuteafd_core::ExpertGeometry, width: u32,
-    extent: cuteafd_core::OwnerExtent, decoded_rows: bool) -> Option<(u64, u64)> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some((0, 0)) };
     let segment = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(geometry.hidden, width,
         geometry.topk, geometry.experts);
     let arena = segment.layout(rows)?.1 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES;
     let tables = u64::from(rows) * (16 + 8 * u64::from(geometry.topk));
-    let decoded = if decoded_rows { u64::from(rows) * u64::from(geometry.hidden) * 2 } else { 0 };
-    Some((arena + u64::from(staged) * exl3_staged_row_bytes(geometry) + tables + decoded, u64::from(extent.staging_rows) * 16))
+    Some((arena + u64::from(staged) * exl3_staged_row_bytes(geometry) + tables, u64::from(extent.staging_rows) * 16))
 }
 
 /// Muse retains the widest installed TP slice of this world, never a refused
@@ -913,7 +889,7 @@ pub fn muse_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
     // queued unit (each unit's upload reads its own until its fence).
     let maps = u64::from(extent.capacity) * 12;
     let mut bytes = exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::PartialReplies, exl3_segment_width(geometry, world), extent, false)?;
+        &manifests, geometry, Exl3Epilogue::PartialReplies, exl3_segment_width(geometry, world), extent)?;
     bytes.scratch += maps;
     bytes.pinned_staging += maps;
     Ok(bytes)
@@ -939,7 +915,7 @@ pub fn ml4_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent)
         .cloned().with_context(|| format!("Mistral Large 4 TP{world} census has no m{capacity}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent, false)
+        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent)
 }
 
 /// Native width states coexist, while their stream and live I/O are shared.
@@ -1243,7 +1219,7 @@ pub fn kimi_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent) -> anyh
         .cloned().with_context(|| format!("Kimi TP6 census has no m{capacity}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
     exl3_manifest_owner_bytes(
-        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent, false)
+        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent)
 }
 
 pub fn kimi_charge(device: &mut DeviceLayout, world: usize, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
@@ -1287,5 +1263,21 @@ pub fn charge_owners(device: &mut DeviceLayout, executions: &cuteafd_core::Spark
         device.items.push(Item::new(Category::Workspace, "execution staging",
             format!("pinned route staging, {} units", shape.buffered_units), total.pinned_bytes, Basis::Formula));
     }
+    Ok(())
+}
+
+#[test]
+fn fitq_slots_use_singleton_scratch_even_with_buffered_units() -> anyhow::Result<()> {
+    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+    use crate::plan::fitq_bank::offline_capacity_manifest;
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 1024, compiled: 1024,
+        staging_rows: 1024, buffered_units: 3 };
+    let single = OwnerExtent { buffered_units: 1, ..waves };
+    let manifests = [1, 16, 80, 128, 256, 1024].map(|capacity|
+        offline_capacity_manifest(geometry, true, 1024, geometry.experts as usize, capacity, false));
+    assert_eq!(exl3_segment_width(geometry, 2), Some(1024));
+    let price = |extent| exl3_package_owner_bytes_from_manifests(&manifests, geometry, 1024, 2, false, extent);
+    assert_eq!(price(waves)?, price(single)?);
     Ok(())
 }

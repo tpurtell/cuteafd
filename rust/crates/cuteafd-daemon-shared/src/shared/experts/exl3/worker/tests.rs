@@ -171,14 +171,11 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
             dirs.push(dir);
         }
         let workspace = quote()?;
-        // The offline manifests describe gated experts only.
-        if geometry.activation.is_gated() {
-            let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
-                Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, true,
-                    geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
-            })?;
-            assert_eq!(workspace, offline);
-        }
+        let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
+            Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, true,
+                geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
+        })?;
+        assert_eq!(workspace, offline);
         let mut device = 0;
         for extent in model.executions.owners() {
             let owner = &dirs[..exports.capacities(extent.capacity)?.len()];
