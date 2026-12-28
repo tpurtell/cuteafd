@@ -84,7 +84,7 @@ HOSTS = ('ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa')
 # sealed, distributed through sparknest, served at C1 with 0 errors).
 SEED_HOSTS = ('kakapo', 'cassowary')
 SEEDS = ('auto', 'rhea', 'moa', *SEED_HOSTS)
-# 'auto': wip.sh picks the less-loaded LAN-only seed, then rhea/moa. A named seed
+# 'auto': current wip.sh requests one fabric Spark. A named seed
 # is a placement request (wip.sh --seed).
 DEFAULT_SEED = 'auto'
 CORRECTNESS = {'sim-5090', 'fidelity', 'cache', 'image', 'no-fit', 'packed-check'}
@@ -6096,8 +6096,8 @@ def toolchain_hash(revision):
     return digest.hexdigest()[:16]
 
 
-# Serving-only keys never belong in a build (staging) config.
-BUILD_DROP = {'SPARK_HOSTS', 'BENCH_SIMULATED', 'BENCH_HARDWARE_CLASS', 'BENCH_EXPECT_GLM_RING',
+# Omit serving-only keys and let --seed control placement for each build arm.
+BUILD_DROP = {'SPARK_HOSTS', 'WIP_BUILD_SEED', 'BENCH_SIMULATED', 'BENCH_HARDWARE_CLASS', 'BENCH_EXPECT_GLM_RING',
               'API_KEY_FILE', 'INSTANCE',
               'WIP_INSTANCE', 'WIP_ROOT', 'ADDR', 'EXPERT_PORT', 'PROFILE', 'PROFILE_DIR', 'SPECULATION_TRACE',
               'PROFILE_NCU_KERNEL', 'PROFILE_NCU_COUNT', 'PROFILE_NCU_SET', 'PROFILE_NSYS_GPU_METRICS', 'PROFILE_NSYS_ROOT',
@@ -6166,11 +6166,19 @@ def lan_seeds_known(revision):
     return tuple(found[1].split()) if found else ('kakapo',)
 
 
+def counted_seed_capable(revision):
+    """Build arms can target older commits whose auto pool was LAN-only."""
+    shown = subprocess.run(['git', '-C', str(REPO), 'show', revision + ':wip.sh'],
+                           capture_output=True, text=True, timeout=120)
+    return shown.returncode == 0 and '--locks sparks:1' in shown.stdout
+
+
 def resolve_seed(seed, revision, separate):
     """(seed wip.sh starts from, whether it is a placement request, hosts it may build
-    on). 'auto' starts from kakapo and lets wip.sh balance over the LAN-only seeds
-    this revision knows, then fall back to rhea/moa; a named seed is passed as
-    `--seed`, a placement request."""
+    on). None leaves placement to wip.sh's counted fabric grant. Older arms
+    still need the LAN preference and a different cleanup inventory."""
+    if seed == 'auto' and separate and counted_seed_capable(revision):
+        return None, False, HOSTS
     known = lan_seeds_known(revision)
     if seed == 'auto':
         return 'kakapo', False, (*known, 'rhea', 'moa') if separate else ('kakapo',)
@@ -6184,7 +6192,7 @@ def seed_env(arm, seed, dry):
     """wip.sh's seed parameters for a Spark build: WIP_SEED_HOST, plus the bulk
     transfer address of a named seed off the RoCE fabric (an automatic one is
     resolved by wip.sh after it balances). Legacy wip.sh reads neither."""
-    if not arm.get('seed_separate') or arm.get('build_role') != 'both':
+    if seed is None or not arm.get('seed_separate') or arm.get('build_role') != 'both':
         return {}
     if seed in HOSTS or not arm.get('seed_explicit', True):
         return dict(WIP_SEED_HOST=seed)
@@ -6411,11 +6419,10 @@ def claim_root(
     """Write this task's owner marker before any build work touches the root: on
     raptor and, for a both-role build, every host the slot is staged to
     (`staged`, the staging config's Spark ranks) plus any seed that may compile
-    it. A coordinator-only export claims raptor alone. A pool Spark the build
-    does not stage to is never touched (#682: one Spark down must not stop builds
-    that skip it). An unreachable automatic seed is skipped (wip.sh would not
-    choose it either); any other failure, including an unreachable staged host,
-    stops the build. Claiming first keeps a root that a failed or interrupted run
+    it. A coordinator-only export claims raptor alone. An unreachable automatic
+    seed outside the staging union is optional here. A grant on that host can
+    still fail. Any other failure, including an unreachable staged host, stops
+    the build. Claiming first keeps a root that a failed or interrupted run
     leaves behind owned by this task, so a later --resume never has to adopt an
     unowned root."""
     seed_hosts = [h for h in seed_candidates if h not in staged]
@@ -6438,7 +6445,7 @@ def claim_root(
             run(command if host == 'raptor' else ['ssh', '-o', 'BatchMode=yes', host, shlex.join(command)])
             claimed_hosts.append(host)
         except subprocess.CalledProcessError as error:
-            # An unreachable automatic seed is skipped by wip.sh too; anything else stops.
+            # An unreachable non-staged candidate does not block other grants.
             if arm['seed_explicit'] or host not in seed_hosts or error.returncode != 255:
                 if host != 'raptor':
                     if owner and item_id is not None:
@@ -6956,7 +6963,7 @@ def build_arms(
         if arm['build_lock_mode'] == 'legacy-full-build':
             print('# legacy arm: GPU lock held for the full build')
         print('# build locking ' + name + ': ' + arm['build_lock_mode'])
-        # Seed on an out-of-pool host; stage the sealed slot to the whole serving union.
+        # Stage the sealed slot to the whole serving union, regardless of seed.
         # The seed is wip.sh's own parameter (WIP_SEED_HOST), never a SPARK_* rank,
         # unless this revision's wip.sh predates it.
         union = {h for card in cards for h in card.get('sparks', [])}
@@ -6964,7 +6971,7 @@ def build_arms(
         requested = requested_seed_arg
         seed, arm['seed_explicit'], seed_candidates = resolve_seed(requested, revision, arm['seed_separate'])
         arm['seed_candidates'] = list(seed_candidates)
-        arm['cleanup_hosts'] = list(dict.fromkeys(('raptor', *HOSTS, *seed_candidates, seed)))
+        arm['cleanup_hosts'] = list(dict.fromkeys(('raptor', *HOSTS, *seed_candidates)))
         # A coordinator-only slot stages to no Spark: SPARK_COUNT=0, no ranks named.
         hosts = staging_hosts(union, seed, arm['seed_separate']) if build_role == 'both' else []
         # Cleanup must reach these; another Spark it may skip while unreachable (#682).
@@ -6981,6 +6988,8 @@ def build_arms(
         if build_role == 'both':
             via = ('--seed' if arm['seed_explicit'] else 'WIP_SEED_HOST') if arm['seed_separate'] else 'legacy SPARK_0_HOST'
             shown = f"auto: {seed} or least loaded of {','.join(seed_candidates)}" if requested == 'auto' and arm['seed_separate'] else seed
+            if seed is None:
+                via, shown = 'wip.sh', 'sparks:1'
             print(f"# build seed {name}: {shown} ({via}); Spark targets ({len(hosts)}): {','.join(hosts)}")
         build_config = state / ('build-' + name + '.config')
         # A staging config: a matching Spark card's model and --set/--arm-set
@@ -7113,6 +7122,7 @@ def build_arms(
                         env['PEERSWARM_PEER'] = resolved_owner
                     if resolved_item_id is not None:
                         env['PEERSWARM_ITEM_ID'] = str(resolved_item_id)
+                    env.pop('WIP_BUILD_SEED', None)
                     env.pop('WIP_SEED_HOST', None)
                     env.pop('WIP_SEED_ADDR', None)
                     env.update(seed_env(arm, seed, dry))
@@ -7540,8 +7550,8 @@ def _main(run_stack):
                              'already holds another commit or prior task of the same (PEERSWARM_PEER, PEERSWARM_ITEM_ID); '
                              'foreign or unattributed roots still fail closed')
     parser.add_argument('--seed', '--seed-host', dest='seed_host', default=DEFAULT_SEED, choices=SEEDS,
-                        help=f'out-of-serving Spark that compiles and seals --build arms (default {DEFAULT_SEED}: the '
-                        'less-loaded LAN-only seed, kakapo or cassowary, then rhea/moa). The LAN-only seeds are 10 GbE '
+                        help=f'Spark that compiles and seals --build arms (default {DEFAULT_SEED}: one RoCE Spark, '
+                        'or the legacy seed pool on older revisions). The LAN-only seeds are 10 GbE '
                         'build-only hosts whose slots reach the serving Sparks through sparknest; a named seed is a placement request')
     parser.add_argument('--cleanup', action='store_true')
     parser.add_argument('--dry-run', action='store_true')

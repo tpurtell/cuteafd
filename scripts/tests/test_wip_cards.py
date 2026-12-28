@@ -2098,7 +2098,8 @@ def test_cleanup_requires_every_claim_a_build_still_holds(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('status', [0, 1])
-def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
+@pytest.mark.parametrize('counted', [False, True])
+def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status, counted):
     """#692: build_arms keeps the seed wip.sh recorded for a sealed build in plan.json (cleanup's
     input) and releases the other claimed candidates' roots, keeping a claim on a host that did not
     answer; a failed build records no seed and releases nothing, so every claim stays strict."""
@@ -2109,6 +2110,8 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
                         ('toolchain_hash', 'abc')):
         monkeypatch.setattr(cards, name, lambda *args, value=value, **kwargs: value)
     state = tmp_path / 'state'
+    monkeypatch.setattr(cards, 'counted_seed_capable', lambda revision: counted)
+    winner = 'dodo' if counted else 'cassowary'
     claims_before_contact = []
 
     def fake_claim(*args, **kwargs):
@@ -2133,7 +2136,7 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
         if any(str(part).endswith('wip.sh') for part in cmd):
             record = tmp_path / 'builds/wip-i692/slots/claude-i692/seed-host'
             record.parent.mkdir(parents=True, exist_ok=True)
-            record.write_text('cassowary\n')
+            record.write_text(winner + '\n')
             return status
         return 0
 
@@ -2149,11 +2152,14 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
     else:
         build()
     saved = json.loads((state / 'plan.json').read_text())['arms']['base']
-    assert saved['seed_used'] == (None if status else 'cassowary')
-    assert saved['seed_candidates'] == ['kakapo', 'cassowary', 'rhea', 'moa']
-    assert claims_before_contact == ['kakapo', 'cassowary', 'rhea', 'moa']
-    assert released == ([] if status else ['kakapo', 'rhea', 'moa'])
-    assert saved['seed_claims'] == (['kakapo', 'cassowary', 'rhea', 'moa'] if status else ['moa'])
+    candidates = list(cards.HOSTS) if counted else ['kakapo', 'cassowary', 'rhea', 'moa']
+    claims = [host for host in candidates if host not in card['sparks']]
+    assert saved['seed_used'] == (None if status else winner)
+    assert saved['seed_candidates'] == candidates
+    assert claims_before_contact == claims
+    assert released == ([] if status else [host for host in claims if host != winner])
+    assert saved['seed_claims'] == (claims if status else ['moa'])
+    assert None not in saved['cleanup_hosts']
 
 
 def _make_qwen4_moe_snapshot(hf_home: Path, model_id: str, revision: str, *, bits: int, codebook: str) -> Path:
@@ -2279,6 +2285,7 @@ def test_build_arms_qwen4_moe_1spark_repro_18790_and_real_wip_sh_dry_run(monkeyp
     for name, value in (
         ('build_lock_mode', 'cpu-export'),
         ('build_slot_capable', True),
+        ('counted_seed_capable', True),
         ('seed_option_capable', True),
         ('lan_seeds_known', ('kakapo', 'cassowary')),
         ('toolchain_hash', 'abc1234567890def'),
@@ -2383,11 +2390,10 @@ def test_build_arms_qwen4_moe_1spark_repro_18790_and_real_wip_sh_dry_run(monkeyp
         if seed_arg == 'moa':
             assert 'seed host: moa (serving,' in res.stdout
             assert 'Spark targets (0):' in res.stdout
-        elif not with_card_scopes:
-            assert 'seed host: sparks:1 (assigned at grant)' in res.stdout
         else:
-            assert 'seed host: kakapo (build-only,' in res.stdout
-            assert 'Spark targets (1): moa' in res.stdout
+            assert 'WIP_SEED_HOST' not in build_env
+            assert 'seed host: sparks:1 (assigned at grant)' in res.stdout
+            assert arms['base']['seed_candidates'] == list(cards.HOSTS)
 
 
 def test_wip_sh_explicit_card_scopes_allow_multi_card_union_and_multi_family_staging(monkeypatch, tmp_path):
