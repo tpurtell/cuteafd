@@ -220,10 +220,11 @@ request prefills alone, the path it takes at C1, as strict `C1 == C4` checks nee
 `ATTENTION_PRECISION` accepts only `bf16`: LFM3's native full and sliding attention
 programs have no FP8 tier, so `fp8` refuses at the launcher and the daemon. Full attention uses
 `--gqa-kv-cache bf16|fp8|i8|i8:i4|i4` and the 256-token window independently uses
-`--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. `SPECULATOR` stays `off` (no official
-bundled or external LiquidAI LFM3 drafter exists; release cards take the shared no-speculator
-Gate 4 exemption, recording `spec_lossless` as `skipped`, `spec_lossless_set` as `unsupported`,
-and `speculator none`). The offline planner uses the
+`--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. `SPECULATOR` stays `off` by default;
+`dflash2` adds LiquidAI's drafter on one RTX and is
+[slower at 16 requests and cold after a prefix hit](models/lfm3.md#speculation). Release cards take the
+shared no-speculator Gate 4 exemption, recording `spec_lossless` as `skipped`, `spec_lossless_set` as `unsupported`,
+and `speculator none`. The offline planner uses the
 corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
 `lfm3-golden --prefix-check-at N` compares retained state and continuation logits
 on a supplied vendor token window. Add `--check-decode-graphs` to compare
@@ -2796,7 +2797,7 @@ Speculator (`SPECULATOR`):
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling | Ling-3.3 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `off` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default unless hidden is 5120) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (default) | ✓ (default) | ✓ |
-| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ (MoE variant only) | ✗ | ✓ (K3 non-K3.1 targets: default, `lightseekorg/kimi-k3-dflash2`) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `dflash2` | ✗ | ✗ | ✓ (GLM 5.3 only; default) | ✓ (default) | ✓ (launcher default with a bundled drafter) | ✗ (MoE variant only) | ✗ | ✓ (K3 non-K3.1 targets: default, `lightseekorg/kimi-k3-dflash2`) | ✗ | ✓ (default) | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (1 RTX) | ✗ | ✗ |
 | `dspark` | ✓ (default) | ✓ (default) | ✓ (Mistral Large 4 only; default) | ✓ | ✗ | ✗ | ✓ (default when hidden is 5120) | ✓ (K3.1 only; default) | ✗ | ✗ | ✓ (default) | ✓ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✓ (default) | ✗ | ✗ | ✓ (default; the server has no drafter yet) |
 | `mtp` | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ (default) | ✓ | ✗ | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `dfly2` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (default) | ✓ (default) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
@@ -2807,8 +2808,8 @@ For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`
 With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
 `--drafter-snapshot` or `SPECULATOR_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
-dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini and Ergo. Families
-with no supported drafter (LFM3 and dense Qwen 9B) stay `off`:
+dense Qwen with hidden size 5120, Kimi K3.1, Muse, Inkling Mini and Ergo. LFM3, whose
+DFlash2 drafter is opt-in, and dense Qwen 9B, which has no supported drafter, stay `off`:
 `cuteafd bench` records `spec_lossless` as `skipped` (`no speculator`) and
 `spec_lossless_set` as `unsupported` (`no speculator: nothing to check`), and
 cards report `speculator none`.

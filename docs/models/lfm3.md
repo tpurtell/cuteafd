@@ -70,8 +70,26 @@ has no fidelity measurement yet.
 LFM3 serves target-only by default (`SPECULATOR=off`, also what `auto` and unset mean).
 `SPECULATOR=dflash2` on one RTX adds LiquidAI's official drafter
 `LiquidAI/LFM3-1.7B-DFlash2` (revision `2e5428869729d8afd7824b06d88c531d06593a92`;
-`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). It is opt-in until its card
-run is judged (#1531); no speed or acceptance figure is published yet.
+`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). It stays opt-in for two
+measured reasons (#1531, 2026-12-28, 1× RTX PRO 6000 at 425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
+
+- **Slower at 16 requests.** Median of three waves, 512 tokens a request, default draft policy:
+
+  | Requests | Without a drafter | With DFlash2 | Ratio |
+  | --- | --- | --- | --- |
+  | 1 (decode) | 564 tok/s | 1,067 tok/s | 1.89 |
+  | 16 (whole wave) | 8,031 tok/s | 5,864 tok/s | 0.73 |
+
+  At 16 requests a step takes 2.0 ms without the drafter and 5.75 ms with it: 2.74 ms drafter pass,
+  2.60 ms verify, 0.40 ms the rest (medians of 123 steps, one wave). 64 decode rows leave each request
+  room for about 3 drafts there; 2.55 are drafted and 1.67 accepted, so this is not the drafter's own limit.
+- **Cold drafts after a prefix hit.** In a second turn that resumed at a prefix mark, 2.23 of 15 fixed
+  drafts were accepted a round. The reference drafter accepts 6.72 on the same text with the engine's
+  2,048 context rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies
+  numbers from the first turn, so an ordinary chat probably loses less.
+
+With 15 fixed drafts and one request at a time, four prompts gave 3.08 accepted drafts a round in the
+engine and 3.19 in the reference (380 rounds).
 
 - **What runs.** Five drafter layers (hidden 2048, 16 query and 4 KV heads) read the target's
   residual stream after layers 2, 6, 10, 18 and 22 and propose 15 tokens after each anchor. The
@@ -91,7 +109,7 @@ run is judged (#1531); no speed or acceptance figure is published yet.
 - **Past position 128,000.** The drafter was trained for 128,000 positions. Once a whole block
   no longer fits below that, the request goes on target-only to the end of the 262,144 context.
 - **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
-  the restored frontier and warms up over the following tokens.
+  the restored frontier and warms up over the following tokens (the loss is measured above).
 - **Not there.** No token tree, no longer blocks, no drafter on the in-process LFM3 sidecar
   (`SIDECAR_LFM3`).
 - **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan
