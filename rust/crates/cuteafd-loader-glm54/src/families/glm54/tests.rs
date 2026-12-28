@@ -290,6 +290,21 @@ fn dense_matrices_accept_every_fitq_code() {
     }
 }
 
+#[test]
+fn glm54_checks_the_codes_of_both_host_decoded_forms() {
+    let kva = catalog::layer_tensor(&cfg(), 9, Operand::KvA);
+    let expected = catalog::expected(&cfg());
+    for (name, kind, what) in [
+        (catalog::HEAD, Kind::InputRotated { marker: 99999, sign_in: "in".into() }, "input-rotated head"),
+        (kva.as_str(), Kind::Decoded { marker: 99999, rot_in: 128, rot_out: 64, sign_in: "in".into() }, "decoded tensor"),
+    ] {
+        let mut record = package_record(name);
+        record.kind = kind;
+        let error = catalog::stored(name, &record, expected[name].forms).unwrap_err().to_string();
+        assert_eq!(error, format!("{name}: no GLM-5.4 decoder handles {what} in code 99999"));
+    }
+}
+
 /// Stock `fitq v2.0.1` GLM-5.4 2.00 bpw mixes `fq1p5` (`q_b_proj`/`o_proj`), `fq0p5..fq1p75`, `fq2..fq6`, `plain8`,
 /// and BF16 exact projections; TP1 and TP2 slice and stage exact packed tile bytes.
 #[test]
