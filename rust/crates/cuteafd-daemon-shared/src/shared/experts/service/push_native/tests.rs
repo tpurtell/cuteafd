@@ -7,10 +7,11 @@ use std::{fs::File, os::unix::fs::FileExt, time::Duration};
 #[test]
 fn native_admission_includes_ring_host_and_transform_scratch() {
     let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
-    let expected = ring + 1000 + 200 + 300 + 400;
-    assert_eq!(load_peak(1000, 200, 300, 400).unwrap(), expected);
-    assert!(load_peak(usize::MAX, 200, 300, 400).is_err());
-    assert!(load_peak(1000, usize::MAX, 300, 400).is_err());
+    let expected = ring + 1000 + 200 + 300 + 50 + 400;
+    assert_eq!(load_peak(1000, 200, 300, 50, 400).unwrap(), expected);
+    assert!(load_peak(1000, 200, 300, usize::MAX, 400).is_err());
+    assert!(load_peak(usize::MAX, 200, 300, 50, 400).is_err());
+    assert!(load_peak(1000, usize::MAX, 300, 50, 400).is_err());
 }
 
 fn read_control(stream: &TcpStream) -> Result<serde_json::Value> {
@@ -169,7 +170,7 @@ fn native_planes_ring_exact_commit_and_failed_transactions_drain_before_mount() 
                 Ok(())
             });
             let client = PushClient::at(socket, Duration::from_secs(20))?;
-            let weights = receive(&library, plan, &checked, &selections, &budgets, 0, &client, &mut worker,
+            let weights = receive(&library, plan, ExpectedCoverage::from_plan(&checked, 0)?, &selections, &budgets, 0, &client, &mut worker,
             cuteafd_loader_placement::push_load::Credentials { group: 7, token: 11, rank: 0 })?;
             server.join().map_err(|_| anyhow::anyhow!("native fake server panicked"))??;
             if outcome == 0 {
