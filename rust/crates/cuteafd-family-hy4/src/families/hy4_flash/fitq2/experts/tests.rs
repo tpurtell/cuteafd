@@ -4,7 +4,6 @@ use crate::shared::{
     placement::fitq2_fixture::write_spark_fitq2_slot_package,
 };
 use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
-use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{package_name, RoutedRequest}};
 use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, SlotPrograms},
@@ -54,17 +53,15 @@ impl Package {
 pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, routed: SlotPrograms, sparks: bool, rows: usize) {
     let package = root.join("exl3").join(package_name(routed));
     let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
-    // The INT8 decode of a class H package is class X's.
-    let classes = [routed.class, if routed.class == SlotClass::H { SlotClass::X } else { routed.class }];
     for cards in [1, 2] {
         let layout = package.join(format!("rtx-tp{cards}"));
         write_rtx_slot_package(&layout, GEOMETRY, cards, routed.class, ORDER, [12, 0], "fp32", &caps, true, true).unwrap();
-        write_slot_a8_decode(&layout, GEOMETRY, cards, classes, ORDER, false).unwrap();
+        write_slot_a8_decode(&layout, GEOMETRY, cards, routed.class, ORDER, false).unwrap();
     }
     for (world, rank) in [1, 2, 4].into_iter().filter(|_| sparks).flat_map(|world| (0..world).map(move |rank| (world, rank))) {
         let layout = package.join(format!("tp{world}-rank{rank}"));
         write_spark_fitq2_slot_package(&layout, GEOMETRY, world, 1, routed.class, ORDER, &caps, "bf16", true).unwrap();
-        write_slot_a8_decode(&layout, GEOMETRY, world, classes, ORDER, true).unwrap();
+        write_slot_a8_decode(&layout, GEOMETRY, world, routed.class, ORDER, true).unwrap();
     }
 }
 
@@ -236,7 +233,7 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
     Ok(())
 }
 
-/// The Sparks decode with class X's INT8 programs (#1246), for a mixed package and for one of a single code, beside either
+/// The Sparks decode in INT8 (#1246), for a mixed package and for one of a single code, beside either
 /// prefill. The admission seals both phases, and counts the same bytes with the Sparks' layouts here and without them.
 #[test]
 fn sparks_are_admitted_for_int8_decode() -> Result<()> {

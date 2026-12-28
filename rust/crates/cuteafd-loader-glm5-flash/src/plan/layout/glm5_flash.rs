@@ -241,9 +241,6 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             )?;
             if options.fitq_decode.int8() {
                 crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
-                if let Some(exl3) = catalog.exl3() {
-                    options.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
-                }
             }
             let shape = catalog.routed_experts();
             let onboard = options.resolve_onboard(shape.routed_layers())

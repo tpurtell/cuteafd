@@ -4067,8 +4067,7 @@ mod tests {
         let order = ExpertTileOrder::InputMajor;
         let slots = [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
         let kit = tempfile::tempdir()?;
-        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, order)?;
-        let manifest = install_fitq2_program_bank(kit.path(), SlotClass::M, true, false, 1, true)?;
+        let manifest = install_fitq2_slot_program_bank(kit.path(), SlotClass::M, order)?;
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
         for core in [MtpFixtureCore::Fq6WithBf16Feedback, MtpFixtureCore::Fq6] {
             for codes in [QWEN4_FITQ2_3BPW_PAIR.as_slice(), slots.as_slice()] {
@@ -4078,7 +4077,7 @@ mod tests {
                 for ranks in [1, 2] {
                     let mut draft = check_mtp_memory(&input, &mtp_layout(&manifest, ranks))?;
                     assert_eq!(draft.split_feedback(), core == MtpFixtureCore::Fq6);
-                    assert_eq!(draft.programs.class, if codes.len() == 2 { SlotClass::M } else { SlotClass::L });
+                    assert_eq!(draft.programs.class, SlotClass::M);
                     assert_eq!(draft.routed.tiers.len(), codes.len());
                     draft.routed.arena_bytes += 1;
                     assert!(draft.accounting().is_err());
@@ -4120,15 +4119,15 @@ mod tests {
             package_name, test_fixture::{add_int8_decode_experts, add_int8_decode_programs},
         };
         let snap = tempfile::tempdir()?;
-        // The target's codes are of class M, the draft's of class H.
+        // The target's codes are of class M, the draft's of class X.
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
         let draft = (MtpFixtureCore::Fq6WithBf16Feedback, QWEN4_FITQ2_4BPW_PAIR.as_slice());
         write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some(draft))?;
         let kit = tempfile::tempdir()?;
-        install_fitq2_program_bank(kit.path(), SlotClass::H, true, false, 1, true)?;
+        install_fitq2_program_bank(kit.path(), SlotClass::X, true, false, 1, true)?;
         let manifest = install_fitq2_program_bank(kit.path(), SlotClass::M, true, false, 1, true)?;
         add_int8_decode_programs(&manifest, SlotClass::M)?;
-        add_int8_decode_experts(&manifest, SlotClass::H)?;
+        add_int8_decode_experts(&manifest, SlotClass::X)?;
         let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
         let mut layout = mtp_layout(&manifest, 2);
         let mut bad = layout.clone();
@@ -4144,7 +4143,7 @@ mod tests {
         assert!(both.exl3_decode.unwrap().decode.int8());
 
         // Remove a single TP1 export. The complete TP2 target still permits int8.
-        let draft_path = format!("exl3/{}/rtx-tp1", package_name(SlotClass::H.menu()));
+        let draft_path = format!("exl3/{}/rtx-tp1", package_name(SlotClass::X.menu()));
         let tp1 = kit.path().join(&draft_path);
         std::fs::remove_file(tp1.join("m1-a8-decode/v41_exl3.json"))?;
         let reason = "missing FITQ MTP routed int8 decode program";
@@ -4302,13 +4301,13 @@ mod tests {
         //    The last field: whether the Sparks' layouts ship the INT8 prefill.
         let rtx_cases: &[(&str, Qwen4Fitq2FixtureSpec, SlotClass, bool)] = &[
             ("3bpw fq2p5+fq3p5 (fq6 core)", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR), SlotClass::M, false),
-            ("4bpw fq3p5+fq4p5 (fq6 core)", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR), SlotClass::H, false),
+            ("4bpw fq3p5+fq4p5 (fq6 core)", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR), SlotClass::X, false),
             ("flat fq3p5 (fq6 core)", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5), SlotClass::M, false),
             ("fq4+fq6 (plain8 core)", {
                 let mut s = Qwen4Fitq2FixtureSpec::for_pair([4, FITQ_Q4K6]);
                 s.core_code = "plain8";
                 s
-            }, SlotClass::H, true),
+            }, SlotClass::X, true),
         ];
 
         for (label, spec, class, spark_a8) in rtx_cases {
@@ -4460,7 +4459,7 @@ mod tests {
     ) -> Result<()> {
         let cases: &[(&str, Qwen4Fitq2FixtureSpec, SlotClass, bool)] = &[
             ("3bpw fq2p5+fq3p5", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR), SlotClass::M, false),
-            ("4bpw fq3p5+fq4p5", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR), SlotClass::H, false),
+            ("4bpw fq3p5+fq4p5", Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR), SlotClass::X, false),
             ("flat fq3p5", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5), SlotClass::M, false),
             ("fq2+fq3", Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]), SlotClass::M, true),
         ];
@@ -5175,7 +5174,7 @@ mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            SlotClass::H,
+            SlotClass::X,
             true,
             true,
             1,
@@ -5336,13 +5335,13 @@ mod tests {
         let bad_bank = tempfile::tempdir()?;
         let bad_manifest = install_fitq2_program_bank(
             bad_bank.path(),
-            SlotClass::H,
+            SlotClass::X,
             true,
             true,
             1,
             true,
         )?;
-        let pkg = crate::families::qwen4::fitq2::package_name(SlotClass::H.menu());
+        let pkg = crate::families::qwen4::fitq2::package_name(SlotClass::X.menu());
         let target_manifest = bad_bank
             .path()
             .join("exl3")
@@ -5386,7 +5385,7 @@ mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            SlotClass::H,
+            SlotClass::X,
             true,
             true,
             1,
@@ -7758,7 +7757,7 @@ mod tests {
             (
                 "4bpw",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                SlotClass::H,
+                SlotClass::X,
             ),
         ] {
             let snap_dir = tempfile::tempdir()?;
@@ -8316,8 +8315,8 @@ mod tests {
 
     /// #1053 (a4): Qwen4 FITQ 2.0 packages plan, price and verify on the
     /// slot ABI on 1-2 RTX with and without Sparks (pure TP and EP2 x TP4):
-    /// - a 3-code class L package (run 2's `fq1p25 + fq1p75 + fq2`, FC2 one code after FC1);
-    /// - a class H package whose layers use 3, 2, 1 and 4 codes and a flat `fq6` layer.
+    /// - a 3-code class M package (run 2's `fq1p25 + fq1p75 + fq2`, FC2 one code after FC1);
+    /// - a class X package whose layers use 3, 2, 1 and 4 codes and a flat `fq6` layer.
     /// Every staged layer holds exactly the partition's own codes over one expert stride, its
     /// arena equals the memory table's per-layer layout, the bank check accepts the complete slot
     /// bank of the package's class.
@@ -8326,7 +8325,7 @@ mod tests {
         use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
         use cuteafd_loader_io::formats::{
             exl3_storage::{FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K4P5},
-            fitq2::slots::{SlotClass, SlotPrograms},
+            fitq2::slots::{SlotClass, SlotKernel, SlotPrograms},
         };
         let mut low = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
         low.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
@@ -8339,8 +8338,8 @@ mod tests {
             (3, vec![FITQ_FQ1, FITQ_FQ2, FITQ_FQ3, 4]),
             (5, vec![FITQ_Q4K6]),
         ]);
-        // C6 decodes the low codes; fq2p5, fq3p5 and fq4p5 need the generic kernel.
-        for (spec, class, c6_decode) in [(low, SlotClass::L, true), (mixed, SlotClass::H, false)] {
+        // C6 decodes the low codes; class X has the generic kernel only.
+        for (spec, class, c6_decode) in [(low, SlotClass::M, true), (mixed, SlotClass::X, false)] {
             let dir = tempfile::tempdir()?;
             write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
@@ -8398,7 +8397,7 @@ mod tests {
                 assert!(offline.spark_ranks.iter().all(|rank| rank.other_bytes() == 0));
             }
             // The per-layer code sets the fixtures wrote.
-            if class == SlotClass::H {
+            if class == SlotClass::X {
                 let part = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
                     .rtx_partition(&catalog.geometry, 0)?;
                 for (layer, codes) in [(0, vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5]), (1, vec![FITQ_FQ2, FITQ_FQ3]),
@@ -8417,6 +8416,7 @@ mod tests {
             assert!(refused.contains("the FITQ 2.0 slot package this layout runs has none"), "{refused}");
             let onboard = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
             for (program, needed) in [("m16-c6", c6_decode), ("m16", !c6_decode), ("m2048-a8", true), ("m16-a8-decode", false)] {
+                if program == "m16-c6" && !SlotKernel::C6Decode.serves(class) { continue; }
                 let holey_dir = tempfile::tempdir()?;
                 let holey = install_fitq2_slot_program_bank(holey_dir.path(), class, ExpertTileOrder::InputMajor)?;
                 let bank = |request| verify_program_bank(&catalog, &onboard, &holey, request, SparkReplyFormat::Bf16, &[188]);
@@ -8452,7 +8452,7 @@ mod tests {
             let policy = table.rtx_ranks[0].routed_workspace.context("RTX workspace")?.policy;
             assert_eq!((policy.decode, policy.export(16)), (Policy::Int8, "m16-a8-decode".into()));
             verify_program_bank(&catalog, &int8_decode, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])?;
-            let other = if class == SlotClass::L { SlotClass::H } else { SlotClass::L };
+            let other = if class == SlotClass::M { SlotClass::X } else { SlotClass::M };
             let other_dir = tempfile::tempdir()?;
             let other_manifest =
                 install_fitq2_slot_program_bank(other_dir.path(), other, ExpertTileOrder::InputMajor)?;
@@ -8468,14 +8468,14 @@ mod tests {
     fn exl3_decode_runs_int8_by_default_and_refuses_partial_builds() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::{add_int8_decode_cores, add_int8_decode_experts,
             add_int8_decode_programs};
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5, FITQ_Q3K5};
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5};
         #[derive(Clone, Copy, Debug)]
         enum Programs { All, None, CoreOnly, ExpertsOnly, NoStacks }
         let pair = Qwen4Fitq2FixtureSpec::for_pair;
         let blocks = |size| Qwen4Fitq2FixtureSpec { a8_block_size: Some(size), ..pair(QWEN4_FITQ2_3BPW_PAIR) };
         let codes = |codes: &[usize]| Qwen4Fitq2FixtureSpec { routed_codes: codes.to_vec(),
             ..Qwen4Fitq2FixtureSpec::for_flat(codes[0]) };
-        let cases: [(&str, Qwen4Fitq2FixtureSpec, Programs, &[(usize, usize)], Option<&str>); 13] = [
+        let cases: [(&str, Qwen4Fitq2FixtureSpec, Programs, &[(usize, usize)], Option<&str>); 12] = [
             ("3 bpw", pair(QWEN4_FITQ2_3BPW_PAIR), Programs::All, &[(1, 0), (2, 0)], None),
             ("4 bpw", pair(QWEN4_FITQ2_4BPW_PAIR), Programs::All, &[(1, 0), (2, 0)], None),
             ("flat 3.5", Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5), Programs::All, &[(1, 0), (2, 0)], None),
@@ -8490,10 +8490,9 @@ mod tests {
                 Some("no stacked int8 decode program")),
             ("two sign records", Qwen4Fitq2FixtureSpec { own_sign: Some("model.language_model.layers.5.mlp.shared_expert.up_proj"),
                 ..pair(QWEN4_FITQ2_3BPW_PAIR) }, Programs::All, &[(1, 0), (2, 0)], Some("different sign_in records")),
-            ("fq5 experts", pair([4, FITQ_Q3K5]), Programs::CoreOnly, &[(1, 0), (2, 0), (1, 2)], Some("fq5")),
             ("blocks of 64", blocks(Some(64)), Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
             ("whole-token blocks", blocks(None), Programs::All, &[(1, 0), (2, 0)], Some("activation blocks")),
-            ("three codes of class L", codes(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5]), Programs::All,
+            ("three codes of class M", codes(&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_Q3K2P5]), Programs::All,
                 &[(1, 0), (2, 0), (1, 2)], None),
         ];
         for (label, spec, programs, layouts, why) in &cases {
@@ -8544,8 +8543,6 @@ mod tests {
                     assert!(auto.fits && auto.executable(), "{at}: {:?}", auto.hints);
                     let decision = auto.exl3_decode.clone().context("auto reports its decode")?;
                     let runs = match *label {
-                        // Only the experts can't run INT8.
-                        "fq5 experts" => "core:int8,rtx:exact",
                         // Only the core can't.
                         "two sign records" => "core:exact,rtx:int8",
                         _ if why.is_none() => "int8",
@@ -8571,7 +8568,7 @@ mod tests {
                 }
                 // One part by name: the other stays at 16 bits.
                 for (request, starts) in [
-                    ("core:int8", why.is_none() || matches!(*label, "no expert programs" | "fq5 experts")),
+                    ("core:int8", why.is_none() || *label == "no expert programs"),
                     ("rtx:int8", why.is_none() || matches!(*label, "no core programs" | "no stacked programs" | "two sign records")),
                 ] {
                     let part = plan(request)?;
@@ -8675,7 +8672,7 @@ mod tests {
     }
 
     /// #1053 (a4) review #4051: on 8 Sparks (EP2 x TP4) with each EP half holding its own code set
-    /// (experts 0..128 on fq1p25 + fq1p75, 128..256 on fq2 + fq2p5, class L overall), every Spark
+    /// (experts 0..128 on fq1p25 + fq1p75, 128..256 on fq2 + fq2p5, class M overall), every Spark
     /// rank stages only its EP half's two codes, its arena equals the memory table's layout, and
     /// the halves' rank charges differ; the bank check and binding agree.
     #[test]
@@ -8689,9 +8686,9 @@ mod tests {
         write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
-        assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::L, c6_decode: false });
+        assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::M, c6_decode: false });
         let bank_dir = tempfile::tempdir()?;
-        let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
         let topology = Qwen4Fitq2Topology::new(1, 8, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
         let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])?;
         let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
@@ -8721,8 +8718,8 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (g) & #1194: EXL3_PREFILL=auto resolves FITQ 2.0 slot packages (three codes of class L,
-    /// two of class M) to INT8 on RTX and Sparks (from both the manifest-free estimate
+    /// #1053 (g) & #1194: EXL3_PREFILL=auto resolves FITQ 2.0 slot packages (three codes and
+    /// two codes of class M) to INT8 on RTX and Sparks (from both the manifest-free estimate
     /// and an installed SM121 bank). Explicit `exact` / `sparks:exact` / `core:int8,sparks:exact`
     /// keep 16 bits, a partial A8 bank fails closed, and an installed Spark bank with zero A8
     /// programs falls back to A16 under `auto`.
@@ -8742,7 +8739,7 @@ mod tests {
         let mixed_catalog = Qwen4Fitq2Catalog::open(&mixed_view)?;
         let caps = [80, 128, 256, 1024, 2048, 2752];
         let bank_dir = tempfile::tempdir()?;
-        install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
         let pkg = bank_dir.path().join("exl3").join(catalog.package_name());
         for (rtx, sparks, onboard) in [(1, 0, 40), (1, 2, 20)] {
             let (rows, waves) = if sparks == 0 { (4096, 1) } else { (2752, 3) };
@@ -8843,12 +8840,12 @@ mod tests {
             ("lacks its fitq2_slots record", |doc| {
                 doc.as_object_mut().unwrap().remove("fitq2_slots");
             }),
-            ("differs from this engine's class menu", |doc| doc["fitq2_slots"]["slot_class"] = "M".into()),
+            ("differs from this engine's class menu", |doc| doc["fitq2_slots"]["slot_class"] = "X".into()),
             ("differs from its routed layout", |doc| doc["fitq2_slots"]["tile_order"] = "n64_major".into()),
         ];
         for (expected, edit) in edits {
             let bank_dir = tempfile::tempdir()?;
-            let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+            let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
             let path = bank_dir.path().join("exl3").join(catalog.package_name()).join("rtx-tp1/m80/v41_exl3.json");
             let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             edit(&mut doc);

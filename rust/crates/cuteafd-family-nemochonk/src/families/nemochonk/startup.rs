@@ -3688,7 +3688,7 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (a4): a Nano slot package (class L, layers on 3, 2 and 1 codes, real sublayer
+    /// #1053 (a4): a Nano slot package (class M, layers on 3, 2 and 1 codes, real sublayer
     /// numbering) prices its Spark workspaces, stages every Spark rank's own codes, and passes the
     /// shared Spark admission, which validates every slot program with the executor. Remote workers
     /// of a separated coordinator are priced offline, at the same bytes (#1053 (g)).
@@ -3733,7 +3733,7 @@ mod tests {
         let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
         let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
         assert_eq!(cat.routed,
-            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false });
+            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::M, c6_decode: false });
         let bank_dir = tempfile::tempdir()?;
         let manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank_dir.path(),
@@ -3747,7 +3747,7 @@ mod tests {
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend")
         };
-        assert_eq!(tiers.as_slice(), SlotClass::L.menu());
+        assert_eq!(tiers.as_slice(), SlotClass::M.menu());
         let spark_exl3_ws = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
             &cfg, *codebook, tiers, sparks, &executions, fitq_prefill::Request::Auto,
             Decode::EXACT, inv.a8_block,
@@ -3817,7 +3817,7 @@ mod tests {
 
         // Without installed Spark layouts, remote workers are priced offline.
         let pkg = manifest.parent().unwrap().join("exl3")
-            .join(cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
+            .join(cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::M.menu()));
         for rank in 0..sparks {
             std::fs::remove_dir_all(pkg.join(format!("tp{sparks}-rank{rank}")))?;
         }
@@ -5114,7 +5114,7 @@ mod tests {
             "separated SM120 coordinator package must return Ok(None) to use offline Spark workspace bound"
         );
 
-        // 2. Slot-class package (`SlotClass::L`): unified bank returns Some(per_rank); separated
+        // 2. Slot-class package (`SlotClass::M`): unified bank returns Some(per_rank); separated
         //    SM120 coordinator returns Ok(None).
         let slot_dir = tempfile::tempdir()?;
         let base_nano = NemoChonkConfig::from_params(&nano_params_json())?;
@@ -5142,7 +5142,7 @@ mod tests {
         let slot_cat = Fitq2Catalog::open(&slot_cfg, &slot_view, 1)?;
         assert_eq!(
             slot_cat.routed,
-            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false }
+            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::M, c6_decode: false }
         );
         let slot_backend = slot_cat.routed_backend();
         let RoutedBackend::Exl3 {

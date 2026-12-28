@@ -5431,13 +5431,14 @@ mod fitq2_native_tests {
 
     #[test]
     fn fitq2_native_routed_codes_take_the_slot_class_holding_them_all() {
-        for (codes, class) in [(&["fq2p5", "fq3p5"][..], SlotClass::M), (&["fq2p5"], SlotClass::L),
-            (&["fq3p5"], SlotClass::M), (&["fq4"], SlotClass::H), (&["fq6"], SlotClass::H), (&["fq2"], SlotClass::L),
-            (&["fq3"], SlotClass::M), (&["fq4p5"], SlotClass::H), (&["fq5"], SlotClass::H),
-            (&["fq4", "fq6"], SlotClass::H), (&["fq3", "fq4"], SlotClass::H),
-            (&["fq2p5", "fq3p5", "fq4"], SlotClass::H), (&["fq2", "fq6"], SlotClass::H),
-            (&["fq2p5", "fq3p5", "fq5"], SlotClass::H), (&["fq2", "fq5"], SlotClass::H),
-            (&["fq1p25", "fq1p75", "fq2"], SlotClass::L), (&["fq1", "fq3"], SlotClass::M)] {
+        for (codes, class) in [(&["fq2p5", "fq3p5"][..], SlotClass::M), (&["fq2p5"], SlotClass::M),
+            (&["fq3p5"], SlotClass::M), (&["fq4"], SlotClass::X), (&["fq6"], SlotClass::X), (&["fq2"], SlotClass::M),
+            (&["fq3"], SlotClass::M), (&["fq4p5"], SlotClass::X), (&["fq5"], SlotClass::X),
+            (&["fq4", "fq6"], SlotClass::X), (&["fq3", "fq4"], SlotClass::X),
+            (&["fq2p5", "fq3p5", "fq4"], SlotClass::X), (&["fq2", "fq6"], SlotClass::X),
+            (&["fq2p5", "fq3p5", "fq5"], SlotClass::X), (&["fq2", "fq5"], SlotClass::X),
+            (&["fq5p5"], SlotClass::X), (&["fq2p5", "fq3p5", "fq5p5"], SlotClass::X),
+            (&["fq1p25", "fq1p75", "fq2"], SlotClass::M), (&["fq1", "fq3"], SlotClass::M)] {
             for include_mtp in [true, false] {
                 let dir = tempfile::tempdir().unwrap();
                 let opts = Fitq2FixtureOpts { routed_codes: codes.to_vec(), include_mtp, ..Default::default() };
@@ -5450,12 +5451,8 @@ mod fitq2_native_tests {
             }
         }
 
-        // Unsupported routed codes / mixes must fail closed: no slot class NemoChonk has packages of.
-        let unsupported: &[&[&str]] = &[
-            &["plain8"],
-            &["fq5p5"],
-            &["fq2p5", "fq3p5", "fq5p5"],
-        ];
+        // A code without a slot kernel body must fail closed.
+        let unsupported: &[&[&str]] = &[&["plain8"]];
         for codes in unsupported {
             let dir = tempfile::tempdir().unwrap();
             let opts = Fitq2FixtureOpts {
@@ -5472,10 +5469,10 @@ mod fitq2_native_tests {
     }
 
     /// #1053 (a4): a Nano FITQ 2.0 slot package (real sublayer numbering) whose MoE layers use
-    /// 3, 2, 1 and 3 codes of class L, with FC2 one code after FC1, opens on the slot ABI, stages
+    /// 3, 2, 1 and 3 codes of class M, with FC2 one code after FC1, opens on the slot ABI, stages
     /// each layer's own codes over one expert stride on 1-2 RTX and 2 Sparks, and passes the bank
-    /// check against a complete slot-class bank. Its MTP drafter of two class M codes binds the class M
-    /// package, a 3-code drafter the class L one, and a slot bank of another class is refused. Without
+    /// check against a complete slot-class bank. Its MTP drafter binds the same package, a drafter of class M
+    /// beside a trunk of class X its own, and a slot bank of another class is refused. Without
     /// installed Spark layouts the planner and the bank check price remote workers offline.
     #[test]
     fn fitq2_native_slot_package_stages_and_verifies_on_rtx_and_sparks() {
@@ -5498,8 +5495,8 @@ mod fitq2_native_tests {
         let cfg = write_fitq2(dir.path(), &nano_params_json(), &opts);
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
-        assert_eq!(cat.routed, slots(SlotClass::L));
-        assert_eq!(cat.routed_manifest.decoder_tiers(), SlotClass::L.menu());
+        assert_eq!(cat.routed, slots(SlotClass::M));
+        assert_eq!(cat.routed_manifest.decoder_tiers(), SlotClass::M.menu());
         assert_eq!(cat.routed_manifest.draft_decoder_tiers(), SlotClass::M.menu());
         let expected = |layer: usize| -> Vec<usize> {
             match moe_layers.iter().position(|&l| l == layer) {
@@ -5558,39 +5555,39 @@ mod fitq2_native_tests {
         assert!(!report.fits && hints.contains("program bank unavailable") && !hints.contains("slot"), "{hints}");
         // A separated coordinator holds no Spark layouts: its workers check their own.
         let pkg = bank_dir.path().join("share/exl3")
-            .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu()));
+            .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::M.menu()));
         std::fs::remove_dir_all(pkg.join("tp2-rank0")).unwrap();
         std::fs::remove_dir_all(pkg.join("tp2-rank1")).unwrap();
         let report = verify_fitq2_program_bank(&cfg, &cat, &request(1, 2, 0)).unwrap();
         assert!(!report.spark_bank_verified_locally && report.rtx_routed_manifests_verified > 0);
         // A bank of another class.
-        opts.routed_codes = vec!["fq1p25", "fq1p75", "fq3"];
+        opts.routed_codes = vec!["fq1p25", "fq1p75", "fq4"];
         let other_dir = tempfile::tempdir().unwrap();
         let other_cfg = write_fitq2(other_dir.path(), &nano_params_json(), &opts);
         let other_view = CheckpointView::select(other_dir.path(), CoreView::Original).unwrap();
         let other_cat = Fitq2Catalog::open(&other_cfg, &other_view, 1).unwrap();
-        assert_eq!(other_cat.routed, slots(SlotClass::M));
-        let m_bank = tempfile::tempdir().unwrap();
-        write_synthetic_nemochonk_fitq2_program_bank(m_bank.path(), &other_cfg, &other_cat,
+        assert_eq!(other_cat.routed, slots(SlotClass::X));
+        let x_bank = tempfile::tempdir().unwrap();
+        write_synthetic_nemochonk_fitq2_program_bank(x_bank.path(), &other_cfg, &other_cat,
             &Fitq2BankFixtureOpts::default());
-        let l_pkg = Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::L.menu());
         let m_pkg = Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::M.menu());
-        std::fs::rename(m_bank.path().join("share/exl3").join(m_pkg), pkg.with_file_name(&l_pkg).with_extension("m"))
+        let x_pkg = Exl3Codebook::FitqF32.package_name("nemochonk_nano", SlotClass::X.menu());
+        std::fs::rename(x_bank.path().join("share/exl3").join(x_pkg), pkg.with_file_name(&m_pkg).with_extension("x"))
             .unwrap();
         std::fs::remove_dir_all(&pkg).unwrap();
-        std::fs::rename(pkg.with_file_name(&l_pkg).with_extension("m"), &pkg).unwrap();
+        std::fs::rename(pkg.with_file_name(&m_pkg).with_extension("x"), &pkg).unwrap();
         let error = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &request(1, 0, moe)).unwrap_err());
         assert!(error.contains("rtx-tp1"), "{error}");
 
-        // An MTP drafter of class L runs its own slot package beside a trunk of class M.
-        opts.routed_codes = vec!["fq1p75", "fq2", "fq3"];
+        // An MTP drafter of class M runs its own slot package beside a trunk of class X.
+        opts.routed_codes = vec!["fq1p75", "fq2", "fq4"];
         opts.layer_routed_codes = vec![(cfg.n_layers, vec!["fq1p25", "fq1p75", "fq2"])];
         let mtp_dir = tempfile::tempdir().unwrap();
         let mtp_cfg = write_fitq2(mtp_dir.path(), &nano_params_json(), &opts);
         let mtp_view = CheckpointView::select(mtp_dir.path(), CoreView::Original).unwrap();
         let mtp_cat = Fitq2Catalog::open(&mtp_cfg, &mtp_view, 1).unwrap();
-        assert_eq!(mtp_cat.routed_manifest.draft_decoder_tiers(), SlotClass::L.menu());
-        assert_eq!(mtp_cat.routed_manifest.decoder_tiers(), SlotClass::M.menu());
+        assert_eq!(mtp_cat.routed_manifest.draft_decoder_tiers(), SlotClass::M.menu());
+        assert_eq!(mtp_cat.routed_manifest.decoder_tiers(), SlotClass::X.menu());
         let staged = fitq2::plan_mtp_routed_staging(&mtp_cat, &mtp_view, ExpertTileOrder::InputMajor).unwrap().unwrap();
         assert_eq!(staged.tiers.len(), 3);
         let bank = tempfile::tempdir().unwrap();
@@ -5604,7 +5601,7 @@ mod fitq2_native_tests {
         let rows = cuteafd_core::Exl3RowPolicy::for_geometry(crate::placement::families::nemochonk::geometry(&mtp_cfg))
             .capacities(64).unwrap().len() as u64;
         let price = |tiers: &[usize]| crate::families::nemochonk::workspace::mtp_exl3_workspace_parts(&mtp_cfg, tiers, 64).unwrap();
-        let (slot, two_tier) = (price(SlotClass::L.menu()), price(&[4, 5]));
+        let (slot, two_tier) = (price(SlotClass::M.menu()), price(&[4, 5]));
         assert_eq!((slot.scratch - two_tier.scratch, slot.output), (64 * rows, two_tier.output));
     }
 
@@ -8813,7 +8810,7 @@ mod fitq2_native_tests {
         let programs_json = share.join("PROGRAMS.json");
         std::fs::write(&programs_json, b"{}").unwrap();
 
-        let slot_tiers = SlotClass::L.menu();
+        let slot_tiers = SlotClass::M.menu();
         let slot_pkg = share
             .join("exl3")
             .join(Exl3Codebook::FitqF32.package_name("nemochonk_nano", slot_tiers));
@@ -9044,14 +9041,13 @@ mod fitq2_native_tests {
         verify_fitq2_program_bank(&cfg, &cat, &request(0, false, fitq_decode::Decode::EXACT)).unwrap();
     }
 
-    /// With every expert on Sparks, `auto` keeps the experts at 16 bits where the checkpoint's codes or its
-    /// activation block have no INT8 decode.
+    /// With every expert on Sparks, `auto` keeps the experts at 16 bits where the checkpoint's activation block has
+    /// no INT8 decode.
     #[test]
     fn nemochonk_fitq2_auto_decode_checkpoint_fallbacks() {
         use cuteafd_loader_placement::plan::fitq_decode::Request;
         for (codes, block, expected) in [
             (vec!["fq2p5", "fq3p5"], None, "int8"),
-            (vec!["fq5"], None, "core:int8,rtx:exact"),
             (vec!["fq2p5", "fq3p5"], Some(None), "exact"),
             (vec!["fq2p5", "fq3p5"], Some(Some(64)), "exact"),
         ] {

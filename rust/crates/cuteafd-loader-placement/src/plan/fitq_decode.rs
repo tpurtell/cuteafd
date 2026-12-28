@@ -12,7 +12,7 @@ use super::fitq_prefill::{Mode, ROUTED_DECODE_ROWS};
 pub use super::fitq_prefill::Policy;
 use anyhow::{ensure, Result};
 use crate::formats::fitq2::Fitq2SlotsRecord;
-use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{code_kind, SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
+use cuteafd_loader_io::{formats::fitq2::slots::{SlotKernel, C6_MAX_ROWS}, Exl3Codebook};
 use std::{fmt, ops::Range, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_DECODE";
@@ -170,16 +170,6 @@ impl Decode {
             "DECODE_ROWS is {decode_rows} and int8 decode of the routed experts stops at {STRIPED_MAX_ROWS} rows \
              (lower DECODE_ROWS, or keep the experts at 16 bits with {KEY}={})",
             Self { routed: Policy::Exact, ..self })));
-        Ok(())
-    }
-
-    /// The check of the routed `tiers` of a checkpoint whose INT8 decode programs have no form of the codes whose
-    /// centre is a half step off its INT8 weights: slot packages with the class's own program.
-    /// For the packages that may hold class X's INT8 decode, [`RoutedPrograms::check_codes`] asks the installed programs.
-    pub fn check_tiers(self, tiers: &[usize]) -> Result<()> {
-        ensure!(self.routed == Policy::Exact || !tiers.iter().any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].contains(tier)),
-            NoInt8(format!("the routed int8 decode kernel has no fq5 or fq5p5 form (this checkpoint's experts use \
-                tiers {tiers:?})")));
         Ok(())
     }
 }
@@ -410,24 +400,6 @@ impl RoutedPrograms {
     }
 }
 
-impl RoutedPrograms {
-    /// The check of a checkpoint's routed `codes` against the installed INT8 decode `manifest` of `capacity`: which
-    /// codes it decodes is the export's to say. A class H package decodes fq5 at INT8 only if its build put class X's
-    /// program there (#1193).
-    pub fn check_codes(self, capacity: u32, manifest: &serde_json::Value, codes: impl IntoIterator<Item = usize>)
-        -> Result<()> {
-        if !self.a8_decode(capacity) { return Ok(()); }
-        let Some(slots) = Fitq2SlotsRecord::export_of(manifest)? else { return Ok(()) };
-        let menu = slots.kernel.menu(slots.class);
-        let missing = codes.into_iter().filter(|code| !menu.contains(code)).collect::<std::collections::BTreeSet<_>>();
-        ensure!(missing.is_empty(), NoInt8(format!("this build's {} program is of slot class {}, which has no int8 \
-            decode of {}, and this checkpoint's experts use {}", self.export(capacity), slots.class.name(),
-            missing.iter().map(|&code| code_kind(code).unwrap_or("an unknown code")).collect::<Vec<_>>().join(" and "),
-            if missing.len() == 1 { "it" } else { "them" })));
-        Ok(())
-    }
-}
-
 /// An export under the name of a capacity is a program of that capacity: another's buffers would be priced, and its
 /// kernel skips rows above its own.
 pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()> {
@@ -650,13 +622,8 @@ mod tests {
                 let exact = Decode { routed: Policy::Exact, ..decode };
                 assert!(error.to_string().contains(&format!("EXL3_DECODE={exact})")), "{error}");
             }
-            for tier in [1035, 10355] {
-                assert_eq!(decode.check_tiers(&[10345, tier]).is_err(), decode.routed == Policy::Int8);
-            }
-            decode.check_tiers(&[10235, 4]).unwrap();
         }
         Decode::EXACT.check_one_launch(128).unwrap();
-        Decode::EXACT.check_tiers(&[4, 1035]).unwrap();
     }
 
     #[test]
@@ -766,10 +733,10 @@ mod tests {
         }
     }
 
-    /// #1193: the refusal of fq5 and fq5p5 goes where the installed INT8 decode is class X's, and stays elsewhere.
+    /// A package holds programs of its own class only.
     #[test]
-    fn a_slot_export_says_which_codes_it_decodes_at_int8() {
-        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{self, H, L, X};
+    fn a_slot_export_is_of_the_class_its_bits_name() {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{self, M, X};
         let manifest = |package: SlotClass, class: SlotClass| {
             let kernel = SlotKernel::A8Decode;
             json!({"capacity": 16, "codebook": "fitq", "fitq_abi": 1, "direct": false, "decode_capacity": true,
@@ -779,30 +746,16 @@ mod tests {
                     "fitq_code_menu": kernel.menu_mask(class), "tile_order": "input_major", "path": kernel.path()}})
         };
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
-        let fq4 = 4;
-        for (package, class, missing) in [(H, H, vec![FITQ_Q3K5]), (H, X, vec![]), (X, X, vec![])] {
-            let manifest = manifest(package, class);
+        for class in [M, X] {
+            let manifest = manifest(class, class);
             assert!(manifest_a8_decode(&manifest).unwrap());
             int8.check_export(16, &manifest).unwrap();
-            let export = Fitq2SlotsRecord::export_of(&manifest).unwrap().unwrap();
-            assert_eq!((export.package, export.class), (package, class));
-            int8.check_codes(16, &manifest, [1046, fq4]).unwrap();
-            let fq5 = int8.check_codes(16, &manifest, [fq4, FITQ_Q3K5, FITQ_Q3K5]);
-            assert_eq!(fq5.is_err(), !missing.is_empty(), "{package:?} holds {class:?}");
-            if let Err(error) = fq5 {
-                assert!(error.is::<NoInt8>() && error.to_string().contains("m16-a8-decode program is of slot class H, which has \
-                    no int8 decode of fq5, and this checkpoint's experts use it"), "{error}");
-            }
-            // 16-bit decode asks nothing of an INT8 export.
-            RoutedPrograms::from(Policy::Int8).check_codes(16, &manifest, [FITQ_Q3K5P5]).unwrap();
+            assert_eq!(Fitq2SlotsRecord::export_of(&manifest).unwrap().unwrap().class, class);
         }
-        let both = int8.check_codes(16, &manifest(H, H), [FITQ_Q3K5P5, FITQ_Q3K5]).unwrap_err().to_string();
-        assert!(both.contains("fq5 and fq5p5") && both.contains("use them"), "{both}");
-        // No other package holds another class's program.
-        for (package, class) in [(L, X), (X, H), (H, L), (L, H)] {
+        for (package, class) in [(M, X), (X, M)] {
             assert!(manifest_a8_decode(&manifest(package, class)).is_err(), "{package:?} holds {class:?}");
         }
-        let mut other = manifest(H, X);
+        let mut other = manifest(X, X);
         other["fitq2_slots"]["path"] = json!("a8_prefill");
         assert!(manifest_a8_decode(&other).is_err());
     }
@@ -812,10 +765,10 @@ mod tests {
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
         let manifest = |capacity: u32, kernel: SlotKernel| {
             let mut manifest = json!({"capacity": capacity, "codebook": "fitq", "fitq_abi": 1, "direct": false,
-                "decode_capacity": !kernel.prefill(), "native_info_version": 4, "bits": SlotClass::H.menu(),
+                "decode_capacity": !kernel.prefill(), "native_info_version": 4, "bits": SlotClass::M.menu(),
                 "fitq2_routed_layout": "option_c_input_major",
-                "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": "H", "menu": kernel.menu(SlotClass::H),
-                    "fitq_code_menu": kernel.menu_mask(SlotClass::H), "tile_order": "input_major", "path": kernel.path()}});
+                "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": "M", "menu": kernel.menu(SlotClass::M),
+                    "fitq_code_menu": kernel.menu_mask(SlotClass::M), "tile_order": "input_major", "path": kernel.path()}});
             if kernel.a8() { manifest["activations"] = json!("a8"); }
             if kernel == SlotKernel::A8Decode { manifest["a8_decode"] = json!(true); }
             if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = json!(name); }

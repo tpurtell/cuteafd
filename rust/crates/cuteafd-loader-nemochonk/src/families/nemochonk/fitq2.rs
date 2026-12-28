@@ -790,7 +790,6 @@ impl Fitq2Catalog {
             }
         }
         let routed = fitq2_routed_programs(view, false)
-            .and_then(|programs| programs.class.check_family("nemochonk").map(|()| programs))
             .context("NemoChonk FITQ 2.0 trunk routed experts")?;
         let backbone_tiers = routed.class.menu().to_vec();
 
@@ -869,7 +868,6 @@ impl Fitq2Catalog {
                         }
                     }
                     let programs = fitq2_routed_programs_of(&BTreeMap::from([("mtp_layers.0".to_owned(), codes)]), false)
-                        .and_then(|programs| programs.class.check_family("nemochonk").map(|()| programs))
                         .context("NemoChonk FITQ 2.0 MTP draft experts")?;
                     if programs.class != routed.class {
                         draft_decoder_tiers = Some(programs.class.menu().to_vec());
@@ -2694,8 +2692,7 @@ impl Fitq2Catalog {
 
     /// The check of an INT8 decode of the routed experts. NemoChonk's slot packages hold INT8 decode programs for the
     /// Sparks only, so no expert may run on the cards: not the active MTP drafter's (`active_draft`), and no trunk
-    /// layer (`rtx_layers`: the launch may keep some there). The trunk's codes are checked against those programs:
-    /// the class menu of [`Self::routed_backend`] does not say which codes the experts use.
+    /// layer (`rtx_layers`: the launch may keep some there).
     pub fn check_routed_int8_decode(&self, decode: fitq_decode::Decode, active_draft: bool, rtx_layers: bool)
         -> Result<()> {
         if decode.routed == fitq_decode::Policy::Exact {
@@ -2704,11 +2701,7 @@ impl Fitq2Catalog {
         ensure!(!active_draft && !rtx_layers, fitq_decode::NoInt8(format!(
             "NemoChonk has int8 decode programs for experts on Sparks only, and this launch runs {} on the cards",
             if active_draft { "the MTP drafter's experts" } else { "expert layers" })));
-        let codes = self.routed_manifest.projections.values()
-            .filter(|projection| !projection.name.starts_with("mtp_layers."))
-            .map(|projection| projection.bits)
-            .collect::<BTreeSet<_>>();
-        decode.check_tiers(&codes.into_iter().collect::<Vec<_>>())
+        Ok(())
     }
 
     fn check_dense_decode_bank(

@@ -442,10 +442,10 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
     // Valid matrices: Qwen4 (SM120, SM121 TP4 & EP2xTP4, InputMajor & N64Major), GLM Flash (SM120 InputMajor),
     // NemoChonk Nano and Flash ungated (SM120 & SM121).
     for (geom, compute, cap, tp, ep, class, out, order) in [
-        (ExpertGeometry::QWEN4_MOE, [12, 0], 1, 1, 1, SlotClass::H, "fp32", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::QWEN4_MOE, [12, 0], 1024, 2, 1, SlotClass::H, "fp32", ExpertTileOrder::N64Major),
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1, 1, 1, SlotClass::X, "fp32", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::QWEN4_MOE, [12, 0], 1024, 2, 1, SlotClass::X, "fp32", ExpertTileOrder::N64Major),
         (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, 1, SlotClass::M, "bf16", ExpertTileOrder::InputMajor),
-        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, 2, SlotClass::H, "bf16", ExpertTileOrder::InputMajor),
+        (ExpertGeometry::QWEN4_MOE, [12, 1], 256, 4, 2, SlotClass::X, "bf16", ExpertTileOrder::InputMajor),
         (ExpertGeometry::GLM5_FLASH, [12, 0], 80, 2, 1, SlotClass::M, "fp32", ExpertTileOrder::InputMajor),
         (ExpertGeometry::NEMOCHONK_FLASH, [12, 0], 128, 2, 1, SlotClass::M, "fp32", ExpertTileOrder::InputMajor),
         (ExpertGeometry::NEMOCHONK_FLASH, [12, 1], 1024, 4, 1, SlotClass::M, "bf16", ExpertTileOrder::N64Major),
@@ -478,7 +478,7 @@ fn validate_fitq2_manifest_enforces_option_c_srow_geometry_and_glmf_delegation()
     }
 
     // Fail-closed matrix on Qwen4 MoE TP2 InputMajor (SM120 RTX).
-    let base = make_manifest(ExpertGeometry::QWEN4_MOE, [12, 0], 128, 2, 1, SlotClass::H, "fp32",
+    let base = make_manifest(ExpertGeometry::QWEN4_MOE, [12, 0], 128, 2, 1, SlotClass::X, "fp32",
         ExpertTileOrder::InputMajor);
     // 1. Missing fitq2_routed_layout
     let mut missing_layout = base.clone();
@@ -615,22 +615,22 @@ fn validate_glmf_fitq2_accepts_slot_exports_and_rejects_broken_slot_contracts() 
         }
     }
     // Fail-closed slot rejections.
-    let base = slot_export_manifest(geom, 2, 1, SlotClass::L, SlotKernel::C6Decode, order, [12, 0], "fp32", 80);
+    let base = slot_export_manifest(geom, 2, 1, SlotClass::M, SlotKernel::C6Decode, order, [12, 0], "fp32", 80);
     // 1. Missing fitq2_slots while native_info_version == 4.
     let mut no_slots = base.clone();
     no_slots.as_object_mut().unwrap().remove("fitq2_slots");
     assert!(Exl3Execution::validate_glmf_fitq2(no_slots, 80, 2).is_err());
     // 2. BF16 output on RTX SM120.
-    let bf16 = slot_export_manifest(geom, 2, 1, SlotClass::L, SlotKernel::A16Decode, order, [12, 0], "bf16", 80);
+    let bf16 = slot_export_manifest(geom, 2, 1, SlotClass::M, SlotKernel::A16Decode, order, [12, 0], "bf16", 80);
     assert!(Exl3Execution::validate_glmf_fitq2(bf16, 80, 2).is_err());
     // 3. SM121 Spark compute on RTX validator.
-    let sm121 = slot_export_manifest(geom, 2, 1, SlotClass::L, SlotKernel::A16Decode, order, [12, 1], "fp32", 80);
+    let sm121 = slot_export_manifest(geom, 2, 1, SlotClass::M, SlotKernel::A16Decode, order, [12, 1], "fp32", 80);
     assert!(Exl3Execution::validate_glmf_fitq2(sm121, 80, 2).is_err());
     // 4. N64-major layout on GLM Flash.
-    let n64 = slot_export_manifest(geom, 2, 1, SlotClass::L, SlotKernel::A16Decode, ExpertTileOrder::N64Major, [12, 0], "fp32", 80);
+    let n64 = slot_export_manifest(geom, 2, 1, SlotClass::M, SlotKernel::A16Decode, ExpertTileOrder::N64Major, [12, 0], "fp32", 80);
     assert!(Exl3Execution::validate_glmf_fitq2(n64, 80, 2).is_err());
     // 5. C6 decode above 80 rows (m128).
-    let c6_wide = slot_export_manifest(geom, 2, 1, SlotClass::L, SlotKernel::C6Decode, order, [12, 0], "fp32", 128);
+    let c6_wide = slot_export_manifest(geom, 2, 1, SlotClass::M, SlotKernel::C6Decode, order, [12, 0], "fp32", 128);
     assert!(Exl3Execution::validate_glmf_fitq2(c6_wide, 128, 2).is_err());
     // 6. Wrong TP width.
     assert!(Exl3Execution::validate_glmf_fitq2(base.clone(), 80, 1).is_err());

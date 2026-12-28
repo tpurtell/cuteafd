@@ -806,7 +806,6 @@ impl SparkAdmission {
                     cap,
                     programs,
                 )?;
-                programs.check_codes(cap, &meta, entry_residencies.iter().flat_map(|r| r.tiers.iter().copied()))?;
                 Exl3Execution::validate_fitq2_manifest(
                     &meta,
                     entry_geom,
@@ -4151,7 +4150,7 @@ mod tests {
         // BLOCKER 1: `spark = false` plan MUST be rejected by `SparkAdmission::plan_fitq2`!
         {
             let pkg = tempfile::tempdir()?;
-            write_spark_fitq2_slot_package(pkg.path(), geom, world, 1, SlotClass::H, ExpertTileOrder::InputMajor, &caps,
+            write_spark_fitq2_slot_package(pkg.path(), geom, world, 1, SlotClass::X, ExpertTileOrder::InputMajor, &caps,
                 "bf16", false)?;
             let rtx_plan_r0 = vec![plan_routed_layer_staging(
                 &view,
@@ -4192,7 +4191,7 @@ mod tests {
         // A package whose every export record was changed by `edit`.
         let run_with_pkg = |edit: &dyn Fn(&mut serde_json::Value), out_dtype: &str, policy: Policy| -> Result<SparkAdmission> {
             let pkg = tempfile::tempdir()?;
-            write_spark_fitq2_slot_package(pkg.path(), geom, world, 1, SlotClass::H, ExpertTileOrder::InputMajor, &caps,
+            write_spark_fitq2_slot_package(pkg.path(), geom, world, 1, SlotClass::X, ExpertTileOrder::InputMajor, &caps,
                 out_dtype, true)?;
             for entry in std::fs::read_dir(pkg.path())? {
                 let path = entry?.path().join("v41_exl3.json");
@@ -4242,7 +4241,7 @@ mod tests {
 
         // SM120 RTX package must fail closed on Spark admission.
         let rtx_pkg = tempfile::tempdir()?;
-        write_spark_fitq2_slot_package(rtx_pkg.path(), geom, world, 1, SlotClass::H, ExpertTileOrder::InputMajor, &caps,
+        write_spark_fitq2_slot_package(rtx_pkg.path(), geom, world, 1, SlotClass::X, ExpertTileOrder::InputMajor, &caps,
                 "bf16", false)?;
         for &cap_id in &caps {
             let path = rtx_pkg.path().join(format!("m{cap_id}/v41_exl3.json"));
@@ -4354,7 +4353,7 @@ mod tests {
 
         // Baseline: 4-Spark TP4 (`world=4, routed_tp=4, ep_groups=1, experts_per_rank=256, width=128`).
         let pkg_tp4 = tempfile::tempdir()?;
-        write_spark_fitq2_slot_package(pkg_tp4.path(), geom, 4, 1, SlotClass::H, ExpertTileOrder::InputMajor, &caps,
+        write_spark_fitq2_slot_package(pkg_tp4.path(), geom, 4, 1, SlotClass::X, ExpertTileOrder::InputMajor, &caps,
             "bf16", false)?;
         let tp4_plans: Vec<Vec<_>> = (0..4)
             .map(|r| {
@@ -4399,7 +4398,7 @@ mod tests {
 
         // Target: 8-Spark EP2xTP4 (`world=8, routed_tp=4, ep_groups=2, experts_per_rank=128, width=128`).
         let pkg_ep2_tp4 = tempfile::tempdir()?;
-        write_spark_fitq2_slot_package(pkg_ep2_tp4.path(), geom, 4, 2, SlotClass::H, ExpertTileOrder::InputMajor, &caps,
+        write_spark_fitq2_slot_package(pkg_ep2_tp4.path(), geom, 4, 2, SlotClass::X, ExpertTileOrder::InputMajor, &caps,
             "bf16", false)?;
         let ep2_plans: Vec<Vec<_>> = (0..8)
             .map(|spark_rank| {

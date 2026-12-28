@@ -107,7 +107,6 @@ fn draft_experts(
         })
         .collect::<BTreeSet<_>>();
     let programs = fitq2_routed_programs_of(&BTreeMap::from([(PREFIX.to_owned(), codes)]), true)
-        .and_then(|programs| programs.class.check_family("qwen4_moe").map(|()| programs))
         .context("Qwen4 FITQ MTP draft experts")?;
     let routed = plan_routed_layer_staging_ep(view, PREFIX, 1, 0, 1, 0, false, false, order)?;
     ensure!(
@@ -347,7 +346,6 @@ impl MtpNative {
         };
         let rows = topology.bound_rows();
         let policy = topology.routed_programs(self.programs, Policy::Exact);
-        topology.decode.check_tiers(&self.routed.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>())?;
         let mut order = TileOrder::default();
         order.record(self.routed.tile_order, manifest)?;
         layout.check_bank(&package, &topology.bound_capacities()?, Policy::Exact, &mut order)?;

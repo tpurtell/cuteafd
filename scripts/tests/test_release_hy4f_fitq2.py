@@ -155,7 +155,7 @@ def test_the_wanted_capacities_are_those_of_a_regular_build(release):
 def test_glmf_fitq2_release_exports_the_target_for_cards_and_sparks(release, monkeypatch, tmp_path):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     matrix = ROOT / release.DEFAULT_MATRIX
-    target = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
+    target = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq"
     env, _ = release.derive(ROOT, matrix, "all", {})
     key = "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
     assert not release.tokens(env[key])

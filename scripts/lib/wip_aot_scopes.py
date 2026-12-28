@@ -511,10 +511,6 @@ _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
-# The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
-# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes and both activations of Ling-3.3 have the same).
-_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
-                          'hy4_flash': 'hy4f', 'ling33': 'ling33_unclamped'}
 # Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
 # 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
 _LING33_KVA_RE = re.compile(r'^model\.layers\.\d+\.attention\.kv_a_proj_with_mqa\.weight\Z')
@@ -941,21 +937,16 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
     unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
-    if family == 'glm54' and routed_codes & {'fq5', 'fq5p5'}:
-        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has routed experts in {sorted(routed_codes & {"fq5", "fq5p5"})}, '
-                         "and GLM-5.4's experts run in INT8 only, which has no decode for fq5 and fq5p5")
+    refused = sorted(routed_codes & {'fq5', 'fq5p5'}) if family == 'glm54' else []
+    if refused:  # As check_codes in the engine's glm54/routed.rs.
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has routed experts in {refused}, '
+                         "which GLM-5.4's experts do not take")
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
     # The slot package of the smallest class that holds every code serves every layer (#1053).
     crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)
     if crowded:
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
-    # Class H also serves fq5, at 16 bits and via class X INT8 decode on X-capable families.
-    fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-    menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
-                 if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
-    if menu is None:
-        raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
-                         f'of {manifest_path} for {family}')
+    menu = next(menu for menu in registry.FITQ_SLOT_CLASSES.values() if markers <= set(menu))
     return f':exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq'
 
 

@@ -636,13 +636,7 @@ pub fn write_routed_packages(
                         capacity,
                         prefill && a8,
                     );
-                    let program_class = if routed_programs.class == cuteafd_loader_io::formats::fitq2::slots::SlotClass::H
-                        && kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A8Decode
-                    {
-                        cuteafd_loader_io::formats::fitq2::slots::SlotClass::X
-                    } else {
-                        routed_programs.class
-                    };
+                    let program_class = routed_programs.class;
                     for (k, v) in json!({
                         "intermediate": local_width,
                         "experts": local_experts,

@@ -3967,7 +3967,7 @@ mod tests {
             assert!(validate(&spark).is_err());
         }
         // The A8 contract still binds FITQ only.
-        let mut mcg = export(SlotClass::L, 1, [12, 0], "fp32");
+        let mut mcg = export(SlotClass::M, 1, [12, 0], "fp32");
         for key in ["codebook", "fitq_abi", "fitq2_slots", "native_info_version"] {
             mcg.as_object_mut().unwrap().remove(key);
         }
@@ -4032,7 +4032,7 @@ mod tests {
             }
         }
         // Only a MUL1 int8 program names a form.
-        let mut slots = slot_manifest(cuteafd_loader_io::formats::fitq2::slots::SlotClass::L, 256);
+        let mut slots = slot_manifest(cuteafd_loader_io::formats::fitq2::slots::SlotClass::M, 256);
         slots["a8_form"] = "fc2_rows".into();
         let slots = serde_json::from_value::<Manifest>(slots).unwrap().validate_native_contract().map_err(|error| format!("{error:#}"));
         let form = [("a8_form", "fc2_rows".into())];
@@ -4370,7 +4370,7 @@ mod tests {
         use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
         let caps = [1usize, 16, 80, 128, 256, 1024];
-        for class in [SlotClass::L, SlotClass::M, SlotClass::H] {
+        for class in SlotClass::ALL {
             for tp in [1usize, 2] {
                 let root = tempfile::tempdir()?;
                 let mut paths = Vec::new();
@@ -4527,13 +4527,13 @@ mod tests {
             (SlotKernel::A8Prefill, "per-expert SUH", |m| m["fitq_ws_a8"]["broadcast_suh"] = false.into()),
         ];
         for (kernel, what, edit) in refused {
-            let mut manifest = slot_program(SlotClass::L, kernel, 256);
+            let mut manifest = slot_program(SlotClass::M, kernel, 256);
             edit(&mut manifest);
             assert!(check(manifest).is_err(), "{what}");
         }
         // Only the INT8 prefill's core takes the token sum's pointers.
         for slot in ["down_svh_ptr", "output_ptr"] {
-            let mut summing = slot_program(SlotClass::L, SlotKernel::A16Decode, 256);
+            let mut summing = slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
             summing["objects"][0]["pointer_slots"].as_array_mut().unwrap().push(slot.into());
             let error = check(summing)?.dispatch(Exl3Epilogue::Sum).unwrap_err().to_string();
             assert!(error.contains("unexpected down_svh_ptr/output_ptr"), "{slot}: {error}");
@@ -4611,7 +4611,7 @@ mod tests {
                     "zero_on_create": true}});
             doc
         };
-        let slot = |capacity| with_buffers(slot_manifest(SlotClass::L, 256), capacity);
+        let slot = |capacity| with_buffers(slot_manifest(SlotClass::M, 256), capacity);
         let paired = |capacity| {
             let mut doc = slot(capacity);
             for key in ["fitq2_slots", "native_info_version"] {
@@ -4676,7 +4676,7 @@ mod tests {
     }
 
     /// #1053 (a3), done-when: the real writer's 3-code package (layers of 3, 2 and 1 codes) plans and
-    /// stages in the slot ABI, every layer validates against ONE class L export, and each layer's
+    /// stages in the slot ABI, every layer validates against ONE class M export, and each layer's
     /// binding builds that export's 4-slot core and sum tables: resident slots carry the layer's
     /// regions, counts and markers, absent slots the sentinel, code 0 and zero counts, and every
     /// stride is `total_experts = E`.
@@ -4695,7 +4695,7 @@ mod tests {
         let view = CheckpointView::select(root.path(), CoreView::Original)?;
         let expected = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
         for world in [1, 2] {
-            let meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256 / world))?;
+            let meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::M, 256 / world))?;
             meta.validate_native_contract()?;
             assert_eq!(meta.dispatch(Exl3Epilogue::Sum)?, Dispatch { sum: true, core_output_slot: None,
                 output_slot: Some(1), down_svh: false });
@@ -4823,7 +4823,7 @@ mod tests {
         for (world, spark) in [(1, false), (2, false), (1, true), (2, true), (4, true)] {
             for (kernel, capacity) in [(SlotKernel::A16Decode, 80), (SlotKernel::A16Prefill, 256), (SlotKernel::A8Prefill, 256)] {
                 let (compute, dtype) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
-                let meta: Manifest = serde_json::from_value(slot_export_manifest(geometry, world, 1, SlotClass::H, kernel,
+                let meta: Manifest = serde_json::from_value(slot_export_manifest(geometry, world, 1, SlotClass::X, kernel,
                     ExpertTileOrder::InputMajor, compute, dtype, capacity))?;
                 meta.validate_native_contract()?;
                 for (layer, codes) in &expected {
@@ -4904,7 +4904,7 @@ mod tests {
     /// other check; a slot export refuses a layer whose codes leave its class menu.
     #[test]
     fn slot_layers_refuse_other_exports_and_codes_outside_the_class() -> Result<()> {
-        use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ3, fitq2::slots::SlotClass};
+        use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K4P5, fitq2::slots::SlotClass};
         use cuteafd_loader_placement::{
             formats::{fitq2::{plan_routed_staging, ExpertTileOrder},
                 fitq2_writer_fixture::materialize_fitq2_writer_3code},
@@ -4917,8 +4917,8 @@ mod tests {
         let slots = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
         let residency = |plans: &BTreeMap<String, _>, layer: usize| super::super::fitq2::residency_for_fitq2_layer(
             V41Exl3Layer::Backbone(layer), &plans[&format!("model.layers.{layer}.mlp")]);
-        let slot_meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256))?;
-        let mut two_tier = slot_manifest(SlotClass::L, 256);
+        let slot_meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::M, 256))?;
+        let mut two_tier = slot_manifest(SlotClass::M, 256);
         for key in ["fitq2_slots", "fitq2_routed_layout", "native_info_version", "fitq_abi"] {
             two_tier.as_object_mut().unwrap().remove(key);
         }
@@ -4948,20 +4948,20 @@ mod tests {
             let error = refused(&slot_meta, &unscaled);
             assert!(error.contains(&format!("lacks its {table} row-scale table")), "{error}");
         }
-        // fq3 lies in class M: the class L export refuses it and names the class it needs.
+        // fq4p5 lies in class X: the class M export refuses it and names the class it needs.
         let mut outside = residency(&slots, 2)?;
-        outside.tiers = vec![FITQ_FQ3];
+        outside.tiers = vec![FITQ_Q3K4P5];
         let error = refused(&slot_meta, &outside);
-        assert!(error.contains("do not lie in the slot class L menu") && error.contains("class M"), "{error}");
+        assert!(error.contains("do not lie in the slot class M menu") && error.contains("class X"), "{error}");
         // A drifted menu or mask fails at the export contract, not at bind.
-        for (key, value) in [("menu", serde_json::json!(SlotClass::M.menu())), ("fitq_code_menu", 0x3ff.into()),
+        for (key, value) in [("menu", serde_json::json!(SlotClass::X.menu())), ("fitq_code_menu", 0x7fff.into()),
             ("slot_count", 2.into())] {
-            let mut manifest = slot_manifest(SlotClass::L, 256);
+            let mut manifest = slot_manifest(SlotClass::M, 256);
             manifest["fitq2_slots"][key] = value;
             let meta: Manifest = serde_json::from_value(manifest)?;
             assert!(meta.validate_native_contract().is_err(), "{key}");
         }
-        let mut manifest = slot_manifest(SlotClass::L, 256);
+        let mut manifest = slot_manifest(SlotClass::M, 256);
         manifest.as_object_mut().unwrap().remove("fitq2_slots");
         let refused = |manifest: &serde_json::Value| -> Result<String> {
             Ok(format!("{:#}", serde_json::from_value::<Manifest>(manifest.clone())?.validate_native_contract().unwrap_err()))
@@ -4989,10 +4989,10 @@ mod tests {
             Exl3Execution::validate_fitq2_manifest(&slot_manifest(class, 256), geometry, 8, 1, 1,
                 ExpertTileOrder::InputMajor, [12, 0])?;
         }
-        let error = format!("{:#}", Exl3Execution::validate_fitq2_manifest(&slot_manifest(SlotClass::H, 256),
+        let error = format!("{:#}", Exl3Execution::validate_fitq2_manifest(&slot_manifest(SlotClass::X, 256),
             geometry, 8, 1, 1, ExpertTileOrder::N64Major, [12, 0]).unwrap_err());
         assert!(error.contains("Option-C layout"), "{error}");
-        let mut skewed = slot_manifest(SlotClass::H, 256);
+        let mut skewed = slot_manifest(SlotClass::X, 256);
         skewed["fitq2_slots"]["tile_order"] = "n64_major".into();
         let error = format!("{:#}", Exl3Execution::validate_fitq2_manifest(&skewed, geometry, 8, 1, 1,
             ExpertTileOrder::InputMajor, [12, 0]).unwrap_err());

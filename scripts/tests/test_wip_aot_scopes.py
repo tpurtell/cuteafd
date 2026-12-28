@@ -13,9 +13,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/lib/wip_aot_scopes.py"
 # FITQ 2.0 slot class tags (python/tools/lib/_fitq_aot.py FITQ_SLOT_TAGS).
-SLOT_L = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5"
-SLOT_M = SLOT_L + "fq3q2k3p5"
-SLOT_H = SLOT_M + "4q3k4p5q4k6"
+SLOT_M = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+SLOT_X = SLOT_M + "4q3k4p5q3k5q3k5p5q4k6"
 
 
 def _load_module(name: str, path: Path):
@@ -472,7 +471,7 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
 
     cases = (
         ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw", ("fq2p5", "fq3p5"), SLOT_M, "fq6"),
-        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw", ("fq3p5", "fq4p5"), SLOT_H, "fq6"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw", ("fq3p5", "fq4p5"), SLOT_X, "fq6"),
         ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5", ("fq3p5",), SLOT_M, "plain8"),
     )
     rev = "a" * 40
@@ -564,14 +563,14 @@ def test_fitq2_codes_pick_the_smallest_slot_class_that_holds_them(tmp_path: Path
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
 
     assert set(wip._FITQ2_ROUTED_MARKERS.values()) == {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu}
-    assert [fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[name]] for name in "LMH"] == [SLOT_L, SLOT_M, SLOT_H]
+    assert [fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[name]] for name in "MX"] == [SLOT_M, SLOT_X]
 
     for idx, (codes, tag) in enumerate((
-        (("fq2", "fq2p5"), SLOT_L), (("fq2p5", "fq2"), SLOT_L), (("fq2", "fq3"), SLOT_M), (("fq3", "fq2"), SLOT_M),
-        (("fq2p5", "fq3p5"), SLOT_M), (("fq3", "fq3p5"), SLOT_M), (("fq3p5", "fq4"), SLOT_H), (("fq3p5", "fq4p5"), SLOT_H),
-        (("fq4", "fq6"), SLOT_H), (("fq6", "fq4"), SLOT_H),
-        (("fq2",), SLOT_L), (("fq2p5",), SLOT_L), (("fq3",), SLOT_M), (("fq3p5",), SLOT_M), (("fq4",), SLOT_H),
-        (("fq4p5",), SLOT_H), (("fq5",), SLOT_H), (("fq6",), SLOT_H),
+        (("fq2", "fq2p5"), SLOT_M), (("fq2p5", "fq2"), SLOT_M), (("fq2", "fq3"), SLOT_M), (("fq3", "fq2"), SLOT_M),
+        (("fq2p5", "fq3p5"), SLOT_M), (("fq3", "fq3p5"), SLOT_M), (("fq3p5", "fq4"), SLOT_X), (("fq3p5", "fq4p5"), SLOT_X),
+        (("fq4", "fq6"), SLOT_X), (("fq6", "fq4"), SLOT_X),
+        (("fq2",), SLOT_M), (("fq2p5",), SLOT_M), (("fq3",), SLOT_M), (("fq3p5",), SLOT_M), (("fq4",), SLOT_X),
+        (("fq4p5",), SLOT_X), (("fq5",), SLOT_X), (("fq5p5",), SLOT_X), (("fq6",), SLOT_X),
     )):
         snap = _write_fitq2_snapshot(tmp_path / f"codes-{idx}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
         fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
@@ -587,12 +586,12 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
     for idx, (codes, tag) in enumerate((
         # The smallest class, also where a pair program would decode the codes (#1280).
         (("fq3", "fq3p5"), classes["M"]),
-        (("fq4",), classes["H"]),
-        (("fq6",), classes["H"]),
-        (("fq0p5", "fq1", "fq1p5"), classes["L"]),
+        (("fq4",), classes["X"]),
+        (("fq6",), classes["X"]),
+        (("fq0p5", "fq1", "fq1p5"), classes["M"]),
         (("fq1p5", "fq2p5", "fq3"), classes["M"]),
-        (("fq1p25", "fq3", "fq4p5", "fq6"), classes["H"]),
-        (("fq2", "fq5"), classes["H"]),
+        (("fq1p25", "fq3", "fq4p5", "fq6"), classes["X"]),
+        (("fq2", "fq5"), classes["X"]),
         (("fq5p5",), classes["X"]),
         (("fq0p5", "fq5", "fq5p5", "fq6"), classes["X"]),
     )):
@@ -673,8 +672,8 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
 
     # A pair or a single code, which other families run on pair programs, takes the smallest slot class too. The
     # built-in drafter (layer 2 of this fixture) adds no package.
-    for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "L"), (("fq4", "fq6"), "H"),
-                                             (("fq3", "fq4", "fq4p5", "fq6"), "H"))):
+    for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "M"), (("fq4", "fq6"), "X"),
+                                             (("fq3", "fq4", "fq4p5", "fq6"), "X"))):
         snap = _glm54_snapshot(tmp_path / str(i), codes, mtp_code="fq5p5")
         package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
         for sparks in (0, 2, 4):
@@ -692,7 +691,7 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
 
     for code in ("fq5", "fq5p5"):
         snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
-        with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*INT8 only"):
+        with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*GLM-5.4's experts do not take"):
             scopes(snap)
     # GLM-5.4 core codes outside fq6/plain8 require CUTEAFD_WIP_FITQ_DENSE_CODES to name them.
     for code in ("fq0p5", "fq1p5", "fq1p75", "fq2", "fq4", "fq5"):
@@ -929,7 +928,7 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         ("fq2-fq3", ("fq2", "fq3"), SLOT_M),
         ("fq2p5-fq3p5", ("fq2p5", "fq3p5"), SLOT_M),
         ("flat-fq3", ("fq3",), SLOT_M),
-        ("low", ("fq1p25", "fq1p75", "fq2"), SLOT_L),
+        ("low", ("fq1p25", "fq1p75", "fq2"), SLOT_M),
     ):
         snap = _write_fitq2_snapshot(
             tmp_path / f"glmf-fitq2-{label}",
@@ -1105,10 +1104,10 @@ def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
     """Verify real checked-in MCQ FITQ 2.0 writer fixtures (3-code Qwen4 & tiny NemoChonk)."""
     wip = _load_module("wip_aot_scopes_fitq2_fixtures", SCRIPT)
 
-    # Checked-in 3-code low-bit writer fixture takes the class L slot package (#1053).
+    # Checked-in 3-code low-bit writer fixture takes the class M slot package (#1053).
     three_code = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code"
     assert (three_code / "fitq_manifest.json").is_file()
-    slots = "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq"
+    slots = f"qwen4moe:exl3-k{SLOT_M}-fitq"
     assert slots in str(wip.family_scopes(
         [{"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(three_code), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
         None,
@@ -1244,10 +1243,10 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053, #1106).
     registry = wip._load_fitq_aot_registry()
     for label, codes, slot_class in (
-        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "L"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "L"),
-        ("low-flat", ("fq1p25",), "L"), ("low-pair", ("fq1p25", "fq2"), "L"), ("mid-triple", ("fq2", "fq2p5", "fq3"), "M"),
-        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), "H"), ("wide-pair-2-6", ("fq2", "fq6"), "H"),
-        ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "H"), ("fq5-triple", ("fq2", "fq3", "fq5"), "H"),
+        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "M"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "M"),
+        ("low-flat", ("fq1p25",), "M"), ("low-pair", ("fq1p25", "fq2"), "M"), ("mid-triple", ("fq2", "fq2p5", "fq3"), "M"),
+        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), "X"), ("wide-pair-2-6", ("fq2", "fq6"), "X"),
+        ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "X"), ("fq5-triple", ("fq2", "fq3", "fq5"), "X"),
     ):
         tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot_class]]
         for family, pkg_prefix in (("qwen4_moe", "qwen4moe"), ("glm5_flash", "glmf")):
@@ -1268,8 +1267,6 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     for label, family, codes, pattern in (
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
         ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
-        ("fq5p5-without-class-x", "qwen4_moe", ("fq5p5",), r"no exported .* holds the codes \['fq5p5'\] .* for qwen4_moe"),
-        ("fq2-fq5p5-without-class-x", "qwen4_moe", ("fq2", "fq5p5"), "no exported .* for qwen4_moe"),
         ("hy4f-five-codes", "hy4_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):
@@ -1705,7 +1702,7 @@ def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch
     monkeypatch.setattr(wip, "checkpoint_snapshot", lambda values: None)
     registry = wip._load_fitq_aot_registry()
     pins = {2: ("b905f8354be8aada1c3989eeaea73f4137f017ef", "M"),
-            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "H")}
+            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "X")}
     for bits, size, rtx, sparks in ((2, "min", 2, 0), (2, "max", 2, 2), (4, "min", 1, 4), (4, "max", 2, 4)):
         entry = {"config": f"examples/configs/ling33-fitq2-{bits}bpw-{size}.config", "set": {}}
         family, values, scopes = release.entry_scopes(ROOT, entry, {})
@@ -1736,10 +1733,10 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
         return wip.config_scopes(resolved)
 
     for i, (codes, slot_class) in enumerate((
-        (("fq1p5", "fq2"), "L"),
+        (("fq1p5", "fq2"), "M"),
         (("fq2", "fq3"), "M"),
-        (("fq3p5", "fq4"), "H"),
-        (("fq4", "fq5"), "H"),
+        (("fq3p5", "fq4"), "X"),
+        (("fq4", "fq5"), "X"),
         (("fq4", "fq5p5"), "X"),
     )):
         snap = _ling33_fitq2_snapshot(tmp_path / f"case-{i}", codes)

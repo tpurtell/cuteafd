@@ -26,8 +26,7 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES,
-    fitq_slot_arguments, fitq_slot_bits,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -38,8 +37,8 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 
 # FITQ 2.0 slot ABI (#1053): native info word 11 of a slot-class binary (cuteafd-loader-io
 # `fitq2::slots::SlotClass::id`). A slot export's `bits` name its package (the class menu of the routed INT8
-# decode, for class X of the 16-bit one); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
-FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3, "X": 4}
+# decode); its `fitq2_slots.menu` is the compiled program's own, which in class M differs by path and kernel.
+FITQ2_SLOT_CLASS_IDS = {"M": 2, "X": 4}
 # Native info v4 words 11..12. EXL3 classes each have one immutable full
 # menu, so the FITQ ladder mask is always zero. 25 is the MUL1 K2.5 key.
 EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
@@ -161,7 +160,7 @@ def _check_header_core(manifest, entry):
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
     slots = manifest.get('fitq2_slots')
-    if slots is not None and (not fitq_slot_bits(slots['path'], slots['slot_class'], manifest['bits'])
+    if slots is not None and (FITQ_SLOT_CLASSES.get(slots['slot_class']) != tuple(manifest['bits'])
                               or slots['tile_order'] not in FITQ2_SLOT_TILE_ORDERS
                               or manifest.get('native_info_version') != 4):
         raise ValueError('a FITQ 2.0 slot export declares its class menu as bits, a known class and tile order, '
@@ -871,8 +870,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  topk: int = 6, hidden: int = 5120, output_dtype: str = "fp32", activation: str = "silu",
                  swiglu_limit: float | None = None, tile_order: str = "input_major",
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
-                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
-                 package_class: str | None = None) -> dict:
+                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False) -> dict:
     """Export one FITQ 2.0 or EXL3 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
@@ -888,20 +886,14 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if output_dtype not in ("bf16", "fp32"):
         raise ValueError("EXL3 output must be bf16 or fp32")
     prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
-    # The class of the package that holds the program, whose menu every export of it records as `bits`.
     exl3 = slot_class in EXL3_SLOT_MENUS
     codebook = slot_class if exl3 else "fitq"
     if exl3:
-        if (a8 or tile_order != "input_major" or slot_kernel not in (None, "generic")
-                or package_class not in (None, slot_class)):
-            raise ValueError("EXL3 slots require generic A16, input_major and a matching package class")
+        if a8 or tile_order != "input_major" or slot_kernel not in (None, "generic"):
+            raise ValueError("EXL3 slots require generic A16 and input_major")
         bits = EXL3_SLOT_MENUS[slot_class]
     else:
-        bits = FITQ_SLOT_CLASSES.get(package_class or slot_class, ())
-        if not fitq_slot_bits(path, slot_class, bits):
-            raise ValueError(f"FITQ 2.0 slot packages of class {package_class} hold no {path} program of class {slot_class}")
-    if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
-        raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
+        bits = FITQ_SLOT_CLASSES[slot_class]
     if path == "a8_decode" and capacity not in FITQ_A8_DECODE_CAPACITIES:
         raise ValueError(f"FITQ 2.0 slot INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}")
     low, high = (129, 4096) if prefill else (1, 128)

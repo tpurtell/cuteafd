@@ -109,7 +109,7 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
     changed, added = _added(release, grown[1], complete)
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     experts = {f"qwen4moe:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
-               for menu in registry.fitq_slot_classes("qwen4moe").values()}
+               for menu in registry.FITQ_SLOT_CLASSES.values()}
     assert changed == {
         "EXPERT_FAMILIES": (experts, set()),
         "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
@@ -128,19 +128,12 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
         assert not any("fitq_packages" in e for e in release.entries_for(ROOT, MATRIX, scope))
 
 
-def test_qwen4_fitq_packages_hold_only_the_classes_qwen4_has(release):
-    # Slot class X (fq5p5, #1160) belongs to other families.
-    low = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5"
-    assert release.qwen4_fitq_packages(ROOT) == [f"qwen4moe:exl3-k{tag}-fitq" for tag in (
-        low, f"{low}fq3q2k3p5", f"{low}fq3q2k3p54q3k4p5q4k6")]
-
-
 QWEN4_M = "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
-GLMF_H = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
+GLMF_X = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq"
 
 
 @pytest.mark.parametrize("role", ("coordinator", "expert"))
-@pytest.mark.parametrize("item", (QWEN4_M, GLMF_H))
+@pytest.mark.parametrize("item", (QWEN4_M, GLMF_X))
 def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program(release, tmp_path, item, role):
     """The engine reads all of these files (#1257)."""
     contract = release.fitq_slot_packages(ROOT, [item])[item]
@@ -184,7 +177,7 @@ def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release
     """GLM-5.4's experts have no 16-bit programs, so the check above would refuse a whole package and pass a partial one."""
     packager, registry = release.expert_packager(ROOT), release.scopes_module(ROOT)._load_fitq_aot_registry()
     assert release.FITQ_INT8_ONLY_GEOMETRIES == registry.FITQ_SLOT_ONLY_GEOMETRIES == ("glm",)
-    name, menu = next(iter(registry.fitq_slot_classes("glm").items()))
+    name, menu = next(iter(registry.FITQ_SLOT_CLASSES.items()))
     item = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
     layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
     exports = packager["slot_exports"]("glm", "spark" if role == "expert" else role, 128, name, release.EXL3_CAPACITIES)

@@ -55,21 +55,21 @@ fn local_rtx<'a>(
     policy: RoutedPrograms,
 ) -> Result<Rtx<'a>> {
     validate_geometry(input)?;
-    let (requests, int8_codes) = rtx_requests(view, input, package, policy)?;
-    Ok(Rtx { devices, policy, requests, int8_codes })
+    let requests = rtx_requests(view, input, package, policy)?;
+    Ok(Rtx { devices, policy, requests })
 }
 
 fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
     crate::shared::experts::service::glmf_fitq2::validate_geometry(input.cfg)
 }
 
-/// The scratch and output of the installed programs, and the expert codes their INT8 decode was checked for.
+/// The scratch and output of the installed programs.
 fn rtx_requests(
     view: &CheckpointView,
     input: &GlmfInputs<'_>,
     package: &std::path::Path,
     policy: RoutedPrograms,
-) -> Result<(Vec<(String, usize)>, Vec<usize>)> {
+) -> Result<Vec<(String, usize)>> {
     let rows = cuteafd_loader_glm5_flash::serving_capacity::glmf_expert_rows(
         input.prefill_rows,
         input.decode_rows,
@@ -83,36 +83,26 @@ fn rtx_requests_for_rows(
     package: &std::path::Path,
     policy: RoutedPrograms,
     rows_usize: usize,
-) -> Result<(Vec<(String, usize)>, Vec<usize>)> {
+) -> Result<Vec<(String, usize)>> {
     use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::{
         formats::fitq2::check_slot_export, placement::rtx_onboard::routed_capacity_manifest,
-        plan::fitq_prefill::Policy,
     };
     let programs = routed_programs(view)?;
     let routed_policy = programs.map_or(policy, |p| RoutedPrograms { c6_decode: p.c6_decode, ..policy });
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
-    let mut int8_codes = Vec::new();
     if let Some(programs) = programs {
         let row_policy = Exl3RowPolicy::for_geometry(ExpertGeometry::GLM5_FLASH);
-        let codes: std::collections::BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
-            .into_values()
-            .flatten()
-            .collect();
         for capacity in routed_policy.capacities(row_policy, rows_usize)? {
             let meta =
                 routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, routed_policy)?;
             let export = routed_policy.export(capacity);
             check_slot_export(programs, &meta)
                 .with_context(|| format!("GLM Flash FITQ 2.0 routed export {export}"))?;
-            routed_policy.check_codes(capacity, &meta, codes.iter().copied())?;
-        }
-        if policy.decode == Policy::Int8 {
-            int8_codes.extend(codes);
         }
     }
-    Ok((owners, int8_codes))
+    Ok(owners)
 }
 
 /// Validate one explicit RTX prefix plus Spark TP suffix. Supply an RTX package
@@ -246,31 +236,27 @@ fn solve_split<'a>(
         };
         return Ok((admitted, plans, None));
     }
-    let (requests, int8_codes, decode_rtx) = if !needs_rtx {
+    let (requests, decode_rtx) = if !needs_rtx {
         ensure!(
             rtx_package.is_none(),
             "unexpected RTX package without local expert layers"
         );
-        // The Sparks hold every layer, and their programs answer for the codes.
-        let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
-        (Vec::new(), codes.into_values().flatten().collect(), None)
+        (Vec::new(), None)
     } else {
         let package = rtx_package.context("missing RTX package")?;
-        let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
+        let requests = rtx_requests(view, &input, package, policy)?;
         let decode_rtx = if input.expert_swap_boundary.is_static() {
             let decode_rows = usize::try_from(input.decode_rows)?;
-            let (d_requests, d_int8_codes) =
-                rtx_requests_for_rows(view, &input, package, policy, decode_rows)?;
+            let d_requests = rtx_requests_for_rows(view, &input, package, policy, decode_rows)?;
             Some(Rtx {
                 devices,
                 requests: d_requests,
-                int8_codes: d_int8_codes,
                 policy,
             })
         } else {
             None
         };
-        (requests, int8_codes, decode_rtx)
+        (requests, decode_rtx)
     };
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let executions = spark_executions(&input, programs)?;
@@ -294,7 +280,6 @@ fn solve_split<'a>(
         Rtx {
             devices,
             requests,
-            int8_codes,
             policy,
         },
         decode_rtx,

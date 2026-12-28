@@ -21,9 +21,9 @@ import subprocess
 import tempfile
 
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES,
-    FITQ_SLOT_CLASSES, FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode,
-    fitq_slot_arguments, LING33_EXPERTS, LING33_SPARK_LAYOUTS, fitq_slot_class, fitq_slot_classes,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
+    FITQ_SLOT_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, LING33_EXPERTS, LING33_SPARK_LAYOUTS,
+    fitq_slot_arguments, fitq_slot_class,
 )
 
 
@@ -614,7 +614,7 @@ CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # and NemoChonk Nano/Flash coordinator and Spark layouts. The kernels run over resident
 # per-expert BF16-input weights, so FITQ has no compact, wire-input or merged-wave export: Spark
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
-FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f', 'glm', *LING33_EXPERTS})
+FITQ_GEOMETRIES = frozenset(FITQ_SLOT_GEOMETRIES)
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -656,8 +656,8 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
     slot_class = bits is not None and fitq_slot_class(codebook, bits) or None
-    if slot_class and geometry not in FITQ_SLOT_CLASS_GEOMETRIES[slot_class]:
-        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages of class {slot_class}')
+    if slot_class and geometry not in FITQ_GEOMETRIES:
+        raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages')
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not slot_class)
                                or (role is not None and role not in ('coordinator', 'spark'))):
@@ -1260,9 +1260,8 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 
 def supports_a8_decode(geometry: str, role: str, bits) -> bool:
     """Native INT8 programs for one rank. SM121 supports the slot kernels on ungated experts too."""
-    slot = fitq_slot_class('fitq', bits)
-    return (role in FITQ_A8_DECODE_TARGETS and slot is not None
-            and fitq_slot_a8_decode(geometry, slot, role=role) is not None)
+    return (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ())
+            and fitq_slot_class('fitq', bits) is not None)
 
 
 def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
@@ -1286,11 +1285,11 @@ def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
 
 
 # The SM120 decode programs `m<c>-c6` of a slot package (#1053): the dedicated 16-bit kernel, for gated experts and
-# up to 80 rows. It has no body for fq2p5, fq3p5 and fq4p5, so `m<c>` is the generic kernel at every capacity. Class X
-# has none: the engine runs C6 only if it decodes every code of a checkpoint.
+# up to 80 rows. It has no body for fq2p5 and fq3p5, so `m<c>` is the generic kernel at every capacity. Class X has no
+# C6 program.
 SLOT_C6_SCHEDULE = 'c6'
 SLOT_C6_MAX_ROWS = 80
-SLOT_C6_CLASSES = ('L', 'M', 'H')
+SLOT_C6_CLASSES = ('M',)
 
 
 def slot_exports(geometry: str, role: str, width: int, slot_class: str, capacities, *,
@@ -1328,10 +1327,8 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    program = fitq_slot_a8_decode(geometry, slot_class, role=role) if a8_decode or int8_only else None
-    if program is not None:
-        own = {} if program == slot_class else {'slot_class': program, 'package_class': slot_class}
-        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode', **own})
+    if (a8_decode or int8_only) and geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ()):
+        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     if int8_only:
         exports = [export for export in exports if export[2]['path'].startswith('a8_')]
@@ -1353,10 +1350,9 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
         refuse('no such program')
     path, kernel = options['path'], options.get('slot_kernel')
     spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
-    program = options['slot_class']
-    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][program]
+    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
     if meta.get('fitq2_slots') != dict(
-            abi_version=1, slot_count=4, slot_class=program, menu=menu, fitq_code_menu=mask,
+            abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
             tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
         refuse('fitq2_slots record')
     experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
@@ -2201,7 +2197,7 @@ def build(args: argparse.Namespace) -> None:
     if a8_decode:
         if (getattr(args, 'loopback', False) or codebook != 'fitq'
                 or not supports_a8_decode(geometry, args.role, args.bits)):
-            raise ValueError(f'--fitq-a8-decode requires a FITQ 2.0 slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
+            raise ValueError(f'--fitq-a8-decode requires a FITQ 2.0 slot class {tuple(FITQ_SLOT_CLASSES)} of '
                              f'{FITQ_SLOT_A8_DECODE_GEOMETRIES.get(args.role, ())}')
         # Bind the role to the export target before a cache lookup or worker
         # dispatch, then recheck each manifest in a8_decode_contract.

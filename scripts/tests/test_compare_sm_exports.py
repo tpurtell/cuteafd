@@ -2540,7 +2540,7 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
         if fn is export_slots:  # a FITQ 2.0 slot package: its class stands for the codes
             assert not form
             topk, dtype, routing = options.pop("topk"), options.pop("output_dtype"), "auto"
-            bits = package.FITQ_SLOT_CLASSES[options.get("package_class") or options["slot_class"]]  # as `export_slots`
+            bits = package.FITQ_SLOT_CLASSES[options["slot_class"]]  # as `export_slots`
         else:
             bits, routing, topk, dtype = form
         recorded.append((str(target.relative_to(output)), json.dumps(
@@ -2601,7 +2601,7 @@ def _placement_extra(job):
     return extra
 
 
-@pytest.mark.parametrize("geometry, slot_class", [("qwen4moe", "M"), ("qwen4moe", "H"), ("glmf", "H")])
+@pytest.mark.parametrize("geometry, slot_class", [("qwen4moe", "M"), ("qwen4moe", "X"), ("glmf", "X")])
 def test_fitq_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, geometry, slot_class):
     # The placement worker compiles what package_exl3_aot.py ships, each program once and at its own
     # target, on 1 and 2 RTX (#830, #875).
@@ -2612,25 +2612,21 @@ def test_fitq_slot_placement_exports_match_the_package_build(monkeypatch, tmp_pa
     capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
     programs = {f"m{rows}{suffix}" for rows in capacities for suffix in ("", "-a8") if not suffix or rows > 128}
     programs |= {f"m{rows}-a8-decode" for rows in package.FITQ_A8_DECODE_CAPACITIES}
-    programs |= {f"m{rows}-c6" for rows in (1, 16, 80)}
+    programs |= {f"m{rows}-c6" for rows in (1, 16, 80) if slot_class == "M"}
     assert sorted(target for target, _ in recorded) == sorted(
         f"{profile}/{name}" for profile in ("rtx-tp1", "rtx-tp2") for name in programs)
-    # GLM Flash has class X, so its class H package holds the INT8 decode of class X (#1160).
-    decode_class = package.fitq_slot_a8_decode(geometry, slot_class)
-    assert decode_class == ("X" if geometry == "glmf" else slot_class)
     full = package.GEOMETRIES[geometry][1]
     for target, construction in recorded:
-        profile, name = target.split("/")
         width, *_, options = json.loads(construction)
-        assert width == {"rtx-tp1": full, "rtx-tp2": full // 2}[profile]
-        assert options["slot_class"] == (decode_class if name.endswith("-a8-decode") else slot_class)
+        assert width == {"rtx-tp1": full, "rtx-tp2": full // 2}[target.split("/")[0]]
+        assert options["slot_class"] == slot_class
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 
-@pytest.mark.parametrize("slot_class", ["M", "H"])
+@pytest.mark.parametrize("slot_class", ["M", "X"])
 def test_glm54_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, slot_class):
-    """GLM-5.4's 3-bit (class M) and 4-bit (class H) experts: every INT8 program the package ships, and no other."""
+    """GLM-5.4's 3-bit (class M) and 4-bit (class X) experts: every INT8 program the package ships, and no other."""
     package = _fitq_package()
     tag = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[slot_class]]
     extra = _placement_extra(f"exl3/exl3-glm-k{tag}-fitq")
@@ -2712,7 +2708,7 @@ def test_glm54_jobs_are_opt_in_and_name_the_programs_its_placement_exports():
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]
     value = lambda args, flag: args[args.index(flag) + 1]
     slots = {value(args, "--bits") for name, _, args in jobs if name.startswith("exl3/exl3-glm-kfq")}
-    assert {value(opt_in[f"exl3-glm54-{name}"], "--bits") for name in ("M", "H")} == slots and len(slots) == 2
+    assert {value(opt_in[f"exl3-glm54-{name}"], "--bits") for name in ("M", "X")} == slots and len(slots) == 2
     programs = next(args for name, _, args in jobs if name == "programs")
     assert set(value(opt_in["glm54"], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
     dense = opt_in["glm54-dense-trellis"]

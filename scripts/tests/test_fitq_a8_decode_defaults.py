@@ -229,7 +229,7 @@ include("{DSV4_CMAKE}")
     # 2. Routed EXL3 coordinator build with default CUTEAFD_FITQ_A8_DECODE activates --fitq-a8-decode
     #    on the glmf and qwen4moe slot packages; NemoChonk's INT8 decode is Spark-only.
     fitq_aot = _load_module("fitq_a8_defaults_cmake_tags", ROOT / "python/tools/lib/_fitq_aot.py")
-    tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES["H"]]
+    tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES["X"]]
     exl3_src = tmp_path / "exl3_default"
     exl3_src.mkdir()
     (exl3_src / "CMakeLists.txt").write_text(f"""
@@ -264,7 +264,7 @@ include("{EXL3_CMAKE}")
 def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     registry = _load_module("ling33_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     release = _load_module("ling33_release", RELEASE_SCOPE)
-    tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["H"]]
+    tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["X"]]
     entries = [f"{g}:exl3-k{tag}-fitq" for g in registry.LING33_EXPERTS]
     contracts = release.fitq_slot_packages(ROOT, entries)
     assert set(contracts) == set(entries)
@@ -318,8 +318,8 @@ def test_release_scope_wants_the_routed_int8_decode_of_every_slot_class():
     fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")
     geometries = fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
     slots = {f"{geometry}:exl3-k{fitq_aot.FITQ_SLOT_TAGS[menu]}-fitq": name for geometry in geometries["spark"]
-             for name, menu in fitq_aot.fitq_slot_classes(geometry).items()}
-    assert "".join(name for item, name in slots.items() if item.startswith(("glmf:", "hy4f:"))) == "LMHX" * 2
+             for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
+    assert len(slots) == 2 * len(fitq_aot.FITQ_SLOT_GEOMETRIES)
     decode = {f"m{rows}-a8-decode" for rows in release.FITQ_ROUTED_A8_DECODE_CAPACITIES}
     contracts = release.fitq_slot_packages(ROOT, slots)
     assert set(contracts) == set(slots)
@@ -747,8 +747,8 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     layouts = {
         "examples/configs/glm54-fitq2-k3-min.config": ("M", False, 2),
-        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("H", False, 4),
-        "examples/configs/glm54-fitq2-k4-max.config": ("H", True, 4),
+        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("X", False, 4),
+        "examples/configs/glm54-fitq2-k4-max.config": ("X", True, 4),
     }
     exports = {entry["name"]: entry["config"] for entry in json.loads(matrix.read_text())["export_only_entries"]
                if entry["family"] == "glm54"}
@@ -758,7 +758,7 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     assert len(entries) == len(layouts)
     for entry in entries:
         slot, dual, sparks = layouts[exports[entry["name"]]]
-        menu = registry.fitq_slot_classes("glm")[slot]
+        menu = registry.FITQ_SLOT_CLASSES[slot]
         package = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
         packages.add(package)
         assert entry["experts"] == entry["spark_experts"] == [package]

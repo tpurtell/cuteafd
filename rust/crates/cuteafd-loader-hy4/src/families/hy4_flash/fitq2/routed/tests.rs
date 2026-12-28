@@ -179,19 +179,20 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
 fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let c6 = package(pair(["fq2", "fq1p5"]));
-    let slots = SlotPrograms { class: SlotClass::L, c6_decode: true };
+    let slots = SlotPrograms { class: SlotClass::M, c6_decode: true };
     assert_eq!(c6.catalog.routed_programs()?, slots);
     assert_eq!(mixed().catalog.routed_programs()?,
         SlotPrograms { class: SlotClass::X, c6_decode: false });
     // One or two codes get slot programs as well, not the pair program that would decode them.
     let k4 = package(uniform("fq4"));
     assert_eq!(two_codes().catalog.routed_programs()?, class(SlotClass::M, false));
-    assert_eq!(k4.catalog.routed_programs()?, class(SlotClass::H, true));
+    // fq4 needs class X, which has no C6 decode.
+    assert_eq!(k4.catalog.routed_programs()?, class(SlotClass::X, false));
     for (package, name, decode) in [
-        (&c6, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq", SlotKernel::C6Decode),
+        (&c6, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq", SlotKernel::C6Decode),
         (mixed(), "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq", SlotKernel::A16Decode),
         (two_codes(), "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq", SlotKernel::A16Decode),
-        (&k4, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq", SlotKernel::C6Decode),
+        (&k4, "exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq", SlotKernel::A16Decode),
     ] {
         let programs = write_programs(dir.path(), package.catalog.routed_programs()?, &[1, 2], &[2]);
         for (cards, sparks) in [(1, 0), (2, 0), (1, 2), (2, 2)] {
@@ -217,15 +218,14 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
     Ok(())
 }
 
-/// The experts decode in INT8 with the programs the package holds for it. Which codes those decode is theirs to say:
-/// a class H package decodes fq5 with class X's program and refuses it by name with the class's own.
+/// The experts decode in INT8 with the programs the package holds for it.
 #[test]
-fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Result<()> {
+fn experts_decode_in_int8_with_the_programs_of_their_package() -> Result<()> {
     fn int8(programs: &Path) -> RoutedRequest<'_> { RoutedRequest { decode: Policy::Int8, ..launch(programs) } }
     let (h, h5) = (package(pair(["fq2", "fq4"])), package(pair(["fq2", "fq5"])));
     let (low, k4) = (package(pair(["fq2", "fq1p5"])), package(uniform("fq4")));
-    for (package, class) in [(&low, SlotClass::L), (two_codes(), SlotClass::M), (&h, SlotClass::H), (&k4, SlotClass::H),
-        (&h5, SlotClass::H), (mixed(), SlotClass::X)] {
+    for (package, class) in [(&low, SlotClass::M), (two_codes(), SlotClass::M), (&h, SlotClass::X), (&k4, SlotClass::X),
+        (&h5, SlotClass::X), (mixed(), SlotClass::X)] {
         let dir = tempfile::tempdir()?;
         let routed = package.catalog.routed_programs()?;
         assert_eq!(routed.class, class);
@@ -251,43 +251,10 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
             assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stops at 128 rows")
                 && error.contains("EXL3_DECODE=exact"), "{error}");
         }
-        // A build whose class H packages hold class H's own program: as before #1193.
-        let layouts = dir.path().join("exl3").join(package_name(routed));
-        let card = layouts.join("rtx-tp1");
-        if class == SlotClass::H {
-            // Only the Sparks' first: the cards alone start, and experts on the Sparks are refused if they need fq5.
-            for rank in 0..2 { hold_class_h_decode(&layouts.join(format!("tp2-rank{rank}")))?; }
-            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { sparks: 2, ..int8(&programs) })?;
-            bank.check_spark_layers(0)?;
-            let checked = bank.check_spark_layers(3);
-            if !std::ptr::eq(package, &h5) { checked?; } else {
-                let error = format!("{:#}", checked.unwrap_err());
-                assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5"), "{error}");
-            }
-            hold_class_h_decode(&card)?;
-            let opened = RoutedBank::open(&package.view, &package.catalog, &int8(&programs));
-            if !std::ptr::eq(package, &h5) { opened?; } else {
-                let error = format!("{:#}", opened.unwrap_err());
-                assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5")
-                    && error.contains("EXL3_DECODE=exact"), "{error}");
-            }
-        }
+        let card = dir.path().join("exl3").join(package_name(routed)).join("rtx-tp1");
         std::fs::remove_dir_all(card.join("m64-a8-decode"))?;
         assert!(refusal(package, int8(&programs)).contains("m64-a8-decode"));
         RoutedBank::open(&package.view, &package.catalog, &launch(&programs))?;
-    }
-    Ok(())
-}
-
-/// Put class H's own INT8 decode into the layout of a class H package.
-fn hold_class_h_decode(layout: &Path) -> Result<()> {
-    for capacity in [1, 16, 64] {
-        let path = layout.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
-        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        let (kernel, class) = (SlotKernel::A8Decode, SlotClass::H);
-        for (key, value) in [("slot_class", class.name().into()), ("menu", serde_json::json!(kernel.menu(class))),
-            ("fitq_code_menu", kernel.menu_mask(class).into())] { manifest["fitq2_slots"][key] = value; }
-        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
     }
     Ok(())
 }
@@ -336,39 +303,21 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
     Ok(())
 }
 
-/// Of the installed classes the smallest that decodes every code runs, with the memory its own files record.
+/// A package runs the programs of its own class: a build with another class alone is refused by the name of the missing one.
 #[test]
-fn the_smallest_installed_class_runs() -> Result<()> {
+fn another_installed_class_never_runs_a_package() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let low = package(pair(["fq2", "fq1p5"]));
-    let of = |class, c6_decode| SlotPrograms { class, c6_decode };
-    let open = |package: &Package| RoutedBank::open(&package.view, &package.catalog,
-        &RoutedRequest { sparks: 2, ..launch(&dir.path().join("PROGRAMS.json")) });
-    let mut scratch = None;
-    // From the widest class down, so each one is installed beside the wider ones. X has no C6 decode.
-    for (class, c6) in [(SlotClass::X, false), (SlotClass::H, true), (SlotClass::L, true)] {
-        write_programs(dir.path(), of(class, c6), &[1], &[2]);
-        let bank = open(&low)?;
-        assert_eq!((bank.routed, bank.programs.c6_decode), (of(class, c6), c6));
-        assert!(bank.card_dir().starts_with(dir.path().join("exl3").join(package_name(of(class, c6)))));
-        let recorded = bank.card_workspace()?[0];
-        assert_eq!(*scratch.get_or_insert(recorded), recorded, "{class:?}");
-        let int8 = RoutedBank::open(&low.view, &low.catalog, &RoutedRequest { decode: Policy::Int8, ..launch(&dir.path().join("PROGRAMS.json")) })?;
-        assert_eq!((int8.routed, int8.programs.decode), (of(class, c6), Policy::Int8));
-        // This class alone gets larger buffers: the plan charges them, and the next class doesn't.
-        let path = bank.card_dir().join("m4096-a8/v41_exl3.json");
-        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        for buffer in manifest["buffers"].as_object_mut().unwrap().values_mut() {
-            buffer["bytes"] = (buffer["bytes"].as_u64().unwrap() + (1 << 20)).into();
-        }
-        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
-        assert!(open(&low)?.card_workspace()?[0] > recorded, "{class:?}");
-        // A package that needs X never takes a narrower class.
-        assert_eq!(open(mixed())?.routed, of(SlotClass::X, false));
+    let of = |class| SlotPrograms { class, c6_decode: false };
+    for (package, installed) in [(&low, SlotClass::X), (mixed(), SlotClass::M)] {
+        let needed = package.catalog.routed_programs()?;
+        assert_ne!(needed.class, installed);
+        let build = dir.path().join(installed.name());
+        std::fs::create_dir_all(&build)?;
+        let programs = write_programs(&build, of(installed), &[1], &[2]);
+        let error = refusal(package, launch(&programs));
+        assert!(error.contains(&format!("this build has no expert programs {} for Hy4-flash", package_name(needed))), "{error}");
     }
-    std::fs::remove_dir_all(dir.path().join("exl3").join(package_name(of(SlotClass::X, false))))?;
-    let error = refusal(mixed(), launch(&dir.path().join("PROGRAMS.json")));
-    assert!(error.contains("no expert programs exl3-hy4f-k") && error.contains("q3k5p5"), "{error}");
     Ok(())
 }
 
@@ -615,13 +564,13 @@ fn sparks_without_layouts_here_get_the_prefill_that_was_asked_for() -> Result<()
     Ok(())
 }
 
-/// A package with one width for all experts runs the class X programs that a mixed package has installed: in INT8 for
-/// prefill and decode on the cards, and with the experts on Sparks.
+/// A package with one width for all experts runs the programs of its class, which a mixed package of that class has
+/// installed: in INT8 for prefill and decode on the cards, and with the experts on Sparks.
 #[test]
 fn one_code_runs_the_programs_of_a_mixed_package() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let programs = write_programs(dir.path(), mixed().catalog.routed_programs()?, &[1, 2], &SPARK_WORLDS);
-    for code in ["fq3", "fq4", "fq6"] {
+    for code in ["fq4", "fq6"] {
         let package = package(uniform(code));
         for cards in [1, 2] {
             let bank = RoutedBank::open(&package.view, &package.catalog,

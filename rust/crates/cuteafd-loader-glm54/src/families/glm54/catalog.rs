@@ -329,7 +329,7 @@ impl Catalog {
             |stem| core_split(stem, attention).map(|split| if ranks == 1 { CoreSplit::Whole } else { split }))
     }
 
-    /// The slot programs that decode every expert. `SlotClass::check_family` says whether they are exported.
+    /// The slot programs that decode every expert.
     pub fn routed_programs(&self, view: &CheckpointView) -> Result<SlotPrograms> {
         let codes = fitq2_layer_codes(view)?;
         fitq2_routed_programs_of(&codes, true)

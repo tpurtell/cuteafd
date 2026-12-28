@@ -259,9 +259,8 @@ the larger KV pool. It serves text only when the package has no complete tower o
 reason. `VISION=rtx` or `rtx:N` is refused in those cases.
 `VISION=spark` is not supported with FITQ 2.0.
 Decode defaults to INT8 when the package includes INT8 decode programs, for the dense core and for the
-experts, on RTX and on Sparks. Experts with `fq5` or `fq5p5` codes have no such programs and decode at
-16 bits beside an INT8 core. With 2 Sparks, INT8 decode measured the same quality as 16 bits and shorter decode
-steps ([numbers](../options.md#fitq-int8-decode)); other Spark counts are unmeasured. Set `EXL3_DECODE=exact` to
+experts in every code, on RTX and on Sparks. With 2 Sparks, INT8 decode measured the same quality as 16 bits
+and shorter decode steps ([numbers](../options.md#fitq-int8-decode)); other Spark counts are unmeasured. Set `EXL3_DECODE=exact` to
 keep 16-bit decode.
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,

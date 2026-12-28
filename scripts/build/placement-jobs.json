@@ -86,13 +86,13 @@
    ]
   ],
   [
-   "exl3/exl3-glm-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
+   "exl3/exl3-glm-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "glm",
     "--bits",
-    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1046",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
@@ -147,13 +147,13 @@
    ]
   ],
   [
-   "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
+   "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "glmf",
     "--bits",
-    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1046",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
@@ -342,13 +342,13 @@
    ]
   ],
   [
-   "exl3/exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
+   "exl3/exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "ling33_clamp10",
     "--bits",
-    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1046",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
@@ -390,13 +390,13 @@
    ]
   ],
   [
-   "exl3/exl3-ling33_unclamped-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
+   "exl3/exl3-ling33_unclamped-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "ling33_unclamped",
     "--bits",
-    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1046",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",
@@ -524,13 +524,13 @@
    ]
   ],
   [
-   "exl3/exl3-qwen4moe-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq",
+   "exl3/exl3-qwen4moe-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq",
    "package_exl3_aot.py",
    [
     "--geometry",
     "qwen4moe",
     "--bits",
-    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1046",
+    "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235,4,10345,1035,10355,1046",
     "--capacities",
     "1,16,80,128,256,1024,2048,2752,4096",
     "--role",

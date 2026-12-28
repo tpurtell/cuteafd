@@ -962,23 +962,21 @@ pub mod fixture {
         Ok(())
     }
 
-    /// Add the INT8 decode programs (`m<c>-a8-decode`) of class `program` to a rank's layout of the slot package of class
-    /// `package`.
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) to a rank's layout of the slot package of `class`.
     pub fn write_slot_a8_decode(
         root: &Path,
         geometry: ExpertGeometry,
         tp: usize,
-        [package, program]: [cuteafd_loader_io::formats::fitq2::slots::SlotClass; 2],
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
         tile_order: ExpertTileOrder,
         spark: bool,
     ) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
         let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
         for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
-            let mut doc = slot_export_manifest(
-                geometry, tp, 1, program, SlotKernel::A8Decode, tile_order, compute, output, cap,
+            let doc = slot_export_manifest(
+                geometry, tp, 1, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
             );
-            doc["bits"] = serde_json::json!(package.menu());
             let dir = root.join(format!("m{cap}-a8-decode"));
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
@@ -1122,7 +1120,7 @@ mod tests {
             write_rtx_slot_package(tmp.path(), geom, tp, SlotClass::M, order, [12, 0], "fp32",
                 &Exl3RowPolicy::for_geometry(geom).capacities(1024)?, false, false)?;
             assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order).is_err());
-            write_slot_a8_decode(tmp.path(), geom, tp, [SlotClass::M; 2], order, false)?;
+            write_slot_a8_decode(tmp.path(), geom, tp, SlotClass::M, order, false)?;
             let exact_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, Policy::Exact, order)?;
             let int8_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, int8, order)?;
             assert_eq!(int8_64[1], exact_64[1]);
@@ -1202,8 +1200,8 @@ mod tests {
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
         // The exports of a gated geometry's package may include the INT8 prefill ones.
         for (geom, tp, class, order, with_a8) in [
-            (ExpertGeometry::QWEN4_MOE, 1, SlotClass::H, ExpertTileOrder::InputMajor, false),
-            (ExpertGeometry::QWEN4_MOE, 2, SlotClass::H, ExpertTileOrder::N64Major, false),
+            (ExpertGeometry::QWEN4_MOE, 1, SlotClass::X, ExpertTileOrder::InputMajor, false),
+            (ExpertGeometry::QWEN4_MOE, 2, SlotClass::X, ExpertTileOrder::N64Major, false),
             (ExpertGeometry::GLM5_FLASH, 2, SlotClass::M, ExpertTileOrder::InputMajor, true),
             (ExpertGeometry::NEMOCHONK_FLASH, 2, SlotClass::M, ExpertTileOrder::InputMajor, false),
             (ExpertGeometry::NEMOCHONK_NANO, 1, SlotClass::M, ExpertTileOrder::N64Major, false),
@@ -1237,7 +1235,7 @@ mod tests {
             spark_tmp.path(),
             ExpertGeometry::QWEN4_MOE,
             2,
-            SlotClass::H,
+            SlotClass::X,
             ExpertTileOrder::InputMajor,
             [12, 1],
             "bf16",
@@ -1325,7 +1323,7 @@ mod tests {
         ] {
             for &(cap, expected_delta) in expected_deltas {
                 let doc = fixture::slot_export_manifest(
-                    geom, tp, 1, SlotClass::L, SlotKernel::A16Prefill, order, [12, 0], "fp32", cap,
+                    geom, tp, 1, SlotClass::M, SlotKernel::A16Prefill, order, [12, 0], "fp32", cap,
                 );
                 let slot_buffers = doc["buffers"].as_object().unwrap();
                 let slot_scratch: u64 = slot_buffers
@@ -1355,7 +1353,7 @@ mod tests {
         for tp in [1usize, 2] {
             let tmp = tempfile::tempdir()?;
             fixture::write_rtx_slot_package(
-                tmp.path(), geom, tp, SlotClass::L, order, [12, 0], "fp32", &caps, true, true,
+                tmp.path(), geom, tp, SlotClass::M, order, [12, 0], "fp32", &caps, true, true,
             )?;
             for c6_decode in [false, true] {
                 for prefill in [Policy::Exact, Policy::Int8] {
@@ -1397,7 +1395,7 @@ mod tests {
             // Fail closed when m80-c6 holds the generic kernel instead of c6.
             std::fs::create_dir_all(tmp.path().join("m80-c6"))?;
             let wrong_kernel = fixture::slot_export_manifest(
-                geom, tp, 1, SlotClass::L, SlotKernel::A16Decode, order, [12, 0], "fp32", 80,
+                geom, tp, 1, SlotClass::M, SlotKernel::A16Decode, order, [12, 0], "fp32", 80,
             );
             std::fs::write(
                 tmp.path().join("m80-c6/v41_exl3.json"),

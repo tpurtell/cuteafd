@@ -164,7 +164,7 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
         let mut dirs = vec![];
         for &cap in &caps {
             let dir = exports.directory(&root, cap);
-            let doc = slot_export_manifest(geometry, 2, 1, SlotClass::L, programs.slot_kernel(cap), order, [12, 1], "bf16", cap);
+            let doc = slot_export_manifest(geometry, 2, 1, SlotClass::M, programs.slot_kernel(cap), order, [12, 1], "bf16", cap);
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
             exports.check_export(&root, cap)?;
@@ -220,7 +220,7 @@ fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_label
     let root = package.path().join("tp2-rank0");
     let exports = Exl3Exports { int8_decode: true, prefill: Policy::Int8.into(), ..Default::default() };
     let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
-    let class = SlotClass::L;
+    let class = SlotClass::M;
     let order = ExpertTileOrder::InputMajor;
     let layout = RoutedLayout { geometry, spark: true, width: geometry.intermediate as usize / 2,
         experts: geometry.experts as usize, routed: SlotPrograms { class, c6_decode: false } };

@@ -221,7 +221,7 @@ pub fn check_fitq2_prefill(
 ///   with 128 (`Default` or `Block(128)`).
 /// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 routed packages
 ///   (`decode_rows <= 128`, `a8_block_size` compatible with 128). `Fitq2Catalog::check_routed_int8_decode`
-///   refuses it where an expert runs on the cards, and the codes the INT8 decode programs lack (`fq5`).
+///   refuses it where an expert runs on the cards.
 /// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and routed INT8
 ///   under all routed INT8 preconditions.
 /// - Non-FITQ 2.0 checkpoints fail closed for any explicit INT8 selection.

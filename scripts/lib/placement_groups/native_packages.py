@@ -69,7 +69,7 @@ def exl3_variants(package, geometry, args):
     capacities = package.package_capacities(geometry, args["--capacities"])
     decode = "--fitq-a8-decode" in args
     slot_class = package.fitq_slot_class(codebook, bits)
-    if decode and not (slot_class and package.fitq_slot_a8_decode(geometry, slot_class)):
+    if decode and not package.supports_a8_decode(geometry, role, bits):
         raise ValueError("--fitq-a8-decode requires a coordinator FITQ 2.0 slot class with INT8 decode")
     compute = (12, 0)
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):

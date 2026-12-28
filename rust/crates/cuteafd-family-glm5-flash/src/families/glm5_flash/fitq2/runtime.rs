@@ -582,7 +582,7 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
     let package = kit.path().join("exl3").join(name).join("rtx-tp2");
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
     write_rtx_slot_package(&package, geometry, 2, SlotClass::M, ExpertTileOrder::InputMajor, [12, 0], "fp32", &capacities, true, true)?;
-    write_slot_a8_decode(&package, geometry, 2, [SlotClass::M; 2], ExpertTileOrder::InputMajor, false)?;
+    write_slot_a8_decode(&package, geometry, 2, SlotClass::M, ExpertTileOrder::InputMajor, false)?;
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block;
     for (block, allowed) in [
         (None, true), (Some(128.into()), true),

@@ -79,9 +79,8 @@ pub fn spark_decode_refusal(view: &CheckpointView, packages: &[&Path], programs:
     if programs.decode == Policy::Exact { return Ok(None); }
     let routed = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let layout = rank_layout(routed, packages.len(), true)?;
-    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
     let mut order = fitq_bank::TileOrder::default();
-    Ok(packages.iter().try_for_each(|dir| layout.check_int8_decode(dir, fitq_decode::MAX_ROWS as usize, programs, &codes, &mut order))
+    Ok(packages.iter().try_for_each(|dir| layout.check_int8_decode(dir, fitq_decode::MAX_ROWS as usize, programs, &mut order))
         .err().map(|error| format!("{error:#}")))
 }
 
@@ -286,9 +285,8 @@ pub struct DecodeLaunch<'a> {
 /// The one decision on `EXL3_DECODE` for a launch. Experts on Sparks decode as those on the cards do; what the
 /// Sparks' programs lack is no reason for 16 bits, but refuses expert layers there ([`check_spark_decode_layers`]). Plan and server ask it before they price or bind anything,
 /// each with its own installed programs, and use only its answer from there on. `auto` decodes the dense core and the
-/// experts in INT8. Each part goes back to 16 bits by itself if this launch can't run it, if none of its programs is
-/// installed, or if the installed ones have no form of one of the experts' codes. A build with only some of a part's
-/// programs is refused. What is asked by name runs or is refused.
+/// experts in INT8. Each part goes back to 16 bits by itself if this launch can't run it or if none of its programs is
+/// installed. A build with only some of a part's programs is refused. What is asked by name runs or is refused.
 pub fn resolve_decode(view: &CheckpointView, launch: &DecodeLaunch<'_>, request: fitq_decode::Request)
     -> Result<fitq_decode::Decision> {
     let block = view.fitq2().context("missing FITQ manifest")?.a8;
@@ -336,9 +334,8 @@ fn check_int8_experts(view: &CheckpointView, launch: &DecodeLaunch<'_>, named: b
     let sparks_alone = launch.sparks > 0 && launch.onboard == Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
     if named && sparks_alone { return Ok(()); }
     fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
-    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect();
     rank_layout(programs, cards, false)?.check_int8_decode(&package, fitq_decode::MAX_ROWS as usize,
-        RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8, c6_decode: programs.c6_decode }, &codes, &mut fitq_bank::TileOrder::default())
+        RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8, c6_decode: programs.c6_decode }, &mut fitq_bank::TileOrder::default())
 }
 
 /// The plan's admission. It makes the server's decisions with the server's functions, for the programs installed here.
@@ -418,9 +415,8 @@ fn rtx_for_rows(
     let cards = input.gpus.len();
     let devices = [0, 1].as_slice().get(..cards).context("GLM Flash FITQ runs on one or two cards")?;
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
-    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
     if !needs_rtx {
-        return Ok(Rtx { devices, policy, requests: Vec::new(), int8_codes: codes.into_iter().collect() });
+        return Ok(Rtx { devices, policy, requests: Vec::new() });
     }
     let layout = rank_layout(programs, cards, false)?;
     let mut order = fitq_bank::TileOrder::default();
@@ -429,7 +425,6 @@ fn rtx_for_rows(
         let meta = layout.check_installed(package, &policy.export(capacity), capacity,
             policy.slot_kernel(capacity), &mut order)?;
         policy.check_export(capacity, &meta)?;
-        policy.check_codes(capacity, &meta, codes.iter().copied())?;
         manifests.push(meta);
     }
     ensure!(order.get() == Some(ExpertTileOrder::InputMajor), "GLM Flash requires input-major FITQ");
@@ -445,7 +440,6 @@ fn rtx_for_rows(
         devices,
         policy,
         requests: requests.into_iter().map(|(name, n)| Ok((name, usize::try_from(n)?))).collect::<Result<_>>()?,
-        int8_codes: codes.into_iter().collect(),
     })
 }
 
@@ -1082,9 +1076,7 @@ pub fn routed_programs(view: &CheckpointView) -> Result<Option<SlotPrograms>> {
     if fitq2_layer_codes(view)?.is_empty() {
         return Ok(None);
     }
-    let programs = fitq2_routed_programs(view, true)?;
-    programs.class.check_family("glm5_flash")?;
-    Ok(Some(programs))
+    Ok(Some(fitq2_routed_programs(view, true)?))
 }
 
 pub(crate) fn routed_layers<'a>(
@@ -1233,7 +1225,6 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
             decode,
             usize::try_from(decode_rows)?,
         )?;
-        // Which codes a slot package decodes at INT8 is for its installed programs to say (`exl3_workspace_with_decode`).
     }
     if decode.opt_in().core.dense() {
         check_stack_signs(&dense)?;
@@ -2118,7 +2109,6 @@ mod tests {
         let report = plan(Request::CORE_INT8, 128)?;
         assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
         assert!(!report.fits && !report.placement_supported && !report.executable());
-        // Which codes decode at INT8 is for the installed programs to say; this plan has none.
         assert_eq!(plan(Request::INT8, 64)?.runtime, Some(RuntimeStatus::Planned));
         assert_eq!(plan(Request::INT8, 128)?.runtime, Some(RuntimeStatus::Planned));
 
@@ -2519,9 +2509,9 @@ mod tests {
         // 1. The slot class of each code mix + exact staging accounting.
         for (label, layer_codes, expected_programs, expected_slot_counts) in [
             (
-                "flat-fq2-class-L-c6",
+                "flat-fq2-class-M-c6",
                 &[&["fq2"][..], &["fq2"][..]][..],
-                SlotPrograms { class: SlotClass::L, c6_decode: true },
+                SlotPrograms { class: SlotClass::M, c6_decode: true },
                 [1usize, 1],
             ),
             (
@@ -2531,15 +2521,15 @@ mod tests {
                 [2, 1],
             ),
             (
-                "3-code-class-L-c6-hetero",
+                "3-code-class-M-c6-hetero",
                 &[&["fq1p25", "fq1p75", "fq2"][..], &["fq2"][..]][..],
-                SlotPrograms { class: SlotClass::L, c6_decode: true },
+                SlotPrograms { class: SlotClass::M, c6_decode: true },
                 [3, 1],
             ),
             (
-                "low-bit-pair-class-L-c6",
+                "low-bit-pair-class-M-c6",
                 &[&["fq1p25", "fq2"][..], &["fq1p25", "fq2"][..]][..],
-                SlotPrograms { class: SlotClass::L, c6_decode: true },
+                SlotPrograms { class: SlotClass::M, c6_decode: true },
                 [2, 2],
             ),
             (
@@ -2551,13 +2541,13 @@ mod tests {
             (
                 "glm53f-fisher-extreme-triples",
                 &[&["fq2p5", "fq3", "fq3p5"][..], &["fq4", "fq4p5", "fq5"][..]][..],
-                SlotPrograms { class: SlotClass::H, c6_decode: false },
+                SlotPrograms { class: SlotClass::X, c6_decode: false },
                 [3, 3],
             ),
             (
-                "4-code-class-H-c6",
+                "4-code-class-X-with-fq6",
                 &[&["fq1", "fq2", "fq3", "fq6"][..], &["fq1", "fq6"][..]][..],
-                SlotPrograms { class: SlotClass::H, c6_decode: true },
+                SlotPrograms { class: SlotClass::X, c6_decode: false },
                 [4, 2],
             ),
             (
@@ -2567,9 +2557,9 @@ mod tests {
                 [4, 1],
             ),
             (
-                "hetero-pairs-trigger-slots-class-H",
+                "hetero-pairs-trigger-slots-class-X",
                 &[&["fq2", "fq3"][..], &["fq4", "fq6"][..]][..],
-                SlotPrograms { class: SlotClass::H, c6_decode: true },
+                SlotPrograms { class: SlotClass::X, c6_decode: false },
                 [2, 2],
             ),
         ] {

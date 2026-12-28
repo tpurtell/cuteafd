@@ -9,7 +9,7 @@ use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, fitq2_layer_codes, plan_routed_staging, rank_arena_layout, routed_slices,
+        ExpertTileOrder, plan_routed_staging, rank_arena_layout, routed_slices,
         verify_fitq2_ep_expert_block,
     },
     plan::checkpoint::CheckpointView,
@@ -28,9 +28,6 @@ pub struct Rtx<'a> {
     pub policy: RoutedPrograms,
     /// Physical scratch owners and FP32 output, named by the RTX executor.
     pub requests: Vec<(String, usize)>,
-    /// The expert codes that the installed INT8 decode programs were asked about and decode
-    /// ([`RoutedPrograms::check_codes`]). Admission takes fq5 and fq5p5 at INT8 only from here.
-    pub int8_codes: Vec<usize>,
 }
 
 /// The default is a card without expert layers.
@@ -586,25 +583,6 @@ pub fn plan_push<'i>(
     admit(input, process, &*price)
 }
 
-/// Refuses INT8 decode for expert codes without a program body, by name. [`admit_target`] asks it for every admission.
-/// Only slot class X's program has bodies for fq5 and fq5p5 (#1193), so these need an answer from the installed
-/// programs: `installed` holds the codes those decode.
-fn check_decode_codes(view: &CheckpointView, decode: Policy, installed: &[usize]) -> Result<()> {
-    if decode == Policy::Exact {
-        return Ok(());
-    }
-    view.fitq2().context("GLM Flash FITQ 2.0 manifest missing")?.a8.require_a8()?;
-    let decode = fitq_decode::Decode {
-        core: Policy::Exact,
-        routed: decode,
-    };
-    // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
-    for codes in fitq2_layer_codes(view)?.values() {
-        decode.check_tiers(&codes.iter().copied().filter(|code| !installed.contains(code)).collect::<Vec<_>>())?;
-    }
-    Ok(())
-}
-
 fn admit_target<'a>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
@@ -666,7 +644,7 @@ fn admit_target_with_static<'a>(
             routed: Policy::Int8,
         }
         .check_routed_rows(usize::try_from(input.decode_rows)?)?;
-        check_decode_codes(view, rtx.policy.decode, &rtx.int8_codes)?;
+        view.fitq2().context("GLM Flash FITQ 2.0 manifest missing")?.a8.require_a8()?;
     }
     let routed_policy = programs.map_or(rtx.policy, |p| RoutedPrograms { c6_decode: p.c6_decode, ..rtx.policy });
     let has_static_override = static_override.is_some();
@@ -788,7 +766,6 @@ mod tests {
                 devices: &[0],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 1), ("output".into(), 1)],
-                int8_codes: vec![],
             },
             process,
         )
@@ -820,7 +797,6 @@ mod tests {
                 devices: &[1, 1],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                int8_codes: vec![],
             },
             None,
         )
@@ -846,7 +822,6 @@ mod tests {
                 devices: &[0, 1],
                 policy: Policy::Exact.into(),
                 requests: vec![("scratch".into(), 256), ("output".into(), 256)],
-                int8_codes: vec![],
             },
             None,
         )
@@ -919,7 +894,6 @@ mod tests {
                     devices: &[1, 0],
                     policy: Policy::Exact.into(),
                     requests: vec![],
-                    int8_codes: vec![],
                 },
                 process,
             )?;
@@ -1007,7 +981,6 @@ mod tests {
                         ("scratch".into(), requests[0]),
                         ("output".into(), requests[1]),
                     ],
-                    int8_codes: vec![],
                 },
                 process,
             )?;
@@ -1198,7 +1171,6 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                    int8_codes: vec![],
                 };
                 let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 process.encoders = vec![EncoderPlacement {
@@ -1258,7 +1230,6 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                    int8_codes: vec![],
                 };
                 let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 Ok(admit_rtx(view, input, 188, rtx, process)?.0)
@@ -1316,7 +1287,6 @@ mod tests {
                     devices: &[0, 1][..ranks],
                     policy: Policy::Exact.into(),
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                    int8_codes: vec![],
                 };
                 let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
                 let (admitted, plans) = admit_rtx(view, input, 188, rtx, process)?;
@@ -1385,7 +1355,6 @@ mod tests {
                 devices: &[0, 1],
                 policy: int8,
                 requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                int8_codes: vec![],
             },
             process.clone(),
         ).map(|(admitted, _)| admitted);
@@ -1415,7 +1384,6 @@ mod tests {
                     devices: &[0, 1],
                     policy: int8,
                     requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                    int8_codes: vec![],
                 },
                 process.clone(),
             )
@@ -1423,59 +1391,6 @@ mod tests {
         wide(128)?;
         let err = wide(129).err().context("accepted decode_rows=129 with routed INT8 decode")?;
         assert!(err.to_string().contains("DECODE_ROWS is 129"), "{err:#}");
-        Ok(())
-    }
-
-    /// Callers of the admission that never went through the mount get the same refusal.
-    #[test]
-    fn glmf_fitq2_admission_refuses_int8_decode_of_codes_without_a_body() -> Result<()> {
-        use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
-        use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{SlotClass, SlotKernel}};
-        for (codes, unasked) in [
-            (&["fq4", "fq4p5", "fq6"][..], &[][..]),
-            (&["fq4", "fq4p5", "fq5"][..], &[FITQ_Q3K5][..]),
-            (&["fq5", "fq5p5", "fq6"][..], &[FITQ_Q3K5, FITQ_Q3K5P5][..]),
-        ] {
-            let dir = tempfile::tempdir()?;
-            // Only the second layer has the codes in question, so every layer has to be asked about.
-            generate_fixture_with_codes(dir.path(), 512, 8192, 0, None, &[&["fq4"], codes], &[])?;
-            let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-            let view = source.checkpoint().view.as_ref().unwrap();
-            let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-            for ranks in 1..=2 {
-                let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
-                input.spark_ranks = 0;
-                input.prefill_lanes = 1;
-                input.decode_rows = 64;
-                input.drafter_bytes = 0;
-                input.drafter_weights = ResidentWeights(0);
-                input.experts.clear();
-                input.expert_workspace = 0;
-                input.tp2_workspace = [0; 2];
-                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-                let class = |class| SlotKernel::A8Decode.menu(class).to_vec();
-                // What the installed INT8 programs decode: nothing is known, class H's program, class X's.
-                for (decode, int8_codes) in [(Policy::Exact, vec![]), (Policy::Int8, vec![]), (Policy::Int8, class(SlotClass::H)),
-                    (Policy::Int8, class(SlotClass::X))] {
-                    let int8 = unasked.iter().all(|code| int8_codes.contains(code));
-                    let rtx = || Rtx {
-                        int8_codes: int8_codes.clone(),
-                        devices: &[3, 1][..ranks],
-                        policy: RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false },
-                        requests: vec![("scratch".into(), 4 << 20), ("output".into(), 2 << 20)],
-                    };
-                    let admitted = admit_rtx(view, input.clone(), 188, rtx(), process.clone()).map(|_| ());
-                    let label = format!("{codes:?} at {decode:?} with programs for {int8_codes:?}, {ranks} RTX");
-                    if int8 || decode == Policy::Exact {
-                        admitted.context(label)?;
-                        continue;
-                    }
-                    let error = admitted.err().with_context(|| format!("accepted {label}"))?;
-                    assert!(error.is::<fitq_decode::NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"),
-                        "{label}: {error:#}");
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1489,13 +1404,13 @@ mod tests {
         // Include the widest routed triple from the GLM Flash Fisher allocation.
         for (label, layer0_codes, layer0_markers, expected_c6) in [
             (
-                "slots-L-c6",
+                "slots-M-c6",
                 &["fq1p25", "fq1p75", "fq2"][..],
                 &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..],
                 true,
             ),
             (
-                "slots-H-generic",
+                "slots-X-generic",
                 &["fq4", "fq4p5", "fq5"][..],
                 &[4, FITQ_Q3K4P5, FITQ_Q3K5][..],
                 false,
@@ -1544,7 +1459,6 @@ mod tests {
                             ("scratch".into(), requests[0]),
                             ("output".into(), requests[1]),
                         ],
-                        int8_codes: vec![],
                     },
                     process,
                 )?;

@@ -151,11 +151,9 @@ _SLOT_POINTERS = ("rotation_input_ptr", "rotation_gate", "rotation_up",
                   "up_suh_ptr", "trellis_lut_ptr")
 _SLOT_SCALARS = ("total_experts", "active_m", "grid_x", *(f"tier{s}_code" for s in range(4)),
                  *(f"tier{s}_{p}_experts" for p in ("gate", "up", "fc2") for s in range(4)), "route_num_experts")
-_MENUS = {"L": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325),
-          "M": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235),
-          "H": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1046),
+_MENUS = {"M": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235),
           "X": (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235, 4, 10345, 1035, 10355, 1046)}
-_MASKS = {"L": 0xFF, "M": 0x3FF, "H": 0x3FF | 1 << 10 | 1 << 11 | 1 << 14, "X": 0x7FFF}
+_MASKS = {"M": 0x3FF, "X": 0x7FFF}
 
 
 _EXL3 = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
@@ -233,12 +231,12 @@ def _info_words(output: Path) -> list[int]:
 
 
 @pytest.mark.parametrize("compute,cls,tile,geometry", [
-    ((12, 1), "H", "input_major", dict(hidden=2048, intermediate=128, experts=128, capacity=64, topk=8)),
-    ((12, 1), "L", "input_major", dict(hidden=1536, intermediate=3584, experts=512, capacity=16, topk=10,
+    ((12, 1), "X", "input_major", dict(hidden=2048, intermediate=128, experts=128, capacity=64, topk=8)),
+    ((12, 1), "M", "input_major", dict(hidden=1536, intermediate=3584, experts=512, capacity=16, topk=10,
                                        activation="clamped_relu2", swiglu_limit=16.0)),
-    ((12, 0), "H", "input_major", dict(hidden=2048, intermediate=512, experts=256, capacity=64, topk=8)),
+    ((12, 0), "X", "input_major", dict(hidden=2048, intermediate=512, experts=256, capacity=64, topk=8)),
     ((12, 0), "M", "n64_major", dict(hidden=4096, intermediate=1024, experts=288, capacity=1, topk=8)),
-    ((12, 0), "L", "input_major", dict(hidden=1536, intermediate=3584, experts=768, capacity=16, topk=10,
+    ((12, 0), "M", "input_major", dict(hidden=1536, intermediate=3584, experts=768, capacity=16, topk=10,
                                        activation="clamped_relu2", swiglu_limit=16.0)),
 ])
 def test_slot_class_export_records_its_class_and_writes_slot_info_words(
@@ -270,29 +268,8 @@ def test_slot_class_export_records_its_class_and_writes_slot_info_words(
     assert words[:7] == [4, manifest["hidden"], manifest["intermediate"], manifest["experts"],
                          manifest["capacity"], manifest["top_k"], 4]
     assert words[7:11] == [44, 20, len(total["pointer_slots"]), len(total["scalar_slots"])]
-    assert words[11:15] == [{"L": 1, "M": 2, "H": 3}[cls], _MASKS[cls], 0 if tile == "input_major" else 1, 1]
+    assert words[11:15] == [{"M": 2, "X": 4}[cls], _MASKS[cls], 0 if tile == "input_major" else 1, 1]
     assert words[15] == (2 if compute == (12, 1) else 4)
-
-
-@pytest.mark.parametrize("hidden,intermediate,experts,topk", [(1536, 768, 512, 16), (4096, 2048, 512, 8)])
-@pytest.mark.parametrize("capacity", [1, 16, 64])
-def test_class_x_decodes_in_int8_in_the_buffers_of_class_h(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden, intermediate, experts, topk, capacity) -> None:
-    """Class X's INT8 decode also serves class H packages of Hy4-flash and GLM Flash, in the workspace those reserve:
-    both classes compile and size their buffers from the same values."""
-    exporter, calls = _slot_exporter(monkeypatch)
-    sized = []
-
-    def make_slot_buffers(launch, *, device, sms):
-        sized.append(sms)
-        return _make_fake_buffers(launch, device=device, sms=sms)
-
-    monkeypatch.setattr(sys.modules["b12x.moe._shared.kernels.w4a16.fitq2_slots"], "make_slot_buffers", make_slot_buffers)
-    x, h = (exporter.export_slots(tmp_path / cls, intermediate, experts, capacity, cls, "a8_decode", hidden=hidden, topk=topk)
-            for cls in "XH")
-    assert [call.pop("slot_class") for call in calls] == ["X", "H"]
-    assert calls[0] == calls[1] and sized[0] == sized[1] and x["buffers"] == h["buffers"]
-    assert (x["fitq2_slots"]["slot_class"], x["fitq2_slots"]["fitq_code_menu"]) == ("X", _MASKS["X"])
 
 
 @pytest.mark.parametrize("compute,path,capacity,options,compiled", [
@@ -308,17 +285,17 @@ def test_every_path_records_its_own_menu_and_the_keys_of_its_form(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute, path, capacity, options, compiled) -> None:
     exporter, calls = _slot_exporter(monkeypatch, compute)
     out = tmp_path / "slots"
-    manifest = exporter.export_slots(out, 512, 256, capacity, "L", path, topk=8, hidden=2048, **options)
+    manifest = exporter.export_slots(out, 512, 256, capacity, "M", path, topk=8, hidden=2048, **options)
     (call,) = calls
     prefill = path.endswith("_prefill")
     assert {key: call[key] for key in compiled} == compiled
     assert (call["a8_decode"], call.get("warp_specialized", False), call["moe_block_size"]) == (
         False, prefill, 64 if prefill else 8)
     slots = manifest["fitq2_slots"]
-    menu = list(_MENUS["L"])[:7] if options.get("slot_kernel") == "c6" else list(_MENUS["L"])
+    menu = list(_MENUS["M"])[:7] if options.get("slot_kernel") == "c6" else list(_MENUS["M"])
     assert (slots["path"], slots["menu"], slots.get("kernel")) == (path, menu, options.get("slot_kernel"))
-    assert manifest["bits"] == list(_MENUS["L"]), "the package's class"
-    assert _info_words(out)[11:] == [1, 0x7F if len(menu) == 7 else 0xFF, 0, 1, 4]
+    assert manifest["bits"] == list(_MENUS["M"]), "the package's class"
+    assert _info_words(out)[11:] == [2, 0x7F if len(menu) == 7 else 0x3FF, 0, 1, 4]
     form = {key: manifest[key] for key in ("activations", "a8_decode", "warp_specialized", "route_block",
                                            "ws_dynamic_tiles") if key in manifest}
     expected = {"activations": "a8"} if path.startswith("a8_") else {}
@@ -339,43 +316,37 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
     base = dict(topk=8, hidden=2048)
     for args, kwargs, message in [
         ((512, 256, 16, "Y", "a8_decode"), {}, "slot class"),
-        ((512, 256, 16, "X", "a8_decode"), dict(package_class="M"), "class M hold no a8_decode program of class X"),
-        ((512, 256, 8, "X", "a16_decode"), dict(package_class="H", slot_kernel="generic"), "class H hold no a16_decode"),
-        ((512, 256, 8, "H", "decode"), {}, "slot path"),
-        ((512, 256, 16, "H", "a8_decode"), dict(tile_order="k64"), "tile order"),
-        ((512, 256, 80, "H", "a8_decode"), {}, "INT8 decode requires capacities"),
-        ((512, 256, 16, "H", "a8_decode"), dict(output_dtype="bf16"), "INT8 decode requires SM120 FP32"),
-        ((512, 4, 16, "H", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
-        ((512, 256, 129, "H", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
-        ((512, 256, 128, "H", "a16_prefill"), {}, "129..4096 rows"),
-        ((512, 256, 8, "H", "a16_decode"), {}, "names its kernel"),
-        ((512, 256, 256, "H", "a16_prefill"), dict(slot_kernel="c6"), "names its kernel"),
-        ((512, 256, 256, "H", "a16_prefill"), dict(shared_fc1_rotation=True), "INT8 prefill option"),
-        ((512, 256, 8, "H", "a16_decode"), dict(slot_kernel="c6", ws_dynamic_tiles=True), "prefill option"),
+        ((512, 256, 8, "X", "decode"), {}, "slot path"),
+        ((512, 256, 16, "X", "a8_decode"), dict(tile_order="k64"), "tile order"),
+        ((512, 256, 80, "X", "a8_decode"), {}, "INT8 decode requires capacities"),
+        ((512, 256, 16, "X", "a8_decode"), dict(output_dtype="bf16"), "INT8 decode requires SM120 FP32"),
+        ((512, 4, 16, "X", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
+        ((512, 256, 129, "X", "a16_decode"), dict(slot_kernel="generic"), "1..128 rows"),
+        ((512, 256, 128, "X", "a16_prefill"), {}, "129..4096 rows"),
+        ((512, 256, 8, "X", "a16_decode"), {}, "names its kernel"),
+        ((512, 256, 256, "X", "a16_prefill"), dict(slot_kernel="c6"), "names its kernel"),
+        ((512, 256, 256, "X", "a16_prefill"), dict(shared_fc1_rotation=True), "INT8 prefill option"),
+        ((512, 256, 8, "X", "a16_decode"), dict(slot_kernel="c6", ws_dynamic_tiles=True), "prefill option"),
     ]:
         with pytest.raises(ValueError, match=message):
             exporter.export_slots(tmp_path / "x", *args, **base, **kwargs)
     # A slot manifest without version 4 or with bits other than its menu never reaches the bridge.
-    manifest = exporter.export_slots(tmp_path / "z", 512, 256, 16, "H", "a8_decode", **base)
-    for bad in ({"native_info_version": 2}, {"bits": [4, 1046]}):
+    manifest = exporter.export_slots(tmp_path / "z", 512, 256, 16, "X", "a8_decode", **base)
+    for bad in ({"native_info_version": 2}, {"bits": [4, 1046]}, {"bits": list(_MENUS["M"])}):
         with pytest.raises(ValueError, match="native info version 4"):
             exporter.write_bridge(tmp_path / "z", {**manifest, **bad})
-    # The INT8 decode of class X in a class H package (#1193) records the package's bits.
-    manifest = exporter.export_slots(tmp_path / "xh", 512, 256, 16, "X", "a8_decode", package_class="H", **base)
-    from _fitq_aot import FITQ_SLOT_CLASSES
-    assert manifest["bits"] == list(FITQ_SLOT_CLASSES["H"]) and manifest["fitq2_slots"]["slot_class"] == "X"
     spark, _ = _slot_exporter(monkeypatch, (12, 1))
     with pytest.raises(ValueError, match="SM121 BF16"):
-        spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a8_decode", **base)
+        spark.export_slots(tmp_path / "w", 512, 256, 16, "M", "a8_decode", **base)
     with pytest.raises(ValueError, match="SM120 coordinator programs"):
-        spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a16_decode", slot_kernel="c6", **base)
+        spark.export_slots(tmp_path / "w", 512, 256, 16, "M", "a16_decode", slot_kernel="c6", **base)
     # A pin whose programs take their arguments in another order never reaches a package.
     other, _ = _slot_exporter(monkeypatch, pointers=(*_SLOT_POINTERS[1::-1], *_SLOT_POINTERS[2:]))
     with pytest.raises(ValueError, match="takes other runtime arguments"):
-        other.export_slots(tmp_path / "v", 512, 256, 16, "H", "a8_decode", **base)
+        other.export_slots(tmp_path / "v", 512, 256, 16, "X", "a8_decode", **base)
     old, _ = _slot_exporter(monkeypatch, pin_has_slots=False)
     with pytest.raises(ValueError, match="newer SparkInfer pin"):
-        old.export_slots(tmp_path / "y", 512, 256, 16, "H", "a8_decode", **base)
+        old.export_slots(tmp_path / "y", 512, 256, 16, "X", "a8_decode", **base)
     # Routed FITQ 2.0 experts have no two-tier export.
     with pytest.raises(ValueError, match="export as slot programs only"):
         exporter.export(tmp_path / "pair", 512, 256, 16, (4, 1046), "packed", codebook="fitq", **base)
@@ -399,20 +370,20 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
     for name, text in {
         "fitq2_slots.py": 'FITQ2_CODE_LADDER = ("fq1", "fq2", "fq3", "fq6")',
         "fitq2_routed_a8_decode.py": 'A8R_CODES = ("fq1", "fq2")',
-        "fitq2_slots_a8_decode.py": 'A8S_CLASSES: dict = {"L": A8R_CODES[:1], "H": A8R_CODES}',
+        "fitq2_slots_a8_decode.py": 'A8S_CLASSES: dict = {"M": A8R_CODES[:1], "X": A8R_CODES}',
         "fitq2_slots_a16_decode.py": 'A16G_MARKERS: dict = {"fq1": 20100, "fq2": 2020, "fq3": 2030, "fq6": 1046}\n'
-                                     'A16G_CLASSES: dict = {"L": A16G_CODES[:2]}',
-        "fitq2_slots_c6_decode.py": '_LOW_KINDS = ("fq1",)\nC6S_CLASSES = {"L": _LOW_KINDS + ("fq3", "fq2")}',
-        "fitq2_slots_ws_a8.py": 'WS8S_CLASSES = {"L": ("fq1", "fq6")}',
-        "fitq2_slots_ws_a16.py": 'WS16S_CLASSES = {"L": ("fq2",)}',
+                                     'A16G_CLASSES: dict = {"M": A16G_CODES[:2]}',
+        "fitq2_slots_c6_decode.py": '_LOW_KINDS = ("fq1",)\nC6S_CLASSES = {"M": _LOW_KINDS + ("fq3", "fq2")}',
+        "fitq2_slots_ws_a8.py": 'WS8S_CLASSES = {"M": ("fq1", "fq6")}',
+        "fitq2_slots_ws_a16.py": 'WS16S_CLASSES = {"M": ("fq2",)}',
     }.items():
         (w4a16 / name).write_text(text + "\n")
     assert caps.routed_fitq2_slot_menus(tmp_path) == {
-        ("a8_decode", None): {"L": ([20100], 1), "H": ([20100, 2020], 3)},
-        ("a16_decode", "c6"): {"L": ([20100, 2030, 2020], 7)},
-        ("a16_decode", "generic"): {"L": ([20100, 2020], 3)},
-        ("a8_prefill", None): {"L": ([20100, 1046], 9)},
-        ("a16_prefill", None): {"L": ([2020], 2)},
+        ("a8_decode", None): {"M": ([20100], 1), "X": ([20100, 2020], 3)},
+        ("a16_decode", "c6"): {"M": ([20100, 2030, 2020], 7)},
+        ("a16_decode", "generic"): {"M": ([20100, 2020], 3)},
+        ("a8_prefill", None): {"M": ([20100, 1046], 9)},
+        ("a16_prefill", None): {"M": ([2020], 2)},
     }
 
     pinned = ROOT / "third_party/sparkinfer"
@@ -420,16 +391,13 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
         pytest.skip("the pinned SparkInfer tree predates the slot kernels of all four paths")
     menus = caps.routed_fitq2_slot_menus(pinned)
     monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
-    from _fitq_aot import FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES
-    # The INT8 decode's menu names the class. It and C6 have no fq5 in class H; every other program has.
+    from _fitq_aot import FITQ_SLOT_CLASSES
+    # The INT8 decode's menu names the class.
     int8 = menus["a8_decode", None]
-    assert tuple(int8) == FITQ_SLOT_A8_DECODE_CLASSES
     assert {name: tuple(menu) for name, (menu, _) in int8.items()} == FITQ_SLOT_CLASSES
     for kernel, classes in menus.items():
-        narrow = kernel[0] == "a8_decode" or kernel[1] == "c6"
-        assert list(classes) == ["L", "M", "H"] + ([] if kernel[1] == "c6" else ["X"])
+        assert list(classes) == (["M"] if kernel[1] == "c6" else ["M", "X"])
         assert all(mask.bit_count() == len(set(menu)) for menu, mask in classes.values())
-        assert (1035 in classes["H"][0]) != narrow and 10355 not in classes["H"][0]
         assert "X" not in classes or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
 
 
@@ -450,7 +418,7 @@ def test_native_slots(tmp_path, monkeypatch, cls, class_id, path, rows, kernel):
 
 @pytest.mark.parametrize("path,options", [
     ("a8_decode", {}), ("a8_prefill", {}), ("a16_decode", dict(slot_kernel="c6")),
-    ("a16_prefill", dict(tile_order="n64_major")), ("a16_prefill", dict(package_class="mcg")),
+    ("a16_prefill", dict(tile_order="n64_major")),
 ])
 def test_native_slots_reject_incompatible_forms(tmp_path, monkeypatch, path, options):
     exporter, calls = _slot_exporter(monkeypatch)

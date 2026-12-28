@@ -130,9 +130,9 @@ def entries_for(repo, matrix, scope):
                 entries.append(dict(name=f'qwen4-moe-fitq-export-tp{world}', family='qwen4_moe',
                                     fitq_packages=packages, set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         if payload.get('export_glmf_fitq2') is True:
-            # The 4bpw cal-v5 and auto targets both use H (X for INT8 decode), on the cards and the Sparks.
+            # The 4bpw cal-v5 and auto targets both use class X, on the cards and the Sparks.
             registry = scopes_module(repo)._load_fitq_aot_registry()
-            target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']]}-fitq"
+            target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES['X']]}-fitq"
             for world in FITQ_ENGINE_WORLDS['glmf']:
                 entries.append(dict(name=f'glmf-fitq2-export-tp{world}', family='glm5_flash',
                                     coordinator_only=[target], spark_experts=target,
@@ -202,13 +202,13 @@ FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K3', '97ce732c66a3cae471ae1bafd055af9a95547ac1'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
-        ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
+        ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
 }
 # The two Ling-3.3 activation geometries share the routed slot class of each
 # published width map (scripts/tests/fixtures/fitq2-core-codes.json).
 LING33_OFFLINE_SLOTS = {
     ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'M',
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'H',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'X',
 }
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
@@ -321,10 +321,9 @@ def tokens(value):
 
 
 def qwen4_fitq_packages(repo):
-    """The FITQ 2.0 slot package of every class Qwen4 MoE has."""
+    """The FITQ 2.0 slot package of every class, for Qwen4 MoE."""
     registry = scopes_module(repo)._load_fitq_aot_registry()
-    return sorted(f'qwen4moe:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq'
-                  for menu in registry.fitq_slot_classes('qwen4moe').values())
+    return sorted(f'qwen4moe:exl3-k{tag}-fitq' for tag in registry.FITQ_SLOT_TAGS.values())
 
 
 def fitq_worlds(packages, family):
@@ -351,15 +350,15 @@ def fitq_slot_packages(repo, experts):
         if not kind.endswith('-fitq'):
             continue
         tag = kind.removeprefix('exl3-k').removesuffix('-fitq')
-        name, menu = next(((name, menu) for name, menu in registry.fitq_slot_classes(geometry).items()
+        name, menu = next(((name, menu) for name, menu in registry.FITQ_SLOT_CLASSES.items()
                            if registry.FITQ_SLOT_TAGS[menu] == tag), (None, None))
-        require(name is not None, f'{item} is not a FITQ 2.0 slot package of {geometry}')
+        require(name is not None and geometry in registry.FITQ_SLOT_GEOMETRIES,
+                f'{item} is not a FITQ 2.0 slot package of {geometry}')
         packager = packager or expert_packager(repo)
         # Every rank width of a role has the same programs; only their options differ.
         result[item] = dict(geometry=geometry, bits=list(menu), programs={role: [
             f'm{capacity}' + (f'-{schedule}' if schedule else '') for capacity, schedule, _ in packager['slot_exports'](
-                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES,
-                a8_decode=registry.fitq_slot_a8_decode(geometry, name, role='spark' if role == 'expert' else role))]
+                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES, a8_decode=True)]
             for role in ('coordinator', 'expert')})
     return result
 

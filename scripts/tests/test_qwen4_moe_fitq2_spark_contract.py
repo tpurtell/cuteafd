@@ -111,11 +111,10 @@ def _build_minimal_qwen4moe_manifest(packager, *, include_compact_core: bool) ->
 def test_package_exl3_aot_qwen4moe_geometry_codebooks_and_worlds(fitq_aot, exl3_packager) -> None:
     assert exl3_packager.GEOMETRIES["qwen4moe"] == (2048, 512, 256, 8)
     assert "qwen4moe" in exl3_packager.FITQ_GEOMETRIES
-    assert list(fitq_aot.fitq_slot_classes("qwen4moe")) == ["L", "M", "H"]
-    for menu in fitq_aot.fitq_slot_classes("qwen4moe").values():
+    for menu in fitq_aot.FITQ_SLOT_CLASSES.values():
         for role in ("coordinator", "spark"):
             exl3_packager.check_codebook("qwen4moe", "fitq", menu, role)
-    for bits in ((2020, 2030), (4, 1046), fitq_aot.FITQ_SLOT_CLASSES["X"]):
+    for bits in ((2020, 2030), (4, 1046)):
         with pytest.raises(ValueError, match="FITQ 2.0 slot packages"):
             exl3_packager.check_codebook("qwen4moe", "fitq", bits, "spark")
     # Pure intermediate TP over I=512 (4 H128 blocks) divides evenly only for 1, 2, 4;

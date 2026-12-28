@@ -23,10 +23,10 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
-    fitq2::slots::{code_kind, SlotClass, SlotKernel},
+    fitq2::slots::SlotKernel,
 };
 use cuteafd_loader_placement::formats::fitq2::{
-    fitq2_layer_codes, plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
+    plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
     RoutedLayerStaging,
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -234,14 +234,7 @@ impl RoutedBank {
                 .require_a8()
                 .context("Ling-3.3-flash INT8 routed experts require a8_block_size=128")?;
         }
-        let codes = fitq2_layer_codes(view)?;
         let routed = catalog.routed_programs(view)?;
-        let mut all_codes: Vec<usize> = codes.values().flatten().copied().collect();
-        all_codes.sort_unstable();
-        all_codes.dedup();
-        if programs.decode == Policy::Int8 {
-            check_int8_codes(routed.class, all_codes.iter().copied())?;
-        }
 
         let capacities = programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let mut packages = Vec::with_capacity(2);
@@ -262,7 +255,6 @@ impl RoutedBank {
                 &card_dir,
                 &capacities,
                 programs,
-                &all_codes,
                 &mut order,
             )?;
             let has_sparks = pkg_root_has_spark_layouts(&pkg_root, sparks)?;
@@ -274,7 +266,6 @@ impl RoutedBank {
                         &pkg_root.join(spark_layout(sparks, rank)),
                         &capacities,
                         programs,
-                        &all_codes,
                         &mut order,
                     )?;
                 }
@@ -480,7 +471,6 @@ fn check_layout_with_int8_fallback(
     dir: &Path,
     capacities: &[u32],
     programs: RoutedPrograms,
-    codes: &[usize],
     order: &mut TileOrder,
 ) -> Result<()> {
     for &capacity in capacities {
@@ -495,42 +485,7 @@ fn check_layout_with_int8_fallback(
             .into());
         }
         layout.check_installed(dir, &export, capacity, kernel, order)?;
-        if kernel == SlotKernel::A8Decode {
-            let meta: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&manifest_path)
-                    .with_context(|| format!("read {}", manifest_path.display()))?,
-            )
-            .with_context(|| format!("parse {}", manifest_path.display()))?;
-            if let Err(err) = programs.check_codes(capacity, &meta, codes.iter().copied()) {
-                return Err(NoInt8(format!("{err:#}")).into());
-            }
-        }
     }
-    Ok(())
-}
-
-fn check_int8_codes(class: SlotClass, codes: impl IntoIterator<Item = usize>) -> Result<()> {
-    // Class H packages carry class X's INT8 decode (covering fq5) on families with class X (`SlotClass::holds`).
-    let effective = if class == SlotClass::H { SlotClass::X } else { class };
-    let menu = SlotKernel::A8Decode.menu(effective);
-    let mut refused = codes
-        .into_iter()
-        .filter(|code| !menu.contains(code))
-        .collect::<Vec<_>>();
-    refused.sort_unstable();
-    refused.dedup();
-    ensure!(
-        refused.is_empty(),
-        NoInt8(format!(
-            "slot class {} INT8 decode has no program for {}",
-            class.name(),
-            refused
-                .iter()
-                .map(|&c| code_kind(c).map_or_else(|| format!("code {c}"), str::to_owned))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    );
     Ok(())
 }
 

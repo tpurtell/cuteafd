@@ -47,12 +47,13 @@ pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
 /// Codes a slot menu has bits for (word 12).
 pub const SLOT_MENU_CODES: usize = 15;
 
-/// Whether a binary's class (word 11) can have this code menu (word 12): only class X, the last one, decodes fq5p5.
+/// Whether a binary's class (word 11: M is 2, X is 4) can have this code menu (word 12): only class X decodes fq5p5.
 /// The loader's class tables are tested against this rule, and the engine compares the exact menu with the manifest.
 pub const fn slot_class_fits_menu(class_id: u32, menu_mask: u32) -> bool {
+    const M: u32 = 2;
     const X: u32 = 4;
     const FQ5P5: u32 = 1 << 13;
-    class_id >= 1 && class_id <= X && menu_mask != 0 && menu_mask >> SLOT_MENU_CODES == 0
+    (class_id == M || class_id == X) && menu_mask != 0 && menu_mask >> SLOT_MENU_CODES == 0
         && (class_id == X) == (menu_mask & FQ5P5 != 0)
 }
 
@@ -576,12 +577,12 @@ mod info_tests {
     /// version in place of concrete tiers, and always ships its separate top-k sum.
     #[test]
     fn slot_native_info_carries_class_menu_and_tile_order() {
-        let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 1, 0xff, 1, 1, 4];
+        let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 2, 0x3ff, 1, 1, 4];
         let info = V41Exl3Info::from_words_for_geometry(base, cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
         assert_eq!((info.tier_count, info.bits), (0, [0; 4]));
-        assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 1, menu_mask: 0xff, tile_order: 1,
+        assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 2, menu_mask: 0x3ff, tile_order: 1,
             abi_version: 1 }));
-        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x20ff), (13, 2), (14, 0), (14, 2),
+        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 1), (11, 3), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x23ff), (13, 2), (14, 0), (14, 2),
             (9, 0), (10, 0), (15, 8)] {
             let mut words = base;
             words[word] = bad;
@@ -593,7 +594,7 @@ mod info_tests {
         let read = |words| V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::HY4_FLASH);
         assert_eq!(read(x).unwrap().slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 4, menu_mask: 0x7fff,
             tile_order: 0, abi_version: 1 }));
-        for (word, bad) in [(11, 3), (11, 5), (12, 0x5fff)] {
+        for (word, bad) in [(11, 2), (11, 3), (11, 5), (12, 0x5fff)] {
             let mut words = x;
             words[word] = bad;
             assert!(read(words).is_err(), "word {word} = {bad}");

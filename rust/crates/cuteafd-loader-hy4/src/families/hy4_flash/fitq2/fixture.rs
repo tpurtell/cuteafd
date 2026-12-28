@@ -3,7 +3,7 @@ use std::path::Path;
 
 use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes};
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
-use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
+use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use cuteafd_loader_plan::plan::fitq_bank::offline_capacity_manifest;
 use serde_json::{json, Value};
@@ -372,7 +372,7 @@ pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks:
 fn export(routed: SlotPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
     assert!(matches!(routed, _), "Hy4-flash has slot programs only");
     let c6 = kernel == SlotKernel::C6Decode;
-    if kernel.prefill() != (capacity > 128) || c6 && (spark || capacity > 80) { return None; }
+    if kernel.prefill() != (capacity > 128) || c6 && (spark || capacity > 80) || !kernel.serves(routed.class) { return None; }
     static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
     let recorded = RECORDED.get_or_init(recorded_exports);
     let a8_decode = kernel == SlotKernel::A8Decode;
@@ -403,8 +403,7 @@ fn export(routed: SlotPrograms, width: usize, spark: bool, capacity: u32, kernel
         if a8_decode { manifest["a8_decode"] = true.into(); }
         else { manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark}); }
     }
-    // The INT8 decode of a class H package is class X's.
-    let class = if a8_decode && routed.class == SlotClass::H { SlotClass::X } else { routed.class };
+    let class = routed.class;
     manifest["native_info_version"] = cuteafd_ffi::SLOT_NATIVE_INFO_VERSION.into();
     manifest["fitq2_slots"] = json!({"abi_version":1, "slot_count":4, "slot_class":class.name(), "menu":kernel.menu(class),
         "fitq_code_menu":kernel.menu_mask(class), "tile_order":"input_major", "path":kernel.path()});

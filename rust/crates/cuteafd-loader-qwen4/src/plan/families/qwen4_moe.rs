@@ -523,9 +523,7 @@ fn checkpoint_fitq_slots(checkpoint: &Checkpoint) -> anyhow::Result<Option<SlotP
     if codes.is_empty() {
         return Ok(None);
     }
-    let slots = fitq2_routed_programs_of(&codes, true)?;
-    slots.class.check_family("qwen4_moe")?;
-    Ok(Some(slots))
+    Ok(Some(fitq2_routed_programs_of(&codes, true)?))
 }
 
 fn mc_package(fitq_slots: Option<SlotPrograms>, bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {

@@ -507,9 +507,9 @@ def opt_in_jobs(scope="all"):
                     "--fitq-a8-decode", "--fitq-a8-decode-families", "glm54"]))
     result.append(("vision-tower-glm54", "export_b12x_vision_aot.py",
                    ["--capability", "120", "--group", "tower", "--tower", "glm54"]))
-    # GLM-5.4's experts have GLM 5.3's shapes: slot class M holds the 3-bit package, H the 4-bit one.
+    # GLM-5.4's experts have GLM 5.3's shapes: slot class M holds the 3-bit package, X the 4-bit one.
     slots = load_file("comparison_fitq", ROOT / "python/tools/lib/_fitq_aot.py").FITQ_SLOT_CLASSES
-    for name in ("M", "H"):
+    for name in ("M", "X"):
         args = ["--geometry", "glm", "--capacities", EXL3_CAPACITIES,
                 "--bits", ",".join(map(str, slots[name])), "--codebook", "fitq"]
         result.append((f"exl3-glm54-{name}", "package_exl3_aot.py", args))
@@ -837,8 +837,7 @@ def _export_exl3(extra, output, compute=None):
     a8_decode = "--fitq-a8-decode" in extra
     # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
     slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
-    if a8_decode and (role != "coordinator" or compact
-                      or not (slot_class and package.fitq_slot_a8_decode(geometry, slot_class))):
+    if a8_decode and (role != "coordinator" or compact or not package.supports_a8_decode(geometry, role, bits)):
         raise ValueError("--fitq-a8-decode requires a coordinator FITQ 2.0 slot class with INT8 decode")
     if compact:
         if len(bits) != 2:

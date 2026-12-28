@@ -3081,9 +3081,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         check_decode(args.fitq_decode, args.resolved_decode_rows())?;
-        if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()) {
-            args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
-        }
     }
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);

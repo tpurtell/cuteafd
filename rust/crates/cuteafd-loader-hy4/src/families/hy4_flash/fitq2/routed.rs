@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
-use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
@@ -64,15 +64,15 @@ pub struct RoutedBank {
     /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
     /// [`Self::spark_workspace`] bounds what they allocate.
     pub sparks_installed: bool,
-    /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do. Only the placement decides whether
-    /// the Sparks hold experts at all, so [`Self::check_spark_layers`] refuses after it.
+    /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do: an INT8 decode program is missing
+    /// or broken. Only the placement decides whether the Sparks hold experts at all, so [`Self::check_spark_layers`]
+    /// refuses after it.
     pub spark_decode_refusal: Option<String>,
 }
 
 impl RoutedBank {
     pub fn open(view: &CheckpointView, catalog: &Catalog, launch: &RoutedRequest<'_>) -> Result<Self> {
-        let routed = installed_programs(catalog.routed_programs()?,
-            |name| Ok(package_root_beside(launch.programs, name)?.is_dir()))?;
+        let routed = catalog.routed_programs()?;
         let RoutedRequest { cards, sparks, rows, decode_rows, .. } = *launch;
         ensure!(matches!(cards, 1 | 2), "Hy4-flash FITQ 2.0 experts run on 1 or 2 cards, not on {cards}");
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
@@ -118,12 +118,9 @@ impl RoutedBank {
         }
         let card = layout(routed, cards, false);
         card.check_bank(&card_dir, &capacities, card_prefill, &mut order)?;
-        let codes = || catalog.experts.values().flat_map(|layer| layer.codes());
         for capacity in programs.capacities(ladder, rows)? {
             if !programs.c6(capacity) && !programs.a8_decode(capacity) && capacities.contains(&capacity) { continue; }
-            let export = card.check_installed(&card_dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity),
-                &mut order)?;
-            programs.check_codes(capacity, &export, codes())?;
+            card.check_installed(&card_dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), &mut order)?;
         }
         if sparks_installed {
             for dir in spark_dirs() {
@@ -134,19 +131,18 @@ impl RoutedBank {
         let mut bank = Self { package, routed, cards, sparks, rows, programs, missing_card_a8, spark_prefill, tile_order,
             sparks_installed, spark_decode_refusal: None };
         if sparks_installed && launch.decode == Policy::Int8 {
-            bank.spark_decode_refusal = bank.check_spark_decode(&mut order, codes).err().map(|error| format!("{error:#}"));
+            bank.spark_decode_refusal = bank.check_spark_decode(&mut order).err().map(|error| format!("{error:#}"));
         }
         Ok(bank)
     }
 
-    /// The INT8 decode programs of every Spark, against the `codes` of the checkpoint.
-    fn check_spark_decode<I: Iterator<Item = usize>>(&self, order: &mut TileOrder, codes: impl Fn() -> I) -> Result<()> {
-        let codes = codes().collect();
+    /// The INT8 decode programs of every Spark.
+    fn check_spark_decode(&self, order: &mut TileOrder) -> Result<()> {
         (0..self.sparks).try_for_each(|rank| layout(self.routed, self.sparks, true)
-            .check_int8_decode(&self.spark_dir(rank), self.rows, self.spark_programs(), &codes, order))
+            .check_int8_decode(&self.spark_dir(rank), self.rows, self.spark_programs(), order))
     }
 
-    /// Refuses a placement with expert `layers` on Sparks whose programs can't decode them in INT8. The cards alone run
+    /// Refuses a placement with expert `layers` on Sparks whose layouts lack an INT8 decode program. The cards alone run
     /// with such a build.
     pub fn check_spark_layers(&self, layers: usize) -> Result<()> {
         check_spark_decode_layers(self.spark_decode_refusal.as_deref(), layers, "hy4f", &package_name(self.routed))
@@ -274,19 +270,6 @@ fn eligible_prefill(view: &CheckpointView, decode_rows: usize, requested: Reques
 pub fn check_decode_blocks(view: &CheckpointView) -> Result<()> {
     view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8()
         .map_err(|error| NoInt8(format!("the checkpoint's activation blocks rule it out ({error:#})")).into())
-}
-
-/// `needed`, or the smallest class that is `installed` and decodes the same codes. With none of them,
-/// it is `needed` again, whose package the caller finds missing. Only the coordinator chooses; the Sparks get the class
-/// with their layers.
-pub fn installed_programs(needed: SlotPrograms, installed: impl Fn(&str) -> Result<bool>)
-    -> Result<SlotPrograms> {
-    for class in SlotClass::ALL.into_iter().filter(|class| *class >= needed.class) {
-        // C6 has no class X programs: the generic 16-bit decode runs there.
-        let found = SlotPrograms { class, c6_decode: needed.c6_decode && SlotKernel::C6Decode.serves(class) };
-        if installed(&package_name(found))? { return Ok(found); }
-    }
-    Ok(needed)
 }
 
 /// The directory of the routed package that `routed` runs.

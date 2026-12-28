@@ -15,7 +15,7 @@ pub const EXPERTS: [usize; 8] = [0, 1, 37, 90, 127, 128, 200, 255];
 /// Experts the rows are routed to as well. They hold zeros, so a wrong expert index shows.
 const EMPTY: [usize; 8] = [2, 3, 50, 91, 126, 129, 201, 254];
 
-/// The code of an expert's matrices, two per layer. The host can decode both; class H serves them.
+/// The code of an expert's matrices, two per layer. The host can decode both; class X serves them.
 pub fn code(expert: usize) -> &'static str {
     if expert % 2 == 0 { "fq4" } else { "fq4p5" }
 }
@@ -23,8 +23,8 @@ pub fn code(expert: usize) -> &'static str {
 /// The one code of the package for one card and two Sparks, which class M serves. The host has no reader for it.
 pub fn three_bits(_: usize) -> &'static str { "fq3" }
 
-/// The same matrices as [`three_bits`] in every expert with weights. The others make it a package of class H.
-pub fn three_bits_in_class_h(expert: usize) -> &'static str {
+/// The same matrices as [`three_bits`] in every expert with weights. The others make it a package of class X.
+pub fn three_bits_in_class_x(expert: usize) -> &'static str {
     if EXPERTS.contains(&expert) { "fq3" } else { "fq4" }
 }
 

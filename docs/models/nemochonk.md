@@ -48,7 +48,7 @@ Sparks and prompts with images take the same path but have not been measured. `P
 
 - `core:int8` selects only the dense core, including the four stacked GDP projections
   and DSA input reuse, on one or two RTX cards with or without Sparks.
-- `rtx:int8` selects only the routed experts, without `fq5` or `fq5p5` codes. It is refused if an expert
+- `rtx:int8` selects only the routed experts. It is refused if an expert
   layer or a FITQ 2.0 MTP drafter runs on the cards.
 - `int8` requires both parts. All three INT8 selections support up to 128 decode rows
   in stripes of at most 64.

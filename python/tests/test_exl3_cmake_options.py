@@ -23,8 +23,8 @@ from unittest.mock import patch
 with patch.dict(sys.modules, {'_pinned_sparkinfer': _pinned}):
     _spec.loader.exec_module(package)
 
-SLOT_L, SLOT_M, SLOT_H, SLOT_X = (package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[name]] for name in 'LMHX')
-BITS_M, BITS_H = (' '.join(map(str, package.FITQ_SLOT_CLASSES[name])) for name in 'MH')
+SLOT_M, SLOT_X = (package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[name]] for name in 'MX')
+BITS_M, BITS_X = (' '.join(map(str, package.FITQ_SLOT_CLASSES[name])) for name in 'MX')
 
 DISJOINT_SPARK_LAYOUTS = [f'tp4-rank{i}' for i in range(4)] + ['tp2-rank0', 'tp2-rank1'] \
                          + ['tp3-rank0', 'tp3-rank1', 'tp3-rank2']
@@ -98,16 +98,10 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn('|fitq_abi=1', (build / f'exl3_glmf_k{SLOT_M}_fitq_config.stamp').read_text())
 
     def test_fitq_int8_decode_is_an_option_of_slot_packages_by_role(self):
-        slot_l, slot_h, slot_x = SLOT_L, SLOT_H, SLOT_X
         families = ';'.join([
-            f'nemochonk_nano:exl3-k{slot_l}-fitq',
-            f'nemochonk_flash:exl3-k{slot_l}-fitq',
             'qwen4moe:exl3-k34',
-            f'qwen4moe:exl3-k{slot_h}-fitq',
-            f'glmf:exl3-k{slot_h}-fitq',
-            f'glmf:exl3-k{slot_x}-fitq',
-            f'hy4f:exl3-k{slot_h}-fitq',
-            f'hy4f:exl3-k{slot_x}-fitq',
+            *(f'{family}:exl3-k{tag}-fitq' for family in ('nemochonk_nano', 'nemochonk_flash', 'qwen4moe', 'glmf', 'hy4f')
+              for tag in (SLOT_M, SLOT_X)),
         ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
@@ -127,15 +121,13 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
-                # Every class of these three, fq5 and fq5p5 included, on both roles. NemoChonk's slots are Spark-only.
-                slots = {'qwen4moe': {slot_h}, 'glmf': {slot_h, slot_x}, 'hy4f': {slot_h, slot_x}}
-                if arch == '121':
-                    slots.update(nemochonk_flash={slot_l}, nemochonk_nano={slot_l})
+                # Both classes of these three on both roles. NemoChonk's INT8 decode is Spark-only.
+                having = {'qwen4moe', 'glmf', 'hy4f'} | ({'nemochonk_flash', 'nemochonk_nano'} if arch == '121' else set())
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f')
                 for named in (every[:1], every[-1:], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
                     asked = [line for line in on if '--fitq-a8-decode' in line]
-                    tags = {(family, tag) for family in named for tag in slots.get(family, set())}
+                    tags = {(family, tag) for family in having & set(named) for tag in (SLOT_M, SLOT_X)}
                     self.assertEqual(len(asked), len(tags))
                     self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
                                      {f'exl3_{family}_k{tag}_fitq_config.stamp' for family, tag in tags})
@@ -388,16 +380,16 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness(architecture))
-                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_H}-fitq'])
+                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq'])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 rules = (build / 'build.ninja').read_text()
                 command = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
                 self.assertIn('--geometry glmf', command)
-                self.assertIn(f'--bits {BITS_H} --codebook fitq', command)
+                self.assertIn(f'--bits {BITS_X} --codebook fitq', command)
                 self.assertIn('--require-layout ' + ','.join(layouts), command)
                 self.assertNotIn('--compact-companions', command)
-                self.assertIn(f'exl3-glmf-k{SLOT_H}-fitq/manifest.json', rules)
-                stamp = (build / f'exl3_glmf_k{SLOT_H}_fitq_config.stamp').read_text()
+                self.assertIn(f'exl3-glmf-k{SLOT_X}-fitq/manifest.json', rules)
+                stamp = (build / f'exl3_glmf_k{SLOT_X}_fitq_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1\n'))
         # Explicit Spark counts: even worlds build exactly those layouts; an uneven world fails.
         for counts, layouts in (('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)]),
@@ -405,7 +397,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness('121'))
-                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_H}-fitq',
+                result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq',
                                                   f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('--require-layout ' + ','.join(layouts), (build / 'build.ninja').read_text())
@@ -413,14 +405,14 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 (Path(temporary) / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(Path(temporary), Path(temporary) / 'build', [
-                    f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_H}-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
+                    f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertNotEqual(result.returncode, 0, counts)
                 self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
 
     def test_fitq_counts_leave_the_other_packages_of_a_release_alone(self):
         # A release names every world of a family. Its compact-storage packages take them all, and
         # its FITQ package only its own entries.
-        families = f'glmf:exl3-k34;glmf:exl3-k{SLOT_H}-fitq'
+        families = f'glmf:exl3-k34;glmf:exl3-k{SLOT_X}-fitq'
         shared = 'glmf=3;glmf=6;glmf:exl3=2;glmf:exl3=7;qwen4moe:fitq=1'
 
         def commands(families, counts):
@@ -459,7 +451,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                      ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
         ):
             for architecture, layouts in arch_layouts:
-                for slot_class, menu in package.fitq_slot_classes(geometry).items():
+                for slot_class, menu in package.FITQ_SLOT_CLASSES.items():
                     entry = f'{geometry}:exl3-k' + package.FITQ_SLOT_TAGS[menu] + '-fitq'
                     for a8_decode in (False, True):
                         with self.subTest(geometry=geometry, arch=architecture, codes=len(menu), a8_decode=a8_decode), \
@@ -478,12 +470,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
-            ('kimik3', SLOT_L, 'FITQ 2.0 slot packages require'),
+            ('kimik3', SLOT_M, 'FITQ 2.0 slot packages require'),
             ('glmf', 'fq1fq1p5', 'expected a FITQ 2.0 slot class tag'),
-            # A class is a package only for the geometries that have it.
-            ('qwen4moe', SLOT_X, 'expected a FITQ 2.0 slot class tag of qwen4moe'),
-            # GLM-5.4's experts run in INT8 only, which class X has no decode for.
-            ('glm', SLOT_X, 'expected a FITQ 2.0 slot class tag of glm'),
             # A tag of two codes names no package.
             ('glm', 'fq2fq3', 'expected a FITQ 2.0 slot class tag of glm'),
             ('qwen4moe', 'fq2fq3', 'expected a FITQ 2.0 slot class tag of qwen4moe'),
@@ -497,7 +485,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
         entries = {"qwen4moe:exl3-k45": ("4 5", ""), "qwen4moe:exl3-k45-mul1": ("4 5", "-mul1"),
                    "qwen4moe:exl3-k23": ("2 3", ""), "qwen4moe:exl3-k23-mul1": ("2 3", "-mul1")}
         entries.update({f"qwen4moe:exl3-k{package.FITQ_SLOT_TAGS[menu]}-fitq": (" ".join(map(str, menu)), "-fitq")
-                        for menu in package.fitq_slot_classes("qwen4moe").values()})
+                        for menu in package.FITQ_SLOT_CLASSES.values()})
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
@@ -806,10 +794,10 @@ include("{dsv4_rules}")
         with tempfile.TemporaryDirectory() as temporary:
             root, build = Path(temporary), Path(temporary) / 'build'
             (root / 'CMakeLists.txt').write_text(harness('120'))
-            base = ['-DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON', f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_H}-fitq']
+            base = ['-DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON', f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq']
             default = self.cmake(root, build, base)
             self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
-            self.assertIn('|fitq_abi=1', (build / f'exl3_glmf_k{SLOT_H}_fitq_config.stamp').read_text())
+            self.assertIn('|fitq_abi=1', (build / f'exl3_glmf_k{SLOT_X}_fitq_config.stamp').read_text())
 
     def test_fitq_a8_decode_accepts_glimmer_dense_family_token(self):
         dsv4_rules = RULES.parent / 'dsv4_programs.cmake'

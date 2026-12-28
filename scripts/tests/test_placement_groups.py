@@ -56,7 +56,7 @@ def test_ling33_routed_placement_matches_slot_packages():
 
     packager = _module("ling33_placement", "python/tools/aot/package_exl3_aot.py")
     for geometry in packager.LING33_EXPERTS:
-        for cls, bits in packager.fitq_slot_classes(geometry).items():
+        for cls, bits in packager.FITQ_SLOT_CLASSES.items():
             args = {"--geometry": geometry, "--bits": ",".join(map(str, bits)),
                     "--capacities": "1,16,80,128,256,1024,2048,2752,4096",
                     "--role": "coordinator", "--codebook": "fitq", "--fitq-a8-decode": True}
@@ -66,7 +66,7 @@ def test_ling33_routed_placement_matches_slot_packages():
             assert {(p, width, experts) for p, _, _, width, experts, *_ in variants} == {
                 ("rtx-tp1", 1280, 512), ("rtx-tp2", 640, 512)}
             decode = [(rows, opts["slot_class"]) for _, rows, suffix, *_, opts in variants if suffix == "-a8-decode"]
-            assert decode == [(c, "X" if cls == "H" else cls) for c in (1, 16, 64)] * 2
+            assert decode == [(c, cls) for c in (1, 16, 64)] * 2
 
 
 def test_dense_union_and_package_owners():
@@ -95,13 +95,13 @@ def test_dense_union_and_package_owners():
     packages = {"exl3/exl3-qwen4moe-k45-mul1"}
     hy4f = [name for name in assigned if name.startswith("exl3/exl3-hy4f-") and name.endswith("-fitq")]
     assert [assigned[name] for name in hy4f] == ["hy4"]  # slot class X (#1187)
-    # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
+    # GLM-5.4's experts: slot classes M (3 bits) and X (4 bits).
     glm = [name for name in assigned if name.startswith("exl3/exl3-glm-kfq0p5")]
     assert [assigned[name] for name in glm] == ["glm", "glm"]
-    # Ling-3.3's: slot classes M (2 bits) and H (4 bits), a package for each activation class.
+    # Ling-3.3's: slot classes M (2 bits) and X (4 bits), a package for each activation class.
     ling = [name for name in assigned if name.startswith("exl3/exl3-ling33_")]
     assert [assigned[name] for name in ling] == ["ling33"] * 4
-    # Qwen4 MoE's: slot classes M (its fq2+fq3 checkpoint) and H (fq4+fq6); GLM Flash's: class H.
+    # Qwen4 MoE's: slot classes M (its fq2+fq3 checkpoint) and X (fq4+fq6); GLM Flash's: class X.
     qwen = [name for name in assigned if name.startswith("exl3/exl3-qwen4moe-kfq0p5")]
     glmf = [name for name in assigned if name.startswith("exl3/exl3-glmf-kfq0p5")]
     assert [assigned[name] for name in qwen] == ["qwen", "qwen"]
@@ -1920,10 +1920,10 @@ def test_grouped_package_options_reject_invalid_arguments(args):
         package_options({"exporter": "package_exl3_aot.py", "args": args})
 
 
-SLOT_L_BITS = "20050,20075,20100,20125,20150,20175,2020,10325"
+SLOT_M_BITS = "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235"
 
 
-@pytest.mark.parametrize("geometry,bits", [("nemochonk_nano", SLOT_L_BITS), ("nemochonk_flash", SLOT_L_BITS)])
+@pytest.mark.parametrize("geometry,bits", [("nemochonk_nano", SLOT_M_BITS), ("nemochonk_flash", SLOT_M_BITS)])
 def test_fitq_int8_decode_rejects_unsupported_packages_before_export(tmp_path, monkeypatch, geometry, bits):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3

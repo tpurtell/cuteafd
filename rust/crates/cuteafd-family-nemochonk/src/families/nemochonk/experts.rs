@@ -2264,7 +2264,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &valid,
                     cfg,
-                    SlotClass::L.menu(),
+                    SlotClass::X.menu(),
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )

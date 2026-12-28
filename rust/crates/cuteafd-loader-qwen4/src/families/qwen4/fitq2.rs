@@ -881,7 +881,6 @@ impl Qwen4Fitq2Catalog {
             .map(|layer| (format!("Qwen4 MoE FITQ 2.0 routed layer {}", layer.layer), layer.codes()))
             .collect();
         let routed = fitq2_routed_programs_of(&layer_codes, true)?;
-        routed.class.check_family("qwen4_moe")?;
         let effective_routed_bpw = if total_projections == 0 {
             0.0
         } else {
@@ -1086,9 +1085,6 @@ impl Qwen4Fitq2Topology {
     pub fn with_decode(mut self, catalog: &Qwen4Fitq2Catalog, decode: fitq_decode::Decode) -> Result<Self> {
         if decode.int8() {
             decode.check_one_launch(self.decode_rows)?;
-            // A slot package's `bits` are its class menu, so ask about the checkpoint's own codes.
-            let codes = catalog.routed_codes_present.iter().copied().collect::<Vec<_>>();
-            decode.check_tiers(&codes)?;
             // Either part: the dense kernel quantizes activations per (row, K128) like the routed one, and INT8
             // prefill of the core has the same condition. A checkpoint that declares no block size has 128.
             catalog.a8_block.require_a8().map_err(|error| fitq_decode::NoInt8(format!("the checkpoint's activation \
@@ -1729,17 +1725,11 @@ fn offline_capacity_manifest(spark: bool, width: usize, experts: usize, capacity
 /// the coordinator runs from an SM120-only build without local `tp{world}-rank{rank}`
 /// directories.
 pub fn spark_census_workspace_bound(
-    routed: SlotPrograms,
     part: &Qwen4Fitq2RankPartition,
     executions: &cuteafd_core::SparkExecutions,
     programs: impl Into<RoutedPrograms>,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     let programs = programs.into();
-    if programs.decode.routed() {
-        // Qwen4 has no packages of class X.
-        ensure!(routed.class != SlotClass::X && SlotKernel::A8Decode.serves(routed.class),
-            fitq_decode::NoInt8(format!("Spark slot class {} has no INT8 decode program", routed.class.name())));
-    }
     fitq_bank::spark_program_workspace_bound(ExpertGeometry::QWEN4_MOE, executions, programs,
         |caps| Ok(spark_program_manifests(part, caps, programs)))
 }
@@ -3314,7 +3304,7 @@ pub mod test_fixture {
     /// Install a complete synthetic `PROGRAMS.json` (7 compact-core stages + dense `fq6`
     /// `fitq_abi=1` trellis programs + optional A8 dense prefill bundles) AND the slot package of
     /// `class` (`exl3/exl3-qwen4moe-k<class menu>-fitq/`) for `rtx-tp1`, `rtx-tp2`, and `1, 2, 4, 8`
-    /// Sparks: both 16-bit decodes on the coordinator and the 16-bit prefill everywhere, the INT8
+    /// Sparks: the 16-bit decodes on the coordinator (C6 where the class has it) and the 16-bit prefill everywhere, the INT8
     /// prefill where shipped, and no INT8 decode ([`add_int8_decode_experts`]).
     pub fn install_fitq2_program_bank(
         root: &Path,
@@ -3359,7 +3349,7 @@ pub mod test_fixture {
 
     /// Install a complete synthetic `fq6` program bank whose routed package holds the slot-class
     /// binaries of `class` at every capacity of the ladder, across `rtx-tp1`, `rtx-tp2` and
-    /// `1, 2, 4, 8` Sparks: a complete slot bank, with both 16-bit decodes on the coordinator, and
+    /// `1, 2, 4, 8` Sparks: a complete slot bank, with the class's 16-bit decodes on the coordinator, and
     /// the INT8 decode and both prefills everywhere.
     pub fn install_fitq2_slot_program_bank(
         root: &Path,
@@ -3824,7 +3814,9 @@ pub mod test_fixture {
                 variants.push((format!("m{cap}-a8"), cap, SlotKernel::A8Prefill));
             }
             if !prefill {
-                if cap <= C6_MAX_ROWS && !is_spark { variants.push((format!("m{cap}-c6"), cap, SlotKernel::C6Decode)); }
+                if cap <= C6_MAX_ROWS && !is_spark && SlotKernel::C6Decode.serves(class) {
+                    variants.push((format!("m{cap}-c6"), cap, SlotKernel::C6Decode));
+                }
                 let int8 = cap.min(fitq_decode::MAX_ROWS);
                 if int8_decode && fitq_decode::ROUTED_CAPACITIES.contains(&int8) {
                     variants.push((format!("m{int8}-a8-decode"), int8, SlotKernel::A8Decode));
@@ -4618,11 +4610,10 @@ mod tests {
     }
 
     #[test]
-    fn spark_int8_decode_census_checks_ep_partitions_and_program_support() -> Result<()> {
+    fn spark_int8_decode_census_checks_ep_partitions() -> Result<()> {
         let cfg = Qwen4Config::from_moe_hf(&qwen4_moe_fitq2_config())?;
         let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         let exec = cuteafd_core::SparkExecutions::admit(&[16, 64], 128, 128, 1, &[1, 16, 64, 256])?;
-        let slots = |class| SlotPrograms { class, c6_decode: false };
         // Recounted from SparkInfer 12dfcc9d0666 SM121 qwen4moe-L/tp2-rank1
         // v41_exl3.json files in m{1,16,64}-a8-decode and m256 (manifest SHA-256 prefix 1c476401735e4af0).
         // Each owner takes the maximum per shared allocation through its covering export.
@@ -4637,9 +4628,9 @@ mod tests {
         const PINNED: u64 = (16 + 64 + 128) * ROUTES_PER_ROW;
         let tp2 = Qwen4Fitq2Topology::new(1, 2, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
         let part = tp2.spark_partition(&cfg, 1)?;
-        let price = |plan: &cuteafd_core::SparkExecutions| spark_census_workspace_bound(slots(SlotClass::L), &part, plan, programs);
+        let price = |plan: &cuteafd_core::SparkExecutions| spark_census_workspace_bound(&part, plan, programs);
         let recorded = price(&exec)?;
-        let source = "SparkInfer 12dfcc9d0666 SM121 TP2 rank 1 class L";
+        let source = "SparkInfer 12dfcc9d0666 SM121 TP2 rank 1";
         // Removing one lane isolates its charge without changing the prefill owner.
         for (lane, expected) in [(0, DECODE_16), (1, DECODE_64)] {
             let mut single = exec.clone();
@@ -4653,7 +4644,6 @@ mod tests {
             let topology = Qwen4Fitq2Topology::new(1, world, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
             let part = topology.spark_partition(&cfg, world - 1)?;
             assert_eq!((part.width, part.expert_count), (128, 256 / (world / 4)));
-            let quote = |routed| spark_census_workspace_bound(routed, &part, &exec, programs);
             // Price the explicit exports independently of the selected program ladder.
             let expected = exec.workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
                 let mut manifests: Vec<_> = [1, 16, 64].into_iter().filter(|&cap| cap <= extent.compiled)
@@ -4666,8 +4656,7 @@ mod tests {
                 cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
                     scratch, ExpertGeometry::QWEN4_MOE, extent)
             })?.context("workspace overflow")?;
-            assert_eq!(quote(slots(SlotClass::H))?, expected);
-            assert!(quote(slots(SlotClass::X)).unwrap_err().is::<fitq_decode::NoInt8>());
+            assert_eq!(spark_census_workspace_bound(&part, &exec, programs)?, expected);
         }
         Ok(())
     }
@@ -4678,7 +4667,7 @@ mod tests {
         let bank = PathBuf::from(std::env::var("QWEN4_FITQ2_BANK")?);
         for (snapshot, codes, class) in [
             ("QWEN4_FITQ2_3BPW", QWEN4_FITQ2_3BPW_PAIR, SlotClass::M),
-            ("QWEN4_FITQ2_4BPW", QWEN4_FITQ2_4BPW_PAIR, SlotClass::H),
+            ("QWEN4_FITQ2_4BPW", QWEN4_FITQ2_4BPW_PAIR, SlotClass::X),
         ] {
             let root = PathBuf::from(std::env::var(snapshot)?);
             let view = CheckpointView::select(&root, CoreView::Original)?;
@@ -4710,7 +4699,7 @@ mod tests {
     }
 
     /// #1053 (g): offline slot pricing equals the exporter's buffers. `fitq2_slot_buffers.json` records them from
-    /// real Qwen4 slot packages (SparkInfer e140ae55, every RTX and Spark layout and path; class H has L's).
+    /// real Qwen4 slot packages (SparkInfer e140ae55, every RTX and Spark layout and path).
     #[test]
     fn slot_programs_price_offline_as_exported_on_both_chips() -> Result<()> {
         let recorded: Value = serde_json::from_str(include_str!("fitq2_slot_buffers.json"))?;
@@ -4734,7 +4723,7 @@ mod tests {
     }
 
     /// #1377: the plan prices the Sparks' INT8 decode programs, which have the buffers of the 16-bit ones, as SM121
-    /// exports have them: class L on 2 Sparks (SparkInfer 12dfcc9d).
+    /// exports have them on 2 Sparks (SparkInfer 12dfcc9d).
     #[test]
     fn spark_int8_decode_prices_offline_as_exported() -> Result<()> {
         let recorded: Value = serde_json::from_str(include_str!("fitq2_slot_buffers.json"))?;
@@ -4802,7 +4791,7 @@ mod tests {
         use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
         let bank = tempfile::tempdir()?;
-        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
         let topo = Qwen4Fitq2Topology::new(1, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?;
         let codes = [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
         let price = |core_code: &'static str, marker, tile: usize| -> Result<Qwen4Fitq2MemoryTable> {
@@ -4816,7 +4805,7 @@ mod tests {
             let catalog = Qwen4Fitq2Catalog::open(&view)?;
             assert_eq!(catalog.core_codes_present, BTreeSet::from([marker]));
             assert_eq!(catalog.routed_codes_present, BTreeSet::from(codes));
-            assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::L, c6_decode: true });
+            assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::M, c6_decode: true });
             let table = Qwen4Fitq2MemoryTable::build(&catalog, &topo, None, Request::Auto,
                 Some(&manifest), SparkReplyFormat::Bf16)?;
             let rank = &table.rtx_ranks[0];
@@ -4943,7 +4932,7 @@ mod tests {
         // The m64 program is one of the three the ladder needs.
         let package = package_root_beside(&manifest, &catalog.package_name())?.join("rtx-tp1");
         for (dir, key, value) in [("m64-a8-decode", "a8_decode", Value::Null), ("m16-a8-decode", "activations", serde_json::json!("a16")),
-            ("m1-a8-decode", "bits", serde_json::json!(SlotClass::L.menu()))] {
+            ("m1-a8-decode", "bits", serde_json::json!(SlotClass::X.menu()))] {
             let path = package.join(dir).join("v41_exl3.json");
             let original = fs::read(&path)?;
             let mut broken: Value = serde_json::from_slice(&original)?;
@@ -5356,30 +5345,20 @@ mod tests {
             );
         }
 
-        // 5. Routed codes bind the #1053 slot programs of the smallest class holding them. fq5 has every body
-        //    but the INT8 decode's, and fq5p5's class has no Qwen4 packages, so it is refused by name.
-        let three_dir = tempfile::tempdir()?;
-        let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
-        three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5];
-        write_qwen4_fitq2_snapshot(three_dir.path(), &three_spec)?;
-        let three = Qwen4Fitq2Catalog::open(&CheckpointView::select(three_dir.path(), CoreView::Original)?)?;
-        assert_eq!(three.routed, SlotPrograms { class: SlotClass::H, c6_decode: false });
-        let fq5_dir = tempfile::tempdir()?;
-        three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5];
-        write_qwen4_fitq2_snapshot(fq5_dir.path(), &three_spec)?;
-        let fq5 = Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5_dir.path(), CoreView::Original)?)?;
-        assert_eq!(fq5.routed, three.routed);
+        // 5. Routed codes bind the #1053 slot programs of the smallest class holding them, and INT8 decode has a
+        //    body for each of them.
         let local = Qwen4Fitq2Topology::new(1, 0, 40, 40, 2752, 1, 64, MountMode::DirectMount)?;
         let int8 = fitq_decode::Decode { routed: Policy::Int8, ..fitq_decode::Decode::EXACT };
-        local.clone().with_decode(&three, int8)?;
-        let err = format!("{:#}", local.with_decode(&fq5, int8).unwrap_err());
-        assert!(err.contains("no fq5 or fq5p5 form"), "{err}");
-        let fq5p5_dir = tempfile::tempdir()?;
-        three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5];
-        write_qwen4_fitq2_snapshot(fq5p5_dir.path(), &three_spec)?;
-        let err = format!("{:#}", Qwen4Fitq2Catalog::open(&CheckpointView::select(fq5p5_dir.path(), CoreView::Original)?)
-            .unwrap_err());
-        assert!(err.contains("slot class X (for fq5p5) has no qwen4_moe packages"), "{err}");
+        let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        for (wide, class) in [(FITQ_FQ3, SlotClass::M), (FITQ_Q3K4P5, SlotClass::X), (FITQ_Q3K5, SlotClass::X),
+            (FITQ_Q3K5P5, SlotClass::X)] {
+            let dir = tempfile::tempdir()?;
+            three_spec.routed_codes = vec![FITQ_Q3K2P5, FITQ_Q2K3P5, wide];
+            write_qwen4_fitq2_snapshot(dir.path(), &three_spec)?;
+            let three = Qwen4Fitq2Catalog::open(&CheckpointView::select(dir.path(), CoreView::Original)?)?;
+            assert_eq!(three.routed, SlotPrograms { class, c6_decode: false });
+            local.clone().with_decode(&three, int8)?;
+        }
         Ok(())
     }
 

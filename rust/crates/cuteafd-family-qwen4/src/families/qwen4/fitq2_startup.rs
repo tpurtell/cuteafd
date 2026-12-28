@@ -578,7 +578,6 @@ pub fn plan_fitq2_spark_admissions(
             owned_pkgs.push(pkg_root.join(&part.layout_name));
         } else {
             remote_bounds.push(spark_census_workspace_bound(
-                catalog.routed,
                 &part,
                 &model.executions,
                 spark_programs,
@@ -1335,7 +1334,7 @@ pub(super) mod tests {
     use clap::Parser;
     use cuteafd_core::DType;
     use cuteafd_loader_io::formats::{
-        exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5P5},
+        exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5},
         fitq2::{fixture::generate as generate_io_fitq2_fixture, A8Block, MANIFEST},
         mapped_table::table_reactor_workspace_bytes,
     };
@@ -1387,8 +1386,8 @@ pub(super) mod tests {
         };
         let snapshot = tempfile::tempdir()?;
         let kit = tempfile::tempdir()?;
-        // The target's codes are of class M, the draft's of class H.
-        let (target, draft) = (SlotClass::M, SlotClass::H);
+        // The target's codes are of class M, the draft's of class X.
+        let (target, draft) = (SlotClass::M, SlotClass::X);
         write_qwen4_fitq2_snapshot_with_mtp(
             snapshot.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
@@ -1704,7 +1703,7 @@ pub(super) mod tests {
             (
                 "4bpw fq3p5+fq4p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                SlotClass::H,
+                SlotClass::X,
                 true,
                 Policy::Int8,
             ),
@@ -1725,7 +1724,7 @@ pub(super) mod tests {
             (
                 "3.75bpw fq3p5+fq4",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P75_PAIR),
-                SlotClass::H,
+                SlotClass::X,
                 true,
                 Policy::Int8,
             ),
@@ -2102,12 +2101,8 @@ pub(super) mod tests {
         .to_string();
         assert!(err.contains("a8_block_size=128"), "{err}");
 
-        // 10. Codes of another class need that class's package (the bank holds class M's), and a
-        //     code whose class has no Qwen4 packages fails closed by name.
-        for (codes, expected) in [
-            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5], "exl3-qwen4moe-kfq0p5"),
-            (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K5P5], "slot class X (for fq5p5) has no qwen4_moe packages"),
-        ] {
+        // 10. Codes of another class need that class's package (the bank holds class M's).
+        for (codes, expected) in [(vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5], "exl3-qwen4moe-kfq0p5")] {
             let three_dir = tempfile::tempdir()?;
             let mut three_spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
             three_spec.routed_codes = codes;
@@ -5007,7 +5002,7 @@ pub(super) mod tests {
             (
                 "4bpw",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                SlotClass::H,
+                SlotClass::X,
             ),
         ] {
             let snap_dir = tempfile::tempdir()?;
@@ -5202,7 +5197,7 @@ pub(super) mod tests {
         write_qwen4_fitq2_snapshot(snap.path(), &spec)?;
         let cfg = Qwen4Config::read(snap.path())?;
         let bank_dir = tempfile::tempdir()?;
-        let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let manifest = install_fitq2_slot_program_bank(bank_dir.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
 
         // The slot fixture has routed INT8 programs but no dense INT8 bank.
         let auto = make_args(snap.path(), &manifest, &["--local-experts"])?;
@@ -5215,7 +5210,7 @@ pub(super) mod tests {
         let args = make_args(snap.path(), &manifest, &["--local-experts", "--exl3-decode", "exact"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
-        assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::L, c6_decode: true });
+        assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::M, c6_decode: true });
         let bank = verify_program_bank(&catalog, &topology, &manifest, args.fitq_prefill, SparkReplyFormat::Bf16,
             &[188])?;
         let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,

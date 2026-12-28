@@ -18,7 +18,6 @@ use cuteafd_loader_placement::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -241,13 +240,10 @@ impl RoutedLayout {
         Ok(())
     }
 
-    /// Check the INT8 decode programs that an executor of `rows` rows binds from a rank layout, and that they decode the
-    /// checkpoint's `codes`.
-    pub fn check_int8_decode(&self, dir: &Path, rows: usize, programs: RoutedPrograms, codes: &BTreeSet<usize>,
-        order: &mut TileOrder) -> Result<()> {
+    /// Check the INT8 decode programs that an executor of `rows` rows binds from a rank layout.
+    pub fn check_int8_decode(&self, dir: &Path, rows: usize, programs: RoutedPrograms, order: &mut TileOrder) -> Result<()> {
         for &capacity in RoutedPrograms::int8_decode_capacities(rows) {
-            let manifest = self.check_installed(dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), order)?;
-            programs.check_codes(capacity, &manifest, codes.iter().copied()).with_context(|| dir.display().to_string())?;
+            self.check_installed(dir, &programs.export(capacity), capacity, programs.slot_kernel(capacity), order)?;
         }
         Ok(())
     }

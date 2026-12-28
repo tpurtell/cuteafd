@@ -41,7 +41,6 @@ impl<'a> DraftExecution<'a> {
         );
         let package =
             package_root_beside(manifest, &package_name(plan.programs.class.menu()))?.join("rtx-tp1");
-        decode.check_tiers(&plan.routed.tiers.iter().map(|tier| tier.marker as usize).collect::<Vec<_>>())?;
         let policy = RoutedPrograms { prefill: Policy::Exact, decode: decode.routed, c6_decode: plan.programs.c6_decode };
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,
@@ -688,7 +687,7 @@ mod tests {
         }
         drop(w);
 
-        // Three low expert codes run the class L programs (#1053), whatever the target's experts use.
+        // Three low expert codes run class M's programs with the C6 decode (#1053), whatever the target's experts use.
         for (index, linear) in linears.iter_mut().filter(|p| p.record_name.contains(".experts.")).enumerate() {
             linear.code = ["fq1p25", "fq1p75", "fq2"][index / 3 % 3].into();
         }
@@ -701,13 +700,15 @@ mod tests {
         fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let slots = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
-        assert_eq!(slots.programs, SlotPrograms { class: SlotClass::L, c6_decode: true });
+        assert_eq!(slots.programs, SlotPrograms { class: SlotClass::M, c6_decode: true });
         assert_eq!(slots.routed.tiers.len(), 3);
-        let error = DraftExecution::plan(&view, &slots, &manifest, 2048, Decode::EXACT)
-            .err().context("a class M bank has no class L package")?;
-        assert!(format!("{error:#}").contains(&package_name(SlotClass::L.menu())), "{error:#}");
+        let other = tempfile::tempdir_in(fixture.directory())?;
+        let other = install_fitq2_slot_program_bank(other.path(), SlotClass::X, order)?;
+        let error = DraftExecution::plan(&view, &slots, &other, 2048, Decode::EXACT)
+            .err().context("a class X bank has no class M package")?;
+        assert!(format!("{error:#}").contains(&package_name(SlotClass::M.menu())), "{error:#}");
         let bank = tempfile::tempdir_in(fixture.directory())?;
-        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, order)?;
+        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::M, order)?;
         let execution = DraftExecution::plan(&view, &slots, &manifest, 2048, Decode::EXACT)?;
         assert!(execution.workspace().policy.c6_decode);
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &slots)?;

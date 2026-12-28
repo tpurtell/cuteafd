@@ -725,8 +725,8 @@ mod tests {
         }
         let slots = |class| program(class, SlotKernel::A8Decode);
         // The menu is the program's own, not the package's `bits`.
-        let mut c6 = program(SlotClass::L, SlotKernel::C6Decode);
-        c6["fitq2_slots"]["menu"] = json!(SlotClass::L.menu());
+        let mut c6 = program(SlotClass::M, SlotKernel::C6Decode);
+        c6["fitq2_slots"]["menu"] = json!(SlotClass::M.menu());
         assert!(manifest_a8(&c6).is_err());
         let mut broken = Vec::new();
         for (pointer, value) in [("/fitq2_slots", json!(false)), ("/fitq2_slots", json!({"path": "a8_decode"})),
@@ -736,16 +736,16 @@ mod tests {
             ("/native_info_version", json!(2)), ("/activations", json!("a16")),
             ("/fitq2_routed_layout", json!("option_c_n64_major")), ("/fitq2_routed_layout", json!(null)),
             ("/fitq2_slots/tile_order", json!("n64_major"))] {
-            let mut manifest = slots(SlotClass::H);
+            let mut manifest = slots(SlotClass::M);
             *manifest.pointer_mut(pointer).unwrap() = value;
             broken.push(manifest);
         }
         for (key, value) in [("tier_bits", json!([4])), ("kernel", json!("c6"))] {
-            let mut extra = slots(SlotClass::H);
+            let mut extra = slots(SlotClass::M);
             extra["fitq2_slots"][key] = value;
             broken.push(extra);
         }
-        let mut unnamed = program(SlotClass::H, SlotKernel::A16Decode);
+        let mut unnamed = program(SlotClass::M, SlotKernel::A16Decode);
         unnamed["fitq2_slots"].as_object_mut().unwrap().remove("kernel");
         broken.push(unnamed);
         for manifest in broken {
