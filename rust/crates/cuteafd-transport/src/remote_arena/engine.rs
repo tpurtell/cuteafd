@@ -438,7 +438,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
     /// completion or a proven drain; a drain that proves nothing closes the port.
     /// Refused, with nothing changed, if the budget is for another RDMA device or port than
-    /// this engine's (`port_budget_fits`).
+    /// this engine's, or while this engine has transfers pending (`port_budget_fits`).
     pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<(), RemoteArenaError> {
         self.port_budget_fits(&budget)?;
         self.port_budget = Some(budget);
@@ -446,9 +446,13 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     }
 
     /// Whether `budget` may account for this engine: not if both know their RDMA device and
-    /// port and these differ. A budget made with `PortBudget::new` and a backend that does
-    /// not know its port are not checked.
+    /// port and these differ (a budget made with `PortBudget::new` and a backend that does
+    /// not know its port are not checked), and not while transfers are pending: those hold
+    /// no credit of `budget`, so it would grant more than its limits.
     pub fn port_budget_fits(&self, budget: &PortBudget) -> Result<(), RemoteArenaError> {
+        if self.in_flight_wrs() != 0 || self.pending_ops_len() != 0 {
+            return Err(RemoteArenaError::InvalidArgument("a port budget is attached only to an engine without pending transfers".into()));
+        }
         match (self.backend.rdma_port(), budget.port()) {
             (Some(mine), Some(its)) if mine != its => Err(RemoteArenaError::InvalidArgument(format!(
                 "the port budget of {}:{} does not account for an engine on {}:{}", its.0, its.1, mine.0, mine.1))),

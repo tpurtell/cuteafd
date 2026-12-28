@@ -121,12 +121,13 @@ impl Ring<'_> {
     fn close(self, host: &Host) -> bool {
         let (copier, registration) = (self.producer.copier, self.registration);
         // SAFETY: the stream is live; after the synchronize nothing of it runs any more, and
-        // only then are the event, the stream and the registration given up.
+        // only then are the event, the stream and the registration given up. `give_up` lets
+        // the host unmap only after both succeeded, and this worker has one ring at a time.
         give_up(|| unsafe {
             copier.library.cuda_stream_synchronize(copier.stream)?;
             copier.library.cuda_event_destroy(copier.event)?;
             copier.library.cuda_stream_destroy(copier.stream)
-        }, || unsafe { registration.unregister() }, || host.unpin_expert_export())
+        }, || unsafe { registration.unregister() }, || unsafe { host.unpin_expert_export() })
     }
 }
 
@@ -233,14 +234,17 @@ impl<'a> Export<'a> {
 
     fn close(&mut self) {
         self.full = None;
-        // Without a ring nothing of ours touches a released arena.
-        close_ring(self.ring.take(), &mut self.stuck, |ring| ring.close(&self.host), || self.host.unpin_expert_export());
+        // SAFETY: without a ring nothing of ours touches a released arena, and `close_ring`
+        // never unpins after a teardown that failed.
+        close_ring(self.ring.take(), &mut self.stuck, |ring| ring.close(&self.host), || unsafe { self.host.unpin_expert_export() });
     }
 
     /// Takes the committed arena over. `None` if none is committed; an error names why this
     /// Spark cannot export, and the coordinator's attach then times out on its side.
     fn open(&mut self) -> Result<Option<Ring<'a>>> {
         let Some((base, bytes)) = self.host.pin_expert_export() else { return Ok(None) };
+        // An error from here on leaves the pin set and no ring. That keeps nothing for good: the
+        // arena's release changes the generation, and the next pass's `close` unpins.
         ensure!(bytes == ring::ARENA && base % 4096 == 0, "the expert-export arena is {bytes} B, the ring needs {}", ring::ARENA);
         let first = self.layers.first().context("the resident experts are not four flat planes per layer (only the full format is exported)")?;
         let catalog = Catalog::new(self.layers.iter().map(|layer| (layer.id, vec![layer.strides().iter().sum::<usize>() as u32; layer.experts])));
@@ -283,7 +287,7 @@ impl<'a> Export<'a> {
                     if !streams.1.is_null() { self.library.cuda_event_destroy(streams.1)?; }
                     if !streams.0.is_null() { self.library.cuda_stream_destroy(streams.0)?; }
                     Ok(())
-                }, || unsafe { registration.unregister() }, || self.host.unpin_expert_export());
+                }, || unsafe { registration.unregister() }, || unsafe { self.host.unpin_expert_export() });
                 Err(error)
             }
         }

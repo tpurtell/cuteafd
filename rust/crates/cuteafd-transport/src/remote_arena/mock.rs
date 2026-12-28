@@ -2202,6 +2202,22 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
+    fn a_port_budget_is_not_attached_while_transfers_are_pending() {
+        let mut backend = MockRemoteArenaBackend::new(1, 4, 65_536, 65_536);
+        backend.auto_execute_on_post = false;
+        let mut engine = RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_| {})).unwrap();
+        let op = TransferOp { local_region: 0, local_offset: 0, remote_offset: 0, rkey: 1, bytes: 256 };
+        engine.submit(RemoteArenaOpcode::Read, vec![op], None).unwrap();
+        // The read out holds no credit: a budget attached now would not count it.
+        let budget = crate::remote_arena::port_budget::PortBudget::new(crate::remote_arena::port_budget::Limits::IDLE);
+        assert!(matches!(engine.attach_port_budget(Arc::clone(&budget)), Err(RemoteArenaError::InvalidArgument(_))));
+        assert!(engine.port_budget().is_none());
+        for qp in 0..engine.backend().num_qps() { engine.backend_mut().complete_qp(qp, false); }
+        engine.poll_once().unwrap();
+        engine.attach_port_budget(budget).unwrap();
+    }
+
+    #[test]
     fn remote_arena_engine_accounts_own_port_write_and_read_posted_vs_completed_bytes() {
         let dev = format!("mock-ra-own-{}", std::process::id());
         let mut backend = MockRemoteArenaBackend::new(2, 16, 65_536, 65_536);
