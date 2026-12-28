@@ -668,7 +668,7 @@ fn solve_static_partial<'a>(
             workspace_rows,
         }),
     ) {
-        Err(dry_err) => {
+        Err(dry_err) if is_capacity_shortfall(&dry_err) => {
             tracing::warn!(
                 pinned_layers = pinned_p,
                 ref_off_onboard_layers,
@@ -677,6 +677,10 @@ fn solve_static_partial<'a>(
                 "GLM Flash EXPERT_SWAP_BOUNDARY=static could not fit static split buffers at off's KV pool; falling back to whole-layer off placement with static_expert_cache=None"
             );
             (pass1, pass1_plans)
+        }
+        Err(dry_err) => {
+            return Err(dry_err)
+                .context("GLM Flash EXPERT_SWAP_BOUNDARY=static dry-run admission failed");
         }
         Ok((dry_admitted, _)) => {
             let target_pool_tokens = dry_admitted.placement.pool_tokens;
@@ -805,9 +809,14 @@ fn solve_static_partial<'a>(
                         ));
                         cache_budget = cache_budget.saturating_mul(97) / 100;
                     }
-                    Err(err) => {
+                    Err(err) if is_capacity_shortfall(&err) => {
                         last_error = Some(err);
                         cache_budget = cache_budget.saturating_mul(96) / 100;
+                    }
+                    Err(err) => {
+                        return Err(err).context(
+                            "GLM Flash EXPERT_SWAP_BOUNDARY=static pass-2 admission failed",
+                        );
                     }
                 }
             }
@@ -852,4 +861,120 @@ fn solve_static_partial<'a>(
         layers.drain(..start);
     }
     Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps })
+}
+
+/// Returns `true` strictly for typed planner memory/capacity shortfalls
+/// (`Refusal::{Capacity, PoolExceedsMemoryBound, FullContextShortfall, ResidentWeightLimit}`).
+/// All non-capacity errors (geometry/owner `ensure!` violations, arithmetic/config/plan faults,
+/// invalid facts/pins) return `false` so static admission propagates them fail-closed.
+fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<p::Refusal>()
+            .is_some_and(cuteafd_loader_placement::placement::fitq2_admission::lacks_memory)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_capacity_shortfall_matches_only_typed_memory_refusals() {
+        let capacity_cases = [
+            p::Refusal::Capacity {
+                budget: "rtx0".into(),
+                phase: p::Phase::Warmup,
+                required: 100,
+                available: 90,
+                owners: vec![],
+            },
+            p::Refusal::PoolExceedsMemoryBound {
+                requested: 131_072,
+                bound: 65_536,
+            },
+            p::Refusal::FullContextShortfall {
+                context: 32_768,
+                requirement: p::ContextRequirement::DefaultKvMin,
+                tokens: 16_384,
+                limiting: Box::new(p::Refusal::Capacity {
+                    budget: "rtx0".into(),
+                    phase: p::Phase::Ready,
+                    required: 100,
+                    available: 90,
+                    owners: vec![],
+                }),
+            },
+            p::Refusal::ResidentWeightLimit {
+                gpu: 0,
+                required: 100,
+                limit: 90,
+            },
+        ];
+        for refusal in capacity_cases {
+            let direct = anyhow::Error::new(refusal.clone());
+            assert!(
+                is_capacity_shortfall(&direct),
+                "expected direct capacity refusal to match: {refusal:?}"
+            );
+            let wrapped = anyhow::Error::new(refusal.clone()).context("outer admission context");
+            assert!(
+                is_capacity_shortfall(&wrapped),
+                "expected wrapped capacity refusal to match: {refusal:?}"
+            );
+        }
+
+        let non_capacity_refusals = [
+            p::Refusal::InvalidFact("empty cudaMalloc request".into()),
+            p::Refusal::InvalidPin("bad pin"),
+            p::Refusal::MisalignedPool {
+                tokens: 100,
+                page_rows: 256,
+            },
+            p::Refusal::PoolBelowContext {
+                tokens: 1024,
+                context: 4096,
+            },
+            p::Refusal::PinConflict,
+            p::Refusal::Unsupported,
+            p::Refusal::MissingExecutor {
+                family: "glm5_flash",
+                executor: "test",
+                issue: 1520,
+            },
+            p::Refusal::Unqualified {
+                family: "glm5_flash",
+                reason: "test",
+            },
+            p::Refusal::MissingExport {
+                export: "kernel".into(),
+                geometry: "sm120".into(),
+                context: 4096,
+                detail: "missing".into(),
+            },
+            p::Refusal::Overflow("FITQ workspace"),
+            p::Refusal::Reconciliation(vec![]),
+        ];
+        for refusal in non_capacity_refusals {
+            let err = anyhow::Error::new(refusal.clone()).context("outer");
+            assert!(
+                !is_capacity_shortfall(&err),
+                "non-capacity refusal must NOT trigger fallback: {refusal:?}"
+            );
+        }
+
+        // Untyped errors (including a spoofed capacity string) and non-Refusal errors must fail closed.
+        let spoofed = anyhow::anyhow!(
+            "memory budget 'rtx0' during decode warm-up needs 100 bytes, has 90 bytes available"
+        );
+        assert!(!is_capacity_shortfall(&spoofed));
+        let geometry = anyhow::anyhow!("invalid GLM Flash FITQ target geometry");
+        assert!(!is_capacity_shortfall(&geometry));
+        let placement_err = anyhow::Error::new(PlacementError::AttentionPlacement {
+            family: "glm5_flash",
+            mode: AttentionPlacement::Layers,
+            reason: "requires two GPUs",
+        });
+        assert!(!is_capacity_shortfall(&placement_err));
+    }
 }

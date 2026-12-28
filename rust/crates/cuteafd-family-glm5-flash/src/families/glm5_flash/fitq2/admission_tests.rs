@@ -3133,3 +3133,138 @@ fn glmf_fitq2_plan_layout_threads_expert_swap_boundary_static_and_rejects_invali
     assert!(!no_sparks.placement_supported, "0-Spark static plan must fail closed");
     Ok(())
 }
+
+/// Review #5275 `[IMPORTANT 1]`: when Pass 1b dry-run hits a non-capacity failure (both a typed
+/// non-capacity `Refusal::InvalidFact` and an untyped workspace overflow `anyhow!` error) after
+/// Pass 1 succeeds, `EXPERT_SWAP_BOUNDARY=static` must propagate the error fail-closed rather than
+/// falling back to `off`.
+#[test]
+fn glmf_fitq2_static_dry_run_propagates_non_capacity_errors_fail_closed() -> Result<()> {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
+    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
+        Rtx, admit_workers_with_decode_rtx,
+    };
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy as DecodePolicy;
+    use cuteafd_loader_placement::placement::Onboard;
+    if receipt_child("glmf_fitq2_static_dry_run_propagates_non_capacity_errors_fail_closed")? {
+        return Ok(());
+    }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH)
+        .map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::on(1)?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let world = 2usize;
+    let spark_cap = 110u64 << 30;
+    let args = kit.launch(
+        world,
+        &["--exl3-prefill", "exact", "--rtx-expert-layers", "0", "--expert-swap-boundary", "static"],
+    );
+    let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+
+    let base_input = || {
+        let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = world;
+        input.prefill_lanes = 1;
+        input.prefill_rows = 256;
+        input.decode_rows = args.program_decode_rows() as u64;
+        input.onboard = Onboard::Layers(0);
+        input.requested_pool = None;
+        input.target_pool_tokens = Some(262_144);
+        input.speculation = false;
+        input.drafter_bytes = 0;
+        input.drafter_weights.0 = 0;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        input.expert_swap_boundary = ExpertSwapBoundary::Static;
+        input.expert_static_budget_bytes = Some(128 << 20);
+        input
+    };
+    let devices = [0i32];
+    let valid_rtx = Rtx {
+        devices: &devices,
+        policy: DecodePolicy::Exact.into(),
+        requests: vec![("scratch".into(), 1 << 20), ("output".into(), 1 << 20)],
+        int8_codes: vec![],
+    };
+    let quote = |endpoints: cuteafd_loader_placement::placement::SparkEndpointOwners| {
+        Ok(vec![
+            SparkWorkspaceBytes {
+                device_bytes: 16 << 20,
+                pinned_bytes: 4 << 20,
+            };
+            endpoints.ranks
+        ])
+    };
+    let bind = |_: &_, _: _, _: &_, _: &_| -> Result<((), Vec<_>, Vec<_>)> {
+        anyhow::bail!("bind must not run when dry-run fails")
+    };
+
+    // Case 1: Geometry/owner `ensure!` failure (`invalid or duplicate FITQ workspace request`)
+    // injected on Pass 1b (`decode_rtx`) after Pass 1 (`discovery_rtx` with empty requests) succeeds.
+    let bad_req_rtx = Rtx {
+        devices: &devices,
+        policy: DecodePolicy::Exact.into(),
+        requests: vec![("scratch".into(), 0), ("output".into(), 1 << 20)],
+        int8_codes: vec![],
+    };
+    let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![spark_cap; world]);
+    let err = admit_workers_with_decode_rtx(
+        view,
+        base_input(),
+        188,
+        valid_rtx.clone(),
+        Some(bad_req_rtx),
+        process,
+        None,
+        quote,
+        bind,
+    )
+    .err()
+    .context("non-capacity workspace request error must fail closed")?;
+    assert!(
+        err.to_string().contains("dry-run admission failed"),
+        "expected dry-run failure context, got: {err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("invalid or duplicate FITQ workspace request scratch"),
+        "expected underlying workspace request ensure! error, got: {err:#}"
+    );
+
+    // Case 2: Typed non-capacity planner refusal (`Refusal::Overflow`) injected on Pass 1b
+    // (`decode_rtx`) after Pass 1 succeeds; must propagate fail-closed rather than fall back.
+    let overflow_rtx = Rtx {
+        devices: &devices,
+        policy: DecodePolicy::Exact.into(),
+        requests: vec![("scratch".into(), usize::MAX), ("output".into(), 1 << 20)],
+        int8_codes: vec![],
+    };
+    let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![spark_cap; world]);
+    let err = admit_workers_with_decode_rtx(
+        view,
+        base_input(),
+        188,
+        valid_rtx,
+        Some(overflow_rtx),
+        process,
+        None,
+        quote,
+        bind,
+    )
+    .err()
+    .context("typed non-capacity Refusal::Overflow dry-run error must fail closed")?;
+    assert!(
+        err.to_string().contains("dry-run admission failed"),
+        "expected dry-run failure context, got: {err:#}"
+    );
+    assert!(
+        err.chain().any(|cause| matches!(
+            cause.downcast_ref::<cuteafd_loader_placement::placement::planner::Refusal>(),
+            Some(cuteafd_loader_placement::placement::planner::Refusal::Overflow(_))
+        )),
+        "expected underlying Refusal::Overflow in chain, got: {err:#}"
+    );
+    Ok(())
+}
