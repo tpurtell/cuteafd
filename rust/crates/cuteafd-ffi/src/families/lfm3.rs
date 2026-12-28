@@ -634,6 +634,51 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
                     );
                     ensure_no_scratch(name, entry)
                 }
+                // The one card of a DFlash2 drafter (#1531): `conv` for a step whose rows may be rejected, which
+                // leaves the history and records each row's gated input, and the commit of the rows kept.
+                "conv_spec" | "conv_commit" => {
+                    ensure!(world == 1, "{name}: the LFM3 drafter's programs are for one card");
+                    let history_shape = format!("[slots,7,{channels}]");
+                    let rows_shape = format!("[rows,{channels}]");
+                    if op == "conv_spec" {
+                        let proj_shape = format!("[rows,3,{channels}]");
+                        let weight_shape = format!("[{channels},7]");
+                        validate_abi(
+                            name,
+                            entry,
+                            &[
+                                ("proj", "bfloat16", &proj_shape, "in"),
+                                ("weight", "bfloat16", &weight_shape, "in"),
+                                ("history", "bfloat16", &history_shape, "in"),
+                                ("first", "int32", "[rows]", "in"),
+                                ("slots", "int32", "[rows]", "in"),
+                                ("out", "bfloat16", &rows_shape, "out"),
+                                ("replay", "bfloat16", &rows_shape, "out"),
+                            ],
+                            &[("rows", "int32"), ("history_stride", "int64")],
+                        )?;
+                    } else {
+                        validate_abi(
+                            name,
+                            entry,
+                            &[
+                                ("history", "bfloat16", &history_shape, "inout"),
+                                ("replay", "bfloat16", &rows_shape, "in"),
+                                ("tables", "int32", "[3,sequences]", "in"),
+                            ],
+                            &[("sequences", "int32"), ("history_stride", "int64")],
+                        )?;
+                    }
+                    let g = &entry["geometry"];
+                    ensure!(
+                        g["channels"] == channels
+                            && g["taps"] == 7
+                            && g["history"] == "oldest_first"
+                            && g["cache_abi"] == 1,
+                        "{name}: LFM3 conv geometry mismatch"
+                    );
+                    ensure_no_scratch(name, entry)
+                }
                 "ffn" => {
                     let slice = INTERMEDIATE / world;
                     let w1_shape = format!("[1,{slice},1024]");
