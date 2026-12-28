@@ -32,6 +32,10 @@ def record(s):
     with log.open("a") as f: f.write(s+"\n")
 assert "resource" in args and "--probe-ssh" not in args and "pick" not in args
 if "hold" in args:
+    argv_log = os.environ.get("ARGV_LOG", "")
+    if argv_log:
+        with pathlib.Path(argv_log).open("a") as f:
+            f.write(json.dumps(args) + "\n")
     lock=args[args.index("--locks")+1] if "--locks" in args else os.environ.get("WINNER","cassowary")
     record("request "+lock)
     if lock in os.environ.get("DENIED","").split(","): sys.exit(75)
@@ -50,6 +54,12 @@ if "hold" in args:
         record("release "+lock)
         sys.exit(0)
     signal.signal(signal.SIGTERM,stop)
+    expire_after = os.environ.get("EXPIRE_AFTER", "")
+    if expire_after:
+        time.sleep(float(expire_after))
+        active.unlink(missing_ok=True)
+        record("expire "+lock)
+        sys.exit(124)
     while True: time.sleep(.05)
 elif "exec" in args:
     lock=args[args.index("--locks")+1]
@@ -373,3 +383,227 @@ wip_build_selected_roles
 ''')
     assert result.returncode == 0, result.stderr
     assert trace.index("release cassowary") < trace.index("coordinator rust") < trace.index("distribution") < trace.index("coordinator native")
+
+
+def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
+    """#1555: wip_build_resource_acquire passes --max-run (default 5400s, configurable via
+    CUTEAFD_WIP_BUILD_MAX_RUN_S) and --stop-grace 25, and fails closed on invalid values."""
+    argv_log = fixture[2] / "hold-argv.jsonl"
+
+    # 1. Pool mode default -> --max-run 5400 --stop-grace 30
+    result, _ = run(fixture, "wip_prepare_seed_access\nwip_build_resource_release",
+                    WINNER="cassowary", ARGV_LOG=str(argv_log))
+    assert result.returncode == 0, result.stderr
+    entries = [json.loads(line) for line in argv_log.read_text().splitlines()]
+    assert len(entries) == 1
+    args = entries[0]
+    assert args[args.index("--max-run") + 1] == "5400"
+    assert args[args.index("--stop-grace") + 1] == "30"
+    assert "--pool" in args
+
+    # 2. Explicit fabric seed (sparks lock) with custom override -> --max-run 3600
+    argv_log.unlink()
+    result, _ = run(fixture, "wip_build_resource_acquire\nwip_build_resource_release",
+                    REQUESTED="ostrich", EXPLICIT="1",
+                    CUTEAFD_WIP_BUILD_MAX_RUN_S="3600", ARGV_LOG=str(argv_log))
+    assert result.returncode == 0, result.stderr
+    args = json.loads(argv_log.read_text().splitlines()[0])
+    assert args[args.index("--locks") + 1] == "sparks"
+    assert args[args.index("--max-run") + 1] == "3600"
+    assert args[args.index("--stop-grace") + 1] == "30"
+
+    # 3. Invalid CUTEAFD_WIP_BUILD_MAX_RUN_S fails closed even through coordinator-only speculative probe!
+    for bad in ("0", "-10", "90m", "abc", "05400"):
+        argv_log.unlink(missing_ok=True)
+        fixture[1].unlink(missing_ok=True)
+        result, trace = run(fixture, "wip_prepare_seed_access",
+                            ROLE="coordinator", SPARK_LEG="0",
+                            CUTEAFD_WIP_BUILD_MAX_RUN_S=bad, ARGV_LOG=str(argv_log))
+        assert result.returncode == 2, (bad, result.returncode, result.stderr)
+        assert "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds" in result.stderr
+        assert not trace and not argv_log.exists()
+
+
+@pytest.mark.parametrize("overrides,expected_host", [
+    ({"WINNER": "cassowary"}, "cassowary"),
+    ({"REQUESTED": "ostrich", "EXPLICIT": "1"}, "ostrich"),
+])
+def test_seed_hold_max_run_expiry_stops_active_build_and_exits_124(fixture, overrides, expected_host):
+    """When peerswarm resource hold exits 124 on --max-run expiry, wip.sh terminates the active
+    foreground build command immediately, runs no follow-on work, cleans up, and exits 124."""
+    marker = fixture[2] / "after-expiry"
+    result, trace = run(fixture, f'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire
+/bin/sleep 30
+touch "{marker}"
+''', CUTEAFD_WIP_BUILD_MAX_RUN_S="42", EXPIRE_AFTER="0.15", **overrides)
+    assert result.returncode == 124, (result.returncode, result.stdout, result.stderr, trace)
+    assert not marker.exists(), "follow-on command executed after lease --max-run expiry"
+    assert f"WIP Spark build lease on {expected_host} overran its 42s --max-run bound" in result.stderr
+    assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in result.stderr
+    assert not Path(fixture[0]["ACTIVE"]).exists()
+    assert not list(fixture[2].glob("wip-build-resource.*")), "lease temp dir was not cleaned up"
+
+
+def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_path):
+    """End-to-end with real peerswarm SQLite scheduler (isolated tmp_path workspace, zero SSH/Docker):
+    1. wip_build_resource_acquire backfills onto idle `moa` ahead of a multi-resource `gpu0,moa`
+       ticket that is HOL-blocked behind a 600s `gpu0` holder, while refusing to backfill when its
+       --max-run exceeds the blocker's remaining budget.
+    2. Real `peerswarm resource hold --max-run 1` expiry cleanly terminates an active foreground
+       command and exits 124 with an actionable error message."""
+    import importlib.util
+    import time
+
+    ps_spec = importlib.util.spec_from_file_location(
+        "peerswarm_resource", ROOT / "scripts/hw/peerswarm_resource.py"
+    )
+    assert ps_spec is not None and ps_spec.loader is not None
+    ps_mod = importlib.util.module_from_spec(ps_spec)
+    ps_spec.loader.exec_module(ps_mod)
+    try:
+        ps_bin = Path(ps_mod.peerswarm_bin())
+    except RuntimeError:
+        pytest.skip("peerswarm binary not available")
+    if not (ps_bin.is_file() and os.access(ps_bin, os.X_OK)):
+        pytest.skip("peerswarm binary not executable")
+
+    # Isolated peerswarm workspace with ssh_host stripped so stop_container_best_effort never touches SSH.
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    raw_toml = (ROOT / "peerswarm.toml").read_text(encoding="utf-8")
+    safe_toml = "\n".join(
+        line for line in raw_toml.splitlines()
+        if not line.lstrip().startswith(("coordinator_host", "ssh_host"))
+    ) + "\n"
+    (ws_root / "peerswarm.toml").write_text(safe_toml, encoding="utf-8")
+    ps_state = tmp_path / "ps-state"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    # Docker stub confirming stopped containers so stop_and_confirm_container never touches real Docker.
+    (stub_bin / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    (stub_bin / "docker").chmod(0o755)
+
+    base_env = {
+        "PATH": f"{stub_bin}:/usr/bin:/bin",
+        "PEERSWARM_BIN": str(ps_bin),
+        "PEERSWARM_ROOT": str(ws_root),
+        "PEERSWARM_STATE_DIR": str(ps_state),
+        "TMPDIR": str(tmp_path),
+        "STATE": str(tmp_path / "wip-state"),
+        "REPO_ROOT": str(ROOT),
+        "HOME": str(tmp_path),
+    }
+
+    gpu_ready = tmp_path / "gpu0.ready"
+    hol_ready = tmp_path / "hol.ready"
+    gpu_holder = subprocess.Popen(
+        [str(ps_bin), "--root", str(ws_root), "resource", "hold",
+         "--locks", "gpu0", "--max-run", "600", "--stop-grace", "10",
+         "--wait", "10", "--owner", "blocker-gpu0", "--ready-file", str(gpu_ready)],
+        env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    hol_waiter = None
+    try:
+        deadline = time.monotonic() + 10
+        while not gpu_ready.exists() and time.monotonic() < deadline:
+            assert gpu_holder.poll() is None, gpu_holder.stderr.read()
+            time.sleep(0.05)
+        assert gpu_ready.exists(), "gpu0 blocker failed to acquire"
+
+        # Enqueue older multi-resource ticket wanting gpu0 + moa (HOL-blocked on gpu0, moa is idle).
+        hol_waiter = subprocess.Popen(
+            [str(ps_bin), "--root", str(ws_root), "resource", "hold",
+             "--locks", "gpu0,moa", "--max-run", "300", "--stop-grace", "10",
+             "--wait", "60", "--owner", "hol-gpu0-moa", "--ready-file", str(hol_ready)],
+            env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        # Wait until HOL waiter is visibly queued in `peerswarm resource status --json`.
+        hol_seq = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            st = subprocess.run(
+                [str(ps_bin), "--root", str(ws_root), "--json", "resource", "status"],
+                env=base_env, capture_output=True, text=True, check=True,
+            )
+            data = json.loads(st.stdout)
+            moa_entry = next(r for r in data["resources"] if r["name"] == "moa")
+            if moa_entry["queued"]:
+                hol_seq = moa_entry["queued"][0]["seq"]
+                break
+            time.sleep(0.05)
+        assert hol_seq is not None, "HOL waiter never appeared in moa queue"
+
+        real_prelude = (
+            PRELUDE
+            .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
+            .replace('peerswarm_repo_root() { echo /fixture; }', f'peerswarm_repo_root() {{ echo "{ws_root}"; }}')
+        )
+
+        # 1a. Bounded WIP Spark build (--max-run 120s <= 600s blocker) BACKFILLS onto idle moa immediately!
+        bf_res = subprocess.run(
+            ["bash", "-c", real_prelude + HELPERS + r'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire 10
+cat "$wip_build_resource_dir/granted"
+wip_build_resource_release explicit
+'''],
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "120"},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert bf_res.returncode == 0, (bf_res.stdout, bf_res.stderr)
+        grant_json = bf_res.stdout[bf_res.stdout.index("{"):]
+        grant = json.loads(grant_json)
+        assert grant["resources"] == ["moa"]
+        assert grant["backfilled_ahead_of"] == hol_seq, grant
+        assert not hol_ready.exists(), "HOL waiter should still be blocked on gpu0"
+
+        # 1b. Control: --max-run 900s (> 600s blocker) MUST NOT backfill (strict no-delay guarantee).
+        nobf_res = subprocess.run(
+            ["bash", "-c", real_prelude + HELPERS + "\nwip_build_resource_acquire 1\n"],
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "900"},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert nobf_res.returncode != 0, "900s hold must not backfill ahead of 600s blocker"
+
+        # 2. Real peerswarm --max-run 1 expiry stops active build, exits 124 promptly, AND
+        #    releases the moa ticket cleanly without fencing!
+        t0 = time.monotonic()
+        exp_res = subprocess.run(
+            ["bash", "-c", real_prelude + HELPERS + r'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire 10
+/bin/sleep 30
+'''],
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "1"},
+            capture_output=True, text=True, timeout=15,
+        )
+        elapsed = time.monotonic() - t0
+        assert exp_res.returncode == 124, (exp_res.returncode, exp_res.stdout, exp_res.stderr)
+        assert elapsed < 10, f"expected prompt termination on 1s --max-run, took {elapsed:.2f}s"
+        assert "WIP Spark build lease on moa overran its 1s --max-run bound" in exp_res.stderr
+        # Confirm moa was released cleanly (NOT fenced in SQLite!) after --max-run expiry!
+        st_after = subprocess.run(
+            [str(ps_bin), "--root", str(ws_root), "--json", "resource", "status"],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        moa_after = next(r for r in json.loads(st_after.stdout)["resources"] if r["name"] == "moa")
+        assert moa_after["held_slots"] == 0 and not moa_after["holders"], moa_after
+    finally:
+        for proc in (hol_waiter, gpu_holder):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
