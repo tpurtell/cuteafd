@@ -41,6 +41,7 @@ if "hold" in args:
     if lock in os.environ.get("DENIED","").split(","): sys.exit(75)
     time.sleep(.04)
     counted=lock=="sparks:1"
+    if counted and "--exclusive" in args: sys.exit("exclusive counted pool request")
     if counted: lock=os.environ.get("WINNER","kiwi")
     host=lock
     grant={"ticket_seq":42,"resources":[lock],"host":host}
@@ -970,3 +971,105 @@ wip_build_selected_roles
     assert "kiwi: cannot read sealed Spark slot fingerprint" in result.stderr
     assert trace[-1] == "release kiwi"
     assert not (fixture[2] / "state/slots/target/seed-host").exists()
+
+
+@pytest.mark.parametrize("instance", ["", "fixture"])
+def test_counted_hold_argv_omits_exclusive_even_for_default_container(fixture, instance):
+    log = fixture[2] / "argv.jsonl"
+    result, _ = run(fixture, r'''
+WIP_INSTANCE="$INSTANCE"
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+''', REQUESTED="rhea", INSTANCE=instance, ARGV_LOG=str(log))
+    assert result.returncode == 0, result.stderr
+    args = json.loads(log.read_text())
+    assert args == [
+        "--root", "/fixture", "resource", "hold", "--owner", args[5],
+        "--ready-file", args[7], "--wait", "14400", "--max-run", "9000",
+        "--stop-grace", "80", "--container", "cuteafd-spark-expert-wip-fixture",
+        "--locks", "sparks:1",
+    ]
+    assert args[5].startswith("wip-") and Path(args[7]).name == "granted"
+
+
+def test_seed_hold_real_peerswarm_counted_fabric(tmp_path):
+    """Exercise the installed parser and actual SQLite grant, without hardware."""
+    import shutil
+
+    binary = os.environ.get("PEERSWARM_BIN") or shutil.which("peerswarm")
+    if not binary:
+        pytest.skip("peerswarm binary not available")
+    root = tmp_path / "ws"
+    root.mkdir()
+    header = (ROOT / "peerswarm.toml").read_text().split("[resources]", 1)[0]
+    header = "\n".join(line for line in header.splitlines() if not line.startswith("coordinator_host"))
+    (root / "peerswarm.toml").write_text(header + """
+[resources]
+order = ["emu", "kiwi"]
+[resources.definitions.emu]
+capacity = 1
+[resources.definitions.kiwi]
+capacity = 1
+[resources.pools.sparks]
+allocatable = true
+members = ["emu", "kiwi"]
+exclusive_members = true
+export_env = "PEERSWARM_SPARK_HOSTS"
+""")
+    env = {"PATH": "/usr/bin:/bin", "PEERSWARM_BIN": binary, "PEERSWARM_ROOT": str(root),
+           "PEERSWARM_STATE_DIR": str(tmp_path / "scheduler"), "HOME": str(tmp_path),
+           "TMPDIR": str(tmp_path), "STATE": str(tmp_path / "state"), "REPO_ROOT": str(ROOT),
+           "REQUESTED": "rhea", "CUTEAFD_WIP_EXPORT_WAIT_S": "5"}
+    enabled = subprocess.run([binary, "--root", str(root), "resource", "pool-mode", "enable", "--by", "test"],
+                             env=env, cwd=root, capture_output=True, text=True, timeout=10)
+    assert enabled.returncode == 0, enabled.stderr
+    body = PRELUDE + HELPERS + r'''
+peerswarm_bin() { echo "$PEERSWARM_BIN"; }
+peerswarm_repo_root() { echo "$PEERSWARM_ROOT"; }
+spark_container=""
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+echo "$seed_host" >"$STATE/winner"
+cat "$wip_build_resource_dir/granted" >"$STATE/grant"
+wip_build_resource_release explicit
+'''
+    result = subprocess.run(["bash", "-c", body], env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    winner = (tmp_path / "state/winner").read_text().strip()
+    grant = json.loads((tmp_path / "state/grant").read_text())
+    assert winner in {"emu", "kiwi"}
+    assert grant["resources"] == grant["granted_locks"] == grant["pool_grants"]["sparks"] == [winner]
+
+
+@pytest.mark.parametrize("source", ["source", ""])
+@pytest.mark.parametrize("denied", [False, True])
+def test_recorded_fabric_seed_held_through_clone_and_retry(fixture, source, denied):
+    root = fixture[2] / "state/slots" / (source or "target")
+    root.mkdir(parents=True)
+    (root / "seed-host").write_text("emu\n")
+    flow = WIP[WIP.index("wip_build_selected_roles() {"):WIP.index("\nwip_build_selected_roles\n")]
+    result, trace = run(fixture, flow + r'''
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+[[ "$seed_host" == emu && "$wip_counted_seed" == emu && "$wip_spark_leg" == 1 ]]
+wip_reused_coordinator=1
+wip_reused_expert=0
+wip_retain_counterpart() { ssh "$seed_host" retain; }
+wip_stage_expert_to_nest() { :; }
+wip_check_expert_readiness() { ssh "$seed_host" check; }
+distribute_expert_slot() { ssh "$seed_host" transfer; }
+wip_build_selected_roles
+[[ "$wip_seed_fingerprint" == "$TEST_FP" ]]
+''', ROLE="coordinator", FROM_SLOT=source, SPARK_LEG="1" if source else "0",
+                    SOURCE_HOST="emu", DENIED="emu" if denied else "", TEST_FP="a"*64)
+    if denied:
+        assert result.returncode != 0 and trace == ["request emu"], (result.stderr, trace)
+        return
+    assert result.returncode == 0, (result.stderr, trace)
+    assert trace[:2] == ["request emu", "grant emu"]
+    assert trace[2].startswith("ssh emu ") and "inspect" in trace[2]
+    release = trace.index("release emu")
+    assert trace.index("ssh emu retain") < release
+    assert trace[release + 1:release + 3] == ["request-exec emu,ostrich,rhea", "grant-exec emu,ostrich,rhea"]
+    assert trace.index("ssh emu transfer") > release
+    assert trace[-1] == "release-exec emu,ostrich,rhea"

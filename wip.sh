@@ -684,7 +684,7 @@ fi
 # a pool Spark uses its concrete lock once peerswarm.toml defines it, else sparks.
 wip_seed_lock() {
   if [[ -n "${wip_counted_seed:-}" ]]; then
-    # A counted grant implies a scheduler with concrete fabric locks.
+    # An automatic build or its recorded source requires concrete fabric locks.
     printf '%s\n' "$1"
     return
   fi
@@ -944,17 +944,21 @@ wip_build_resource_acquire() {
   if [[ -n "${spark_container:-}" ]]; then
     resource_args+=(--container "$spark_container")
   fi
-  if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
-    resource_args+=(--exclusive)
-  fi
-  if release_is_lan_seed "$requested" && ((seed_explicit == 0)); then
-    pool=lan
-    resource_args+=(--pool lan_seeds --prefer "$requested" --fallback "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}")
-  elif wip_auto_fabric_seed "$requested"; then
+  if wip_auto_fabric_seed "$requested"; then
+    # Counted Spark grants already own the whole member. PeerSwarm rejects
+    # --exclusive on a counted pool, even for the unsuffixed container.
     pool=fabric
     resource_args+=(--locks sparks:1)
   else
-    resource_args+=(--locks "$lock")
+    if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
+      resource_args+=(--exclusive)
+    fi
+    if release_is_lan_seed "$requested" && ((seed_explicit == 0)); then
+      pool=lan
+      resource_args+=(--pool lan_seeds --prefer "$requested" --fallback "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}")
+    else
+      resource_args+=(--locks "$lock")
+    fi
   fi
   wip_clock_pause
   python3 - "$wip_parent_pid" "$wip_build_resource_dir" "$wip_seed_max_run_s" "$requested" "$ps_bin" "${resource_args[@]}" <<'PYHOLD' &
@@ -1548,6 +1552,11 @@ wip_resolve_from_slot_seed() {
     echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (no build seed lock required)"
     return 0
   fi
+  # Only a host-backed source needs a lease. A recorded fabric winner
+  # must be re-acquired by name through probe, clone and sealing.
+  if [[ -n "$recorded" ]] && ! release_is_lan_seed "$recorded"; then
+    wip_counted_seed="$recorded"
+  fi
   local -a candidates=("${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
   # A recorded source is authoritative; another host can contain a stale
   # same-name slot or a serving replica, neither of which is its substitute.
@@ -1560,7 +1569,7 @@ wip_resolve_from_slot_seed() {
   for host in "${candidates[@]}"; do
     [[ -n "$host" && -z "${seen[$host]:-}" ]] || continue
     seen[$host]=1
-    if release_is_lan_seed "$host"; then
+    if wip_seed_needs_lease "$host"; then
       wip_set_seed_host "$host"
       seed_explicit=1
       # Recorded/explicit source queues on its exact host. Older slots without
@@ -1583,7 +1592,7 @@ wip_resolve_from_slot_seed() {
       resolved="$host"
       break
     fi
-    release_is_lan_seed "$host" && wip_build_resource_release explicit
+    wip_seed_needs_lease "$host" && wip_build_resource_release explicit
   done
   [[ -n "$resolved" ]] || release_die "source WIP slot missing or seed lease unavailable: $path on hosts ${!seen[*]} (instance ${WIP_INSTANCE:-default})"
   wip_set_seed_host "$resolved"
@@ -1629,7 +1638,10 @@ wip_prepare_seed_access() {
       wip_image_host="${wip_hosts[0]:-}"
       echo "WIP slot $slot: reusing staged SparkNest archive $wip_nest_archive (no build seed lock required)"
     else
-      if release_is_lan_seed "$seed_host"; then
+      if [[ -n "$recorded" ]] && ! release_is_lan_seed "$recorded"; then
+        wip_counted_seed="$recorded"
+      fi
+      if wip_seed_needs_lease "$seed_host"; then
         seed_explicit=1
         local wait_seconds=0
         [[ -z "$recorded" ]] || wait_seconds="${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"
@@ -1644,6 +1656,7 @@ wip_prepare_seed_access() {
         wip_spark_leg=1
       else
         if [[ -n "${wip_build_resource_pid:-}" ]]; then wip_build_resource_release explicit; fi
+        wip_counted_seed=""
         seed_explicit="$original_explicit"
       fi
     fi
