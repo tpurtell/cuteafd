@@ -19,6 +19,8 @@ it do. Contexts grow from ~8K to 60-100K tokens.
           greedy near-ties, so replay usually measures the prompt-snapshot regime (hits up to
           the previous prompt) and understates a prefix cache. Record mode (the live loop) is the
           real agent flow: compare a cache-on and a cache-off record run for session times.
+          `--cold --label LABEL/record` repeats the prompts of `record --label LABEL` without the
+          cache: what a restore costs or saves in the turn itself (drafts, decode tok/s).
   summary Prints the per-concurrency table of one or more result files.
 
 record --chain-tasks --target-context N works the four tasks back to back in one growing history
@@ -404,6 +406,29 @@ def stream_turn(base: str, body: dict, api_key: str | None = None, clock=time.pe
     return result
 
 
+def cold_turn(base: str, body: dict, api_key: str | None = None) -> dict:
+    """One completion without prefix-cache lookup or retention (`POST /v1/bench/probe`, which needs the
+    server's API key), in the shape of `stream_turn`: the same prompt as a restored turn, prefilled whole."""
+    headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + api_key} if api_key else {})}
+    request = urllib.request.Request(base.rstrip("/") + "/v1/bench/probe", headers=headers,
+                                     data=json.dumps(dict(body=body, spec=dict(cold=True))).encode())
+    with urllib.request.urlopen(request, timeout=1800) as response:
+        chat = json.load(response)
+    timing, usage = chat["timing"], chat["usage"] or {}
+    if usage.get("prompt_cache_hit_tokens"):
+        raise RuntimeError(f"a cold turn hit the prefix cache: {usage}")
+    calls = [dict(id=call.get("id") or "", **call["function"]) for call in chat["tool_calls"]]
+    return dict(reasoning=chat["reasoning"], content=chat["content"], calls=calls, usage=usage,
+                finish_reason="tool_calls" if calls else None, first_output_seconds=timing["ttft_s"],
+                first_content_seconds=None, finish_seconds=timing["ttft_s"] + timing["decode_s"], done=True)
+
+
+def output_text(message: dict) -> str:
+    """Everything the model wrote in one turn, in order: reasoning, answer and tool calls."""
+    calls = "".join(call["function"]["name"] + call["function"]["arguments"] for call in message.get("tool_calls", []))
+    return message.get("reasoning_content", "") + (message["content"] or "") + calls
+
+
 def turn_metrics(result: dict, previous: dict | None, turn: int, wall: float, *, strict: bool = False) -> dict:
     usage = result.get("usage") or {}
     prompt = usage.get("prompt_tokens")
@@ -417,7 +442,8 @@ def turn_metrics(result: dict, previous: dict | None, turn: int, wall: float, *,
     metrics = dict(turn=turn, prompt_tokens=prompt, hit_tokens=hit, completion_tokens=completion,
                    hit_ratio=hit / prompt if prompt and hit is not None else None, prefill_tokens=prefill,
                    ttft_s=first, prefill_tps=prefill / first if prefill and first else None, decode_tps=decode,
-                   finish_reason=result.get("finish_reason"), tool_calls=len(result["calls"]),
+                   request_id=(usage.get("speculation") or {}).get("request_id"),
+                  finish_reason=result.get("finish_reason"), tool_calls=len(result["calls"]),
                    invalid_tool_calls=len(problems), tool_problems=problems, wall_s=wall,
                    reasoning_chars=len(result["reasoning"]), content_chars=len(result["content"]),
                    prompt_reused=None, full_turn_reused=None)
@@ -549,13 +575,18 @@ def replay_session(args, session: dict, repeat: int) -> dict:
         max_tokens = args.max_tokens if args.max_tokens_from != "recording" else max(1, recorded["completion_tokens"] or 1)
         started = time.perf_counter()
         body = request_body(args, messages, max_tokens)
-        result = stream_turn(args.base_url, body, args.api_key)
+        result = (cold_turn if args.cold else stream_turn)(args.base_url, body, args.api_key)
         metrics = turn_metrics(result, previous, turn, time.perf_counter() - started, strict=args.require_valid_tools)
         if args.require_valid_tools:
             metrics["request_sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
             metrics["complete"] = result["done"] and result["finish_reason"] == (
                 "tool_calls" if result["calls"] else "stop")
         metrics["same_tool_calls"] = metrics["tool_calls"] == recorded["tool_calls"]
+        if recorded["messages"] < len(session["messages"]):
+            before = output_text(session["messages"][recorded["messages"]])
+            after = output_text(assistant_message(result, turn, args.echo_reasoning == "on"))
+            metrics["output_chars"] = len(after)
+            metrics["same_output_chars"] = len(os.path.commonprefix([before, after]))
         turns.append(metrics)
         previous = metrics
     return dict(seed=session["seed"], task=session["task"], turns=turns)
@@ -678,6 +709,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--recording", type=Path, required=True)
             p.add_argument("--require-valid-tools", action="store_true",
                            help="fail replay on incomplete streams, zero calls or any invalid tool JSON/schema")
+            p.add_argument("--cold", action="store_true",
+                           help="send every turn past the prefix cache (/v1/bench/probe, needs the API key); with "
+                                "--label LABEL/record the prompts are those of `record --label LABEL`, byte for byte")
             p.add_argument("--max-tokens-from", choices=["flag", "recording"], default="flag",
                            help="cap each replayed turn at --max-tokens or at its recorded completion length")
     s = sub.add_parser("summary")

@@ -193,6 +193,41 @@ def test_record_then_replay_sends_identical_prompts_per_repeat(tmp_path, monkeyp
     assert "ttft_later_s" in bench.render(summary)
 
 
+def test_cold_replay_repeats_the_recorded_prompts_past_the_cache(tmp_path, monkeypatch):
+    bench = load()
+    bodies = scripted_server(bench, monkeypatch, [
+        {"calls": [{"id": "a", "name": "run_tests", "arguments": "{}"}]}, {"content": "All tests pass."}])
+    recording = tmp_path / "record.json"
+    assert bench.main(["record", "--output", str(recording), "--seeds", "0", "--label", "t"]) == 0
+    recorded, sent = [json.dumps(b["messages"]) for b in bodies], []
+
+    def urlopen(request, timeout=None):
+        sent.append((request.full_url, request.get_header("Authorization"), json.loads(request.data)))
+        first = len(sent) == 1
+        return io.BytesIO(json.dumps(dict(
+            timing=dict(ttft_s=2.0, decode_s=1.0), content="" if first else "All tests failed.", reasoning="thinking",
+            tool_calls=[{"id": "x", "function": {"name": "run_tests", "arguments": "{}"}}] if first else [],
+            usage=dict(prompt_tokens=100, completion_tokens=11, prompt_cache_hit_tokens=hits,
+                       speculation=dict(request_id=f"r{len(sent)}")))).encode())
+
+    hits = 0
+    monkeypatch.setattr(bench.urllib.request, "urlopen", urlopen)
+    cold = ["replay", "--cold", "--recording", str(recording), "--output", str(tmp_path / "cold.json"),
+            "--label", "t/record", "--api-key", "k"]
+    assert bench.main(cold) == 0
+    assert [(url, key, body["spec"]) for url, key, body in sent] == \
+        [("http://127.0.0.1:8000/v1/bench/probe", "Bearer k", {"cold": True})] * 2
+    assert [json.dumps(body["body"]["messages"]) for _, _, body in sent] == recorded
+    turns = json.loads((tmp_path / "cold.json").read_text())["runs"][0]["sessions"][0]["turns"]
+    assert [(t["request_id"], t["decode_tps"], t["prefill_tokens"]) for t in turns] == [("r1", 10.0, 100), ("r2", 10.0, 100)]
+    # The first turn repeats the recorded output, the second one leaves it after a few words.
+    assert turns[0]["same_output_chars"] == turns[0]["output_chars"] == len("thinkingrun_tests{}")
+    assert turns[1]["same_output_chars"] == len("thinkingAll tests ")
+    hits = 64
+    with pytest.raises(RuntimeError, match="hit the prefix cache"):
+        bench.main(cold)
+
+
 def test_echo_reasoning_off_keeps_reasoning_out_of_the_history(tmp_path, monkeypatch):
     bench = load()
     bodies = scripted_server(bench, monkeypatch, [{"calls": [{"id": "a", "name": "list_dir", "arguments": '{"path": "."}'}]},
