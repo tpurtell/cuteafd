@@ -270,7 +270,8 @@ impl<'a> IndexSelectionWave<'a> {
             rows as u64, unit as u64)?[1] as usize)
     }
     pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32],
-        _step: Step) -> Result<Rc<IndexSelectionStorage<'a>>> {
+        #[cfg_attr(not(feature = "private-top512"), allow(unused_variables))]
+        step: Step) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
         let sizes = Self::sizes(unit)?;
         let stream = Rc::new(LoadStream { library, raw: library.cuda_stream_create()? });
@@ -278,7 +279,7 @@ impl<'a> IndexSelectionWave<'a> {
             #[cfg(feature = "private-top512")]
             // SAFETY: every storage retains this writer until after binding drop.
             // The library owns the module and stays ready through graph teardown.
-            fused: match _step {
+            fused: match step {
                 // One CTA per query trades parallelism for less score traffic.
                 // Keep the parallel scorer for decode and speculative verify,
                 // independent of the live batch width and graph bucket.
