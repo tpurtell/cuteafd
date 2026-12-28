@@ -354,6 +354,16 @@ pub fn fitq2_layer_codes(view: &CheckpointView) -> Result<BTreeMap<String, BTree
     Ok(codes)
 }
 
+/// The codes of every backbone (non-MTP) routed matrix, for [`CheckpointView::fitq2_routed_codes`].
+pub(crate) fn routed_codes(view: &CheckpointView) -> Result<BTreeSet<usize>> {
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    let count = layers(view)?;
+    Ok(manifest.records.iter().filter(|(name, _)| !mtp(name, count) && routed(name)).filter_map(|(_, record)| match record.kind {
+        Kind::Linear { marker, .. } => Some(marker as usize),
+        _ => None,
+    }).collect())
+}
+
 /// The exported pair whose program decodes all of `codes`, if there is one.
 fn exported_pair(codes: &BTreeSet<usize>) -> Option<[usize; 2]> {
     let tiers = fitq2_routed_tiers(codes).ok()?;
@@ -1461,21 +1471,16 @@ fn plan_routed_layer_staging_inner(
     }
     let mut by_expert = BTreeMap::<usize, ExpertRaw<'_>>::new();
     let mut codes_seen = BTreeSet::<usize>::new();
-    let mut backbone_codes = BTreeSet::<usize>::new();
 
-    for (name, r) in &manifest.records {
+    // The records are sorted by name, so a layer's own lie together.
+    for (name, r) in manifest.records.range(prefix_with_sep.clone()..).take_while(|(name, _)| name.starts_with(&prefix_with_sep)) {
         let Kind::Linear { marker, .. } = &r.kind else {
             continue;
         };
         if (!allow_mtp && mtp(name, count)) || !routed(name) {
             continue;
         }
-        if !allow_mtp {
-            backbone_codes.insert(*marker as usize);
-        }
-        let Some(tail) = name.strip_prefix(&prefix_with_sep) else {
-            continue;
-        };
+        let tail = &name[prefix_with_sep.len()..];
         let (exp_str, proj_raw) = tail
             .split_once('.')
             .with_context(|| format!("{name}: missing expert projection suffix"))?;
@@ -1664,10 +1669,10 @@ fn plan_routed_layer_staging_inner(
     // checkpoint that has no common one; a slot layer binds only the codes this rank's experts use, so
     // every resident slot holds at least one projection.
     let tiers_markers = match abi {
-        Fitq2RoutedAbi::Paired => match exported_pair(&backbone_codes) {
-            Some(pair) => pair.to_vec(),
-            None => fitq2_routed_tiers(&codes_seen)?,
-        },
+        Fitq2RoutedAbi::Paired => {
+            let pair = if allow_mtp { None } else { exported_pair(view.fitq2_routed_codes()?) };
+            pair.map_or_else(|| fitq2_routed_tiers(&codes_seen), |pair| Ok(pair.to_vec()))?
+        }
         Fitq2RoutedAbi::Slots => fitq2_slot_tiers(&local_codes)?,
     };
     // Descriptor and rotation copies: E x T on the legacy path, one E-row set in the slot ABI.
@@ -3537,6 +3542,32 @@ mod tests {
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5"); 2]])?, Fitq2RoutedAbi::Slots);
         assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
         assert_eq!(abi(&[&[("fq5p5", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
+        Ok(())
+    }
+
+    /// A layer stages its own experts, also beside a layer whose name begins alike, and the pair follows the checkpoint
+    /// when records leave it after a first plan.
+    #[test]
+    fn a_layer_stages_its_own_records_with_the_pair_of_the_present_checkpoint() -> Result<()> {
+        use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
+        let dir = tempfile::tempdir()?;
+        let mut layers: Vec<&[(&str, &str)]> = vec![&[("fq3p5", "fq3p5"); 2]; 11];
+        layers[0] = &[("fq2p5", "fq3p5"); 2];
+        layers[10] = &[("fq3p5", "fq3p5"); 3];
+        write_routed_code_fixture(dir.path(), 256, 256, &layers)?;
+        let plan = |view: &CheckpointView, layer: usize| plan_routed_layer_staging(view, &format!("model.layers.{layer}.mlp"),
+            1, 0, false, false, ExpertTileOrder::InputMajor);
+        let markers = |plan: &RoutedLayerStaging| plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>();
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for (layer, experts) in [(1, 2), (10, 3)] {
+            let plan = plan(&view, layer)?;
+            assert_eq!((plan.experts, markers(&plan)), (experts, vec![FITQ_Q3K2P5, FITQ_Q2K3P5]));
+            assert!(plan.projections.iter().all(|p| p.record_name.starts_with(&format!("model.layers.{layer}.mlp."))));
+        }
+        let rest = view.without(|name| name.starts_with("model.layers.0.mlp."))?;
+        assert_eq!(markers(&plan(&rest, 1)?), [FITQ_Q2K3P5, 4]);
+        assert!(plan(&rest, 0).is_err());
         Ok(())
     }
 

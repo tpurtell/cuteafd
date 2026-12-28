@@ -5,7 +5,7 @@ use serde::Deserialize;
 use cuteafd_loader_io::formats::fitq2;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read, path::{Path, PathBuf}, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, io::Read, path::{Path, PathBuf}, sync::Arc};
 
 /// Changing the converter or target/MTP selection invalidates only derived FP8 identities.
 pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-mtp-v3";
@@ -14,6 +14,8 @@ pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-
 pub struct CheckpointView {
     snapshot: PathBuf,
     fitq2: Option<Arc<fitq2::Manifest>>,
+    /// [`Self::fitq2_routed_codes`] of that manifest.
+    routed_codes: Arc<std::sync::OnceLock<BTreeSet<usize>>>,
     mode: CoreView,
     original_core_dtype: Option<String>,
     config_name: String,
@@ -309,7 +311,7 @@ impl CheckpointView {
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
             ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
-        Ok(Self { snapshot: snapshot.into(), fitq2, mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
+        Ok(Self { snapshot: snapshot.into(), fitq2, routed_codes: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
@@ -323,6 +325,7 @@ impl CheckpointView {
             // `replaced` names FITQ 2.0 records; the index lists their parts.
             let (kept, parts) = without_records(manifest, replaced);
             self.fitq2 = Some(Arc::new(kept));
+            self.routed_codes = Arc::default();
             parts
         } else {
             weights.iter().filter(|(name, _)| replaced(name)).map(|(name, shard)| (name.clone(), shard.clone())).collect()
@@ -364,6 +367,13 @@ impl CheckpointView {
     pub fn replaced(&self) -> &BTreeMap<String, String> { &self.replaced }
 
     pub fn fitq2(&self) -> Option<&fitq2::Manifest> { self.fitq2.as_deref() }
+
+    /// All codes of the backbone's routed experts. Every layer of every rank asks for them, so the records are read once.
+    pub(crate) fn fitq2_routed_codes(&self) -> Result<&BTreeSet<usize>> {
+        if let Some(codes) = self.routed_codes.get() { return Ok(codes); }
+        let codes = crate::formats::fitq2::routed_codes(self)?;
+        Ok(self.routed_codes.get_or_init(|| codes))
+    }
 
     pub fn engram_fp8(&self) -> Option<&EngramFp8> { self.engram_fp8.as_deref() }
     /// The snapshot that holds the shards [`Self::engram_fp8`] declares.
