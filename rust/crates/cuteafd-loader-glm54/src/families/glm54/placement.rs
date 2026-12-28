@@ -552,6 +552,11 @@ impl Glm54Inputs {
                     self.routed.len()
                 )));
             }
+            if self.sparks == 0 && pinned != self.routed.len() {
+                return Err(invalid(
+                    "static expert cache leaves layers unpinned but there are no Sparks to hold them",
+                ));
+            }
             let expected_pinned: BTreeSet<usize> = self.routed[..pinned].iter().copied().collect();
             let actual_pinned: BTreeSet<usize> = cache
                 .plan

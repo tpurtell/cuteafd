@@ -1638,6 +1638,8 @@ pub struct Intake {
     pub placed: bool,
     /// The slot the transport's next wave lands in (a rotating landing's phase).
     pub next_slot: usize,
+    /// Whether this link's staging slots reserve cold-route mask bytes (#1520 §5.4).
+    pub masked_routes: bool,
 }
 
 impl Intake {
@@ -1788,6 +1790,8 @@ pub struct Waves<'a> {
     released: bool,
     /// The transport sends device payloads ([`Self::send_from`]).
     in_place: bool,
+    /// Whether this exchange's link was bootstrapped with mask staging (#1520 §5.4).
+    masked_routes: bool,
     /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -1896,7 +1900,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, sent_from: Vec::new() })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, sent_from: Vec::new() })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1913,6 +1917,9 @@ impl<'a> Waves<'a> {
 
     /// Whether this exchange sends eligible `RequestPlane` wire payloads directly from device memory.
     pub fn in_place_requests(&self) -> bool { self.in_place }
+
+    /// Whether this exchange's link was bootstrapped with cold-route mask staging (#1520 §5.4).
+    pub fn masked_routes(&self) -> bool { self.masked_routes }
 
     /// Whether each slot's request staging holds `bytes`.
     pub fn fits(&self, bytes: usize) -> bool { self.arenas.iter().all(|arena| arena.bytes() >= bytes) }
@@ -1933,6 +1940,12 @@ impl<'a> Waves<'a> {
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
         if let Some((stream, layout, sources, mask_source)) = stage {
+            if mask_source.is_some() || layout.has_masks() {
+                ensure!(
+                    self.masked_routes,
+                    "masked decode wave on a link bootstrapped without mask staging"
+                );
+            }
             ensure!(mask_source.is_some() == layout.has_masks(),
                 "Spark staging mask buffer disagrees with RouteStaging layout");
             let arena = &self.arenas[slot];
@@ -2017,6 +2030,10 @@ impl<'a> Waves<'a> {
     pub unsafe fn send_masked(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         sources: [CuteafdDeviceBuffer; 3], masks: CuteafdDeviceBuffer, stream: *mut c_void,
         combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
+        ensure!(
+            self.masked_routes,
+            "masked decode wave on a link bootstrapped without mask staging"
+        );
         self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: None },
             Some((stream, layout, sources, Some(masks))))
     }
@@ -2078,6 +2095,10 @@ impl<'a> Waves<'a> {
     pub unsafe fn send_from_masked(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
         routes: [CuteafdDeviceBuffer; 2], masks: CuteafdDeviceBuffer, plane: &RequestPlane,
         stream: *mut c_void, combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
+        ensure!(
+            self.masked_routes,
+            "masked decode wave on a link bootstrapped without mask staging"
+        );
         // SAFETY: `RequestPlane::new_at`'s contract is `DevicePayload::at`'s; the fence is above.
         let (slice, payload) = unsafe { plane.prepare_send(self.in_place, layout.wire_bytes)? };
         let sources = [routes[0], routes[1], slice];
@@ -2501,31 +2522,30 @@ pub mod test_support {
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
-            let _ = slots
-                .checked_mul(unit_rows)
-                .and_then(|rows| rows.checked_mul(reply_row_bytes))
-                .context("mock Spark intake byte extent overflow")?;
-            let staging_bytes = RouteStaging::with_masks(unit_rows, topk, wire_row_bytes)?.bytes;
-            Self::new_with_staging_bytes(
+            Self::new_with_masks(
                 library,
                 device_id,
                 slots,
                 unit_rows,
                 reply_row_bytes,
-                staging_bytes,
+                topk,
+                wire_row_bytes,
+                true,
                 sends_device,
                 reply_reduce,
             )
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub fn new_with_staging_bytes(
+        pub fn new_with_masks(
             library: &'a Arc<NativeLibrary>,
             device_id: i32,
             slots: usize,
             unit_rows: usize,
             reply_row_bytes: usize,
-            staging_bytes: usize,
+            topk: usize,
+            wire_row_bytes: usize,
+            masked_routes: bool,
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
@@ -2533,8 +2553,13 @@ pub mod test_support {
             let intake_bytes = slots.checked_mul(unit_rows)
                 .and_then(|rows| rows.checked_mul(reply_row_bytes))
                 .context("mock Spark intake byte extent overflow")?;
+            let layout = if masked_routes {
+                RouteStaging::with_masks(unit_rows, topk, wire_row_bytes)?
+            } else {
+                RouteStaging::new(unit_rows, topk, wire_row_bytes)?
+            };
             let captured = Arc::new(Mutex::new(Vec::new()));
-            let arena_bytes = staging_bytes.max(256);
+            let arena_bytes = layout.bytes.max(256);
             let arenas: Vec<_> = (0..slots)
                 .map(|_| StagingArena::with_library(Arc::clone(library), arena_bytes))
                 .collect::<Result<_>>()?;
@@ -2630,6 +2655,7 @@ pub mod test_support {
                 grouping: Vec::new(),
                 released: false,
                 in_place: sends_device,
+                masked_routes,
                 sent_from: Vec::new(),
             };
             Ok(Self {

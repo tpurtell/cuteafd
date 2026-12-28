@@ -1082,7 +1082,7 @@ fn gpu_exchange_queues_a_step_ahead_and_lands_byte_exact() -> Result<()> {
             ranges.iter().map(|range| range.ptr as usize).collect(), hosts.clone(), words.clone(), delay, stagger,
             slots, max_rows.div_ceil(2) * row_bytes)?;
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(slots, max_rows)?;
-        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0 };
+        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0, masked_routes: false };
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone())?;
         let _ = words.set(exchange.words());
@@ -1205,7 +1205,7 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
         ranges.iter().map(|range| range.ptr as usize).collect(), Vec::new(), words.clone(), Duration::ZERO,
         Duration::ZERO, 1, rows * row_bytes)?;
     let intake = Intake { prefill: false, ranks, row_bytes, ranges,
-        geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0 };
+        geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0, masked_routes: false };
     let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
     let layout = RouteStaging::new(rows, 6, row_bytes)?;
     let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage)?;
@@ -1271,7 +1271,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let echo = EchoWorld::new(library.clone(), ranks, row_bytes, 0, ranges.iter().map(|range| range.ptr as usize).collect(),
         hosts, words.clone(), Duration::from_secs(60), Duration::ZERO, waves, rows * row_bytes)?;
     let geometry = crate::shared::wave_geometry::SlotGeometry::new(waves, rows)?;
-    let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0 };
+    let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0, masked_routes: false };
     let ledger_owner = "test/reply-codec-terminal-close";
     let device = library.cuda_get_device()?;
     let receipt = || {
@@ -1335,7 +1335,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     // worker that did not release it would leave this stream blocked).
     stream.finish()?;
     let geometry = Intake { prefill: true, ranks, row_bytes, ranges: owner.ranges(), geometry: owner.geometry(),
-        landing: 0, placed: true, next_slot: 0 };
+        landing: 0, placed: true, next_slot: 0, masked_routes: false };
     let reset = owner.exchange_storage(&geometry)?;
     assert_eq!(reset.control.buffer.ptr, control, "reset reuses counters");
     assert_eq!(reset.pull_block.as_ref().unwrap().buffer.ptr, pull_block, "reset reuses descriptors");
@@ -1770,7 +1770,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
         let buffers = echo.buffers.clone();
         echo.stagger = Duration::ZERO;
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(1, rows)?;
-        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0 };
+        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0, masked_routes: false };
         let stagger = Arc::new(AtomicUsize::new(0));
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, StaggerSwitch { echo, stagger: stagger.clone() }, Vec::new(),
@@ -2959,7 +2959,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             pinned: 0, ranges: vec![intake_range.buffer], geometry, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,
             next_slot: 0, sequence: 0, outstanding: VecDeque::new(), grouping: Vec::new(),
-            released: false, in_place: sends_device, sent_from: Vec::new(),
+            released: false, in_place: sends_device, masked_routes: false, sent_from: Vec::new(),
         };
         let wait_captured = |expected_len: usize| -> Result<()> {
             let started = Instant::now();
@@ -3904,14 +3904,16 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
         let arenas = [arena];
         let planes = unsafe { PrefillRequestPlanes::from_arenas(&arenas, "wire") }?;
 
-        // Default unmasked production staging MUST reject a full-capacity masked wave!
-        let mut unmasked_mock = test_support::MockExchange::new_with_staging_bytes(
+        // Default unmasked production staging MUST reject a full-capacity masked wave by link state!
+        let mut unmasked_mock = test_support::MockExchange::new_with_masks(
             &library,
             0,
             1,
             rows,
             reply_row,
-            unmasked_bytes,
+            topk,
+            wire_row,
+            false,
             false,
             None,
         )?;
@@ -3933,16 +3935,97 @@ fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Resu
             )
         }
         .unwrap_err();
-        assert!(format!("{err:#}").contains("exceeds its"), "unexpected error: {err:#}");
+        assert!(
+            format!("{err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {err:#}"
+        );
 
-        // Masked production staging MUST accept the full-capacity masked wave cleanly!
-        let mut masked_mock = test_support::MockExchange::new_with_staging_bytes(
+        // Even if an unmasked link's arena is oversized to fit `masked_bytes`, dispatch MUST still
+        // fail immediately by `masked_routes` link state (before touching arena sizing).
+        let mut oversized_unmasked = test_support::MockExchange::new_with_masks(
             &library,
             0,
             1,
             rows,
             reply_row,
-            masked_bytes,
+            topk,
+            wire_row,
+            true,
+            false,
+            None,
+        )?;
+        assert!(oversized_unmasked.waves.fits(masked_bytes));
+        oversized_unmasked.waves.masked_routes = false;
+        let masked_layout = RouteStaging::with_masks(rows, topk, wire_row)?;
+        let state_err = unsafe {
+            oversized_unmasked.waves.send_masked(
+                rows,
+                rows * reply_row,
+                masked_layout,
+                [ids_buf, weights_buf, wire_buf],
+                masks_buf,
+                stream,
+                false,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {state_err:#}"
+        );
+        let plane0 = planes.slot(0).context("slot 0 plane")?;
+        let from_state_err = unsafe {
+            oversized_unmasked.waves.send_from_masked(
+                rows,
+                rows * reply_row,
+                masked_layout,
+                [ids_buf, weights_buf],
+                masks_buf,
+                plane0,
+                stream,
+                false,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{from_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {from_state_err:#}"
+        );
+        let dispatch_state_err = unsafe {
+            planes.send(
+                &mut oversized_unmasked.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{dispatch_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {dispatch_state_err:#}"
+        );
+
+        // Masked production staging MUST accept the full-capacity masked wave cleanly!
+        let mut masked_mock = test_support::MockExchange::new_with_masks(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            topk,
+            wire_row,
+            true,
             false,
             None,
         )?;

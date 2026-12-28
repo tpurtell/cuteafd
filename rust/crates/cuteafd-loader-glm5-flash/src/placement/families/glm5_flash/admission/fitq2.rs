@@ -4,7 +4,7 @@ mod spark;
 use crate::plan::families::glm5_flash::fitq2::{
     DenseRank, EMBEDDING, routed_layers, routed_programs,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use cuteafd_loader_placement::{
@@ -1801,7 +1801,10 @@ mod tests {
                 {
                     let pad_start = pad_entry["data_offsets"][0].as_u64().unwrap() as usize;
                     let mut data_off = (8 + serialize_header(&header_val)?.len()).next_multiple_of(256);
+                    let mut attempts = 0usize;
                     loop {
+                        attempts += 1;
+                        ensure!(attempts <= 16, "FITQ shard padding fixpoint did not converge");
                         let total = (data_off + pad_start).next_multiple_of(16384);
                         let new_pad_len = total - data_off - pad_start;
                         let obj = header_val.as_object_mut().unwrap();
@@ -1877,6 +1880,24 @@ mod tests {
             );
             layer.verify_accounting()?;
         }
+
+        // Requesting a layer absent under both long-form and short-form prefixes fails explicitly.
+        let missing_err = plan_static_startup_fill(
+            &view,
+            &[99],
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_err.contains("has no expert records for layer 99"),
+            "unexpected error: {missing_err}"
+        );
         Ok(())
     }
 }
@@ -1921,26 +1942,39 @@ pub fn plan_static_startup_fill(
         "GLM-5-Flash static startup fill routed_layer_ids must be distinct"
     );
 
-    let layer_specs_input: Vec<(usize, String, u8, bool)> = sorted_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &layer_id)| {
-            let short = format!("model.layers.{layer_id}.mlp");
-            let long = format!("model.language_model.layers.{layer_id}.mlp");
-            let long_experts = format!("{long}.experts.");
-            let prefix = if view.fitq2().is_some_and(|manifest| {
-                manifest
-                    .records
-                    .keys()
-                    .any(|name| name.starts_with(&long_experts))
-            }) {
-                long
-            } else {
-                short
-            };
-            (layer_id, prefix, PRIORITY_TIER_STANDARD, idx < pinned_layers)
-        })
-        .collect();
+    let mut long_layers = std::collections::BTreeSet::new();
+    let mut short_layers = std::collections::BTreeSet::new();
+    if let Some(manifest) = view.fitq2() {
+        for name in manifest.records.keys() {
+            for (head, set) in [
+                ("model.language_model.layers.", &mut long_layers),
+                ("model.layers.", &mut short_layers),
+            ] {
+                if let Some((id_str, tail)) = name.strip_prefix(head).and_then(|rest| rest.split_once('.')) {
+                    if tail.starts_with("mlp.experts.") {
+                        if let Ok(id) = id_str.parse::<usize>() {
+                            set.insert(id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut layer_specs_input = Vec::with_capacity(sorted_ids.len());
+    for (idx, &layer_id) in sorted_ids.iter().enumerate() {
+        let prefix = if long_layers.contains(&layer_id) {
+            format!("model.language_model.layers.{layer_id}.mlp")
+        } else if short_layers.contains(&layer_id) {
+            format!("model.layers.{layer_id}.mlp")
+        } else {
+            bail!(
+                "GLM-5-Flash FITQ 2.0 manifest has no expert records for layer {layer_id} under either \
+                 `model.language_model.layers.{layer_id}.mlp.experts.` or `model.layers.{layer_id}.mlp.experts.`"
+            );
+        };
+        layer_specs_input.push((layer_id, prefix, PRIORITY_TIER_STANDARD, idx < pinned_layers));
+    }
     let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;
     let plan = plan_deterministic_startup_fill(&specs, budget)?;
     let prefixes: BTreeMap<usize, String> = layer_specs_input

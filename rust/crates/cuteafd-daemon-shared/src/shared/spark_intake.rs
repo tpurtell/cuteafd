@@ -2081,7 +2081,7 @@ impl<'a> SparkLink<'a> {
         let geometry = crate::shared::spark_waves::Intake { prefill: self.prefill, ranks: intake.ranks(), row_bytes: intake.row_bytes(),
             ranges: intake.ranges(), geometry: intake.geometry(),
             landing: if intake.mode == IntakeMode::Gpu { landing } else { 0 }, placed: intake.placed(),
-            next_slot: intake.dispatch_slot() };
+            next_slot: intake.dispatch_slot(), masked_routes: self.masked_routes };
         // Read-only worker metadata, kept so callers need not reach the transport.
         let grouping = transport.installed_grouping().unwrap_or_default();
         let storage = match intake.exchange_storage(&geometry) {
@@ -3366,111 +3366,116 @@ mod tests {
             alignment: 4096,
         };
 
-        for rows in [1u32, 2, 3, 4, 8, 63, 64] {
-            let request = ExpertProtocolV2Request::new(
-                1,
-                1,
-                0,
-                geometry.hidden,
-                dtype,
-                (0..rows)
-                    .map(|row| ExpertProtocolV2RowDescriptor {
-                        row_id: u64::from(row),
-                        source_kind: ExpertV2SourceKind::Decode,
-                        source_request_id: 1,
-                        token_position: u64::from(row),
-                        route_offset: row * geometry.topk,
-                        route_count: geometry.topk,
-                    })
-                    .collect(),
-                (0..rows)
-                    .flat_map(|row| {
-                        (0..geometry.topk).map(move |expert| ExpertProtocolV2RouteEntry {
-                            row_index: row,
-                            expert_id: expert,
-                            gate_weight: 0.0,
+        let _ = topk;
+        for topk in [7usize, 8] {
+            let mut geometry = geometry;
+            geometry.topk = topk as u32;
+            for rows in [1u32, 2, 3, 4, 8, 63, 64] {
+                let request = ExpertProtocolV2Request::new(
+                    1,
+                    1,
+                    0,
+                    geometry.hidden,
+                    dtype,
+                    (0..rows)
+                        .map(|row| ExpertProtocolV2RowDescriptor {
+                            row_id: u64::from(row),
+                            source_kind: ExpertV2SourceKind::Decode,
+                            source_request_id: 1,
+                            token_position: u64::from(row),
+                            route_offset: row * geometry.topk,
+                            route_count: geometry.topk,
                         })
-                    })
-                    .collect(),
-                vec![0; rows as usize * row_bytes],
-            )?;
-            let shape = SparkSessionShape::from_request(&request)?;
-            let unmasked_staging = bootstrap_staging_bytes(&shape, false)?;
-            let masked_staging = bootstrap_staging_bytes(&shape, true)?;
-            let expected_masked =
-                crate::shared::experts::staging::RouteStaging::with_masks(rows as usize, topk, row_bytes)?;
-            assert_eq!(
-                unmasked_staging,
-                crate::shared::experts::staging::RouteStaging::new(rows as usize, topk, row_bytes)?.bytes
-            );
-            assert_eq!(masked_staging, expected_masked.bytes);
-            assert_eq!(expected_masked.route_meta_bytes() % 16, 0);
-            assert!(masked_staging > unmasked_staging);
+                        .collect(),
+                    (0..rows)
+                        .flat_map(|row| {
+                            (0..geometry.topk).map(move |expert| ExpertProtocolV2RouteEntry {
+                                row_index: row,
+                                expert_id: expert,
+                                gate_weight: 0.0,
+                            })
+                        })
+                        .collect(),
+                    vec![0; rows as usize * row_bytes],
+                )?;
+                let shape = SparkSessionShape::from_request(&request)?;
+                let unmasked_staging = bootstrap_staging_bytes(&shape, false)?;
+                let masked_staging = bootstrap_staging_bytes(&shape, true)?;
+                let expected_masked =
+                    crate::shared::experts::staging::RouteStaging::with_masks(rows as usize, topk, row_bytes)?;
+                assert_eq!(
+                    unmasked_staging,
+                    crate::shared::experts::staging::RouteStaging::new(rows as usize, topk, row_bytes)?.bytes
+                );
+                assert_eq!(masked_staging, expected_masked.bytes);
+                assert_eq!(expected_masked.route_meta_bytes() % 16, 0);
+                assert!(masked_staging > unmasked_staging);
 
-            let endpoint = SparkEndpoint {
-                ring_depth: None,
-                capacity: rows,
-                ingress: SparkIngress::Fp8K32,
-                partial_reply_bytes: None,
-            };
-            let owners = SparkEndpointOwners {
-                ranks: 4,
-                geometry,
-                endpoint,
-                rings,
-            };
-            // Standalone (unregistered) staging: unmasked admission stays bit-identical and
-            // rejects masked bootstrap sizing, while `endpoint_with_masks` admits it exactly.
-            let unmasked_link = PreparedSparkLink::endpoint(
-                "test.decode",
-                0,
-                owners.clone(),
-                1,
-                false,
-                false,
-                SparkIntakeCandidates::Probed,
-                Default::default(),
-                Lifetime::TARGET,
-            )?;
-            let masked_link = PreparedSparkLink::endpoint_with_masks(
-                "test.decode",
-                0,
-                owners.clone(),
-                1,
-                false,
-                false,
-                SparkIntakeCandidates::Probed,
-                Default::default(),
-                Lifetime::TARGET,
-            )?;
-            SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, unmasked_staging, false)?;
-            assert!(
-                SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, masked_staging, false).is_err(),
-                "unmasked standalone slot_bytes must reject masked staging for rows={rows}"
-            );
-            SparkLink::validate_admitted_bootstrap(&masked_link, &shape, masked_staging, false)?;
-            assert_eq!(
-                unmasked_link.geometry().waves.staging,
-                SparkWaveStaging::Standalone { slot_bytes: unmasked_staging.max(256) as u64 }
-            );
-            assert_eq!(
-                masked_link.geometry().waves.staging,
-                SparkWaveStaging::Standalone { slot_bytes: masked_staging.max(256) as u64 }
-            );
+                let endpoint = SparkEndpoint {
+                    ring_depth: None,
+                    capacity: rows,
+                    ingress: SparkIngress::Fp8K32,
+                    partial_reply_bytes: None,
+                };
+                let owners = SparkEndpointOwners {
+                    ranks: 4,
+                    geometry,
+                    endpoint,
+                    rings,
+                };
+                // Standalone (unregistered) staging: unmasked admission stays bit-identical and
+                // rejects masked bootstrap sizing, while `endpoint_with_masks` admits it exactly.
+                let unmasked_link = PreparedSparkLink::endpoint(
+                    "test.decode",
+                    0,
+                    owners.clone(),
+                    1,
+                    false,
+                    false,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                let masked_link = PreparedSparkLink::endpoint_with_masks(
+                    "test.decode",
+                    0,
+                    owners.clone(),
+                    1,
+                    false,
+                    false,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, unmasked_staging, false)?;
+                assert!(
+                    SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, masked_staging, false).is_err(),
+                    "unmasked standalone slot_bytes must reject masked staging for rows={rows}, topk={topk}"
+                );
+                SparkLink::validate_admitted_bootstrap(&masked_link, &shape, masked_staging, false)?;
+                assert_eq!(
+                    unmasked_link.geometry().waves.staging,
+                    SparkWaveStaging::Standalone { slot_bytes: unmasked_staging.max(256) as u64 }
+                );
+                assert_eq!(
+                    masked_link.geometry().waves.staging,
+                    SparkWaveStaging::Standalone { slot_bytes: masked_staging.max(256) as u64 }
+                );
 
-            // Registered egress: `endpoint_with_masks` accepts full-capacity masked staging cleanly.
-            let reg_masked_link = PreparedSparkLink::endpoint_with_masks(
-                "test.decode.reg",
-                0,
-                owners,
-                1,
-                false,
-                true,
-                SparkIntakeCandidates::Probed,
-                Default::default(),
-                Lifetime::TARGET,
-            )?;
-            SparkLink::validate_admitted_bootstrap(&reg_masked_link, &shape, masked_staging, true)?;
+                // Registered egress: `endpoint_with_masks` accepts full-capacity masked staging cleanly.
+                let reg_masked_link = PreparedSparkLink::endpoint_with_masks(
+                    "test.decode.reg",
+                    0,
+                    owners,
+                    1,
+                    false,
+                    true,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                SparkLink::validate_admitted_bootstrap(&reg_masked_link, &shape, masked_staging, true)?;
+            }
         }
         Ok(())
     }

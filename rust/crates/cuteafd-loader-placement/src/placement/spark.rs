@@ -312,19 +312,21 @@ impl PreparedSparkLink {
         let rows = u64::from(endpoint.capacity);
         let request_row = endpoint.ingress.request_row_bytes(geometry.hidden as usize);
         let row_bytes = request_row as u64;
-        let route_meta = rows.checked_mul(u64::from(geometry.topk)).and_then(|bytes| bytes.checked_mul(8))
-            .ok_or(Refusal::Overflow("Spark request staging"))?;
-        let meta_bytes = if masked_routes {
-            let masks = rows.checked_mul(4).ok_or(Refusal::Overflow("Spark request staging masks"))?;
-            route_meta.checked_add(masks)
-                .and_then(|bytes| bytes.checked_next_multiple_of(16))
-                .ok_or(Refusal::Overflow("Spark request staging alignment"))?
-        } else {
-            route_meta
-        };
-        let staging = meta_bytes
-            .checked_add(rows.checked_mul(row_bytes).ok_or(Refusal::Overflow("Spark request wire staging"))?)
-            .ok_or(Refusal::Overflow("Spark request staging"))?.max(256);
+        let staging = cuteafd_core::RouteStagingSize::compute(
+            rows,
+            u64::from(geometry.topk),
+            row_bytes,
+            masked_routes,
+        )
+        .map_err(|err| {
+            if err.contains("overflow") {
+                Refusal::Overflow("Spark request staging")
+            } else {
+                Refusal::InvalidFact(err.into())
+            }
+        })?
+        .bytes
+        .max(256);
         let egress = if registered_egress {
             Some(geometry.compact_wire_bytes_for(endpoint.capacity, request_row)
                 .ok_or_else(|| Refusal::InvalidFact("invalid Spark registered egress geometry".into()))?.0 as u64)

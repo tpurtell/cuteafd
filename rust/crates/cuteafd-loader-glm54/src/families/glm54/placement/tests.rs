@@ -880,3 +880,47 @@ fn glm54_static_expert_cache_locks_onboard_auto_and_rejects_mismatched_pinned_la
     );
     Ok(())
 }
+
+#[test]
+fn glm54_static_expert_cache_rejects_unpinned_layers_without_sparks() -> anyhow::Result<()> {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        plan_deterministic_startup_fill,
+    };
+    use cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge;
+
+    let package = package("fq4");
+    let launch = CASE.launch()?;
+    let view = package.checkpoint.view.as_ref().unwrap();
+    let exec_ws: u64 = launch.card_experts()?.workspace.iter().sum();
+    let budget = StartupFillBudget {
+        boundary: ExpertSwapBoundary::Static,
+        cache_bytes: 8 * GIB,
+        per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        arena_alignment_bytes: 2 << 20,
+        exec_workspace_bytes: exec_ws,
+        decode_lanes: 1,
+        split_work_bytes: 4 << 20,
+    };
+    let specs = crate::families::glm54::routed::startup_fill_specs(
+        view,
+        &launch.catalog,
+        &launch.plan,
+        &std::collections::BTreeSet::new(),
+        1,
+        0,
+    )?;
+    let plan = plan_deterministic_startup_fill(&specs, &budget)?;
+    assert!(plan.has_cached_experts());
+    assert_eq!(plan.pinned_layer_count, 0);
+
+    let mut no_sparks = Case { sparks: 0, ..CASE }.gather();
+    assert_eq!(no_sparks.sparks, 0);
+    no_sparks.static_expert_cache = Some(StaticExpertCacheCharge { plan });
+    let err = admit(&no_sparks).unwrap_err().to_string();
+    assert!(
+        err.contains("static expert cache leaves layers unpinned but there are no Sparks to hold them"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}

@@ -396,10 +396,14 @@ pub fn fitq2_startup_layer_specs(
         let mut tier_headers_and_guards = 0u64;
         for &code in &codes_seen {
             let hdr = fitq_srow_header_bytes(code as usize) as u64;
-            // Each tier emits four separately 256B-aligned regions: `w13` and `w2` (each needs
-            // at most one 256B unit for its empty-tier guard or alignment rounding), plus
-            // `w13_srow` and `w2_srow` (header + optional 16B empty-tier guard, rounded to 256B;
-            // row-scale payloads are multiples of 512B because `check_slice` enforces multiples of 128).
+            // Each tier emits four separately 256B-aligned regions: `w13`, `w2`,
+            // `w13_srow`, and `w2_srow`. Each region rounds up to a 256B boundary
+            // (padding by < 256B when non-empty, or taking a 16B empty-tier guard
+            // rounded up to 256B when empty). The `+ 512` term covers the 256B
+            // per-region bound for `w13` and `w2`, and `srow_overhead` (`hdr + 16B`
+            // guard, rounded up to 256B) covers each srow region because `check_slice`
+            // constrains N and K to multiples of 128 elements (128 * 4B = 512B per
+            // f32 row-scale group, which is 256B-aligned).
             let srow_overhead = hdr
                 .checked_add(16)
                 .context("FITQ 2.0 srow header overhead overflow")
