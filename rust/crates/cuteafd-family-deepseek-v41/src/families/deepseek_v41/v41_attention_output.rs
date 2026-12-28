@@ -5,7 +5,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, WoAWeights, Step};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, WoAWeights, Step};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -15,16 +15,17 @@ use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 const ROW_BYTES: [usize; 5] = [65536, 16384, 10240, 8, 256];
 #[cfg(test)]
 thread_local! { static IGNORE_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-/// The EXL3 matrices of one output projection; they share its scratch.
-fn output_matrices(wo_a: &WoAWeights<'_>, wo_b: &Option<CoreWeights<'_>>) -> Result<Vec<Matrix>> {
-    std::iter::once(wo_a.matrix()).chain(wo_b.iter().map(|wo_b| matrix("attn.wo_b", wo_b))).collect()
+/// The EXL3 or FITQ 2.0 matrices of one output projection; they share its scratch.
+fn output_specs(wo_a: &WoAWeights<'_>, wo_b: &Option<CoreWeights<'_>>) -> Result<Vec<CoreSpec>> {
+    std::iter::once(CoreSpec::wo_a(wo_a))
+        .chain(wo_b.iter().map(|wo_b| CoreSpec::of("attn.wo_b", wo_b)))
+        .collect()
 }
 enum OutputWeightsBackend<'a> {
     Fp8 {
@@ -232,7 +233,7 @@ impl<'a> AttentionOutputWeights<'a> {
             }
             OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id() };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, step)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes_for(self.library, &output_specs(wo_a, wo_b)?, owner_rows(unit as usize, step)))?;
                 let planes: usize = ROW_BYTES
                     .into_iter()
                     .enumerate()
@@ -263,7 +264,9 @@ impl<'a> AttentionOutputWeights<'a> {
                 for slice in &wo_a.slices {
                     reads.extend(v41_trellis_core::weights_decode_reads(slice));
                 }
-                reads.push(wo_a.tables().buffer);
+                if let Some(tables) = wo_a.tables() {
+                    reads.push(tables.buffer);
+                }
                 if let Some(wo_b) = wo_b {
                     reads.extend(v41_trellis_core::weights_decode_reads(wo_b));
                 }
@@ -310,7 +313,7 @@ impl<'a> AttentionOutputWeights<'a> {
                 OutputStorageBackend::Fp8 { grouped, grouped_scratch, kernel, scratch, alpha }
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
-                let shared = CoreScratch::new(self.library, &output_matrices(wo_a, wo_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-output"))?;
+                let shared = CoreScratch::new_for(self.library, &output_specs(wo_a, wo_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-output"))?;
                 OutputStorageBackend::Trellis { wo_a: CoreMatrix::wo_a(programs, wo_a, &shared)?,
                     wo_b: wo_b.as_ref().map(|wo_b| CoreMatrix::new(programs, "attn.wo_b", wo_b, &shared)).transpose()? }
             }
@@ -336,14 +339,19 @@ impl<'a> AttentionOutputWeights<'a> {
     }
     /// A slot's projection over shared `storage` (one per GPU for prefill slots).
     pub fn on_storage(&self, storage: std::rc::Rc<AttentionOutputStorage<'a>>) -> Result<AttentionOutputWave<'_, 'a>> {
-        let compatible = match (&storage.backend, &self.backend) {
+        match (&storage.backend, &self.backend) {
             (OutputStorageBackend::Fp8 { kernel, .. }, OutputWeightsBackend::Fp8 { scales, .. }) => {
-                kernel.is_some() == scales.is_some()
+                ensure!(kernel.is_some() == scales.is_some(), "attention output storage plans differ from the weights");
             }
-            (OutputStorageBackend::Trellis { wo_b: matrix, .. }, OutputWeightsBackend::Trellis { wo_b, .. }) => matrix.is_some() == wo_b.is_some(),
-            _ => false,
-        };
-        ensure!(compatible, "attention output storage plans differ from the weights");
+            (OutputStorageBackend::Trellis { wo_a: wo_a_m, wo_b: matrix }, OutputWeightsBackend::Trellis { wo_a, wo_b, .. }) => {
+                ensure!(matrix.is_some() == wo_b.is_some(), "attention output storage plans differ from the weights");
+                wo_a_m.ensure_wo_a_bound(wo_a)?;
+                if let (Some(matrix), Some(wo_b)) = (matrix, wo_b) {
+                    matrix.ensure_bound(wo_b)?;
+                }
+            }
+            _ => anyhow::bail!("attention output storage plans differ from the weights"),
+        }
         let value = AttentionOutputWave {
             norm: self.library.v41_attention_ops()?,
             position_staging: HostAllocation::new(self.library, storage.unit as usize * 8, Tag::staging("v41/attention-output"))?,
@@ -479,7 +487,7 @@ impl<'w, 'a> AttentionOutputWave<'w, 'a> {
                 OutputWeightsBackend::Fp8 { scales, .. },
             ) => ensure!(kernel.is_some() == scales.is_some(), "attention rebound weight split differs"),
             (
-                OutputStorageBackend::Trellis { wo_b: matrix, .. },
+                OutputStorageBackend::Trellis { wo_a: wo_a_m, wo_b: matrix },
                 OutputWeightsBackend::Trellis { wo_a: old_a, wo_b: old_b, .. },
                 OutputWeightsBackend::Trellis { wo_a, wo_b, .. },
             ) => {
@@ -487,8 +495,12 @@ impl<'w, 'a> AttentionOutputWave<'w, 'a> {
                 for (a, b) in old_a.slices.iter().zip(&wo_a.slices) {
                     v41_trellis_core::ensure_compatible_weights(a, b, "attention wo_a.slice")?;
                 }
+                wo_a_m.ensure_wo_a_bound(wo_a)?;
                 if let (Some(a), Some(b)) = (old_b, wo_b) {
                     v41_trellis_core::ensure_compatible_weights(a, b, "attention wo_b")?;
+                }
+                if let (Some(matrix), Some(wo_b)) = (matrix, wo_b) {
+                    matrix.ensure_bound(wo_b)?;
                 }
             }
             _ => anyhow::bail!("attention output rebound weight format differs from storage"),

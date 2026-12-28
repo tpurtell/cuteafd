@@ -40,6 +40,7 @@ pub(crate) mod rtx_combine;
 pub(crate) mod v41_router;
 pub(crate) mod token_io;
 pub mod vision;
+pub mod fitq2_vision;
 pub mod audio;
 pub mod pcm_audio;
 pub mod qwen3_asr;

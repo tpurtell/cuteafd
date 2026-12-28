@@ -48,6 +48,16 @@ impl<'a> PlacedEngramWeights<'a> {
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         map: CachePlacement, staging: usize,
         arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, map, staging, arenas, None)
+    }
+    pub fn load_in_with_programs(
+        library: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        map: CachePlacement,
+        staging: usize,
+        arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
+    ) -> Result<Self> {
         let weights = [1, 14]
             .into_iter()
             .enumerate()
@@ -58,10 +68,10 @@ impl<'a> PlacedEngramWeights<'a> {
                 };
                 let arena = arenas.map(|arenas| arenas.get(device.id)).transpose()?;
                 device.own(|| {
-                    EngramLayerWeights::load_in(
+                    EngramLayerWeights::load_in_with_programs(
                         library, catalog, index,
                         EngramLayerWeights::device_bytes(library, catalog, index)?,
-                        staging, arena,
+                        staging, arena, programs,
                     )
                 })
             })
@@ -125,17 +135,21 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         capacity: usize,
         budgets: [usize; 2],
     ) -> Result<Self> {
+        use crate::families::deepseek_v41::v41_core_matrix::Step;
         let library = weights.weights[0].device.library;
-        let gate_bytes = EngramGate::device_bytes(library, capacity)?;
         let upload_bytes = EngramDeviceRows::device_bytes(capacity)?;
+        let mut gate_bytes = [0usize; 2];
         let mut required = [0usize; 2];
-        for weight in &weights.weights {
+        for (idx, weight) in weights.weights.iter().enumerate() {
             let gpu = weight.device.id as usize;
+            gate_bytes[idx] = weight.device.run(|| {
+                EngramGate::device_bytes_for(weight, capacity, Step::Decode)
+            })?;
             if required[gpu] == 0 {
                 required[gpu] = upload_bytes;
             }
             required[gpu] = required[gpu]
-                .checked_add(gate_bytes)
+                .checked_add(gate_bytes[idx])
                 .context("placed Engram workspace overflow")?;
         }
         ensure!(
@@ -145,7 +159,8 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         let gates = weights
             .weights
             .iter()
-            .map(|w| w.device.own(|| EngramGate::new(w, capacity, gate_bytes)))
+            .enumerate()
+            .map(|(idx, w)| w.device.own(|| EngramGate::new(w, capacity, gate_bytes[idx])))
             .collect::<Result<Vec<_>>>()?
             .try_into()
             .ok()
@@ -166,8 +181,9 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
     }
     pub fn storage(weights: &PlacedEngramWeights<'a>, reserve: usize, unit: usize)
         -> Result<PlacedEngramStorage<'a>> {
+        use crate::families::deepseek_v41::v41_core_matrix::Step;
         let gates = weights.weights.iter().map(|w| w.device.own(||
-            EngramGate::storage(w.device.library, reserve, unit)))
+            EngramGate::storage_for(w, reserve, unit, Step::Prefill)))
             .collect::<Result<Vec<_>>>()?.try_into().ok().expect("two Engram gate storages");
         let mut uploads = [None, None];
         for weight in &weights.weights {

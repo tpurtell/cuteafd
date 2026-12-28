@@ -1223,7 +1223,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -1428,4 +1428,165 @@ fn mapped_tables_form_accepts_int8row_and_packedrow_fq6_and_fails_closed_otherwi
             "embedding role=table {label} must be refused when int8row_embedding=false: {err}"
         );
     }
+}
+
+#[test]
+fn native_fq6_vision_opt_in_and_fail_closed_matrix() -> Result<()> {
+    const VISION_QKV: &str = "vision.blocks.0.attn.wqkv.weight";
+    const ALIGNER_W1: &str = "aligner.w1.weight";
+    const SIGN_IN: &str = "VISION.0.in";
+    let native_forms = Forms {
+        native_fq6_vision: true,
+        ..Forms::default()
+    };
+
+    // Positive: rot_in=128, rot_out=1, code=fq6, role="vision" classifies as NativeVisionFq6
+    // (never Kind::Decoded) with encoding() == None.
+    let dir = tempfile::tempdir()?;
+    write_package(
+        dir.path(),
+        json!({}),
+        vec![
+            (SIGN_IN, -1, signs_record(128, 128, 21)),
+            (VISION_QKV, -1, linear_record("fq6", [128, 128], [128, 1], SIGN_IN, 22)),
+            (ALIGNER_W1, -1, linear_record("fq6", [128, 128], [128, 1], SIGN_IN, 23)),
+        ],
+        |root| {
+            root["tensors"][VISION_QKV]["role"] = json!("vision");
+            root["tensors"][ALIGNER_W1]["role"] = json!("vision");
+        },
+    );
+    let manifest = open_package(dir.path(), native_forms)?;
+    for name in [VISION_QKV, ALIGNER_W1] {
+        let rec = &manifest.records[name];
+        assert_eq!(
+            rec.kind,
+            Kind::NativeVisionFq6 {
+                marker: crate::formats::fitq2::FITQ2_FQ6_MARKER,
+                sign_in: SIGN_IN.to_owned(),
+            }
+        );
+        assert!(rec.kind.encoding().is_none(), "{name}: NativeVisionFq6 must not expose BF16 encoding()");
+    }
+
+    // Fail-closed: default Forms (native_fq6_vision=false) refuses rot_out=1 fq6 vision.
+    assert!(open_package(dir.path(), Forms::default()).is_err());
+
+    // Fail-closed: non-fq6 (fq4) vision with rot_out=1 is refused even when native_fq6_vision=true.
+    let bad_code = tempfile::tempdir()?;
+    write_package(
+        bad_code.path(),
+        json!({}),
+        vec![
+            (SIGN_IN, -1, signs_record(128, 128, 31)),
+            (VISION_QKV, -1, linear_record("fq4", [128, 128], [128, 1], SIGN_IN, 32)),
+        ],
+        |root| {
+            root["tensors"][VISION_QKV]["role"] = json!("vision");
+        },
+    );
+    assert!(open_package(bad_code.path(), native_forms).is_err());
+
+    // Fail-closed: non-vision role with rot_out=1 is refused even when native_fq6_vision=true.
+    let bad_role = tempfile::tempdir()?;
+    write_package(
+        bad_role.path(),
+        json!({}),
+        vec![
+            (SIGN_IN, 0, signs_record(128, 128, 41)),
+            ("layers.0.attn.wq_a.weight", 0, linear_record("fq6", [128, 128], [128, 1], SIGN_IN, 42)),
+        ],
+        |_| {},
+    );
+    assert!(open_package(bad_role.path(), native_forms).is_err());
+    Ok(())
+}
+
+#[test]
+fn read_role_opens_only_selected_shards_and_sign_dependencies() -> Result<()> {
+    const VISION_QKV: &str = "vision.blocks.0.attn.wqkv.weight";
+    const VISION_SIGN: &str = "VISION.0.in";
+    const BACKBONE_SIGN: &str = "L0.in";
+    const BACKBONE_W: &str = "layers.0.attn.wq_a.weight";
+
+    // Build two independent 1-shard packages so shard0 has strictly vision + its sign_in,
+    // and shard1 has strictly backbone + its sign_in; merge manifests into a 2-shard package
+    // and physically omit shard1 from disk.
+    let dir0 = tempfile::tempdir()?;
+    write_package(
+        dir0.path(),
+        json!({}),
+        vec![
+            (VISION_SIGN, -1, signs_record(128, 128, 51)),
+            (VISION_QKV, -1, linear_record("fq6", [128, 128], [128, 1], VISION_SIGN, 52)),
+        ],
+        |root| {
+            root["tensors"][VISION_QKV]["role"] = json!("vision");
+        },
+    );
+    let dir1 = tempfile::tempdir()?;
+    write_package(
+        dir1.path(),
+        json!({}),
+        vec![
+            (BACKBONE_SIGN, 0, signs_record(128, 128, 53)),
+            (BACKBONE_W, 0, linear_record("fq6", [128, 128], [128, 128], BACKBONE_SIGN, 54)),
+        ],
+        |_| {},
+    );
+
+    let merged = tempfile::tempdir()?;
+    let shard0 = "model-00001-of-00002.safetensors";
+    let shard1 = "model-00002-of-00002.safetensors";
+    std::fs::copy(dir0.path().join("model.safetensors"), merged.path().join(shard0))?;
+    // Intentionally do NOT copy shard1 into `merged`.
+
+    let mut m0: Value = serde_json::from_slice(&std::fs::read(dir0.path().join(MANIFEST))?)?;
+    let m1: Value = serde_json::from_slice(&std::fs::read(dir1.path().join(MANIFEST))?)?;
+    let mut s0 = m0["meta"]["shards"][0].clone();
+    s0["file"] = json!(shard0);
+    let mut s1 = m1["meta"]["shards"][0].clone();
+    s1["file"] = json!(shard1);
+    m0["meta"]["shards"] = json!([s0, s1]);
+    for (k, v) in m1["tensors"].as_object().unwrap() {
+        let mut rec = v.clone();
+        rec["shard"] = json!(1);
+        m0["tensors"][k] = rec;
+    }
+
+    let mut idx0: Value = serde_json::from_slice(&std::fs::read(dir0.path().join(INDEX))?)?;
+    let idx1: Value = serde_json::from_slice(&std::fs::read(dir1.path().join(INDEX))?)?;
+    let wmap = idx0["weight_map"].as_object_mut().unwrap();
+    for v in wmap.values_mut() {
+        *v = json!(shard0);
+    }
+    for (k, _) in idx1["weight_map"].as_object().unwrap() {
+        wmap.insert(k.clone(), json!(shard1));
+    }
+
+    let manifest_bytes = serde_json::to_vec(&m0)?;
+    let index_bytes = serde_json::to_vec(&idx0)?;
+    let forms = Forms {
+        native_fq6_vision: true,
+        ..Forms::default()
+    };
+
+    // Full Manifest::read fails because shard1 is missing from disk.
+    assert!(Manifest::read(merged.path(), forms, &manifest_bytes, &index_bytes, None).is_err());
+
+    // Manifest::read_role selecting only vision succeeds without opening missing shard1,
+    // retaining both the vision record and its sign_in dependency.
+    let role = Manifest::read_role(
+        merged.path(),
+        forms,
+        &manifest_bytes,
+        &index_bytes,
+        None,
+        |name| name.starts_with("vision."),
+    )?;
+    assert!(role.records.contains_key(VISION_QKV));
+    assert!(role.records.contains_key(VISION_SIGN));
+    assert!(!role.records.contains_key(BACKBONE_W));
+    assert!(!role.records.contains_key(BACKBONE_SIGN));
+    Ok(())
 }
