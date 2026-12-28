@@ -235,7 +235,7 @@ fn dflash_mla_batch(context: &MlaContext<'_>, layer: &MlaAttention<'_>, work: &M
     }
 }
 
-/// DFlash2 MLA drafter steps (GLM 5.3, Kimi K3, Kimi K3.1 CausalDflash2, including Kimi context split).
+/// DFlash2 MLA drafter steps (Kimi K3, Kimi K3.1 CausalDflash2, including Kimi context split).
 pub(super) struct Dflash2MlaSteps<'a> {
     programs: Vec<MlaDraft<'a>>,
     layers: Vec<DflashConvLayer<'a>>,
@@ -295,6 +295,7 @@ impl<'a> DraftSteps<'a> for Dflash2MlaSteps<'a> {
         Ok(())
     }
 
+    // Required by DraftSteps; callers invoke `write_context_slots` directly.
     fn write_context(&self, drafter: &DflashDrafter<'a>, context: &MlaContext<'a>, layer: usize, rows: usize) -> Result<()> {
         ensure!(context.split.is_none(), "context-split MLA update requires physical slot indices");
         self.write_context_slots(drafter, context, layer, rows, &[])
@@ -412,7 +413,7 @@ impl<'a> DraftSteps<'a> for Dflash2MlaSteps<'a> {
     }
 }
 
-/// DFlash2 GQA drafter steps (GLM Flash, GLM-5.4, Qwen4, MiMo, Muse, Inkling; TP1 and TP2 lead/peer).
+/// DFlash2 GQA drafter steps (GLM 5.3, GLM Flash, GLM-5.4, Qwen4, Muse, Inkling; TP1 and TP2 lead/peer).
 pub(super) struct Dflash2GqaSteps<'a> {
     layers: Vec<DflashConvLayer<'a>>,
     head: Option<SelectorHead<'a>>,
