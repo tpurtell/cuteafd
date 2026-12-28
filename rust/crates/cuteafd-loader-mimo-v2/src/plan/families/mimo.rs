@@ -181,7 +181,8 @@ impl Family for MiMo {
         options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
         _context: u64,
     ) -> anyhow::Result<u64> {
-        Ok(crate::plan::layout::mimo::mark_ring_bytes(checkpoint, options)? * if options.tp2_dflash { 2 } else { 1 })
+        crate::families::mimo_v2::admission::mark_bytes([], crate::plan::layout::mimo::mark_ring_bytes(checkpoint, options)?,
+            if options.tp2_dflash { 2 } else { 1 })
     }
 
     fn optional(&self, component: Component) -> bool {

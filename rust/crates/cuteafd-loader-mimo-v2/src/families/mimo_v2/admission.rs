@@ -507,6 +507,13 @@ pub fn mimo_mark_arena_split(target_mark: u64, draft_mark: u64, slots: u64) -> R
     Ok((target_only, draft_share))
 }
 
+/// The size of a prefix mark over all cards: `target` of each card, and `ring_bytes` on each of the `draft_ranks` that the
+/// drafter is on.
+pub fn mark_bytes(target: impl IntoIterator<Item = u64>, ring_bytes: u64, draft_ranks: u64) -> Result<u64> {
+    let rings = ring_bytes.checked_mul(draft_ranks).context("MiMo DFlash mark size overflow")?;
+    target.into_iter().try_fold(rings, u64::checked_add).context("MiMo mark size overflow")
+}
+
 /// What `slots` prefix marks take more on a card because each also holds `ring_bytes` of the drafter's rings. They are in
 /// the card's one mark arena (`mimo/prefix-marks`), beside `target_mark` bytes of the target.
 pub fn ring_mark_reservation(target_mark: u64, ring_bytes: u64, slots: u64) -> Result<Option<MemoryReservation>> {
@@ -760,5 +767,9 @@ mod tests {
         assert!(mimo_mark_arena_split(u64::MAX, 1, 1).is_err());
         assert!(mimo_mark_arena_split(1024, 1024, u64::MAX).is_err());
         assert!(ring_mark_reservation(1024, 1024, u64::MAX).is_err());
+        assert_eq!(mark_bytes([5, 7], 10, 2).unwrap(), 32);
+        for (target, rings) in [(1, u64::MAX / 2 + 1), (2, u64::MAX / 2), (u64::MAX, 1)] {
+            assert!(mark_bytes([target], rings, 2).is_err(), "{target} {rings}");
+        }
     }
 }

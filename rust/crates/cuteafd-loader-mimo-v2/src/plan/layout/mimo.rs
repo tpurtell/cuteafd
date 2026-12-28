@@ -377,7 +377,7 @@ pub(super) fn profile(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, option
     } else { None };
     let draft_ranks = if options.tp2_dflash { 2 } else { 1 };
     let mark_rings = mark_ring_bytes(checkpoint, options)?;
-    let mark = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>() + draft_ranks * mark_rings;
+    let mark = mark_bytes(cache.ranks.iter().map(|r| r.retained_mark_bytes), mark_rings, draft_ranks)?;
     let host_geom = cuteafd_core::prefix::HostCacheGeometry {
         unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
@@ -475,8 +475,8 @@ fn offline_host(checkpoint: &cuteafd_loader_plan::plan::Checkpoint, options: &La
     -> Result<crate::placement::families::mimo_v2::admission::HostOwners> {
     let cache = crate::serving_capacity::mimo_cache_geometry(cfg, cfg.layers, ranks,
         MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv }, selected_mtp(checkpoint, options))?;
-    let mut mark_bytes = cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
-    mark_bytes += mark_ring_bytes(checkpoint, options)? * if options.tp2_dflash { 2 } else { 1 };
+    let mark_bytes = mark_bytes(cache.ranks.iter().map(|rank| rank.retained_mark_bytes), mark_ring_bytes(checkpoint, options)?,
+        if options.tp2_dflash { 2 } else { 1 })?;
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: cache.logical_unit_rows,
         page_bytes: cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum(), mark_bytes, draft_bytes: 0, draft_page_bytes: 0 };
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;

@@ -522,17 +522,24 @@ impl RingSpans {
 
     /// `rows` (slot and position) are about to be written: what the rings hold then, for [`Self::written`]. A row that does
     /// not follow starts a new run. If the update fails, nobody knows what the rings of its slots hold.
-    pub fn writing(&self, rows: impl Iterator<Item = (usize, usize)>) -> Vec<RingSpan> {
-        let mut spans = self.spans.borrow().clone();
+    pub fn writing(&self, rows: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, RingSpan)> {
+        let mut spans = self.spans.borrow_mut();
+        let mut staged: Vec<(usize, RingSpan)> = Vec::new();
         for (slot, position) in rows {
-            let follows = spans[slot].filter(|&(_, end)| end == position);
-            spans[slot] = Some((follows.map_or(position, |(first, _)| first), position + 1));
-            self.set(slot, None);
+            let index = staged.iter().rposition(|&(other, _)| other == slot).unwrap_or_else(|| {
+                staged.push((slot, spans[slot].take()));
+                staged.len() - 1
+            });
+            let span = &mut staged[index].1;
+            let follows = span.filter(|&(_, end)| end == position);
+            *span = Some((follows.map_or(position, |(first, _)| first), position + 1));
         }
-        spans
+        staged
     }
 
-    pub fn written(&self, spans: Vec<RingSpan>) { *self.spans.borrow_mut() = spans; }
+    pub fn written(&self, staged: Vec<(usize, RingSpan)>) {
+        for (slot, span) in staged { self.set(slot, span); }
+    }
 
     /// `slot` goes on from a mark whose rings hold the rows of `span`; `copy` restores it. If that fails, nobody knows
     /// what the rings hold, so they count as empty until it is done.
@@ -1650,7 +1657,11 @@ impl<'a> DflashDrafter<'a> {
     pub fn restore_context(&self, slot: usize, span: RingSpan, copy: impl FnOnce() -> Result<()>) -> Result<()> {
         ensure!(slot < self.slots, "DFlash context outside admitted slots");
         let DraftContext::Gqa(context) = &self.context else { anyhow::bail!("ring planes require GQA context") };
-        context.spans.restore(slot, span, copy)
+        let restore = || context.spans.restore(slot, span, copy);
+        match self.head_split.as_ref().map(|split| &split.peer.context) {
+            Some(DraftContext::Gqa(peer)) => peer.spans.restore(slot, span, restore),
+            _ => restore(),
+        }
     }
 
     /// The streams that write and read the rings, each with its card: the drafter's own, and that of the other half.
@@ -1920,7 +1931,10 @@ impl<'a> DflashDrafter<'a> {
 
     pub fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
         ensure!(slot < self.slots, "DFlash reset outside admitted slots");
-        if let DraftContext::Gqa(context) = &self.context { context.spans.set(slot, None); }
+        if let DraftContext::Gqa(context) = &self.context {
+            context.spans.set(slot, None);
+            if let Some(split) = &self.head_split { split.peer.reset_context(slot, origin)?; }
+        }
         if let DraftContext::Mla(context) = &self.context {
             // SAFETY: rebind retires the old request before its pooled destinations are released.
             self.drain_mla()?;
@@ -3989,9 +4003,12 @@ mod checkpoint_header_tests {
             feed(700..900);
             assert_eq!(spans.until(1, 900), Some((first, 900)));
         }
-        // An update that failed.
-        let _ = spans.writing([(1, 900)].into_iter());
-        assert_eq!((spans.until(1, 900), spans.until(0, 900)), (None, None));
+        // Rows of two slots in turn, as a batch may have them.
+        spans.written(spans.writing([(0, 5), (1, 900), (0, 6), (1, 901)].into_iter()));
+        assert_eq!((spans.until(0, 7), spans.until(1, 902)), (Some((5, 7)), Some((0, 902))));
+        // An update that failed: its slot has nothing, the other keeps its rows.
+        let _ = spans.writing([(1, 902)].into_iter());
+        assert_eq!((spans.until(1, 902), spans.until(0, 7)), (None, Some((5, 7))));
     }
 
     #[test]
@@ -5454,6 +5471,25 @@ mod replay_mode_tests {
                     "TP{ranks} lead={head_rank} ring#{idx}: kept slot 0 must have written ring bytes"
                 );
             }
+
+            // 3. Both halves say the same of their rings: rows that go on at the old end after a reset are a new run,
+            //    and a restore sets what its mark had, or nothing if it fails.
+            let (slot, end) = (req0[0].slot, req0.iter().map(|row| row.position).max().unwrap() + 1);
+            let spans = |len| -> Result<Vec<RingSpan>> {
+                let mut halves = vec![drafter.context_span(slot, len)?];
+                if let Some(split) = &drafter.head_split { halves.push(split.peer.context_span(slot, len)?); }
+                Ok(halves)
+            };
+            assert!(spans(end)?.iter().all(|span| span.is_some_and(|(first, _)| first < end)));
+            lead_device.run(|| {
+                drafter.reset_context(slot, end)?;
+                drafter.update(&[ContextRow { tap_row: 0, slot, position: end }])
+            })?;
+            assert_eq!(spans(end + 1)?, vec![Some((end, end + 1)); ranks], "TP{ranks} lead={head_rank}");
+            drafter.restore_context(slot, Some((0, end)), || Ok(()))?;
+            assert_eq!(spans(end)?, vec![Some((0, end)); ranks], "TP{ranks} lead={head_rank}");
+            assert!(drafter.restore_context(slot, Some((0, end)), || anyhow::bail!("copy")).is_err());
+            assert_eq!(spans(end)?, vec![None; ranks], "TP{ranks} lead={head_rank}");
 
             drop(drafter);
             fixture.finish_ordered_uploads(&library)?;

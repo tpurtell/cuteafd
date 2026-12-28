@@ -1,7 +1,7 @@
 //! Pre-allocation descriptions shared with MiMo's allocation path. CUDA
 //! manifest queries read shape/scratch metadata before loading any weights.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::ring_mark_reservation, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::mark_bytes, families::mimo_v2::admission::ring_mark_reservation, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
 
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_ffi::programs::Programs;
@@ -280,12 +280,7 @@ fn preflight_shape(
     // What a mark holds of the drafter on each of its cards.
     let mark_rings = args.draft.as_deref().filter(|_| prefix_draft).map(super::dflash::drafter_dir)
         .map_or(Ok(0), |dir| super::dflash::DflashConfig::read(&dir)?.ring_bytes(draft_ranks, args.draft_kv_cache))?;
-    let target_mark_bytes = cache
-        .ranks
-        .iter()
-        .try_fold(0u64, |sum, r| sum.checked_add(r.retained_mark_bytes))
-        .context("MiMo mark size overflow")?;
-    let mark_bytes = target_mark_bytes + mark_rings * draft_ranks as u64;
+    let mark_bytes = mark_bytes(cache.ranks.iter().map(|r| r.retained_mark_bytes), mark_rings, draft_ranks as u64)?;
     // Registered snapshot owners restore every physical rank. The host tier
     // receives one aggregate logical page/mark and adds no active GPU KV.
     let host_config = match serving {

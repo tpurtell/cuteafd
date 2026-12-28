@@ -134,6 +134,10 @@ impl GlmDflashConfig {
             && (raw.num_attention_heads / raw.num_key_value_heads).checked_mul(d.block_size).is_some_and(|rows| rows <= 64),
             "DFlash2 kernels take 128- or 64-wide heads and at most 64 queries per kv head and block \
              (got {} heads, {} kv, block {})", raw.num_attention_heads, raw.num_key_value_heads, d.block_size);
+        // No record takes more than 4 bytes a value, so the sizes of the rings ([`Self::ring_bytes`]) cannot overflow.
+        ensure!([raw.num_key_value_heads, raw.head_dim, 2 * 4 * RING].into_iter()
+            .try_fold(raw.num_hidden_layers, usize::checked_mul).is_some(),
+            "the ring sizes of {} DFlash2 layers with {} kv heads overflow", raw.num_hidden_layers, raw.num_key_value_heads);
         ensure!(d.conv_kernel_size == 2 && d.selector_rank == 256 && d.selector_top_k == 16,
             "DFlash2 kernels take two-tap convolutions and a rank-256 top-16 selector");
         ensure!(raw.sliding_window == RING, "DFlash2 window {} (the ring holds {RING})", raw.sliding_window);
@@ -837,6 +841,12 @@ mod arena_tests {
         for (kv, whole) in [(cuteafd_core::GqaPlaneKvLayout::Fp8, 21_626_880), (cuteafd_core::GqaPlaneKvLayout::Bf16, 41_943_040)] {
             assert_eq!(prefix_ring_bytes(&config, kv, 1).unwrap(), [whole, 0]);
             assert_eq!(prefix_ring_bytes(&config, kv, 2).unwrap(), [whole / 2; 2]);
+        }
+        for (field, value) in [("num_hidden_layers", usize::MAX / (1 << 23)), ("num_hidden_layers", usize::MAX)] {
+            let mut huge = config.clone();
+            huge[field] = value.into();
+            let error = prefix_ring_bytes(&huge, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap_err();
+            assert!(format!("{error:#}").contains("overflow"), "{error:#}");
         }
         let mut other = config.clone();
         other["architectures"] = serde_json::json!(["DSparkDraftModel"]);
