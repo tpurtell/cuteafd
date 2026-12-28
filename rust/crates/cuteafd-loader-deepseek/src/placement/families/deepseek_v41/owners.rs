@@ -74,15 +74,26 @@ pub fn fitq2_owner_scratch_requests(
 
 /// Refuse a `PROGRAMS.json` package that lacks any of the six native `#1405` `fq6` vision AOT
 /// programs (`fitq2_fq6_vision_k{K}_n{N}_r128_a8_{bias|nobias}`) required when V4.1 FITQ 2.0
-/// vision is enabled. One error names every missing geometry.
+/// vision is enabled, or whose manifest metadata violates the runtime `Fitq2Fq6VisionProgram`
+/// contract (`abi_version == 1`, `geometry.max_rows == capacity_rows >= min_rows`, exact geometry
+/// match, and unique non-ambiguous selection). One error names every failing geometry.
 pub fn require_fitq2_vision_programs(package: &Value, capacity: usize) -> Result<()> {
-    use cuteafd_ffi::fitq2_vision::{program_name, Fitq2Fq6VisionSpec};
+    use cuteafd_ffi::fitq2_vision::{geometry_matches_value, program_name, Fitq2Fq6VisionSpec};
     ensure!(capacity > 0, "V4.1 FITQ 2.0 vision capacity must be positive");
     let entries = package["programs"]
         .as_array()
         .context("PROGRAMS.json is missing its programs array")?;
     let aligner_rows = capacity.div_ceil(9);
-    let mut missing = Vec::new();
+    let mut errors = Vec::new();
+    let entry_valid = |entry: &Value, want: Fitq2Fq6VisionSpec| -> bool {
+        let g = &entry["geometry"];
+        let geom_ok = geometry_matches_value(g, want);
+        let abi_ok = g["abi_version"].as_u64() == Some(1);
+        let cap_ok = entry["capacity_rows"]
+            .as_u64()
+            .is_some_and(|cap| cap >= want.min_rows as u64 && g["max_rows"].as_u64() == Some(cap));
+        geom_ok && abi_ok && cap_ok
+    };
     for &(k, n, aligner, has_bias) in &super::resident::V41_VISION_FQ6_GEOMETRIES {
         let min_rows = if aligner { aligner_rows } else { capacity };
         let want = Fitq2Fq6VisionSpec {
@@ -94,34 +105,58 @@ pub fn require_fitq2_vision_programs(package: &Value, capacity: usize) -> Result
             has_bias,
         };
         let canonical = program_name(want);
-        let found = entries.iter().any(|entry| {
-            let g = &entry["geometry"];
-            let name_match = entry["name"].as_str() == Some(canonical.as_str());
-            let geom_match = g["kind"].as_str() == Some("fq6")
-                && g["rot_in"].as_u64() == Some(128)
-                && g["rot_out"].as_u64() == Some(1)
-                && g["input_features"].as_u64() == Some(k as u64)
-                && g["output_features"].as_u64() == Some(n as u64)
-                && g["precision"].as_str() == Some("a8")
-                && g["output_dtype"].as_str() == Some("bf16")
-                && g["has_bias"].as_bool() == Some(has_bias)
-                && g.get("live_rows").is_none_or(|v| v == false);
-            let abi_ok = g["abi_version"].as_u64().is_none_or(|v| v == 1);
-            let cap_ok = entry["capacity_rows"]
-                .as_u64()
-                .is_some_and(|cap| cap >= min_rows as u64);
-            (name_match || geom_match) && abi_ok && cap_ok
-        });
-        if !found {
-            missing.push(format!(
-                "{canonical} (K={k}, N={n}, rot_in=128, precision=a8, has_bias={has_bias}, min_rows={min_rows})"
-            ));
+        let canonical_entries: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry["name"].as_str() == Some(canonical.as_str()))
+            .collect();
+        match canonical_entries.as_slice() {
+            [only] => {
+                if !entry_valid(only, want) {
+                    errors.push(format!(
+                        "{canonical} failed geometry/ABI/capacity validation \
+                         (expected abi_version=1, K={k}, N={n}, rot_in=128, precision=a8, \
+                         has_bias={has_bias}, capacity_rows==max_rows>={min_rows})"
+                    ));
+                }
+            }
+            many if !many.is_empty() => {
+                errors.push(format!("duplicate canonical vision program {canonical} ({} entries)", many.len()));
+            }
+            _ => {
+                let geom_matches: Vec<&Value> = entries
+                    .iter()
+                    .filter(|entry| geometry_matches_value(&entry["geometry"], want))
+                    .collect();
+                match geom_matches.as_slice() {
+                    [] => errors.push(format!(
+                        "{canonical} (K={k}, N={n}, rot_in=128, precision=a8, has_bias={has_bias}, min_rows={min_rows})"
+                    )),
+                    [only] => {
+                        if !entry_valid(only, want) {
+                            let found_name = only["name"].as_str().unwrap_or("<unnamed>");
+                            errors.push(format!(
+                                "{found_name} (for {canonical}) failed ABI/capacity validation \
+                                 (expected abi_version=1 and capacity_rows==max_rows>={min_rows})"
+                            ));
+                        }
+                    }
+                    many => {
+                        let names: Vec<&str> = many
+                            .iter()
+                            .map(|e| e["name"].as_str().unwrap_or("<unnamed>"))
+                            .collect();
+                        errors.push(format!(
+                            "ambiguous vision programs for {canonical} (K={k}, N={n}, has_bias={has_bias}): {names:?}"
+                        ));
+                    }
+                }
+            }
         }
     }
-    if !missing.is_empty() {
+    if !errors.is_empty() {
         anyhow::bail!(
-            "the PROGRAMS.json package lacks native #1405 FITQ 2.0 fq6 vision programs: {}",
-            missing.join(", ")
+            "the PROGRAMS.json package failed native #1405 FITQ 2.0 fq6 vision gate: {}",
+            errors.join(", ")
         );
     }
     Ok(())
