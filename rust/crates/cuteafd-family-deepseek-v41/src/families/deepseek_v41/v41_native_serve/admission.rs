@@ -476,6 +476,9 @@ pub(super) fn admit_startup(
     let mut target_owners = owners::TargetOwners::new(weights, target, ranks,
         owners::transports(u64::from(decode_rows), u64::from(lanes), u64::from(capacity), args.peers.len(), passes, cuteafd_core::SparkReplyFormat::resolve(cuteafd_core::spark_reply::requested().prefill, false))?, slots)?;
     let draft = if args.dspark {
+        if catalog.fitq2().is_some() {
+            anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
+        }
         let draft_marks = super::prefix::Arenas::draft_mark_bytes(usize::try_from(slots)?)?;
         let mut draft = if ranks == 1 {
             crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::single_inventory(
@@ -505,10 +508,9 @@ pub(super) fn admit_startup(
     if local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()) {
         // The tower's arena (root, logical claim, tail) and its execution
         // buffers are separate owners allocated together on its thread.
-        let arena = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
-            catalog.tensors().iter().map(|tensor| &tensor.metadata))?;
+        let arena = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_catalog(catalog)?;
         let device = crate::families::deepseek_v41::v41_vision::VisionRuntime::device_bytes(catalog, 9216)? as u64;
-        let scratch = resident::vision_scratch_requests();
+        let scratch = resident::vision_scratch_requests_for_catalog(catalog)?;
         ensure!(device.checked_sub(arena.bytes() as u64) == Some(scratch.iter().sum()), "vision scratch differs from its plan");
         target_owners.add_vision(owners::arena_demand(args.vision_gpu, &arena))?;
         target_owners.add_vision(Demand::listed(args.vision_gpu, Category::Workspace, "vision scratch", scratch, Basis::Formula))?;
@@ -1318,7 +1320,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     };
     let mut spark_vision_per_rank = vec![0u64; spark_parts.len()];
     if !spark_vision_ranks.is_empty() {
-        let vision_bytes = admission::v41_spark_vision_bytes_from_headers(headers.iter().copied())?;
+        let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
         for rank in spark_vision_ranks {
             spark_vision_per_rank[rank] = vision_bytes;
         }
@@ -1767,6 +1769,9 @@ pub(super) fn expert_demands(
     rows: u32,
     ranks: usize,
 ) -> Result<Vec<ExpertCost>> {
+    if catalog.fitq2().is_some() {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED);
+    }
     // EXL3 layers size from their own payload; the native slab width is unused.
     let stored = if catalog.exl3().is_some() { 0 } else {
         let info = match (ranks, catalog.nvfp4().is_some()) {

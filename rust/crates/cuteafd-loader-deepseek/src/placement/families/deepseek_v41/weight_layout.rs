@@ -50,7 +50,13 @@ impl TargetLayout {
             if [2, 8, 14, 20].contains(&layer) {
                 names.extend(["wkv", "norm"].map(|stem| format!("layers.{layer}.attn.compressor.{stem}.weight")));
                 if layer != 20 { names.push(format!("layers.{layer}.attn.compressor.wgate.weight")); }
-                names.extend(["wk.weight", "k_norm.weight"].map(|suffix| format!("layers.{layer}.attn.indexer.{suffix}")));
+                let wk_stem = format!("layers.{layer}.attn.indexer.wk");
+                if core.contains_key(&wk_stem) {
+                    matrices.push(wk_stem);
+                } else {
+                    names.push(format!("{wk_stem}.weight"));
+                }
+                names.push(format!("layers.{layer}.attn.indexer.k_norm.weight"));
             }
             if [2, 8, 14, 20, 24, 28, 32, 36].contains(&layer) {
                 matrices.push(format!("layers.{layer}.attn.indexer.wq_b"));
@@ -60,13 +66,21 @@ impl TargetLayout {
                 matrices.extend(["w1", "w3", "w2"].map(|stem| format!("layers.{layer}.ffn.shared_experts.{stem}")));
             }
             if [1, 14].contains(&layer) {
-                names.extend(["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
-                    .map(|suffix| format!("layers.{layer}.engram.{suffix}")));
+                let wkv_stem = format!("layers.{layer}.engram.wkv");
+                if core.contains_key(&wkv_stem) {
+                    matrices.push(wkv_stem);
+                    names.extend(["q_weight", "k_weight"].map(|suffix| format!("layers.{layer}.engram.{suffix}")));
+                } else {
+                    names.extend(["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
+                        .map(|suffix| format!("layers.{layer}.engram.{suffix}")));
+                }
             }
             for stem in matrices {
                 let modules = core_modules(core, &stem);
                 if modules.is_empty() { names.extend(["weight", "scale"].map(|suffix| format!("{stem}.{suffix}"))); }
-                if modules.len() == WO_A_SLICES { insert(&mut requests[rank], wo_a_tables_name(&stem), WO_A_TABLE_BYTES)?; }
+                if modules.len() == WO_A_SLICES && !modules[0].codebook.is_fitq() {
+                    insert(&mut requests[rank], wo_a_tables_name(&stem), WO_A_TABLE_BYTES)?;
+                }
                 for module in modules { insert_module(&mut requests[rank], module, 0, 1)?; }
             }
             for name in names {
@@ -137,7 +151,11 @@ pub fn draft_layout_from_headers<'a>(tensors: impl IntoIterator<Item = &'a Safet
     let mut requests = BTreeMap::new();
     for module in core.values().filter(|module| module.stem.starts_with("mtp.")) {
         insert_module(&mut requests, module, 0, 1)?;
-        if let Some(wo_a) = module.stem.strip_suffix(".slice.0") { insert(&mut requests, wo_a_tables_name(wo_a), WO_A_TABLE_BYTES)?; }
+        if !module.codebook.is_fitq() {
+            if let Some(wo_a) = module.stem.strip_suffix(".slice.0") {
+                insert(&mut requests, wo_a_tables_name(wo_a), WO_A_TABLE_BYTES)?;
+            }
+        }
     }
     for meta in tensors {
         let name = &meta.name;
@@ -177,6 +195,40 @@ pub fn vision_layout_from_headers<'a>(tensors: impl IntoIterator<Item = &'a Safe
         ensure!(tensor.dtype == cuteafd_core::DType::Bf16, "vision tensor must retain BF16: {name}");
         Ok((name, usize::try_from(tensor.byte_length)?))
     }).collect::<Result<Vec<_>>>()?)
+}
+
+/// The vision tower's one arena for any opened V4.1 catalog: exact BF16 layout for official/EXL3
+/// checkpoints, or native `#1405` packed `fq6` (`payload` + `suh`, zero persistent BF16 cache)
+/// alongside exact BF16 tensors for FITQ 2.0 checkpoints.
+pub fn vision_layout_from_catalog(catalog: &OfficialV41Catalog) -> Result<WeightArenaLayout> {
+    let Some(fitq2) = catalog.fitq2() else {
+        return vision_layout_from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata));
+    };
+    let mut regions = Vec::with_capacity(266 + fitq2.vision_fq6.len());
+    let mut visited_fq6 = 0usize;
+    for name in vision_names() {
+        if let Some(stem) = name.strip_suffix(".weight") {
+            if let Some(matrix) = fitq2.vision_fq6.get(stem) {
+                regions.extend(matrix.arena_regions());
+                visited_fq6 += 1;
+                continue;
+            }
+        }
+        let tensor = catalog
+            .tensor(&name)
+            .with_context(|| format!("missing FITQ 2.0 exact vision tensor {name}"))?;
+        ensure!(
+            tensor.metadata.dtype == cuteafd_core::DType::Bf16,
+            "FITQ 2.0 exact vision tensor must retain BF16: {name}"
+        );
+        regions.push((name, usize::try_from(tensor.metadata.byte_length)?));
+    }
+    ensure!(
+        visited_fq6 == fitq2.vision_fq6.len(),
+        "V4.1 FITQ 2.0 vision catalog contains {} unmapped native fq6 matrices",
+        fitq2.vision_fq6.len().saturating_sub(visited_fq6)
+    );
+    WeightArenaLayout::new("v41/vision", regions)
 }
 
 fn fp8_half_bytes(tensors: &BTreeMap<&str, &SafetensorsTensorMetadata>, name: &str,
@@ -260,6 +312,158 @@ mod tests {
             }
         }
         assert!(TargetLayout::vocabulary_transient_bytes(Fp8Head::All, 3).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fitq2_tests {
+    use super::*;
+    use crate::placement::families::deepseek_v41::{self as v41, admission, owners, resident};
+    use crate::serving_capacity::v41_routes::Step;
+    use cuteafd_loader_io::formats::{
+        dense_trellis::TrellisSide,
+        exl3_storage::{Exl3Codebook, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6},
+    };
+    use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
+    use std::path::Path;
+
+    #[test]
+    fn fitq2_dense_scratch_is_invariant_across_all_codebooks_and_vision_scratch_matches_sparkinfer()
+    -> Result<()> {
+        let shapes = [
+            ("layers.0.attn.wq_a", [1280, 5120], TrellisSide::Output),
+            ("layers.0.attn.wq_b", [32768, 1280], TrellisSide::Output),
+            ("layers.0.attn.wkv", [512, 5120], TrellisSide::Output),
+            ("layers.0.attn.wo_a.slice.0", [1024, 4096], TrellisSide::Output),
+            ("layers.0.attn.wo_b", [5120, 8192], TrellisSide::Output),
+            ("layers.0.ffn.shared_experts.w1", [2304, 5120], TrellisSide::Output),
+            ("layers.0.ffn.shared_experts.w2", [5120, 1152], TrellisSide::Input),
+            ("layers.2.attn.indexer.wq_b", [4096, 1280], TrellisSide::Output),
+            ("layers.2.attn.indexer.wk", [128, 512], TrellisSide::Output),
+            ("layers.1.engram.wkv", [25600, 6144], TrellisSide::Output),
+        ];
+        for (stem, shape, side) in shapes {
+            for (rows, step) in [(64usize, Step::Decode), (128, Step::Decode), (512, Step::Prefill)] {
+                let mut baseline = None;
+                for bits in [4usize, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8] {
+                    let layout = CoreWeightLayout {
+                        stem: stem.to_owned(),
+                        side,
+                        rank: 0,
+                        ranks: if side == TrellisSide::Input { 2 } else { 1 },
+                        shape,
+                        bytes: 0,
+                        bits,
+                        codebook: Exl3Codebook::FitqF32,
+                    };
+                    let req = owners::fitq2_owner_scratch_requests(&[&layout], rows, step)?;
+                    if let Some(prev) = &baseline {
+                        assert_eq!(prev, &req, "{stem} {step:?} rows={rows} bits={bits}");
+                    } else {
+                        baseline = Some(req);
+                    }
+                }
+            }
+        }
+        let vision_fq6_scratch = resident::vision_fq6_scratch_bytes(9216, true)?;
+        assert_eq!(vision_fq6_scratch, 32_800_768);
+        let reqs = resident::vision_scratch_requests_fitq2()?;
+        assert_eq!(*reqs.last().unwrap(), vision_fq6_scratch);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest"]
+    fn real_v41_fitq2_snapshots_admission_and_layouts_exact_both_checkpoints() -> Result<()> {
+        let cases = [
+            (
+                "2.60bpw",
+                "/mnt/sparknest/hf-home/hub/models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw/snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1",
+            ),
+            (
+                "3.25bpw",
+                "/mnt/sparknest/hf-home/hub/models--AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw/snapshots/4deced772d8aba18858917de3540c6965f528b1a",
+            ),
+        ];
+        for (label, path) in cases {
+            let catalog = cuteafd_loader_placement::read_official_v41_catalog(Path::new(path))?;
+            for (ranks, placement) in [
+                (1usize, None),
+                (2, Some(std::array::from_fn(|layer| usize::from(layer >= 20)))),
+            ] {
+                for gpu_embed in [false, true] {
+                    for head in [Fp8Head::Packed, Fp8Head::Off, Fp8Head::All] {
+                        let layout = TargetLayout::new(&catalog, placement, gpu_embed, head, false, false)?;
+                        assert_eq!(layout.ranks.len(), ranks, "{label}");
+                        for arena in &layout.ranks {
+                            assert!(
+                                arena.views().keys().all(|k| !k.ends_with(".tables")),
+                                "{label}: FITQ 2.0 TargetLayout must not allocate MUL1 wo_a tables"
+                            );
+                        }
+                        assert!(layout.ranks[0].view("layers.2.attn.indexer.wk.trellis").is_some(), "{label}");
+                        assert!(layout.ranks[ranks - 1].view("layers.20.attn.indexer.wk.weight").is_some(), "{label}");
+                        assert!(layout.ranks[0].view("layers.1.engram.wkv.trellis").is_some(), "{label}");
+                    }
+                }
+            }
+            let vision_arena = vision_layout_from_catalog(&catalog)?;
+            assert_eq!(vision_arena.views().len(), 130 * 2 + 136, "{label}");
+            let spark_vision = admission::v41_spark_vision_bytes_from_catalog(&catalog)?;
+            let vision_scratch = resident::vision_scratch_bytes_for_catalog(&catalog)?;
+            assert_eq!(
+                spark_vision,
+                vision_arena.bytes() as u64
+                    + vision_scratch
+                    + cuteafd_loader_plan::plan::encoder::V41_SPARK_CUDA_OVERHEAD_BYTES,
+                "{label}"
+            );
+            let config_json: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                Path::new(path).join("config.json"),
+            )?)?;
+            for ranks in [1usize, 2] {
+                let inv = resident::catalog_weights(&catalog, &config_json, ranks, false)?;
+                assert_eq!(inv.len(), ranks, "{label}");
+                let other_bytes: u64 = inv
+                    .iter()
+                    .flatten()
+                    .filter(|item| item.group == "other" || item.format == "other")
+                    .map(|item| item.bytes)
+                    .sum();
+                assert_eq!(other_bytes, 0, "{label}: other_bytes must be 0");
+                let total_bytes: u64 = inv.iter().flatten().map(|item| item.bytes).sum();
+                assert!(total_bytes > 0, "{label}: total_bytes must be > 0");
+                let dspark_err = format!(
+                    "{:#}",
+                    resident::catalog_weights(&catalog, &config_json, ranks, true).unwrap_err()
+                );
+                assert!(dspark_err.contains("PR 3"), "{label}: {dspark_err}");
+            }
+            let inv_err = format!(
+                "{:#}",
+                v41::expert_inventory(
+                    &catalog,
+                    Path::new("/nonexistent/PROGRAMS.json"),
+                    128,
+                    1,
+                    188,
+                    1,
+                    128,
+                    64,
+                    1,
+                    cuteafd_loader_placement::plan::fitq_prefill::Request::Auto,
+                )
+                .unwrap_err()
+            );
+            assert!(inv_err.contains("PR 2c after #1477"), "{label}: {inv_err}");
+            eprintln!(
+                "ADMISSION PASS [{label}]: vision_arena={} B vision_scratch={} B spark_vision={} B",
+                vision_arena.bytes(),
+                vision_scratch,
+                spark_vision,
+            );
+        }
         Ok(())
     }
 }

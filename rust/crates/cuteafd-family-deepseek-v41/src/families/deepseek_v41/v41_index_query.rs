@@ -6,7 +6,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -164,7 +164,7 @@ impl<'a> IndexQueryWeights<'a> {
             IndexQueryWeightsBackend::Fp8 { .. } => IndexQueryWave::device_bytes(self.library, capacity),
             IndexQueryWeightsBackend::Trellis { wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], owner_rows(capacity as usize, step)))?;
+                let scratch = device.run(|| CoreScratch::device_bytes_for(self.library, &[CoreSpec::of(WQ_B, wq_b)?], owner_rows(capacity as usize, step)))?;
                 Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
@@ -198,7 +198,7 @@ impl<'a> IndexQueryWeights<'a> {
                 IndexQueryStorageBackend::Fp8 { fp8, scratch, alpha }
             }
             IndexQueryWeightsBackend::Trellis { programs, wq_b } => {
-                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], owner_rows(unit as usize, step), Tag::workspace("v41/index-query"))?;
+                let shared = CoreScratch::new_for(self.library, &[CoreSpec::of(WQ_B, wq_b)?], owner_rows(unit as usize, step), Tag::workspace("v41/index-query"))?;
                 IndexQueryStorageBackend::Trellis(CoreMatrix::new(programs, WQ_B, wq_b, &shared)?)
             }
         };
@@ -219,14 +219,13 @@ impl<'a> IndexQueryWeights<'a> {
         Ok(Rc::new(storage))
     }
     pub fn on_storage(&self, storage: Rc<IndexQueryStorage<'a>>) -> Result<IndexQueryWave<'_, 'a>> {
-        ensure!(
-            matches!(
-                (&storage.backend, &self.backend),
-                (IndexQueryStorageBackend::Fp8 { .. }, IndexQueryWeightsBackend::Fp8 { .. })
-                    | (IndexQueryStorageBackend::Trellis(_), IndexQueryWeightsBackend::Trellis { .. })
-            ),
-            "index query storage backend differs from weights"
-        );
+        match (&storage.backend, &self.backend) {
+            (IndexQueryStorageBackend::Fp8 { .. }, IndexQueryWeightsBackend::Fp8 { .. }) => {}
+            (IndexQueryStorageBackend::Trellis(core), IndexQueryWeightsBackend::Trellis { wq_b, .. }) => {
+                core.ensure_bound(wq_b)?;
+            }
+            _ => anyhow::bail!("index query storage backend differs from weights"),
+        }
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.hidden.buffer.device_id == self.device_id()?,
             "index query storage library or device differs");
@@ -343,10 +342,13 @@ impl<'w, 'a> IndexQueryWave<'w, 'a> {
         match (&self.storage.backend, &self.weights.backend, &weights.backend) {
             (IndexQueryStorageBackend::Fp8 { .. }, IndexQueryWeightsBackend::Fp8 { .. }, IndexQueryWeightsBackend::Fp8 { .. }) => {}
             (
-                IndexQueryStorageBackend::Trellis { .. },
+                IndexQueryStorageBackend::Trellis(core),
                 IndexQueryWeightsBackend::Trellis { wq_b: old, .. },
                 IndexQueryWeightsBackend::Trellis { wq_b, .. },
-            ) => v41_trellis_core::ensure_compatible_weights(old, wq_b, "indexer wq_b")?,
+            ) => {
+                v41_trellis_core::ensure_compatible_weights(old, wq_b, "indexer wq_b")?;
+                core.ensure_bound(wq_b)?;
+            }
             _ => anyhow::bail!("index query rebound weight format differs from storage"),
         }
         if !crate::shared::memory::chain::active() { self.storage.stream.require_complete()?; }

@@ -140,6 +140,9 @@ pub fn catalog_drafter_weights(catalog: &cuteafd_loader_placement::OfficialV41Ca
 fn catalog_inventory(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
     ranks: usize, dspark: bool, target: bool) -> anyhow::Result<Vec<Vec<Item>>> {
     use anyhow::Context;
+    if catalog.fitq2().is_some() && dspark {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
+    }
     let draft_experts = match catalog.exl3() {
         Some(_) if dspark => Some(exl3_draft_expert_bytes(catalog, 1, 0)?),
         _ => None,
@@ -270,6 +273,39 @@ fn resident_inventory<'a>(config: &serde_json::Value,
                 });
             }
         } else { add(if ranks == 2 && layer >= 20 { 1 } else { 0 }, category, group, &format, bytes); }
+    }
+    // Standalone FITQ 2.0 dense projections live in `core` (not as `.trellis` entries in `tensors`).
+    for module in core.values().filter(|module| module.codebook.is_fitq()) {
+        if module.stem.starts_with("mtp.") {
+            if !dspark { continue; }
+            let code = cuteafd_loader_io::formats::fitq2::slots::code_kind(module.bits).unwrap_or("dense");
+            add(decoder, Category::Drafter, "dspark-auxiliary", &format!("fitq2-{code}"), module.resident_bytes(1).ok()?);
+            continue;
+        }
+        if !target { continue; }
+        let code = cuteafd_loader_io::formats::fitq2::slots::code_kind(module.bits).unwrap_or("dense");
+        let format = format!("fitq2-{code}");
+        if module.stem == "head" {
+            for rank in 0..ranks {
+                add(rank, Category::Weights, "lm_head", &format, core_layout(module, rank, ranks).ok()?.bytes as u64);
+            }
+            continue;
+        }
+        let Some((layer, rest)) = module.stem.strip_prefix("layers.").and_then(|s| s.split_once('.')) else { continue };
+        let layer: usize = layer.parse().ok()?;
+        if layer >= 40 { continue; }
+        let (category, group) = if rest.starts_with("engram.") { (Category::Tables, "engram-projections") }
+            else if rest.starts_with("ffn.shared_experts.") { (Category::Weights, "shared_expert") }
+            else if rest.starts_with("attn.indexer.") { (Category::Weights, "indexer") }
+            else if rest.starts_with("attn.compressor.") { (Category::Weights, "compressor") }
+            else { (Category::Weights, "attention") };
+        if ranks == 2 && group == "shared_expert" {
+            for rank in 0..2 {
+                add(rank, category, group, &format, core_layout(module, rank, 2).ok()?.bytes as u64);
+            }
+        } else {
+            add(if ranks == 2 && layer >= 20 { 1 } else { 0 }, category, group, &format, core_layout(module, 0, 1).ok()?.bytes as u64);
+        }
     }
     if let Some(bytes) = exl3_draft_experts.filter(|_| draft_experts) {
         add(decoder, Category::Drafter, "dspark-experts", "exl3-packed", bytes);
@@ -678,4 +714,55 @@ pub fn vision_scratch_requests() -> Vec<u64> {
     vec![n*588*2, n*2048, n*2048, n*6144, n*2048, n*2048, n*2048, n*2048, n*5632*2, n*2816*2,
         (n*3072).max(1024*5120)*4, n*16*128*4, n*16*128*2, 1024*9216*2, 1024*5120*2, 1024*5120*2, 1024*5120*2, 16*4,
         4*1024*1024]
+}
+
+/// The six `(K, N, is_aligner)` geometries of the 130 native `#1405` `fq6` vision matrices in V4.1.
+pub const V41_VISION_FQ6_GEOMETRIES: [(usize, usize, bool); 6] = [
+    (1024, 3072, false), // vision.blocks.*.attn.wqkv
+    (1024, 1024, false), // vision.blocks.*.attn.wo
+    (1024, 5632, false), // vision.blocks.*.mlp.w1
+    (2816, 1024, false), // vision.blocks.*.mlp.w2
+    (9216, 5120, true),  // aligner.w1
+    (5120, 5120, true),  // aligner.w2
+];
+
+/// Exact shared `#1405` `fq6` vision kernel scratch bytes for `capacity` patches (`9216` default):
+/// max across all six V4.1 vision geometries (`capacity` rows for ViT blocks, `capacity / 9` for
+/// the aligner).
+pub fn vision_fq6_scratch_bytes(capacity: usize, a8: bool) -> anyhow::Result<u64> {
+    use anyhow::ensure;
+    ensure!(capacity > 0, "vision fq6 scratch capacity must be positive");
+    let aligner_rows = capacity.div_ceil(9);
+    let mut max_bytes = 0usize;
+    for &(k, n, aligner) in &V41_VISION_FQ6_GEOMETRIES {
+        let rows = if aligner { aligner_rows } else { capacity };
+        let bytes = cuteafd_loader_io::formats::fitq2::fq6_vision_scratch_bytes(rows, k, n, a8)?;
+        max_bytes = max_bytes.max(bytes);
+    }
+    Ok(u64::try_from(max_bytes)?)
+}
+
+/// Vision tower scratch requests including the single shared native `#1405` `fq6` scratch allocation.
+pub fn vision_scratch_requests_fitq2() -> anyhow::Result<Vec<u64>> {
+    let mut requests = vision_scratch_requests();
+    requests.push(vision_fq6_scratch_bytes(9216, true)?);
+    Ok(requests)
+}
+
+/// Vision tower scratch requests for `catalog` (standard BF16 tower or FITQ 2.0 native `fq6` tower).
+pub fn vision_scratch_requests_for_catalog(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+) -> anyhow::Result<Vec<u64>> {
+    if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty()) {
+        vision_scratch_requests_fitq2()
+    } else {
+        Ok(vision_scratch_requests())
+    }
+}
+
+/// Total vision tower scratch bytes for `catalog`.
+pub fn vision_scratch_bytes_for_catalog(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+) -> anyhow::Result<u64> {
+    Ok(vision_scratch_requests_for_catalog(catalog)?.into_iter().sum())
 }

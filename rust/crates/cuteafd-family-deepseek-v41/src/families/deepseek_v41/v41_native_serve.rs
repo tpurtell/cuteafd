@@ -718,7 +718,7 @@ fn worker(
         None
     };
     let engram_weights = [0, 1]
-        .map(|i| EngramLayerWeights::load_in(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena))
+        .map(|i| EngramLayerWeights::load_in_with_programs(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena, programs.as_ref()))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let vocabulary = VocabularyHead::load_in_with_programs(
@@ -785,7 +785,10 @@ fn worker(
             &producers, reserve, rows))?,
         embedding: admission::scoped(p, "embedding", || TargetEmbeddingWave::storage(&lib, reserve, rows))?,
         upload: admission::scoped(p, "engram rows", || EngramDeviceRows::storage(&lib, reserve, rows))?,
-        gates: admission::scoped(p, "engram gates", || Ok([EngramGate::storage(&lib, reserve, rows)?, EngramGate::storage(&lib, reserve, rows)?]))?,
+        gates: admission::scoped(p, "engram gates", || Ok([
+            EngramGate::storage_for(&engram_weights[0], reserve, rows, super::v41_core_matrix::Step::Prefill)?,
+            EngramGate::storage_for(&engram_weights[1], reserve, rows, super::v41_core_matrix::Step::Prefill)?,
+        ]))?,
         taps: admission::scoped(p, "target taps", || TargetTapWave::storage(&lib, reserve, rows))?,
     };
     let mut slot_passes = (0..slots).map(|slot| TargetPass::new(

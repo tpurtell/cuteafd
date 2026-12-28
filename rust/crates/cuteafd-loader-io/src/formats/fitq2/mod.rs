@@ -15,6 +15,11 @@ pub use rows::{
 pub mod slots;
 mod storage;
 pub mod transform;
+pub mod vision_fq6;
+pub use vision_fq6::{
+    fq6_vision_payload_bytes, fq6_vision_program_name, fq6_vision_scratch_bytes,
+    fq6_vision_suh_bytes, fq6_vision_tiles_bytes, stage_fq6_vision_payload_into,
+};
 pub use transform::{
     check_n64_major_geometry, check_plain8_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
     fitq2_marker_tile_bytes, is_low_fitq2_marker, is_packed_fitq2_marker, pack_signs_f16_into,
@@ -109,6 +114,10 @@ pub enum Kind {
     /// (currently `fq6`, marker `1046`) and one F16 scale per row. Stores the validated manifest
     /// FP32 `unit` bit pattern (`unit_bits`). Never eagerly loaded into host RAM.
     PackedRow { marker: u32, unit_bits: u32 },
+    /// Native `#1405` packed `fq6` vision linear (`role: "vision"`, `rot_in=128`, `rot_out=1`,
+    /// H128-aligned `[N, K]`). Staged directly as packed `fq6` tiles + trailing FP32 `s_row`
+    /// and F16 `suh` (zero BF16 weight cache); [`Kind::encoding`] intentionally returns `None`.
+    NativeVisionFq6 { marker: u32, sign_in: String },
     /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
     /// the input signs that only such matrices use.
     Unused,
@@ -148,6 +157,9 @@ pub struct Forms {
     /// Page-cache-backed lookup tables (`role: "table"`, e.g. DeepSeek V4.1 Engram) stored as
     /// `int8row` ([`Kind::Int8Row`]) or `packedrow` (`fq6`, [`Kind::PackedRow`]).
     pub mapped_tables: bool,
+    /// Native `#1405` packed `fq6` (`rot_in=128, rot_out=1`) vision matrices (`role: "vision"`),
+    /// read as [`Kind::NativeVisionFq6`] and never expanded to a persistent BF16 cache.
+    pub native_fq6_vision: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
@@ -305,20 +317,25 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
-            let (rot_in, rot_out) = if unused || decoded {
+            let (rot_in, rot_out, native_vision) = if unused || decoded {
                 ensure!(*n > 0 && *k > 0 && n % 16 == 0 && k % 16 == 0, "invalid linear shape {shape:?}");
                 let blocks = (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?);
                 ensure!(unused || rows::rotates([blocks.0, blocks.1]),
                     "no decoder for rot_in={} rot_out={}", blocks.0, blocks.1);
-                blocks
+                (blocks.0, blocks.1, false)
             } else {
                 check_slice(*n, *k)?;
                 let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
+                let vision = package.forms.native_fq6_vision
+                    && !head
+                    && kind == "packed"
+                    && r["role"] == "vision"
+                    && r["rot_out"] == 1;
                 ensure!(
-                    r["rot_in"] == 128 && (r["rot_out"] == 128 || head),
+                    r["rot_in"] == 128 && (r["rot_out"] == 128 || head || vision),
                     "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}", r["rot_in"], r["rot_out"]
                 );
-                (128, if head { 1 } else { 128 })
+                (128, if head || vision { 1 } else { 128 }, vision)
             };
             let link = if rot_in == 1 {
                 ensure!(r["sign_in"].is_null(), "input signs without an input rotation");
@@ -369,6 +386,13 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             } else if decoded {
                 ensure!(rows::decodes(marker), "no decoder for code {}", r["code"]);
                 Kind::Decoded { marker, rot_in, rot_out, sign_in }
+            } else if native_vision {
+                ensure!(
+                    marker == FITQ2_FQ6_MARKER,
+                    "native vision requires fq6 (marker {FITQ2_FQ6_MARKER}), found {}",
+                    r["code"]
+                );
+                Kind::NativeVisionFq6 { marker, sign_in }
             } else if rot_out == 1 {
                 ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", r["code"]);
                 Kind::InputRotated { marker, sign_in }
@@ -453,6 +477,50 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
     Ok(v)
 }
 
+fn parse_manifest_header(
+    manifest: &[u8],
+    addendum: Option<&[u8]>,
+) -> Result<(Value, A8Block, String, Option<Value>)> {
+    let root = unique_json(manifest)?;
+    let meta = &root["meta"];
+    ensure!(
+        root["format"] == "FITQ"
+            && root["version"] == 2
+            && root["tile_order"] == "input_major"
+            && meta["snapshot"].is_string(),
+        "invalid FITQ 2.0 manifest"
+    );
+    features(meta)?;
+    ensure!(
+        meta.get("partial") == Some(&Value::Null) && meta["trim"].is_null(),
+        "partial or trimmed FITQ checkpoint"
+    );
+    ensure!(
+        meta.get("sizes").is_none() && meta.get("stats").is_none(),
+        "forbidden sizes/stats"
+    );
+    let names = meta["names"].as_object().context("missing names")?;
+    ensure!(
+        names.len() == 4
+            && ["embedding", "experts", "head", "layers"]
+                .iter()
+                .all(|k| names
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())),
+        "invalid meta.names"
+    );
+    let a8 = A8Block::parse(meta)?;
+    let weights_sha256 = meta["weights_sha256"]
+        .as_str()
+        .context("missing weights_sha256")?
+        .to_owned();
+    let addendum = addendum
+        .map(|b| check_addendum(b, &weights_sha256))
+        .transpose()?;
+    Ok((root, a8, weights_sha256, addendum))
+}
+
 impl Manifest {
     /// The caller binds the same metadata buffers to the checkpoint identity. `forms` is what the
     /// engine of this package's model takes.
@@ -463,44 +531,32 @@ impl Manifest {
         index: &[u8],
         addendum: Option<&[u8]>,
     ) -> Result<Self> {
-        let root = unique_json(manifest)?;
-        let meta = &root["meta"];
-        ensure!(
-            root["format"] == "FITQ"
-                && root["version"] == 2
-                && root["tile_order"] == "input_major"
-                && meta["snapshot"].is_string(),
-            "invalid FITQ 2.0 manifest"
-        );
-        features(meta)?;
-        ensure!(
-            meta.get("partial") == Some(&Value::Null) && meta["trim"].is_null(),
-            "partial or trimmed FITQ checkpoint"
-        );
-        ensure!(
-            meta.get("sizes").is_none() && meta.get("stats").is_none(),
-            "forbidden sizes/stats"
-        );
-        let names = meta["names"].as_object().context("missing names")?;
-        ensure!(
-            names.len() == 4
-                && ["embedding", "experts", "head", "layers"]
-                    .iter()
-                    .all(|k| names
-                        .get(*k)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())),
-            "invalid meta.names"
-        );
-        let a8 = A8Block::parse(meta)?;
-        let weights_sha256 = meta["weights_sha256"]
-            .as_str()
-            .context("missing weights_sha256")?
-            .to_owned();
-        let addendum = addendum
-            .map(|b| check_addendum(b, &weights_sha256))
-            .transpose()?;
+        let (root, a8, weights_sha256, addendum) = parse_manifest_header(manifest, addendum)?;
         let (records, shards) = storage::read(snapshot, &root, &unique_json(index)?, forms)?;
+        Ok(Self {
+            records,
+            shards,
+            a8,
+            weights_sha256,
+            addendum,
+        })
+    }
+
+    /// Validate the full manifest and index JSON, then open and validate only the physical shards
+    /// containing records matched by `needed` (plus their referenced `sign_in` records). Allows a
+    /// role worker (e.g. a Spark hosting only the vision or Engram shard) to open its subset
+    /// without requiring absent shards from other roles.
+    pub fn read_role(
+        snapshot: &Path,
+        forms: Forms,
+        manifest: &[u8],
+        index: &[u8],
+        addendum: Option<&[u8]>,
+        needed: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let (root, a8, weights_sha256, addendum) = parse_manifest_header(manifest, addendum)?;
+        let (records, shards) =
+            storage::read_role(snapshot, &root, &unique_json(index)?, forms, needed)?;
         Ok(Self {
             records,
             shards,

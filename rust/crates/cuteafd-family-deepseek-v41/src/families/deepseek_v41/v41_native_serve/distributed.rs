@@ -121,7 +121,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     memory_checkpoint("cache producer weights")?;
     let iw = IndexLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map), Some(&target_arenas), programs.as_ref())?;
     memory_checkpoint("index query weights")?;
-    let ew = PlacedEngramWeights::load_in(&lib, &catalog, map, 16 << 20, Some(&target_arenas))?;
+    let ew = PlacedEngramWeights::load_in_with_programs(&lib, &catalog, map, 16 << 20, Some(&target_arenas), programs.as_ref())?;
     memory_checkpoint("Engram weights")?;
     let table = devices[0].own(|| {
         NativeRtxTensors::load_embedding_in(&lib, &catalog, embedding, Some(target_arenas.get(0)?))

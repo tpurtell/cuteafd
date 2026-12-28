@@ -6,7 +6,7 @@ use crate::families::deepseek_v41::v41_block::FfnInput;
 use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
-use crate::families::deepseek_v41::v41_shared_ffn::{shared_ffn_matrices, SharedFfn, SharedFfnStorage};
+use crate::families::deepseek_v41::v41_shared_ffn::{shared_ffn_specs, SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreScratch, Step};
 use crate::families::deepseek_v41::v41_trellis_core;
@@ -68,7 +68,7 @@ impl<'a> BackboneSharedStorage<'a> {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::new(library, unit)?,
             BackboneSharedBackend::Trellis { programs, weights } => {
                 let (weights, tag) = ([&weights[0], &weights[1], &weights[2]], Tag::workspace("v41/shared-ffn"));
-                let shared = CoreScratch::new(library, &shared_ffn_matrices(weights)?, owner_rows(unit as usize, step), tag)?;
+                let shared = CoreScratch::new_for(library, &shared_ffn_specs(weights)?, owner_rows(unit as usize, step), tag)?;
                 SharedFfnStorage::new_trellis(library, programs, weights, unit, &shared, tag)?
             }
         };
@@ -253,7 +253,7 @@ impl<'a> BackboneSharedWeights<'a> {
         let inner = match &self.backend {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::storage_bytes(self.library, unit)?,
             BackboneSharedBackend::Trellis { weights, .. } => SharedFfnStorage::trellis_plane_bytes(unit)?
-                + CoreScratch::device_bytes(self.library, &shared_ffn_matrices([&weights[0], &weights[1], &weights[2]])?, owner_rows(unit as usize, step))?,
+                + CoreScratch::device_bytes_for(self.library, &shared_ffn_specs([&weights[0], &weights[1], &weights[2]])?, owner_rows(unit as usize, step))?,
         };
         let [input, result] = BackboneSharedStorage::plane_sizes(rows);
         Ok(inner

@@ -1,6 +1,6 @@
 //! Device-owned TP2 shared-expert weights and one rank's lane workspace.
-use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, Step};
-use crate::families::deepseek_v41::{v41_shared_ffn::shared_ffn_matrices, v41_trellis_core};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
+use crate::families::deepseek_v41::{v41_shared_ffn::shared_ffn_specs, v41_trellis_core};
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Stream};
@@ -407,16 +407,22 @@ impl<'a> RankWave<'a> {
         match &weights.matrices {
             [Matrix::Fp8 { .. }, Matrix::Fp8 { .. }, Matrix::Fp8 { .. }] => Self::device_bytes(weights.device.library, capacity),
             [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] =>
-                weights.device.run(|| Self::exl3_device_bytes(weights.device.library, &shared_ffn_matrices([w1, w3, w2])?, capacity, step)),
+                weights.device.run(|| Self::specs_device_bytes(weights.device.library, &shared_ffn_specs([w1, w3, w2])?, capacity, step)),
             _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
         }
+    }
+    /// [`Self::device_bytes_for`] of EXL3 or FITQ 2.0 halves, known before their weights are loaded.
+    pub fn specs_device_bytes(library: &cuteafd_ffi::NativeLibrary, specs: &[CoreSpec],
+        capacity: u32, step: Step) -> Result<usize> {
+        ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
+        Ok(CoreScratch::device_bytes_for(library, specs, owner_rows(capacity as usize, step))? + capacity as usize * (2304 * 3 + 10240)
+            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
     }
     /// [`Self::device_bytes_for`] of EXL3 halves, known before their weights are loaded.
     pub fn exl3_device_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix],
         capacity: u32, step: Step) -> Result<usize> {
-        ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
-        Ok(CoreScratch::device_bytes(library, matrices, owner_rows(capacity as usize, step))? + capacity as usize * (2304 * 3 + 10240)
-            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
+        let specs: Vec<CoreSpec> = matrices.iter().copied().map(CoreSpec::Mul1).collect();
+        Self::specs_device_bytes(library, &specs, capacity, step)
     }
     pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32, step: Step) -> Result<Self> {
         ensure!(!weights.is_empty() && weights.len() <= 40, "shared TP2 needs resident layers");
@@ -445,10 +451,19 @@ impl<'a> RankWave<'a> {
             [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] => {
                 let programs = weights[0].programs.context("EXL3 TP2 shared rank wave missing Programs")?;
                 device.run(|| {
-                    let shared = CoreScratch::new(device.library, &shared_ffn_matrices([w1, w3, w2])?, owner_rows(capacity as usize, step),
+                    let shared = CoreScratch::new_for(device.library, &shared_ffn_specs([w1, w3, w2])?, owner_rows(capacity as usize, step),
                         Tag::workspace("v41/shared-tp2"))?;
-                    Ok(RankWaveBackend::Trellis { up: CoreMatrix::new(programs, "ffn.shared_experts.w1", w1, &shared)?,
-                        down: CoreMatrix::new(programs, "ffn.shared_experts.w2", w2, &shared)? })
+                    let up = CoreMatrix::new(programs, "ffn.shared_experts.w1", w1, &shared)?;
+                    let down = CoreMatrix::new(programs, "ffn.shared_experts.w2", w2, &shared)?;
+                    for layer_w in weights.iter() {
+                        let [Matrix::Trellis(lw1), Matrix::Trellis(lw3), Matrix::Trellis(lw2)] = &layer_w.matrices else {
+                            anyhow::bail!("mixed FP8/trellis layers in shared TP2 weights");
+                        };
+                        up.ensure_bound(lw1)?;
+                        up.ensure_bound(lw3)?;
+                        down.ensure_bound(lw2)?;
+                    }
+                    Ok(RankWaveBackend::Trellis { up, down })
                 })?
             }
             _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),

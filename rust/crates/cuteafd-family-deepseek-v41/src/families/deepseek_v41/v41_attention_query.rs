@@ -4,7 +4,7 @@ use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_core_matrix::{matrix, owner_rows, CoreMatrix, CoreScratch, Step};
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -12,7 +12,6 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
@@ -29,9 +28,11 @@ fn part(mut b: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> CuteafdDevic
     b.bytes = bytes;
     b
 }
-/// The EXL3 matrices of one query projection; they share its scratch.
-fn query_matrices(wq_a: &CoreWeights<'_>, wq_b: &Option<CoreWeights<'_>>) -> Result<Vec<Matrix>> {
-    std::iter::once(matrix("attn.wq_a", wq_a)).chain(wq_b.iter().map(|wq_b| matrix("attn.wq_b", wq_b))).collect()
+/// The EXL3 or FITQ 2.0 matrices of one query projection; they share its scratch.
+fn query_specs(wq_a: &CoreWeights<'_>, wq_b: &Option<CoreWeights<'_>>) -> Result<Vec<CoreSpec>> {
+    std::iter::once(CoreSpec::of("attn.wq_a", wq_a))
+        .chain(wq_b.iter().map(|wq_b| CoreSpec::of("attn.wq_b", wq_b)))
+        .collect()
 }
 enum QueryWeightsBackend<'a> {
     Fp8 {
@@ -248,7 +249,7 @@ impl<'a> AttentionQueryWeights<'a> {
                         }
                     })
                     .sum();
-                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, step)))?;
+                bytes += device.run(|| CoreScratch::device_bytes_for(self.library, &query_specs(wq_a, wq_b)?, owner_rows(unit as usize, step)))?;
                 Ok(bytes)
             }
         }
@@ -323,7 +324,7 @@ impl<'a> AttentionQueryWeights<'a> {
                 QueryStorageBackend::Fp8 { kernels, scratch, alpha }
             }
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
-                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-query"))?;
+                let shared = CoreScratch::new_for(self.library, &query_specs(wq_a, wq_b)?, owner_rows(unit as usize, step), Tag::workspace("v41/attention-query"))?;
                 QueryStorageBackend::Trellis { up: CoreMatrix::new(programs, "attn.wq_a", wq_a, &shared)?,
                     down: wq_b.as_ref().map(|wq_b| CoreMatrix::new(programs, "attn.wq_b", wq_b, &shared)).transpose()? }
             }
@@ -350,14 +351,19 @@ impl<'a> AttentionQueryWeights<'a> {
     }
     /// A slot's query over shared `storage` (one per GPU for prefill slots).
     pub fn on_storage(&self, storage: std::rc::Rc<AttentionQueryStorage<'a>>) -> Result<AttentionQueryWave<'_, 'a>> {
-        let compatible = match (&storage.backend, &self.backend) {
+        match (&storage.backend, &self.backend) {
             (QueryStorageBackend::Fp8 { kernels, .. }, QueryWeightsBackend::Fp8 { scales }) => {
-                kernels.len() == scales.len()
+                ensure!(kernels.len() == scales.len(), "attention query storage plans differ from the weights");
             }
-            (QueryStorageBackend::Trellis { down, .. }, QueryWeightsBackend::Trellis { wq_b, .. }) => down.is_some() == wq_b.is_some(),
-            _ => false,
-        };
-        ensure!(compatible, "attention query storage plans differ from the weights");
+            (QueryStorageBackend::Trellis { up, down }, QueryWeightsBackend::Trellis { wq_a, wq_b, .. }) => {
+                ensure!(down.is_some() == wq_b.is_some(), "attention query storage plans differ from the weights");
+                up.ensure_bound(wq_a)?;
+                if let (Some(down), Some(wq_b)) = (down, wq_b) {
+                    down.ensure_bound(wq_b)?;
+                }
+            }
+            _ => anyhow::bail!("attention query storage plans differ from the weights"),
+        }
         let value = AttentionQueryWave {
             position_staging: HostAllocation::new(self.library, storage.unit as usize * 8, Tag::staging("v41/attention-query"))?,
             norm: self.library.v41_attention_ops()?,
@@ -497,14 +503,18 @@ impl<'w, 'a> AttentionQueryWave<'w, 'a> {
                 QueryWeightsBackend::Fp8 { scales },
             ) => ensure!(kernels.len() == scales.len(), "attention rebound weight split differs"),
             (
-                QueryStorageBackend::Trellis { down, .. },
+                QueryStorageBackend::Trellis { up, down },
                 QueryWeightsBackend::Trellis { wq_a: old_a, wq_b: old_b, .. },
                 QueryWeightsBackend::Trellis { wq_a, wq_b, .. },
             ) => {
                 ensure!(down.is_some() == wq_b.is_some(), "attention rebound trellis split differs");
                 v41_trellis_core::ensure_compatible_weights(old_a, wq_a, "attention wq_a")?;
+                up.ensure_bound(wq_a)?;
                 if let (Some(a), Some(b)) = (old_b, wq_b) {
                     v41_trellis_core::ensure_compatible_weights(a, b, "attention wq_b")?;
+                }
+                if let (Some(down), Some(wq_b)) = (down, wq_b) {
+                    down.ensure_bound(wq_b)?;
                 }
             }
             _ => anyhow::bail!("attention rebound weight format differs from storage"),

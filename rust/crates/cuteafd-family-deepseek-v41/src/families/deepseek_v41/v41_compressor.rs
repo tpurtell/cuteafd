@@ -1,10 +1,16 @@
 //! CSA2 source weights, immutable proposal execution and accepted-prefix state.
-use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
+use crate::shared::memory::{device::Device, DeviceAllocation, HostAllocation, LoadStream};
 use crate::shared::memory::row_window::RowWindow;
 use crate::shared::decode_graph::{GraphBank, GraphOwner};
+use crate::shared::dense_trellis::CoreWeights;
+use crate::families::deepseek_v41::v41_core_matrix::{owner_rows, CoreMatrix, CoreScratch, CoreSpec, Step};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Compressor, V41Kv};
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{
     ffi::c_void,
@@ -314,16 +320,29 @@ impl<'a> CompressorState<'a> {
         result
     }
 }
+enum CompressorWkBackend<'a> {
+    Bf16,
+    Trellis {
+        programs: &'a Programs<'a>,
+        wk: CoreWeights<'a>,
+    },
+}
+
 pub struct CompressorWeights<'a> {
     library: &'a NativeLibrary,
     tensors: NativeRtxTensors<'a>,
+    wk: CompressorWkBackend<'a>,
     layer: usize,
     ratio: usize,
     names: Vec<String>,
 }
 impl<'a> CompressorWeights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
-        self.tensors.inventory(inventory)
+        self.tensors.inventory(inventory)?;
+        if let CompressorWkBackend::Trellis { wk, .. } = &self.wk {
+            v41_trellis_core::weights_inventory(wk, &format!("layers.{}.attn.indexer.wk", self.layer), inventory)?;
+        }
+        Ok(())
     }
     pub(super) fn names(layer: usize) -> Result<Vec<String>> {
         let suffixes = if ratio(layer)? == 2 {
@@ -341,7 +360,29 @@ impl<'a> CompressorWeights<'a> {
         ]);
         Ok(names)
     }
+    fn exact_names(layer: usize, wk_trellis: bool) -> Result<Vec<String>> {
+        let mut names = Self::names(layer)?;
+        if wk_trellis {
+            let wk_name = format!("layers.{layer}.attn.indexer.wk.weight");
+            names.retain(|name| name != &wk_name);
+        }
+        Ok(names)
+    }
+    fn is_wk_trellis(catalog: &OfficialV41Catalog, layer: usize) -> bool {
+        v41_trellis_core::has_module(catalog, &format!("layers.{layer}.attn.indexer.wk"))
+    }
     pub fn device_bytes(catalog: &OfficialV41Catalog, layer: usize) -> Result<usize> {
+        if Self::is_wk_trellis(catalog, layer) {
+            let exact = NativeRtxTensors::plan(catalog, &Self::exact_names(layer, true)?)?;
+            let wk = v41_trellis_core::module_bytes_from_catalog(
+                catalog,
+                &format!("layers.{layer}.attn.indexer.wk"),
+                CoreSplit::Whole,
+                0,
+                1,
+            )?;
+            return exact.checked_add(wk).context("FITQ 2.0 compressor weight bytes overflow");
+        }
         NativeRtxTensors::plan(catalog, &Self::names(layer)?)
     }
     #[cfg(test)]
@@ -356,24 +397,72 @@ impl<'a> CompressorWeights<'a> {
     }
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
         budget: usize, staging_bytes: usize, arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, layer, budget, staging_bytes, arena, None)
+    }
+    pub fn load_in_with_programs(
+        library: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        layer: usize,
+        budget: usize,
+        staging_bytes: usize,
+        arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>,
+    ) -> Result<Self> {
+        ensure!(
+            Self::device_bytes(catalog, layer)? <= budget,
+            "compressor weights exceed budget"
+        );
         let names = Self::names(layer)?;
+        if Self::is_wk_trellis(catalog, layer) {
+            let programs = programs.context("V4.1 FITQ 2.0 compressor indexer.wk requires dense-trellis Programs")?;
+            let exact = Self::exact_names(layer, true)?;
+            let tensors = NativeRtxTensors::load_in(library, catalog, &exact, budget, staging_bytes, arena)?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let wk = v41_trellis_core::load_module_in(
+                device,
+                catalog,
+                &format!("layers.{layer}.attn.indexer.wk"),
+                CoreSplit::Whole,
+                0,
+                1,
+                arena,
+                ArenaTag::weights("v41/target"),
+            )?;
+            ensure!(
+                wk.shape == [128, 512],
+                "layers.{layer}.attn.indexer.wk FITQ 2.0 shape differs: {:?}",
+                wk.shape
+            );
+            return Ok(Self {
+                library,
+                tensors,
+                wk: CompressorWkBackend::Trellis { programs, wk },
+                layer,
+                ratio: ratio(layer)?,
+                names,
+            });
+        }
         let tensors = NativeRtxTensors::load_in(library, catalog, &names, budget, staging_bytes, arena)?;
         Ok(Self {
             library,
             tensors,
+            wk: CompressorWkBackend::Bf16,
             layer,
             ratio: ratio(layer)?,
             names,
         })
     }
+    pub fn wave_bytes(&self, rows: usize) -> Result<usize> {
+        CompressorStorage::device_bytes_for(self.library, &[self], &[self.layer], rows, rows, Step::Decode)
+    }
     /// A wave with its own single-layer storage: rows, unit and capacity are
     /// equal (decode lanes, references, tests).
     pub fn wave(&self, rows: usize, budget: usize) -> Result<CompressorWave<'_, 'a>> {
         ensure!(
-            CompressorWave::device_bytes(self.layer, rows)? <= budget,
+            self.wave_bytes(rows)? <= budget,
             "compressor wave exceeds budget"
         );
-        self.on_storage(CompressorStorage::new(self.library, rows, rows, &[self.layer])?)
+        self.on_storage(CompressorStorage::new_for(&[self], rows, rows, &[self.layer], Step::Decode)?)
     }
     /// This layer's wave on `storage` (same device).
     pub fn on_storage(&self, storage: std::rc::Rc<CompressorStorage<'a>>) -> Result<CompressorWave<'_, 'a>> {
@@ -381,6 +470,13 @@ impl<'a> CompressorWeights<'a> {
             .context("compressor storage has no plane for this layer")?;
         ensure!(storage.input.buffer.device_id == self.tensors.get(&self.names[0])?.device_id,
             "compressor weights device differs");
+        if let CompressorWkBackend::Trellis { wk, .. } = &self.wk {
+            let (matrix, _) = storage
+                .wk_trellis
+                .as_ref()
+                .context("compressor storage lacks FITQ 2.0 indexer.wk trellis scratch")?;
+            matrix.ensure_bound(wk)?;
+        }
         let unit = storage.unit;
         Ok(CompressorWave {
             own_stream: private_stream_for_test().then(|| -> Result<_> { Ok(LoadStream {
@@ -452,6 +548,7 @@ pub struct CompressorStorage<'a> {
     stream: LoadStream<'a>,
     kernel: V41Compressor<'a>,
     _workspace: DeviceAllocation<'a>,
+    wk_trellis: Option<(CoreMatrix<'a>, Step)>,
     input: DeviceAllocation<'a>,
     descriptors: Option<DeviceAllocation<'a>>,
     positions: DeviceAllocation<'a>,
@@ -480,9 +577,86 @@ impl<'a> CompressorStorage<'a> {
         layers.iter().try_fold(Self::scratch_bytes(layers, unit)?, |total, &layer|
             Ok(total + Self::plane_bytes(layer, rows, unit)?))
     }
+    pub fn device_bytes_for(
+        library: &NativeLibrary,
+        weights: &[&CompressorWeights<'_>],
+        layers: &[usize],
+        rows: usize,
+        unit: usize,
+        step: Step,
+    ) -> Result<usize> {
+        let mut total = Self::device_bytes(layers, rows, unit)?;
+        if let Some(wk) = weights.iter().find_map(|w| {
+            if !layers.contains(&w.layer) {
+                return None;
+            }
+            match &w.wk {
+                CompressorWkBackend::Trellis { wk, .. } => Some(wk),
+                CompressorWkBackend::Bf16 => None,
+            }
+        }) {
+            let device = Device { library, id: wk.payload.buffer.device_id };
+            let extra = device.run(|| {
+                CoreScratch::device_bytes_for(
+                    library,
+                    &[CoreSpec::of("attn.indexer.wk", wk)?],
+                    owner_rows(unit, step),
+                )
+            })?;
+            total = total.checked_add(extra).context("compressor FITQ 2.0 scratch overflow")?;
+        }
+        Ok(total)
+    }
     /// Planes for source `layers` over `rows` reserve rows; scratch for units
     /// of up to `unit` rows. Every wave on it issues on its one stream.
     pub fn new(library: &'a NativeLibrary, rows: usize, unit: usize, layers: &[usize]) -> Result<std::rc::Rc<Self>> {
+        Self::new_inner(library, rows, unit, layers, None)
+    }
+    /// Weight-aware constructor allocating shared FITQ 2.0 `indexer.wk` scratch when any source
+    /// layer in `layers` stores `indexer.wk` as a packed FITQ 2.0 projection.
+    pub fn new_for(
+        weights: &[&CompressorWeights<'a>],
+        rows: usize,
+        unit: usize,
+        layers: &[usize],
+        step: Step,
+    ) -> Result<std::rc::Rc<Self>> {
+        let library = weights
+            .first()
+            .context("compressor storage requires at least one weight owner")?
+            .library;
+        let trellis_weights: Vec<(&'a Programs<'a>, &CoreWeights<'a>)> = weights
+            .iter()
+            .filter(|w| layers.contains(&w.layer))
+            .filter_map(|w| match &w.wk {
+                CompressorWkBackend::Trellis { programs, wk } => Some((*programs, wk)),
+                CompressorWkBackend::Bf16 => None,
+            })
+            .collect();
+        let wk_trellis = if let Some(&(programs, first_wk)) = trellis_weights.first() {
+            let shared = CoreScratch::new_for(
+                library,
+                &[CoreSpec::of("attn.indexer.wk", first_wk)?],
+                owner_rows(unit, step),
+                Tag::workspace("v41/compressor"),
+            )?;
+            let matrix = CoreMatrix::new(programs, "attn.indexer.wk", first_wk, &shared)?;
+            for &(_, wk) in &trellis_weights[1..] {
+                matrix.ensure_bound(wk)?;
+            }
+            Some((matrix, step))
+        } else {
+            None
+        };
+        Self::new_inner(library, rows, unit, layers, wk_trellis)
+    }
+    fn new_inner(
+        library: &'a NativeLibrary,
+        rows: usize,
+        unit: usize,
+        layers: &[usize],
+        wk_trellis: Option<(CoreMatrix<'a>, Step)>,
+    ) -> Result<std::rc::Rc<Self>> {
         Self::device_bytes(layers, rows, unit)?;
         ensure!(rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096),
             "compressor storage of {rows} rows exceeds the reserve");
@@ -493,6 +667,7 @@ impl<'a> CompressorStorage<'a> {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             kernel,
             _workspace: workspace,
+            wk_trellis,
             input: DeviceAllocation::new(library, unit * 10240, Tag::workspace("v41/compressor"))?,
             descriptors: paired.then(|| DeviceAllocation::new(library, unit * 8, Tag::workspace("v41/compressor"))).transpose()?,
             positions: DeviceAllocation::new(library, unit * 8, Tag::workspace("v41/compressor"))?,
@@ -981,15 +1156,34 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
                     self.stream().raw,
                 )?;
             }
-            self.kernel().index_project(
-                self.storage.output.buffer,
-                self.weights
-                    .tensors
-                    .get(&self.weights.names[self.weights.names.len() - 2])?,
-                self.storage.index_projected.buffer,
-                rows,
-                self.stream().raw,
-            )?;
+            match &self.weights.wk {
+                CompressorWkBackend::Bf16 => {
+                    self.kernel().index_project(
+                        self.storage.output.buffer,
+                        self.weights
+                            .tensors
+                            .get(&self.weights.names[self.weights.names.len() - 2])?,
+                        self.storage.index_projected.buffer,
+                        rows,
+                        self.stream().raw,
+                    )?;
+                }
+                CompressorWkBackend::Trellis { wk, .. } => {
+                    let (matrix, step) = self
+                        .storage
+                        .wk_trellis
+                        .as_ref()
+                        .context("compressor FITQ 2.0 indexer.wk missing trellis scratch")?;
+                    matrix.begin_step(self.stream().raw, *step);
+                    matrix.launch(
+                        rows,
+                        self.storage.output.buffer,
+                        wk,
+                        self.storage.index_projected.buffer,
+                        self.stream().raw,
+                    )?;
+                }
+            }
             self.norm.norm(
                 self.storage.index_projected.buffer,
                 self.weights
@@ -1422,7 +1616,7 @@ impl<'a> CompressorWeights<'a> {
         let ratio = ratio(layer)?;
         let names = Self::names(layer)?;
         let tensors = NativeRtxTensors::compressor_fixture(library, layer, ratio)?;
-        Ok(Self { library, tensors, layer, ratio, names })
+        Ok(Self { library, tensors, wk: CompressorWkBackend::Bf16, layer, ratio, names })
     }
     pub fn visit(&self, prefix: &str, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
         self.tensors.visit(prefix, f);

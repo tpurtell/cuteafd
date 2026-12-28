@@ -86,6 +86,29 @@ pub(super) fn read(
     index: &Value,
     forms: Forms,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
+    read_filtered(dir, root, index, forms, None)
+}
+
+/// Validate the full manifest and index JSON, then open and validate only the physical shards
+/// needed for records matching `select` (plus their referenced `sign_in` records). Returns only
+/// those selected records and their `sign_in` records so callers can never observe unopened parts.
+pub(super) fn read_role(
+    dir: &Path,
+    root: &Value,
+    index: &Value,
+    forms: Forms,
+    select: impl Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
+    read_filtered(dir, root, index, forms, Some(&select))
+}
+
+fn read_filtered(
+    dir: &Path,
+    root: &Value,
+    index: &Value,
+    forms: Forms,
+    select: Option<&dyn Fn(&str) -> bool>,
+) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
     let shards: Vec<Shard> = serde_json::from_value(root["meta"]["shards"].clone())?;
     ensure!(!shards.is_empty(), "missing FITQ shards");
     let weights = index["weight_map"]
@@ -142,6 +165,35 @@ pub(super) fn read(
         );
     }
     ensure!(parts.len() == weights.len(), "orphan weight_map entry");
+    let (needed_records, needed_shards) = if let Some(select) = select {
+        let mut needed: BTreeSet<String> = records
+            .keys()
+            .filter(|name| select(name))
+            .cloned()
+            .collect();
+        let sign_links: Vec<String> = needed
+            .iter()
+            .filter_map(|name| match &records[name].kind {
+                Kind::Linear { sign_in, .. }
+                | Kind::InputRotated { sign_in, .. }
+                | Kind::Decoded { sign_in, .. }
+                | Kind::NativeVisionFq6 { sign_in, .. }
+                    if !sign_in.is_empty() =>
+                {
+                    Some(sign_in.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        needed.extend(sign_links);
+        let shard_set: BTreeSet<String> = needed
+            .iter()
+            .filter_map(|name| records.get(name).map(|r| r.shard.clone()))
+            .collect();
+        (Some(needed), Some(shard_set))
+    } else {
+        (None, None)
+    };
     for (i, s) in shards.iter().enumerate() {
         let expected = if shards.len() == 1 {
             "model.safetensors".into()
@@ -149,6 +201,12 @@ pub(super) fn read(
             format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len())
         };
         ensure!(s.file == expected, "invalid FITQ shard filename {}", s.file);
+        if needed_shards
+            .as_ref()
+            .is_some_and(|set| !set.contains(&s.file))
+        {
+            continue;
+        }
         let mut cursor = 0;
         let mut used = false;
         let data_size = s
@@ -214,11 +272,18 @@ pub(super) fn read(
             s.file
         );
     }
-    ensure!(
-        parts.is_empty(),
-        "missing FITQ part {:?}",
-        parts.keys().next()
-    );
+    if let Some(needed) = needed_records {
+        if let Some((key, p)) = parts.iter().find(|(_, p)| needed.contains(p.owner)) {
+            bail!("missing FITQ part {key:?} for selected record {:?}", p.owner);
+        }
+        records.retain(|name, _| needed.contains(name));
+    } else {
+        ensure!(
+            parts.is_empty(),
+            "missing FITQ part {:?}",
+            parts.keys().next()
+        );
+    }
     let shard_files = shards.into_iter().map(|s| s.file).collect();
     Ok((records, shard_files))
 }

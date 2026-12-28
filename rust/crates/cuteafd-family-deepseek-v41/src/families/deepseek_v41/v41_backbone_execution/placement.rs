@@ -47,8 +47,21 @@ impl<'a> PlacedProducerStorage<'a> {
                 })?);
             }
             if !sources[gpu].is_empty() {
-                storage.sources[gpu] = Some(device(gpu).own(|| crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
-                    library, rows, unit, &sources[gpu]))?);
+                let gpu_sources: Vec<&CompressorWeights<'a>> = weights
+                    .sources
+                    .iter()
+                    .filter(|s| s.device.id == gpu as i32)
+                    .map(|s| s.get())
+                    .collect();
+                storage.sources[gpu] = Some(device(gpu).own(|| {
+                    crate::families::deepseek_v41::v41_compressor::CompressorStorage::new_for(
+                        &gpu_sources,
+                        rows,
+                        unit,
+                        &sources[gpu],
+                        Step::Prefill,
+                    )
+                })?);
             }
         }
         Ok(storage)
@@ -398,10 +411,10 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
                     capacity as usize, capacity, layers.len(), Step::Decode)?)
                 .context("placed SWA workspace overflow")?;
         }
-        for layer in SOURCES {
+        for (source, layer) in weights.sources.iter().zip(SOURCES) {
             let gpu = placement.attention(layer)?;
             bytes[gpu] = bytes[gpu]
-                .checked_add(CompressorWave::device_bytes(layer, capacity as usize)?)
+                .checked_add(source.wave_bytes(capacity as usize)?)
                 .context("placed compressor workspace overflow")?;
         }
         Ok(bytes)
@@ -443,12 +456,11 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
         let sources = weights
             .sources
             .iter()
-            .zip(SOURCES)
-            .map(|(weights, layer)| {
+            .map(|weights| {
                 weights.device.own(|| {
                     weights.wave(
                         capacity as usize,
-                        CompressorWave::device_bytes(layer, capacity as usize)?,
+                        weights.wave_bytes(capacity as usize)?,
                     )
                 })
             })
@@ -617,12 +629,12 @@ impl<'a> CacheProducerWeights<'a> {
                 let device = device_for(layer)?;
                 let arena = arenas.map(|arenas| arenas.get(device.id)).transpose()?;
                 device.own(|| {
-                    CompressorWeights::load_in(
+                    CompressorWeights::load_in_with_programs(
                         library,
                         catalog,
                         layer,
                         CompressorWeights::device_bytes(catalog, layer)?,
-                        staging, arena,
+                        staging, arena, programs,
                     )
                 })
             })

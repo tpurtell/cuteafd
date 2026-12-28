@@ -1,12 +1,29 @@
 //! Serialized native ViT/aligner owner. No request KV or text execution state.
+use crate::shared::memory::device::{Allocation, Device};
+use crate::shared::memory::weight_arena::weight_allocation;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::fitq2_vision::{Fitq2Fq6VisionProgram, Fitq2Fq6VisionSpec};
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary, V41VisionOps};
 use cuteafd_loader_io::{V41Image, V41ImageGrid};
 use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_core::memory_layout::ArenaTag;
+use std::collections::BTreeMap;
+
+struct Fitq2VisionWeight<'a> {
+    payload: Allocation<'a>,
+    suh: Allocation<'a>,
+    shape: [usize; 2],
+}
+
+struct Fitq2VisionBackend<'a> {
+    weights: BTreeMap<String, Fitq2VisionWeight<'a>>,
+    programs: BTreeMap<(usize, usize, bool), Fitq2Fq6VisionProgram<'a>>,
+    scratch: DeviceAllocation<'a>,
+}
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -36,6 +53,7 @@ pub struct VisionRuntime<'a> {
     ops: V41VisionOps<'a>,
     _workspace: DeviceAllocation<'a>,
     weights: NativeRtxTensors<'a>,
+    fitq2: Option<Fitq2VisionBackend<'a>>,
     buffers: Vec<DeviceAllocation<'a>>,
     capacity: usize,
     fp32_attention: bool,
@@ -73,7 +91,13 @@ impl<'a> VisionRuntime<'a> {
     }
     pub fn weight_bytes(catalog: &OfficialV41Catalog) -> Result<usize> {
         let names = Self::names();
+        let fitq2 = catalog.fitq2();
         for name in &names {
+            if let Some(stem) = name.strip_suffix(".weight") {
+                if fitq2.is_some_and(|f| f.vision_fq6.contains_key(stem)) {
+                    continue;
+                }
+            }
             ensure!(
                 catalog.tensor(name)?.metadata.dtype == cuteafd_core::DType::Bf16,
                 "vision tensor must retain BF16: {name}"
@@ -82,14 +106,22 @@ impl<'a> VisionRuntime<'a> {
         Ok(Self::weight_layout(catalog)?.bytes())
     }
     fn weight_layout(catalog: &OfficialV41Catalog) -> Result<cuteafd_loader_placement::serving_capacity::WeightArenaLayout> {
-        // One header recipe for the tower's arena and for admission.
-        cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_headers(
-            catalog.tensors().iter().map(|tensor| &tensor.metadata))
+        // One catalog recipe for the tower's arena and for admission (BF16 or native #1405 fq6).
+        cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::vision_layout_from_catalog(catalog)
     }
     pub fn device_bytes(catalog: &OfficialV41Catalog, capacity: usize) -> Result<usize> {
+        let fitq2_scratch = if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty()) {
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::vision_fq6_scratch_bytes(
+                capacity,
+                true,
+            )? as usize
+        } else {
+            0
+        };
         Ok(Self::weight_bytes(catalog)?
             + Self::buffer_sizes(capacity)?.iter().sum::<usize>()
-            + V41VisionOps::WORKSPACE_BYTES)
+            + V41VisionOps::WORKSPACE_BYTES
+            + fitq2_scratch)
     }
     pub fn new(
         lib: &'a NativeLibrary,
@@ -97,20 +129,204 @@ impl<'a> VisionRuntime<'a> {
         capacity: usize,
         budget: usize,
     ) -> Result<Self> {
+        Self::new_with_programs(lib, catalog, capacity, budget, None)
+    }
+    pub fn new_with_programs(
+        lib: &'a NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        capacity: usize,
+        budget: usize,
+        programs: Option<&'a Programs<'a>>,
+    ) -> Result<Self> {
         ensure!(
             Self::device_bytes(catalog, capacity)? <= budget,
             "vision owner exceeds device budget"
         );
         let names = Self::names();
         let layout = Self::weight_layout(catalog)?;
+        let device = Device { library: lib, id: lib.cuda_get_device()? };
         // VisionRuntime is constructed inside its owning encoder thread/device.
         let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(
-            crate::shared::memory::device::Device { library: lib, id: lib.cuda_get_device()? }, layout, ArenaTag::weights("v41/vision"))?;
-        let weights = NativeRtxTensors::load_in(
-            lib, catalog, &names, NativeRtxTensors::plan(catalog, &names)?, 16 << 20, Some(&arena),
-        )?;
-        super::weight_layout::probe_weights(lib, &[lib.cuda_get_device()?], "v41/vision-weights-loaded",
-            |inventory| weights.inventory(inventory))?;
+            device, layout, ArenaTag::weights("v41/vision"))?;
+        let (weights, fitq2) = if let Some(fitq2_cat) = catalog.fitq2().filter(|f| !f.vision_fq6.is_empty()) {
+            use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step as DenseStep, TRANSFORM_BYTES};
+            use cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_TILE_BYTES;
+
+            let programs = programs
+                .context("V4.1 FITQ 2.0 native #1405 fq6 vision requires PROGRAMS.json")?;
+            let exact_names: Vec<String> = names
+                .iter()
+                .filter(|name| {
+                    !name
+                        .strip_suffix(".weight")
+                        .is_some_and(|stem| fitq2_cat.vision_fq6.contains_key(stem))
+                })
+                .cloned()
+                .collect();
+            let weights = NativeRtxTensors::load_in(
+                lib, catalog, &exact_names, NativeRtxTensors::plan(catalog, &exact_names)?, 16 << 20, Some(&arena),
+            )?;
+            let dense = DenseLoad::mount(lib);
+            let load_stream = LoadStream {
+                library: lib,
+                raw: lib.cuda_stream_create()?,
+            };
+            let mut fq6_weights = BTreeMap::new();
+            let staged = (|| -> Result<()> {
+                for (stem, matrix) in &fitq2_cat.vision_fq6 {
+                    let payload = weight_allocation(
+                        device,
+                        Some(&arena),
+                        &format!("{stem}.payload"),
+                        matrix.payload_bytes,
+                        ArenaTag::weights("v41/vision"),
+                    )?;
+                    let suh = weight_allocation(
+                        device,
+                        Some(&arena),
+                        &format!("{stem}.suh"),
+                        matrix.suh_bytes,
+                        ArenaTag::weights("v41/vision"),
+                    )?;
+                    let [n, k] = matrix.shape;
+                    let k16 = k / 16;
+                    let row_bytes = (n / 16) * FITQ2_FQ6_TILE_BYTES;
+                    let per_k16 = (TRANSFORM_BYTES / row_bytes).max(1);
+                    for kr in (0..k16).step_by(per_k16) {
+                        let rows = per_k16.min(k16 - kr);
+                        let rect = Rect::from_fitq2_part(
+                            catalog.snapshot(),
+                            &matrix.streams_part,
+                            row_bytes,
+                            kr..kr + rows,
+                            0..row_bytes,
+                        )?;
+                        let dst = crate::shared::prefix::view(
+                            payload.buffer,
+                            kr * row_bytes,
+                            rows * row_bytes,
+                        )?;
+                        dense.step(
+                            DenseStep {
+                                device: device.id,
+                                rects: vec![rect],
+                                jobs: vec![Job::Fitq2VisionFq6Tiles { dst }],
+                            },
+                            load_stream.raw,
+                        )?;
+                    }
+                    let s_row_bytes = n * 4;
+                    let s_row_rect = Rect::from_fitq2_part(
+                        catalog.snapshot(),
+                        &matrix.s_row_part,
+                        s_row_bytes,
+                        0..1,
+                        0..s_row_bytes,
+                    )?;
+                    let s_row_dst = crate::shared::prefix::view(
+                        payload.buffer,
+                        matrix.tiles_bytes,
+                        s_row_bytes,
+                    )?;
+                    dense.operand(Operand {
+                        device: device.id,
+                        buffer: s_row_dst,
+                        lands: vec![(s_row_rect, 0)],
+                        bytes: s_row_bytes,
+                    })?;
+                    let in_len = usize::try_from(matrix.in_signs_part.byte_length)?;
+                    let in_rect = Rect::from_fitq2_part(
+                        catalog.snapshot(),
+                        &matrix.in_signs_part,
+                        in_len,
+                        0..1,
+                        0..in_len,
+                    )?;
+                    dense.step(
+                        DenseStep {
+                            device: device.id,
+                            rects: vec![in_rect],
+                            jobs: vec![Job::Fitq2SignsF16 {
+                                range: 0..k,
+                                total: k,
+                                dst: suh.buffer,
+                            }],
+                        },
+                        load_stream.raw,
+                    )?;
+                    fq6_weights.insert(
+                        stem.clone(),
+                        Fitq2VisionWeight {
+                            payload,
+                            suh,
+                            shape: [n, k],
+                        },
+                    );
+                }
+                Ok(())
+            })();
+            // SAFETY: local load stream drained before dropping on both success and failure.
+            let sync = unsafe { lib.cuda_stream_synchronize(load_stream.raw) };
+            staged.and(sync)?;
+            let scratch_bytes = cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::vision_fq6_scratch_bytes(
+                capacity,
+                true,
+            )? as usize;
+            let scratch = DeviceAllocation::new(lib, scratch_bytes, Tag::workspace("v41/vision"))?;
+            let aligner_rows = capacity.div_ceil(9);
+            let mut bound = BTreeMap::new();
+            for (k, n, aligner, has_bias) in [
+                (1024, 3072, false, true),
+                (1024, 1024, false, true),
+                (1024, 5632, false, false),
+                (2816, 1024, false, false),
+                (9216, 5120, true, true),
+                (5120, 5120, true, true),
+            ] {
+                let min_rows = if aligner { aligner_rows } else { capacity };
+                let prog = Fitq2Fq6VisionProgram::load(
+                    programs,
+                    Fitq2Fq6VisionSpec {
+                        k,
+                        n,
+                        rot_in: 128,
+                        min_rows,
+                        precision: "a8",
+                        has_bias,
+                    },
+                )?;
+                ensure!(
+                    prog.scratch_bytes() <= scratch.buffer.bytes,
+                    "native #1405 fq6 vision program ({k}x{n}) needs {} B scratch, admitted {} B",
+                    prog.scratch_bytes(),
+                    scratch.buffer.bytes
+                );
+                bound.insert((k, n, has_bias), prog);
+            }
+            (
+                weights,
+                Some(Fitq2VisionBackend {
+                    weights: fq6_weights,
+                    programs: bound,
+                    scratch,
+                }),
+            )
+        } else {
+            let weights = NativeRtxTensors::load_in(
+                lib, catalog, &names, NativeRtxTensors::plan(catalog, &names)?, 16 << 20, Some(&arena),
+            )?;
+            (weights, None)
+        };
+        super::weight_layout::probe_weights(lib, &[device.id], "v41/vision-weights-loaded", |inventory| {
+            weights.inventory(inventory)?;
+            if let Some(fitq2) = &fitq2 {
+                for (stem, weight) in &fitq2.weights {
+                    weight.payload.inventory(inventory, &format!("{stem}.payload"))?;
+                    weight.suh.inventory(inventory, &format!("{stem}.suh"))?;
+                }
+            }
+            Ok(())
+        })?;
         let workspace = DeviceAllocation::new(lib, V41VisionOps::WORKSPACE_BYTES, Tag::workspace("v41/vision"))?;
         let ops = unsafe { lib.v41_vision_ops(workspace.buffer)? };
         let buffers = Self::buffer_sizes(capacity)?
@@ -126,6 +342,7 @@ impl<'a> VisionRuntime<'a> {
             ops,
             _workspace: workspace,
             weights,
+            fitq2,
             buffers,
             capacity,
             fp32_attention: false,
@@ -150,6 +367,40 @@ impl<'a> VisionRuntime<'a> {
         k: usize,
         n: usize,
     ) -> Result<()> {
+        if let Some(fitq2) = &self.fitq2 {
+            if let Some(weight) = fitq2.weights.get(name) {
+                ensure!(
+                    weight.shape == [n, k],
+                    "{name}: native fq6 vision weight shape {:?} != [{n}, {k}]",
+                    weight.shape
+                );
+                let program = fitq2
+                    .programs
+                    .get(&(k, n, bias))
+                    .with_context(|| format!("{name}: missing bound #1405 fq6 vision program ({k}x{n}, bias={bias})"))?;
+                let bias_buf = if bias {
+                    Some(self.weights.get(&format!("{name}.bias"))?)
+                } else {
+                    None
+                };
+                let x = crate::shared::prefix::view(self.buffer(input), 0, rows * k * 2)?;
+                let y = crate::shared::prefix::view(self.buffer(output), 0, rows * n * 2)?;
+                // SAFETY: all input, weight, bias, scratch, and output buffers live on the current
+                // device and stay valid until `self.stream` drains at the end of `encode_patches`.
+                return unsafe {
+                    program.launch(
+                        x,
+                        weight.suh.buffer,
+                        weight.payload.buffer,
+                        bias_buf,
+                        fitq2.scratch.buffer,
+                        y,
+                        rows,
+                        self.stream.raw,
+                    )
+                };
+            }
+        }
         unsafe {
             self.ops.linear(
                 self.buffer(input),
