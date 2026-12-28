@@ -229,6 +229,23 @@ pub fn runtime_base_check(facts: &Facts, gpu: u8, used: u64)
 
 const RDMA_RINGS: &str = "transport/rdma-rings";
 
+/// Match planner::validate_owners precedence. A physical owner can shadow a
+/// group or allowance of the same name. Only defer an entire shared backing
+/// when every member belongs to the rings.
+fn is_ring_backing(facts: &Facts, id: &str) -> bool {
+    let ring = |a: &Allocation| a.location == Location::PINNED && a.group == RDMA_RINGS && a.view.is_none();
+    if let Some(owner) = facts.allocations.iter().chain(&facts.deferred)
+        .chain(facts.sequential.iter().flat_map(|group| &group.members))
+        .find(|a| a.id == id && a.view.is_none())
+    {
+        return ring(owner);
+    }
+    if let Some(group) = facts.sequential.iter().find(|group| group.id == id) {
+        return !group.members.is_empty() && group.members.iter().all(ring);
+    }
+    id == RDMA_RINGS && facts.allowances.iter().any(|a| a.location == Location::PINNED && a.source == id)
+}
+
 /// When the coordinator samples device use relative to Spark endpoint creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SparkBootstrap {
@@ -268,13 +285,8 @@ pub fn untracked_ready_owners(facts: &Facts, gpu: u8, bootstrap: SparkBootstrap)
     }
     let tables = match bootstrap {
         SparkBootstrap::Complete => facts.table_bytes_at(location, Phase::Ready)?,
-        SparkBootstrap::Pending => {
-            // The host plan emits physical ring buffers. Planner validation
-            // forbids using a view as a page-table backing.
-            let rings = facts.allocations.iter().filter(|a| a.location == Location::PINNED
-                && a.group == RDMA_RINGS && a.view.is_none()).map(|a| a.id.as_str()).collect::<BTreeSet<_>>();
-            facts.table_bytes_matching(location, Phase::Ready, |mapping| !rings.contains(mapping.backing.as_str()))?
-        }
+        SparkBootstrap::Pending => facts.table_bytes_matching(location, Phase::Ready,
+            |mapping| !is_ring_backing(facts, &mapping.backing))?,
     };
     total = total.checked_add(tables).ok_or(Refusal::Overflow("V4.1 pre-pool page tables"))?;
     total.checked_add(pre_pool_tails(facts, gpu)?).ok_or(Refusal::Overflow("V4.1 untracked arena tail"))
@@ -3874,6 +3886,47 @@ mod runtime_base_tests {
             assert_eq!(f.table_bytes_at(location, Phase::Ready).unwrap(), 8 << 20);
             assert_eq!(untracked_ready_owners(&f, 1, SparkBootstrap::Pending).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn pending_bootstrap_defers_only_an_explicit_pinned_ring_allowance() {
+        let mut f = facts(vec![]);
+        let bytes = 1 << 30;
+        f.allowances.push(Allowance { location: Location::PINNED, bytes, lifetime: Lifetime::RESIDENT,
+            assumed: false, source: RDMA_RINGS.into() });
+        f.driver_page_tables.push(DriverPageTable {
+            model: DriverPageTableModel::Sm120Portable, location: Location::coordinator(0),
+            lifetime: Lifetime::RESIDENT, backing: RDMA_RINGS.into(), mapped_bytes: bytes,
+        });
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Pending).unwrap(), 0);
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Complete).unwrap(), 2 << 20);
+        f.deferred.push(Allocation::buffer(RDMA_RINGS, Location::PINNED, bytes, Lifetime::RESIDENT,
+            Category::Transport, "transport/egress"));
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Pending).unwrap(), 2 << 20);
+        f.deferred.clear();
+        f.allowances[0].location = Location::coordinator(0);
+        assert!(!is_ring_backing(&f, RDMA_RINGS));
+    }
+
+    #[test]
+    fn ring_groups_respect_member_identity_and_backing_precedence() {
+        // Sequential backings are load-only today. Exercise their resolution
+        // directly without introducing a sequential owner active at Ready.
+        let lifetime = Lifetime { first: Phase::Load, last: Phase::Load };
+        let buffer = |id: &str, group: &str| Allocation::buffer(id, Location::PINNED, 1 << 20,
+            lifetime, Category::Transport, group);
+        let mut f = facts(vec![]);
+        f.allowances.push(Allowance { location: Location::PINNED, bytes: 1 << 20, lifetime,
+            assumed: false, source: RDMA_RINGS.into() });
+        f.sequential.push(Sequential { id: RDMA_RINGS.into(),
+            members: vec![buffer("decode", RDMA_RINGS), buffer("prefill", RDMA_RINGS)] });
+        assert!(is_ring_backing(&f, RDMA_RINGS));
+        assert!(is_ring_backing(&f, "decode"));
+        f.sequential[0].members[1].group = "transport/egress".into();
+        assert!(!is_ring_backing(&f, RDMA_RINGS));
+        assert!(!is_ring_backing(&f, "prefill"));
+        f.allocations.push(buffer(RDMA_RINGS, RDMA_RINGS));
+        assert!(is_ring_backing(&f, RDMA_RINGS));
     }
 
     #[test]
