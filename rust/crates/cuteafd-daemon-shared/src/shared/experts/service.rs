@@ -1,6 +1,7 @@
 //! Native GPU resources and inference QPs share one owning thread.
 pub(super) mod local;
 mod backend;
+mod pull_export;
 pub mod glmf_fitq2;
 mod ergo_mxfp4;
 mod census;
