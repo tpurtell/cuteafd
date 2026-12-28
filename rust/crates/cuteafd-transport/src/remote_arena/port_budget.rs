@@ -150,7 +150,8 @@ impl Inner {
 pub struct PortBudget {
     inner: Mutex<Inner>,
     port: Option<(String, u32)>,
-    // Attach only. Never hold the credit lock across sysfs I/O or thread creation.
+    // Attach takes monitor before inner, never the reverse. Only monitor spans sysfs
+    // I/O and thread creation. Retry failed counter discovery on the next attach.
     monitor: Mutex<Weak<SharedPortMonitor>>,
 }
 impl std::fmt::Debug for PortBudget {
@@ -277,7 +278,15 @@ impl PortBudget {
             if size == 0 { return None; }
             size as u32
         } else {
-            if class == Class::Pull && bytes as usize > limits.chunk_bytes { return None; }
+            if class == Class::Pull && bytes as usize > limits.chunk_bytes {
+                // A retry loop must not flood the log or hold the credit lock during logging.
+                drop(inner);
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(bytes, chunk = limits.chunk_bytes, rank, device, "unsplit pull exceeds port limit, use try_read_chunk");
+                }
+                return None;
+            }
             bytes
         };
         if let Some(claim) = inner.claim.filter(|claim| now >= claim.until) {

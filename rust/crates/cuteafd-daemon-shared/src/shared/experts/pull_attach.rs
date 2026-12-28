@@ -152,7 +152,7 @@ fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar
     while at < bytes {
         ensure!(Instant::now() < deadline, "Spark rank {rank}: no credit on the RDMA port");
         let Some(credit) = link.read_chunk(rank, 0, (bytes - at).min(ring::PIECE)) else {
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_micros(100));
             continue;
         };
         let lane = &mut link.lanes[rank];

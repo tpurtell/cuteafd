@@ -187,7 +187,7 @@ pub trait Link {
     /// or `None` when denied. A port may split a piece, resuming at `from` in both buffers.
     /// Links without a port budget always take a whole piece.
     fn start_chunk(&mut self, rank: usize, op: Op, card: u8, from: usize) -> Result<Option<usize>> {
-        debug_assert_eq!(from, 0);
+        anyhow::ensure!(from == 0, "Spark rank {rank}: whole-piece link cannot resume at byte {from}");
         let data = match op { Op::Data { bytes, .. } => bytes, _ => 0 };
         Ok(self.start(rank, op, card)?.then_some(data))
     }
@@ -554,7 +554,8 @@ impl<L: Link> Puller<L> {
                     let bytes = me.plan[me.read].bytes;
                     me.partial += out.data;
                     if me.partial == bytes { me.read += 1; me.partial = 0; }
-                    // A throttled chunk would understate the time for a full read on recovery.
+                    // Keep the full-read estimate across pressure changes. A chunk understates
+                    // recovery cost and a split piece can span unrelated inter-wave waits.
                     if !late && out.data == bytes { self.pieces.push(now - since); if self.pieces.0.len() >= 8 { self.piece_ns = self.pieces.quantile(0.9); } }
                     if late && in_gap {
                         // It was still open when the next wave went out: fewer pieces from now on.
